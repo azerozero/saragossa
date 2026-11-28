@@ -45,7 +45,9 @@
 //! `serve.gpu_share`, `serve.idle_unload_secs` et la liste `[[models]]` ;
 //! tout autre changement ou chemin de modèle illisible est refusé en bloc (voir
 //! `reload`). `--auto-yield` (opt-in, macOS) baisse `gpu_share` tant que
-//! l'utilisateur se sert du Mac (voir `auto_yield`).
+//! l'utilisateur se sert du Mac (voir `auto_yield`). `--background-model ID`
+//! (opt-in) bride les requêtes de ce modèle pendant le temps réel (voir
+//! `priority`).
 //!
 //! SIGUSR2 relaie sans coupure vers le binaire du même chemin (ou
 //! `--upgrade-binary PATH`) : l'enfant hérite de la socket d'écoute, puis
@@ -88,6 +90,8 @@ mod http;
 #[cfg(feature = "serve")]
 mod model_selection;
 pub(crate) mod mtp;
+#[cfg(feature = "serve")]
+mod priority;
 #[cfg(feature = "serve")]
 mod protocol;
 #[cfg(all(feature = "serve", unix))]
@@ -191,6 +195,16 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     if let Some(config) = args.auto_yield {
         auto_yield::spawn(config);
     }
+    if let Some(id) = args
+        .background_models
+        .iter()
+        .find(|id| !args.models.iter().any(|model| &model.id == *id))
+    {
+        return Err(boxed_error(error::ServeError::args(format!(
+            "--background-model {id}: modèle non enregistré"
+        ))));
+    }
+    priority::configure(args.background_models.clone(), args.background_share);
     reload::set_launch_models(&args.models);
     reload::set_idle_unload_secs(args.idle_unload_secs);
     saragossa::force_resident_full_linear_decode();

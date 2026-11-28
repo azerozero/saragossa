@@ -626,6 +626,8 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     } = job;
     drop(waiting);
     state.set_stt_turn(turn);
+    // Classe tenue jusqu'à la fin du job, panique contenue comprise.
+    let _class = super::priority::hold(&request);
     let mut sent = Sent::new(&mut stream);
     let ok = guarded(state, |state| {
         if let Err(error) = handle_job(&mut sent, state, &request) {

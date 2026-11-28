@@ -880,6 +880,95 @@ pub fn set_gpu_duty_share(share: u8) -> u8 {
     share
 }
 
+/// Part des threads de classe « fond » tant qu'une requête temps réel tourne.
+static BACKGROUND_SHARE: AtomicU8 = AtomicU8::new(10);
+/// Requêtes temps réel en cours (voir [`RealtimeGuard`]).
+static REALTIME_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// Le thread sert une requête de classe « fond » (voir [`BackgroundGuard`]).
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Classes de priorité de `serve` (`SARAGOSSA_SERVE_PRIORITY`, défaut ON).
+/// Coupé, les gardes ne changent plus aucune part : comportement d'avant.
+pub fn serve_priority_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_PRIORITY", true))
+}
+
+/// Règle la part des requêtes « fond » pendant le temps réel (10 à 100, borné).
+pub fn set_background_share(share: u8) {
+    BACKGROUND_SHARE.store(share.clamp(MIN_GPU_SHARE, 100), AtomicOrdering::Relaxed);
+}
+
+/// Part effective du thread courant : la part globale (`--gpu-share`,
+/// cédage automatique), abaissée à la part « fond » si ce thread sert une
+/// requête de fond pendant qu'une requête temps réel tourne. Le minimum des
+/// deux : aucune classe ne relève une part déjà plus basse.
+pub(crate) fn effective_gpu_share() -> u8 {
+    effective_share(
+        gpu_share(),
+        BACKGROUND.get(),
+        REALTIME_ACTIVE.load(AtomicOrdering::Relaxed),
+        BACKGROUND_SHARE.load(AtomicOrdering::Relaxed),
+    )
+}
+
+fn effective_share(global: u8, background: bool, realtime: usize, background_share: u8) -> u8 {
+    if background && realtime > 0 {
+        global.min(background_share)
+    } else {
+        global
+    }
+}
+
+/// Requête temps réel en cours, comptée jusqu'à sa libération (panique et
+/// erreur comprises). Le passage de 0 à 1 et le retour à 0 changent la
+/// génération de la part : un thread de fond qui dort se réveille aussitôt
+/// et son report de sommeil repart de zéro.
+#[derive(Debug)]
+pub struct RealtimeGuard(());
+
+impl RealtimeGuard {
+    /// Compte une requête temps réel ; `None` si le kill-switch est coupé.
+    pub fn begin() -> Option<Self> {
+        if !serve_priority_enabled() {
+            return None;
+        }
+        if REALTIME_ACTIVE.fetch_add(1, AtomicOrdering::AcqRel) == 0 {
+            GPU_SHARE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Some(Self(()))
+    }
+}
+
+impl Drop for RealtimeGuard {
+    fn drop(&mut self) {
+        if REALTIME_ACTIVE.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
+            GPU_SHARE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+/// Marque le thread courant comme servant une requête « fond » jusqu'à la
+/// libération, qui rétablit l'état précédent.
+#[derive(Debug)]
+pub struct BackgroundGuard(bool);
+
+impl BackgroundGuard {
+    /// Marque le thread ; `None` si le kill-switch est coupé.
+    pub fn begin() -> Option<Self> {
+        serve_priority_enabled().then(|| Self(BACKGROUND.replace(true)))
+    }
+}
+
+impl Drop for BackgroundGuard {
+    fn drop(&mut self) {
+        BACKGROUND.set(self.0);
+    }
+}
+
 /// Analyse `--gpu-share` (entier de 10 à 100).
 pub fn parse_gpu_share(value: &str) -> Result<u8, String> {
     value
@@ -3184,6 +3273,56 @@ mod tests {
             duty.settle(*now, slept, false);
         }
         (slept_total, owed)
+    }
+
+    #[test]
+    fn background_share_is_the_min_while_realtime_runs() {
+        use super::effective_share as share;
+        // Sans temps réel, ou thread temps réel : la part globale reste.
+        assert_eq!(share(100, true, 0, 10), 100);
+        assert_eq!(share(100, false, 3, 10), 100);
+        // Fond pendant le temps réel : la part basse.
+        assert_eq!(share(100, true, 1, 10), 10);
+        // Composition avec le cédage automatique : le minimum des deux.
+        assert_eq!(share(25, true, 1, 40), 25);
+        assert_eq!(share(25, true, 1, 10), 10);
+        assert_eq!(share(25, true, 0, 10), 25);
+    }
+
+    #[test]
+    fn priority_guards_count_and_restore_on_unwind() {
+        use super::{
+            effective_gpu_share, gpu_share_generation, BackgroundGuard, RealtimeGuard,
+            REALTIME_ACTIVE,
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        // NOTE: d'autres tests règlent la part globale ; ici seul le compte
+        // et l'état du thread comptent, la part globale est relue.
+        let base = REALTIME_ACTIVE.load(Relaxed);
+        let background = BackgroundGuard::begin().expect("activé par défaut");
+        let before = gpu_share_generation();
+        let first = RealtimeGuard::begin().expect("activé par défaut");
+        let second = RealtimeGuard::begin().expect("activé par défaut");
+        assert_eq!(REALTIME_ACTIVE.load(Relaxed), base + 2);
+        assert!(effective_gpu_share() <= 10, "fond bridé");
+        if base == 0 {
+            assert!(gpu_share_generation() > before, "réveil au passage 0 -> 1");
+        }
+        drop(second);
+        assert!(effective_gpu_share() <= 10, "encore un temps réel");
+        // Une requête qui panique rend son compte et l'état du thread.
+        let unwound = std::panic::catch_unwind(|| {
+            let _realtime = RealtimeGuard::begin();
+            let _nested = BackgroundGuard::begin();
+            panic!("requête en erreur");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(REALTIME_ACTIVE.load(Relaxed), base + 1);
+        drop(first);
+        assert_eq!(REALTIME_ACTIVE.load(Relaxed), base);
+        drop(background);
+        assert!(!super::BACKGROUND.get(), "état du thread rétabli");
+        assert_eq!(effective_gpu_share(), super::gpu_share());
     }
 
     #[test]

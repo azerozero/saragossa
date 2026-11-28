@@ -214,8 +214,8 @@ fn duty_clock_ns() -> u64 {
 /// efface le report. À 100 (défaut), un chargement atomique et l'oubli du
 /// report local au thread.
 pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
-    use crate::runtime_flags::{gpu_share, gpu_share_generation};
-    let share = gpu_share();
+    use crate::runtime_flags::{effective_gpu_share, gpu_share_generation};
+    let share = effective_gpu_share();
     if share >= 100 {
         DUTY_DEBT.set(crate::runtime_flags::DutyDebt::default());
         return;
