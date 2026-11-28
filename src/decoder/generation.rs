@@ -3459,6 +3459,8 @@ impl CausalDecoder {
         }
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
         let _ = (keep_rows, all_rows);
+        // Repli per-op à froid : son K/V est alloué ici, hors du prefill résident.
+        self.ensure_cold_prefill_kv_fits(prompt.len())?;
         let runtime = self.forward_runtime();
         let mut cache = self.empty_cache();
         let mut hidden = self.embed_scaled(prompt)?;
@@ -4355,6 +4357,8 @@ impl CausalDecoder {
                     (cache, PromptStates::Normed(final_states))
                 }
                 None => {
+                    // Repli per-op à froid : K/V alloué ici, hors du prefill résident.
+                    self.ensure_cold_prefill_kv_fits(prompt.len())?;
                     let runtime = self.forward_runtime();
                     let mut cache = self.empty_cache();
                     let mut hidden = self.embed_scaled(prompt)?;

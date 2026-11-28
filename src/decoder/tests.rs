@@ -6988,6 +6988,76 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
     })
 }
 
+const GUARD_LIMIT: u64 = 1 << 30;
+
+/// Qwen dense synthétique à une couche kv_dim 512, sans exécuteur Metal : les
+/// prefills passent par leurs replis per-op. En bf16, 2 Kio de K/V par token.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn guarded_cpu_model() -> Result<CausalDecoder> {
+    let config = CausalDecoderConfig {
+        num_attention_heads: 16,
+        num_key_value_heads: 2,
+        head_dim: Some(256),
+        rope_theta: Some(10_000_000.0),
+        attn_output_gate: true,
+        ..CausalDecoderConfig::default()
+    };
+    CausalDecoder::from_tensors(resident_bf16_qwen_weights(97, 64, true)?, config)
+}
+
+/// Garde de plafond [`GUARD_LIMIT`] dont il ne reste que 64 Kio, moins que
+/// les 96 Kio de K/V d'un prompt de 48 tokens ; `free` rend tout le budget.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn tight_guard() -> (MemoryGuard, impl Fn()) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let footprint = Arc::new(AtomicU64::new(GUARD_LIMIT - (64 << 10)));
+    let probe = Arc::clone(&footprint);
+    let guard = MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(GUARD_LIMIT),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(move || Some(probe.load(Ordering::SeqCst))),
+    );
+    (guard, move || footprint.store(0, Ordering::SeqCst))
+}
+
+/// Repli per-op à froid du prefill MTP : contrôlé avant d'allouer son K/V.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn memory_guard_refuses_cold_mtp_prefill_fallback() -> Result<()> {
+    let mut model = guarded_cpu_model()?;
+    let (guard, free) = tight_guard();
+    model.memory_guard = Some(guard);
+    let prompt: Vec<usize> = (0..48).map(|token| token * 11 % 97).collect();
+    let refused = model.prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true));
+    assert!(matches!(refused, Err(InferError::MemoryGuard(_))));
+    // Sous budget, le même repli n'est pas refusé par la garde.
+    free();
+    let accepted = model.prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true));
+    assert!(!matches!(accepted, Err(InferError::MemoryGuard(_))));
+    Ok(())
+}
+
+/// Repli per-op à froid du prefill DFlash à captures : même contrôle.
+#[cfg(all(target_os = "macos", feature = "metal", feature = "devtools"))]
+#[test]
+fn memory_guard_refuses_cold_dflash_prefill_fallback() -> Result<()> {
+    let mut model = guarded_cpu_model()?;
+    let (guard, free) = tight_guard();
+    model.memory_guard = Some(guard);
+    let prompt: Vec<usize> = (0..48).map(|token| token * 13 % 97).collect();
+    let refused =
+        model.prefill_cache_state_with_layer_capture_all(&prompt, &[0], usize::MAX, false);
+    assert!(matches!(refused, Err(InferError::MemoryGuard(_))));
+    free();
+    model.prefill_cache_state_with_layer_capture_all(&prompt, &[0], usize::MAX, false)?;
+    Ok(())
+}
+
 /// La garde ne budgète que le K/V réellement alloué : un prefill à froid qui
 /// ne tient pas est refusé, mais un hit exact du cache de préfixe et un
 /// suffixe court sur un gros préfixe déjà dans l'empreinte passent.
