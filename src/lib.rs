@@ -30,10 +30,7 @@ pub mod error;
 #[cfg(test)]
 mod golden;
 pub mod guided;
-#[cfg(any(
-    test,
-    all(gpu_metal, feature = "devtools")
-))]
+#[cfg(any(test, all(gpu_metal, feature = "devtools")))]
 #[path = "hf_cache.rs"]
 pub(crate) mod hf_resolve;
 pub mod linear;
@@ -136,8 +133,9 @@ pub use quantization::DenseBf16Tensor;
 pub use quantization::{dequantize_affine_u32, AffineQuantizedTensor};
 pub use quantization::{MicroMode, MicroQuantizedTensor};
 pub use qwen_loader::{
-    load_causal_decoder, load_causal_decoder_from_shards, load_qwen_causal_decoder,
-    load_qwen_causal_decoder_from_shards, load_qwen_causal_decoder_from_shards_with_memory_guard,
+    load_causal_decoder, load_causal_decoder_from_shards, load_causal_decoder_with_memory_guard,
+    load_qwen_causal_decoder, load_qwen_causal_decoder_from_shards,
+    load_qwen_causal_decoder_from_shards_with_memory_guard,
     load_qwen_causal_decoder_with_memory_guard, verify_decoder_contract,
     verify_decoder_contract_from_shards, verify_qwen_decoder_contract,
     verify_qwen_decoder_contract_from_shards, DecoderContract, QwenDecoderContract,

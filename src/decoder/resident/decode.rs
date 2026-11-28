@@ -227,10 +227,7 @@ impl CausalDecoder {
         )
     }
 
-    #[cfg(all(
-        gpu_metal,
-        any(test, feature = "devtools")
-    ))]
+    #[cfg(all(gpu_metal, any(test, feature = "devtools")))]
     pub(crate) fn resident_reference_step(
         &self,
         cache: &mut CausalDecoderCache,
