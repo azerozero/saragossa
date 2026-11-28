@@ -131,6 +131,7 @@ mod scratch;
 mod bf16_encode;
 #[cfg_attr(not(test), expect(dead_code, reason = "branché en A2"))]
 mod sparse;
+pub(crate) use self::sparse::checked_buffer;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg_attr(not(test), expect(dead_code, reason = "branché en A2"))]

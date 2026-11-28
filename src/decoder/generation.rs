@@ -6307,10 +6307,30 @@ impl CausalDecoder {
     /// avant tout travail : serve le vérifie avant de chercher ou de construire
     /// ses blocs de préfixe. Sans effet hors flint ou sans prefill résident.
     ///
+    /// Sous garde mémoire, refuse aussi tout prompt dont le K/V (borne basse
+    /// bf16) dépasse le budget restant : une erreur explicite plutôt que le
+    /// swap ou l'arrêt du process en plein prefill.
+    ///
     /// # Errors
     ///
-    /// Renvoie une erreur de configuration si le prompt dépasse le plafond.
+    /// Renvoie une erreur de configuration si le prompt dépasse le plafond,
+    /// [`InferError::MemoryGuard`] si son K/V ne tient pas en mémoire.
     pub fn ensure_prompt_within_prefill_cap(&self, tokens: usize) -> Result<()> {
+        if let Some(guard) = self.memory_guard.as_ref() {
+            let layers = self
+                .plan
+                .layers
+                .iter()
+                .filter_map(|layer| match &layer.mixer {
+                    super::layer_plan::MixerPlan::Full(full) => {
+                        full.kv_dim.map(|kv_dim| (kv_dim, full.sliding_window))
+                    }
+                    super::layer_plan::MixerPlan::Linear => None,
+                });
+            guard
+                .check_allocation(crate::memory_guard::prompt_kv_bytes(tokens, layers, 2))
+                .map_err(InferError::MemoryGuard)?;
+        }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         {
             if let Some(max_tokens) = self.flint_prefill_max_tokens() {
