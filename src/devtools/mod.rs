@@ -486,8 +486,7 @@ pub fn run_dflash_acceptance(
         .generate_greedy_dflash_reference_with_options(prompt_ids, max_tokens, options, draft)?;
     let reference_elapsed = reference_started.elapsed();
     // Drafter résident : Metal seulement ; sans Metal le harnais garde la boucle CPU.
-    let resident = cfg!(gpu_metal)
-        && env_flag("SARAGOSSA_RUST_DFLASH_RESIDENT", false);
+    let resident = cfg!(gpu_metal) && env_flag("SARAGOSSA_RUST_DFLASH_RESIDENT", false);
     let spec_started = Instant::now();
     #[cfg(gpu_metal)]
     let mut spec = if resident {
