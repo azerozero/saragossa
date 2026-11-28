@@ -19,7 +19,29 @@ pub fn compile_options(allow_fast_math: bool) -> CompileOptions {
     options
 }
 
-pub(super) fn pipeline(
+/// Compile une source MSL autonome (kernels micro, débruitage, codec TTS)
+/// avec les options communes de [`compile_options`].
+///
+/// # Errors
+///
+/// Renvoie une erreur si le compilateur Metal rejette la source.
+pub(crate) fn compile_library(
+    device: &Device,
+    source: &str,
+    allow_fast_math: bool,
+    label: &str,
+) -> Result<Library> {
+    device
+        .new_library_with_source(source, &compile_options(allow_fast_math))
+        .map_err(|message| InferError::Metal(format!("compilation {label}: {message}")))
+}
+
+/// Pipeline compute de la fonction `name` de `library`.
+///
+/// # Errors
+///
+/// Renvoie une erreur si la fonction manque ou si le pipeline est refusé.
+pub(crate) fn pipeline(
     library: &metal::Library,
     device: &Device,
     name: &str,

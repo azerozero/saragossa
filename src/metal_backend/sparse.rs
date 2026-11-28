@@ -329,7 +329,7 @@ fn new_sparse_buffer(device: &DeviceRef, bytes: u64) -> Result<Buffer> {
     unsafe_code,
     reason = "retour nullable de newBufferWithLength:options:"
 )]
-pub(super) fn checked_buffer(
+pub(crate) fn checked_buffer(
     device: &DeviceRef,
     bytes: u64,
     options: MTLResourceOptions,
