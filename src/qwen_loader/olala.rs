@@ -273,7 +273,7 @@ impl OlalaConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        let noise = self.heads.checked_sub(self.signal_heads).unwrap_or(0);
+        let noise = self.heads.saturating_sub(self.signal_heads);
         if noise == 0 || self.signal_heads % noise != 0 {
             return Err(cfg_err(
                 "têtes signal multiple non nul des têtes bruit attendu",
