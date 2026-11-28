@@ -118,7 +118,7 @@ pub(super) fn alloc_tensor(
 ) -> Result<GpuTensor> {
     let bytes = checked_bytes(len, element, "tenseur résident")?;
     Ok(GpuTensor {
-        buffer: device.new_buffer(bytes, options),
+        buffer: crate::metal_backend::checked_buffer(device, bytes, options)?,
         len,
         element,
     })
@@ -189,7 +189,11 @@ impl ScratchPool {
         let index = match free {
             Some(index) => index,
             None => {
-                let buffer = inner.device.new_buffer(bytes as u64, inner.options);
+                let buffer = crate::metal_backend::checked_buffer(
+                    &inner.device,
+                    bytes as u64,
+                    inner.options,
+                )?;
                 inner.slots.push(ScratchSlot {
                     buffer,
                     bytes,
