@@ -30,10 +30,7 @@ pub mod error;
 #[cfg(test)]
 mod golden;
 pub mod guided;
-#[cfg(any(
-    test,
-    all(gpu_metal, feature = "devtools")
-))]
+#[cfg(any(test, all(gpu_metal, feature = "devtools")))]
 #[path = "hf_cache.rs"]
 pub(crate) mod hf_resolve;
 pub mod linear;
