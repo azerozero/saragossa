@@ -1,0 +1,270 @@
+//! Forward de référence CPU f32 `olala`, couche par couche, sans cache.
+//!
+//! Chaque couche est lue, exécutée puis libérée ; les experts routés sont lus
+//! un par un et lm_head par blocs de lignes.
+
+use super::attention::{attention, AttnWeights};
+use super::mamba::{mamba, MambaWeights};
+use super::moe::{moe, MoeWeights};
+use crate::qwen4_exp::math::{linear, silu};
+use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
+use crate::{InferError, Result, Tensor};
+
+/// Lignes de lm_head converties par bloc (≈ 150 Mo f32 à hidden 1536).
+const LM_HEAD_BLOCK_ROWS: usize = 25_600;
+
+/// Sortie d'une couche.
+pub struct OlalaLayerOutput {
+    /// Résiduel `[T, hidden]` après la couche.
+    pub hidden: Tensor,
+    /// Écart minimal au seuil du top-k du routeur (score biaisé) sur les tokens.
+    pub route_margin: f32,
+}
+
+/// Référence CPU f32 sur un checkpoint HF `olala`.
+pub struct OlalaReference {
+    ckpt: OlalaCheckpoint,
+}
+
+/// Mise à jour géodésique (`OlalaGeodesicNorm.forward`, modeling l. 1596-1617) :
+/// rotation de `x` vers la composante tangente de `g`, angle
+/// `min((min(|g_⊥|/|x|, π/4)·scale + bias)/(couche+1), π/4)`.
+pub(super) fn geodesic(
+    x: &Tensor,
+    g: &Tensor,
+    scale: f32,
+    bias: f32,
+    layer: usize,
+) -> Result<Tensor> {
+    let (tokens, width) = x.as_matrix()?;
+    if g.shape() != x.shape() {
+        return Err(InferError::Shape("géodésique : formes divergentes".into()));
+    }
+    let clamp = std::f32::consts::FRAC_PI_4;
+    let mut out = Vec::with_capacity(tokens * width);
+    for (xr, gr) in x
+        .data()
+        .chunks_exact(width)
+        .zip(g.data().chunks_exact(width))
+    {
+        let norm_sq: f32 = xr.iter().map(|v| v * v).sum();
+        let proj = xr.iter().zip(gr).map(|(a, b)| a * b).sum::<f32>() / norm_sq.max(1e-12);
+        let grad: Vec<f32> = gr.iter().zip(xr).map(|(g, x)| g - proj * x).collect();
+        let tangent = grad.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-8);
+        let radius = norm_sq.sqrt().max(1e-6);
+        let theta = (tangent / radius).min(clamp);
+        let theta = ((theta * scale + bias) / (layer + 1) as f32).min(clamp);
+        let (sin, cos) = theta.sin_cos();
+        out.extend(
+            xr.iter()
+                .zip(&grad)
+                .map(|(x, u)| x * cos + u / tangent * radius * sin),
+        );
+    }
+    Tensor::from_vec(vec![tokens, width], out)
+}
+
+impl OlalaReference {
+    /// Enveloppe un checkpoint ouvert.
+    pub fn new(ckpt: OlalaCheckpoint) -> Self {
+        Self { ckpt }
+    }
+
+    /// Checkpoint sous-jacent.
+    pub fn checkpoint(&self) -> &OlalaCheckpoint {
+        &self.ckpt
+    }
+
+    /// Embeddings normalisés L2 (`normalize_embeddings_ngpt`) : `[T, hidden]`.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si un token sort du vocabulaire ou sur lecture.
+    pub fn embed(&self, ids: &[usize]) -> Result<Tensor> {
+        let c = &self.ckpt.config;
+        let mut out = Vec::with_capacity(ids.len() * c.hidden);
+        for &id in ids {
+            if id >= c.vocab {
+                return Err(InferError::Shape(format!("token {id} hors vocabulaire")));
+            }
+            let row = self.ckpt.rows("model.embedding.weight", id..id + 1)?;
+            let norm = row
+                .data()
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                .sqrt()
+                .max(1e-12);
+            out.extend(row.data().iter().map(|v| v / norm));
+        }
+        Tensor::from_vec(vec![ids.len(), c.hidden], out)
+    }
+
+    fn mamba_weights(&self, x: &str) -> Result<MambaWeights> {
+        let f = |n: &str| self.ckpt.floats(&format!("{x}{n}"));
+        Ok(MambaWeights {
+            in_proj: self.ckpt.matrix(&format!("{x}in_proj.weight"))?,
+            in_proj_dyn: self.ckpt.matrix(&format!("{x}in_proj_dyn.weight"))?,
+            b_bias: f("B_bias")?,
+            c_bias: f("C_bias")?,
+            b_norm: f("B_norm.norm.weight")?,
+            c_norm: f("C_norm.norm.weight")?,
+            d: f("D")?,
+            dt_bias: f("dt_bias")?,
+            mimo_x: f("in_proj_mimo_x")?,
+            mimo_z: f("in_proj_mimo_z")?,
+            mimo_out: f("out_proj_mimo")?,
+        })
+    }
+
+    fn attn_weights(&self, x: &str) -> Result<AttnWeights> {
+        let m = |n: &str| self.ckpt.matrix(&format!("{x}{n}.weight"));
+        Ok(AttnWeights {
+            c_q: m("c_q")?,
+            a_k: m("W_A_k")?,
+            a_v: m("W_A_v")?,
+            b_k: m("W_B_k")?,
+            b_v: m("W_B_v")?,
+            shift_k: m("shift_proj_k")?,
+            shift_v: m("shift_proj_v")?,
+            lambda: m("lambda_proj")?,
+            q_norm: self.ckpt.floats(&format!("{x}q_norm.norm.weight"))?,
+            k_norm: self.ckpt.floats(&format!("{x}k_norm.norm.weight"))?,
+            scaler: self.ckpt.floats(&format!("{x}softmax_scaler"))?,
+        })
+    }
+
+    /// Bloc `layer` sur le résiduel `x` `[T, hidden]`.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si la couche n'existe pas ou sur lecture.
+    pub fn layer(&self, layer: usize, x: &Tensor) -> Result<OlalaLayerOutput> {
+        let c = &self.ckpt.config;
+        let kind = *c
+            .layer_kinds
+            .get(layer)
+            .ok_or_else(|| InferError::Shape(format!("couche {layer} absente")))?;
+        let l = format!("model.layers.{layer}.");
+        let mixer = format!("{l}mixer.");
+        let y = match kind {
+            OlalaLayerKind::Mamba => mamba(c, &self.mamba_weights(&mixer)?, x)?,
+            OlalaLayerKind::Attention => {
+                let y = attention(c, &self.attn_weights(&mixer)?, x)?;
+                let gate = linear(x, &self.ckpt.matrix(&format!("{l}gate_proj.weight"))?)?;
+                let gate = gate.map(|g| silu(g + c.gate_bias));
+                y.mul_elementwise(&gate)?
+            }
+        };
+        let y = linear(&y, &self.ckpt.matrix(&format!("{l}mixer_proj.weight"))?)?;
+        let s = |n: &str| self.ckpt.scalar(&format!("{l}{n}"));
+        let x = geodesic(
+            x,
+            &y,
+            s("geodesic_mixer.scale")?,
+            s("geodesic_mixer.bias")?,
+            layer,
+        )?;
+        let m = format!("{l}mlp.");
+        let mat = |n: &str| self.ckpt.matrix(&format!("{m}{n}.weight"));
+        let weights = MoeWeights {
+            gate: mat("moe_gate")?,
+            expert_bias: self.ckpt.floats(&format!("{m}expert_bias"))?,
+            down: mat("down_proj")?,
+            up: mat("up_proj")?,
+            fc_1: mat("shared_experts.fc_1")?,
+            fc_2: mat("shared_experts.fc_2")?,
+            top_k: c.top_k,
+            scale: c.routed_scale,
+        };
+        let out = moe(&x, &weights, |e| {
+            Ok((
+                self.ckpt
+                    .stacked(&format!("{m}experts.experts.weight"), e)?,
+                self.ckpt
+                    .stacked(&format!("{m}experts.output_experts.weight"), e)?,
+            ))
+        })?;
+        let hidden = geodesic(
+            &x,
+            &out.output,
+            s("geodesic_mlp.scale")?,
+            s("geodesic_mlp.bias")?,
+            layer,
+        )?;
+        Ok(OlalaLayerOutput {
+            hidden,
+            route_margin: out.min_margin,
+        })
+    }
+
+    /// États cachés `[embeddings, sortie couche 0, …, sortie finale]`, comme
+    /// `output_hidden_states` (sans `final_norm`).
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur token invalide ou lecture.
+    pub fn hidden_states(&self, ids: &[usize]) -> Result<Vec<Tensor>> {
+        let mut states = vec![self.embed(ids)?];
+        for layer in 0..self.ckpt.config.layer_kinds.len() {
+            let next = self.layer(layer, &states[layer])?.hidden;
+            states.push(next);
+        }
+        Ok(states)
+    }
+
+    /// Logits `[n, vocab]` des lignes de `hidden` `[n, hidden]`.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur forme ou lecture.
+    pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        let (rows, _) = hidden.as_matrix()?;
+        let vocab = self.ckpt.config.vocab;
+        let mut out = vec![0.0_f32; rows * vocab];
+        for start in (0..vocab).step_by(LM_HEAD_BLOCK_ROWS) {
+            let end = (start + LM_HEAD_BLOCK_ROWS).min(vocab);
+            let block = linear(hidden, &self.ckpt.rows("lm_head.weight", start..end)?)?;
+            for (r, row) in block.data().chunks_exact(end - start).enumerate() {
+                out[r * vocab + start..r * vocab + end].copy_from_slice(row);
+            }
+        }
+        Tensor::from_vec(vec![rows, vocab], out)
+    }
+
+    /// Logits du dernier token.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur token invalide ou lecture.
+    pub fn last_logits(&self, ids: &[usize]) -> Result<Vec<f32>> {
+        let states = self.hidden_states(ids)?;
+        let last = states
+            .last()
+            .and_then(|h| h.last_row().ok())
+            .ok_or_else(|| InferError::Shape("séquence vide".into()))?;
+        Ok(self
+            .logits(&Tensor::from_vec(vec![1, last.len()], last.to_vec())?)?
+            .into_data())
+    }
+
+    /// Génération gloutonne de `steps` tokens, forward complet à chaque pas.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur token invalide ou lecture.
+    pub fn greedy(&self, ids: &[usize], steps: usize) -> Result<Vec<usize>> {
+        let mut seq = ids.to_vec();
+        for _ in 0..steps {
+            let logits = self.last_logits(&seq)?;
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+                .map(|(i, _)| i)
+                .ok_or_else(|| InferError::Shape("vocabulaire vide".into()))?;
+            seq.push(next);
+        }
+        Ok(seq[ids.len()..].to_vec())
+    }
+}
