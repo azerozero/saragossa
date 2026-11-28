@@ -6988,6 +6988,56 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
     })
 }
 
+/// La garde ne budgète que le K/V réellement alloué : un prefill à froid qui
+/// ne tient pas est refusé, mais un hit exact du cache de préfixe et un
+/// suffixe court sur un gros préfixe déjà dans l'empreinte passent.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn memory_guard_budgets_only_cold_prefill_kv() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let config = CausalDecoderConfig {
+        num_attention_heads: 16,
+        num_key_value_heads: 2,
+        head_dim: Some(256),
+        rope_theta: Some(10_000_000.0),
+        attn_output_gate: true,
+        ..CausalDecoderConfig::default()
+    };
+    let mut model = CausalDecoder::from_tensors(resident_bf16_qwen_weights(97, 64, true)?, config)?;
+    let prompt: Vec<usize> = (0..48).map(|token| token * 7 % 97).collect();
+    // Une couche kv_dim 512 en bf16 : 2 Kio par token, 96 Kio pour le prompt.
+    const LIMIT: u64 = 1 << 30;
+    let footprint = Arc::new(AtomicU64::new(0));
+    let probe = Arc::clone(&footprint);
+    let guard = MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(LIMIT),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(move || Some(probe.load(Ordering::SeqCst))),
+    );
+    // Préfixe chargé, cache de préfixe peuplé, hors garde.
+    let (_, cold_logits) = model.prefill_cache(&prompt)?;
+    let mut state = model.prefill_prompt_state_uncached(&prompt)?;
+    // L'empreinte simule un gros préfixe déjà résident : il reste 64 Kio,
+    // moins que le K/V du prompt entier.
+    footprint.store(LIMIT - (64 << 10), Ordering::SeqCst);
+    model.memory_guard = Some(guard);
+    let refused = model.prefill_cache_uncached(&prompt);
+    assert!(
+        matches!(refused, Err(InferError::MemoryGuard(_))),
+        "prefill à froid hors budget accepté"
+    );
+    let (_, hit_logits) = model.prefill_cache(&prompt)?;
+    assert_eq!(hit_logits.data(), cold_logits.data());
+    model.extend_prompt_state(&mut state, &[3, 5])?;
+    model.memory_guard = None;
+    Ok(())
+}
+
 /// La copie MTP refuse après l'installation du tronc : tous ses claims
 /// doivent être rendus, et le refus doit rester un repli, pas une erreur.
 #[cfg(all(target_os = "macos", feature = "metal"))]

@@ -49,6 +49,19 @@ impl KvEncoding {
             Some(_) => None,
         }
     }
+
+    /// Octets alloués pour `cells` valeurs : charge utile, plus pour un
+    /// encodage quantifié l'échelle et le biais f32 de chaque groupe.
+    pub(crate) fn bytes(self, cells: usize) -> Option<usize> {
+        let payload = self
+            .payload_len(cells)?
+            .checked_mul(self.element().byte_size())?;
+        let scales = match self.bits() {
+            None => 0,
+            Some(_) => (cells / KV_QUANT_GROUP).checked_mul(2 * std::mem::size_of::<f32>())?,
+        };
+        payload.checked_add(scales)
+    }
 }
 
 /// Format du KV résident d'une couche full-attn.
@@ -84,6 +97,13 @@ impl KvFormat {
             Self::Q8 => KvEncoding::Q8,
             Self::K8V4 | Self::Q4 => KvEncoding::Q4,
         }
+    }
+
+    /// Octets alloués pour les clés et les valeurs de `cells` valeurs chacune.
+    pub(crate) fn pair_bytes(self, cells: usize) -> Option<usize> {
+        self.keys()
+            .bytes(cells)?
+            .checked_add(self.values().bytes(cells)?)
     }
 
     /// Indique un format quantifié (K et V quantifiés ensemble).
@@ -822,6 +842,72 @@ impl QuantTensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_bytes_match_each_allocated_format() {
+        // 4096 cellules par tenseur : 64 groupes, échelle et biais f32 chacun.
+        let cells = 4096;
+        let scales = cells / KV_QUANT_GROUP * 2 * 4;
+        assert_eq!(KvFormat::F32.pair_bytes(cells), Some(2 * cells * 4));
+        assert_eq!(KvFormat::Bf16.pair_bytes(cells), Some(2 * cells * 2));
+        assert_eq!(KvFormat::Q8.pair_bytes(cells), Some(2 * (cells + scales)));
+        assert_eq!(
+            KvFormat::K8V4.pair_bytes(cells),
+            Some(cells + scales + cells / 2 + scales)
+        );
+        assert_eq!(
+            KvFormat::Q4.pair_bytes(cells),
+            Some(2 * (cells / 2 + scales))
+        );
+        // Q4 : 0,625 octet par valeur, pas les 2 octets du bf16.
+        assert_eq!(
+            KvFormat::Q4.pair_bytes(cells).map(|b| b * 8),
+            Some(2 * cells * 5)
+        );
+        assert_eq!(KvFormat::Q4.pair_bytes(cells + 1), None);
+    }
+
+    #[test]
+    fn resident_kv_bytes_follow_dense_and_refusal_fallbacks() {
+        use super::super::utils::{resident_kv_bytes, with_kv_format_override};
+        // Géométrie 27B (24 têtes Q, 4 K/V, d256), 1024 lignes.
+        let heads = (24, 4, 256);
+        let cells = 1024 * 4 * 256;
+        for (format, quantized) in [
+            (KvFormat::Bf16, KvFormat::Bf16),
+            (KvFormat::Q8, KvFormat::Q8),
+            (KvFormat::K8V4, KvFormat::K8V4),
+            (KvFormat::Q4, KvFormat::Q4),
+        ] {
+            with_kv_format_override(format, || {
+                let expect = |f: KvFormat| f.pair_bytes(cells).and_then(|b| u64::try_from(b).ok());
+                assert_eq!(
+                    resident_kv_bytes(true, false, heads, 1024),
+                    expect(quantized)
+                );
+                // Fenêtre glissante ou sinks : jamais quantifié.
+                assert_eq!(
+                    resident_kv_bytes(true, true, heads, 1024),
+                    expect(KvFormat::Bf16)
+                );
+                // d96 sans kernel quantifié : repli bf16 comme `full_attention`.
+                let refused = (24, 4, 96);
+                let cells_96 = 1024 * 4 * 96;
+                assert_eq!(
+                    resident_kv_bytes(true, false, refused, 1024),
+                    KvFormat::Bf16
+                        .pair_bytes(cells_96)
+                        .and_then(|b| u64::try_from(b).ok())
+                );
+            });
+        }
+        with_kv_format_override(KvFormat::F32, || {
+            assert_eq!(
+                resident_kv_bytes(false, false, heads, 1024),
+                u64::try_from(cells * 2 * 4).ok()
+            );
+        });
+    }
 
     fn quantize(encoding: KvEncoding, kv_dim: usize, values: &[f32]) -> (Vec<u8>, Vec<f32>) {
         let bytes = encoding.payload_len(values.len()).unwrap_or(0);

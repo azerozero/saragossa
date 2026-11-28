@@ -4194,6 +4194,7 @@ impl CausalDecoder {
         &self,
         prompt: &[usize],
     ) -> Result<(CausalDecoderCache, Tensor)> {
+        self.ensure_cold_prefill_kv_fits(prompt.len())?;
         if self.can_prefill_batched() && prefill_batched_enabled() {
             self.prefill_cache_state_batched(prompt)
         } else {
@@ -6209,6 +6210,7 @@ impl CausalDecoder {
             return Ok(None);
         }
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        self.ensure_cold_prefill_kv_fits(prompt.len())?;
         let Some(spec) = self.resident_prefill_spec(prompt.len(), self.final_norm.data().len())
         else {
             return self.resident_prefill_ineligible("spec d'attention hors contrat");
@@ -6307,15 +6309,33 @@ impl CausalDecoder {
     /// avant tout travail : serve le vérifie avant de chercher ou de construire
     /// ses blocs de préfixe. Sans effet hors flint ou sans prefill résident.
     ///
-    /// Sous garde mémoire, refuse aussi tout prompt dont le K/V (borne basse
-    /// bf16) dépasse le budget restant : une erreur explicite plutôt que le
-    /// swap ou l'arrêt du process en plein prefill.
-    ///
     /// # Errors
     ///
-    /// Renvoie une erreur de configuration si le prompt dépasse le plafond,
-    /// [`InferError::MemoryGuard`] si son K/V ne tient pas en mémoire.
+    /// Renvoie une erreur de configuration si le prompt dépasse le plafond.
     pub fn ensure_prompt_within_prefill_cap(&self, tokens: usize) -> Result<()> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            if let Some(max_tokens) = self.flint_prefill_max_tokens() {
+                if tokens > max_tokens {
+                    return Err(InferError::Config(format!(
+                        "prompt flint de {tokens} tokens au-delà du plafond de prefill de \
+                         {max_tokens} (SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS)"
+                    )));
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        let _ = tokens;
+        Ok(())
+    }
+
+    /// Sous garde mémoire, refuse le prefill à froid de `tokens` tokens dont
+    /// le K/V (borne basse bf16) dépasse le budget restant : une erreur
+    /// explicite plutôt que le swap ou l'arrêt du process en plein prefill.
+    /// Appelé seulement là où ces tokens sont réellement alloués (prefill à
+    /// froid, après résolution du cache de préfixe) : un hit ou un suffixe
+    /// prolongé ne recompte pas le préfixe déjà dans l'empreinte.
+    fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
             let layers = self
                 .plan
@@ -6331,19 +6351,6 @@ impl CausalDecoder {
                 .check_allocation(crate::memory_guard::prompt_kv_bytes(tokens, layers, 2))
                 .map_err(InferError::MemoryGuard)?;
         }
-        #[cfg(all(target_os = "macos", feature = "metal"))]
-        {
-            if let Some(max_tokens) = self.flint_prefill_max_tokens() {
-                if tokens > max_tokens {
-                    return Err(InferError::Config(format!(
-                        "prompt flint de {tokens} tokens au-delà du plafond de prefill de \
-                         {max_tokens} (SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS)"
-                    )));
-                }
-            }
-        }
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
-        let _ = tokens;
         Ok(())
     }
 

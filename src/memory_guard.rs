@@ -904,6 +904,42 @@ mod tests {
         }
     }
 
+    /// Cas qui tournent sur M5 Max 128 Go (mesurés : 256k à 38 Go de pic) :
+    /// poids + K/V de prefill bf16 + arène bf16 non adoptée restent loin du
+    /// plus bas plafond plausible (working set Metal ~96 Gio).
+    #[test]
+    fn m5_max_long_context_budgets_stay_under_the_cap() {
+        const GIB: u64 = 1 << 30;
+        const CAP: u64 = 96 * GIB;
+        let tokens = 262_144;
+        // (nom, poids Gio, couches globales, kv_dim, couches glissantes, fenêtre)
+        let cases = [
+            ("Qwen3.8-27B 4 bits", 15.2, 16, 4 * 256, 0, 0),
+            ("Qwen3.6-35B-A3B 4 bits", 19.0, 10, 2 * 256, 0, 0),
+            ("flint int4", 21.0, 14, 4 * 128, 35, 513),
+        ];
+        for (name, weights_gib, full, kv_dim, sliding, window) in cases {
+            let layers = std::iter::repeat_n((kv_dim, None), full)
+                .chain(std::iter::repeat_n((kv_dim, Some(window)), sliding));
+            let kv = prompt_kv_bytes(tokens, layers, 2);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let weights = (weights_gib * GIB as f64) as u64;
+            // Prefill puis arène de decode bf16 sans adoption : deux exemplaires.
+            let peak = weights + 2 * kv;
+            assert!(
+                peak < CAP,
+                "{name}: {} >= {}",
+                human_bytes(peak),
+                human_bytes(CAP)
+            );
+        }
+        // 27B à 256k : 16 Gio de K/V bf16 par exemplaire.
+        assert_eq!(
+            prompt_kv_bytes(tokens, std::iter::repeat_n((1024, None), 16), 2),
+            16 * GIB
+        );
+    }
+
     #[test]
     fn human_bytes_switches_unit_at_one_gib() {
         assert_eq!(human_bytes(0), "0.0 Mio");
