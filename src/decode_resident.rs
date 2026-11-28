@@ -97,7 +97,9 @@ pub(crate) use self::types::{
 };
 #[cfg(test)]
 pub(crate) use self::utils::with_kv_format_override;
-pub(crate) use self::utils::{kv_bf16_dense, kv_bf16_dense_by_default, kv_element_bytes};
+pub(crate) use self::utils::{
+    kv_bf16_dense, kv_bf16_dense_by_default, kv_element_bytes, resident_kv_bytes,
+};
 
 /// État résident d'UN decode (réserves C/D).
 ///

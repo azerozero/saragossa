@@ -28,9 +28,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use saragossa::{
-    load_causal_decoder, render_flint_chat, render_gemma4_chat, render_gemma_chat,
-    render_qwen_chatml, verify_decoder_contract, CausalDecoder, ChatTemplateMessage,
-    DecoderContract, GenerationOptions, GenerationOutput, GenerationTimings, ModelAssets,
+    render_flint_chat, render_gemma4_chat, render_gemma_chat, render_qwen_chatml,
+    verify_decoder_contract, CausalDecoder, ChatTemplateMessage, DecoderContract,
+    GenerationOptions, GenerationOutput, GenerationTimings, ModelAssets,
 };
 
 mod doctor_bench;
@@ -1000,7 +1000,10 @@ fn load_decoder_with_runtime(
     backend: RuntimeKind,
 ) -> CliResult<CausalDecoder> {
     match backend {
-        RuntimeKind::Cpu => Ok(load_causal_decoder(assets)?),
+        RuntimeKind::Cpu => Ok(saragossa::load_causal_decoder_with_memory_guard(
+            assets,
+            saragossa::process_memory_guard(),
+        )?),
         RuntimeKind::Metal => load_decoder_metal(assets),
     }
 }
@@ -1010,8 +1013,12 @@ fn load_decoder_metal(assets: &ModelAssets) -> CliResult<CausalDecoder> {
     let executor = saragossa::MetalExecutor::new_with_kernel_profile(
         saragossa::KernelProfile::for_model_dir(&assets.model_dir),
     )?;
-    Ok(saragossa::load_causal_decoder_for_metal(assets, &executor)?
-        .with_metal_executor(executor)?)
+    Ok(saragossa::load_causal_decoder_for_metal_with_memory_guard(
+        assets,
+        &executor,
+        saragossa::process_memory_guard(),
+    )?
+    .with_metal_executor(executor)?)
 }
 
 #[cfg(not(gpu_metal))]

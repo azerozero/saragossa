@@ -47,7 +47,16 @@ impl SharedWeights {
         path: &Path,
         load: impl FnOnce() -> ServeResult<T>,
     ) -> ServeResult<Arc<T>> {
-        self.get_or_load_alias(kind, path, "", load)
+        self.get_or_load_alias(kind, path, "", || {
+            // Poids audio (STT, TTS, diarisation) admis avant chargement :
+            // un refus rend un 503 explicite au lieu de faire swapper le serveur.
+            saragossa::MemoryGuard::serve()
+                .check_allocation(saragossa::memory_guard::estimate_safetensor_tree_bytes(
+                    path,
+                ))
+                .map_err(|error| super::error::ServeError::memory(error.to_string()))?;
+            load()
+        })
     }
 
     /// Comme [`Self::get_or_load`], une instance par `alias` : deux modèles
