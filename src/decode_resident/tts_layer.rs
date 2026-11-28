@@ -5,6 +5,8 @@
 //! copies K/V, gate, up, SwiGLU, down puis somme résiduelle). Ici : norme
 //! d'entrée, QKV concaténé, norm+RoPE de Q et K avec append K/V, attention,
 //! O, résiduel + post-norme, gate+up+SwiGLU, down + résiduel.
+//! Quand q, k et v restent trois vues du stockage (sans concat), un seul
+//! dispatch `affine_qkv3_aligned_u6_gs64_f32` les calcule bout à bout.
 //!
 //! NOTE: les normes en prologue du QKV et du gate+up (6 dispatches) ont été
 //! mesurées plus lentes (+1,3 ms par trame) : chaque threadgroup recalcule la
@@ -119,6 +121,20 @@ impl DecodeResidentState {
                 qkv.tensor().buffer(),
                 false,
             )?,
+            [q, k, v] if crate::runtime_flags::tts_merged_dispatches_enabled() => executor
+                .encode_qkv3_u6_buffers(
+                    encoder,
+                    normed.tensor().buffer(),
+                    [q, k, v],
+                    qkv.tensor().buffer(),
+                    hidden,
+                )?
+                .ok_or_else(|| {
+                    InferError::Config(
+                        "couche TTS fusionnée: qkv en un dispatch refusé après vérification"
+                            .to_string(),
+                    )
+                })?,
             parts => {
                 let mut rows = 0;
                 for part in parts {

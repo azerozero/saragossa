@@ -1827,6 +1827,48 @@ kernel void affine_qmv_residual_aligned_u6_gs64_f32(
     }
 }
 
+// q, k et v en un dispatch (u6 gs64 aligné, trois poids non concaténés) :
+// les bornes `split` sont multiples de 8, chaque threadgroup relève donc d'une
+// seule projection et calcule ses lignes comme le qmv aligné seul.
+kernel void affine_qkv3_aligned_u6_gs64_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* q_packed [[buffer(1)]],
+    device const bfloat* q_scales [[buffer(2)]],
+    device const bfloat* q_biases [[buffer(3)]],
+    device const uint* k_packed [[buffer(4)]],
+    device const bfloat* k_scales [[buffer(5)]],
+    device const bfloat* k_biases [[buffer(6)]],
+    device const uint* v_packed [[buffer(7)]],
+    device const bfloat* v_scales [[buffer(8)]],
+    device const bfloat* v_biases [[buffer(9)]],
+    device float* out [[buffer(10)]],
+    constant uint4& dims [[buffer(11)]],
+    constant uint2& split [[buffer(12)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    const uint row = tile.y * 8u + simd_gid * 4u;
+    const bool is_q = row < split.x;
+    const bool is_k = !is_q && row < split.y;
+    device const uint* packed = is_q ? q_packed : (is_k ? k_packed : v_packed);
+    device const bfloat* scales = is_q ? q_scales : (is_k ? k_scales : v_scales);
+    device const bfloat* biases = is_q ? q_biases : (is_k ? k_biases : v_biases);
+    const uint base = is_q ? 0u : (is_k ? split.x : split.y);
+    float reduced[4];
+    if (dims.y % 1024u == 0u) {
+        affine_qmv_aligned_u56_rows4<6u, 32u>(lhs, packed, scales, biases, dims, row - base, simd_lid, 0u, reduced);
+    } else {
+        affine_qmv_aligned_u56_rows4<6u, 16u>(lhs, packed, scales, biases, dims, row - base, simd_lid, 0u, reduced);
+    }
+    if (simd_lid == 0u) {
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            out[row + r] = reduced[r];
+        }
+    }
+}
+
 // Porté depuis reti, crates/saragossa/src/kernels.metal (même auteur).
 // QMM u6 gs64 : variante BATCHÉE du qmv u6. Le qmv traite une ligne d'entrée par
 // dispatch, donc un prefill de N lignes relit N fois tous les poids — sur le
