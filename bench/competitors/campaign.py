@@ -153,10 +153,10 @@ def configs(model, w, eng, port=PORT):
     out = {}
     p = str(port)
 
-    def sar(mode):
+    def sar(mode, depth=2):
         env = dict(SAR_ENV, SARAGOSSA_RUST_MTP_DECODE="0" if mode == "ar" else "1")
         if mode == "mtp":
-            env["SARAGOSSA_RUST_MTP_MAX_DRAFT"] = "2"
+            env["SARAGOSSA_RUST_MTP_MAX_DRAFT"] = str(depth)
         if mode == "dflash":
             env["SARAGOSSA_RUST_DFLASH_DRAFT_DIR"] = str(w["dflash"])
         if mode != "ar" and w["mtp_sidecar"]:
@@ -168,6 +168,8 @@ def configs(model, w, eng, port=PORT):
                 + ([w["mtp_sidecar"]] if mode != "ar" and w["mtp_sidecar"] else [])}
     for mode in ("ar", "mtp", "dflash"):
         out[f"sar-{mode}"] = sar(mode)
+    for depth in (3, 4):     # vérifieur général (hors D2 fusionné)
+        out[f"sar-mtp{depth}"] = sar("mtp", depth)
 
     if w["gguf"]:
         def llama(mode):
@@ -1040,6 +1042,7 @@ def _self_check():
     assert "--quant" in c4["mistralrs-ar"]["argv"]
     assert "--quant" not in configs("27b-bf16", inv["27b-bf16"], eng)["mistralrs-ar"]["argv"]
     assert c4["sar-ar"]["env"]["SARAGOSSA_RUST_MTP_DECODE"] == "0"
+    assert c4["sar-mtp4"]["env"]["SARAGOSSA_RUST_MTP_MAX_DRAFT"] == "4"
     assert SPECIAL.sub("", "a<|im_end|>b<|image_pad|>c || x|y") == "abc || x|y"
 
 
