@@ -958,7 +958,7 @@ pub(super) struct HttpRequest {
     pub(super) method: String,
     path: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 impl HttpRequest {

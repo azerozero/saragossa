@@ -125,6 +125,12 @@ pub struct ServeSection {
     pub relay_mode: Option<String>,
     /// Équivalent de `--engines` : moteurs à poids partagés, 1 à 16.
     pub engines: Option<u64>,
+    /// Équivalent de `--background-model` : modèles de classe « fond », bridés
+    /// pendant qu'une requête temps réel tourne (défaut : aucun).
+    pub background_models: Option<Vec<String>>,
+    /// Équivalent de `--background-share` : part de GPU du fond pendant le
+    /// temps réel, 10 à 100 (défaut 10).
+    pub background_share: Option<u64>,
 }
 
 /// Section `[enhance]`.
@@ -226,6 +232,13 @@ impl Profile {
         }
         if !self.serve.gpu_share.is_none_or(|v| (10..=100).contains(&v)) {
             return Err(err("serve.gpu_share", "doit être dans 10..=100"));
+        }
+        if !self
+            .serve
+            .background_share
+            .is_none_or(|v| (10..=100).contains(&v))
+        {
+            return Err(err("serve.background_share", "doit être dans 10..=100"));
         }
         if !self
             .serve
@@ -369,6 +382,18 @@ impl Profile {
                 Some("SARAGOSSA_SERVE_ENGINES"),
                 "1",
                 num(s.engines),
+            ),
+            r(
+                "serve.background_models",
+                None,
+                "aucun",
+                s.background_models.as_ref().map(|v| v.join(",")),
+            ),
+            r(
+                "serve.background_share",
+                None,
+                "10",
+                num(s.background_share),
             ),
             r(
                 "enhance.max_streams",

@@ -62,6 +62,10 @@ pub(super) struct ServeArgs {
     pub(super) prefix_ssd: saragossa::runtime_flags::ServePrefixSsdOptions,
     /// Moteurs d'inférence parallèles partageant les poids (1 : moteur sériel).
     pub(super) engines: usize,
+    /// Modèles de classe « fond » (vide : aucune classe, comportement d'avant).
+    pub(super) background_models: Vec<String>,
+    /// Part de GPU du fond pendant une requête temps réel (10 à 100).
+    pub(super) background_share: u8,
 }
 
 /// Modèle exposé par `saragossa serve`.
@@ -162,6 +166,9 @@ impl ServeArgs {
         // invariant: `Profile::validate` borne `serve.engines` à 1..=16.
         // Validé après la CLI : `--engines` l'emporte sur un environnement invalide.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
+        let mut background_models = profile.serve.background_models.clone().unwrap_or_default();
+        // invariant: `Profile::validate` borne `serve.background_share` à 10..=100.
+        let mut background_share = profile.serve.background_share.map_or(10, |v| v as u8);
         let mut engines_cli = None;
         let mut iter = args.into_iter();
 
@@ -269,6 +276,19 @@ impl ServeArgs {
                         .map_err(|_| ServeError::args("--idle-unload-secs attend un entier"))?;
                 }
                 "--auto-yield" => auto_yield = true,
+                "--background-model" => {
+                    let id = next_value(&mut iter, "--background-model")?;
+                    if !background_models.contains(&id) {
+                        background_models.push(id);
+                    }
+                }
+                "--background-share" => {
+                    background_share =
+                        saragossa::parse_gpu_share(&next_value(&mut iter, "--background-share")?)
+                            .map_err(|e| {
+                            ServeError::args(e.replace("--gpu-share", "--background-share"))
+                        })?;
+                }
                 "--help" | "-h" => return Err(ServeError::args(help_text())),
                 other => return Err(ServeError::args(format!("argument serve inconnu: {other}"))),
             }
@@ -325,6 +345,8 @@ impl ServeArgs {
             }),
             prefix_ssd,
             engines,
+            background_models,
+            background_share,
         })
     }
 
@@ -427,6 +449,12 @@ pub(super) fn help_text() -> String {
          (100 - theirs - 10, within 10..=50, ioreg average over 5 s); \
          serve.auto_yield_dynamic = false (SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC=0) pins it to \
          serve.auto_yield_share (25), also the starting and fallback share.\n\
+         Priorities: --background-model ID (repeatable, serve.background_models) marks a \
+         chat model as background; while any other request runs (realtime: audio routes, \
+         chat on other models), background generation drops to --background-share N \
+         (serve.background_share, 10..=100, default 10) of the GPU, the minimum with \
+         --gpu-share and --auto-yield; useful with --engines > 1. Output tokens are \
+         unchanged. SARAGOSSA_SERVE_PRIORITY=0 disables it.\n\
          Engines: --engines N (serve.engines, SARAGOSSA_SERVE_ENGINES, 1..={MAX_ENGINES}, \
          default 1, not hot-reloadable) runs N inference threads on one shared copy of the \
          weights, each with its own KV, scratch and block prefix cache; 1 keeps the serial \
@@ -585,6 +613,30 @@ mod tests {
             ServeArgs::parse(["--model", "a=/x/a", "--idle-unload-secs", "90"].map(String::from))
                 .expect("args");
         assert_eq!(on.idle_unload_secs, 90);
+    }
+
+    #[test]
+    fn background_models_default_to_none_and_merge_profile_and_cli() {
+        let off = ServeArgs::parse(["--model".into(), "a=/x/a".into()]).expect("args");
+        assert_eq!((off.background_models.len(), off.background_share), (0, 10));
+        let profile = saragossa::runtime_flags::Profile::parse(
+            "[serve]\nbackground_models = [\"a\"]\nbackground_share = 30\n",
+        )
+        .expect("profil");
+        let args = ServeArgs::parse_with(
+            &profile,
+            ["--background-model", "b", "--background-model", "a"].map(String::from),
+        )
+        .expect("args");
+        assert_eq!(args.background_models, ["a", "b"]);
+        assert_eq!(args.background_share, 30);
+        let cli = ServeArgs::parse_with(&profile, ["--background-share", "15"].map(String::from))
+            .expect("args");
+        assert_eq!(cli.background_share, 15, "la CLI gagne");
+        assert!(ServeArgs::parse(["--background-share", "5"].map(String::from)).is_err());
+        assert!(
+            saragossa::runtime_flags::Profile::parse("[serve]\nbackground_share = 5\n").is_err()
+        );
     }
 
     #[test]
