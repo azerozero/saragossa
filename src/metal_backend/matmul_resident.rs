@@ -1270,4 +1270,67 @@ impl MetalExecutor {
         post_dispatch_barrier_buffer(encoder, output_buffer);
         Ok(true)
     }
+
+    /// q, k et v u6 gs64 alignés (trois vues non concaténées) en un dispatch,
+    /// lignes écrites bout à bout dans `output_buffer`. Chaque ligne vaut au bit
+    /// près celle de [`Self::encode_qmv_u6_at`]. Renvoie `None` sans rien
+    /// encoder si un poids sort du périmètre, si les trois diffèrent en entrée
+    /// ou si le buffer de sortie est trop court ; sinon le nombre de lignes.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si une dimension déborde `u32`.
+    #[cfg(feature = "tts")]
+    pub(crate) fn encode_qkv3_u6_buffers(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        lhs_buffer: &BufferRef,
+        parts: [&MetalLinearWeightBuffers; 3],
+        output_buffer: &BufferRef,
+        in_dim: usize,
+    ) -> Result<Option<usize>> {
+        let mut binds = Vec::with_capacity(9);
+        let mut rows = [0_usize; 3];
+        let mut shared: Option<[u32; 4]> = None;
+        for (part, rows) in parts.iter().zip(&mut rows) {
+            let Some((bind, dims, out_dim)) = aligned_u6_view(part, in_dim)? else {
+                return Ok(None);
+            };
+            // Mêmes entrée, colonnes empaquetées et groupes : seul dims.x diffère.
+            if shared.is_some_and(|seen| seen[1..] != dims[1..]) {
+                return Ok(None);
+            }
+            shared = Some(dims);
+            binds.extend(bind);
+            *rows = out_dim;
+        }
+        let Some(mut dims) = shared else {
+            return Ok(None);
+        };
+        let total = rows.iter().sum::<usize>();
+        if !f32_buffer_fits(lhs_buffer, in_dim) || !f32_buffer_fits(output_buffer, total) {
+            return Ok(None);
+        }
+        dims[0] = checked_u32(total, "qkv3 u6 lignes")?;
+        let split = [
+            checked_u32(rows[0], "qkv3 u6 fin q")?,
+            checked_u32(rows[0] + rows[1], "qkv3 u6 fin k")?,
+        ];
+        encoder.set_compute_pipeline_state(&self.affine_qkv3_aligned_u6_gs64_f32);
+        encoder.set_buffer(0, Some(lhs_buffer), 0);
+        for (slot, (buffer, offset)) in (1..).zip(binds) {
+            encoder.set_buffer(slot, Some(buffer), offset);
+        }
+        encoder.set_buffer(10, Some(output_buffer), 0);
+        set_u32_bytes(encoder, 11, &dims, "qkv3_u6_dims")?;
+        set_u32_bytes(encoder, 12, &split, "qkv3_u6_split")?;
+        trace_dispatch_path("affine_qkv3_aligned_u6_gs64_f32", 1, total, in_dim);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(1, checked_nsuint(total / 8, "qkv3 u6 groups")?, 1),
+            MTLSize::new(64, 1, 1),
+        );
+        post_dispatch_barrier_buffer(encoder, output_buffer);
+        Ok(Some(total))
+    }
 }
