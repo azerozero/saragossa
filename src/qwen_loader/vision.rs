@@ -1,8 +1,10 @@
-//! Contrat des poids vision Qwen. Aucun payload vision n'est chargé à ce stade.
+//! Contrat des poids vision Qwen et lecture des payloads BF16 pour l'encodeur CPU.
 
 use super::{TensorEntryRef, WeightCatalog};
 use crate::{InferError, ModelConfig, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 
 const PREFIXES: [&str; 3] = ["model.visual.", "vision_tower.", "visual."];
 
@@ -199,6 +201,78 @@ fn validate_supported_headers(
         )));
     }
     Ok(())
+}
+
+/// Lit les tenseurs vision BF16 promus en f32, indexés par nom canonique.
+///
+/// Les headers passent d'abord le contrat strict (forme, dtype, exhaustivité) ;
+/// la convolution MLX `[out,T,H,W,in]` est remise au layout HF `[out,in,T,H,W]`.
+///
+/// # Errors
+/// Refuse un catalogue sans tour vision, un contrat incompatible ou une
+/// lecture de shard en échec.
+pub fn load_f32_weights(
+    config: &ModelConfig,
+    shards: &[PathBuf],
+) -> Result<HashMap<String, Vec<f32>>> {
+    let headers = super::read_shard_headers(shards)?;
+    let entries = super::index_shard_entries(&headers)?;
+    validate_supported_headers(config, &entries)?;
+    let mut weights: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut mlx = false;
+    for (name, entry) in &entries {
+        let Some((prefix, suffix)) = tensor_name(name) else {
+            continue;
+        };
+        mlx = prefix == "vision_tower.";
+        let header = &headers[entry.shard_index];
+        let len = entry.entry.payload_len(suffix)?;
+        let io = |source| InferError::Io {
+            path: header.path.clone(),
+            source,
+        };
+        let mut file = std::fs::File::open(&header.path).map_err(io)?;
+        file.seek(SeekFrom::Start(
+            header.data_start + entry.entry.data_offsets[0] as u64,
+        ))
+        .map_err(io)?;
+        let mut bytes = vec![0_u8; len];
+        file.read_exact(&mut bytes).map_err(io)?;
+        let values: Vec<f32> = bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+            .collect();
+        weights.insert(suffix.to_string(), values);
+    }
+    if weights.is_empty() {
+        return Err(incompatible("aucun tenseur vision dans les shards"));
+    }
+    if mlx {
+        let raw = config
+            .vision_config
+            .as_ref()
+            .ok_or_else(|| incompatible("vision_config absente"))?;
+        let hidden = expected_shapes(raw, true)?["patch_embed.proj.weight"][0];
+        let conv = weights
+            .get_mut("patch_embed.proj.weight")
+            .ok_or_else(|| incompatible("patch_embed absent"))?;
+        *conv = mlx_conv_to_hf(conv, hidden);
+    }
+    Ok(weights)
+}
+
+/// `[out,T,H,W,in]` → `[out,in,T,H,W]` pour le noyau (2,16,16) à 3 canaux.
+fn mlx_conv_to_hf(conv: &[f32], out: usize) -> Vec<f32> {
+    const SPATIAL: usize = 2 * 16 * 16;
+    let mut hf = vec![0.0; conv.len()];
+    for o in 0..out {
+        for s in 0..SPATIAL {
+            for c in 0..3 {
+                hf[(o * 3 + c) * SPATIAL + s] = conv[(o * SPATIAL + s) * 3 + c];
+            }
+        }
+    }
+    hf
 }
 
 #[cfg(test)]

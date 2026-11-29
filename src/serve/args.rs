@@ -1,6 +1,7 @@
 //! Parsing des options de `saragossa serve`.
 
 use std::env;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -349,9 +350,17 @@ impl ServeArgs {
         })
     }
 
-    /// Renvoie l'adresse TCP `host:port` si TCP est activé.
+    /// Renvoie l'adresse TCP `host:port` si TCP est activé (IPv6 entre crochets).
     pub(super) fn tcp_addr(&self) -> Option<String> {
-        self.port.map(|port| format!("{}:{port}", self.host))
+        self.port.map(|port| match self.host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{}:{port}", self.host),
+        })
+    }
+
+    /// L'écoute TCP sort-elle de la machine (hôte non loopback) ?
+    pub(super) fn tcp_exposed(&self) -> bool {
+        self.port.is_some() && !self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     /// Ajoute un modèle choisi après le parsing, notamment par le picker.
@@ -413,7 +422,7 @@ pub(super) fn help_text() -> String {
         }
     }
     format!(
-        "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] \\
+        "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
          {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--idle-unload-secs N] [--engines N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
@@ -456,11 +465,13 @@ pub(super) fn help_text() -> String {
          load holds the weight registry lock, a derived weight may be built twice on the \
          first concurrent call. See docs/perf/serve-multi-moteur.md.\n\
          Default transport: Unix socket {DEFAULT_SOCKET} (0600). \\
-         --port enables TCP on 127.0.0.1 for grob and requires --api-key \\
-         or {API_KEY_ENV}.\n\
+         --port enables TCP on --host (default {DEFAULT_HOST}) and requires \\
+         {API_KEY_ENV} (or --api-key); a non-loopback --host such as 0.0.0.0 is \\
+         plain HTTP: put an HTTPS proxy in front (tailscale serve, Caddy).\n\
          Endpoints: GET /v1/models, POST /v1/chat/completions, \\
          POST /v1/audio/transcriptions, POST /v1/audio/transcriptions/stream, \
-         POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings"
+         POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings, \
+         GET /v1/realtime (WebSocket)"
     )
 }
 
@@ -477,9 +488,11 @@ fn validate_tcp_args(host: &str, port: Option<u16>, api_key: Option<&str>) -> Se
     if port.is_none() {
         return Ok(());
     }
-    if host != DEFAULT_HOST {
+    // NOTE: une IP seulement, pas de nom résolu : l'interface d'écoute reste
+    // explicite. Le bearer est exigé sur toute écoute TCP, loopback ou non.
+    if host.parse::<IpAddr>().is_err() {
         return Err(ServeError::args(format!(
-            "serve TCP bind refusé: --host doit rester {DEFAULT_HOST}"
+            "--host attend une adresse IP (127.0.0.1, 0.0.0.0, ::), reçu {host:?}"
         )));
     }
     if api_key.map(str::is_empty).unwrap_or(true) {
@@ -919,18 +932,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_non_loopback_tcp() {
-        let error = ServeArgs::parse([
-            "--port".to_string(),
-            "8090".to_string(),
-            "--host".to_string(),
-            "0.0.0.0".to_string(),
-            "--api-key".to_string(),
-            "secret".to_string(),
-        ])
-        .expect_err("invariant: bind non loopback refusé");
+    fn parse_accepts_explicit_network_host_with_token_only() {
+        let args = |host: &str, key: Option<&str>| {
+            let mut raw = vec!["--port", "8090", "--host", host];
+            raw.extend(key.map(|key| ["--api-key", key]).into_iter().flatten());
+            ServeArgs::parse(raw.into_iter().map(str::to_string))
+        };
+        let lan = args("0.0.0.0", Some("secret")).expect("invariant: hôte réseau explicite");
+        assert_eq!(lan.tcp_addr().as_deref(), Some("0.0.0.0:8090"));
+        assert!(lan.tcp_exposed());
+        let v6 = args("::", Some("secret")).expect("invariant: IPv6 accepté");
+        assert_eq!(v6.tcp_addr().as_deref(), Some("[::]:8090"));
+        let local = args("127.0.0.1", Some("secret")).expect("invariant: loopback");
+        assert!(!local.tcp_exposed());
 
-        assert!(error.to_string().contains("127.0.0.1"));
+        let error = args("0.0.0.0", None).expect_err("invariant: bearer requis hors loopback");
+        assert!(error.to_string().contains("--port requiert --api-key"));
+        let error = args("box.local", Some("secret")).expect_err("invariant: IP exigée");
+        assert!(error.to_string().contains("adresse IP"));
     }
 
     #[test]

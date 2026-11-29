@@ -5,7 +5,8 @@
 //! thread par connexion lisent les requêtes, refusent un bearer invalide avant
 //! de lire le corps et servent `/health` et `/v1/models` même pendant une
 //! génération. L'inférence reste sérielle sur le thread moteur, le thread
-//! principal qui possède `ServeState` ; un client parti pendant l'attente en
+//! principal qui possède `ServeState`, sauf STT et TTS configurés qui ont
+//! chacun leur voie (thread moteur et file) ; un client parti pendant l'attente en
 //! file n'est détecté qu'à l'écriture de la réponse. Une panique dans un thread de
 //! connexion ne coûte que cette connexion et n'abat plus le process ; une
 //! panique moteur l'abat toujours.
@@ -74,6 +75,8 @@ mod auto_yield;
 #[cfg(feature = "serve")]
 mod cache;
 #[cfg(feature = "serve")]
+mod cancel;
+#[cfg(feature = "serve")]
 mod dispatch;
 #[cfg(feature = "embed")]
 #[cfg(feature = "serve")]
@@ -94,6 +97,8 @@ pub(crate) mod mtp;
 mod priority;
 #[cfg(feature = "serve")]
 mod protocol;
+#[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
+mod realtime;
 #[cfg(all(feature = "serve", unix))]
 mod relay;
 #[cfg(feature = "serve")]
@@ -226,6 +231,12 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         state.preload().map_err(boxed_error)?;
     }
     if let Some(addr) = args.tcp_addr() {
+        if args.tcp_exposed() {
+            eprintln!(
+                "saragossa serve: écoute réseau sur {addr} en HTTP clair (bearer requis) ; \
+                 exposer via un proxy HTTPS (tailscale serve, Caddy)"
+            );
+        }
         let api_key = args
             .api_key
             .as_deref()

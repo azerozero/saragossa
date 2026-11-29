@@ -31,7 +31,10 @@ use metal::{
 use super::dsp::{NB_DF, NB_ERB};
 use super::layers::{Act, Conv, GroupedLinear, Gru};
 use super::network::{Network, SqueezedGru, CH, DF_OUT_CH, EMB, HIDDEN};
-use crate::metal_backend::{commit_and_wait, read_f32_buffer_at, write_f32_buffer};
+use crate::metal_backend::{
+    checked_buffer, commit_and_wait, compile_library, pipeline, read_f32_buffer_at,
+    shared_f32_buffer, write_f32_buffer,
+};
 use crate::{InferError, Result};
 
 /// Pas de réseau par command buffer : borne la mémoire (~100 Mo pour `c0`).
@@ -256,15 +259,6 @@ struct Pipelines {
     gru: ComputePipelineState,
 }
 
-fn upload(device: &Device, data: &[f32]) -> Result<Buffer> {
-    let buffer = device.new_buffer(
-        (data.len().max(1) * 4) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    write_f32_buffer(&buffer, data)?;
-    Ok(buffer)
-}
-
 /// Activation `[lignes][width]` ; `row0` décale toutes les liaisons d'un encodage.
 struct Buf {
     buffer: Buffer,
@@ -328,9 +322,12 @@ fn library() -> Result<(Device, Library)> {
                 "#include <metal_stdlib>\nusing namespace metal;\n{}\n{KERNELS}",
                 super::exact_math::MSL
             );
-            let library = device
-                .new_library_with_source(&source, &crate::metal_backend::compile_options(false))
-                .map_err(|e| format!("noyaux DFN3: {e}"))?;
+            // Le cache garde le message seul : `InferError` n'est pas `Clone`.
+            let library =
+                compile_library(&device, &source, false, "noyaux DFN3").map_err(|e| match e {
+                    InferError::Metal(message) => message,
+                    other => other.to_string(),
+                })?;
             Ok((device, library))
         })
         .clone()
@@ -340,23 +337,16 @@ fn library() -> Result<(Device, Library)> {
 impl<'a> Ctx<'a> {
     fn new(net: &'a Network) -> Result<Self> {
         let (device, library) = library()?;
-        let pipeline = |name: &str| -> Result<ComputePipelineState> {
-            let function = library
-                .get_function(name, None)
-                .map_err(|e| InferError::Metal(format!("{name}: {e}")))?;
-            device
-                .new_compute_pipeline_state_with_function(&function)
-                .map_err(|e| InferError::Metal(format!("{name}: {e}")))
-        };
+        let pso = |name: &str| pipeline(&library, &device, name);
         let p = Pipelines {
-            conv: pipeline("dfn_conv")?,
-            convt: pipeline("dfn_convt")?,
-            pointwise: pipeline("dfn_pointwise")?,
-            linear: pipeline("dfn_linear")?,
-            to_fc: pipeline("dfn_to_fc")?,
-            add: pipeline("dfn_add")?,
-            coefs: pipeline("dfn_coefs")?,
-            gru: pipeline("dfn_gru")?,
+            conv: pso("dfn_conv")?,
+            convt: pso("dfn_convt")?,
+            pointwise: pso("dfn_pointwise")?,
+            linear: pso("dfn_linear")?,
+            to_fc: pso("dfn_to_fc")?,
+            add: pso("dfn_add")?,
+            coefs: pso("dfn_coefs")?,
+            gru: pso("dfn_gru")?,
         };
         if p.gru.max_total_threads_per_threadgroup() < GATES as u64 {
             return Err(InferError::Metal(format!(
@@ -367,17 +357,17 @@ impl<'a> Ctx<'a> {
         let conv = |c: &'a Conv| -> Result<GConv<'a>> {
             Ok(GConv {
                 src: c,
-                weight: upload(&device, &c.weight)?,
+                weight: shared_f32_buffer(&device, &c.weight)?,
                 pointwise: (!c.pointwise.is_empty())
-                    .then(|| upload(&device, &c.pointwise))
+                    .then(|| shared_f32_buffer(&device, &c.pointwise))
                     .transpose()?,
-                scale: upload(&device, &c.scale)?,
-                bias: upload(&device, &c.bias)?,
+                scale: shared_f32_buffer(&device, &c.scale)?,
+                bias: shared_f32_buffer(&device, &c.bias)?,
             })
         };
         let lin = |l: &GroupedLinear| -> Result<GLin> {
             Ok(GLin {
-                weight: upload(&device, &l.weight)?,
+                weight: shared_f32_buffer(&device, &l.weight)?,
                 bias: None,
                 ig: l.ig,
                 hg: l.hg,
@@ -394,14 +384,14 @@ impl<'a> Ctx<'a> {
             }
             Ok(GGru {
                 ih: GLin {
-                    weight: upload(&device, &g.w_ih)?,
-                    bias: Some(upload(&device, &g.b_ih)?),
+                    weight: shared_f32_buffer(&device, &g.w_ih)?,
+                    bias: Some(shared_f32_buffer(&device, &g.b_ih)?),
                     ig: g.w_ih.len() / (3 * n),
                     hg: 3 * n,
                     outs: 3 * n,
                 },
-                w_hh_t: upload(&device, &t)?,
-                b_hh: upload(&device, &g.b_hh)?,
+                w_hh_t: shared_f32_buffer(&device, &t)?,
+                b_hh: shared_f32_buffer(&device, &g.b_hh)?,
             })
         };
         // Forme attendue par l'encodage de `run` : nombre de couches, sortie linéaire.
@@ -440,14 +430,13 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn act(&self, rows: usize, width: usize) -> Buf {
-        Buf {
-            buffer: self.device.new_buffer(
-                (rows * width * 4) as u64,
-                MTLResourceOptions::StorageModeShared,
-            ),
+    fn act(&self, rows: usize, width: usize) -> Result<Buf> {
+        let bytes = u64::try_from(rows * width * 4)
+            .map_err(|_| InferError::Metal("activation DFN3 hors u64".into()))?;
+        Ok(Buf {
+            buffer: checked_buffer(&self.device, bytes, MTLResourceOptions::StorageModeShared)?,
             width,
-        }
+        })
     }
 }
 
@@ -578,25 +567,25 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
     let c = &ctx;
     let rows = CHUNK + PREFIX;
     let a = |w| c.act(rows, w);
-    let (erbx, specx) = (a(NB_ERB), a(2 * NB_DF));
-    let (e0, e1, e2, e3) = (a(CH * 32), a(CH * 16), a(CH * 8), a(CH * 8));
-    let (c0, c1) = (a(CH * NB_DF), a(CH * NB_DF / 2));
-    let tmp = a(CH * NB_DF);
-    let (cemb_in, cemb, emb_in) = (a(CH * NB_DF / 2), a(EMB), a(EMB));
-    let (h_in, h_in2, gi, gi2) = (a(HIDDEN), a(HIDDEN), a(GATES), a(GATES));
-    let (hs, hs2, hs3) = (a(HIDDEN), a(HIDDEN), a(HIDDEN));
-    let (emb, d, skip) = (a(EMB), a(EMB), a(HIDDEN));
+    let (erbx, specx) = (a(NB_ERB)?, a(2 * NB_DF)?);
+    let (e0, e1, e2, e3) = (a(CH * 32)?, a(CH * 16)?, a(CH * 8)?, a(CH * 8)?);
+    let (c0, c1) = (a(CH * NB_DF)?, a(CH * NB_DF / 2)?);
+    let tmp = a(CH * NB_DF)?;
+    let (cemb_in, cemb, emb_in) = (a(CH * NB_DF / 2)?, a(EMB)?, a(EMB)?);
+    let (h_in, h_in2, gi, gi2) = (a(HIDDEN)?, a(HIDDEN)?, a(GATES)?, a(GATES)?);
+    let (hs, hs2, hs3) = (a(HIDDEN)?, a(HIDDEN)?, a(HIDDEN)?);
+    let (emb, d, skip) = (a(EMB)?, a(EMB)?, a(HIDDEN)?);
     let (x8, t8, x16, t16, x32, t32) = (
-        a(CH * 8),
-        a(CH * 8),
-        a(CH * 16),
-        a(CH * 16),
-        a(CH * 32),
-        a(CH * 32),
+        a(CH * 8)?,
+        a(CH * 8)?,
+        a(CH * 16)?,
+        a(CH * 16)?,
+        a(CH * 32)?,
+        a(CH * 32)?,
     );
-    let mask = a(NB_ERB);
-    let (coefs, path) = (a(NB_DF * DF_OUT_CH), a(NB_DF * DF_OUT_CH));
-    let state = || upload(&c.device, &[0.0; HIDDEN]);
+    let mask = a(NB_ERB)?;
+    let (coefs, path) = (a(NB_DF * DF_OUT_CH)?, a(NB_DF * DF_OUT_CH)?);
+    let state = || shared_f32_buffer(&c.device, &[0.0; HIDDEN]);
     let (st_enc, st_e0, st_e1, st_d0, st_d1) = (state()?, state()?, state()?, state()?, state()?);
 
     let mut out_mask = Vec::with_capacity(steps * NB_ERB);
@@ -712,15 +701,15 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
 #[cfg(test)]
 pub(super) fn gru_probe(net: &Network, steps: usize, seqs: usize) -> Result<f64> {
     let ctx = Ctx::new(net)?;
-    let gi = ctx.act(steps, GATES);
+    let gi = ctx.act(steps, GATES)?;
     let pattern: Vec<f32> = (0..steps * GATES)
         .map(|i| ((i * 7919 % 997) as f32 - 498.0) / 997.0)
         .collect();
     write_f32_buffer(&gi.buffer, &pattern)?;
-    let (hs, hs2) = (ctx.act(steps, HIDDEN), ctx.act(steps, HIDDEN));
+    let (hs, hs2) = (ctx.act(steps, HIDDEN)?, ctx.act(steps, HIDDEN)?);
     let (st, st2) = (
-        upload(&ctx.device, &[0.0; HIDDEN])?,
-        upload(&ctx.device, &[0.0; HIDDEN])?,
+        shared_f32_buffer(&ctx.device, &[0.0; HIDDEN])?,
+        shared_f32_buffer(&ctx.device, &[0.0; HIDDEN])?,
     );
     let layer = &ctx.erb.layers[0];
     let second = (seqs > 1).then_some((layer, &gi, &hs2, &st2));

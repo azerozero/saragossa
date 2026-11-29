@@ -2920,6 +2920,14 @@ pub fn serve_batch_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_BATCH", false))
 }
 
+/// Voies STT et TTS dédiées de `saragossa serve` (défaut ON) :
+/// `SARAGOSSA_SERVE_AUDIO_LANES=0` rétablit le moteur sériel historique, une
+/// seule file et un seul `ServeState` pour toutes les modalités.
+pub fn serve_audio_lanes_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_AUDIO_LANES", true))
+}
+
 /// Plafond de flux d'un lot de `saragossa serve`
 /// (`SARAGOSSA_SERVE_MAX_STREAMS`, 8 par défaut, au moins 1). Le gain mesuré
 /// du pas multi-flux dense (×3,2 à 8 flux sur le 27B) plafonne au-delà.
@@ -3967,6 +3975,16 @@ pub(crate) fn tts_cp_fused_enabled() -> bool {
 pub(crate) fn tts_cp_fused_kernels_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CP_FUSED_KERNELS", true))
+}
+
+/// Dispatches fusionnés de la trame TTS, identiques au bit : q, k et v non
+/// concaténés en un seul qmv u6 (trois dispatches → un, talker compris) et
+/// biais de la projection du code predictor dans son qmv. Défaut ON ;
+/// `SARAGOSSA_TTS_MERGED_DISPATCHES=0` rétablit les dispatches séparés.
+#[cfg(feature = "tts")]
+pub(crate) fn tts_merged_dispatches_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_MERGED_DISPATCHES", true))
 }
 
 /// Couches du talker TTS dans la même couche fusionnée à 8 dispatches que le

@@ -19,7 +19,29 @@ pub fn compile_options(allow_fast_math: bool) -> CompileOptions {
     options
 }
 
-pub(super) fn pipeline(
+/// Compile une source MSL autonome (kernels micro, débruitage, codec TTS)
+/// avec les options communes de [`compile_options`].
+///
+/// # Errors
+///
+/// Renvoie une erreur si le compilateur Metal rejette la source.
+pub(crate) fn compile_library(
+    device: &Device,
+    source: &str,
+    allow_fast_math: bool,
+    label: &str,
+) -> Result<Library> {
+    device
+        .new_library_with_source(source, &compile_options(allow_fast_math))
+        .map_err(|message| InferError::Metal(format!("compilation {label}: {message}")))
+}
+
+/// Pipeline compute de la fonction `name` de `library`.
+///
+/// # Errors
+///
+/// Renvoie une erreur si la fonction manque ou si le pipeline est refusé.
+pub(crate) fn pipeline(
     library: &metal::Library,
     device: &Device,
     name: &str,
@@ -427,6 +449,8 @@ impl MetalExecutor {
         )?;
         let affine_qmv_residual_aligned_u6_gs64_f32 =
             pipeline(&library, &device, "affine_qmv_residual_aligned_u6_gs64_f32")?;
+        let affine_qkv3_aligned_u6_gs64_f32 =
+            pipeline(&library, &device, "affine_qkv3_aligned_u6_gs64_f32")?;
         let affine_qmm_batched_u6_gs64_f32 =
             pipeline(&library, &device, "affine_qmm_batched_u6_gs64_f32")?;
         let affine_qmm2_fast_aligned_u4_gs64_f32 =
@@ -970,6 +994,7 @@ impl MetalExecutor {
             affine_qmv_fast_aligned_u6_gs64_f32,
             affine_gate_up_swiglu_aligned_u6_gs64_f32,
             affine_qmv_residual_aligned_u6_gs64_f32,
+            affine_qkv3_aligned_u6_gs64_f32,
             affine_qmm_batched_u6_gs64_f32,
             affine_qmm2_fast_aligned_u4_gs64_f32,
             affine_qmm8_fast_aligned_u4_gs64_f32,

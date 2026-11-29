@@ -7,6 +7,13 @@
 //! sauf les lots opt-in (`SARAGOSSA_SERVE_BATCH=1`, voir [`run_engine`]) qui
 //! décodent ensemble plusieurs requêtes chat streamées greedy, et les moteurs
 //! opt-in (`--engines N`) qui prennent chacun le job suivant de la même file.
+//!
+//! Voies audio : avec `--stt-model`/`--diar-model` ou `--tts-model`, STT
+//! (transcriptions, diarisation) et TTS ont chacune leur thread moteur et leur
+//! file ; une synthèse longue ne retarde ni une transcription ni le chat.
+//! Chaque voie reste sérielle pour sa modalité (FIFO), seule à toucher ses
+//! poids : les caches portés par les poids restent sûrs.
+//! `SARAGOSSA_SERVE_AUDIO_LANES=0` rétablit le moteur sériel unique.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -24,6 +31,7 @@ use saragossa::runtime_flags::{
     serve_queue_depth,
 };
 
+use super::cancel::TurnToken;
 use super::error::{ServeError, ServeResult};
 #[cfg(unix)]
 use super::http::configure_unix_stream;
@@ -58,11 +66,28 @@ impl Front {
 pub(super) trait ServeStream: Read + Write + Send + 'static {
     /// Applique les timeouts de lecture et d'écriture.
     fn configure(&self, read_timeout: Duration) -> ServeResult<()>;
+
+    /// Second descripteur de la même socket, pour le lecteur d'une session
+    /// longue (`/v1/realtime`).
+    fn try_clone_stream(&self) -> io::Result<Self>
+    where
+        Self: Sized;
+
+    /// Ferme la socket dans les deux sens, ce qui réveille un lecteur bloqué.
+    fn shutdown_stream(&self);
 }
 
 impl ServeStream for TcpStream {
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
         configure_tcp_stream(self, read_timeout)
+    }
+
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_stream(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -71,18 +96,44 @@ impl ServeStream for UnixStream {
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
         configure_unix_stream(self, read_timeout)
     }
+
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_stream(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Travail en attente du thread moteur : une requête HTTP avec sa socket, ou
+/// un job interne d'une session longue (WebSocket realtime), sans socket.
+enum Job<S> {
+    Http(HttpJob<S>),
+    Internal(InternalJob),
 }
 
 /// Requête lue, en attente du thread moteur avec la socket de sa réponse. La
 /// réservation d'octets suit le corps jusqu'à la fin du traitement ; la place
 /// d'attente est rendue quand le moteur prend le job.
-struct Job<S> {
+struct HttpJob<S> {
     request: HttpRequest,
     stream: S,
     _bytes: Reservation,
     waiting: Reservation,
     /// Tour d'un morceau STT streamé, émis à la prise dans une file commune.
     turn: Option<SttTicket>,
+}
+
+/// Travail confié au moteur par une session : il reçoit `ServeState` et rend
+/// ses résultats par ses propres canaux.
+pub(super) type EngineWork = Box<dyn FnOnce(&mut ServeState) + Send>;
+
+/// Job interne : ignoré à la prise si son tour est périmé.
+pub(super) struct InternalJob {
+    token: TurnToken,
+    work: EngineWork,
+    waiting: Reservation,
 }
 
 /// Plafonds de la façade d'E/S.
@@ -98,6 +149,7 @@ struct Limits {
 pub(super) struct Dispatcher<S> {
     front: Arc<Front>,
     jobs: SyncSender<Job<S>>,
+    lanes: Lanes<S>,
     connections: Arc<AtomicUsize>,
     inflight_bytes: Arc<AtomicUsize>,
     waiting: Arc<AtomicUsize>,
@@ -135,6 +187,7 @@ impl<S: ServeStream> Dispatcher<S> {
         let connection = Connection {
             front: Arc::clone(&self.front),
             jobs: self.jobs.clone(),
+            lanes: self.lanes.clone(),
             inflight_bytes: Arc::clone(&self.inflight_bytes),
             waiting: Arc::clone(&self.waiting),
             limits: Arc::clone(&self.limits),
@@ -175,9 +228,14 @@ where
     };
     let queue_depth = serve_queue_depth();
     let (jobs, queue) = sync_channel(queue_depth);
+    let (lanes, lane_workers) = spawn_lanes(state, queue_depth)?;
+    if !lane_workers.is_empty() {
+        state.serve_evictions_here();
+    }
     let dispatcher = Dispatcher {
         front: Arc::new(front),
         jobs,
+        lanes,
         connections: Arc::new(AtomicUsize::new(0)),
         inflight_bytes: Arc::new(AtomicUsize::new(0)),
         waiting: Arc::new(AtomicUsize::new(0)),
@@ -225,7 +283,13 @@ where
     } else {
         let queue = Arc::new(SharedJobs::new(queue, state.stt_order()));
         let workers = (1..engines)
-            .map(|engine| spawn_engine(engine, state.engine_seed(engine), Arc::clone(&queue)))
+            .map(|engine| {
+                spawn_engine(
+                    format!("saragossa-serve-engine-{engine}"),
+                    state.engine_seed(engine),
+                    Arc::clone(&queue),
+                )
+            })
             .collect::<ServeResult<Vec<_>>>()?;
         eprintln!("saragossa serve engines={engines} (poids partagés)");
         run_engine(&*queue, state, max_streams);
@@ -234,30 +298,142 @@ where
             let _ = worker.join();
         }
     }
+    // Les voies audio finissent leur file, fermée avec celle du moteur.
+    for worker in lane_workers {
+        let _ = worker.join();
+    }
     acceptor
         .join()
         .map_err(|_| ServeError::io("thread d'accept", io::Error::other("panique")))?
 }
 
-/// Lance le moteur secondaire `engine` sur son thread : son `ServeState` y est
-/// construit (arènes et pools scratch sont par thread), ses poids viennent du
-/// registre commun.
+/// Voie d'un job : moteur principal (LLM, embeddings…) ou voie audio dédiée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lane {
+    Main,
+    Stt,
+    Tts,
+}
+
+impl Lane {
+    fn of(request: &HttpRequest) -> Self {
+        if request.method != "POST" {
+            return Self::Main;
+        }
+        match request.route() {
+            "/v1/audio/transcriptions" | STT_STREAM_ROUTE | "/v1/audio/diarization" => Self::Stt,
+            "/v1/audio/speech" => Self::Tts,
+            _ => Self::Main,
+        }
+    }
+}
+
+/// Files des voies audio ; `None` : la modalité part au moteur principal.
+struct Lanes<S> {
+    stt: Option<SyncSender<Job<S>>>,
+    tts: Option<SyncSender<Job<S>>>,
+}
+
+impl<S> Clone for Lanes<S> {
+    fn clone(&self) -> Self {
+        Self {
+            stt: self.stt.clone(),
+            tts: self.tts.clone(),
+        }
+    }
+}
+
+impl<S> Lanes<S> {
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            stt: None,
+            tts: None,
+        }
+    }
+
+    /// File de `request` : sa voie audio si elle existe, sinon `main`.
+    fn pick<'a>(
+        &'a self,
+        request: &HttpRequest,
+        main: &'a SyncSender<Job<S>>,
+    ) -> &'a SyncSender<Job<S>> {
+        self.pick_lane(Lane::of(request), main)
+    }
+
+    /// File de `lane` si elle existe (kill-switch : aucune), sinon `main`.
+    fn pick_lane<'a>(&'a self, lane: Lane, main: &'a SyncSender<Job<S>>) -> &'a SyncSender<Job<S>> {
+        let lane = match lane {
+            Lane::Stt => self.stt.as_ref(),
+            Lane::Tts => self.tts.as_ref(),
+            Lane::Main => None,
+        };
+        lane.unwrap_or(main)
+    }
+}
+
+/// Lance une voie STT et une voie TTS pour les modalités configurées, chacune
+/// avec sa file bornée et son `ServeState` (scratch Metal distinct).
+fn spawn_lanes<S: ServeStream>(
+    state: &ServeState,
+    queue_depth: usize,
+) -> ServeResult<(Lanes<S>, Vec<thread::JoinHandle<()>>)> {
+    spawn_lanes_with(
+        state,
+        queue_depth,
+        saragossa::runtime_flags::serve_audio_lanes_enabled(),
+    )
+}
+
+/// `enabled = false` (kill-switch) : aucune voie, tout part au moteur principal.
+fn spawn_lanes_with<S: ServeStream>(
+    state: &ServeState,
+    queue_depth: usize,
+    enabled: bool,
+) -> ServeResult<(Lanes<S>, Vec<thread::JoinHandle<()>>)> {
+    let (stt, tts) = state.audio_lanes_with(enabled);
+    let mut lanes = Lanes {
+        stt: None,
+        tts: None,
+    };
+    let mut workers = Vec::new();
+    let mut engine = state.engines();
+    for (wanted, slot, name) in [(stt, &mut lanes.stt, "stt"), (tts, &mut lanes.tts, "tts")] {
+        if !wanted {
+            continue;
+        }
+        let (tx, rx) = sync_channel(queue_depth);
+        workers.push(spawn_engine(
+            format!("saragossa-serve-{name}"),
+            state.lane_seed(engine),
+            rx,
+        )?);
+        *slot = Some(tx);
+        engine += 1;
+        eprintln!("saragossa serve voie {name} dédiée");
+    }
+    Ok((lanes, workers))
+}
+
+/// Lance un moteur secondaire (ou une voie audio) sur son thread : son
+/// `ServeState` y est construit (arènes et pools scratch sont par thread), ses
+/// poids viennent du registre commun.
 fn spawn_engine<S: ServeStream>(
-    engine: usize,
+    name: String,
     seed: super::state::EngineSeed,
-    queue: Arc<SharedJobs<S>>,
+    queue: impl JobQueue<Job<S>> + Send + 'static,
 ) -> ServeResult<thread::JoinHandle<()>> {
     thread::Builder::new()
-        .name(format!("saragossa-serve-engine-{engine}"))
+        .name(name.clone())
         .spawn(move || {
             // Une panique hors `guarded` (boucle, construction) abat le process,
             // comme sur le moteur principal.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut state = seed.build();
-                run_engine(&*queue, &mut state, 1);
+                run_engine(&queue, &mut state, 1);
             }));
             if outcome.is_err() {
-                eprintln!("saragossa serve panique du moteur {engine} hors requête, arrêt");
+                eprintln!("saragossa serve panique de {name} hors requête, arrêt");
                 std::process::exit(101);
             }
         })
@@ -269,6 +445,16 @@ fn spawn_engine<S: ServeStream>(
 trait JobQueue<J> {
     fn recv_timeout(&self, timeout: Duration) -> Result<J, RecvTimeoutError>;
     fn try_recv(&self) -> Option<J>;
+}
+
+impl<J, Q: JobQueue<J>> JobQueue<J> for Arc<Q> {
+    fn recv_timeout(&self, timeout: Duration) -> Result<J, RecvTimeoutError> {
+        Q::recv_timeout(self, timeout)
+    }
+
+    fn try_recv(&self) -> Option<J> {
+        Q::try_recv(self)
+    }
 }
 
 impl<J> JobQueue<J> for Receiver<J> {
@@ -306,8 +492,10 @@ impl<S> SharedJobs<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut job = recv(&rx)?;
-        if job.request.method == "POST" && job.request.route() == STT_STREAM_ROUTE {
-            job.turn = Some(self.stt_order.issue());
+        if let Job::Http(http) = &mut job {
+            if http.request.method == "POST" && http.request.route() == STT_STREAM_ROUTE {
+                http.turn = Some(self.stt_order.issue());
+            }
         }
         Some(job)
     }
@@ -364,9 +552,13 @@ struct Queued<S> {
 
 impl<S> Queued<S> {
     fn new(job: Job<S>, batching: Option<usize>, state: &ServeState) -> Self {
-        let model = batching
-            .and_then(|cap| batch_chat(&job.request, cap, |model| state.model_routes_mtp(model)))
-            .map(|chat| chat.model().to_string());
+        let model = match &job {
+            Job::Http(http) => batching.and_then(|cap| {
+                batch_chat(&http.request, cap, |model| state.model_routes_mtp(model))
+            }),
+            Job::Internal(_) => None,
+        }
+        .map(|chat| chat.model().to_string());
         Self { job, model }
     }
 
@@ -461,6 +653,7 @@ fn next_job<T>(queue: &impl JobQueue<T>, state: &mut ServeState) -> Option<T> {
             Ok(job) => return Some(job),
             Err(RecvTimeoutError::Timeout) => {
                 apply_pending_models(state);
+                state.serve_evictions();
                 let secs = super::reload::idle_unload_secs();
                 if !unloaded && idle_expired(idle_since, Instant::now(), secs) {
                     // Un job arrivé depuis le timeout passe avant tout déchargement.
@@ -519,20 +712,24 @@ fn take_batch<T>(
 
 /// Exécute un lot de jobs éligibles du même modèle.
 fn run_batch<S: ServeStream>(batch: Vec<Queued<S>>, state: &mut ServeState) {
-    let mut jobs: Vec<(S, HttpRequest, Reservation)> = batch
-        .into_iter()
-        .map(|queued| {
-            let Job {
+    // NOTE: un job interne n'a pas de modèle de lot ; s'il arrivait ici, il
+    // passe seul avant le lot.
+    let mut jobs: Vec<(S, HttpRequest, Reservation)> = Vec::with_capacity(batch.len());
+    for queued in batch {
+        match queued.job {
+            Job::Http(HttpJob {
                 request,
                 stream,
                 _bytes,
                 waiting,
                 turn,
-            } = queued.job;
-            drop((waiting, turn));
-            (stream, request, _bytes)
-        })
-        .collect();
+            }) => {
+                drop((waiting, turn));
+                jobs.push((stream, request, _bytes));
+            }
+            Job::Internal(job) => run_internal(job, state),
+        }
+    }
     let mut tracked: Vec<(Sent<'_, S>, &HttpRequest)> = jobs
         .iter_mut()
         .map(|(stream, request, _)| (Sent::new(stream), &*request))
@@ -617,7 +814,11 @@ fn guarded(state: &mut ServeState, work: impl FnOnce(&mut ServeState)) -> bool {
 /// l'écoute), toutes deux vues comme EOF. En streaming, les premières
 /// écritures SSE échouent vite (EPIPE) et coupent la génération.
 fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
-    let Job {
+    let job = match job {
+        Job::Http(job) => job,
+        Job::Internal(job) => return run_internal(job, state),
+    };
+    let HttpJob {
         request,
         mut stream,
         _bytes,
@@ -625,6 +826,7 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
         turn,
     } = job;
     drop(waiting);
+    let _busy = state.lane_busy();
     state.set_stt_turn(turn);
     // Classe tenue jusqu'à la fin du job, panique contenue comprise.
     let _class = super::priority::hold(&request);
@@ -641,10 +843,27 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     }
 }
 
+/// Exécute un job interne, sauf si son tour est périmé à la prise. Une
+/// panique est contenue comme pour une requête ; le job rend lui-même son
+/// échec à sa session (garde au drop).
+fn run_internal(job: InternalJob, state: &mut ServeState) {
+    let InternalJob {
+        token,
+        work,
+        waiting,
+    } = job;
+    drop(waiting);
+    if token.is_stale() {
+        return;
+    }
+    let _ = guarded(state, work);
+}
+
 /// Contexte d'un thread de connexion.
 struct Connection<S> {
     front: Arc<Front>,
     jobs: SyncSender<Job<S>>,
+    lanes: Lanes<S>,
     inflight_bytes: Arc<AtomicUsize>,
     waiting: Arc<AtomicUsize>,
     limits: Arc<Limits>,
@@ -662,6 +881,13 @@ impl<S: ServeStream> Connection<S> {
         };
         if let Some(result) = route_front(&mut stream, &self.front, &request) {
             return reply_on_error(&mut stream, result);
+        }
+        #[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
+        if request.route() == "/v1/realtime" {
+            let models = super::reload::model_ids(&self.front.model_ids);
+            return super::realtime::handle(stream, &mut request, &models, &|token, lane, work| {
+                self.submit(token, lane, work)
+            });
         }
         #[cfg(feature = "ws")]
         if request.route() == "/v1/audio/enhance/ws" {
@@ -703,28 +929,43 @@ impl<S: ServeStream> Connection<S> {
                 "file d'inférence pleine, réessayer",
             );
         };
-        let job = Job {
+        let job = HttpJob {
             request,
             stream,
             _bytes: bytes,
             waiting,
             turn: None,
         };
-        match self.jobs.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(mut job)) => send_route_error(
-                &mut job.stream,
-                &job.request,
-                503,
-                "file d'inférence pleine, réessayer",
-            ),
-            Err(TrySendError::Disconnected(mut job)) => send_route_error(
-                &mut job.stream,
-                &job.request,
-                503,
-                "moteur d'inférence arrêté",
-            ),
+        let lane = self.lanes.pick(&job.request, &self.jobs);
+        let (mut job, message) = match lane.try_send(Job::Http(job)) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(job)) => (job, "file d'inférence pleine, réessayer"),
+            Err(TrySendError::Disconnected(job)) => (job, "moteur d'inférence arrêté"),
+        };
+        match &mut job {
+            Job::Http(job) => send_route_error(&mut job.stream, &job.request, 503, message),
+            Job::Internal(_) => Ok(()),
         }
+    }
+
+    /// Met en file un job interne, compté dans `SARAGOSSA_SERVE_QUEUE`.
+    #[cfg_attr(
+        not(all(feature = "ws", feature = "stt", feature = "tts")),
+        allow(dead_code)
+    )]
+    fn submit(&self, token: TurnToken, lane: Lane, work: EngineWork) -> bool {
+        let Some(waiting) = Reservation::acquire(&self.waiting, 1, self.limits.queue_depth) else {
+            return false;
+        };
+        let job = InternalJob {
+            token,
+            work,
+            waiting,
+        };
+        self.lanes
+            .pick_lane(lane, &self.jobs)
+            .try_send(Job::Internal(job))
+            .is_ok()
     }
 }
 
@@ -787,6 +1028,14 @@ mod tests {
     const CHAT: &[u8] = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
     const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\n\r\n";
 
+    /// Route d'un job HTTP (vide pour un job interne).
+    fn http_route<S>(job: Job<S>) -> String {
+        match job {
+            Job::Http(job) => job.request.route().to_string(),
+            Job::Internal(_) => String::new(),
+        }
+    }
+
     /// Boucle locale synthétique : mêmes scénarios TCP sur chaque plateforme.
     fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("invariant: listener TCP local");
@@ -827,6 +1076,7 @@ mod tests {
                 vec!["alpha".to_string()],
             )),
             jobs,
+            lanes: Lanes::none(),
             connections: Arc::new(AtomicUsize::new(0)),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             waiting: Arc::new(AtomicUsize::new(0)),
@@ -873,6 +1123,105 @@ mod tests {
             .read_to_string(&mut response)
             .expect("invariant: réponse lisible avant le timeout");
         response
+    }
+
+    /// Une voie TTS occupée (file jamais vidée) ne retient ni le chat ni la
+    /// transcription : chaque job part dans la file de sa modalité.
+    #[test]
+    fn audio_lanes_route_each_modality_to_its_own_queue() {
+        let (mut dispatcher, main) = dispatcher(8, 4);
+        let (stt_tx, stt) = sync_channel(4);
+        let (tts_tx, tts) = sync_channel(4);
+        dispatcher.lanes = Lanes {
+            stt: Some(stt_tx),
+            tts: Some(tts_tx),
+        };
+        let post = |route: &str| format!("POST {route} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}");
+        let wait = Duration::from_secs(5);
+        let _speech = connect(&dispatcher, post("/v1/audio/speech").as_bytes());
+        assert_eq!(
+            tts.recv_timeout(wait).map(http_route).ok().as_deref(),
+            Some("/v1/audio/speech")
+        );
+        let _chat = connect(&dispatcher, CHAT);
+        assert!(main.recv_timeout(wait).is_ok());
+        for route in [
+            "/v1/audio/transcriptions",
+            "/v1/audio/transcriptions/stream",
+            "/v1/audio/diarization",
+        ] {
+            let _client = connect(&dispatcher, post(route).as_bytes());
+            assert_eq!(
+                stt.recv_timeout(wait).map(http_route).ok().as_deref(),
+                Some(route)
+            );
+        }
+        // Sans voie, la modalité retombe sur le moteur principal.
+        dispatcher.lanes.tts = None;
+        let _fallback = connect(&dispatcher, post("/v1/audio/speech").as_bytes());
+        assert!(main.recv_timeout(wait).is_ok());
+        assert!(tts.try_recv().is_err() && stt.try_recv().is_err());
+    }
+
+    /// Un job de voie en cours suspend la purge d'inactivité du moteur
+    /// principal ; la fin du job (ou sa panique) la rend.
+    #[test]
+    fn open_lane_job_blocks_main_idle_purge() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        let main = ServeState::new(&args);
+        assert!(main.lane_busy().is_none() && main.lanes_idle());
+        let lane = main.lane_seed(1).build();
+        let busy = lane.lane_busy();
+        assert!(busy.is_some() && !main.lanes_idle());
+        drop(busy);
+        assert!(main.lanes_idle());
+    }
+
+    #[test]
+    fn audio_lanes_kill_switch_restores_the_serial_engine() {
+        #[cfg(all(feature = "stt", feature = "tts"))]
+        {
+            let args = ServeArgs::parse(
+                [
+                    "--stt-model",
+                    "/nonexistent/w",
+                    "--tts-model",
+                    "/nonexistent/t",
+                ]
+                .map(String::from),
+            )
+            .expect("invariant: args valides");
+            let state = ServeState::new(&args);
+            assert_eq!(state.audio_lanes_with(false), (false, false));
+            let (lanes, workers) = spawn_lanes_with::<TcpStream>(&state, 1, false)
+                .expect("invariant: aucune voie à lancer");
+            assert!(lanes.stt.is_none() && lanes.tts.is_none() && workers.is_empty());
+        }
+    }
+
+    #[test]
+    fn audio_lanes_follow_configured_modalities() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        assert_eq!(
+            ServeState::new(&args).audio_lanes_with(true),
+            (false, false)
+        );
+        #[cfg(all(feature = "stt", feature = "tts"))]
+        {
+            let args = ServeArgs::parse(
+                [
+                    "--stt-model",
+                    "/nonexistent/w",
+                    "--tts-model",
+                    "/nonexistent/t",
+                ]
+                .map(String::from),
+            )
+            .expect("invariant: args valides");
+            assert_eq!(ServeState::new(&args).audio_lanes_with(true), (true, true));
+        }
     }
 
     #[cfg(feature = "denoise")]
@@ -1036,13 +1385,13 @@ mod tests {
             .expect("invariant: requête lisible")
             .expect("invariant: requête présente");
             let counter = Arc::new(AtomicUsize::new(0));
-            tx.send(Job {
+            tx.send(Job::Http(HttpJob {
                 request,
                 stream: server,
                 _bytes: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
                 waiting: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
                 turn: None,
-            })
+            }))
             .expect("invariant: file ouverte");
             clients.push(client);
         }
@@ -1089,21 +1438,25 @@ mod tests {
             .expect("invariant: requête lisible")
             .expect("invariant: requête présente");
             let counter = Arc::new(AtomicUsize::new(0));
-            tx.send(Job {
+            tx.send(Job::Http(HttpJob {
                 request,
                 stream: server,
                 _bytes: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
                 waiting: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
                 turn: None,
-            })
+            }))
             .expect("invariant: file ouverte");
             clients.push(client);
         }
         drop(tx);
         let queue = Arc::new(SharedJobs::new(rx, state.stt_order()));
         for engine in 1..state.engines() {
-            spawn_engine(engine, state.engine_seed(engine), Arc::clone(&queue))
-                .expect("invariant: thread moteur lancé");
+            spawn_engine(
+                format!("engine-{engine}"),
+                state.engine_seed(engine),
+                Arc::clone(&queue),
+            )
+            .expect("invariant: thread moteur lancé");
         }
         run_engine(&*queue, &mut state, 1);
 
@@ -1124,9 +1477,9 @@ mod tests {
 
         assert!(health.starts_with("HTTP/1.1 200 OK"));
         assert!(health.contains(r#""status":"ok""#));
-        let job = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("invariant: chat en file moteur");
+        let Ok(Job::Http(job)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("invariant: chat en file moteur");
+        };
         assert_eq!(job.request.route(), "/v1/chat/completions");
     }
 
@@ -1275,9 +1628,9 @@ mod tests {
     fn bearer_authorized_request_reaches_engine() {
         let (dispatcher, rx) = dispatcher_with(Some("secret"), 4, usize::MAX, 1);
         let client = connect(&dispatcher, b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: 2\r\n\r\n{}");
-        let mut job = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("invariant: requête authentifiée en file");
+        let Ok(Job::Http(mut job)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("invariant: requête authentifiée en file");
+        };
         assert_eq!(job.request.route(), "/v1/chat/completions");
         send_error(&mut job.stream, 503, "moteur synthétique occupé")
             .expect("invariant: réponse synthétique");
@@ -1293,6 +1646,7 @@ mod tests {
         let dispatcher = Dispatcher {
             front: template.front,
             jobs,
+            lanes: Lanes::none(),
             connections: template.connections,
             inflight_bytes: template.inflight_bytes,
             waiting: template.waiting,
@@ -1324,6 +1678,49 @@ mod tests {
         assert_eq!(dispatcher.inflight_bytes.load(Ordering::Acquire), 2);
         drop(rx.recv().expect("invariant: premier job en file"));
         assert_eq!(dispatcher.inflight_bytes.load(Ordering::Acquire), 0);
+    }
+
+    /// Un job interne passe par la file commune ; périmé à la prise, il est
+    /// ignoré ; la file pleine refuse sans bloquer ; la place d'attente est rendue.
+    #[test]
+    fn internal_jobs_skip_stale_turns_and_respect_the_queue() {
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let mut state = ServeState::new(&args);
+        let (dispatcher, rx) = dispatcher(4, 2);
+        // Voie TTS seule : un job TTS y va, un job STT retombe sur le moteur.
+        let (tts, tts_rx) = sync_channel(2);
+        let connection = Connection {
+            front: Arc::clone(&dispatcher.front),
+            jobs: dispatcher.jobs.clone(),
+            inflight_bytes: Arc::clone(&dispatcher.inflight_bytes),
+            waiting: Arc::clone(&dispatcher.waiting),
+            limits: Arc::clone(&dispatcher.limits),
+            lanes: Lanes {
+                stt: None,
+                tts: Some(tts),
+            },
+        };
+        let turns = super::super::cancel::Turns::default();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let work = |tag: usize| -> EngineWork {
+            let ran = Arc::clone(&ran);
+            Box::new(move |_state: &mut ServeState| {
+                ran.fetch_add(tag, Ordering::AcqRel);
+            })
+        };
+        assert!(connection.submit(turns.token(), Lane::Tts, work(1000)));
+        drop(tts_rx.try_recv().expect("invariant: job TTS sur sa voie"));
+        assert!(connection.submit(turns.token(), Lane::Stt, work(1)));
+        turns.cancel();
+        assert!(connection.submit(turns.token(), Lane::Main, work(10)));
+        assert!(
+            !connection.submit(turns.token(), Lane::Main, work(100)),
+            "file pleine"
+        );
+        run_job(rx.recv().expect("invariant: job périmé"), &mut state);
+        run_job(rx.recv().expect("invariant: job courant"), &mut state);
+        assert_eq!(ran.load(Ordering::Acquire), 10);
+        assert_eq!(dispatcher.waiting.load(Ordering::Acquire), 0);
     }
 
     #[test]
