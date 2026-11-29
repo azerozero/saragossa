@@ -85,7 +85,18 @@ pub(super) struct ChatCompletionRequest {
     /// seulement.
     #[serde(default)]
     pub(super) repetition_penalty: Option<f32>,
+    /// Log-probabilités des tokens générés (OpenAI) : celles du modèle,
+    /// avant température, top-k, top-p ou grammaire.
+    #[serde(default)]
+    pub(super) logprobs: Option<bool>,
+    /// Alternatives rendues par token, de 0 à [`MAX_TOP_LOGPROBS`] ; exige
+    /// `logprobs: true` comme OpenAI.
+    #[serde(default)]
+    pub(super) top_logprobs: Option<usize>,
 }
+
+/// Plafond OpenAI de `top_logprobs`.
+pub(super) const MAX_TOP_LOGPROBS: usize = 20;
 
 /// Outil déclaré par la requête, lu une seule fois.
 #[derive(Clone, Debug)]
@@ -212,6 +223,20 @@ impl ChatCompletionRequest {
             });
         }
         let max_tokens = self.max_tokens_capped(max_tokens_cap)?;
+        if let Some(top) = self.top_logprobs {
+            if top > MAX_TOP_LOGPROBS {
+                return Err(ServeError::InvalidParameter {
+                    param: "top_logprobs",
+                    message: "entier attendu entre 0 et 20",
+                });
+            }
+            if self.logprobs != Some(true) {
+                return Err(ServeError::InvalidParameter {
+                    param: "top_logprobs",
+                    message: "exige logprobs: true",
+                });
+            }
+        }
         self.response_format_mode()?;
         if self.enable_thinking()? == Some(true) {
             return Err(ServeError::Http(
@@ -380,9 +405,15 @@ impl ChatCompletionRequest {
     /// son erreur sans charger de modèle), greedy, texte libre, budget non nul
     /// et outils acceptés. Le streaming se vérifie à part, le champ
     /// `stream` n'étant pas porté par la conversion Anthropic.
+    /// Nombre d'alternatives demandées par token, `None` sans `logprobs`.
+    pub(super) fn logprobs_top(&self) -> Option<usize> {
+        (self.logprobs == Some(true)).then(|| self.top_logprobs.unwrap_or(0))
+    }
+
     pub(super) fn batchable(&self, max_tokens_cap: usize) -> bool {
         self.validate(max_tokens_cap)
             .is_ok_and(|max_tokens| max_tokens > 0)
+            && self.logprobs_top().is_none()
             && self.temperature.unwrap_or(0.0) <= f32::EPSILON
             && matches!(self.response_format_mode(), Ok(ResponseFormatMode::Text))
             && self.active_tools().is_ok()
@@ -723,11 +754,53 @@ impl ChatCompletionResponse {
                 index: 0,
                 message: Some(message),
                 delta: None,
+                logprobs: None,
                 finish_reason: Some(finish_reason.to_string()),
             }],
             usage,
         }
     }
+
+    /// Ajoute `choices[0].logprobs` quand la requête les demandait.
+    pub(super) fn with_logprobs(mut self, logprobs: Option<Vec<LogprobEntry>>) -> Self {
+        if let (Some(content), Some(choice)) = (logprobs, self.choices.first_mut()) {
+            choice.logprobs = Some(ChoiceLogprobs {
+                content,
+                refusal: None,
+            });
+        }
+        self
+    }
+}
+
+/// Entrée `logprobs.content[]` d'OpenAI (chat et Responses).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct LogprobEntry {
+    /// Texte du token ; octets hors UTF-8 échappés en `\\xNN`.
+    pub(crate) token: String,
+    /// Log-probabilité du token sous le modèle.
+    pub(crate) logprob: f32,
+    /// Octets UTF-8 bruts du token.
+    pub(crate) bytes: Vec<u8>,
+    /// Alternatives les plus probables, triées.
+    pub(crate) top_logprobs: Vec<TopLogprob>,
+}
+
+/// Alternative `top_logprobs[]` d'OpenAI.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct TopLogprob {
+    /// Texte du token.
+    pub(crate) token: String,
+    /// Log-probabilité du token sous le modèle.
+    pub(crate) logprob: f32,
+    /// Octets UTF-8 bruts du token.
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChoiceLogprobs {
+    content: Vec<LogprobEntry>,
+    refusal: Option<Vec<LogprobEntry>>,
 }
 
 /// Message assistant d'une réponse non-streaming.
@@ -794,6 +867,8 @@ struct ChatChoice {
     message: Option<AssistantMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delta: Option<DeltaMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<ChoiceLogprobs>,
     finish_reason: Option<String>,
 }
 
@@ -855,6 +930,18 @@ impl ChatCompletionChunk {
         }
     }
 
+    /// Porte les logprobs des tokens de ce delta (`choices[0].logprobs`) ;
+    /// sans entrée, le chunk reste inchangé.
+    pub(super) fn with_logprobs(mut self, content: Vec<LogprobEntry>) -> Self {
+        if let Some(choice) = self.choices.first_mut().filter(|_| !content.is_empty()) {
+            choice.logprobs = Some(ChoiceLogprobs {
+                content,
+                refusal: None,
+            });
+        }
+        self
+    }
+
     /// Construit le chunk de rôle initial.
     pub(super) fn role(model: &str) -> Self {
         Self::chunk(
@@ -914,6 +1001,7 @@ impl ChatCompletionChunk {
                 index: 0,
                 message: None,
                 delta: Some(DeltaMessage::default()),
+                logprobs: None,
                 finish_reason: Some(finish_reason.to_string()),
             }],
             usage: None,
@@ -930,6 +1018,7 @@ impl ChatCompletionChunk {
                 index: 0,
                 message: None,
                 delta: Some(delta),
+                logprobs: None,
                 finish_reason,
             }],
             usage: None,
@@ -987,7 +1076,7 @@ pub(super) fn created_now() -> u64 {
     }
 }
 
-fn response_id(prefix: &str) -> String {
+pub(super) fn response_id(prefix: &str) -> String {
     static EPOCH: OnceLock<u128> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // Une seule lecture d'horloge pour le préfixe du processus ; le compteur
@@ -1089,6 +1178,86 @@ mod tests {
             assert!(!err.contains("SECRET") && !err.contains('\n'));
             assert!(err.len() < 200 && err.contains("string"));
         }
+    }
+
+    #[test]
+    fn logprobs_bounds_and_wire_shape() {
+        let parse = |body: serde_json::Value| -> ChatCompletionRequest {
+            serde_json::from_value(body).expect("invariant: requête test")
+        };
+        let base = serde_json::json!({"model":"m","messages":[]});
+        let with = |fields: serde_json::Value| {
+            let mut body = base.clone();
+            for (key, value) in fields.as_object().expect("objet") {
+                body[key] = value.clone();
+            }
+            parse(body)
+        };
+        assert_eq!(with(serde_json::json!({})).logprobs_top(), None);
+        let ok = with(serde_json::json!({"logprobs":true,"top_logprobs":20}));
+        assert!(ok.validate(1024).is_ok());
+        assert_eq!(ok.logprobs_top(), Some(20));
+        assert!(!ok.batchable(1024), "logprobs hors lot");
+        assert_eq!(
+            with(serde_json::json!({"logprobs":true})).logprobs_top(),
+            Some(0)
+        );
+        for bad in [
+            serde_json::json!({"logprobs":true,"top_logprobs":21}),
+            serde_json::json!({"top_logprobs":2}),
+            serde_json::json!({"logprobs":false,"top_logprobs":2}),
+        ] {
+            let error = with(bad).validate(1024).expect_err("invariant: refus");
+            assert!(matches!(
+                error,
+                ServeError::InvalidParameter {
+                    param: "top_logprobs",
+                    ..
+                }
+            ));
+        }
+        assert!(
+            serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+                "model":"m","messages":[],"logprobs":true,"top_logprobs":-1
+            }))
+            .is_err()
+        );
+        let entry = LogprobEntry {
+            token: "a".into(),
+            logprob: -1.0,
+            bytes: vec![97],
+            top_logprobs: vec![TopLogprob {
+                token: "a".into(),
+                logprob: -1.0,
+                bytes: vec![97],
+            }],
+        };
+        let response = serde_json::to_value(
+            ChatCompletionResponse::new(
+                "m",
+                AssistantMessage::text("a".into()),
+                "stop",
+                Usage::new(1, 1),
+            )
+            .with_logprobs(Some(vec![entry])),
+        )
+        .expect("invariant: JSON");
+        assert_eq!(
+            response["choices"][0]["logprobs"],
+            serde_json::json!({"content":[{"token":"a","logprob":-1.0,"bytes":[97],
+                "top_logprobs":[{"token":"a","logprob":-1.0,"bytes":[97]}]}],"refusal":null})
+        );
+        let plain = serde_json::to_value(ChatCompletionResponse::new(
+            "m",
+            AssistantMessage::text("a".into()),
+            "stop",
+            Usage::new(1, 1),
+        ))
+        .expect("invariant: JSON");
+        assert!(
+            plain["choices"][0].get("logprobs").is_none(),
+            "sortie inchangée"
+        );
     }
 
     #[test]

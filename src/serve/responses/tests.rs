@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::serve::protocol::Usage;
+use crate::serve::protocol::{LogprobEntry, Usage};
 use crate::serve::streaming::{StreamTerminalError, StreamingCompletionStart};
 
 fn request(extra: Value) -> Request {
@@ -15,6 +15,7 @@ fn request(extra: Value) -> Request {
 
 fn completion(reason: &'static str) -> ServedCompletion {
     ServedCompletion {
+        logprobs: None,
         model: "fixture".into(),
         content: "Bonjour 🌍".into(),
         finish_reason: reason,
@@ -131,7 +132,9 @@ fn rejects_unsupported_and_invalid_options_before_loading() {
         json!({"previous_response_id":"r"}),
         json!({"store":true}),
         json!({"background":false}),
-        json!({"include":[]}),
+        json!({"include":["file_search_call.results"]}),
+        json!({"include":"message.output_text.logprobs"}),
+        json!({"top_logprobs":21}),
         json!({"tools":[{"type":"web_search"}]}),
         json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"x"}]}]}),
         json!({"tool_choice":"required"}),
@@ -206,6 +209,56 @@ fn text_sse_order_identity_unicode_and_usage() {
     assert_eq!(events[7]["text"], "Bonjour 🌍");
     assert_eq!(events[10]["response"]["output"][0], events[9]["item"]);
     assert_eq!(events[10]["response"]["usage"]["output_tokens"], 3);
+}
+
+#[test]
+fn logprobs_from_include_or_top_logprobs_reach_events_and_parts() {
+    assert_eq!(request(json!({})).chat.logprobs_top(), None);
+    assert_eq!(request(json!({"include":[]})).chat.logprobs_top(), None);
+    assert_eq!(
+        request(json!({"include":["message.output_text.logprobs"]}))
+            .chat
+            .logprobs_top(),
+        Some(0)
+    );
+    assert_eq!(
+        request(json!({"top_logprobs":3})).chat.logprobs_top(),
+        Some(3)
+    );
+    let entry = |token: &str| LogprobEntry {
+        token: token.into(),
+        logprob: -0.25,
+        bytes: token.as_bytes().to_vec(),
+        top_logprobs: Vec::new(),
+    };
+    let (bon, jour) = (entry("Bon"), entry("jour"));
+    let mut bytes = Vec::new();
+    let mut sink = ResponsesSse::new(&mut bytes, Response::new(&request(json!({}))), None);
+    sink.event(CompletionStreamEvent::Start(&start()))
+        .expect("invariant: start");
+    sink.event(CompletionStreamEvent::Logprob(&bon))
+        .expect("invariant: logprob");
+    sink.event(CompletionStreamEvent::Delta("Bon"))
+        .expect("invariant: delta");
+    sink.event(CompletionStreamEvent::Logprob(&jour))
+        .expect("invariant: logprob retenu");
+    sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+    let events = events(bytes);
+    let delta = events
+        .iter()
+        .find(|v| v["type"] == "response.output_text.delta")
+        .expect("invariant: delta");
+    assert_eq!(delta["logprobs"][0]["token"], "Bon");
+    let done = events
+        .iter()
+        .find(|v| v["type"] == "response.output_text.done")
+        .expect("invariant: done");
+    assert_eq!(done["logprobs"].as_array().map(Vec::len), Some(2));
+    let last = events.last().expect("invariant: completed");
+    assert_eq!(
+        last["response"]["output"][0]["content"][0]["logprobs"][1]["token"],
+        "jour"
+    );
 }
 
 #[test]

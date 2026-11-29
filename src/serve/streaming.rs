@@ -55,6 +55,10 @@ pub(crate) enum CompletionStreamEvent<'a> {
     Delta(&'a str),
     /// Signale une erreur terminale après démarrage du flux.
     TerminalError(&'a StreamTerminalError<'a>),
+    /// Porte la log-probabilité du token suivant, émise avant son texte
+    /// (requêtes `logprobs` seulement).
+    #[cfg(feature = "serve")]
+    Logprob(&'a super::protocol::LogprobEntry),
 }
 
 /// Erreur terminale sérialisable par chaque dialecte SSE.

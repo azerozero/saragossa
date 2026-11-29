@@ -58,6 +58,8 @@ pub(super) struct ServeArgs {
     pub(super) idle_unload_secs: u64,
     /// Cédage automatique du GPU quand l'utilisateur se sert du Mac (`None` : off).
     pub(super) auto_yield: Option<super::auto_yield::AutoYield>,
+    /// Mode silencieux (`--power`, `serve.power`).
+    pub(super) power: crate::power_mode::PowerConfig,
     /// Cache persistant opt-in.
     pub(super) prefix_ssd: saragossa::runtime_flags::ServePrefixSsdOptions,
     /// Moteurs d'inférence parallèles partageant les poids (1 : moteur sériel).
@@ -162,6 +164,22 @@ impl ServeArgs {
             "SARAGOSSA_SERVE_AUTO_YIELD",
             profile.serve.auto_yield.unwrap_or(false),
         );
+        // invariant: `Profile::validate` n'admet que des modes et seuils valides.
+        let mut power = crate::power_mode::PowerConfig {
+            mode: match profile.serve.power.as_deref() {
+                Some("quiet") => crate::power_mode::Power::Quiet,
+                Some("auto") => crate::power_mode::Power::Auto,
+                _ => crate::power_mode::Power::Default,
+            },
+            temp_c: profile
+                .serve
+                .power_temp_c
+                .unwrap_or(crate::power_mode::DEFAULT_TEMP_C),
+            watts: profile
+                .serve
+                .power_watts
+                .unwrap_or(crate::power_mode::DEFAULT_WATTS),
+        };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
         // invariant: `Profile::validate` borne `serve.engines` à 1..=16.
         // Validé après la CLI : `--engines` l'emporte sur un environnement invalide.
@@ -276,6 +294,21 @@ impl ServeArgs {
                         .map_err(|_| ServeError::args("--idle-unload-secs attend un entier"))?;
                 }
                 "--auto-yield" => auto_yield = true,
+                "--power" => {
+                    let value = next_value(&mut iter, "--power")?;
+                    crate::power_mode::apply_flag(&mut power, "--power", &value)
+                        .map_err(ServeError::args)?;
+                }
+                "--power-temp-c" => {
+                    let value = next_value(&mut iter, "--power-temp-c")?;
+                    crate::power_mode::apply_flag(&mut power, "--power-temp-c", &value)
+                        .map_err(ServeError::args)?;
+                }
+                "--power-watts" => {
+                    let value = next_value(&mut iter, "--power-watts")?;
+                    crate::power_mode::apply_flag(&mut power, "--power-watts", &value)
+                        .map_err(ServeError::args)?;
+                }
                 "--background-model" => {
                     let id = next_value(&mut iter, "--background-model")?;
                     if !background_models.contains(&id) {
@@ -343,6 +376,7 @@ impl ServeArgs {
                     profile.serve.auto_yield_dynamic.unwrap_or(true),
                 ),
             }),
+            power,
             prefix_ssd,
             engines,
             background_models,
@@ -425,7 +459,7 @@ pub(super) fn help_text() -> String {
         "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
-         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--idle-unload-secs N] [--engines N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
+         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
          Config: optional TOML profile (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI/--set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
@@ -449,6 +483,12 @@ pub(super) fn help_text() -> String {
          (100 - theirs - 10, within 10..=50, ioreg average over 5 s); \
          serve.auto_yield_dynamic = false (SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC=0) pins it to \
          serve.auto_yield_share (25), also the starting and fallback share.\n\
+         Quiet mode (macOS Metal, opt-in): --power quiet (serve.power) lowers the GPU share \
+         (10..=90) to keep the mean GPU temperature (SMC Tg*) under --power-temp-c (55) and \
+         the mean system power (SMC PSTR, 5 s) under --power-watts (30), which kept the fans \
+         off on an M5 Max (about 5 tok/s on a 27B); --power auto does \
+         it on battery only. Unreadable sensors pin the share to 25. Combined with \
+         --gpu-share and --auto-yield by minimum; SARAGOSSA_RUST_POWER_QUIET=0 disables it.\n\
          Priorities: --background-model ID (repeatable, serve.background_models) marks a \
          chat model as background; while any other request runs (realtime: audio routes, \
          chat on other models), background generation drops to --background-share N \

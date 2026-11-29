@@ -31,6 +31,7 @@ impl CompletionSink for Recorder {
             }
             CompletionStreamEvent::Delta(_) => self.push("delta"),
             CompletionStreamEvent::TerminalError(_) => self.push("error"),
+            CompletionStreamEvent::Logprob(_) => self.push("logprob"),
         }
         Ok(())
     }

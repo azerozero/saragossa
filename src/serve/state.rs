@@ -33,7 +33,7 @@ use super::cache::{BlockAwarePrefixCache, BlockHash};
 use super::embeddings::EmbeddingsState;
 use super::error::{ServeError, ServeResult};
 use super::mtp;
-use super::protocol::{ChatCompletionRequest, ResponseFormatMode, Usage};
+use super::protocol::{ChatCompletionRequest, LogprobEntry, ResponseFormatMode, Usage};
 use super::shared::EngineShared;
 use super::streaming::{
     CompletionSink, CompletionStreamEvent, StreamTerminalError, StreamingCompletionStart,
@@ -63,6 +63,8 @@ pub(super) struct ServedCompletion {
     pub(super) timings: GenerationTimings,
     /// Mur total de génération.
     pub(super) total: Duration,
+    /// Log-probabilités des tokens générés, si la requête les demandait.
+    pub(super) logprobs: Option<Vec<LogprobEntry>>,
 }
 
 impl ServedCompletion {
@@ -1015,7 +1017,10 @@ impl LoadedModel {
     /// Le solo sert-il `request` en MTP ? Même règle en non-stream et stream.
     fn routes_mtp(&self, request: &ChatCompletionRequest, prepared: &PreparedRequest) -> bool {
         let sampled = mtp::sampled_for(&self.llm.assets.config);
-        self.llm.mtp_active
+        // NOTE: logprobs forcent l'AR : les valeurs viennent de la ligne de
+        // logits de la cible à chaque pas, sans passer par la vérification.
+        request.logprobs_top().is_none()
+            && self.llm.mtp_active
             && mtp::routes_request(request, prepared.response_format, sampled)
             && mtp::supports_options(&prepared.options, sampled)
     }
@@ -1038,6 +1043,7 @@ impl LoadedModel {
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
         let use_mtp = self.routes_mtp(&request, &prepared);
+        let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
             // NOTE: v1 MTP assume son propre prefill via le prefix-cache du
             // décodeur (longest-prefix + extension). Il by-passe donc les
@@ -1071,7 +1077,20 @@ impl LoadedModel {
                 )?;
             // TODO: Câbler une annulation non-stream quand serve aura un signal partagé fiable.
             // Sans stop texte, la variante sans callback garde le decode pipeliné.
-            let output = if stop_texts.is_empty() {
+            let output = if let Some(top) = request.logprobs_top() {
+                let mut text_stop = TextStop::new(&self.llm.assets, stop_texts, max_tokens);
+                let (output, entries) = self.llm.decoder.generate_with_logprobs_from_prompt_state(
+                    prompt_state,
+                    prefill,
+                    max_tokens,
+                    options,
+                    top,
+                    |entry| text_stop.push(entry.token),
+                )?;
+                text_stop.finish()?;
+                logprobs = Some(self.logprob_entries(&entries)?);
+                output
+            } else if stop_texts.is_empty() {
                 self.llm
                     .decoder
                     .generate_greedy_timed_from_prompt_state_with_options(
@@ -1098,7 +1117,7 @@ impl LoadedModel {
             (output, reused_prefix_tokens, "block-snapshots", None)
         };
         ensure_guided_finished(token_constraint.as_deref())?;
-        self.finish_completion(
+        let mut completion = self.finish_completion(
             &prepared,
             output,
             reused_prefix_tokens,
@@ -1109,7 +1128,9 @@ impl LoadedModel {
                 streaming: false,
                 speculative,
             },
-        )
+        )?;
+        completion.logprobs = logprobs;
+        Ok(completion)
     }
 
     fn complete_streaming(
@@ -1158,6 +1179,7 @@ impl LoadedModel {
         let mut stream_error = None;
         let mut stream_started = !use_mtp;
         let mut speculative = None;
+        let mut logprobs = None;
         let output = if use_mtp {
             // NOTE: comme le non-stream, MTP préremplit via le cache longest-prefix
             // du décodeur et by-passe les snapshots serve v1. Le callback observe
@@ -1204,6 +1226,36 @@ impl LoadedModel {
             reused_prefix_tokens = output.stats.reused_prefix_tokens;
             speculative = Some(output.stats.clone());
             mtp::into_generation_output(output, started.elapsed())
+        } else if let Some(top) = request.logprobs_top() {
+            let state = prompt_state
+                .ok_or_else(|| ServeError::args("état de prompt AR absent avant decode"))?;
+            let mut entries = Vec::new();
+            let (output, _) = self.llm.decoder.generate_with_logprobs_from_prompt_state(
+                state,
+                prefill,
+                max_tokens,
+                options,
+                top,
+                |raw| {
+                    if stream_error.is_some() {
+                        return false;
+                    }
+                    let sent = self.logprob_entry(raw).and_then(|entry| {
+                        on_event(CompletionStreamEvent::Logprob(&entry))?;
+                        entries.push(entry);
+                        detokenizer.push_token(raw.token, on_event)
+                    });
+                    match sent {
+                        Ok(()) => !detokenizer.stopped(),
+                        Err(error) => {
+                            stream_error = Some(error);
+                            false
+                        }
+                    }
+                },
+            )?;
+            logprobs = Some(entries);
+            output
         } else {
             self.llm
                 .decoder
@@ -1246,7 +1298,7 @@ impl LoadedModel {
             }
             return Err(error);
         }
-        let completion = self.finish_completion(
+        let mut completion = self.finish_completion(
             &prepared,
             output,
             reused_prefix_tokens,
@@ -1262,6 +1314,7 @@ impl LoadedModel {
                 speculative,
             },
         )?;
+        completion.logprobs = logprobs;
         detokenizer.finish(&completion.content, on_event)?;
         Ok(completion)
     }
@@ -1348,6 +1401,7 @@ impl LoadedModel {
             reused_prefix_tokens,
             timings: output.timings,
             total,
+            logprobs: None,
         })
     }
 
@@ -2098,6 +2152,11 @@ fn check_thinking(requested: Option<bool>, renders_off: bool) -> ServeResult<()>
         _ => Ok(()),
     }
 }
+
+mod logprobs;
+pub(super) use logprobs::ScoredPrompt;
+#[cfg(test)]
+pub(super) use logprobs::TokenText;
 
 #[cfg(test)]
 mod count_tests;
