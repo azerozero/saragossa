@@ -221,7 +221,7 @@ impl JointHead {
         let (Some(width), Some(heads)) = (width, heads) else {
             return Err(invalid("joint_head_config incomplet"));
         };
-        if get("hidden_size") != Some(hidden) || width % heads != 0 {
+        if get("hidden_size") != Some(hidden) || heads == 0 || width % heads != 0 {
             return Err(invalid("joint_head_config incompatible avec le backbone"));
         }
         let mut t = crate::safetensor::load_float_tensors(path.join("joint_head.safetensors"))?;

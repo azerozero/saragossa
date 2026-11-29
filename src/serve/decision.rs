@@ -101,11 +101,22 @@ pub(super) fn handle_decide<S: Write>(
         .ok_or_else(|| ServeError::args("modèle decide absent après chargement"))?;
     let mut response = model
         .decide(&request)
-        .map_err(|e| ServeError::Http(format!("decide: {e}")))?;
+        .map_err(|e| decision_error("decide", e))?;
     if let Some(name) = name {
         response["model"] = name;
     }
     send_json(stream, 200, &response, Vec::new())
+}
+
+/// Requête invalide (`Config`) → 400 ; garde mémoire → 503 ; le reste → 500.
+fn decision_error(context: &str, error: saragossa::InferError) -> ServeError {
+    match error {
+        saragossa::InferError::Config(message) => ServeError::Http(format!("{context}: {message}")),
+        saragossa::InferError::MemoryGuard(refusal) => {
+            ServeError::memory(format!("{context}: {refusal}"))
+        }
+        error => ServeError::Inference(error),
+    }
 }
 
 /// Sert `POST /v1/systemone`.
@@ -132,6 +143,30 @@ pub(super) fn handle_systemone<S: Write>(
         .ok_or_else(|| ServeError::args("modèle systemone absent après chargement"))?;
     let response = model
         .systemone(&request)
-        .map_err(|e| ServeError::Http(format!("systemone: {e}")))?;
+        .map_err(|e| decision_error("systemone", e))?;
     send_json(stream, 200, &response, Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::http::error_status;
+    use super::*;
+
+    #[test]
+    fn decision_errors_map_to_400_503_500() {
+        let config = saragossa::InferError::Config("question invalide".into());
+        assert_eq!(error_status(&decision_error("decide", config)), 400);
+        let refusal = saragossa::MemoryGuardError {
+            current: 0,
+            reserved: 0,
+            requested: 2,
+            projected: 2,
+            limit: 1,
+            available: 1,
+        };
+        let guard = saragossa::InferError::MemoryGuard(refusal);
+        assert_eq!(error_status(&decision_error("systemone", guard)), 503);
+        let other = saragossa::InferError::MissingWeight("w".into());
+        assert_eq!(error_status(&decision_error("decide", other)), 500);
+    }
 }

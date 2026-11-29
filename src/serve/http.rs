@@ -1041,11 +1041,16 @@ impl Route {
         }
     }
 
-    /// Route chat dont le corps nomme le modèle.
+    /// Route GPU dont le corps nomme le modèle (chat, décision).
     pub(super) fn names_model(self) -> bool {
         matches!(
             self,
-            Self::Chat | Self::Completions | Self::Responses | Self::Messages
+            Self::Chat
+                | Self::Completions
+                | Self::Responses
+                | Self::Messages
+                | Self::Decide
+                | Self::SystemOne
         )
     }
 
