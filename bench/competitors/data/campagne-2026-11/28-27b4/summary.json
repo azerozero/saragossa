@@ -1,0 +1,11 @@
+{
+ "entries": 24,
+ "entries_by_status": {
+  "ok": 24
+ },
+ "measures_planned": 72,
+ "measures_ok": 72,
+ "measures_failed": 0,
+ "missing": [],
+ "finished": "2026-11-29T08:11:43+0100"
+}
