@@ -411,6 +411,22 @@ mod sensors {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+
+    /// Sonde manuelle : `cargo test --bin saragossa smc_reads -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "lit le SMC de la machine hôte"]
+    fn smc_reads_gpu_temperature_and_power() {
+        let smc = Smc::open().expect("SMC ouvrable sans sudo");
+        let reading = smc.reading();
+        eprintln!(
+            "{} clés Tg, {} ventilateurs : {reading:?}, {:?} tr/min, secteur {}",
+            smc.gpu_keys.len(),
+            smc.fan_keys.len(),
+            smc.fan_rpm(),
+            on_ac()
+        );
+        assert!(reading.temp_c.is_some() && reading.watts.is_some());
+    }
 }
 
 #[cfg(test)]
