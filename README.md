@@ -454,7 +454,10 @@ eviction and server restarts. Enable it with `--prefix-cache-ssd-dir DIR` and
   from Mach) plus the cost of the next allocation against the lowest of three
   ceilings: a static cap, host memory minus headroom, and the recommended Metal
   working-set. On a projected overshoot it first evicts cache blocks, then
-  models; otherwise it refuses the request (HTTP 503).
+  models; otherwise it refuses the request (HTTP 503). A refused STT/TTS lane
+  asks the main engine to evict an idle LLM and retries once; the main engine
+  only serves that request between jobs, so while it is generating the lane
+  answers 503 after 2 s.
 - **LRU model pool** — up to two resident models at once; loading one more evicts
   the least recently used.
 

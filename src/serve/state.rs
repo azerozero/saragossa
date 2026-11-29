@@ -2597,6 +2597,30 @@ mod tests {
         assert_eq!(usize_to_u64_saturating(42), 42);
     }
 
+    /// Une voie audio n'acquitte jamais une éviction (elle n'a pas de LLM) ;
+    /// le moteur principal la sert et débloque la voie demandeuse.
+    #[test]
+    fn only_the_main_engine_serves_lane_evictions() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        let mut main = ServeState::new(&args);
+        main.serve_evictions_here();
+        let mut lane = main.lane_seed(1).build();
+        let evictions = Arc::clone(&main.shared.weights.evictions);
+        let requester = {
+            let evictions = Arc::clone(&evictions);
+            std::thread::spawn(move || evictions.request_and_wait(Duration::from_secs(30)))
+        };
+        while evictions.pending().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lane.serve_evictions();
+        assert!(evictions.pending().is_some(), "la voie n'acquitte pas");
+        main.serve_evictions();
+        assert!(evictions.pending().is_none());
+        assert!(requester.join().expect("invariant: demandeur fini"));
+    }
+
     #[test]
     fn matched_text_stop_returns_first_match() {
         let matched = matched_text_stop("abc STOP def END", &["END".into(), "STOP".into()]);

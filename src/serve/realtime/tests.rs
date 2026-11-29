@@ -566,3 +566,125 @@ fn send_waiting_never_overfills_the_channel() {
     }
     assert_eq!(tx.pending.load(Ordering::Acquire), 0);
 }
+
+/// Trame cliente masquée (`fin`, `opcode`, charge).
+fn client_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [0x12, 0x34, 0x56, 0x78];
+    let mut frame = vec![u8::from(fin) << 7 | opcode];
+    match payload.len() {
+        n @ 0..=125 => frame.push(0x80 | n as u8),
+        n @ 126..=65535 => {
+            frame.push(0x80 | 126);
+            frame.extend((n as u16).to_be_bytes());
+        }
+        n => {
+            frame.push(0x80 | 127);
+            frame.extend((n as u64).to_be_bytes());
+        }
+    }
+    frame.extend(mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    frame
+}
+
+/// Messages rendus par le lecteur pour les trames `frames`, fermeture comprise.
+fn read_frames(frames: &[Vec<u8>]) -> Vec<Msg> {
+    let (tx, rx) = outbox();
+    let config = Mutex::new(SessionConfig::new(None));
+    read_loop(Cursor::new(frames.concat()), &tx, &config, &Ids::default());
+    drop(tx);
+    rx.iter().map(|(_, msg)| msg).collect()
+}
+
+fn closed_with(msgs: &[Msg]) -> Option<u16> {
+    match msgs.last() {
+        Some(Msg::Closed(code)) => Some(*code),
+        _ => None,
+    }
+}
+
+#[test]
+fn read_loop_reassembles_fragmented_text_and_answers_pings() {
+    let event = br#"{"type":"input_audio_buffer.clear"}"#;
+    let (head, tail) = event.split_at(10);
+    let msgs = read_frames(&[
+        client_frame(false, 1, head),
+        client_frame(true, 9, b"p"),
+        client_frame(true, 0, tail),
+        client_frame(true, 8, &1000_u16.to_be_bytes()),
+    ]);
+    assert!(
+        matches!(msgs.as_slice(), [Msg::Pong(p), Msg::Cleared, Msg::Closed(1000)] if p == b"p")
+    );
+    // Fin de flux sans fermeture : 1001.
+    assert_eq!(closed_with(&read_frames(&[])), Some(1001));
+}
+
+#[test]
+fn read_loop_closes_1009_on_oversized_fragmented_message() {
+    let msgs = read_frames(&[
+        client_frame(false, 1, &vec![b' '; MAX_MESSAGE]),
+        client_frame(true, 0, b" "),
+    ]);
+    assert_eq!(closed_with(&msgs), Some(1009));
+    assert_eq!(msgs.len(), 1);
+}
+
+#[test]
+fn read_loop_closes_1002_on_invalid_close_or_fragmentation() {
+    for frames in [
+        vec![client_frame(true, 8, &999_u16.to_be_bytes())],
+        vec![client_frame(true, 8, &[3])],
+        vec![client_frame(true, 8, &[0x03, 0xe8, 0xff])],
+        vec![client_frame(true, 0, b"{}")],
+        vec![client_frame(false, 1, b"{"), client_frame(true, 1, b"}")],
+        vec![client_frame(true, 2, b"binaire")],
+    ] {
+        assert_eq!(closed_with(&read_frames(&frames)), Some(1002));
+    }
+    let custom = read_frames(&[client_frame(true, 8, &4000_u16.to_be_bytes())]);
+    assert_eq!(closed_with(&custom), Some(4000));
+}
+
+/// Un job interne qui panique rend quand même sa fin de job (repli du drop),
+/// non comptée ; un job fini ne la rend qu'une fois.
+#[test]
+fn reply_falls_back_when_the_internal_job_panics() {
+    let (tx, rx) = outbox();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _reply = Reply::new(
+            tx.clone(),
+            Msg::Completed {
+                seq: 7,
+                result: Err("génération interrompue".to_string()),
+            },
+        );
+        panic!("job interne");
+    }));
+    assert!(caught.is_err());
+    let (counted, msg) = rx.try_recv().expect("invariant: repli envoyé");
+    assert!(!counted);
+    assert!(matches!(
+        msg,
+        Msg::Completed {
+            seq: 7,
+            result: Err(_)
+        }
+    ));
+
+    Reply::new(tx.clone(), Msg::Cleared).send(Msg::Completed {
+        seq: 8,
+        result: Ok(()),
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok((
+            false,
+            Msg::Completed {
+                seq: 8,
+                result: Ok(())
+            }
+        ))
+    ));
+    assert!(rx.try_recv().is_err());
+}

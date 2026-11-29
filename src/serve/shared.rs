@@ -66,7 +66,7 @@ impl Evictions {
 
     /// Demande une éviction et attend qu'elle soit servie, au plus `timeout`.
     /// `false` sans serveur, depuis le serveur lui-même ou au timeout.
-    fn request_and_wait(&self, timeout: Duration) -> bool {
+    pub(super) fn request_and_wait(&self, timeout: Duration) -> bool {
         let mut state = self.lock();
         if state
             .0
@@ -143,7 +143,9 @@ impl SharedWeights {
 
     /// Admission puis chargement ; refusée, une voie audio demande l'éviction
     /// d'un LLM inactif au moteur principal et retente une fois, hors du
-    /// verrou du registre. ponytail: un LLM tenu par un autre moteur
+    /// verrou du registre. Le moteur principal ne sert la demande qu'entre
+    /// deux jobs : occupé par une génération, il la laisse expirer et la voie
+    /// rend son refus (503) après [`EVICTION_WAIT`], 2 s. ponytail: un LLM tenu par un autre moteur
     /// (`--engines N`) n'est pas libéré par cette seule éviction.
     fn get_or_load_admitted<T: Send + Sync + 'static>(
         &self,
@@ -440,6 +442,34 @@ mod tests {
         let admitted = shared.get_or_load("tts", dir.path(), || Ok(2_u32))?;
         assert_eq!(*admitted, 2);
         Ok(())
+    }
+
+    /// Moteur principal occupé (il ne sert pas les évictions pendant un
+    /// job) : la voie refusée rend son 503 après `EVICTION_WAIT`, sans
+    /// charger.
+    #[test]
+    fn refused_lane_load_gives_up_after_eviction_wait_when_main_is_busy() {
+        let shared = SharedWeights::default();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let busy = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                shared.evictions.serve_from_current_thread();
+                ready_tx.send(()).expect("invariant: test vivant");
+                // Génération en cours : aucune demande servie jusqu'à la fin.
+                let _ = done_rx.recv();
+            })
+        };
+        ready_rx.recv().expect("invariant: moteur prêt");
+        let started = std::time::Instant::now();
+        let refused = || Err(ServeError::memory("garde"));
+        let loaded = shared.get_or_load_admitted("tts", Path::new("/t"), refused, || Ok(1_u32));
+        assert!(matches!(loaded, Err(ServeError::Memory(_))));
+        assert!(started.elapsed() >= EVICTION_WAIT);
+        assert!(shared.evictions.pending().is_some(), "demande non servie");
+        drop(done_tx);
+        busy.join().expect("invariant: moteur fini");
     }
 
     #[test]
