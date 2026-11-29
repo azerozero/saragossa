@@ -105,6 +105,8 @@ pub(super) struct ServeState {
     args: Arc<ServeArgs>,
     /// Dernier rechargement SIGHUP appliqué (moteurs secondaires).
     models_generation: u64,
+    /// Voie audio dédiée : ne purge pas à l'inactivité les caches LLM du process.
+    lane: bool,
     models: Vec<ModelSlot>,
     backend: RuntimeKind,
     max_tokens_cap: usize,
@@ -126,6 +128,7 @@ pub(super) struct EngineSeed {
     args: Arc<ServeArgs>,
     shared: EngineShared,
     engine: usize,
+    lane: bool,
 }
 
 impl EngineSeed {
@@ -138,7 +141,9 @@ impl EngineSeed {
         );
         #[cfg(not(gpu_metal))]
         let _ = self.engine;
-        ServeState::for_engine(self.args, self.shared)
+        let mut state = ServeState::for_engine(self.args, self.shared);
+        state.lane = self.lane;
+        state
     }
 }
 
@@ -160,6 +165,7 @@ impl ServeState {
         Self {
             engine_thread: thread::current().id(),
             models_generation: 0,
+            lane: false,
             models: args
                 .models
                 .iter()
@@ -194,7 +200,26 @@ impl ServeState {
             args: Arc::clone(&self.args),
             shared: self.shared.clone(),
             engine,
+            lane: false,
         }
+    }
+
+    /// Graine d'une voie audio dédiée, sur le scratch Metal `engine`.
+    pub(super) fn lane_seed(&self, engine: usize) -> EngineSeed {
+        EngineSeed {
+            lane: true,
+            ..self.engine_seed(engine)
+        }
+    }
+
+    /// Voies audio à ouvrir : (STT ou diarisation, TTS) configurés ; le
+    /// parsing refuse déjà une modalité absente de la compilation.
+    pub(super) fn audio_lanes(&self) -> (bool, bool) {
+        let args = &*self.args;
+        (
+            args.stt_model.is_some() || args.diar_model.is_some(),
+            args.tts_model.is_some(),
+        )
     }
 
     /// Ordre des morceaux STT streamés, commun aux moteurs.
@@ -613,7 +638,7 @@ impl ServeState {
         // Les purgeables du process servent aussi les autres moteurs : seul le
         // moteur unique les vide à l'inactivité (la pression mémoire purge
         // toujours).
-        if !any || self.engines() > 1 {
+        if !any || self.engines() > 1 || self.lane {
             return;
         }
         while process_purge_registry()

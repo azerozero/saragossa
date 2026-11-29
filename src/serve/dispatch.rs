@@ -7,6 +7,12 @@
 //! sauf les lots opt-in (`SARAGOSSA_SERVE_BATCH=1`, voir [`run_engine`]) qui
 //! décodent ensemble plusieurs requêtes chat streamées greedy, et les moteurs
 //! opt-in (`--engines N`) qui prennent chacun le job suivant de la même file.
+//!
+//! Voies audio : avec `--stt-model`/`--diar-model` ou `--tts-model`, STT
+//! (transcriptions, diarisation) et TTS ont chacune leur thread moteur et leur
+//! file ; une synthèse longue ne retarde ni une transcription ni le chat.
+//! Chaque voie reste sérielle pour sa modalité (FIFO), seule à toucher ses
+//! poids : les caches portés par les poids restent sûrs.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -98,6 +104,7 @@ struct Limits {
 pub(super) struct Dispatcher<S> {
     front: Arc<Front>,
     jobs: SyncSender<Job<S>>,
+    lanes: Lanes<S>,
     connections: Arc<AtomicUsize>,
     inflight_bytes: Arc<AtomicUsize>,
     waiting: Arc<AtomicUsize>,
@@ -135,6 +142,7 @@ impl<S: ServeStream> Dispatcher<S> {
         let connection = Connection {
             front: Arc::clone(&self.front),
             jobs: self.jobs.clone(),
+            lanes: self.lanes.clone(),
             inflight_bytes: Arc::clone(&self.inflight_bytes),
             waiting: Arc::clone(&self.waiting),
             limits: Arc::clone(&self.limits),
@@ -175,9 +183,11 @@ where
     };
     let queue_depth = serve_queue_depth();
     let (jobs, queue) = sync_channel(queue_depth);
+    let (lanes, lane_workers) = spawn_lanes(state, queue_depth)?;
     let dispatcher = Dispatcher {
         front: Arc::new(front),
         jobs,
+        lanes,
         connections: Arc::new(AtomicUsize::new(0)),
         inflight_bytes: Arc::new(AtomicUsize::new(0)),
         waiting: Arc::new(AtomicUsize::new(0)),
@@ -225,7 +235,13 @@ where
     } else {
         let queue = Arc::new(SharedJobs::new(queue, state.stt_order()));
         let workers = (1..engines)
-            .map(|engine| spawn_engine(engine, state.engine_seed(engine), Arc::clone(&queue)))
+            .map(|engine| {
+                spawn_engine(
+                    format!("saragossa-serve-engine-{engine}"),
+                    state.engine_seed(engine),
+                    Arc::clone(&queue),
+                )
+            })
             .collect::<ServeResult<Vec<_>>>()?;
         eprintln!("saragossa serve engines={engines} (poids partagés)");
         run_engine(&*queue, state, max_streams);
@@ -234,30 +250,124 @@ where
             let _ = worker.join();
         }
     }
+    // Les voies audio finissent leur file, fermée avec celle du moteur.
+    for worker in lane_workers {
+        let _ = worker.join();
+    }
     acceptor
         .join()
         .map_err(|_| ServeError::io("thread d'accept", io::Error::other("panique")))?
 }
 
-/// Lance le moteur secondaire `engine` sur son thread : son `ServeState` y est
-/// construit (arènes et pools scratch sont par thread), ses poids viennent du
-/// registre commun.
+/// Voie d'un job : moteur principal (LLM, embeddings…) ou voie audio dédiée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Main,
+    Stt,
+    Tts,
+}
+
+impl Lane {
+    fn of(request: &HttpRequest) -> Self {
+        if request.method != "POST" {
+            return Self::Main;
+        }
+        match request.route() {
+            "/v1/audio/transcriptions" | STT_STREAM_ROUTE | "/v1/audio/diarization" => Self::Stt,
+            "/v1/audio/speech" => Self::Tts,
+            _ => Self::Main,
+        }
+    }
+}
+
+/// Files des voies audio ; `None` : la modalité part au moteur principal.
+struct Lanes<S> {
+    stt: Option<SyncSender<Job<S>>>,
+    tts: Option<SyncSender<Job<S>>>,
+}
+
+impl<S> Clone for Lanes<S> {
+    fn clone(&self) -> Self {
+        Self {
+            stt: self.stt.clone(),
+            tts: self.tts.clone(),
+        }
+    }
+}
+
+impl<S> Lanes<S> {
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            stt: None,
+            tts: None,
+        }
+    }
+
+    /// File de `request` : sa voie audio si elle existe, sinon `main`.
+    fn pick<'a>(
+        &'a self,
+        request: &HttpRequest,
+        main: &'a SyncSender<Job<S>>,
+    ) -> &'a SyncSender<Job<S>> {
+        let lane = match Lane::of(request) {
+            Lane::Stt => self.stt.as_ref(),
+            Lane::Tts => self.tts.as_ref(),
+            Lane::Main => None,
+        };
+        lane.unwrap_or(main)
+    }
+}
+
+/// Lance une voie STT et une voie TTS pour les modalités configurées, chacune
+/// avec sa file bornée et son `ServeState` (scratch Metal distinct).
+fn spawn_lanes<S: ServeStream>(
+    state: &ServeState,
+    queue_depth: usize,
+) -> ServeResult<(Lanes<S>, Vec<thread::JoinHandle<()>>)> {
+    let (stt, tts) = state.audio_lanes();
+    let mut lanes = Lanes {
+        stt: None,
+        tts: None,
+    };
+    let mut workers = Vec::new();
+    let mut engine = state.engines();
+    for (wanted, slot, name) in [(stt, &mut lanes.stt, "stt"), (tts, &mut lanes.tts, "tts")] {
+        if !wanted {
+            continue;
+        }
+        let (tx, rx) = sync_channel(queue_depth);
+        workers.push(spawn_engine(
+            format!("saragossa-serve-{name}"),
+            state.lane_seed(engine),
+            rx,
+        )?);
+        *slot = Some(tx);
+        engine += 1;
+        eprintln!("saragossa serve voie {name} dédiée");
+    }
+    Ok((lanes, workers))
+}
+
+/// Lance un moteur secondaire (ou une voie audio) sur son thread : son
+/// `ServeState` y est construit (arènes et pools scratch sont par thread), ses
+/// poids viennent du registre commun.
 fn spawn_engine<S: ServeStream>(
-    engine: usize,
+    name: String,
     seed: super::state::EngineSeed,
-    queue: Arc<SharedJobs<S>>,
+    queue: impl JobQueue<Job<S>> + Send + 'static,
 ) -> ServeResult<thread::JoinHandle<()>> {
     thread::Builder::new()
-        .name(format!("saragossa-serve-engine-{engine}"))
+        .name(name.clone())
         .spawn(move || {
             // Une panique hors `guarded` (boucle, construction) abat le process,
             // comme sur le moteur principal.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut state = seed.build();
-                run_engine(&*queue, &mut state, 1);
+                run_engine(&queue, &mut state, 1);
             }));
             if outcome.is_err() {
-                eprintln!("saragossa serve panique du moteur {engine} hors requête, arrêt");
+                eprintln!("saragossa serve panique de {name} hors requête, arrêt");
                 std::process::exit(101);
             }
         })
@@ -269,6 +379,16 @@ fn spawn_engine<S: ServeStream>(
 trait JobQueue<J> {
     fn recv_timeout(&self, timeout: Duration) -> Result<J, RecvTimeoutError>;
     fn try_recv(&self) -> Option<J>;
+}
+
+impl<J, Q: JobQueue<J>> JobQueue<J> for Arc<Q> {
+    fn recv_timeout(&self, timeout: Duration) -> Result<J, RecvTimeoutError> {
+        Q::recv_timeout(self, timeout)
+    }
+
+    fn try_recv(&self) -> Option<J> {
+        Q::try_recv(self)
+    }
 }
 
 impl<J> JobQueue<J> for Receiver<J> {
@@ -643,6 +763,7 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
 struct Connection<S> {
     front: Arc<Front>,
     jobs: SyncSender<Job<S>>,
+    lanes: Lanes<S>,
     inflight_bytes: Arc<AtomicUsize>,
     waiting: Arc<AtomicUsize>,
     limits: Arc<Limits>,
@@ -708,7 +829,7 @@ impl<S: ServeStream> Connection<S> {
             waiting,
             turn: None,
         };
-        match self.jobs.try_send(job) {
+        match self.lanes.pick(&job.request, &self.jobs).try_send(job) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(mut job)) => send_route_error(
                 &mut job.stream,
@@ -825,6 +946,7 @@ mod tests {
                 vec!["alpha".to_string()],
             )),
             jobs,
+            lanes: Lanes::none(),
             connections: Arc::new(AtomicUsize::new(0)),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             waiting: Arc::new(AtomicUsize::new(0)),
@@ -871,6 +993,71 @@ mod tests {
             .read_to_string(&mut response)
             .expect("invariant: réponse lisible avant le timeout");
         response
+    }
+
+    /// Une voie TTS occupée (file jamais vidée) ne retient ni le chat ni la
+    /// transcription : chaque job part dans la file de sa modalité.
+    #[test]
+    fn audio_lanes_route_each_modality_to_its_own_queue() {
+        let (mut dispatcher, main) = dispatcher(8, 4);
+        let (stt_tx, stt) = sync_channel(4);
+        let (tts_tx, tts) = sync_channel(4);
+        dispatcher.lanes = Lanes {
+            stt: Some(stt_tx),
+            tts: Some(tts_tx),
+        };
+        let post = |route: &str| format!("POST {route} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}");
+        let wait = Duration::from_secs(5);
+        let _speech = connect(&dispatcher, post("/v1/audio/speech").as_bytes());
+        assert_eq!(
+            tts.recv_timeout(wait)
+                .map(|job| job.request.route().to_string())
+                .ok()
+                .as_deref(),
+            Some("/v1/audio/speech")
+        );
+        let _chat = connect(&dispatcher, CHAT);
+        assert!(main.recv_timeout(wait).is_ok());
+        for route in [
+            "/v1/audio/transcriptions",
+            "/v1/audio/transcriptions/stream",
+            "/v1/audio/diarization",
+        ] {
+            let _client = connect(&dispatcher, post(route).as_bytes());
+            assert_eq!(
+                stt.recv_timeout(wait)
+                    .map(|job| job.request.route().to_string())
+                    .ok()
+                    .as_deref(),
+                Some(route)
+            );
+        }
+        // Sans voie, la modalité retombe sur le moteur principal.
+        dispatcher.lanes.tts = None;
+        let _fallback = connect(&dispatcher, post("/v1/audio/speech").as_bytes());
+        assert!(main.recv_timeout(wait).is_ok());
+        assert!(tts.try_recv().is_err() && stt.try_recv().is_err());
+    }
+
+    #[test]
+    fn audio_lanes_follow_configured_modalities() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        assert_eq!(ServeState::new(&args).audio_lanes(), (false, false));
+        #[cfg(all(feature = "stt", feature = "tts"))]
+        {
+            let args = ServeArgs::parse(
+                [
+                    "--stt-model",
+                    "/nonexistent/w",
+                    "--tts-model",
+                    "/nonexistent/t",
+                ]
+                .map(String::from),
+            )
+            .expect("invariant: args valides");
+            assert_eq!(ServeState::new(&args).audio_lanes(), (true, true));
+        }
     }
 
     #[cfg(feature = "denoise")]
@@ -1100,8 +1287,12 @@ mod tests {
         drop(tx);
         let queue = Arc::new(SharedJobs::new(rx, state.stt_order()));
         for engine in 1..state.engines() {
-            spawn_engine(engine, state.engine_seed(engine), Arc::clone(&queue))
-                .expect("invariant: thread moteur lancé");
+            spawn_engine(
+                format!("engine-{engine}"),
+                state.engine_seed(engine),
+                Arc::clone(&queue),
+            )
+            .expect("invariant: thread moteur lancé");
         }
         run_engine(&*queue, &mut state, 1);
 
@@ -1291,6 +1482,7 @@ mod tests {
         let dispatcher = Dispatcher {
             front: template.front,
             jobs,
+            lanes: Lanes::none(),
             connections: template.connections,
             inflight_bytes: template.inflight_bytes,
             waiting: template.waiting,

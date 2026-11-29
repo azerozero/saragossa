@@ -107,7 +107,8 @@ the **single-user latency × Apple Silicon** quadrant:
   autoregressive mode, which is the weak baseline.
   (measured; benchmark on your own hardware).
 - Optimized for local latency (agents, copilots, voice loops), not multi-tenant
-  throughput: the server is single-threaded by design.
+  throughput: inference is serial per modality by design (LLM on one engine
+  thread; STT and TTS, when configured, on their own lanes).
 - A block-wise warm prefix cache with GPU snapshots (same family of ideas as
   SGLang's RadixAttention): multi-turn sessions don't re-pay for their history.
 
@@ -119,7 +120,7 @@ the **single-user latency × Apple Silicon** quadrant:
 | STT | Whisper large-v3-turbo (resident encoder + decoder, bf16 Neural-Accelerator GEMM) |
 | TTS | Qwen3-TTS: resident talker + GPU codec + intra-sentence streaming |
 | Embeddings | e5-small, pure Rust (CPU) — for semantic memory / RAG |
-| Server | Single-threaded multi-model HTTP, LRU model pool, warm cache, OOM guard |
+| Server | Multi-model HTTP (one engine thread per modality), LRU model pool, warm cache, OOM guard |
 
 ### `saragossa serve` endpoints
 
@@ -290,7 +291,10 @@ Add the crate as a git dependency (`saragossa = { git = "https://github.com/azer
 
 ## Server: `saragossa serve`
 
-A **single-threaded**, multi-model local HTTP server. The default behavior is
+A multi-model local HTTP server. LLM inference is serial on one engine thread
+(see `--engines` for more); a configured STT (`--stt-model`, `--diar-model`)
+and TTS (`--tts-model`) each get their own engine thread and FIFO queue, so a
+long synthesis does not delay a transcription or a chat. The default behavior is
 single-user: the warm state is global to a model until a session key is supplied.
 The transport is a Unix socket by default (`/tmp/saragossa-serve.sock`, mode
 0600); TCP (loopback by default) requires a bearer (`SARAGOSSA_API_KEY`; `--api-key` is deprecated because `ps` shows it). A
