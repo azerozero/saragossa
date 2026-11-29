@@ -13,6 +13,7 @@ mod decide_cli;
 mod diarize_cli;
 mod hf_cache;
 mod hf_resolve;
+mod power_mode;
 #[cfg(feature = "devtools")]
 mod quant_cli;
 mod run_repl;

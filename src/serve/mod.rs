@@ -191,6 +191,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     if let Some(config) = args.auto_yield {
         auto_yield::spawn(config);
     }
+    crate::power_mode::spawn(args.power);
     reload::set_launch_models(&args.models);
     reload::set_idle_unload_secs(args.idle_unload_secs);
     saragossa::force_resident_full_linear_decode();
