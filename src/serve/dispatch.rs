@@ -185,6 +185,9 @@ where
     let queue_depth = serve_queue_depth();
     let (jobs, queue) = sync_channel(queue_depth);
     let (lanes, lane_workers) = spawn_lanes(state, queue_depth)?;
+    if !lane_workers.is_empty() {
+        state.serve_evictions_here();
+    }
     let dispatcher = Dispatcher {
         front: Arc::new(front),
         jobs,
@@ -595,6 +598,7 @@ fn next_job<T>(queue: &impl JobQueue<T>, state: &mut ServeState) -> Option<T> {
             Ok(job) => return Some(job),
             Err(RecvTimeoutError::Timeout) => {
                 apply_pending_models(state);
+                state.serve_evictions();
                 let secs = super::reload::idle_unload_secs();
                 if !unloaded && idle_expired(idle_since, Instant::now(), secs) {
                     // Un job arrivé depuis le timeout passe avant tout déchargement.

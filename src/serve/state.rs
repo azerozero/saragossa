@@ -229,6 +229,28 @@ impl ServeState {
             .then(|| super::shared::LaneBusy::enter(&self.shared.lanes_busy))
     }
 
+    /// Sert, entre deux jobs, les évictions demandées par une voie audio
+    /// refusée par la garde mémoire : le LLM le moins récent est déchargé.
+    pub(super) fn serve_evictions(&mut self) {
+        // Une voie n'a pas de LLM : acquitter à sa place tromperait la demande.
+        if self.lane {
+            return;
+        }
+        let evictions = Arc::clone(&self.shared.weights.evictions);
+        let Some(upto) = evictions.pending() else {
+            return;
+        };
+        if let Some(id) = self.evict_lru_model(None) {
+            eprintln!("saragossa serve evicted model={id} reason=voie-audio");
+        }
+        evictions.acknowledge(upto);
+    }
+
+    /// Le thread courant (moteur principal) sert les évictions des voies.
+    pub(super) fn serve_evictions_here(&self) {
+        self.shared.weights.evictions.serve_from_current_thread();
+    }
+
     /// Aucune voie audio n'a de job en cours.
     pub(super) fn lanes_idle(&self) -> bool {
         self.shared

@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
 
-use super::error::ServeResult;
+use super::error::{ServeError, ServeResult};
 
 type Slot = Weak<dyn Any + Send + Sync>;
 /// (famille, chemin, alias).
@@ -23,6 +25,68 @@ type SlotKey = (&'static str, PathBuf, String);
 #[derive(Clone, Default)]
 pub(super) struct SharedWeights {
     slots: Arc<Mutex<HashMap<SlotKey, Slot>>>,
+    /// Évictions demandées au moteur principal par une voie audio refusée.
+    pub(super) evictions: Arc<Evictions>,
+}
+
+/// Attente maximale d'une voie audio refusée par la garde mémoire : le moteur
+/// principal inactif sert la demande en moins de 250 ms (`next_job`).
+const EVICTION_WAIT: Duration = Duration::from_secs(2);
+
+/// Demandes d'éviction d'un LLM inactif, émises par une voie audio dont la
+/// garde mémoire refuse les poids. Seul le moteur principal, propriétaire de
+/// ses LLM, les sert, entre deux jobs : aucun autre thread ne touche son état.
+#[derive(Default)]
+pub(super) struct Evictions {
+    /// (thread serveur, demandes émises, demandes servies).
+    state: Mutex<(Option<ThreadId>, u64, u64)>,
+    served: Condvar,
+}
+
+impl Evictions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<ThreadId>, u64, u64)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Le thread appelant (moteur principal, voies ouvertes) sert les demandes.
+    pub(super) fn serve_from_current_thread(&self) {
+        self.lock().0 = Some(thread::current().id());
+    }
+
+    /// Demande une éviction et attend qu'elle soit servie, au plus `timeout`.
+    /// `false` sans serveur, depuis le serveur lui-même ou au timeout.
+    fn request_and_wait(&self, timeout: Duration) -> bool {
+        let mut state = self.lock();
+        if state
+            .0
+            .is_none_or(|server| server == thread::current().id())
+        {
+            return false;
+        }
+        state.1 += 1;
+        let ticket = state.1;
+        let (state, _) = self
+            .served
+            .wait_timeout_while(state, timeout, |state| state.2 < ticket)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.2 >= ticket
+    }
+
+    /// Côté serveur : dernière demande en attente, à acquitter après éviction.
+    pub(super) fn pending(&self) -> Option<u64> {
+        let state = self.lock();
+        (state.2 < state.1).then_some(state.1)
+    }
+
+    /// Côté serveur : les demandes jusqu'à `upto` sont servies.
+    pub(super) fn acknowledge(&self, upto: u64) {
+        let mut state = self.lock();
+        state.2 = state.2.max(upto);
+        drop(state);
+        self.served.notify_all();
+    }
 }
 
 impl SharedWeights {
@@ -48,16 +112,47 @@ impl SharedWeights {
         path: &Path,
         load: impl FnOnce() -> ServeResult<T>,
     ) -> ServeResult<Arc<T>> {
-        self.get_or_load_alias(kind, path, "", || {
-            // Poids audio (STT, TTS, diarisation) admis avant chargement :
-            // un refus rend un 503 explicite au lieu de faire swapper le serveur.
+        // Poids audio (STT, TTS, diarisation) admis avant chargement :
+        // un refus rend un 503 explicite au lieu de faire swapper le serveur.
+        let admit = || {
             saragossa::MemoryGuard::serve()
                 .check_allocation(saragossa::memory_guard::estimate_safetensor_tree_bytes(
                     path,
                 ))
-                .map_err(|error| super::error::ServeError::memory(error.to_string()))?;
-            load()
-        })
+                .map_err(|error| ServeError::memory(error.to_string()))
+        };
+        self.get_or_load_admitted(kind, path, admit, load)
+    }
+
+    /// Admission puis chargement ; refusée, une voie audio demande l'éviction
+    /// d'un LLM inactif au moteur principal et retente une fois, hors du
+    /// verrou du registre. ponytail: un LLM tenu par un autre moteur
+    /// (`--engines N`) n'est pas libéré par cette seule éviction.
+    fn get_or_load_admitted<T: Send + Sync + 'static>(
+        &self,
+        kind: &'static str,
+        path: &Path,
+        mut admit: impl FnMut() -> ServeResult<()>,
+        load: impl FnOnce() -> ServeResult<T>,
+    ) -> ServeResult<Arc<T>> {
+        let mut load = Some(load);
+        for retry in [false, true] {
+            let result = self.get_or_load_alias(kind, path, "", || {
+                admit()?;
+                match load.take() {
+                    Some(load) => load(),
+                    None => Err(ServeError::memory("chargement des poids déjà tenté")),
+                }
+            });
+            match result {
+                Err(ServeError::Memory(_))
+                    if !retry
+                        && load.is_some()
+                        && self.evictions.request_and_wait(EVICTION_WAIT) => {}
+                other => return other,
+            }
+        }
+        Err(ServeError::memory("poids refusés par la garde mémoire"))
     }
 
     /// Comme [`Self::get_or_load`], une instance par `alias` : deux modèles
@@ -270,6 +365,51 @@ mod tests {
         assert!(caught.is_err());
         let reloaded = shared.get_or_load("llm", path, || Ok(5_u32));
         assert_eq!(reloaded.ok().as_deref(), Some(&5));
+    }
+
+    /// Une voie refusée par la garde attend que le moteur principal évince un
+    /// LLM inactif, puis charge ; sans serveur, le refus reste immédiat.
+    #[test]
+    fn refused_lane_load_retries_after_main_engine_eviction() {
+        let shared = SharedWeights::default();
+        let refused = || Err(ServeError::memory("garde"));
+        let alone = shared.get_or_load_admitted("tts", Path::new("/t"), refused, || Ok(1_u32));
+        assert!(matches!(alone, Err(ServeError::Memory(_))));
+
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = {
+            let (shared, evicted) = (shared.clone(), Arc::clone(&evicted));
+            std::thread::spawn(move || {
+                shared.evictions.serve_from_current_thread();
+                ready_tx.send(()).expect("invariant: test vivant");
+                // Le serveur lui-même n'attend jamais sa propre éviction.
+                assert!(!shared.evictions.request_and_wait(Duration::from_millis(1)));
+                loop {
+                    if let Some(upto) = shared.evictions.pending() {
+                        evicted.store(true, std::sync::atomic::Ordering::Release);
+                        shared.evictions.acknowledge(upto);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        ready_rx.recv().expect("invariant: serveur prêt");
+        let admit = || {
+            if evicted.load(std::sync::atomic::Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(ServeError::memory("garde"))
+            }
+        };
+        let mut loads = 0;
+        let loaded = shared.get_or_load_admitted("tts", Path::new("/t"), admit, || {
+            loads += 1;
+            Ok(7_u32)
+        });
+        assert_eq!((loaded.ok().as_deref(), loads), (Some(&7), 1));
+        server.join().expect("invariant: serveur fini");
     }
 
     #[test]
