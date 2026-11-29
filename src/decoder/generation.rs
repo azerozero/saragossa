@@ -1007,7 +1007,7 @@ impl CausalDecoder {
             let pipelined = allow_pipelined
                 && decode_pipeline_enabled()
                 && decode_min_interval().is_none()
-                && crate::runtime_flags::gpu_share() == 100;
+                && crate::runtime_flags::effective_gpu_share() == 100;
             let tokens = self.decode_tokens_resident_lookup(
                 &mut cache,
                 prompt,
@@ -1035,7 +1035,7 @@ impl CausalDecoder {
             && use_resident_full
             && decode_pipeline_enabled()
             && decode_min_interval().is_none()
-            && crate::runtime_flags::gpu_share() == 100
+            && crate::runtime_flags::effective_gpu_share() == 100
             && options.stop_sequences.is_empty()
             && oracle_dump_logits_topk().is_none()
             && (options.temperature <= f32::EPSILON
@@ -3471,6 +3471,8 @@ impl CausalDecoder {
         }
         #[cfg(not(gpu_metal))]
         let _ = (keep_rows, all_rows);
+        // Repli per-op à froid : son K/V est alloué ici, hors du prefill résident.
+        self.ensure_cold_prefill_kv_fits(prompt.len())?;
         let runtime = self.forward_runtime();
         let mut cache = self.empty_cache();
         let mut hidden = self.embed_scaled(prompt)?;
@@ -4206,6 +4208,7 @@ impl CausalDecoder {
         &self,
         prompt: &[usize],
     ) -> Result<(CausalDecoderCache, Tensor)> {
+        self.ensure_cold_prefill_kv_fits(prompt.len())?;
         if self.can_prefill_batched() && prefill_batched_enabled() {
             self.prefill_cache_state_batched(prompt)
         } else {
@@ -4366,6 +4369,8 @@ impl CausalDecoder {
                     (cache, PromptStates::Normed(final_states))
                 }
                 None => {
+                    // Repli per-op à froid : K/V alloué ici, hors du prefill résident.
+                    self.ensure_cold_prefill_kv_fits(prompt.len())?;
                     let runtime = self.forward_runtime();
                     let mut cache = self.empty_cache();
                     let mut hidden = self.embed_scaled(prompt)?;
@@ -6221,6 +6226,7 @@ impl CausalDecoder {
             return Ok(None);
         }
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        self.ensure_cold_prefill_kv_fits(prompt.len())?;
         let Some(spec) = self.resident_prefill_spec(prompt.len(), self.final_norm.data().len())
         else {
             return self.resident_prefill_ineligible("spec d'attention hors contrat");
@@ -6336,6 +6342,31 @@ impl CausalDecoder {
         }
         #[cfg(not(gpu_metal))]
         let _ = tokens;
+        Ok(())
+    }
+
+    /// Sous garde mémoire, refuse le prefill à froid de `tokens` tokens dont
+    /// le K/V (borne basse bf16) dépasse le budget restant : une erreur
+    /// explicite plutôt que le swap ou l'arrêt du process en plein prefill.
+    /// Appelé seulement là où ces tokens sont réellement alloués (prefill à
+    /// froid, après résolution du cache de préfixe) : un hit ou un suffixe
+    /// prolongé ne recompte pas le préfixe déjà dans l'empreinte.
+    fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
+        if let Some(guard) = self.memory_guard.as_ref() {
+            let layers = self
+                .plan
+                .layers
+                .iter()
+                .filter_map(|layer| match &layer.mixer {
+                    super::layer_plan::MixerPlan::Full(full) => {
+                        full.kv_dim.map(|kv_dim| (kv_dim, full.sliding_window))
+                    }
+                    super::layer_plan::MixerPlan::Linear => None,
+                });
+            guard
+                .check_allocation(crate::memory_guard::prompt_kv_bytes(tokens, layers, 2))
+                .map_err(InferError::MemoryGuard)?;
+        }
         Ok(())
     }
 

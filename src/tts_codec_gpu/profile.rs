@@ -9,7 +9,6 @@ use crate::metal_backend::{
 };
 use crate::{InferError, Result};
 use metal::{ComputeCommandEncoderRef, MTLResourceOptions};
-use std::ffi::c_void;
 
 /// Durée GPU, travail et trafic d'une opération du profil.
 #[derive(Debug, Clone)]
@@ -55,11 +54,7 @@ impl CodecGpu {
             ));
         }
         Ok(GpuNlc {
-            buffer: self.device.new_buffer_with_data(
-                data.as_ptr().cast::<c_void>(),
-                std::mem::size_of_val(data) as u64,
-                MTLResourceOptions::StorageModeShared,
-            ),
+            buffer: crate::metal_backend::shared_f32_buffer(&self.device, data)?,
             pool_index: None,
             time,
             channels,

@@ -40,6 +40,7 @@ pub mod memory_guard;
 pub mod metal_backend;
 pub mod mlp;
 pub mod norm;
+pub mod olala_ref;
 pub mod quantization;
 pub mod qwen4_exp;
 pub mod qwen_loader;
@@ -133,8 +134,9 @@ pub use quantization::DenseBf16Tensor;
 pub use quantization::{dequantize_affine_u32, AffineQuantizedTensor};
 pub use quantization::{MicroMode, MicroQuantizedTensor};
 pub use qwen_loader::{
-    load_causal_decoder, load_causal_decoder_from_shards, load_qwen_causal_decoder,
-    load_qwen_causal_decoder_from_shards, load_qwen_causal_decoder_from_shards_with_memory_guard,
+    load_causal_decoder, load_causal_decoder_from_shards, load_causal_decoder_with_memory_guard,
+    load_qwen_causal_decoder, load_qwen_causal_decoder_from_shards,
+    load_qwen_causal_decoder_from_shards_with_memory_guard,
     load_qwen_causal_decoder_with_memory_guard, verify_decoder_contract,
     verify_decoder_contract_from_shards, verify_qwen_decoder_contract,
     verify_qwen_decoder_contract_from_shards, DecoderContract, QwenDecoderContract,

@@ -132,3 +132,30 @@ buffer), sur 3 exécutions (porte loadavg < 2, secteur) :
   codec 2,10 ms. Le recouvrement par défaut mêle le GPU du codec aux autres
   phases. Il n'y a donc pas de mesure GPU propre à N=6, et aucune borne de bout
   en bout n'est retenue ici.
+
+## Classes de priorité (`--background-model`, 29 nov. 2026)
+
+`--background-model ID` (`serve.background_models`) classe un modèle chat en
+« fond ». Les autres requêtes GPU sont « temps réel » : routes audio, et chat
+vers un autre modèle. Tant qu'une requête temps réel tourne, le thread qui sert
+le fond dort après chaque command buffer, comme sous `--gpu-share`, à
+`--background-share` (`serve.background_share`, 10 % par défaut). La part
+retenue est le minimum avec la part globale, cédage automatique compris. Dès
+que la dernière requête temps réel se termine, le fond est réveillé. Le kill-switch est
+`SARAGOSSA_SERVE_PRIORITY=0`. Sans modèle de fond, rien ne change.
+
+Mesure : `--engines 2`, fond = Qwen3.8-27B-4bit (MTP), qui génère un texte long
+en greedy. Temps réel = TTS Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit streamé, graine 7,
+avec le temps jusqu'au premier morceau PCM. Blocs ABBA/BAAB, priorité coupée (A)
+ou active (B) par redémarrage du serve, 2 blocs, 3 requêtes par cellule :
+n = 12 par condition. Le départ attend un loadavg < 2 et le secteur ; dans le bloc,
+le loadavg allait de 1,9 à 3,7.
+
+| Condition | premier son p50 (min-max) | TTS complet p50 | fond pendant le TTS | fond hors TTS |
+|---|---|---|---|---|
+| seul (sans fond) | 0,152 s | — | — | — |
+| fond, priorité coupée | 0,282 s (0,255-0,348) | 2,46 s | 39,5 à 41,4 tok/s | 43 à 45 tok/s |
+| fond, priorité active | 0,175 s (0,169-0,191) | 0,90 s | 1,9 à 3,3 tok/s | 43 à 44 tok/s |
+
+Ratio B/A du premier son moyen : 0,59 et 0,62 selon le bloc. Le fond reprend
+son débit dès la fin de la requête temps réel.

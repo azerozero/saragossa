@@ -206,7 +206,12 @@ pub struct MemoryProjection {
 /// Erreur de refus mémoire.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 #[error(
-    "mémoire insuffisante : demandé {requested} octets, plafond {limit} octets, libre {available} octets — fermez des applications ou utilisez un modèle plus petit"
+    "mémoire insuffisante : il faut {} de plus, il reste {} sous le plafond de {} (empreinte actuelle {}, manque {}) — fermez des applications, choisissez une quantification plus forte ou un modèle plus petit, ou raccourcissez le contexte (prompt, max_tokens) ; SARAGOSSA_MEMORY_GUARD=0 force le chargement au risque de swap ou d'un arrêt par macOS",
+    human_bytes(*.requested),
+    human_bytes(*.available),
+    human_bytes(*.limit),
+    human_bytes(*.current),
+    human_bytes(.projected.saturating_sub(*.limit))
 )]
 pub struct MemoryGuardError {
     /// Empreinte process actuelle.
@@ -571,6 +576,48 @@ pub fn start_memory_pressure_watcher(
     None
 }
 
+/// Formate une taille en octets en Gio (ou Mio sous 1 Gio), lisible par un humain.
+#[must_use]
+pub fn human_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    // NOTE: la perte de précision f64 au-delà de 2^53 octets est sans effet
+    // sur un affichage à une décimale.
+    #[allow(clippy::cast_precision_loss)]
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} Gio", value / GIB)
+    } else {
+        format!("{:.1} Mio", value / MIB)
+    }
+}
+
+/// Borne basse du K/V d'un prompt de `tokens` tokens, en octets.
+///
+/// `layers` donne, par couche d'attention, sa largeur K/V (`kv_heads ×
+/// head_dim`) et sa fenêtre glissante éventuelle. Chaque valeur compte
+/// `element_bytes` (2 pour le K/V bf16 du prefill par défaut). Borne basse
+/// assumée : scratch, activations et miroirs ne sont pas comptés, pour ne
+/// jamais refuser un prompt qui tiendrait.
+#[must_use]
+pub fn prompt_kv_bytes(
+    tokens: usize,
+    layers: impl IntoIterator<Item = (usize, Option<usize>)>,
+    element_bytes: usize,
+) -> u64 {
+    layers
+        .into_iter()
+        .map(|(kv_dim, window)| {
+            let rows = window.map_or(tokens, |window| window.min(tokens));
+            let bytes = rows
+                .saturating_mul(kv_dim)
+                .saturating_mul(2)
+                .saturating_mul(element_bytes);
+            u64::try_from(bytes).unwrap_or(u64::MAX)
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
 /// Estime la taille des safetensors top-level d'un modèle.
 #[must_use]
 pub fn estimate_model_bytes(path: &Path) -> u64 {
@@ -822,6 +869,95 @@ mod tests {
         assert!(
             start_memory_pressure_watcher(Arc::new(Mutex::new(PurgeRegistry::new()))).is_none()
         );
+    }
+
+    #[test]
+    fn insufficient_memory_message_names_need_budget_and_remedies() {
+        const GIB: u64 = 1 << 30;
+        // Un 27B 4 bits (~15 Gio) sur un Mac 16 Go : plafond Metal ~10,7 Gio.
+        let guard = guard(
+            Arc::new(AtomicU64::new(GIB / 2)),
+            MemoryLimits {
+                static_cap: None,
+                host_memory: Some(16 * GIB),
+                headroom_bytes: 2 * GIB,
+                metal_cap: Some(10 * GIB + 7 * GIB / 10),
+            },
+        );
+        let message = guard
+            .check_allocation(15 * GIB)
+            .expect_err("invariant: 15 Gio ne tiennent pas sous 10,7 Gio")
+            .to_string();
+        for expected in [
+            "il faut 15.0 Gio de plus",
+            "il reste 10.2 Gio",
+            "plafond de 10.7 Gio",
+            "manque 4.8 Gio",
+            "quantification plus forte",
+            "raccourcissez le contexte",
+            "SARAGOSSA_MEMORY_GUARD=0",
+        ] {
+            assert!(
+                message.contains(expected),
+                "{expected:?} absent de {message:?}"
+            );
+        }
+    }
+
+    /// Cas qui tournent sur M5 Max 128 Go (mesurés : 256k à 38 Go de pic) :
+    /// poids + K/V de prefill bf16 + arène bf16 non adoptée restent loin du
+    /// plus bas plafond plausible (working set Metal ~96 Gio).
+    #[test]
+    fn m5_max_long_context_budgets_stay_under_the_cap() {
+        const GIB: u64 = 1 << 30;
+        const CAP: u64 = 96 * GIB;
+        let tokens = 262_144;
+        // (nom, poids Gio, couches globales, kv_dim, couches glissantes, fenêtre)
+        let cases = [
+            ("Qwen3.8-27B 4 bits", 15.2, 16, 4 * 256, 0, 0),
+            ("Qwen3.6-35B-A3B 4 bits", 19.0, 10, 2 * 256, 0, 0),
+            ("flint int4", 21.0, 14, 4 * 128, 35, 513),
+        ];
+        for (name, weights_gib, full, kv_dim, sliding, window) in cases {
+            let layers = std::iter::repeat_n((kv_dim, None), full)
+                .chain(std::iter::repeat_n((kv_dim, Some(window)), sliding));
+            let kv = prompt_kv_bytes(tokens, layers, 2);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let weights = (weights_gib * GIB as f64) as u64;
+            // Prefill puis arène de decode bf16 sans adoption : deux exemplaires.
+            let peak = weights + 2 * kv;
+            assert!(
+                peak < CAP,
+                "{name}: {} >= {}",
+                human_bytes(peak),
+                human_bytes(CAP)
+            );
+        }
+        // 27B à 256k : 16 Gio de K/V bf16 par exemplaire.
+        assert_eq!(
+            prompt_kv_bytes(tokens, std::iter::repeat_n((1024, None), 16), 2),
+            16 * GIB
+        );
+    }
+
+    #[test]
+    fn human_bytes_switches_unit_at_one_gib() {
+        assert_eq!(human_bytes(0), "0.0 Mio");
+        assert_eq!(human_bytes(512 << 20), "512.0 Mio");
+        assert_eq!(human_bytes(3 << 29), "1.5 Gio");
+    }
+
+    #[test]
+    fn prompt_kv_bytes_counts_full_layers_and_caps_windows() {
+        // Deux couches globales kv_dim 1024 et une glissante fenêtre 512, bf16.
+        let layers = [(1024, None), (1024, None), (1024, Some(512))];
+        assert_eq!(prompt_kv_bytes(100, layers, 2), 3 * 100 * 1024 * 2 * 2);
+        assert_eq!(
+            prompt_kv_bytes(4096, layers, 2),
+            (2 * 4096 + 512) * 1024 * 2 * 2
+        );
+        assert_eq!(prompt_kv_bytes(0, layers, 2), 0);
+        assert_eq!(prompt_kv_bytes(usize::MAX, [(2, None)], 2), u64::MAX);
     }
 
     #[test]

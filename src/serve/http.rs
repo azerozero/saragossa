@@ -876,7 +876,7 @@ pub(in crate::serve) fn error_status(error: &ServeError) -> u16 {
         | ServeError::InvalidParameter { .. }
         | ServeError::IncompleteJson(_) => 400,
         ServeError::NotImplemented(_) | ServeError::NotImplementedParameter { .. } => 501,
-        ServeError::Memory(_) => 503,
+        ServeError::Memory(_) | ServeError::Inference(saragossa::InferError::MemoryGuard(_)) => 503,
         ServeError::Io { .. } | ServeError::Inference(_) | ServeError::Batch(_) => 500,
     }
 }
@@ -895,16 +895,25 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 pub(in crate::serve) fn is_authorized(request: &HttpRequest, expected: &str) -> bool {
+    // Un navigateur ne peut pas poser `Authorization` sur un WebSocket : la clé
+    // passe en sous-protocole (`openai-insecure-api-key.` : client OpenAI).
     #[cfg(feature = "ws")]
     if request.method == "GET"
-        && request.route() == "/v1/audio/enhance/ws"
+        && matches!(request.route(), "/v1/audio/enhance/ws" | "/v1/realtime")
         && request
             .header("sec-websocket-protocol")
             .is_some_and(|protocols| {
                 protocols.split(',').any(|p| {
-                    p.trim().strip_prefix("bearer.").is_some_and(|token| {
-                        constant_time_eq(token.as_bytes(), expected.as_bytes())
-                    })
+                    let p = p.trim();
+                    p.strip_prefix("bearer.")
+                        .or_else(|| {
+                            (request.route() == "/v1/realtime")
+                                .then(|| p.strip_prefix("openai-insecure-api-key."))
+                                .flatten()
+                        })
+                        .is_some_and(|token| {
+                            constant_time_eq(token.as_bytes(), expected.as_bytes())
+                        })
                 })
             })
     {
@@ -949,7 +958,7 @@ pub(super) struct HttpRequest {
     pub(super) method: String,
     path: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 impl HttpRequest {
@@ -1200,6 +1209,21 @@ mod tests {
     use super::super::args::ServeArgs;
     use super::super::state::ServeState;
     use super::*;
+
+    #[test]
+    fn memory_guard_refusal_is_a_503_not_a_500() {
+        let refusal = saragossa::MemoryGuardError {
+            current: 0,
+            reserved: 0,
+            requested: 2,
+            projected: 2,
+            limit: 1,
+            available: 1,
+        };
+        let error = ServeError::Inference(saragossa::InferError::MemoryGuard(refusal));
+        assert_eq!(error_status(&error), 503);
+        assert!(error.to_string().contains("mémoire insuffisante"));
+    }
 
     /// Chemin complet d'une connexion sans threads : front puis moteur.
     fn handle_connection<S: Read + Write>(

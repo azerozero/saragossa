@@ -1,6 +1,7 @@
 //! Parsing des options de `saragossa serve`.
 
 use std::env;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -63,6 +64,10 @@ pub(super) struct ServeArgs {
     pub(super) prefix_ssd: saragossa::runtime_flags::ServePrefixSsdOptions,
     /// Moteurs d'inférence parallèles partageant les poids (1 : moteur sériel).
     pub(super) engines: usize,
+    /// Modèles de classe « fond » (vide : aucune classe, comportement d'avant).
+    pub(super) background_models: Vec<String>,
+    /// Part de GPU du fond pendant une requête temps réel (10 à 100).
+    pub(super) background_share: u8,
 }
 
 /// Modèle exposé par `saragossa serve`.
@@ -179,6 +184,9 @@ impl ServeArgs {
         // invariant: `Profile::validate` borne `serve.engines` à 1..=16.
         // Validé après la CLI : `--engines` l'emporte sur un environnement invalide.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
+        let mut background_models = profile.serve.background_models.clone().unwrap_or_default();
+        // invariant: `Profile::validate` borne `serve.background_share` à 10..=100.
+        let mut background_share = profile.serve.background_share.map_or(10, |v| v as u8);
         let mut engines_cli = None;
         let mut iter = args.into_iter();
 
@@ -301,6 +309,19 @@ impl ServeArgs {
                     crate::power_mode::apply_flag(&mut power, "--power-watts", &value)
                         .map_err(ServeError::args)?;
                 }
+                "--background-model" => {
+                    let id = next_value(&mut iter, "--background-model")?;
+                    if !background_models.contains(&id) {
+                        background_models.push(id);
+                    }
+                }
+                "--background-share" => {
+                    background_share =
+                        saragossa::parse_gpu_share(&next_value(&mut iter, "--background-share")?)
+                            .map_err(|e| {
+                            ServeError::args(e.replace("--gpu-share", "--background-share"))
+                        })?;
+                }
                 "--help" | "-h" => return Err(ServeError::args(help_text())),
                 other => return Err(ServeError::args(format!("argument serve inconnu: {other}"))),
             }
@@ -358,12 +379,22 @@ impl ServeArgs {
             power,
             prefix_ssd,
             engines,
+            background_models,
+            background_share,
         })
     }
 
-    /// Renvoie l'adresse TCP `host:port` si TCP est activé.
+    /// Renvoie l'adresse TCP `host:port` si TCP est activé (IPv6 entre crochets).
     pub(super) fn tcp_addr(&self) -> Option<String> {
-        self.port.map(|port| format!("{}:{port}", self.host))
+        self.port.map(|port| match self.host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{}:{port}", self.host),
+        })
+    }
+
+    /// L'écoute TCP sort-elle de la machine (hôte non loopback) ?
+    pub(super) fn tcp_exposed(&self) -> bool {
+        self.port.is_some() && !self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     /// Ajoute un modèle choisi après le parsing, notamment par le picker.
@@ -425,7 +456,7 @@ pub(super) fn help_text() -> String {
         }
     }
     format!(
-        "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] \\
+        "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
          {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
@@ -458,6 +489,12 @@ pub(super) fn help_text() -> String {
          off on an M5 Max (about 5 tok/s on a 27B); --power auto does \
          it on battery only. Unreadable sensors pin the share to 25. Combined with \
          --gpu-share and --auto-yield by minimum; SARAGOSSA_RUST_POWER_QUIET=0 disables it.\n\
+         Priorities: --background-model ID (repeatable, serve.background_models) marks a \
+         chat model as background; while any other request runs (realtime: audio routes, \
+         chat on other models), background generation drops to --background-share N \
+         (serve.background_share, 10..=100, default 10) of the GPU, the minimum with \
+         --gpu-share and --auto-yield; useful with --engines > 1. Output tokens are \
+         unchanged. SARAGOSSA_SERVE_PRIORITY=0 disables it.\n\
          Engines: --engines N (serve.engines, SARAGOSSA_SERVE_ENGINES, 1..={MAX_ENGINES}, \
          default 1, not hot-reloadable) runs N inference threads on one shared copy of the \
          weights, each with its own KV, scratch and block prefix cache; 1 keeps the serial \
@@ -468,11 +505,13 @@ pub(super) fn help_text() -> String {
          load holds the weight registry lock, a derived weight may be built twice on the \
          first concurrent call. See docs/perf/serve-multi-moteur.md.\n\
          Default transport: Unix socket {DEFAULT_SOCKET} (0600). \\
-         --port enables TCP on 127.0.0.1 for grob and requires --api-key \\
-         or {API_KEY_ENV}.\n\
+         --port enables TCP on --host (default {DEFAULT_HOST}) and requires \\
+         {API_KEY_ENV} (or --api-key); a non-loopback --host such as 0.0.0.0 is \\
+         plain HTTP: put an HTTPS proxy in front (tailscale serve, Caddy).\n\
          Endpoints: GET /v1/models, POST /v1/chat/completions, \\
          POST /v1/audio/transcriptions, POST /v1/audio/transcriptions/stream, \
-         POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings"
+         POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings, \
+         GET /v1/realtime (WebSocket)"
     )
 }
 
@@ -489,9 +528,11 @@ fn validate_tcp_args(host: &str, port: Option<u16>, api_key: Option<&str>) -> Se
     if port.is_none() {
         return Ok(());
     }
-    if host != DEFAULT_HOST {
+    // NOTE: une IP seulement, pas de nom résolu : l'interface d'écoute reste
+    // explicite. Le bearer est exigé sur toute écoute TCP, loopback ou non.
+    if host.parse::<IpAddr>().is_err() {
         return Err(ServeError::args(format!(
-            "serve TCP bind refusé: --host doit rester {DEFAULT_HOST}"
+            "--host attend une adresse IP (127.0.0.1, 0.0.0.0, ::), reçu {host:?}"
         )));
     }
     if api_key.map(str::is_empty).unwrap_or(true) {
@@ -612,6 +653,30 @@ mod tests {
             ServeArgs::parse(["--model", "a=/x/a", "--idle-unload-secs", "90"].map(String::from))
                 .expect("args");
         assert_eq!(on.idle_unload_secs, 90);
+    }
+
+    #[test]
+    fn background_models_default_to_none_and_merge_profile_and_cli() {
+        let off = ServeArgs::parse(["--model".into(), "a=/x/a".into()]).expect("args");
+        assert_eq!((off.background_models.len(), off.background_share), (0, 10));
+        let profile = saragossa::runtime_flags::Profile::parse(
+            "[serve]\nbackground_models = [\"a\"]\nbackground_share = 30\n",
+        )
+        .expect("profil");
+        let args = ServeArgs::parse_with(
+            &profile,
+            ["--background-model", "b", "--background-model", "a"].map(String::from),
+        )
+        .expect("args");
+        assert_eq!(args.background_models, ["a", "b"]);
+        assert_eq!(args.background_share, 30);
+        let cli = ServeArgs::parse_with(&profile, ["--background-share", "15"].map(String::from))
+            .expect("args");
+        assert_eq!(cli.background_share, 15, "la CLI gagne");
+        assert!(ServeArgs::parse(["--background-share", "5"].map(String::from)).is_err());
+        assert!(
+            saragossa::runtime_flags::Profile::parse("[serve]\nbackground_share = 5\n").is_err()
+        );
     }
 
     #[test]
@@ -907,18 +972,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_non_loopback_tcp() {
-        let error = ServeArgs::parse([
-            "--port".to_string(),
-            "8090".to_string(),
-            "--host".to_string(),
-            "0.0.0.0".to_string(),
-            "--api-key".to_string(),
-            "secret".to_string(),
-        ])
-        .expect_err("invariant: bind non loopback refusé");
+    fn parse_accepts_explicit_network_host_with_token_only() {
+        let args = |host: &str, key: Option<&str>| {
+            let mut raw = vec!["--port", "8090", "--host", host];
+            raw.extend(key.map(|key| ["--api-key", key]).into_iter().flatten());
+            ServeArgs::parse(raw.into_iter().map(str::to_string))
+        };
+        let lan = args("0.0.0.0", Some("secret")).expect("invariant: hôte réseau explicite");
+        assert_eq!(lan.tcp_addr().as_deref(), Some("0.0.0.0:8090"));
+        assert!(lan.tcp_exposed());
+        let v6 = args("::", Some("secret")).expect("invariant: IPv6 accepté");
+        assert_eq!(v6.tcp_addr().as_deref(), Some("[::]:8090"));
+        let local = args("127.0.0.1", Some("secret")).expect("invariant: loopback");
+        assert!(!local.tcp_exposed());
 
-        assert!(error.to_string().contains("127.0.0.1"));
+        let error = args("0.0.0.0", None).expect_err("invariant: bearer requis hors loopback");
+        assert!(error.to_string().contains("--port requiert --api-key"));
+        let error = args("box.local", Some("secret")).expect_err("invariant: IP exigée");
+        assert!(error.to_string().contains("adresse IP"));
     }
 
     #[test]

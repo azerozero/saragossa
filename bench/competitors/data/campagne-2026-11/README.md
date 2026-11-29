@@ -1,4 +1,4 @@
-# Competitor benchmark, campaigns of 19, 20 and 21 November 2026, M5 Max 128 GiB
+# Competitor benchmark, campaigns of 19, 20, 21 and 28 November 2026, M5 Max 128 GiB
 
 Raw data produced by the harness [`bench/competitors/campaign.py`](../../campaign.py)
 (a self-contained campaign run with a single command), with methodological notes.
@@ -10,6 +10,7 @@ Raw data produced by the harness [`bench/competitors/campaign.py`](../../campaig
 | `20-dfl/` | Nov 20 | saragossa 27B BF16 in AR, MTP and DFlash, `main` 0af2102, after PR #305; 9 entries, 27 measurements |
 | `21-mlx/` | Nov 21 | mlx-lm and mlx-vlm in AR, MTP and DFlash; 27 entries, 81 measurements out of 81 |
 | `21-final/` | Nov 21 | saragossa, mlx and llama.cpp in the same session, `main` 7cb2f3e (PR #309 and #311, build finished at 12:55:32 per `freeze.json` and the `saragossa_build` event); 72 entries, 216 measurements out of 216 |
+| `28-27b4/` | Nov 28-29 | 27B 4-bit only: saragossa AR, MTP (draft depth 2, 3 and 4: `sar-mtp`, `sar-mtp3`, `sar-mtp4`) and DFlash, mlx-lm AR, mlx-vlm MTP, llama.cpp DFlash; `main` c14671d (PR #372), interleaved order, cooldown 90-600 s down to 50 °C; 24 entries, 72 measurements out of 72 |
 
 Per folder:
 
@@ -28,7 +29,7 @@ M5 Max 128 GiB, on AC power, 3 planned repetitions per cell, greedy decoding
 (temperature 0), 256 generated tokens, target prompt lengths of 512, 4096 and
 16384 tokens (the longest actual prompt has 16383), context 20480, load gate
 `loadavg < 2`, cooldown between entries (at least 45 s, then until GPU
-≤ 50 °C, at most 300 s).
+≤ 50 °C, at most 300 s; `28-27b4`: at least 90 s, at most 600 s).
 
 ## Prompts
 
@@ -76,11 +77,29 @@ prompt depends on the commit of the sources.
 - `20-dfl/freeze.json` reports battery power, while the 9 `entry_start` events
   of the journal record `on_ac: true`. The freeze was probably written by an
   earlier launch; that launch is not in the published archives.
+- `28-27b4`: launched on Nov 28 at 18:56, the campaign was stopped after the
+  warmup of its first entry (load gate kept closed by other jobs) and resumed
+  from the same folder on Nov 29 at 06:26; no measurement was lost (25
+  `entry_start` for 24 `entry_done`, log `sar-mtp_r0-a1.log`).
+- `28-27b4`: configurations run in an interleaved ABBA order (the order of the
+  eight configurations is reversed at each repetition). After a purge of `/tmp`,
+  the competing engines were rebuilt identically: the sha256 values of llama.cpp,
+  mlx-lm and mlx-vlm in `freeze.json` match `21-final`, as do those of the weights.
+- `28-27b4`, medians (tok/s, decode): saragossa stays behind mlx-vlm MTP at 4096
+  (52.5 `sar-mtp3`, 50.2 `sar-mtp` versus 55.7) and at 16384 (44.8 `sar-mtp`
+  versus 46.3), and ties at 512 (55.4 versus 55.4). Draft depths 3 and 4 do not
+  close the gap (`sar-mtp4`: 42.6, 41.6 and 36.4). PR #372, included in c14671d,
+  does not act on this path.
+- `28-27b4`, greedy identity, checked after the campaign with the same binary and
+  identical inputs (one shared nonce per length): `sar-mtp`, `sar-mtp3` and
+  `sar-mtp4` produce the same 256 tokens as `sar-ar` at 512, 4096 and 16384.
+  This check is one request per cell and is not part of the published journal.
 
 ## Limits
 
 - Order not counterbalanced: in `21-final`, all competitor entries ran first,
-  then the saragossa entries, after its build.
+  then the saragossa entries, after its build (`28-27b4` is interleaved, see
+  Caveats).
 - The nonce prefixed to each prompt is derived from the entry (model,
   configuration, repetition) and the length: inputs differ by a few tokens across
   configurations.

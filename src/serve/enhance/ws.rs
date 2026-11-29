@@ -86,7 +86,7 @@ impl<R: Read> Read for Until<'_, R> {
         self.0.read(b)
     }
 }
-fn handshake(request: &HttpRequest) -> ServeResult<String> {
+pub(in crate::serve) fn handshake(request: &HttpRequest) -> ServeResult<String> {
     let token = |name: &str, expected: &str| {
         request.header(name).is_some_and(|v| {
             v.split(',')
@@ -212,7 +212,7 @@ fn session(socket: &mut (impl Read + Write), pcm: &mut Pcm<'_>, idle: Duration) 
 fn fail(socket: &mut impl Write, error: &ServeError) {
     let _ = write_frame(socket, 8, &close_code(error).to_be_bytes());
 }
-fn valid_close(bytes: &[u8]) -> bool {
+pub(in crate::serve) fn valid_close(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
@@ -224,7 +224,14 @@ fn valid_close(bytes: &[u8]) -> bool {
         && std::str::from_utf8(&bytes[2..]).is_ok()
 }
 fn read_frame(reader: &mut impl Read) -> Result<(bool, u8, Vec<u8>), (u16, io::Error)> {
-    fn read(reader: &mut impl Read) -> io::Result<(bool, u8, Vec<u8>)> {
+    read_frame_max(reader, MAX_FRAME)
+}
+/// Lit une trame cliente masquée d'au plus `max` octets : (fin, opcode, charge).
+pub(in crate::serve) fn read_frame_max(
+    reader: &mut impl Read,
+    max: usize,
+) -> Result<(bool, u8, Vec<u8>), (u16, io::Error)> {
+    fn read(reader: &mut impl Read, max: usize) -> io::Result<(bool, u8, Vec<u8>)> {
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "cadrage WS invalide");
         let mut head = [0; 2];
         reader.read_exact(&mut head)?;
@@ -253,7 +260,7 @@ fn read_frame(reader: &mut impl Read) -> Result<(bool, u8, Vec<u8>), (u16, io::E
         {
             return Err(bad());
         }
-        if len > MAX_FRAME as u64 {
+        if len > max as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 "trame WS trop grande",
@@ -268,7 +275,7 @@ fn read_frame(reader: &mut impl Read) -> Result<(bool, u8, Vec<u8>), (u16, io::E
         }
         Ok((fin, opcode, bytes))
     }
-    read(reader).map_err(|e| {
+    read(reader, max).map_err(|e| {
         (
             if e.kind() == io::ErrorKind::FileTooLarge {
                 1009
@@ -279,7 +286,11 @@ fn read_frame(reader: &mut impl Read) -> Result<(bool, u8, Vec<u8>), (u16, io::E
         )
     })
 }
-pub(super) fn write_frame(writer: &mut impl Write, opcode: u8, bytes: &[u8]) -> ServeResult<()> {
+pub(in crate::serve) fn write_frame(
+    writer: &mut impl Write,
+    opcode: u8,
+    bytes: &[u8],
+) -> ServeResult<()> {
     (|| -> io::Result<()> {
         writer.write_all(&[0x80 | opcode])?;
         match bytes.len() {

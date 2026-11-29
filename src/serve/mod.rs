@@ -5,7 +5,8 @@
 //! thread par connexion lisent les requêtes, refusent un bearer invalide avant
 //! de lire le corps et servent `/health` et `/v1/models` même pendant une
 //! génération. L'inférence reste sérielle sur le thread moteur, le thread
-//! principal qui possède `ServeState` ; un client parti pendant l'attente en
+//! principal qui possède `ServeState`, sauf STT et TTS configurés qui ont
+//! chacun leur voie (thread moteur et file) ; un client parti pendant l'attente en
 //! file n'est détecté qu'à l'écriture de la réponse. Une panique dans un thread de
 //! connexion ne coûte que cette connexion et n'abat plus le process ; une
 //! panique moteur l'abat toujours.
@@ -45,7 +46,9 @@
 //! `serve.gpu_share`, `serve.idle_unload_secs` et la liste `[[models]]` ;
 //! tout autre changement ou chemin de modèle illisible est refusé en bloc (voir
 //! `reload`). `--auto-yield` (opt-in, macOS) baisse `gpu_share` tant que
-//! l'utilisateur se sert du Mac (voir `auto_yield`).
+//! l'utilisateur se sert du Mac (voir `auto_yield`). `--background-model ID`
+//! (opt-in) bride les requêtes de ce modèle pendant le temps réel (voir
+//! `priority`).
 //!
 //! SIGUSR2 relaie sans coupure vers le binaire du même chemin (ou
 //! `--upgrade-binary PATH`) : l'enfant hérite de la socket d'écoute, puis
@@ -72,6 +75,8 @@ mod auto_yield;
 #[cfg(feature = "serve")]
 mod cache;
 #[cfg(feature = "serve")]
+mod cancel;
+#[cfg(feature = "serve")]
 mod dispatch;
 #[cfg(feature = "embed")]
 #[cfg(feature = "serve")]
@@ -89,7 +94,11 @@ mod http;
 mod model_selection;
 pub(crate) mod mtp;
 #[cfg(feature = "serve")]
+mod priority;
+#[cfg(feature = "serve")]
 mod protocol;
+#[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
+mod realtime;
 #[cfg(all(feature = "serve", unix))]
 mod relay;
 #[cfg(feature = "serve")]
@@ -191,6 +200,16 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     if let Some(config) = args.auto_yield {
         auto_yield::spawn(config);
     }
+    if let Some(id) = args
+        .background_models
+        .iter()
+        .find(|id| !args.models.iter().any(|model| &model.id == *id))
+    {
+        return Err(boxed_error(error::ServeError::args(format!(
+            "--background-model {id}: modèle non enregistré"
+        ))));
+    }
+    priority::configure(args.background_models.clone(), args.background_share);
     crate::power_mode::spawn(args.power);
     reload::set_launch_models(&args.models);
     reload::set_idle_unload_secs(args.idle_unload_secs);
@@ -213,6 +232,12 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         state.preload().map_err(boxed_error)?;
     }
     if let Some(addr) = args.tcp_addr() {
+        if args.tcp_exposed() {
+            eprintln!(
+                "saragossa serve: écoute réseau sur {addr} en HTTP clair (bearer requis) ; \
+                 exposer via un proxy HTTPS (tailscale serve, Caddy)"
+            );
+        }
         let api_key = args
             .api_key
             .as_deref()
