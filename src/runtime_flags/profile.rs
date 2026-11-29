@@ -119,6 +119,12 @@ pub struct ServeSection {
     pub auto_yield_dynamic: Option<bool>,
     /// Secondes d'inactivité avant de rendre la part configurée (défaut 60).
     pub auto_yield_idle_secs: Option<u64>,
+    /// Équivalent de `--power` : `default`, `quiet` ou `auto` (batterie seule).
+    pub power: Option<String>,
+    /// Équivalent de `--power-temp-c` : seuil de température GPU du mode silencieux.
+    pub power_temp_c: Option<f64>,
+    /// Équivalent de `--power-watts` : plafond de puissance système moyenne.
+    pub power_watts: Option<f64>,
     /// Délai max de vidage de l'ancien processus après un relais SIGUSR2.
     pub drain_timeout_secs: Option<u64>,
     /// Relais SIGUSR2 : `auto` (défaut), `parallel` ou `sequential`.
@@ -256,6 +262,28 @@ impl Profile {
                 return Err(err("engine.backend", "attendu \"cpu\" ou \"metal\""));
             }
         }
+        if let Some(power) = &self.serve.power {
+            if !matches!(power.as_str(), "default" | "quiet" | "auto") {
+                return Err(err(
+                    "serve.power",
+                    "attendu \"default\", \"quiet\" ou \"auto\"",
+                ));
+            }
+        }
+        if !self
+            .serve
+            .power_temp_c
+            .is_none_or(|v| (30.0..=105.0).contains(&v))
+        {
+            return Err(err("serve.power_temp_c", "doit être dans 30..=105"));
+        }
+        if !self
+            .serve
+            .power_watts
+            .is_none_or(|v| (5.0..=300.0).contains(&v))
+        {
+            return Err(err("serve.power_watts", "doit être dans 5..=300"));
+        }
         if let Some(mode) = &self.serve.relay_mode {
             if !matches!(mode.as_str(), "auto" | "parallel" | "sequential") {
                 return Err(err(
@@ -369,6 +397,19 @@ impl Profile {
                 None,
                 "60",
                 num(s.auto_yield_idle_secs),
+            ),
+            r("serve.power", None, "default", s.power.clone()),
+            r(
+                "serve.power_temp_c",
+                None,
+                "55",
+                s.power_temp_c.map(|v| v.to_string()),
+            ),
+            r(
+                "serve.power_watts",
+                None,
+                "30",
+                s.power_watts.map(|v| v.to_string()),
             ),
             r(
                 "serve.drain_timeout_secs",
