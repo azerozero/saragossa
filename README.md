@@ -132,7 +132,7 @@ the **single-user latency × Apple Silicon** quadrant:
 | `POST /v1/messages` | Anthropic Messages shim + `tool_use` (drivable by Claude Code) |
 | `POST /v1/audio/transcriptions` | Whisper STT (multipart `file`: WAV, MP3, M4A/AAC, OGG Vorbis/Opus, WebM Opus, FLAC; `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
 | `POST /v1/audio/transcriptions/stream` | Whisper STT with incremental input (chunked PCM, see [docs/stt-streaming.md](docs/stt-streaming.md)) |
-| `POST /v1/audio/speech` | Qwen3 TTS (JSON → WAV, or chunked PCM with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
+| `POST /v1/audio/speech` | Qwen3 TTS (JSON → `response_format` `wav`/`pcm`, chunked with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
 | `POST /v1/embeddings` | e5-small embeddings (opt-in `--embed-model`) |
 
 ## Design principles
@@ -478,10 +478,11 @@ Prerequisite: the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain
 
 ### Streaming audio over HTTP
 
-CustomVoice accepts `voice` (default: `serena`). An unknown voice (`alloy`,
-`nova`...) falls back to Serena and returns `X-Saragossa-TTS-Voice-Fallback`
-with the requested name, in WAV and in streaming alike. The cause is logged on
-stderr. VoiceDesign and CustomVoice use the snapshot's sampling with a
+CustomVoice accepts `voice` (default: `serena`, case-insensitive). An OpenAI
+voice name absent from the model (`alloy`, `nova`...) falls back to Serena and
+returns `X-Saragossa-TTS-Voice-Fallback` with the requested name, in WAV and in
+streaming alike; the cause is logged on stderr. Any other unknown voice returns
+HTTP 400 listing the model's voices. VoiceDesign and CustomVoice use the snapshot's sampling with a
 deterministic seed; `seed` selects it per request. See the
 [TTS generation policy](docs/tts-generation.md) for the parameters, the greedy
 flag of the oracles and the stop reasons.
@@ -494,6 +495,14 @@ little-endian mono PCM, with no WAV header** (`Content-Type: audio/pcm`). The
 codec's native rate is given by `X-Saragossa-Audio-Sample-Rate` (usually
 24000 Hz); each sample uses the same conversion as the WAV. `model` is still
 accepted and has no effect. `stream: true` alone selects this PCM format.
+
+`response_format` follows the OpenAI names: `wav` (default without `stream`)
+and `pcm` (raw s16le mono, rate in `X-Saragossa-Audio-Sample-Rate`), complete or
+streamed. `{"response_format":"wav","stream":true}` streams a WAV whose RIFF
+and data sizes are `0xFFFFFFFF` (unknown length). `mp3`, `opus`, `aac` and
+`flac` return HTTP 400: no pure-Rust encoder is bundled. `stream_format:
+"audio"` is accepted, `"sse"` returns 400; `speed` and `instructions` are
+ignored.
 
 The existing audio cap and `SARAGOSSA_TTS_MAX_FRAMES` apply to both modes. In
 streaming, `X-Saragossa-TTS-Frame-Limit-Reached` is an **HTTP trailer**,

@@ -6,8 +6,12 @@
 //! - `POST /v1/audio/diarization` : diarisation Nemotron-3-Diarization, même
 //!   multipart (`file` = WAV, `response_format` = `json` par défaut ou `rttm`),
 //!   réponse `{"duration", "segments": [{"speaker", "start", "end"}]}`.
-//! - `POST /v1/audio/speech` : TTS Qwen3, requête JSON `{"model", "input", "voice"?}`,
-//!   réponse WAV par défaut, ou PCM s16le mono chunked avec `stream: true`.
+//! - `POST /v1/audio/speech` : TTS Qwen3, requête JSON `{"model", "input", "voice"?,
+//!   "response_format"?, "stream"?}` : WAV (défaut) ou `pcm` (s16le mono, débit
+//!   dans `X-Saragossa-Audio-Sample-Rate`), complet ou chunked avec `stream: true`.
+//!   `mp3`, `opus`, `aac` et `flac` répondent 400 (aucun encodeur pur Rust).
+//!   Une voix OpenAI (`alloy`…) absente du modèle retombe sur la voix par
+//!   défaut ; toute autre voix inconnue répond 400 avec la liste des voix.
 //!
 //! - `POST /v1/audio/enhance` (extension saragossa) : débruitage DeepFilterNet3,
 //!   WAV/multipart en duplex, réponse WAV mono 48 kHz : voir [`super::enhance`].
@@ -445,6 +449,10 @@ impl SpeechSynthesis for AudioState {
                 let Some(requested) = voice else {
                     return Err(cause.into());
                 };
+                if !is_openai_voice(requested) {
+                    let voices = &model.assets.model_config.talker_config.spk_id;
+                    return Err(unknown_voice(requested, voices.keys()));
+                }
                 // Le défaut est résolu à nouveau pour ne pas conserver la voix
                 // d'une requête précédente. Un défaut invalide reste une erreur.
                 model.with_request_voice(None, seed, || ())?;
@@ -477,6 +485,79 @@ impl SpeechSynthesis for AudioState {
             model.synthesize_default_streaming(text, max_frames, on_audio)
         })??)
     }
+}
+
+/// Voix de l'API OpenAI : un client qui n'en connaît pas d'autre (Open WebUI,
+/// SDK) obtient la voix par défaut plutôt qu'une erreur.
+#[cfg(feature = "tts")]
+const OPENAI_VOICES: [&str; 13] = [
+    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
+    "shimmer", "verse",
+];
+
+#[cfg(feature = "tts")]
+fn is_openai_voice(voice: &str) -> bool {
+    OPENAI_VOICES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(voice))
+}
+
+/// Erreur 400 d'une voix hors modèle, avec les voix disponibles triées.
+#[cfg(feature = "tts")]
+fn unknown_voice<'a>(requested: &str, voices: impl Iterator<Item = &'a String>) -> ServeError {
+    let mut voices: Vec<&str> = voices.map(String::as_str).collect();
+    voices.sort_unstable();
+    ServeError::Http(format!(
+        "voix inconnue {requested:?} pour ce modèle TTS; voix disponibles: {}",
+        voices.join(", ")
+    ))
+}
+
+/// Conteneur de sortie TTS (`response_format`).
+#[cfg(feature = "tts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioContainer {
+    /// WAV PCM s16 mono, défaut.
+    Wav,
+    /// PCM s16le mono brut, comme `response_format: "pcm"` d'OpenAI.
+    Pcm,
+}
+
+#[cfg(feature = "tts")]
+impl AudioContainer {
+    /// Sans `response_format` : WAV, ou PCM en flux (comportement historique
+    /// de `stream: true`). OpenAI choisirait mp3, que saragossa n'encode pas.
+    fn parse(value: Option<&str>, stream: bool) -> ServeResult<Self> {
+        match value.map(str::to_ascii_lowercase).as_deref() {
+            None if stream => Ok(Self::Pcm),
+            None | Some("wav") => Ok(Self::Wav),
+            Some("pcm") => Ok(Self::Pcm),
+            Some("mp3" | "opus" | "aac" | "flac") => Err(ServeError::InvalidParameter {
+                param: "response_format",
+                message: "seuls wav et pcm sont produits (aucun encodeur mp3, opus, aac ou flac pur Rust embarqué)",
+            }),
+            Some(_) => Err(ServeError::InvalidParameter {
+                param: "response_format",
+                message: "valeurs acceptées: wav, pcm",
+            }),
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::Pcm => "audio/pcm",
+        }
+    }
+}
+
+/// Sortie demandée par une requête `/v1/audio/speech`.
+#[cfg(feature = "tts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SpeechFormat {
+    pub(super) container: AudioContainer,
+    /// Corps chunked émis pendant la synthèse (`stream: true`).
+    pub(super) stream: bool,
 }
 
 #[cfg(feature = "tts")]
@@ -538,20 +619,25 @@ pub(super) fn handle_speech<S: Write>(
         body,
         // Nom canonique depuis l'origine : pas d'alias `RETI_` à honorer ici.
         saragossa::runtime_flags::env_var_exact(TTS_MAX_FRAMES_ENV).as_deref(),
-        |stream, text, max_frames, streaming, voice, seed| {
+        |stream, text, max_frames, format, voice, seed| {
             let fallback = audio.configure_voice(voice, seed)?;
-            if !streaming {
+            if !format.stream {
                 return send_speech(
                     stream,
+                    format.container,
                     &audio.synthesize(text, max_frames)?,
                     fallback.as_deref(),
                 );
             }
             // Le chargement peut encore produire une erreur HTTP avant les en-têtes.
             let sample_rate = audio.stream_sample_rate()?;
-            send_speech_stream(stream, sample_rate, fallback.as_deref(), |on_audio| {
-                audio.synthesize_streaming(text, max_frames, on_audio)
-            })
+            send_speech_stream(
+                stream,
+                format.container,
+                sample_rate,
+                fallback.as_deref(),
+                |on_audio| audio.synthesize_streaming(text, max_frames, on_audio),
+            )
         },
     )
 }
@@ -563,10 +649,29 @@ fn handle_speech_with<S: Write>(
     stream: &mut S,
     body: &[u8],
     override_value: Option<&str>,
-    synthesize: impl FnOnce(&mut S, &str, usize, bool, Option<&str>, Option<u64>) -> ServeResult<()>,
+    synthesize: impl FnOnce(
+        &mut S,
+        &str,
+        usize,
+        SpeechFormat,
+        Option<&str>,
+        Option<u64>,
+    ) -> ServeResult<()>,
 ) -> ServeResult<()> {
     let request: SpeechRequest = serde_json::from_slice(body)
         .map_err(|e| ServeError::json("désérialisation audio/speech", e))?;
+    let container = AudioContainer::parse(request.response_format.as_deref(), request.stream)?;
+    // `audio` (défaut OpenAI) est le flux d'octets bruts servi ici ; pas de SSE.
+    if request
+        .stream_format
+        .as_deref()
+        .is_some_and(|value| !value.eq_ignore_ascii_case("audio"))
+    {
+        return Err(ServeError::InvalidParameter {
+            param: "stream_format",
+            message: "seul 'audio' est pris en charge",
+        });
+    }
     let input = request.input.trim();
     if input.is_empty() {
         return Err(ServeError::Http(
@@ -577,7 +682,10 @@ fn handle_speech_with<S: Write>(
         stream,
         input,
         tts_max_frames(input, override_value),
-        request.stream,
+        SpeechFormat {
+            container,
+            stream: request.stream,
+        },
         request.voice.as_deref(),
         request.seed,
     )
@@ -605,10 +713,14 @@ fn voice_fallback_header(voice: Option<&str>) -> Option<(&'static str, String)> 
 #[cfg(feature = "tts")]
 fn send_speech<S: Write>(
     stream: &mut S,
+    container: AudioContainer,
     output: &TtsSynthesisOutput,
     fallback: Option<&str>,
 ) -> ServeResult<()> {
-    let wav = mono_f32_to_wav(&output.samples, output.sample_rate)?;
+    let audio = match container {
+        AudioContainer::Wav => mono_f32_to_wav(&output.samples, output.sample_rate)?,
+        AudioContainer::Pcm => pcm_s16le(&output.samples),
+    };
     let mut headers = vec![
         (
             "X-Saragossa-TTS-Frame-Limit-Reached",
@@ -619,14 +731,27 @@ fn send_speech<S: Write>(
             output.stop_reason.as_str().into(),
         ),
     ];
+    if container == AudioContainer::Pcm {
+        headers.push((
+            "X-Saragossa-Audio-Sample-Rate",
+            output.sample_rate.to_string(),
+        ));
+    }
     headers.extend(voice_fallback_header(fallback));
-    write_headers(stream, 200, "OK", "audio/wav", Some(wav.len()), headers)?;
+    write_headers(
+        stream,
+        200,
+        "OK",
+        container.content_type(),
+        Some(audio.len()),
+        headers,
+    )?;
     stream
-        .write_all(&wav)
-        .map_err(|e| ServeError::io("écriture réponse WAV", e))?;
+        .write_all(&audio)
+        .map_err(|e| ServeError::io("écriture réponse audio", e))?;
     stream
         .flush()
-        .map_err(|e| ServeError::io("flush réponse WAV", e))
+        .map_err(|e| ServeError::io("flush réponse audio", e))
 }
 
 // L'écriture reste synchrone sur le thread moteur : pas de producteur détaché
@@ -634,6 +759,7 @@ fn send_speech<S: Write>(
 #[cfg(feature = "tts")]
 fn send_speech_stream<S: Write>(
     stream: &mut S,
+    container: AudioContainer,
     sample_rate: u32,
     fallback: Option<&str>,
     synthesize: impl FnOnce(
@@ -645,7 +771,7 @@ fn send_speech_stream<S: Write>(
             stream,
             200,
             "OK",
-            "audio/pcm",
+            container.content_type(),
             None,
             [
                 ("Transfer-Encoding", "chunked".into()),
@@ -659,6 +785,10 @@ fn send_speech_stream<S: Write>(
             .chain(voice_fallback_header(fallback))
             .collect(),
         )?;
+        if container == AudioContainer::Wav {
+            write_chunk(stream, &streaming_wav_header(sample_rate))
+                .map_err(|e| ServeError::io("en-tête WAV streamé", e))?;
+        }
         stream
             .flush()
             .map_err(|e| ServeError::io("flush en-têtes PCM", e))?;
@@ -690,14 +820,50 @@ fn write_pcm_chunk<S: Write>(stream: &mut S, samples: &[f32]) -> std::io::Result
     if samples.is_empty() {
         return Ok(());
     }
-    let pcm: Vec<u8> = samples
+    write_chunk(stream, &pcm_s16le(samples))?;
+    stream.flush()
+}
+
+#[cfg(feature = "tts")]
+fn write_chunk<S: Write>(stream: &mut S, bytes: &[u8]) -> std::io::Result<()> {
+    write!(stream, "{:x}\r\n", bytes.len())?;
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")
+}
+
+#[cfg(feature = "tts")]
+fn pcm_s16le(samples: &[f32]) -> Vec<u8> {
+    samples
         .iter()
         .flat_map(|&sample| pcm_i16(sample).to_le_bytes())
-        .collect();
-    write!(stream, "{:x}\r\n", pcm.len())?;
-    stream.write_all(&pcm)?;
-    stream.write_all(b"\r\n")?;
-    stream.flush()
+        .collect()
+}
+
+/// En-tête WAV PCM s16 mono d'un flux de longueur inconnue : tailles RIFF et
+/// data à `u32::MAX`, convention des lecteurs pour un WAV streamé.
+#[cfg(feature = "tts")]
+fn streaming_wav_header(sample_rate: u32) -> [u8; 44] {
+    let mut header = [0_u8; 44];
+    let fields: [&[u8]; 12] = [
+        b"RIFF",
+        &u32::MAX.to_le_bytes(),
+        b"WAVEfmt ",
+        &16_u32.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &1_u16.to_le_bytes(),
+        &sample_rate.to_le_bytes(),
+        &sample_rate.saturating_mul(2).to_le_bytes(),
+        &2_u16.to_le_bytes(),
+        &16_u16.to_le_bytes(),
+        b"data",
+        &u32::MAX.to_le_bytes(),
+    ];
+    let mut at = 0;
+    for field in fields {
+        header[at..at + field.len()].copy_from_slice(field);
+        at += field.len();
+    }
+    header
 }
 
 #[cfg(any(feature = "tts", feature = "denoise"))]
@@ -715,9 +881,15 @@ struct SpeechRequest {
     voice: Option<String>,
     #[serde(default)]
     seed: Option<u64>,
-    /// Extension explicite : PCM s16le mono chunked au lieu du WAV complet.
+    /// Corps chunked émis pendant la synthèse au lieu d'un fichier complet.
     #[serde(default)]
     stream: bool,
+    /// `wav` (défaut) ou `pcm` ; les autres formats OpenAI répondent 400.
+    #[serde(default)]
+    response_format: Option<String>,
+    /// `audio` seul (défaut OpenAI) ; `sse` répond 400.
+    #[serde(default)]
+    stream_format: Option<String>,
 }
 
 #[cfg(any(feature = "stt", feature = "diar"))]
@@ -865,15 +1037,22 @@ mod tests {
                 &mut response,
                 body.as_bytes(),
                 override_value,
-                |stream, input, max_frames, streaming, voice, seed| {
+                |stream, input, max_frames, format, voice, seed| {
                     assert_eq!(voice, Some("vivian"));
                     assert_eq!(seed, Some(123));
                     called = true;
-                    assert!(!streaming);
+                    assert_eq!(
+                        format,
+                        SpeechFormat {
+                            container: AudioContainer::Wav,
+                            stream: false
+                        }
+                    );
                     assert_eq!(input, text);
                     assert_eq!(max_frames, expected_frames);
                     send_speech(
                         stream,
+                        AudioContainer::Wav,
                         &TtsSynthesisOutput {
                             codes: Vec::new(),
                             samples: vec![0.0],
@@ -906,7 +1085,7 @@ mod tests {
                 },
             };
             let mut response = Vec::new();
-            send_speech(&mut response, &output, None)?;
+            send_speech(&mut response, AudioContainer::Wav, &output, None)?;
             let split = response
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
