@@ -236,7 +236,7 @@ mod tests {
     ///   (kernels decode contre prefill) : |Δ| ≤ 0,1 nat ;
     /// - perplexité du score contre celle des logits de `kl-eval` : écart
     ///   relatif ≤ 1e-4.
-    #[cfg(gpu_metal)]
+    #[cfg(all(gpu_metal, feature = "devtools"))]
     #[test]
     #[ignore = "poids locaux requis (SARAGOSSA_TEST_LOGPROBS_MODEL), lancer sous verrou GPU"]
     fn local_model_logprobs_match_default_paths_and_kl_eval() {

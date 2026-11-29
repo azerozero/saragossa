@@ -204,7 +204,7 @@ impl CausalDecoder {
         Ok(entries)
     }
 
-    /// Plafond de tokens d'un score : [`SCORE_MAX_TOKENS`] borné par le
+    /// Plafond de tokens d'un score : `SCORE_MAX_TOKENS` (8192) borné par le
     /// contexte du modèle.
     #[must_use]
     pub fn score_max_tokens(&self) -> usize {
