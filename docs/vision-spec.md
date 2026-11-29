@@ -104,8 +104,10 @@ en f32 (≈ 4 octets par paramètre, 1,8 Go pour 27 × 1152) et
 `encode(&PreprocessedImage)` rend les embeddings après merger,
 `[H/16 × W/16 / 4, largeur LLM]`. Images seulement (T=1) ; aucun Metal.
 Les tables d'interpolation sont recalculées en Rust en reproduisant
-`torch.linspace` f32 sur CPU arm64, chemin vectoriel compris ; un test exige
-l'égalité bit à bit avec les trois tables exportées.
+`torch.linspace` f32 de PyTorch 2.12 sur CPU arm64 : la moitié haute
+`47 − step × k` y est fusionnée (FMA, un arrondi). La formule non fusionnée
+diverge d'un ulp dès 15 patchs de côté. Les tests exigent l'égalité bit à bit
+avec les trois tables exportées et avec l'empreinte de torch pour n = 2..1024.
 
 Seuil **figé avant la première comparaison** aux vrais poids, par image :
 `‖rust − ref‖₂ / ‖ref‖₂ ≤ 1e-4` et `max|rust − ref| ≤ 1e-3 × max|ref|`.
