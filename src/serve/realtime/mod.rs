@@ -30,8 +30,8 @@ mod vad;
 
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -56,8 +56,8 @@ use super::streaming::CompletionStreamEvent;
 const IDLE: Duration = Duration::from_secs(300);
 /// Message client maximal (base64) : environ 65 s de PCM 24 kHz.
 const MAX_MESSAGE: usize = 4 << 20;
-/// Messages en attente de la boucle de session ; au-delà, un job qui produit
-/// des deltas coupe sa réponse (client trop lent).
+/// Messages comptés en attente de la boucle de session ; au-delà, un job qui
+/// produit des deltas coupe sa réponse (client trop lent) et le lecteur attend.
 const CHANNEL: usize = 256;
 /// Mémoire de conversation, en tokens estimés.
 const MEMORY_TOKENS: usize = 4096;
@@ -178,12 +178,16 @@ fn query_model(query: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Sous-protocole renvoyé : un navigateur exige l'un de ceux proposés.
-fn chosen_protocol(offered: Option<&str>) -> Option<&str> {
-    let protocols = || offered.unwrap_or("").split(',').map(str::trim);
-    protocols().find(|p| *p == "realtime").or_else(|| {
-        protocols().find(|p| p.starts_with("bearer.") || p.starts_with("openai-insecure-api-key."))
-    })
+/// Sous-protocole renvoyé : `realtime` s'il est proposé. Un sous-protocole
+/// porteur de clé (`bearer.`, `openai-insecure-api-key.`) n'est jamais
+/// renvoyé ; un navigateur doit donc proposer aussi `realtime`, comme le
+/// client OpenAI.
+fn chosen_protocol(offered: Option<&str>) -> Option<&'static str> {
+    offered
+        .unwrap_or("")
+        .split(',')
+        .any(|p| p.trim() == "realtime")
+        .then_some("realtime")
 }
 
 /// Message vers la boucle de session, du lecteur ou d'un job moteur.
@@ -235,15 +239,53 @@ enum Msg {
     },
 }
 
+/// Canal vers la session. Non borné, mais les messages comptés (lecteur,
+/// deltas LLM, audio) sont plafonnés à [`CHANNEL`] en attente ; les fins de
+/// job, rares et petites, ne sont jamais refusées ni perdues.
+#[derive(Clone)]
+struct Outbox {
+    tx: Sender<(bool, Msg)>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Outbox {
+    /// Delta ou audio d'un job : refusé (`false`) si la session est en retard.
+    fn try_stream(&self, msg: Msg) -> bool {
+        if self.pending.fetch_add(1, Ordering::AcqRel) >= CHANNEL {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        if self.tx.send((true, msg)).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        true
+    }
+
+    /// Message du lecteur : attend de la place (contre-pression sur le
+    /// client) ; `false` si la session est partie.
+    fn send_waiting(&self, msg: Msg) -> bool {
+        while self.pending.load(Ordering::Acquire) >= CHANNEL {
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        self.tx.send((true, msg)).is_ok()
+    }
+
+    /// Fin de job : toujours remise tant que la session vit.
+    fn send_final(&self, msg: Msg) {
+        let _ = self.tx.send((false, msg));
+    }
+}
+
 /// Résultat d'un job moteur : envoyé une fois, ou `fallback` si le job
 /// panique en cours de route (créé au début du job, sur le thread moteur).
 struct Reply {
-    tx: SyncSender<Msg>,
+    tx: Outbox,
     fallback: Option<Msg>,
 }
 
 impl Reply {
-    fn new(tx: SyncSender<Msg>, fallback: Msg) -> Self {
+    fn new(tx: Outbox, fallback: Msg) -> Self {
         Self {
             tx,
             fallback: Some(fallback),
@@ -252,32 +294,14 @@ impl Reply {
 
     fn send(mut self, msg: Msg) {
         self.fallback = None;
-        deliver(&self.tx, msg);
+        self.tx.send_final(msg);
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
         if let Some(msg) = self.fallback.take() {
-            deliver(&self.tx, msg);
-        }
-    }
-}
-
-/// Envoie depuis le thread moteur sans le bloquer plus de 2 s derrière un
-/// client qui ne lit plus.
-///
-/// ponytail: sondage borné ; un message perdu laisse la réponse en cours
-/// jusqu'à `response.cancel` ou une interruption. Un canal dédié aux fins de
-/// job si ce cas se voit.
-fn deliver(tx: &SyncSender<Msg>, mut msg: Msg) {
-    for _ in 0..200 {
-        match tx.try_send(msg) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => return,
-            Err(TrySendError::Full(back)) => {
-                msg = back;
-                thread::sleep(Duration::from_millis(10));
-            }
+            self.tx.send_final(msg);
         }
     }
 }
@@ -307,7 +331,11 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
-    let (tx, rx) = sync_channel(CHANNEL);
+    let (tx, rx) = channel();
+    let tx = Outbox {
+        tx,
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
     let config = Arc::new(Mutex::new(SessionConfig::new(model)));
     let ids = Arc::new(Ids::default());
     {
@@ -336,16 +364,14 @@ where
     };
     let outcome = session.run(&rx);
     turns.close();
+    // Débloque un lecteur en attente de place : son envoi suivant échoue.
+    session.tx.pending.store(0, Ordering::Release);
+    drop(rx);
     outcome
 }
 
 /// Lit les trames du client jusqu'à la fermeture ou une erreur.
-fn read_loop(
-    mut reader: impl Read,
-    tx: &SyncSender<Msg>,
-    config: &Mutex<SessionConfig>,
-    ids: &Ids,
-) {
+fn read_loop(mut reader: impl Read, tx: &Outbox, config: &Mutex<SessionConfig>, ids: &Ids) {
     let mut input = InputBuffer::default();
     let mut speech_item = None;
     let mut message = Vec::new();
@@ -371,7 +397,7 @@ fn read_loop(
                 }
             }
             9 => {
-                if tx.send(Msg::Pong(bytes)).is_err() {
+                if !tx.send_waiting(Msg::Pong(bytes)) {
                     return;
                 }
                 continue;
@@ -390,13 +416,13 @@ fn read_loop(
             let msgs = on_text(&message, &mut input, &mut speech_item, config, ids);
             message.clear();
             for msg in msgs {
-                if tx.send(msg).is_err() {
+                if !tx.send_waiting(msg) {
                     return;
                 }
             }
         }
     };
-    let _ = tx.send(Msg::Closed(code));
+    tx.send_final(Msg::Closed(code));
 }
 
 /// Traite un événement client côté lecteur : audio et configuration ici,
@@ -622,7 +648,7 @@ struct Session<'a, W> {
     config: Arc<Mutex<SessionConfig>>,
     ids: Arc<Ids>,
     turns: Turns,
-    tx: SyncSender<Msg>,
+    tx: Outbox,
     run: Run<'a>,
     memory: Memory,
     response: Option<Response>,
@@ -635,13 +661,16 @@ struct Session<'a, W> {
 }
 
 impl<W: Write> Session<'_, W> {
-    fn run(&mut self, rx: &Receiver<Msg>) -> ServeResult<()> {
+    fn run(&mut self, rx: &Receiver<(bool, Msg)>) -> ServeResult<()> {
         let session = lock(&self.config).to_json(&self.id);
         self.send(json!({"type": "session.created", "session": session}))?;
         loop {
-            let Ok(msg) = rx.recv() else {
+            let Ok((counted, msg)) = rx.recv() else {
                 return Ok(());
             };
+            if counted {
+                self.tx.pending.fetch_sub(1, Ordering::AcqRel);
+            }
             match msg {
                 Msg::Closed(code) => {
                     let _ = write_frame(self.out, 8, &code.to_be_bytes());
@@ -902,6 +931,20 @@ impl<W: Write> Session<'_, W> {
         let created = events::response(&response.id, "in_progress", None, &response.item_id, None);
         self.response = Some(response);
         self.send(json!({"type": "response.created", "response": created}))?;
+        let (id, item_id) = self
+            .response
+            .as_ref()
+            .map(|r| (r.id.clone(), r.item_id.clone()))
+            .unwrap_or_default();
+        self.send(
+            json!({"type": "response.output_item.added", "response_id": id,
+            "output_index": 0, "item": events::assistant_item(&item_id, "in_progress", None)}),
+        )?;
+        self.send(
+            json!({"type": "response.content_part.added", "response_id": id,
+            "item_id": item_id, "output_index": 0, "content_index": 0,
+            "part": {"type": "output_audio", "transcript": ""}}),
+        )?;
         let token = self.turns.token();
         let tx = self.tx.clone();
         let check = token.clone();
@@ -915,11 +958,16 @@ impl<W: Write> Session<'_, W> {
             );
             let result = engine.complete(chat, &mut |delta| {
                 check.check()?;
-                tx.try_send(Msg::Delta {
+                if tx.try_stream(Msg::Delta {
                     seq,
                     text: delta.to_owned(),
-                })
-                .map_err(|_| ServeError::args("client realtime trop lent, réponse coupée"))
+                }) {
+                    Ok(())
+                } else {
+                    Err(ServeError::args(
+                        "client realtime trop lent, réponse coupée",
+                    ))
+                }
             });
             reply.send(Msg::Completed {
                 seq,
@@ -982,8 +1030,13 @@ impl<W: Write> Session<'_, W> {
                     .iter()
                     .flat_map(|&s| super::audio::pcm_i16(s).to_le_bytes())
                     .collect();
-                tx.try_send(Msg::Audio { seq, pcm })
-                    .map_err(|_| saragossa::InferError::Config("client realtime trop lent".into()))
+                if tx.try_stream(Msg::Audio { seq, pcm }) {
+                    Ok(())
+                } else {
+                    Err(saragossa::InferError::Config(
+                        "client realtime trop lent, réponse coupée".into(),
+                    ))
+                }
             });
             reply.send(Msg::Spoken {
                 seq,
@@ -1034,6 +1087,15 @@ impl<W: Write> Session<'_, W> {
             r.cuts.last().map_or(0, |(_, len)| *len)
         };
         let text = r.transcript[..heard].to_string();
+        self.send(
+            json!({"type": "response.content_part.done", "response_id": r.id,
+            "item_id": r.item_id, "output_index": 0, "content_index": 0,
+            "part": {"type": "output_audio", "transcript": text}}),
+        )?;
+        self.send(
+            json!({"type": "response.output_item.done", "response_id": r.id,
+            "output_index": 0, "item": events::assistant_item(&r.item_id, status, Some(&text))}),
+        )?;
         let done = events::response(&r.id, status, reason, &r.item_id, Some(&text));
         self.memory
             .push(r.item_id.clone(), "assistant", text, r.cuts);

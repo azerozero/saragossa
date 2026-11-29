@@ -16,6 +16,10 @@ struct Fake {
     emitted: Arc<AtomicUsize>,
     /// Nombre de messages de chaque requête chat.
     prompts: Arc<Mutex<Vec<usize>>>,
+    /// Lots audio de la première synthèse seulement (3 ensuite).
+    first_lots: Option<usize>,
+    /// Synthèses terminées, en succès ou en erreur.
+    calls: Arc<AtomicUsize>,
 }
 
 impl Engine for Fake {
@@ -49,10 +53,10 @@ impl Engine for Fake {
         _voice: Option<&str>,
         on_audio: &mut dyn FnMut(&[f32]) -> saragossa::Result<()>,
     ) -> ServeResult<()> {
-        for _ in 0..3 {
-            on_audio(&[0.5; 240])?;
-        }
-        Ok(())
+        let lots = self.first_lots.take().unwrap_or(3);
+        let result = (0..lots).try_for_each(|_| on_audio(&[0.5; 240]));
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        Ok(result?)
     }
 }
 
@@ -60,22 +64,35 @@ struct Harness {
     client: UnixStream,
     emitted: Arc<AtomicUsize>,
     prompts: Arc<Mutex<Vec<usize>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+fn start(deltas: Vec<&'static str>, delay: Duration, accept: bool) -> Harness {
+    start_with(None, deltas, delay, accept)
 }
 
 /// Lance une session servie par `fake` sur son thread moteur ; `accept` :
 /// la file accepte-t-elle les jobs ?
-fn start(deltas: Vec<&'static str>, delay: Duration, accept: bool) -> Harness {
+fn start_with(
+    first_lots: Option<usize>,
+    deltas: Vec<&'static str>,
+    delay: Duration,
+    accept: bool,
+) -> Harness {
     let (client, server) = UnixStream::pair().expect("invariant: paire Unix");
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("invariant: timeout client");
     let emitted = Arc::new(AtomicUsize::new(0));
     let prompts = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
     let mut fake = Fake {
         delay,
         deltas,
         emitted: Arc::clone(&emitted),
         prompts: Arc::clone(&prompts),
+        first_lots,
+        calls: Arc::clone(&calls),
     };
     thread::spawn(move || {
         let (jobs, queue) = mpsc::channel::<(TurnToken, Work)>();
@@ -99,6 +116,7 @@ fn start(deltas: Vec<&'static str>, delay: Duration, accept: bool) -> Harness {
         client,
         emitted,
         prompts,
+        calls,
     }
 }
 
@@ -207,15 +225,17 @@ fn text_turn_streams_clauses_in_order_and_remembers_the_reply() {
     let events = h.until("response.done");
     let kinds = types(&events);
     assert_eq!(
-        kinds[..3],
+        kinds[..5],
         [
             "conversation.item.added",
             "conversation.item.done",
-            "response.created"
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added"
         ]
     );
     // Clause k : son transcript, puis ses 3 lots audio, avant la clause k+1.
-    let body: Vec<&str> = kinds[3..kinds.len() - 3].to_vec();
+    let body: Vec<&str> = kinds[5..kinds.len() - 5].to_vec();
     let clause = [
         "response.output_audio_transcript.delta",
         "response.output_audio.delta",
@@ -224,13 +244,20 @@ fn text_turn_streams_clauses_in_order_and_remembers_the_reply() {
     ];
     assert_eq!(body, [clause, clause].concat());
     assert_eq!(
-        kinds[kinds.len() - 3..],
+        kinds[kinds.len() - 5..],
         [
             "response.output_audio.done",
             "response.output_audio_transcript.done",
+            "response.content_part.done",
+            "response.output_item.done",
             "response.done"
         ]
     );
+    assert_eq!(
+        events[events.len() - 2]["item"]["content"][0]["transcript"],
+        REPLY.concat()
+    );
+    assert!(events[events.len() - 1]["response"]["usage"].is_null());
     let transcript: String = events
         .iter()
         .filter(|e| e["type"] == "response.output_audio_transcript.delta")
@@ -359,10 +386,46 @@ fn full_queue_answers_error_and_failed_response_at_once() {
     let events = h.until("response.done");
     assert_eq!(
         types(&events),
-        ["response.created", "error", "response.done"]
+        [
+            "response.created",
+            "response.output_item.added",
+            "response.content_part.added",
+            "error",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.done"
+        ]
     );
-    assert_eq!(events[1]["error"]["code"], "queue_full");
-    assert_eq!(events[2]["response"]["status"], "failed");
+    assert_eq!(events[3]["error"]["code"], "queue_full");
+    assert_eq!(events[5]["item"]["status"], "incomplete");
+    assert_eq!(events[6]["response"]["status"], "failed");
+}
+
+/// Un client qui ne lit plus sature les lots audio : la réponse est coupée,
+/// mais la fin de job arrive quand même et la session répond au tour suivant.
+#[test]
+fn saturated_audio_fails_the_response_but_not_the_session() {
+    let mut h = start_with(Some(100_000), REPLY.to_vec(), Duration::ZERO, true);
+    h.next();
+    h.send(json!({"type": "response.create"}));
+    // Le client ne lit pas tant que la première synthèse n'est pas finie.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while h.calls.load(Ordering::Acquire) == 0 {
+        assert!(std::time::Instant::now() < deadline, "synthèse bloquée");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let events = h.until("response.done");
+    let error = events
+        .iter()
+        .find(|e| e["type"] == "error")
+        .expect("invariant: erreur client lent");
+    assert!(error["error"]["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("trop lent")));
+    assert_eq!(events[events.len() - 1]["response"]["status"], "failed");
+    h.send(json!({"type": "response.create"}));
+    let events = h.until("response.done");
+    assert_eq!(events[events.len() - 1]["response"]["status"], "completed");
 }
 
 #[test]
@@ -440,6 +503,8 @@ fn realtime_auth_accepts_header_or_subprotocols_and_picks_realtime() {
         chosen_protocol(Some("realtime, openai-insecure-api-key.k")),
         Some("realtime")
     );
-    assert_eq!(chosen_protocol(Some("bearer.k")), Some("bearer.k"));
+    // Une clé n'est jamais renvoyée au client.
+    assert_eq!(chosen_protocol(Some("bearer.k")), None);
+    assert_eq!(chosen_protocol(Some("openai-insecure-api-key.k")), None);
     assert_eq!(query_model("model=gpt&x=1").as_deref(), Some("gpt"));
 }

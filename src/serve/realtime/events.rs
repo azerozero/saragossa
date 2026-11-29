@@ -369,6 +369,27 @@ pub(super) fn error(code: &str, message: &str, event_id: Option<&str>) -> Value 
     })
 }
 
+/// Item assistant d'une réponse de statut `status` ; sans `transcript`, pas
+/// encore de contenu (`response.output_item.added`).
+pub(super) fn assistant_item(item_id: &str, status: &str, transcript: Option<&str>) -> Value {
+    let content = match transcript {
+        Some(transcript) => json!([{"type": "output_audio", "transcript": transcript}]),
+        None => json!([]),
+    };
+    json!({
+        "id": item_id,
+        "object": "realtime.item",
+        "type": "message",
+        "role": "assistant",
+        "status": match status {
+            "in_progress" => "in_progress",
+            "completed" => "completed",
+            _ => "incomplete",
+        },
+        "content": content,
+    })
+}
+
 /// Objet `response` de `response.created` et `response.done` ; `reason`
 /// précise une annulation (`turn_detected`, `client_cancelled`).
 pub(super) fn response(
@@ -379,14 +400,7 @@ pub(super) fn response(
     transcript: Option<&str>,
 ) -> Value {
     let output = match transcript {
-        Some(transcript) => json!([{
-            "id": item_id,
-            "object": "realtime.item",
-            "type": "message",
-            "role": "assistant",
-            "status": if status == "in_progress" { "in_progress" } else { "completed" },
-            "content": [{"type": "output_audio", "transcript": transcript}],
-        }]),
+        Some(transcript) => json!([assistant_item(item_id, status, Some(transcript))]),
         None => json!([]),
     };
     let details = match status {
@@ -544,6 +558,8 @@ mod tests {
         assert_eq!(done["object"], "realtime.response");
         assert_eq!(done["status_details"]["type"], "cancelled");
         assert_eq!(done["status_details"]["reason"], "turn_detected");
+        assert_eq!(done["output"][0]["status"], "incomplete");
+        assert!(done["usage"].is_null());
         assert_eq!(done["output"][0]["content"][0]["type"], "output_audio");
         assert_eq!(done["output"][0]["content"][0]["transcript"], "Bonjour.");
         let error = error("invalid_event", "JSON invalide", Some("e1"));
