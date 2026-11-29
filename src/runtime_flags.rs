@@ -887,7 +887,7 @@ static REALTIME_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 thread_local! {
     /// Le thread sert une requête de classe « fond » (voir [`BackgroundGuard`]).
-    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Classes de priorité de `serve` (`SARAGOSSA_SERVE_PRIORITY`, défaut ON).
