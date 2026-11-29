@@ -45,3 +45,10 @@ condition = "AND"
 paths = ['''^\.github/workflows/[^/]+\.ya?ml$''']
 regexTarget = "line"
 regexes = ['''^\s*shared-key:\s*[A-Za-z0-9._-]+\s*$''']
+
+[[allowlists]]
+description = "Nonce d'exemple public de la RFC 6455 (« the sample nonce ») dans les poignées de main WebSocket de test"
+condition = "AND"
+paths = ['''^tests/serve_realtime\.rs$''']
+regexTarget = "match"
+regexes = ['''Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==''']

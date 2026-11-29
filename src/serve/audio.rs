@@ -487,6 +487,16 @@ impl SpeechSynthesis for AudioState {
     }
 }
 
+/// Budget de trames de `/v1/audio/speech` pour `text`, surcharge comprise :
+/// `/v1/realtime` synthétise ses clauses avec le même budget.
+#[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
+pub(super) fn speech_max_frames(text: &str) -> usize {
+    tts_max_frames(
+        text,
+        saragossa::runtime_flags::env_var_exact(TTS_MAX_FRAMES_ENV).as_deref(),
+    )
+}
+
 /// Voix de l'API OpenAI : un client qui n'en connaît pas d'autre (Open WebUI,
 /// SDK) obtient la voix par défaut plutôt qu'une erreur.
 #[cfg(feature = "tts")]

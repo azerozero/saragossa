@@ -172,6 +172,41 @@ fn text_stop_ends_decode_when_token_ids_differ() {
     }
 }
 
+/// Un sink dont le tour est annulé rend une erreur au delta suivant : le
+/// decode s'arrête là au lieu d'aller au bout du budget.
+#[test]
+fn cancelled_sink_stops_decode() {
+    let run = |cancel: bool| {
+        let mut loaded = tiny_loaded_model();
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "tiny", "messages": [{"role": "user", "content": "JSON"}],
+            "temperature": 0, "stream": true
+        }))
+        .expect("invariant: requête test valide");
+        let turns = super::super::cancel::Turns::default();
+        let token = turns.token();
+        let mut deltas = 0;
+        let result =
+            loaded.complete_streaming(request, 8, None, &MemoryGuard::serve(), &mut |event| {
+                if let CompletionStreamEvent::Delta(_) = event {
+                    token.check()?;
+                    deltas += 1;
+                    if cancel {
+                        turns.cancel();
+                    }
+                }
+                Ok(())
+            });
+        (result.is_ok(), deltas)
+    };
+    let (complete, full) = run(false);
+    assert!(
+        complete && full > 1,
+        "le decode témoin doit émettre plusieurs deltas: {full}"
+    );
+    assert_eq!(run(true), (false, 1));
+}
+
 #[test]
 fn json_object_completion_is_parseable_with_tiny_model() {
     let mut loaded = tiny_loaded_model();

@@ -895,16 +895,25 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 pub(in crate::serve) fn is_authorized(request: &HttpRequest, expected: &str) -> bool {
+    // Un navigateur ne peut pas poser `Authorization` sur un WebSocket : la clé
+    // passe en sous-protocole (`openai-insecure-api-key.` : client OpenAI).
     #[cfg(feature = "ws")]
     if request.method == "GET"
-        && request.route() == "/v1/audio/enhance/ws"
+        && matches!(request.route(), "/v1/audio/enhance/ws" | "/v1/realtime")
         && request
             .header("sec-websocket-protocol")
             .is_some_and(|protocols| {
                 protocols.split(',').any(|p| {
-                    p.trim().strip_prefix("bearer.").is_some_and(|token| {
-                        constant_time_eq(token.as_bytes(), expected.as_bytes())
-                    })
+                    let p = p.trim();
+                    p.strip_prefix("bearer.")
+                        .or_else(|| {
+                            (request.route() == "/v1/realtime")
+                                .then(|| p.strip_prefix("openai-insecure-api-key."))
+                                .flatten()
+                        })
+                        .is_some_and(|token| {
+                            constant_time_eq(token.as_bytes(), expected.as_bytes())
+                        })
                 })
             })
     {
