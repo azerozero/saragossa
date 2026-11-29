@@ -453,8 +453,9 @@ pub(super) fn help_text() -> String {
          serve.auto_yield_dynamic = false (SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC=0) pins it to \
          serve.auto_yield_share (25), also the starting and fallback share.\n\
          Quiet mode (macOS Metal, opt-in): --power quiet (serve.power) lowers the GPU share \
-         (10..=90) to keep the mean GPU temperature (SMC Tg*) under --power-temp-c (65) and \
-         the mean system power (SMC PSTR, 5 s) under --power-watts (40); --power auto does \
+         (10..=90) to keep the mean GPU temperature (SMC Tg*) under --power-temp-c (55) and \
+         the mean system power (SMC PSTR, 5 s) under --power-watts (30), which kept the fans \
+         off on an M5 Max (about 5 tok/s on a 27B); --power auto does \
          it on battery only. Unreadable sensors pin the share to 25. Combined with \
          --gpu-share and --auto-yield by minimum; SARAGOSSA_RUST_POWER_QUIET=0 disables it.\n\
          Engines: --engines N (serve.engines, SARAGOSSA_SERVE_ENGINES, 1..={MAX_ENGINES}, \

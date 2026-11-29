@@ -389,13 +389,13 @@ impl Profile {
             r(
                 "serve.power_temp_c",
                 None,
-                "65",
+                "55",
                 s.power_temp_c.map(|v| v.to_string()),
             ),
             r(
                 "serve.power_watts",
                 None,
-                "40",
+                "30",
                 s.power_watts.map(|v| v.to_string()),
             ),
             r(

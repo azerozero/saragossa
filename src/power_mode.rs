@@ -42,9 +42,11 @@ pub(crate) struct PowerConfig {
     pub(crate) watts: f64,
 }
 
-/// NOTE: valeurs de départ prudentes, à calibrer par machine (`--power-temp-c`, `--power-watts`).
-pub(crate) const DEFAULT_TEMP_C: f64 = 65.0;
-pub(crate) const DEFAULT_WATTS: f64 = 40.0;
+/// NOTE: calibrés sur M5 Max (27B-4bit, 6 à 13 min de génération, n = 3) :
+/// 55 °C / 30 W garde les ventilateurs à l'arrêt (5,1-5,5 tok/s, 21-25 W) ;
+/// 60 °C / 35 W (7,5 tok/s) et 65 °C / 40 W (9,5 tok/s) les font démarrer.
+pub(crate) const DEFAULT_TEMP_C: f64 = 55.0;
+pub(crate) const DEFAULT_WATTS: f64 = 30.0;
 
 impl Default for PowerConfig {
     fn default() -> Self {
@@ -435,8 +437,8 @@ mod tests {
 
     const QUIET: PowerConfig = PowerConfig {
         mode: Power::Quiet,
-        temp_c: 65.0,
-        watts: 40.0,
+        temp_c: DEFAULT_TEMP_C,
+        watts: DEFAULT_WATTS,
     };
 
     fn reading(temp_c: Option<f64>, watts: Option<f64>) -> Reading {
@@ -447,16 +449,16 @@ mod tests {
     fn hot_lowers_cool_raises_band_holds() {
         let mut r = Regulator::new();
         assert_eq!(
-            r.push(QUIET, reading(Some(70.0), None)),
-            START_SHARE - STEP_DOWN
-        );
-        // Bande d'hystérésis : 62 < 64 < 65, la part ne bouge pas.
-        assert_eq!(
-            r.push(QUIET, reading(Some(64.0), None)),
-            START_SHARE - STEP_DOWN
-        );
-        assert_eq!(
             r.push(QUIET, reading(Some(60.0), None)),
+            START_SHARE - STEP_DOWN
+        );
+        // Bande d'hystérésis : 52 < 54 < 55, la part ne bouge pas.
+        assert_eq!(
+            r.push(QUIET, reading(Some(54.0), None)),
+            START_SHARE - STEP_DOWN
+        );
+        assert_eq!(
+            r.push(QUIET, reading(Some(50.0), None)),
             START_SHARE - STEP_DOWN + STEP_UP
         );
     }
@@ -472,22 +474,24 @@ mod tests {
             r.push(QUIET, reading(Some(40.0), Some(10.0)));
         }
         assert_eq!(r.push(QUIET, reading(Some(40.0), Some(10.0))), MAX_SHARE);
+        // Calibration mesurée : changer ces défauts exige une nouvelle mesure.
+        assert_eq!((DEFAULT_TEMP_C, DEFAULT_WATTS), (55.0, 30.0));
     }
 
     #[test]
     fn power_is_averaged_over_the_window() {
         let mut r = Regulator::new();
-        // Un pic isolé de 60 W dans une fenêtre à 30 W : moyenne 34 W < 36 W.
-        for watts in [30.0, 30.0, 30.0, 30.0] {
+        // Un pic isolé de 40 W dans une fenêtre à 20 W : moyenne 24 W < 27 W.
+        for watts in [20.0, 20.0, 20.0, 20.0] {
             r.push(QUIET, reading(None, Some(watts)));
         }
-        let before = r.push(QUIET, reading(None, Some(50.0)));
+        let before = r.push(QUIET, reading(None, Some(40.0)));
         assert_eq!(before, START_SHARE + 5 * STEP_UP);
         // Moyenne ≥ plafond : baisse.
         for _ in 0..5 {
-            r.push(QUIET, reading(None, Some(45.0)));
+            r.push(QUIET, reading(None, Some(35.0)));
         }
-        assert!(r.push(QUIET, reading(None, Some(45.0))) < before);
+        assert!(r.push(QUIET, reading(None, Some(35.0))) < before);
     }
 
     #[test]
