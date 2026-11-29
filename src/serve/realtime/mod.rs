@@ -272,6 +272,23 @@ impl Outbox {
         false
     }
 
+    /// Rend une place, sans passer sous zéro : la session peut avoir remis
+    /// le compteur à 0 entre `reserve` et un `send` refusé.
+    fn release(&self) {
+        let mut pending = self.pending.load(Ordering::Acquire);
+        while pending > 0 {
+            match self.pending.compare_exchange_weak(
+                pending,
+                pending - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => pending = actual,
+            }
+        }
+    }
+
     /// Delta ou audio d'un job : refusé si la session est en retard
     /// (`WouldBlock`) ou partie (`BrokenPipe`) ; le job s'arrête alors.
     fn try_stream(&self, msg: Msg) -> io::Result<()> {
@@ -282,7 +299,7 @@ impl Outbox {
             ));
         }
         if self.tx.send((true, msg)).is_err() {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
+            self.release();
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "session realtime fermée",
@@ -301,7 +318,7 @@ impl Outbox {
             thread::sleep(Duration::from_millis(5));
         }
         if self.tx.send((true, msg)).is_err() {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
+            self.release();
             return false;
         }
         true
@@ -705,7 +722,7 @@ impl<W: Write> Session<'_, W> {
                 return Ok(());
             };
             if counted {
-                self.tx.pending.fetch_sub(1, Ordering::AcqRel);
+                self.tx.release();
             }
             match msg {
                 Msg::Closed(code) => {

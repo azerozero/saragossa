@@ -554,7 +554,11 @@ fn send_waiting_never_overfills_the_channel() {
             thread::spawn(move || tx.send_waiting(Msg::Pong(Vec::new())))
         })
         .collect();
-    thread::sleep(Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    while tx.pending.load(Ordering::Acquire) < CHANNEL {
+        assert!(start.elapsed() < Duration::from_secs(10), "aucun écrivain");
+        thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(tx.pending.load(Ordering::Acquire), CHANNEL);
     for _ in 0..CHANNEL + 7 {
         let (counted, _) = rx.recv().expect("invariant: écrivains vivants");
