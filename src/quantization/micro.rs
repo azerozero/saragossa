@@ -150,11 +150,12 @@ fn micro_lengths(shape: [usize; 2], mode: MicroMode) -> Result<(usize, usize)> {
     reason = "vue CPU en lecture seule des échelles d'un MTLBuffer de poids partagé"
 )]
 fn metal_shared_u8_slice(buffer: &metal::Buffer, len: usize) -> &[u8] {
-    // SAFETY: `new_metal_shared` vérifie `len <= buffer.length()` et un pointeur
-    // non nul. StorageModeShared rend `contents` visible côté hôte ; `buffer`
-    // est retenu par le stockage pendant la vue, et les MTLBuffer de poids ne
-    // sont jamais écrits après chargement.
-    unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u8>(), len) }
+    // SAFETY: StorageModeShared rend `contents` visible et initialisé côté
+    // hôte ; `buffer` est retenu par le stockage pendant la vue, et les
+    // MTLBuffer de poids ne sont jamais écrits après chargement. `borrow`
+    // vérifie bornes, pointeur et alignement.
+    unsafe { crate::metal_backend::SharedRows::<u8>::borrow(buffer, 0, len) }
+        .expect("invariant: `new_metal_shared` a vérifié longueur et pointeur")
 }
 
 impl PartialEq for MicroQuantizedTensor {

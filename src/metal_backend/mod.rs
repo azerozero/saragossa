@@ -127,7 +127,8 @@ pub(crate) use self::prefill::{with_router_capture, RouterCapture};
 mod profiling;
 pub(crate) mod rope;
 mod scratch;
-// Fondation du K/V sparse : seuls ses tests l'utilisent avant A2.
+// Fondation du K/V sparse : seuls ses tests l'utilisent avant A2 (hors
+// `checked_buffer`, allocation vérifiée partagée).
 mod bf16_encode;
 #[cfg_attr(not(test), expect(dead_code, reason = "branché en A2"))]
 mod sparse;
@@ -155,6 +156,8 @@ pub(crate) use self::barriers::{
     install_dispatch_barrier_scope, post_dispatch_barrier, wait_for_completion, EncoderEndGuard,
 };
 pub(crate) use self::byte_helpers::read_u16_buffer;
+#[cfg(any(feature = "tts", feature = "denoise"))]
+pub(crate) use self::byte_helpers::shared_f32_buffer;
 pub(crate) use self::byte_helpers::{read_f32_buffer, read_f32_buffer_at, read_u32_buffer};
 pub(crate) use self::byte_helpers::{write_f32_buffer, write_u16_buffer_at, write_u8_buffer};
 use self::core::*;
@@ -178,6 +181,8 @@ pub(crate) use self::matmul::whisper_decode_bf16_qmv_enabled;
 use self::na_gemm::NA_GEMM_SRC;
 #[cfg(test)]
 use self::pipelines::KernelSources;
+#[cfg(any(feature = "tts", feature = "denoise"))]
+pub(crate) use self::pipelines::{compile_library, pipeline};
 #[doc(hidden)]
 pub use self::profiling::{
     decode_profile_dispatch_shapes_snapshot, decode_profile_dispatch_sites_snapshot,
