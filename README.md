@@ -293,7 +293,7 @@ Add the crate as a git dependency (`saragossa = { git = "https://github.com/azer
 A **single-threaded**, multi-model local HTTP server. The default behavior is
 single-user: the warm state is global to a model until a session key is supplied.
 The transport is a Unix socket by default (`/tmp/saragossa-serve.sock`, mode
-0600); TCP loopback requires a bearer (`SARAGOSSA_API_KEY`; `--api-key` is deprecated because `ps` shows it). A
+0600); TCP (loopback by default) requires a bearer (`SARAGOSSA_API_KEY`; `--api-key` is deprecated because `ps` shows it). A
 per-connection read deadline (30 s) and a hard `max_tokens` ceiling (4096) shed
 runaway requests.
 
@@ -310,6 +310,24 @@ SARAGOSSA_API_KEY=local-dev saragossa serve \
 # Claude Code talks to the local engine via /v1/messages.
 ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_API_KEY=local-dev claude
 ```
+
+### Network access (Open WebUI, phone)
+
+TCP listens on `127.0.0.1` unless `--host IP` says otherwise. A non-loopback
+host (`--host 0.0.0.0`, `--host ::`, a LAN or tailnet address) is accepted only
+with a bearer, like any TCP listener, and serves plain HTTP: the bearer and the
+audio travel in clear text. Keep saragossa on loopback and terminate HTTPS in
+front of it:
+
+```sh
+SARAGOSSA_API_KEY=$(openssl rand -hex 24) saragossa serve --port 8081 --model ...
+# Tailscale: HTTPS on the tailnet name, certificate managed by Tailscale.
+tailscale serve --bg --https=443 http://127.0.0.1:8081
+# Or Caddy on a LAN or public name: `caddy reverse-proxy --from box.example.com --to 127.0.0.1:8081`.
+```
+
+Clients then use `https://<name>/v1` as the OpenAI base URL and the token as
+the API key. Bind `--host 0.0.0.0` directly only on a trusted network.
 
 ### Responses: text and function calls
 

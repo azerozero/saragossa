@@ -212,6 +212,12 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         state.preload().map_err(boxed_error)?;
     }
     if let Some(addr) = args.tcp_addr() {
+        if args.tcp_exposed() {
+            eprintln!(
+                "saragossa serve: écoute réseau sur {addr} en HTTP clair (bearer requis) ; \
+                 exposer via un proxy HTTPS (tailscale serve, Caddy)"
+            );
+        }
         let api_key = args
             .api_key
             .as_deref()
