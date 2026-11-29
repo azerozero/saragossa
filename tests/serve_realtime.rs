@@ -172,10 +172,13 @@ impl Ws {
                 }
                 n => u64::from(n),
             };
+            // Borne la trame avant d'allouer, comme le serveur (4 MiB).
+            assert!(len <= 4 << 20, "trame de {len} octets");
             let mut payload = vec![0; len as usize];
             self.0.read_exact(&mut payload).expect("charge");
             if head[0] & 15 == 1 {
-                return serde_json::from_slice(&payload).expect("JSON");
+                let text = std::str::from_utf8(&payload).expect("texte UTF-8");
+                return serde_json::from_str::<Value>(text).expect("JSON");
             }
         }
     }
