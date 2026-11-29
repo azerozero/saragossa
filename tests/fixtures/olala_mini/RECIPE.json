@@ -1,0 +1,16 @@
+{
+ "script": "tools/olala/make_mini_fixture.py",
+ "seed": 20261128,
+ "tokens": 20,
+ "greedy": 8,
+ "revision": "94836be2ae9bfd5c7c7e7f68f481c9f14f2ee6ea",
+ "modeling_sha256": "357c01b34490ee8650a42a8acdd38bc186bd35863edbbeb4e2bf0746e9b31bcf",
+ "torch": "2.15.0",
+ "transformers": "5.8.0",
+ "env": {
+  "OLALA_TORCH_MAMBA3": "1",
+  "OLALA_TORCH_MOE": "1",
+  "OLALA_ATTN_IMPL": "eager"
+ },
+ "dtype": "float32"
+}

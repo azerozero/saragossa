@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::{MicroMode, MicroQuantizedTensor};
-use metal::CompileOptions;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MicroWeightBuffers {
@@ -41,18 +40,12 @@ impl MetalExecutor {
                 include_str!("na_gemm.metal"),
                 include_str!("micro.metal")
             );
-            let options = if fast {
-                super::pipelines::compile_options(true)
-            } else {
-                let options = CompileOptions::new();
-                options.set_fast_math_enabled(false);
-                options
-            };
-            *library = Some(
-                self.device
-                    .new_library_with_source(&source, &options)
-                    .map_err(InferError::Metal)?,
-            );
+            *library = Some(super::pipelines::compile_library(
+                &self.device,
+                &source,
+                fast,
+                "micro",
+            )?);
         }
         let library = library
             .as_ref()

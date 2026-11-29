@@ -4,8 +4,17 @@
 //! produit matrice-vecteur de même nombre de MAC, enchaîné en série dans un
 //! command buffer par hop. La mesure borne par en dessous le coût d'un port
 //! GPU réel (dispatch, attente et exécution d'environ 40 noyaux dépendants).
+//!
+//! NOTE: l'attente passe par `commit_and_wait` (statut vérifié, part GPU) :
+//! à part GPU 100 %, le surcoût par command buffer est de quelques lectures.
 
-use metal::{CompileOptions, Device, MTLResourceOptions, MTLSize};
+use metal::{Device, MTLResourceOptions, MTLSize};
+
+use crate::metal_backend::{
+    checked_buffer, command_buffer_gpu_ns, commit_and_wait, compile_library, pipeline,
+    shared_f32_buffer,
+};
+use crate::Result;
 
 /// (lignes, colonnes) des produits équivalents d'un pas DFN3, dans l'ordre du graphe.
 const LAYERS: &[(u64, u64)] = &[
@@ -67,31 +76,25 @@ fn stats(mut v: Vec<f64>) -> (f64, f64) {
 
 #[test]
 #[ignore = "mesure GPU ; lancer sous le verrou GPU"]
-fn dfn3_gpu_hop_latency_probe() {
+fn dfn3_gpu_hop_latency_probe() -> Result<()> {
     let device = Device::system_default().expect("invariant: GPU Metal présent");
-    let opts = CompileOptions::new();
-    let lib = device.new_library_with_source(SRC, &opts).unwrap();
-    let f = lib.get_function("matvec", None).unwrap();
-    let pso = device.new_compute_pipeline_state_with_function(&f).unwrap();
+    let lib = compile_library(&device, SRC, true, "sonde DFN3")?;
+    let pso = pipeline(&lib, &device, "matvec")?;
     let queue = device.new_command_queue();
     let shared = MTLResourceOptions::StorageModeShared;
-    let weights: Vec<_> = LAYERS
+    let weights = LAYERS
         .iter()
-        .map(|&(r, c)| {
-            let data = vec![0.01_f32; (r * c) as usize];
-            device.new_buffer_with_data(data.as_ptr().cast(), r * c * 4, shared)
-        })
-        .collect();
-    let a = device.new_buffer(8192 * 4, shared);
-    let b = device.new_buffer(8192 * 4, shared);
+        .map(|&(r, c)| shared_f32_buffer(&device, &vec![0.01_f32; (r * c) as usize]))
+        .collect::<Result<Vec<_>>>()?;
+    let a = checked_buffer(&device, 8192 * 4, shared)?;
+    let b = checked_buffer(&device, 8192 * 4, shared)?;
     let macs: u64 = LAYERS.iter().map(|&(r, c)| r * c).sum();
 
     let (mut empty, mut wall, mut gpu) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..1200 {
         let t0 = std::time::Instant::now();
         let cb = queue.new_command_buffer();
-        cb.commit();
-        cb.wait_until_completed();
+        commit_and_wait(cb)?;
         if i >= 200 {
             empty.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -111,11 +114,10 @@ fn dfn3_gpu_hop_latency_probe() {
             enc.dispatch_thread_groups(MTLSize::new(r, 1, 1), MTLSize::new(32, 1, 1));
         }
         enc.end_encoding();
-        cb.commit();
-        cb.wait_until_completed();
+        commit_and_wait(cb)?;
         if i >= 200 {
             wall.push(t0.elapsed().as_secs_f64() * 1e6);
-            gpu.push(crate::metal_backend::command_buffer_gpu_ns(cb) as f64 / 1e3);
+            gpu.push(command_buffer_gpu_ns(cb) as f64 / 1e3);
         }
     }
     let ((e50, e99), (w50, w99), (g50, g99)) = (stats(empty), stats(wall), stats(gpu));
@@ -125,4 +127,5 @@ fn dfn3_gpu_hop_latency_probe() {
         LAYERS.len(),
         macs as f64 / 1e6
     );
+    Ok(())
 }

@@ -76,8 +76,9 @@ Quatre lignes voisines regroupées 2×2 produisent une ligne LLM.
 Conv3D biaisée de noyau et stride `(2,16,16)`, équivalente à une projection
 des patchs aplatis. Addition de la table apprise interpolée bilinéairement.
 Les indices et poids de `fast_pos_embed_interpolate` sont **exportés depuis
-la fonction Python installée, par grille**. Ne pas re-dériver `torch.linspace`
-en Rust : sa séquence f32 peut différer de 1 ulp. Les tables sont `[4,H×W]`,
+la fonction Python installée, par grille**. Une dérivation naïve de
+`torch.linspace` en Rust diffère de 1 ulp : l'encodeur Rust reproduit la
+moitié haute calculée par FMA (voir plus bas). Les tables sont `[4,H×W]`,
 avant la permutation 2×2 ; ordre des voisins : bas d'indice h/w, h/w+1,
 h+1/w, h+1/w+1. Somme dans l'ordre Python puis permutation des lignes.
 Pour une capture BF16 future, les poids d'interpolation sont convertis au
@@ -96,6 +97,25 @@ temporelle via `cu_seqlens`. LayerNorm avec biais, epsilon 1e-6. MLP biaisé,
 GELU-tanh. Merger : LayerNorm **avant** regroupement, concaténation 4×hidden,
 projection 4×hidden → 4×hidden, GELU **exacte**, projection → largeur LLM.
 La table apprise, le patch embed et le merger font partie de l'identité vision.
+
+## Encodeur CPU f32 et seuil figé
+
+`saragossa::vision::encoder::VisionEncoder` charge la tour vision BF16 promue
+en f32 (≈ 4 octets par paramètre, 1,8 Go pour 27 × 1152) et
+`encode(&PreprocessedImage)` rend les embeddings après merger,
+`[H/16 × W/16 / 4, largeur LLM]`. Images seulement (T=1) ; aucun Metal.
+Les tables d'interpolation sont recalculées en Rust en reproduisant
+`torch.linspace` f32 de PyTorch 2.12 sur CPU arm64 : la moitié haute
+`47 − step × k` y est fusionnée (FMA, un arrondi). La formule non fusionnée
+diverge d'un ulp dès 15 patchs de côté. Les tests exigent l'égalité bit à bit
+avec les trois tables exportées et avec l'empreinte de torch pour n = 2..1024.
+
+Seuil **figé avant la première comparaison** aux vrais poids, par image :
+`‖rust − ref‖₂ / ‖ref‖₂ ≤ 1e-4` et `max|rust − ref| ≤ 1e-3 × max|ref|`.
+Il couvre l'ordre des réductions f32 et l'`erf` approchée (1,2e-7) ; il ne
+sera jamais élargi après coup. Le test ignoré `vit_matches_transformers_embeddings`
+(`SARAGOSSA_VISION_VIT_DIR`) identifie d'abord le checkpoint des fixtures par
+le SHA256 de chaque payload et refuse la comparaison si un seul diffère.
 
 ## Injection et M-RoPE LLM
 

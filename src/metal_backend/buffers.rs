@@ -647,10 +647,11 @@ impl MetalExecutor {
             source,
         })?;
         crate::safetensor::check_file_range(&file, offset, len_bytes, "poids Metal")?;
-        let buffer = self.device.new_buffer(
+        let buffer = checked_buffer(
+            &self.device,
             checked_nsuint(len_bytes, "single_copy_weight_affine_file")?,
             MTLResourceOptions::StorageModeShared,
-        );
+        )?;
         // SAFETY: buffer partagé neuf, initialisé par Metal, exclusivement
         // détenu ici et sans commande GPU ; SharedRows borne la vue u8 Pod.
         unsafe {
@@ -709,9 +710,11 @@ impl MetalExecutor {
         if len == 0 {
             return Err(InferError::Shape("poids f32 partagé vide".into()));
         }
-        let buffer = self
-            .device
-            .new_buffer(byte_len::<f32>(len)?, MTLResourceOptions::StorageModeShared);
+        let buffer = checked_buffer(
+            &self.device,
+            byte_len::<f32>(len)?,
+            MTLResourceOptions::StorageModeShared,
+        )?;
         // SAFETY: buffer neuf partagé, sans alias ni accès GPU ; SharedRows
         // vérifie la taille et l'alignement f32 avant l'initialisation exclusive.
         unsafe {
@@ -993,9 +996,11 @@ impl MetalExecutor {
         if len == 0 {
             return Err(InferError::Metal(format!("buffer {label} vide")));
         }
-        let buffer = self
-            .device
-            .new_buffer(byte_len::<f32>(len)?, MTLResourceOptions::StorageModeShared);
+        let buffer = checked_buffer(
+            &self.device,
+            byte_len::<f32>(len)?,
+            MTLResourceOptions::StorageModeShared,
+        )?;
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
             eprintln!(
                 "uncached_alloc label={label} len={len} element=f32 bytes={}",
@@ -1015,9 +1020,11 @@ impl MetalExecutor {
         if len == 0 {
             return Err(InferError::Metal(format!("buffer {label} vide")));
         }
-        let buffer = self
-            .device
-            .new_buffer(byte_len::<u16>(len)?, MTLResourceOptions::StorageModeShared);
+        let buffer = checked_buffer(
+            &self.device,
+            byte_len::<u16>(len)?,
+            MTLResourceOptions::StorageModeShared,
+        )?;
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
             eprintln!(
                 "uncached_alloc label={label} len={len} element=bf16 bytes={}",
@@ -1038,9 +1045,11 @@ impl MetalExecutor {
         if len == 0 {
             return Err(InferError::Metal(format!("buffer {label} vide")));
         }
-        let buffer = self
-            .device
-            .new_buffer(byte_len::<u32>(len)?, MTLResourceOptions::StorageModeShared);
+        let buffer = checked_buffer(
+            &self.device,
+            byte_len::<u32>(len)?,
+            MTLResourceOptions::StorageModeShared,
+        )?;
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
             eprintln!(
                 "uncached_alloc label={label} len={len} element=u32 bytes={}",
@@ -1152,7 +1161,7 @@ impl MetalExecutor {
             MetalBufferElement::U32 => byte_len::<u32>(len)?,
             MetalBufferElement::Bf16 => byte_len::<u16>(len)?,
         };
-        let buffer = self.device.new_buffer(bytes, options);
+        let buffer = checked_buffer(&self.device, bytes, options)?;
         buffers.total_bytes = buffers.total_bytes.saturating_add(buffer.length());
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
             // Une ligne par allocation neuve (jamais par hit) : c'est ce qui

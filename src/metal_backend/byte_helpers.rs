@@ -96,6 +96,20 @@ pub(crate) fn read_u16_buffer_at(
     read_pod_buffer(buffer, offset, len)
 }
 
+/// Buffer partagé vérifié, initialisé à `data` ; vide, il garde un f32.
+///
+/// # Errors
+///
+/// Renvoie une erreur si Metal refuse l'allocation ou si la taille déborde.
+#[cfg(any(feature = "tts", feature = "denoise"))]
+pub(crate) fn shared_f32_buffer(device: &metal::DeviceRef, data: &[f32]) -> Result<Buffer> {
+    let bytes = byte_len::<f32>(data.len().max(1))?;
+    let buffer =
+        super::sparse::checked_buffer(device, bytes, MTLResourceOptions::StorageModeShared)?;
+    write_f32_buffer(&buffer, data)?;
+    Ok(buffer)
+}
+
 pub(super) fn write_u32_buffer(buffer: &BufferRef, data: &[u32]) -> Result<()> {
     write_pod_buffer(buffer, 0, data)
 }

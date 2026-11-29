@@ -16,10 +16,11 @@
 //! réduction scalaire CPU au niveau de l'arrondi f32 (FMA / ordre) ; le gate est
 //! une tolérance audio (cf. `tts_codec` tests), pas l'octet-à-octet.
 
-#![cfg(all(target_os = "macos", feature = "metal"))]
+#![cfg(gpu_metal)]
 
 use crate::metal_backend::{
-    commit_and_wait, install_dispatch_barrier_scope, post_dispatch_barrier, read_f32_buffer,
+    checked_buffer, commit_and_wait, compile_library, install_dispatch_barrier_scope, pipeline,
+    post_dispatch_barrier, read_f32_buffer, shared_f32_buffer,
 };
 use crate::tts::TtsDecoderConfig;
 use crate::{InferError, Result, Tensor};
@@ -442,7 +443,7 @@ impl BufPool {
                 let bytes = u64::try_from(len * std::mem::size_of::<f32>())
                     .map_err(|_| InferError::Metal("taille buffer codec hors u64".to_string()))?;
                 self.slots.push(PoolSlot {
-                    buffer: self.device.new_buffer(bytes, self.options),
+                    buffer: checked_buffer(&self.device, bytes, self.options)?,
                     len,
                     busy: false,
                 });
@@ -541,14 +542,17 @@ impl CodecGpu {
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("aucun device Metal pour le codec".to_string()))?;
         let queue = device.new_command_queue();
-        let conv_pipeline = compile(&device, "codec_conv1d_f32")?;
-        let transpose_pipeline = compile(&device, "codec_transpose1d_f32")?;
-        let snake_pipeline = compile(&device, "codec_snake_beta_f32")?;
-        let add_pipeline = compile(&device, "codec_add_f32")?;
-        let concat_pipeline = compile(&device, "codec_concat_rows_f32")?;
-        let tail_pipeline = compile(&device, "codec_tail_rows_f32")?;
-        let tiled_pipeline = compile(&device, "codec_conv_tiled_f32")?;
-        let tiled_small_pipeline = compile(&device, "codec_conv_tiled_small_f32")?;
+        // Une compilation pour les huit pipelines : même source, mêmes options.
+        let library = compile_library(&device, CODEC_KERNELS, true, "codec")?;
+        let compile = |name: &str| pipeline(&library, &device, name);
+        let conv_pipeline = compile("codec_conv1d_f32")?;
+        let transpose_pipeline = compile("codec_transpose1d_f32")?;
+        let snake_pipeline = compile("codec_snake_beta_f32")?;
+        let add_pipeline = compile("codec_add_f32")?;
+        let concat_pipeline = compile("codec_concat_rows_f32")?;
+        let tail_pipeline = compile("codec_tail_rows_f32")?;
+        let tiled_pipeline = compile("codec_conv_tiled_f32")?;
+        let tiled_small_pipeline = compile("codec_conv_tiled_small_f32")?;
         Ok(Self {
             device,
             queue,
@@ -684,13 +688,7 @@ impl CodecGpu {
         if data.is_empty() {
             return Err(InferError::Metal("upload codec GPU vide".to_string()));
         }
-        let bytes = u64::try_from(std::mem::size_of_val(data))
-            .map_err(|_| InferError::Metal("upload codec hors u64".to_string()))?;
-        Ok(self.device.new_buffer_with_data(
-            data.as_ptr().cast::<c_void>(),
-            bytes,
-            MTLResourceOptions::StorageModeShared,
-        ))
+        shared_f32_buffer(&self.device, data)
     }
 
     /// Décode la section résidente (de `decoder.decoder.0` au tail) sur GPU et
@@ -720,14 +718,8 @@ impl CodecGpu {
         // intermédiaires restent résidents, aucune lecture CPU avant la fin.
         let _barrier_scope = install_dispatch_barrier_scope();
 
-        let input_bytes = u64::try_from(std::mem::size_of_val(hidden))
-            .map_err(|_| InferError::Metal("hidden codec hors u64".to_string()))?;
         let input = GpuNlc {
-            buffer: self.device.new_buffer_with_data(
-                hidden.as_ptr().cast::<c_void>(),
-                input_bytes,
-                options,
-            ),
+            buffer: shared_f32_buffer(&self.device, hidden)?,
             pool_index: None,
             time: hidden_time,
             channels: hidden_channels,
@@ -955,14 +947,8 @@ impl CodecGpu {
         let encoder = command_buffer.new_compute_command_encoder();
         let _barrier_scope = install_dispatch_barrier_scope();
 
-        let input_bytes = u64::try_from(std::mem::size_of_val(hidden))
-            .map_err(|_| InferError::Metal("hidden codec streaming hors u64".to_string()))?;
         let input = GpuNlc {
-            buffer: self.device.new_buffer_with_data(
-                hidden.as_ptr().cast::<c_void>(),
-                input_bytes,
-                options,
-            ),
+            buffer: shared_f32_buffer(&self.device, hidden)?,
             pool_index: None,
             time: hidden_time,
             channels: hidden_channels,
@@ -1515,9 +1501,7 @@ impl CodecGpu {
         })?;
         let bytes = u64::try_from(len * std::mem::size_of::<f32>())
             .map_err(|_| InferError::Metal("contexte codec hors u64".to_string()))?;
-        let buffer = self
-            .device
-            .new_buffer(bytes, MTLResourceOptions::StorageModeShared);
+        let buffer = checked_buffer(&self.device, bytes, MTLResourceOptions::StorageModeShared)?;
         let params = [
             u32_of(len)?,
             u32_of(source.channels)?,
@@ -1539,19 +1523,6 @@ impl CodecGpu {
         );
         Ok(())
     }
-}
-
-fn compile(device: &Device, name: &str) -> Result<ComputePipelineState> {
-    let options = crate::metal_backend::compile_options(true);
-    let library = device
-        .new_library_with_source(CODEC_KERNELS, &options)
-        .map_err(|error| InferError::Metal(format!("compilation codec {name}: {error}")))?;
-    let function = library
-        .get_function(name, None)
-        .map_err(|error| InferError::Metal(format!("fonction codec {name}: {error}")))?;
-    device
-        .new_compute_pipeline_state_with_function(&function)
-        .map_err(|error| InferError::Metal(format!("pipeline codec {name}: {error}")))
 }
 
 fn set_params(encoder: &ComputeCommandEncoderRef, index: u64, params: &[u32]) {

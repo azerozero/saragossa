@@ -107,7 +107,8 @@ the **single-user latency × Apple Silicon** quadrant:
   autoregressive mode, which is the weak baseline.
   (measured; benchmark on your own hardware).
 - Optimized for local latency (agents, copilots, voice loops), not multi-tenant
-  throughput: the server is single-threaded by design.
+  throughput: inference is serial per modality by design (LLM on one engine
+  thread; STT and TTS, when configured, on their own lanes).
 - A block-wise warm prefix cache with GPU snapshots (same family of ideas as
   SGLang's RadixAttention): multi-turn sessions don't re-pay for their history.
 
@@ -119,7 +120,7 @@ the **single-user latency × Apple Silicon** quadrant:
 | STT | Whisper large-v3-turbo (resident encoder + decoder, bf16 Neural-Accelerator GEMM) |
 | TTS | Qwen3-TTS: resident talker + GPU codec + intra-sentence streaming |
 | Embeddings | e5-small, pure Rust (CPU) — for semantic memory / RAG |
-| Server | Single-threaded multi-model HTTP, LRU model pool, warm cache, OOM guard |
+| Server | Multi-model HTTP (one engine thread per modality), LRU model pool, warm cache, OOM guard |
 
 ### `saragossa serve` endpoints
 
@@ -129,10 +130,11 @@ the **single-user latency × Apple Silicon** quadrant:
 | `POST /v1/chat/completions` | OpenAI-compatible chat (SSE or not), `response_format`: `json_object`, `json_schema` |
 | `POST /v1/responses` | Stateless text and function calls (JSON or SSE) |
 | `POST /v1/messages` | Anthropic Messages shim + `tool_use` (drivable by Claude Code) |
-| `POST /v1/audio/transcriptions` | Whisper STT (multipart WAV, `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
+| `POST /v1/audio/transcriptions` | Whisper STT (multipart `file`: WAV, MP3, M4A/AAC, OGG Vorbis/Opus, WebM Opus, FLAC; `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
 | `POST /v1/audio/transcriptions/stream` | Whisper STT with incremental input (chunked PCM, see [docs/stt-streaming.md](docs/stt-streaming.md)) |
-| `POST /v1/audio/speech` | Qwen3 TTS (JSON → WAV, or chunked PCM with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
+| `POST /v1/audio/speech` | Qwen3 TTS (JSON → `response_format` `wav`/`pcm`, chunked with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
 | `POST /v1/embeddings` | e5-small embeddings (opt-in `--embed-model`) |
+| `GET /v1/realtime` | Voice loop over WebSocket, OpenAI Realtime GA subset: `audio/pcm` in (16/24 kHz) and out (24 kHz), `server_vad`, barge-in (needs `--model`, `--stt-model`, `--tts-model`) |
 
 ## Design principles
 
@@ -290,10 +292,14 @@ Add the crate as a git dependency (`saragossa = { git = "https://github.com/azer
 
 ## Server: `saragossa serve`
 
-A **single-threaded**, multi-model local HTTP server. The default behavior is
+A multi-model local HTTP server. LLM inference is serial on one engine thread
+(see `--engines` for more); a configured STT (`--stt-model`, `--diar-model`)
+and TTS (`--tts-model`) each get their own engine thread and FIFO queue, so a
+long synthesis does not delay a transcription or a chat
+(`SARAGOSSA_SERVE_AUDIO_LANES=0` restores the single serial engine). The default behavior is
 single-user: the warm state is global to a model until a session key is supplied.
 The transport is a Unix socket by default (`/tmp/saragossa-serve.sock`, mode
-0600); TCP loopback requires a bearer (`SARAGOSSA_API_KEY`; `--api-key` is deprecated because `ps` shows it). A
+0600); TCP (loopback by default) requires a bearer (`SARAGOSSA_API_KEY`; `--api-key` is deprecated because `ps` shows it). A
 per-connection read deadline (30 s) and a hard `max_tokens` ceiling (4096) shed
 runaway requests.
 
@@ -310,6 +316,24 @@ SARAGOSSA_API_KEY=local-dev saragossa serve \
 # Claude Code talks to the local engine via /v1/messages.
 ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_API_KEY=local-dev claude
 ```
+
+### Network access (Open WebUI, phone)
+
+TCP listens on `127.0.0.1` unless `--host IP` says otherwise. A non-loopback
+host (`--host 0.0.0.0`, `--host ::`, a LAN or tailnet address) is accepted only
+with a bearer, like any TCP listener, and serves plain HTTP: the bearer and the
+audio travel in clear text. Keep saragossa on loopback and terminate HTTPS in
+front of it:
+
+```sh
+SARAGOSSA_API_KEY=$(openssl rand -hex 24) saragossa serve --port 8081 --model ...
+# Tailscale: HTTPS on the tailnet name, certificate managed by Tailscale.
+tailscale serve --bg --https=443 http://127.0.0.1:8081
+# Or Caddy on a LAN or public name: `caddy reverse-proxy --from box.example.com --to 127.0.0.1:8081`.
+```
+
+Clients then use `https://<name>/v1` as the OpenAI base URL and the token as
+the API key. Bind `--host 0.0.0.0` directly only on a trusted network.
 
 ### Responses: text and function calls
 
@@ -456,10 +480,11 @@ Prerequisite: the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain
 
 ### Streaming audio over HTTP
 
-CustomVoice accepts `voice` (default: `serena`). An unknown voice (`alloy`,
-`nova`...) falls back to Serena and returns `X-Saragossa-TTS-Voice-Fallback`
-with the requested name, in WAV and in streaming alike. The cause is logged on
-stderr. VoiceDesign and CustomVoice use the snapshot's sampling with a
+CustomVoice accepts `voice` (default: `serena`, case-insensitive). An OpenAI
+voice name absent from the model (`alloy`, `nova`...) falls back to Serena and
+returns `X-Saragossa-TTS-Voice-Fallback` with the requested name, in WAV and in
+streaming alike; the cause is logged on stderr. Any other unknown voice returns
+HTTP 400 listing the model's voices. VoiceDesign and CustomVoice use the snapshot's sampling with a
 deterministic seed; `seed` selects it per request. See the
 [TTS generation policy](docs/tts-generation.md) for the parameters, the greedy
 flag of the oracles and the stop reasons.
@@ -472,6 +497,14 @@ little-endian mono PCM, with no WAV header** (`Content-Type: audio/pcm`). The
 codec's native rate is given by `X-Saragossa-Audio-Sample-Rate` (usually
 24000 Hz); each sample uses the same conversion as the WAV. `model` is still
 accepted and has no effect. `stream: true` alone selects this PCM format.
+
+`response_format` follows the OpenAI names: `wav` (default without `stream`)
+and `pcm` (raw s16le mono, rate in `X-Saragossa-Audio-Sample-Rate`), complete or
+streamed. `{"response_format":"wav","stream":true}` streams a WAV whose RIFF
+and data sizes are `0xFFFFFFFF` (unknown length). `mp3`, `opus`, `aac` and
+`flac` return HTTP 400: no pure-Rust encoder is bundled. `stream_format:
+"audio"` is accepted, `"sse"` returns 400; `speed` and `instructions` are
+ignored.
 
 The existing audio cap and `SARAGOSSA_TTS_MAX_FRAMES` apply to both modes. In
 streaming, `X-Saragossa-TTS-Frame-Limit-Reached` is an **HTTP trailer**,

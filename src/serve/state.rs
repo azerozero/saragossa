@@ -105,6 +105,8 @@ pub(super) struct ServeState {
     args: Arc<ServeArgs>,
     /// Dernier rechargement SIGHUP appliqué (moteurs secondaires).
     models_generation: u64,
+    /// Voie audio dédiée : ne purge pas à l'inactivité les caches LLM du process.
+    lane: bool,
     models: Vec<ModelSlot>,
     backend: RuntimeKind,
     max_tokens_cap: usize,
@@ -126,19 +128,22 @@ pub(super) struct EngineSeed {
     args: Arc<ServeArgs>,
     shared: EngineShared,
     engine: usize,
+    lane: bool,
 }
 
 impl EngineSeed {
     /// Construit le `ServeState` du moteur sur le thread appelant, qui devient
     /// son thread moteur.
     pub(super) fn build(self) -> ServeState {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
+        #[cfg(gpu_metal)]
         saragossa::set_scratch_engine(
             u32::try_from(self.engine).expect("invariant: --engines borné à 16"),
         );
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(gpu_metal))]
         let _ = self.engine;
-        ServeState::for_engine(self.args, self.shared)
+        let mut state = ServeState::for_engine(self.args, self.shared);
+        state.lane = self.lane;
+        state
     }
 }
 
@@ -160,6 +165,7 @@ impl ServeState {
         Self {
             engine_thread: thread::current().id(),
             models_generation: 0,
+            lane: false,
             models: args
                 .models
                 .iter()
@@ -194,7 +200,63 @@ impl ServeState {
             args: Arc::clone(&self.args),
             shared: self.shared.clone(),
             engine,
+            lane: false,
         }
+    }
+
+    /// Graine d'une voie audio dédiée, sur le scratch Metal `engine`.
+    pub(super) fn lane_seed(&self, engine: usize) -> EngineSeed {
+        EngineSeed {
+            lane: true,
+            ..self.engine_seed(engine)
+        }
+    }
+
+    /// Voies audio à ouvrir : (STT ou diarisation, TTS) configurés ; le
+    /// parsing refuse déjà une modalité absente de la compilation. `enabled`
+    /// à faux (`SARAGOSSA_SERVE_AUDIO_LANES=0`) n'en ouvre aucune.
+    pub(super) fn audio_lanes_with(&self, enabled: bool) -> (bool, bool) {
+        let args = &*self.args;
+        (
+            enabled && (args.stt_model.is_some() || args.diar_model.is_some()),
+            enabled && args.tts_model.is_some(),
+        )
+    }
+
+    /// Compte le job courant d'une voie audio (`None` hors voie).
+    pub(super) fn lane_busy(&self) -> Option<super::shared::LaneBusy> {
+        self.lane
+            .then(|| super::shared::LaneBusy::enter(&self.shared.lanes_busy))
+    }
+
+    /// Sert, entre deux jobs, les évictions demandées par une voie audio
+    /// refusée par la garde mémoire : le LLM le moins récent est déchargé.
+    pub(super) fn serve_evictions(&mut self) {
+        // Une voie n'a pas de LLM : acquitter à sa place tromperait la demande.
+        if self.lane {
+            return;
+        }
+        let evictions = Arc::clone(&self.shared.weights.evictions);
+        let Some(upto) = evictions.pending() else {
+            return;
+        };
+        if let Some(id) = self.evict_lru_model(None) {
+            eprintln!("saragossa serve evicted model={id} reason=voie-audio");
+        }
+        evictions.acknowledge(upto);
+    }
+
+    /// Le thread courant (moteur principal) sert les évictions des voies.
+    pub(super) fn serve_evictions_here(&self) {
+        self.shared.weights.evictions.serve_from_current_thread();
+    }
+
+    /// Aucune voie audio n'a de job en cours.
+    pub(super) fn lanes_idle(&self) -> bool {
+        self.shared
+            .lanes_busy
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
     }
 
     /// Ordre des morceaux STT streamés, commun aux moteurs.
@@ -613,14 +675,19 @@ impl ServeState {
         // Les purgeables du process servent aussi les autres moteurs : seul le
         // moteur unique les vide à l'inactivité (la pression mémoire purge
         // toujours).
-        if !any || self.engines() > 1 {
+        if !any || self.engines() > 1 || self.lane {
             return;
         }
-        while process_purge_registry()
-            .lock()
-            .ok()
-            .and_then(|mut registry| registry.purge_one(&mut (), PurgePressure::Warn))
-            .is_some()
+        // Les purgeables (caches de préfixe des décodeurs, talker TTS compris)
+        // servent aussi les voies audio : la purge d'inactivité s'arrête dès
+        // qu'une voie travaille. ponytail: un job de voie qui démarre pendant
+        // un `purge_one` voit au plus une entrée purgée (sous verrou du cache).
+        while self.lanes_idle()
+            && process_purge_registry()
+                .lock()
+                .ok()
+                .and_then(|mut registry| registry.purge_one(&mut (), PurgePressure::Warn))
+                .is_some()
         {}
         let freed = before
             .zip(process_footprint_bytes())
@@ -740,10 +807,7 @@ impl ServeState {
 }
 
 fn memory_error_message(projection: MemoryProjection) -> String {
-    format!(
-        "mémoire insuffisante: footprint={} projeté={} plafond={}",
-        projection.current, projection.projected, projection.limit
-    )
+    saragossa::MemoryGuardError::from(projection).to_string()
 }
 
 struct ModelSlot {
@@ -810,7 +874,7 @@ fn load_shared_llm(id: &str, path: &Path, backend: RuntimeKind) -> ServeResult<S
         );
     }
     // Le drafter n'est joignable que par le chemin MTP : inutile sans lui.
-    #[cfg(all(target_os = "macos", feature = "metal", feature = "devtools"))]
+    #[cfg(all(gpu_metal, feature = "devtools"))]
     if mtp_active {
         decoder = decoder.with_dflash_draft_auto(&assets)?;
         if let Some(draft) = decoder.dflash_draft() {
@@ -1874,9 +1938,12 @@ fn load_decoder_with_runtime(
         RuntimeKind::Cpu => Ok(saragossa::load_causal_decoder(assets)?),
         RuntimeKind::Metal => load_decoder_metal(assets),
     }
+    // NOTE: les poids sont admis par `enforce_memory_budget` avant l'appel ;
+    // la garde attachée budgète ensuite le K/V du prompt et l'arène.
+    .map(|decoder| decoder.with_memory_guard(MemoryGuard::serve()))
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(gpu_metal)]
 fn load_decoder_metal(assets: &ModelAssets) -> ServeResult<CausalDecoder> {
     let executor = saragossa::MetalExecutor::new_with_kernel_profile(
         saragossa::KernelProfile::for_model_dir(&assets.model_dir),
@@ -1885,7 +1952,7 @@ fn load_decoder_metal(assets: &ModelAssets) -> ServeResult<CausalDecoder> {
         .with_metal_executor(executor)?)
 }
 
-#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[cfg(not(gpu_metal))]
 fn load_decoder_metal(_assets: &ModelAssets) -> ServeResult<CausalDecoder> {
     Err(ServeError::args(
         "backend metal indisponible dans ce build — recompile avec --features metal",
@@ -2037,7 +2104,7 @@ mod gemma_json_tests;
 #[cfg(test)]
 mod batch_drive_tests;
 
-#[cfg(all(test, target_os = "macos", feature = "metal"))]
+#[cfg(all(test, gpu_metal))]
 mod batch_tests;
 
 /// Identités des allocations K/V (et autres segments comptés) d'un état de
@@ -2357,7 +2424,7 @@ mod tests {
     /// `serve --engines N` : des moteurs sur leurs threads, partageant le même
     /// décodeur Metal (poids, executor), rendent en parallèle les tokens greedy
     /// du moteur unique, requête par requête.
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(gpu_metal)]
     #[test]
     #[ignore = "requiert un device Metal ; GPU synthétique exécuté par gpu-synthetic.yml"]
     fn engines_sharing_decoder_match_serial_greedy() {
@@ -2456,7 +2523,7 @@ mod tests {
     /// Tour d'agent : au tour N+1 seuls les nouveaux tokens sont préremplis,
     /// la sortie greedy ne dépend pas du cache, et une modification au milieu
     /// de l'historique invalide la réutilisation.
-    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[cfg(gpu_metal)]
     #[test]
     #[ignore = "requiert un device Metal ; GPU synthétique exécuté par gpu-synthetic.yml"]
     fn agent_turn_prefills_only_new_tokens_and_matches_cold() {
