@@ -876,7 +876,7 @@ pub(in crate::serve) fn error_status(error: &ServeError) -> u16 {
         | ServeError::InvalidParameter { .. }
         | ServeError::IncompleteJson(_) => 400,
         ServeError::NotImplemented(_) | ServeError::NotImplementedParameter { .. } => 501,
-        ServeError::Memory(_) => 503,
+        ServeError::Memory(_) | ServeError::Inference(saragossa::InferError::MemoryGuard(_)) => 503,
         ServeError::Io { .. } | ServeError::Inference(_) | ServeError::Batch(_) => 500,
     }
 }
@@ -1209,6 +1209,21 @@ mod tests {
     use super::super::args::ServeArgs;
     use super::super::state::ServeState;
     use super::*;
+
+    #[test]
+    fn memory_guard_refusal_is_a_503_not_a_500() {
+        let refusal = saragossa::MemoryGuardError {
+            current: 0,
+            reserved: 0,
+            requested: 2,
+            projected: 2,
+            limit: 1,
+            available: 1,
+        };
+        let error = ServeError::Inference(saragossa::InferError::MemoryGuard(refusal));
+        assert_eq!(error_status(&error), 503);
+        assert!(error.to_string().contains("mémoire insuffisante"));
+    }
 
     /// Chemin complet d'une connexion sans threads : front puis moteur.
     fn handle_connection<S: Read + Write>(
