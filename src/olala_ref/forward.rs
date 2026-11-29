@@ -4,8 +4,10 @@
 //! un par un et lm_head par blocs de lignes.
 
 use super::attention::{attention, AttnWeights};
+#[cfg(test)]
+use super::attention::{attention_with, FlipStats, ForcedQkv};
 use super::mamba::{mamba, MambaWeights};
-use super::moe::{moe, MoeWeights};
+use super::moe::{moe, MoeOutput, MoeWeights};
 use crate::qwen4_exp::math::{linear, silu};
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
 use crate::{InferError, Result, Tensor};
@@ -117,7 +119,7 @@ impl OlalaReference {
         })
     }
 
-    fn attn_weights(&self, x: &str) -> Result<AttnWeights> {
+    pub(super) fn attn_weights(&self, x: &str) -> Result<AttnWeights> {
         let m = |n: &str| self.ckpt.matrix(&format!("{x}{n}.weight"));
         Ok(AttnWeights {
             c_q: m("c_q")?,
@@ -141,6 +143,34 @@ impl OlalaReference {
     /// Renvoie une erreur si la couche n'existe pas ou sur lecture.
     pub fn layer(&self, layer: usize, x: &Tensor) -> Result<OlalaLayerOutput> {
         let c = &self.ckpt.config;
+        self.layer_with(layer, x, &mut |w| attention(c, w, x))
+    }
+
+    /// [`Self::layer`] avec `q/k/v` bf16 imposés et bascules d'arrondi comptées.
+    #[cfg(test)]
+    pub(super) fn layer_forced(
+        &self,
+        layer: usize,
+        x: &Tensor,
+        forced: &ForcedQkv,
+    ) -> Result<(OlalaLayerOutput, FlipStats)> {
+        let c = &self.ckpt.config;
+        let mut flips = FlipStats::default();
+        let out = self.layer_with(layer, x, &mut |w| {
+            let (y, trace) = attention_with(c, w, x, Some(forced))?;
+            flips = trace.flips;
+            Ok(y)
+        })?;
+        Ok((out, flips))
+    }
+
+    fn layer_with(
+        &self,
+        layer: usize,
+        x: &Tensor,
+        attn: &mut dyn FnMut(&AttnWeights) -> Result<Tensor>,
+    ) -> Result<OlalaLayerOutput> {
+        let c = &self.ckpt.config;
         let kind = *c
             .layer_kinds
             .get(layer)
@@ -150,7 +180,7 @@ impl OlalaReference {
         let y = match kind {
             OlalaLayerKind::Mamba => mamba(c, &self.mamba_weights(&mixer)?, x)?,
             OlalaLayerKind::Attention => {
-                let y = attention(c, &self.attn_weights(&mixer)?, x)?;
+                let y = attn(&self.attn_weights(&mixer)?)?;
                 let gate = linear(x, &self.ckpt.matrix(&format!("{l}gate_proj.weight"))?)?;
                 let gate = gate.map(|g| silu(g + c.gate_bias));
                 y.mul_elementwise(&gate)?
@@ -165,7 +195,24 @@ impl OlalaReference {
             s("geodesic_mixer.bias")?,
             layer,
         )?;
-        let m = format!("{l}mlp.");
+        let out = self.mlp(layer, &x)?;
+        let hidden = geodesic(
+            &x,
+            &out.output,
+            s("geodesic_mlp.scale")?,
+            s("geodesic_mlp.bias")?,
+            layer,
+        )?;
+        Ok(OlalaLayerOutput {
+            hidden,
+            route_margin: out.min_margin,
+        })
+    }
+
+    /// MoE de la couche `layer` sur `x` `[T, hidden]`.
+    pub(super) fn mlp(&self, layer: usize, x: &Tensor) -> Result<MoeOutput> {
+        let c = &self.ckpt.config;
+        let m = format!("model.layers.{layer}.mlp.");
         let mat = |n: &str| self.ckpt.matrix(&format!("{m}{n}.weight"));
         let weights = MoeWeights {
             gate: mat("moe_gate")?,
@@ -177,24 +224,13 @@ impl OlalaReference {
             top_k: c.top_k,
             scale: c.routed_scale,
         };
-        let out = moe(&x, &weights, |e| {
+        moe(x, &weights, |e| {
             Ok((
                 self.ckpt
                     .stacked(&format!("{m}experts.experts.weight"), e)?,
                 self.ckpt
                     .stacked(&format!("{m}experts.output_experts.weight"), e)?,
             ))
-        })?;
-        let hidden = geodesic(
-            &x,
-            &out.output,
-            s("geodesic_mlp.scale")?,
-            s("geodesic_mlp.bias")?,
-            layer,
-        )?;
-        Ok(OlalaLayerOutput {
-            hidden,
-            route_margin: out.min_margin,
         })
     }
 

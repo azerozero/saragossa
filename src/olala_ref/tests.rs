@@ -41,16 +41,28 @@ const MINI_LAYER_TOL: f64 = 1.0e-6;
 /// N1 : erreur relative des logits après passe chaînée. Mesuré 2,61e-7.
 const MINI_LOGITS_TOL: f64 = 2.0e-6;
 
-// Mesures N2 du 28 nov. 2026 (6 cas, 1 à 24 tokens), seuils fixés une fois
-// après la première mesure, avant tout correctif.
+// RÉVISION des seuils N2 (28 nov. 2026). Seuils initiaux pré-enregistrés :
+// 1e-4 par couche (toutes), garde chaînée 1e-2, KL 1e-4. Première mesure
+// (6 cas, 1 à 24 tokens) : couches M au plus 1,7e-6 ; couches V en échec à
+// 1,5e-4…5,0e-4 (fr 24 4,13e-4, code 24 1,49e-4, code_len1 34 5,03e-4,
+// code_len15 29 1,87e-4, code_len16 19 1,87e-4) ; passe chaînée en échec à
+// 1,16e-2…2,28e-2 (code, fr, code_len17) ; KL au plus 1,15e-5, argmax et
+// greedy 32 identiques. Révision : seuils séparés M / V ci-dessous.
+// Explication vérifiée le 29 nov. (tests `real_attention_*`) : l'amont arrondit
+// q/k/v en bf16 avant l'attention et sa sortie après ; des écarts f32 de
+// quelques ulp (sommes TPA, normes, produits réassociés) basculent ces arrondis.
+// À q/k/v bf16 imposés depuis l'oracle, l'écart des couches V tombe de 5,0e-4 à
+// 1,6e-5 au pire (code_len1 34 : seul v compte à 1 token, 7 bascules) ; chaque
+// étape hors attention, sur entrée oracle, reste ≤ 2,6e-6 ; l'attention seule
+// reste ≤ 5,4e-7 à 1 token et ≤ 3,7e-5 à plusieurs tokens (arrondi bf16 de sa
+// sortie après un softmax f32 réassocié). Le résidu par couche (≤ 3,5e-5) est
+// l'enchaînement de ces écarts f32, pas un défaut localisé.
 /// N2 : couches `M` (Mamba + MoE), entrée oracle. Mesuré au plus 1,7e-6.
 const REAL_MAMBA_LAYER_TOL: f64 = 5.0e-6;
-/// N2 : couches `V`, entrée oracle. Mesuré au plus 5,0e-4 : q/k/v et la
-/// sortie de l'attention sont arrondis en bf16 des deux côtés, un écart f32
-/// amont de quelques ulp bascule des arrondis (1 ulp bf16 ≈ 4e-3 relatif).
+/// N2 : couches `V`, entrée oracle. Mesuré au plus 5,0e-4 (bascules bf16).
 const REAL_ATTN_LAYER_TOL: f64 = 2.0e-3;
-/// N2 : garde-fou de la passe chaînée. Mesuré au plus 2,28e-2 (dérive des
-/// bascules bf16 cumulée sur 36 couches, sans effet sur l'argmax).
+/// N2 : garde-fou de la passe chaînée. Mesuré au plus 2,28e-2 (bascules bf16
+/// cumulées sur 36 couches, sans effet sur l'argmax ni le greedy).
 const REAL_CHAINED_GUARD: f64 = 5.0e-2;
 /// N2 : KL(oracle‖rust) des logits du dernier token. Mesuré au plus 1,15e-5.
 const REAL_KL_TOL: f64 = 1.0e-4;
@@ -323,5 +335,172 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
             }
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Diagnostic des bascules bf16 des couches `V` (non gaté). Hypothèse
+/// pré-enregistrée le 29 nov. : à q/k/v imposés, écart par couche < 5e-6.
+/// Réfutée au niveau de la couche (pire 3,5e-5, code 24) ; l'écart est
+/// localisé par `real_attention_stages_match_modeling`, qui est gaté.
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (attn_qkv_*)"]
+fn real_attention_error_is_explained_by_bf16_flips() {
+    use super::attention::ForcedQkv;
+    let dir = env_dir("SARAGOSSA_OLALA_DIR");
+    let golden_dir = env_dir("SARAGOSSA_OLALA_GOLDEN");
+    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: poids"));
+    let kinds = reference.checkpoint().config.layer_kinds.clone();
+    let mut worst = 0.0_f64;
+    for name in [
+        "fr",
+        "code",
+        "code_len1",
+        "code_len15",
+        "code_len16",
+        "code_len17",
+    ] {
+        let hidden = Golden::open(&golden_dir.join(format!("{name}.safetensors"))).hidden();
+        let qkv = Golden::open(&golden_dir.join(format!("attn_qkv_{name}.safetensors")));
+        for (layer, kind) in kinds.iter().enumerate() {
+            if *kind != OlalaLayerKind::Attention {
+                continue;
+            }
+            let forced = ForcedQkv {
+                q: qkv.f32(&format!("q_{layer}")).1,
+                k: qkv.f32(&format!("k_{layer}")).1,
+                v: qkv.f32(&format!("v_{layer}")).1,
+            };
+            let own = reference
+                .layer(layer, &hidden[layer])
+                .expect("invariant: couche");
+            let (out, flips) = reference
+                .layer_forced(layer, &hidden[layer], &forced)
+                .expect("invariant: couche imposée");
+            let own_rel = relative_error(own.hidden.data(), hidden[layer + 1].data()).0;
+            let rel = relative_error(out.hidden.data(), hidden[layer + 1].data()).0;
+            eprintln!(
+                "{name} couche {layer}: propre {own_rel:.3e} imposé {rel:.3e} bascules q/k/v {:?} \
+                 éloignées {:?} distance max au milieu {:.3} pas",
+                flips.adjacent, flips.distant, flips.max_mid_distance
+            );
+            worst = worst.max(rel);
+        }
+    }
+    eprintln!("pire couche V à q/k/v imposés : {worst:.3e}");
+}
+
+/// Couches `V` étape par étape (entrée oracle à chaque étape, q/k/v bf16
+/// imposés). Gate : seuil des couches `M` pour chaque étape hors attention et
+/// pour l'attention à 1 token (sortie = v exactement) ; l'attention à
+/// plusieurs tokens garde l'arrondi bf16 de sa sortie et n'est que mesurée.
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (stages_*)"]
+fn real_attention_stages_match_modeling() {
+    use super::attention::{attention_with, ForcedQkv};
+    use super::forward::geodesic;
+    use crate::qwen4_exp::math::{linear, silu};
+    let dir = env_dir("SARAGOSSA_OLALA_DIR");
+    let golden_dir = env_dir("SARAGOSSA_OLALA_GOLDEN");
+    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: poids"));
+    let ckpt = reference.checkpoint();
+    let c = &ckpt.config;
+    let tensor = |(shape, data): (Vec<usize>, Vec<f32>)| {
+        let rows = shape[0];
+        let cols = data.len() / rows;
+        Tensor::from_vec(vec![rows, cols], data).expect("invariant: forme")
+    };
+    let mut worst = 0.0_f64;
+    let mut failures = Vec::new();
+    for name in ["fr", "code_len1"] {
+        let hidden = Golden::open(&golden_dir.join(format!("{name}.safetensors"))).hidden();
+        let qkv = Golden::open(&golden_dir.join(format!("attn_qkv_{name}.safetensors")));
+        let st = Golden::open(&golden_dir.join(format!("stages_{name}.safetensors")));
+        for (layer, kind) in c.layer_kinds.iter().enumerate() {
+            if *kind != OlalaLayerKind::Attention {
+                continue;
+            }
+            let get = |stage: &str| tensor(st.f32(&format!("{stage}_{layer}")));
+            let l = format!("model.layers.{layer}.");
+            let x = &hidden[layer];
+            let forced = ForcedQkv {
+                q: qkv.f32(&format!("q_{layer}")).1,
+                k: qkv.f32(&format!("k_{layer}")).1,
+                v: qkv.f32(&format!("v_{layer}")).1,
+            };
+            let w = reference
+                .attn_weights(&format!("{l}mixer."))
+                .expect("invariant: poids attention");
+            let mixer = attention_with(c, &w, x, Some(&forced))
+                .expect("invariant: attention")
+                .0;
+            let gate = linear(
+                x,
+                &ckpt.matrix(&format!("{l}gate_proj.weight")).expect("poids"),
+            )
+            .expect("invariant: gate");
+            let (hf_mixer, hf_gate) = (get("mixer"), get("gate_proj"));
+            let gated = hf_mixer
+                .mul_elementwise(&hf_gate.map(|g| silu(g + c.gate_bias)))
+                .expect("invariant: gate");
+            let proj = linear(
+                &gated,
+                &ckpt
+                    .matrix(&format!("{l}mixer_proj.weight"))
+                    .expect("poids"),
+            )
+            .expect("invariant: mixer_proj");
+            let s = |n: &str| {
+                ckpt.scalar(&format!("{l}{n}"))
+                    .expect("invariant: scalaire")
+            };
+            let hf_proj = get("mixer_proj");
+            let geo = geodesic(
+                x,
+                &hf_proj,
+                s("geodesic_mixer.scale"),
+                s("geodesic_mixer.bias"),
+                layer,
+            )
+            .expect("invariant: géodésique");
+            let hf_geo = get("geo_mixer");
+            let mlp = reference.mlp(layer, &hf_geo).expect("invariant: MoE");
+            let hf_mlp = get("mlp");
+            let geo2 = geodesic(
+                &hf_geo,
+                &hf_mlp,
+                s("geodesic_mlp.scale"),
+                s("geodesic_mlp.bias"),
+                layer,
+            )
+            .expect("invariant: géodésique");
+            let rels = [
+                ("mixer", relative_error(mixer.data(), hf_mixer.data()).0),
+                ("gate_proj", relative_error(gate.data(), hf_gate.data()).0),
+                ("mixer_proj", relative_error(proj.data(), hf_proj.data()).0),
+                ("geo_mixer", relative_error(geo.data(), hf_geo.data()).0),
+                ("mlp", relative_error(mlp.output.data(), hf_mlp.data()).0),
+                (
+                    "geo_mlp",
+                    relative_error(geo2.data(), hidden[layer + 1].data()).0,
+                ),
+            ];
+            let text: Vec<String> = rels.iter().map(|(k, r)| format!("{k}={r:.2e}")).collect();
+            eprintln!(
+                "{name} couche {layer}: {} marge {:.2e}",
+                text.join(" "),
+                mlp.min_margin
+            );
+            for (stage, rel) in rels {
+                let gated = stage != "mixer" || hidden[layer].as_matrix().is_ok_and(|m| m.0 == 1);
+                if gated && rel >= REAL_MAMBA_LAYER_TOL {
+                    failures.push(format!("{name} couche {layer} {stage}: {rel:.3e}"));
+                }
+                if stage == "mixer" {
+                    worst = worst.max(rel);
+                }
+            }
+        }
+    }
+    eprintln!("pire attention seule : {worst:.3e}");
     assert!(failures.is_empty(), "{failures:#?}");
 }
