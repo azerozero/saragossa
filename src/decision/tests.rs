@@ -373,3 +373,14 @@ fn decision_pplx_flash_v12_real_weight_oracle() -> Result<()> {
     )
     .map(drop)
 }
+
+#[test]
+#[ignore = "poids pplx-decider-flash-v1.3 locaux, référence f32 et verrou GPU requis"]
+fn decision_pplx_flash_v13_real_weight_oracle() -> Result<()> {
+    real_weight_oracle(
+        "SARAGOSSA_DECISION_PPLX_FLASH_V13_MODEL",
+        "tests/fixtures/decision/pplx-flash-v1.3",
+        0.021_005_676_818_847_657,
+    )
+    .map(drop)
+}
