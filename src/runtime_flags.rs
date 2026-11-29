@@ -3838,6 +3838,16 @@ pub(crate) fn tts_cp_fused_kernels_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CP_FUSED_KERNELS", true))
 }
 
+/// Dispatches fusionnés de la trame TTS, identiques au bit : q, k et v non
+/// concaténés en un seul qmv u6 (trois dispatches → un, talker compris) et
+/// biais de la projection du code predictor dans son qmv. Défaut ON ;
+/// `SARAGOSSA_TTS_MERGED_DISPATCHES=0` rétablit les dispatches séparés.
+#[cfg(feature = "tts")]
+pub(crate) fn tts_merged_dispatches_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_MERGED_DISPATCHES", true))
+}
+
 /// Couches du talker TTS dans la même couche fusionnée à 8 dispatches que le
 /// code predictor (QKV concaténé copié une fois, ~190 Mo en u6 sur le 1.7B).
 /// Sorties identiques au bit au chemin général. Défaut ON ;

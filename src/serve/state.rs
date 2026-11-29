@@ -785,10 +785,7 @@ impl ServeState {
 }
 
 fn memory_error_message(projection: MemoryProjection) -> String {
-    format!(
-        "mémoire insuffisante: footprint={} projeté={} plafond={}",
-        projection.current, projection.projected, projection.limit
-    )
+    saragossa::MemoryGuardError::from(projection).to_string()
 }
 
 struct ModelSlot {
@@ -1919,6 +1916,9 @@ fn load_decoder_with_runtime(
         RuntimeKind::Cpu => Ok(saragossa::load_causal_decoder(assets)?),
         RuntimeKind::Metal => load_decoder_metal(assets),
     }
+    // NOTE: les poids sont admis par `enforce_memory_budget` avant l'appel ;
+    // la garde attachée budgète ensuite le K/V du prompt et l'arène.
+    .map(|decoder| decoder.with_memory_guard(MemoryGuard::serve()))
 }
 
 #[cfg(gpu_metal)]

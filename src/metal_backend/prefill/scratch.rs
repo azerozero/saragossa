@@ -288,12 +288,16 @@ impl MetalExecutor {
                 let bf16_mirror = if bf16_mirror && !bf16_store {
                     let bytes = byte_len::<u16>(kv_len)?;
                     Some(PrefillKvBf16Mirror {
-                        key: self
-                            .device
-                            .new_buffer(bytes, MTLResourceOptions::StorageModePrivate),
-                        value: self
-                            .device
-                            .new_buffer(bytes, MTLResourceOptions::StorageModePrivate),
+                        key: crate::metal_backend::checked_buffer(
+                            &self.device,
+                            bytes,
+                            MTLResourceOptions::StorageModePrivate,
+                        )?,
+                        value: crate::metal_backend::checked_buffer(
+                            &self.device,
+                            bytes,
+                            MTLResourceOptions::StorageModePrivate,
+                        )?,
                         rows: Cell::new(0),
                     })
                 } else {
