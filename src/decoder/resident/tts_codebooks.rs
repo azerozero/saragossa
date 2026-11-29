@@ -337,6 +337,7 @@ impl CausalDecoder {
             crate::metal_backend::install_scratch_namespace(arena.state.scratch_namespace());
         let encoder = new_resident_compute_encoder(command_buffer);
         let mut owned: Vec<metal::Buffer> = Vec::new();
+        let merged = crate::runtime_flags::tts_merged_dispatches_enabled();
 
         for step in 0..=heads {
             let input = match step {
@@ -344,22 +345,44 @@ impl CausalDecoder {
                 1 => first.tensor().buffer(),
                 _ => embed.tensor().buffer(),
             };
-            let projected = metal.encode_matmul_weight_buffers(
-                encoder,
-                input,
-                1,
-                weights.talker_hidden,
-                &weights.projection,
-                arena.hidden_a.buffer(),
-                false,
-            )?;
-            if projected != hidden {
-                return Err(InferError::Dimension(format!(
-                    "projection code predictor sort {projected}, attendu {hidden}"
-                )));
-            }
-            if let Some(bias) = &weights.projection_bias {
-                metal.encode_add_row_bias(encoder, arena.hidden_a.buffer(), 0, bias, 1, hidden)?;
+            // `bias + qmv` du qmv résiduel vaut au bit `qmv` puis `+= bias`.
+            let biased = match &weights.projection_bias {
+                Some(bias) if merged => metal.encode_qmv_u6_residual_buffers(
+                    encoder,
+                    input,
+                    &weights.projection,
+                    bias,
+                    arena.hidden_a.buffer(),
+                    weights.talker_hidden,
+                    hidden,
+                )?,
+                _ => false,
+            };
+            if !biased {
+                let projected = metal.encode_matmul_weight_buffers(
+                    encoder,
+                    input,
+                    1,
+                    weights.talker_hidden,
+                    &weights.projection,
+                    arena.hidden_a.buffer(),
+                    false,
+                )?;
+                if projected != hidden {
+                    return Err(InferError::Dimension(format!(
+                        "projection code predictor sort {projected}, attendu {hidden}"
+                    )));
+                }
+                if let Some(bias) = &weights.projection_bias {
+                    metal.encode_add_row_bias(
+                        encoder,
+                        arena.hidden_a.buffer(),
+                        0,
+                        bias,
+                        1,
+                        hidden,
+                    )?;
+                }
             }
             let position = *cache_position;
             let mut current = &arena.hidden_a;
