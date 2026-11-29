@@ -337,7 +337,8 @@ fn gemma3_local_json_object_generation_and_streaming() {
                                     assert_eq!(error.error_type, "incomplete_json");
                                     terminal = true;
                                 }
-                                CompletionStreamEvent::Start(_) => {}
+                                CompletionStreamEvent::Start(_)
+                                | CompletionStreamEvent::Logprob(_) => {}
                             }
                             Ok(())
                         },

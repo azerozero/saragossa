@@ -107,6 +107,7 @@ pub use decoder::{
     force_resident_full_linear_decode, CausalDecoder, CausalDecoderCache, CausalDecoderConfig,
     CausalDecoderPromptMetalSnapshot, CausalDecoderPromptState, GenerationOptions,
     GenerationOutput, GenerationTimings, RopeStyle, SpeculativeOutput, SpeculativeStats,
+    TokenLogprob,
 };
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub use decoder::{ResidentLinearXrayLayerDiff, ResidentLinearXrayReport};

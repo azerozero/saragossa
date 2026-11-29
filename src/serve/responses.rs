@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::error::{ServeError, ServeResult};
 use super::flint_output::FlintEvent;
 use super::http::{send_json, write_headers};
-use super::protocol::{created_now, ChatCompletionChunk, ToolCall};
+use super::protocol::{created_now, ChatCompletionChunk, LogprobEntry, ToolCall};
 use super::state::{ServeState, ServedCompletion};
 use super::streaming::{CompletionSink, CompletionStreamEvent};
 use super::tool_output::ToolOutputParser;
@@ -33,6 +33,15 @@ pub(super) fn handle<S: Write>(
         let completion = state.complete(request.chat, None)?;
         let mut response = response;
         response.value["output"] = output(&completion.content, parser, completion.finish_reason);
+        // NOTE: tous les logprobs vont au premier texte, appels d'outils compris.
+        if let Some(logprobs) = &completion.logprobs {
+            if let Some(item) = response.value["output"]
+                .as_array_mut()
+                .and_then(|items| items.iter_mut().find(|item| item["type"] == "message"))
+            {
+                item["content"][0]["logprobs"] = json!(logprobs);
+            }
+        }
         response.complete(&completion);
         send_json(stream, 200, &response.value, completion.metric_headers())
     }
@@ -144,6 +153,8 @@ struct ResponsesSse<'a, S> {
     sequence: u64,
     items: Vec<Value>,
     text_index: Option<usize>,
+    /// Logprobs reçus dont le texte n'est pas encore émis.
+    logprobs: Vec<LogprobEntry>,
 }
 
 impl<'a, S: Write> ResponsesSse<'a, S> {
@@ -157,6 +168,7 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
             sequence: 0,
             items: Vec::new(),
             text_index: None,
+            logprobs: Vec::new(),
         }
     }
 
@@ -196,11 +208,15 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
             }
         };
         if !delta.is_empty() {
+            let logprobs = std::mem::take(&mut self.logprobs);
             self.emit(
                 "response.output_text.delta",
                 json!({"item_id":self.items[index]["id"],
-                "output_index":index,"content_index":0,"delta":delta,"logprobs":[]}),
+                "output_index":index,"content_index":0,"delta":delta,"logprobs":logprobs}),
             )?;
+            if let Value::Array(all) = &mut self.items[index]["content"][0]["logprobs"] {
+                all.extend(logprobs.iter().map(|entry| json!(entry)));
+            }
             if let Value::String(text) = &mut self.items[index]["content"][0]["text"] {
                 text.push_str(delta);
             }
@@ -217,7 +233,8 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
         self.emit(
             "response.output_text.done",
             json!({"item_id":item["id"],"output_index":index,
-            "content_index":0,"text":item["content"][0]["text"],"logprobs":[]}),
+            "content_index":0,"text":item["content"][0]["text"],
+            "logprobs":item["content"][0]["logprobs"]}),
         )?;
         self.emit(
             "response.content_part.done",
@@ -311,6 +328,10 @@ impl<S: Write> CompletionSink for ResponsesSse<'_, S> {
                 None => self.text(delta),
             },
             CompletionStreamEvent::TerminalError(error) => self.fail(error.message),
+            CompletionStreamEvent::Logprob(entry) => {
+                self.logprobs.push(entry.clone());
+                Ok(())
+            }
         }
     }
 
@@ -328,6 +349,13 @@ impl<S: Write> CompletionSink for ResponsesSse<'_, S> {
             self.tool_events(events)?;
         } else if self.items.is_empty() {
             self.text("")?;
+        }
+        // Tokens sans texte visible (stop, fin de flux) : rattachés au texte.
+        let pending = std::mem::take(&mut self.logprobs);
+        if let Some(index) = self.text_index {
+            if let Value::Array(all) = &mut self.items[index]["content"][0]["logprobs"] {
+                all.extend(pending.iter().map(|entry| json!(entry)));
+            }
         }
         self.close_text(if completion.finish_reason == "length" {
             "incomplete"

@@ -127,7 +127,8 @@ the **single-user latency × Apple Silicon** quadrant:
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/models` | Served models |
-| `POST /v1/chat/completions` | OpenAI-compatible chat (SSE or not), `response_format`: `json_object`, `json_schema` |
+| `POST /v1/chat/completions` | OpenAI-compatible chat (SSE or not), `response_format`: `json_object`, `json_schema`, `logprobs` / `top_logprobs` |
+| `POST /v1/completions` | Legacy Completions, scoring only (`echo: true`, `max_tokens: 0`): per-token logprobs and perplexity |
 | `POST /v1/responses` | Stateless text and function calls (JSON or SSE) |
 | `POST /v1/messages` | Anthropic Messages shim + `tool_use` (drivable by Claude Code) |
 | `POST /v1/audio/transcriptions` | Whisper STT (multipart `file`: WAV, MP3, M4A/AAC, OGG Vorbis/Opus, WebM Opus, FLAC; `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
@@ -393,6 +394,47 @@ returning truncated JSON; in SSE, the deltas stay a valid JSON prefix and an
 unclosed object ends with an `error` event of type `incomplete_json`, without the
 normal `[DONE]`.
 
+### Log-probabilities and perplexity
+
+Like the OpenAI API, reported values are the **model's** log-probabilities:
+`log_softmax` of the raw logits (final softcapping included), before
+temperature, top-k, top-p or a JSON grammar. The emitted token still follows
+the requested sampling distribution.
+
+- Chat: `{"logprobs": true, "top_logprobs": 3}`. `top_logprobs` above 20, or
+  without `logprobs: true`, returns HTTP 400. Each SSE chunk carries the
+  logprobs of the tokens whose text it delivers; tokens with no visible text
+  yet (UTF-8 fragment, held-back stop) ride on the next content chunk or on a
+  last empty content chunk before the final one. `bytes` are the raw token
+  bytes (a partial UTF-8 token keeps its fragment, `token` then reads `\xNN`).
+- Responses: `include: ["message.output_text.logprobs"]` and/or
+  `top_logprobs` fill `output_text.logprobs` and the `logprobs` of
+  `response.output_text.delta` / `.done` events.
+- Scoring: `POST /v1/completions` with `prompt`, `echo: true`, `max_tokens: 0`
+  and `logprobs: N` (0 to 20) returns the legacy
+  `choices[].logprobs.{tokens, token_logprobs, top_logprobs, text_offset}`
+  (first token `null`, no context) and the extension field
+  `choices[].perplexity = exp(-mean(token_logprobs[1:]))`, `null` for a
+  single-token text. Tokenization matches `saragossa kl-eval` (special tokens,
+  BOS included); `text_offset` counts characters of `text`, special tokens do
+  not advance it. Generation through this endpoint returns HTTP 501.
+
+```json
+{"choices":[{"index":0,"message":{"role":"assistant","content":"Bonjour"},
+  "logprobs":{"content":[{"token":"Bonjour","logprob":-0.012,"bytes":[66,111,110,106,111,117,114],
+    "top_logprobs":[{"token":"Bonjour","logprob":-0.012,"bytes":[66,111,110,106,111,117,114]}]}],
+  "refusal":null},"finish_reason":"stop"}]}
+```
+
+Cost: requests without `logprobs` keep their path unchanged (resident decode,
+one command buffer per token, on-device argmax or sampler, MTP/DFlash). A
+`logprobs` request is served by a dedicated autoregressive loop: speculative
+decoding (MTP, DFlash) and light-batching are bypassed, each step reads the
+logits row of the target model (unified memory, no copy) and computes
+`log_softmax` plus the top-k on CPU. Greedy tokens are identical to the default
+path; sampled tokens use the CPU sampler and may differ from the GPU sampler
+for the same `seed`.
+
 ### Sampling and request fields
 
 `POST /v1/chat/completions` honours `temperature`, `top_p`, `top_k` (temperature
@@ -415,6 +457,10 @@ reproducible.
   are not implemented: only their neutral value (`0`, `0`, `0`, `1`) is
   accepted, anything else returns HTTP 400 `invalid_request_error` (permanent
   request error).
+- `logprobs: true` with `top_logprobs` (0 to 20) returns OpenAI's
+  `choices[].logprobs.content[] = {token, logprob, bytes, top_logprobs}`, and
+  `delta.logprobs`-style `choices[].logprobs` in SSE chunks. See
+  [Log-probabilities and perplexity](#log-probabilities-and-perplexity).
 - Each completion logs `prompt_tokens=…` on stderr. Setting
   `SARAGOSSA_SERVE_LOG_PROMPT_FINGERPRINT=1` also logs `prompt_fnv1a64=…`
   (FNV-1a 64 of the prompt ids as little-endian `u32`) to verify ingested ids.

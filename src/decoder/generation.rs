@@ -5765,7 +5765,7 @@ impl CausalDecoder {
 
     /// Prefill batché per-op, sans le chemin résident ; rend aussi le hidden
     /// non normé `[seq, hidden]` du dernier morceau (oracle des tests).
-    fn prefill_cache_state_batched_per_op(
+    pub(in crate::decoder) fn prefill_cache_state_batched_per_op(
         &self,
         prompt: &[usize],
     ) -> Result<(CausalDecoderCache, Tensor, Tensor)> {
@@ -6541,7 +6541,7 @@ impl CausalDecoder {
         Ok((cache, state))
     }
 
-    fn can_prefill_batched(&self) -> bool {
+    pub(in crate::decoder) fn can_prefill_batched(&self) -> bool {
         let linear_enabled = prefill_linear_batched_enabled();
         self.layers
             .iter()

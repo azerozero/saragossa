@@ -155,6 +155,40 @@ impl RustTokenizer {
         self.decode(&[id], true).map(String::into_bytes)
     }
 
+    /// Octets bruts d'un token, comme le champ `bytes` des logprobs OpenAI :
+    /// un token ByteLevel qui coupe un caractère UTF-8 rend ses octets
+    /// partiels, un token spécial son texte. Les autres décodeurs rendent les
+    /// octets visibles de [`Self::decode_token_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si le tokenizer rejette le token.
+    pub fn raw_token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+        if matches!(
+            self.inner.get_decoder(),
+            Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))
+        ) {
+            if let Some(token) = self.inner.id_to_token(id) {
+                if self.inner.get_added_vocabulary().is_special_token(&token) {
+                    return Ok(token.into_bytes());
+                }
+                // Hors alphabet ByteLevel, le token contribue son UTF-8 brut
+                // (même règle que le flux incrémental).
+                let bytes: Option<Vec<u8>> = token.chars().map(byte_level_byte).collect();
+                return Ok(bytes.unwrap_or_else(|| token.into_bytes()));
+            }
+        }
+        self.decode_token_bytes(id)
+    }
+
+    /// Le token `id` est-il un token spécial du vocabulaire ajouté ?
+    #[must_use]
+    pub fn is_special_token(&self, id: u32) -> bool {
+        self.inner
+            .id_to_token(id)
+            .is_some_and(|token| self.inner.get_added_vocabulary().is_special_token(&token))
+    }
+
     /// Raw HF surfaces preserve split UTF-8 bytes and SentencePiece spaces.
     pub(crate) fn schema_token_bytes(&self) -> Result<Vec<Vec<u8>>> {
         let serialized = self
@@ -257,6 +291,28 @@ fn warn_once_to(path: &Path, message: &str, out: &mut impl Write) -> bool {
     true
 }
 
+/// Octet GPT-2 visible tel quel dans l'alphabet ByteLevel.
+fn byte_level_direct(byte: u32) -> bool {
+    matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF)
+}
+
+/// Inverse de `bytes_to_unicode` (GPT-2) : les octets visibles se
+/// représentent eux-mêmes, les autres sont numérotés à partir de U+0100 dans
+/// l'ordre croissant.
+fn byte_level_byte(c: char) -> Option<u8> {
+    let code = u32::from(c);
+    if code < 256 {
+        return byte_level_direct(code)
+            .then(|| u8::try_from(code).ok())
+            .flatten();
+    }
+    let rank = usize::try_from(code - 256).ok()?;
+    (0..256_u32)
+        .filter(|byte| !byte_level_direct(*byte))
+        .nth(rank)
+        .and_then(|byte| u8::try_from(byte).ok())
+}
+
 fn byte_fallback_token(token: &str) -> Option<u8> {
     let hex = token.strip_prefix("<0x")?.strip_suffix('>')?;
     if hex.len() != 2 {
@@ -288,6 +344,26 @@ pub(crate) fn save_test_tokenizer(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_level_alphabet_inverts_gpt2_mapping() {
+        // Construction directe de bytes_to_unicode (GPT-2).
+        let mut next = 256_u32;
+        let mut seen = std::collections::HashSet::new();
+        for byte in 0..256_u32 {
+            let code = if super::byte_level_direct(byte) {
+                byte
+            } else {
+                next += 1;
+                next - 1
+            };
+            let c = char::from_u32(code).expect("invariant: point de code valide");
+            assert_eq!(super::byte_level_byte(c), u8::try_from(byte).ok());
+            assert!(seen.insert(c));
+        }
+        assert_eq!(super::byte_level_byte('\u{0144}'), None);
+        assert_eq!(super::byte_level_byte('Ġ'), Some(b' '));
+    }
+
     use super::*;
 
     #[test]

@@ -50,7 +50,7 @@ impl Request {
         let fields = value.as_object().ok_or_else(|| invalid("corps"))?;
         for (key, val) in fields {
             match key.as_str() {
-                "previous_response_id" | "include" | "background" if !val.is_null() => {
+                "previous_response_id" | "background" if !val.is_null() => {
                     return Err(ServeError::not_implemented(format!("Responses: {key}")));
                 }
                 "store" if val == &Value::Bool(true) => {
@@ -72,6 +72,7 @@ impl Request {
                 | "store"
                 | "previous_response_id"
                 | "include"
+                | "top_logprobs"
                 | "background" => {}
                 _ => return Err(ServeError::not_implemented(format!("Responses: {key}"))),
             }
@@ -233,6 +234,25 @@ impl Request {
             if let Some(v) = value.get(key) {
                 chat[key] = v.clone();
             }
+        }
+        // Seule l'inclusion des logprobs du texte est servie ; `top_logprobs`
+        // les active aussi, comme l'API Responses.
+        if let Some(include) = value.get("include").filter(|v| !v.is_null()) {
+            for item in include.as_array().ok_or_else(|| invalid("include"))? {
+                match item.as_str() {
+                    Some("message.output_text.logprobs") => chat["logprobs"] = json!(true),
+                    Some(_) => {
+                        return Err(ServeError::not_implemented(
+                            "Responses: include, seul message.output_text.logprobs est servi",
+                        ))
+                    }
+                    None => return Err(invalid("include")),
+                }
+            }
+        }
+        if let Some(top) = value.get("top_logprobs").filter(|v| !v.is_null()) {
+            chat["logprobs"] = json!(true);
+            chat["top_logprobs"] = top.clone();
         }
         if let Some(max) = value.get("max_output_tokens").filter(|v| !v.is_null()) {
             if max.as_u64().is_none_or(|v| v == 0) {
