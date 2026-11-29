@@ -130,7 +130,7 @@ the **single-user latency × Apple Silicon** quadrant:
 | `POST /v1/chat/completions` | OpenAI-compatible chat (SSE or not), `response_format`: `json_object`, `json_schema` |
 | `POST /v1/responses` | Stateless text and function calls (JSON or SSE) |
 | `POST /v1/messages` | Anthropic Messages shim + `tool_use` (drivable by Claude Code) |
-| `POST /v1/audio/transcriptions` | Whisper STT (multipart WAV, `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
+| `POST /v1/audio/transcriptions` | Whisper STT (multipart `file`: WAV, MP3, M4A/AAC, OGG Vorbis/Opus, WebM Opus, FLAC; `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
 | `POST /v1/audio/transcriptions/stream` | Whisper STT with incremental input (chunked PCM, see [docs/stt-streaming.md](docs/stt-streaming.md)) |
 | `POST /v1/audio/speech` | Qwen3 TTS (JSON → WAV, or chunked PCM with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
 | `POST /v1/embeddings` | e5-small embeddings (opt-in `--embed-model`) |

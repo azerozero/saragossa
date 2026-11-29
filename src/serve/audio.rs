@@ -512,7 +512,7 @@ pub(super) fn handle_diarization<S: Write>(
         .find(|field| field.name == "file")
         .ok_or_else(|| ServeError::Http("champ multipart 'file' requis".to_string()))?;
     let response_format = text_field(&fields, "response_format").unwrap_or_default();
-    let samples = wav_to_mono_16k(&file.data)?;
+    let samples = audio_to_mono_16k(&file.data)?;
     let segments = audio.diarize(&samples)?;
     if response_format.eq_ignore_ascii_case("rttm") {
         return send_text(stream, &saragossa::diarization::to_rttm(&segments, "audio"));
@@ -759,8 +759,8 @@ pub(super) fn parse_multipart(body: &[u8], boundary: &str) -> ServeResult<Vec<Mu
 }
 
 #[cfg(any(feature = "stt", feature = "diar"))]
-pub(super) fn wav_to_mono_16k(bytes: &[u8]) -> ServeResult<Vec<f32>> {
-    saragossa::wire_audio::wav_to_mono_16k(bytes).map_err(|e| ServeError::Http(e.0))
+pub(super) fn audio_to_mono_16k(bytes: &[u8]) -> ServeResult<Vec<f32>> {
+    saragossa::wire_audio::audio_to_mono_16k(bytes).map_err(|e| ServeError::Http(e.0))
 }
 
 /// Encode des échantillons mono f32 en WAV PCM i16 en mémoire.
@@ -979,7 +979,7 @@ mod tests {
         let wav = mono_f32_to_wav(&samples, 16_000).expect("invariant: WAV encodé");
         assert_eq!(&wav[..4], b"RIFF");
 
-        let decoded = wav_to_mono_16k(&wav).expect("invariant: WAV décodé");
+        let decoded = audio_to_mono_16k(&wav).expect("invariant: WAV décodé");
 
         assert_eq!(decoded.len(), samples.len());
         for (a, b) in samples.iter().zip(decoded.iter()) {
@@ -1006,7 +1006,7 @@ mod tests {
             writer.finalize().expect("invariant: finalize");
         }
 
-        let decoded = wav_to_mono_16k(&cursor.into_inner()).expect("invariant: WAV décodé");
+        let decoded = audio_to_mono_16k(&cursor.into_inner()).expect("invariant: WAV décodé");
 
         // 800 frames @ 8 kHz → 1600 échantillons @ 16 kHz, moyenne L/R ≈ 0.
         assert_eq!(decoded.len(), 1600);
@@ -1031,7 +1031,7 @@ mod tests {
     }
 
     fn assert_wav_rejected(wav: &[u8], expected: &str) {
-        let error = wav_to_mono_16k(wav).expect_err("invariant: WAV hostile refusé");
+        let error = audio_to_mono_16k(wav).expect_err("invariant: WAV hostile refusé");
         assert!(
             matches!(&error, ServeError::Http(message) if message.contains(expected)),
             "{error}"
@@ -1102,6 +1102,91 @@ mod tests {
         }
     }
 
+    /// Trames MPEG-1 Layer III mono 128 kb/s 44,1 kHz à zéro : silence valide.
+    fn silent_mp3(frames: usize) -> Vec<u8> {
+        let mut frame = vec![0_u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+        frame.repeat(frames)
+    }
+
+    /// CRC Ogg (polynôme 0x04C11DB7, sans réflexion).
+    fn ogg_crc(bytes: &[u8]) -> u32 {
+        bytes.iter().fold(0_u32, |mut crc, &byte| {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+            }
+            crc
+        })
+    }
+
+    fn ogg_page(flags: u8, granule: u64, sequence: u32, packet: &[u8]) -> Vec<u8> {
+        let mut page = b"OggS\0".to_vec();
+        page.push(flags);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&7_u32.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(1);
+        page.push(u8::try_from(packet.len()).expect("invariant: paquet < 255 octets"));
+        page.extend_from_slice(packet);
+        let crc = ogg_crc(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    /// Ogg Opus mono : OpusHead, OpusTags et `packets` trames CELT 20 ms.
+    fn ogg_opus(packets: u32) -> Vec<u8> {
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 1, 0, 0]);
+        head.extend_from_slice(&48_000_u32.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]);
+        let mut tags = b"OpusTags".to_vec();
+        tags.extend_from_slice(&4_u32.to_le_bytes());
+        tags.extend_from_slice(b"test");
+        tags.extend_from_slice(&0_u32.to_le_bytes());
+        let mut ogg = ogg_page(0x02, 0, 0, &head);
+        ogg.extend(ogg_page(0, 0, 1, &tags));
+        for index in 1..=packets {
+            let flags = if index == packets { 0x04 } else { 0 };
+            // TOC 0xF8 : CELT pleine bande 20 ms, mono, une trame.
+            let packet = [0xF8, 0, 0, 0, 0, 0, 0, 0];
+            ogg.extend(ogg_page(flags, u64::from(index) * 960, index + 1, &packet));
+        }
+        ogg
+    }
+
+    #[test]
+    fn compressed_inputs_decode_to_mono_16k() {
+        let mp3 = audio_to_mono_16k(&silent_mp3(40)).expect("invariant: MP3 décodé");
+        // 40 trames de 1152 échantillons à 44,1 kHz, à quelques trames près
+        // (délai du décodeur), rééchantillonnées vers 16 kHz.
+        let expected = 40 * 1152 * 16_000 / 44_100;
+        assert!(
+            (expected / 2..=expected).contains(&mp3.len()),
+            "{}",
+            mp3.len()
+        );
+        assert!(mp3.iter().all(|sample| sample.abs() < 1e-3));
+
+        let opus = audio_to_mono_16k(&ogg_opus(10)).expect("invariant: Ogg Opus décodé");
+        assert!((1_000..=3_200).contains(&opus.len()), "{}", opus.len());
+        assert!(opus.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn unknown_audio_format_is_a_clear_400() {
+        assert_wav_rejected(
+            b"not audio at all, just text",
+            "format audio non pris en charge",
+        );
+        assert_wav_rejected(b"", "format audio non pris en charge");
+    }
+
     #[test]
     fn wav_rejects_unsupported_8_bit_pcm() {
         assert_wav_rejected(&pcm_wav(16_000, 1, 8, 8), "non supportée: 8 bits");
@@ -1110,7 +1195,7 @@ mod tests {
     #[test]
     fn wav_sample_limit_is_inclusive() {
         let limit = MAX_WAV_SAMPLES as u32;
-        let decoded = wav_to_mono_16k(&pcm_wav(32_000, 2, 16, limit))
+        let decoded = audio_to_mono_16k(&pcm_wav(32_000, 2, 16, limit))
             .expect("invariant: plafond exact accepté");
         assert_eq!(decoded.len(), limit as usize / 4);
         assert!(decoded.iter().all(|&sample| sample == 0.0));
@@ -1153,7 +1238,7 @@ mod tests {
             [0.0, 0.5]
         );
         assert_eq!(downsample(&[1.0, -1.0], 16_000, 16_000)?, [1.0, -1.0]);
-        let decoded = wav_to_mono_16k(&pcm_wav(192_000, 1, 16, 12))?;
+        let decoded = audio_to_mono_16k(&pcm_wav(192_000, 1, 16, 12))?;
         assert_eq!(decoded, [0.0]);
         Ok(())
     }
@@ -1164,12 +1249,12 @@ mod tests {
             let mut wav = pcm_wav(16_000, 1, bits, 1);
             wav[44..].fill(0xff);
             wav[44 + usize::from(bits / 8) - 1] = 0x7f;
-            assert_eq!(wav_to_mono_16k(&wav)?, [1.0]);
+            assert_eq!(audio_to_mono_16k(&wav)?, [1.0]);
         }
         let mut wav = pcm_wav(16_000, 1, 32, 1);
         wav[20..22].copy_from_slice(&3_u16.to_le_bytes());
         wav[44..].copy_from_slice(&0.5_f32.to_le_bytes());
-        assert_eq!(wav_to_mono_16k(&wav)?, [0.5]);
+        assert_eq!(audio_to_mono_16k(&wav)?, [0.5]);
         Ok(())
     }
 
