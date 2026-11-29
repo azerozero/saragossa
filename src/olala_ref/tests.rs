@@ -10,6 +10,8 @@
 //! Les erreurs par couche sont mesurées sur l'entrée oracle de la couche
 //! (teacher forcing) ; la passe chaînée n'est qu'un garde-fou.
 
+mod decode;
+
 use std::path::{Path, PathBuf};
 
 use safetensors::SafeTensors;
@@ -396,7 +398,7 @@ fn real_attention_error_is_explained_by_bf16_flips() {
 #[test]
 #[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (stages_*)"]
 fn real_attention_stages_match_modeling() {
-    use super::attention::{attention_with, ForcedQkv};
+    use super::attention::{attention_with, AttnState, ForcedQkv};
     use super::forward::geodesic;
     use crate::qwen4_exp::math::{linear, silu};
     let dir = env_dir("SARAGOSSA_OLALA_DIR");
@@ -430,7 +432,7 @@ fn real_attention_stages_match_modeling() {
             let w = reference
                 .attn_weights(&format!("{l}mixer."))
                 .expect("invariant: poids attention");
-            let mixer = attention_with(c, &w, x, Some(&forced))
+            let mixer = attention_with(c, &w, x, &mut AttnState::default(), Some(&forced))
                 .expect("invariant: attention")
                 .0;
             let gate = linear(

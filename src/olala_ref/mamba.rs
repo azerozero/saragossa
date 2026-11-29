@@ -1,4 +1,4 @@
-//! Mamba-3 MIMO `olala`, récurrence séquentielle f32 sans état initial.
+//! Mamba-3 MIMO `olala`, récurrence séquentielle f32 à état explicite.
 //!
 //! Transcription de `OlalaMamba3MimoFast.forward` et de `_mamba3_mimo_torch`
 //! (modeling l. 764-829, 1103-1238). Par tête `h` et token `t` :
@@ -6,12 +6,47 @@
 //! `a_t = e^{A_t dt_t}` et `u_t = Σ_r v_{t,r} k_{t,r}ᵀ`. Le scan amont par blocs
 //! de 64 est la même récurrence réassociée ; la forme pas à pas sert d'oracle
 //! indépendant du découpage.
+//!
+//! L'état porté d'un appel à l'autre reproduit le cache amont
+//! (`allocate_inference_cache`, l. 1376-1410) : angle et SSM f32, dernier `k`
+//! (biaisé, tourné) et dernier `x` brut. En mode arrondi, `k`/`x` sont stockés
+//! en bf16 (dtype du modèle, l. 864 et 1370) et l'angle est réduit mod 2π après
+//! un prefill (`T > 1`, l. 864) mais pas après un pas de decode (l. 864, 870).
 
 use rayon::prelude::*;
 
+use super::attention::bf16_round;
 use crate::qwen4_exp::math::{linear, rms_norm_1p, sigmoid, silu};
 use crate::qwen_loader::olala::OlalaConfig;
 use crate::{Result, Tensor};
+
+/// État d'une tête : angle cumulé, état SSM `[P, N]`, facteurs `(k [R·N],
+/// x [P])` du dernier token (absents avant le premier).
+#[derive(Clone)]
+struct HeadState {
+    angle: Vec<f32>,
+    ssm: Vec<f32>,
+    prev: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+/// État récurrent d'une couche Mamba-3, vide avant le premier token.
+#[derive(Clone)]
+pub(super) struct MambaState {
+    heads: Vec<HeadState>,
+}
+
+impl MambaState {
+    pub(super) fn new(c: &OlalaConfig) -> Self {
+        let head = HeadState {
+            angle: vec![0.0; c.mamba_angles()],
+            ssm: vec![0.0; c.mamba_headdim * c.mamba_state],
+            prev: None,
+        };
+        Self {
+            heads: vec![head; c.mamba_heads()],
+        }
+    }
+}
 
 /// Poids d'une couche Mamba-3 (hors `mixer_proj`).
 pub(super) struct MambaWeights {
@@ -49,8 +84,15 @@ fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// Mélangeur Mamba-3 sur `x` `[T, hidden]` → `[T, H·P]`.
-pub(super) fn mamba(c: &OlalaConfig, w: &MambaWeights, x: &Tensor) -> Result<Tensor> {
+/// Mélangeur Mamba-3 sur `x` `[T, hidden]` → `[T, H·P]`, à partir de `state`
+/// mis à jour en place ; `round` applique les arrondis du cache amont.
+pub(super) fn mamba(
+    c: &OlalaConfig,
+    w: &MambaWeights,
+    x: &Tensor,
+    state: &mut MambaState,
+    round: bool,
+) -> Result<Tensor> {
     let tokens = x.as_matrix()?.0;
     let (heads, p, n, r, angles) = (
         c.mamba_heads(),
@@ -76,12 +118,17 @@ pub(super) fn mamba(c: &OlalaConfig, w: &MambaWeights, x: &Tensor) -> Result<Ten
     let b_all = rms_norm_1p(&b_all, n, n, &w.b_norm, c.norm_eps);
     let c_all = rms_norm_1p(&c_all, n, n, &w.c_norm, c.norm_eps);
 
-    let outputs: Vec<Vec<f32>> = (0..heads)
-        .into_par_iter()
-        .map(|h| {
-            let mut state = vec![0.0_f32; p * n];
-            let mut angle = vec![0.0_f32; angles];
-            let mut prev: Option<(Vec<f32>, Vec<f32>)> = None;
+    let outputs: Vec<Vec<f32>> = state
+        .heads
+        .par_iter_mut()
+        .enumerate()
+        .map(|(h, hs)| {
+            let HeadState {
+                angle,
+                ssm: state,
+                prev,
+            } = hs;
+            debug_assert_eq!(angle.len(), angles);
             let mut y = vec![0.0_f32; tokens * p];
             for t in 0..tokens {
                 let head = &proj[t * pw + h * per_head..t * pw + (h + 1) * per_head];
@@ -116,10 +163,11 @@ pub(super) fn mamba(c: &OlalaConfig, w: &MambaWeights, x: &Tensor) -> Result<Ten
                 let gamma = trap * dt;
                 let beta = (1.0 - trap) * dt * decay;
                 state.iter_mut().for_each(|s| *s *= decay);
-                let mut add = |kk: &[f32], vv: &[f32], scale: f32| {
+                let mut add = |kk: &[f32], xx: &[f32], scale: f32| {
                     for ri in 0..r {
+                        let mx = &w.mimo_x[(h * r + ri) * p..(h * r + ri + 1) * p];
                         for pi in 0..p {
-                            let vs = vv[ri * p + pi] * scale;
+                            let vs = xx[pi] * mx[pi] * scale;
                             let row = &mut state[pi * n..(pi + 1) * n];
                             for (s, &kv) in row.iter_mut().zip(&kk[ri * n..(ri + 1) * n]) {
                                 *s += vs * kv;
@@ -127,10 +175,10 @@ pub(super) fn mamba(c: &OlalaConfig, w: &MambaWeights, x: &Tensor) -> Result<Ten
                         }
                     }
                 };
-                if let Some((pk, pv)) = &prev {
-                    add(pk, pv, beta);
+                if let Some((pk, px)) = prev.as_ref() {
+                    add(pk, px, beta);
                 }
-                add(&k, &v, gamma);
+                add(&k, xs, gamma);
                 for pi in 0..p {
                     let row = &state[pi * n..(pi + 1) * n];
                     let mut acc = 0.0_f32;
@@ -146,7 +194,19 @@ pub(super) fn mamba(c: &OlalaConfig, w: &MambaWeights, x: &Tensor) -> Result<Ten
                     }
                     y[t * p + pi] = acc;
                 }
-                prev = Some((k, v));
+                *prev = Some((k, xs.to_vec()));
+            }
+            if round {
+                if let Some((k, x)) = prev.as_mut() {
+                    k.iter_mut()
+                        .chain(x.iter_mut())
+                        .for_each(|v| *v = bf16_round(*v));
+                }
+                if tokens > 1 {
+                    angle
+                        .iter_mut()
+                        .for_each(|a| *a = a.rem_euclid(std::f32::consts::TAU));
+                }
             }
             y
         })
