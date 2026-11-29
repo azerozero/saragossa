@@ -186,20 +186,24 @@ fn cancelled_sink_stops_decode() {
         let turns = super::super::cancel::Turns::default();
         let token = turns.token();
         let mut deltas = 0;
-        let result = loaded.complete_streaming(request, 8, None, &MemoryGuard::serve(), &mut |event| {
-            if let CompletionStreamEvent::Delta(_) = event {
-                token.check()?;
-                deltas += 1;
-                if cancel {
-                    turns.cancel();
+        let result =
+            loaded.complete_streaming(request, 8, None, &MemoryGuard::serve(), &mut |event| {
+                if let CompletionStreamEvent::Delta(_) = event {
+                    token.check()?;
+                    deltas += 1;
+                    if cancel {
+                        turns.cancel();
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         (result.is_ok(), deltas)
     };
     let (complete, full) = run(false);
-    assert!(complete && full > 1, "le decode témoin doit émettre plusieurs deltas: {full}");
+    assert!(
+        complete && full > 1,
+        "le decode témoin doit émettre plusieurs deltas: {full}"
+    );
     assert_eq!(run(true), (false, 1));
 }
 

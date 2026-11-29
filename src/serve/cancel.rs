@@ -6,8 +6,11 @@
 //! callback audio d'un job déjà lancé rendent une erreur au prochain appel,
 //! qui coupe le decode ou la synthèse au lot suivant.
 
-// NOTE: branché par `/v1/realtime` au commit suivant.
-#![cfg_attr(not(test), allow(dead_code))]
+// NOTE: seul `/v1/realtime` (ws, stt, tts) crée des jobs internes.
+#![cfg_attr(
+    not(all(feature = "ws", feature = "stt", feature = "tts")),
+    allow(dead_code)
+)]
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

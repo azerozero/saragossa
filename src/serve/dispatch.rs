@@ -24,6 +24,7 @@ use saragossa::runtime_flags::{
     serve_queue_depth,
 };
 
+use super::cancel::TurnToken;
 use super::error::{ServeError, ServeResult};
 #[cfg(unix)]
 use super::http::configure_unix_stream;
@@ -31,7 +32,6 @@ use super::http::{
     batch_chat, configure_tcp_stream, handle_batch, handle_job, read_body, read_head,
     read_or_reject, reply_on_error, route_front, send_error, send_route_error, HttpRequest,
 };
-use super::cancel::TurnToken;
 use super::shared::{SttOrder, SttTicket};
 use super::state::ServeState;
 
@@ -59,11 +59,28 @@ impl Front {
 pub(super) trait ServeStream: Read + Write + Send + 'static {
     /// Applique les timeouts de lecture et d'écriture.
     fn configure(&self, read_timeout: Duration) -> ServeResult<()>;
+
+    /// Second descripteur de la même socket, pour le lecteur d'une session
+    /// longue (`/v1/realtime`).
+    fn try_clone_stream(&self) -> io::Result<Self>
+    where
+        Self: Sized;
+
+    /// Ferme la socket dans les deux sens, ce qui réveille un lecteur bloqué.
+    fn shutdown_stream(&self);
 }
 
 impl ServeStream for TcpStream {
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
         configure_tcp_stream(self, read_timeout)
+    }
+
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_stream(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -71,6 +88,14 @@ impl ServeStream for TcpStream {
 impl ServeStream for UnixStream {
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
         configure_unix_stream(self, read_timeout)
+    }
+
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_stream(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -710,6 +735,13 @@ impl<S: ServeStream> Connection<S> {
         if let Some(result) = route_front(&mut stream, &self.front, &request) {
             return reply_on_error(&mut stream, result);
         }
+        #[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
+        if request.route() == "/v1/realtime" {
+            let models = super::reload::model_ids(&self.front.model_ids);
+            return super::realtime::handle(stream, &mut request, &models, &|token, work| {
+                self.submit(token, work)
+            });
+        }
         #[cfg(feature = "ws")]
         if request.route() == "/v1/audio/enhance/ws" {
             return self.front.enhance.handle_ws(&mut stream, &mut request);
@@ -769,8 +801,10 @@ impl<S: ServeStream> Connection<S> {
     }
 
     /// Met en file un job interne, compté dans `SARAGOSSA_SERVE_QUEUE`.
-    // NOTE: branché par `/v1/realtime` au commit suivant.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "ws", feature = "stt", feature = "tts")),
+        allow(dead_code)
+    )]
     fn submit(&self, token: TurnToken, work: EngineWork) -> bool {
         let Some(waiting) = Reservation::acquire(&self.waiting, 1, self.limits.queue_depth) else {
             return false;

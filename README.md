@@ -133,6 +133,7 @@ the **single-user latency × Apple Silicon** quadrant:
 | `POST /v1/audio/transcriptions/stream` | Whisper STT with incremental input (chunked PCM, see [docs/stt-streaming.md](docs/stt-streaming.md)) |
 | `POST /v1/audio/speech` | Qwen3 TTS (JSON → WAV, or chunked PCM with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
 | `POST /v1/embeddings` | e5-small embeddings (opt-in `--embed-model`) |
+| `GET /v1/realtime` | Voice loop over WebSocket, OpenAI Realtime GA subset: `audio/pcm` in (16/24 kHz) and out (24 kHz), `server_vad`, barge-in (needs `--model`, `--stt-model`, `--tts-model`) |
 
 ## Design principles
 

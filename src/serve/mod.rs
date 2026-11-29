@@ -92,6 +92,8 @@ mod model_selection;
 pub(crate) mod mtp;
 #[cfg(feature = "serve")]
 mod protocol;
+#[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
+mod realtime;
 #[cfg(all(feature = "serve", unix))]
 mod relay;
 #[cfg(feature = "serve")]
