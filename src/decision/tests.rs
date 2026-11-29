@@ -369,7 +369,7 @@ fn decision_pplx_flash_v12_real_weight_oracle() -> Result<()> {
     real_weight_oracle(
         "SARAGOSSA_DECISION_PPLX_FLASH_MODEL",
         "tests/fixtures/decision/pplx-flash-v1.2",
-        f64::NAN,
+        0.020_821_021_629_333_497,
     )
     .map(drop)
 }
