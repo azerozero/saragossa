@@ -345,7 +345,9 @@ pub(crate) fn checked_buffer(
     };
     if raw.is_null() {
         return Err(InferError::Metal(format!(
-            "buffer de {bytes} octets refusé"
+            "buffer Metal de {} refusé : mémoire GPU insuffisante — quantification plus forte \
+             ou contexte plus court",
+            crate::memory_guard::human_bytes(bytes)
         )));
     }
     // SAFETY: `raw` est un `id<MTLBuffer>` +1 non nul.
