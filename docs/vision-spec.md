@@ -76,8 +76,9 @@ Quatre lignes voisines regroupées 2×2 produisent une ligne LLM.
 Conv3D biaisée de noyau et stride `(2,16,16)`, équivalente à une projection
 des patchs aplatis. Addition de la table apprise interpolée bilinéairement.
 Les indices et poids de `fast_pos_embed_interpolate` sont **exportés depuis
-la fonction Python installée, par grille**. Ne pas re-dériver `torch.linspace`
-en Rust : sa séquence f32 peut différer de 1 ulp. Les tables sont `[4,H×W]`,
+la fonction Python installée, par grille**. Une dérivation naïve de
+`torch.linspace` en Rust diffère de 1 ulp : l'encodeur Rust reproduit la
+moitié haute calculée par FMA (voir plus bas). Les tables sont `[4,H×W]`,
 avant la permutation 2×2 ; ordre des voisins : bas d'indice h/w, h/w+1,
 h+1/w, h+1/w+1. Somme dans l'ordre Python puis permutation des lignes.
 Pour une capture BF16 future, les poids d'interpolation sont convertis au
