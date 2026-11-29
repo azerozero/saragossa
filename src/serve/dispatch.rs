@@ -730,6 +730,10 @@ fn run_batch<S: ServeStream>(batch: Vec<Queued<S>>, state: &mut ServeState) {
             Job::Internal(job) => run_internal(job, state),
         }
     }
+    // Un lot ne réunit qu'un modèle : la classe du premier vaut pour tous.
+    let _class = jobs
+        .first()
+        .and_then(|(_, request, _)| super::priority::hold(request));
     let mut tracked: Vec<(Sent<'_, S>, &HttpRequest)> = jobs
         .iter_mut()
         .map(|(stream, request, _)| (Sent::new(stream), &*request))
@@ -856,6 +860,8 @@ fn run_internal(job: InternalJob, state: &mut ServeState) {
     if token.is_stale() {
         return;
     }
+    // Session temps réel : le fond est bridé pendant le job, panique comprise.
+    let _class = super::priority::hold_realtime();
     let _ = guarded(state, work);
 }
 

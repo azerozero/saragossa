@@ -77,8 +77,25 @@ pub(super) fn hold(request: &HttpRequest) -> Option<Hold> {
     if request.method != "POST" {
         return None;
     }
-    let background = BACKGROUND_MODELS.get().map_or(&[][..], Vec::as_slice);
-    match class_of(request.route(), &request.body, background)? {
+    take(class_of(request.route(), &request.body, background())?)
+}
+
+/// Garde temps réel d'un job interne (session `/v1/realtime`), sans requête
+/// HTTP ; `None` sans modèle de fond, comme pour une requête.
+pub(super) fn hold_realtime() -> Option<Hold> {
+    realtime_class(background()).and_then(take)
+}
+
+fn background() -> &'static [String] {
+    BACKGROUND_MODELS.get().map_or(&[][..], Vec::as_slice)
+}
+
+fn realtime_class(background: &[String]) -> Option<Class> {
+    (!background.is_empty()).then_some(Class::Realtime)
+}
+
+fn take(class: Class) -> Option<Hold> {
+    match class {
         Class::Realtime => RealtimeGuard::begin().map(Hold::Realtime),
         Class::Background => BackgroundGuard::begin().map(Hold::Background),
     }
@@ -87,6 +104,33 @@ pub(super) fn hold(request: &HttpRequest) -> Option<Hold> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_jobs_are_realtime_only_with_a_background_model() {
+        assert_eq!(realtime_class(&[]), None, "défaut inchangé");
+        assert_eq!(
+            realtime_class(&["qwen-27b".to_string()]),
+            Some(Class::Realtime)
+        );
+        // Garde prise puis rendue : le thread n'est jamais marqué fond.
+        let hold = take(Class::Realtime);
+        assert!(matches!(hold, Some(Hold::Realtime(_))));
+    }
+
+    #[test]
+    fn a_batch_takes_its_leader_class() {
+        // Lot greedy streamé d'un seul modèle : le leader classe le lot entier.
+        let bg = ["qwen-27b".to_string()];
+        let leader = br#"{"model":"qwen-27b","stream":true,"messages":[]}"#;
+        assert_eq!(
+            class_of("/v1/chat/completions", leader, &bg),
+            Some(Class::Background)
+        );
+        let hold = take(Class::Background);
+        assert!(matches!(hold, Some(Hold::Background(_))));
+        drop(hold);
+        assert!(matches!(take(Class::Realtime), Some(Hold::Realtime(_))));
+    }
 
     #[test]
     fn classes_follow_route_and_model() {
