@@ -213,13 +213,28 @@ impl ServeState {
     }
 
     /// Voies audio à ouvrir : (STT ou diarisation, TTS) configurés ; le
-    /// parsing refuse déjà une modalité absente de la compilation.
-    pub(super) fn audio_lanes(&self) -> (bool, bool) {
+    /// parsing refuse déjà une modalité absente de la compilation. `enabled`
+    /// à faux (`SARAGOSSA_SERVE_AUDIO_LANES=0`) n'en ouvre aucune.
+    pub(super) fn audio_lanes_with(&self, enabled: bool) -> (bool, bool) {
         let args = &*self.args;
         (
-            args.stt_model.is_some() || args.diar_model.is_some(),
-            args.tts_model.is_some(),
+            enabled && (args.stt_model.is_some() || args.diar_model.is_some()),
+            enabled && args.tts_model.is_some(),
         )
+    }
+
+    /// Compte le job courant d'une voie audio (`None` hors voie).
+    pub(super) fn lane_busy(&self) -> Option<super::shared::LaneBusy> {
+        self.lane
+            .then(|| super::shared::LaneBusy::enter(&self.shared.lanes_busy))
+    }
+
+    /// Aucune voie audio n'a de job en cours.
+    pub(super) fn lanes_idle(&self) -> bool {
+        self.shared
+            .lanes_busy
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
     }
 
     /// Ordre des morceaux STT streamés, commun aux moteurs.
@@ -641,11 +656,16 @@ impl ServeState {
         if !any || self.engines() > 1 || self.lane {
             return;
         }
-        while process_purge_registry()
-            .lock()
-            .ok()
-            .and_then(|mut registry| registry.purge_one(&mut (), PurgePressure::Warn))
-            .is_some()
+        // Les purgeables (caches de préfixe des décodeurs, talker TTS compris)
+        // servent aussi les voies audio : la purge d'inactivité s'arrête dès
+        // qu'une voie travaille. ponytail: un job de voie qui démarre pendant
+        // un `purge_one` voit au plus une entrée purgée (sous verrou du cache).
+        while self.lanes_idle()
+            && process_purge_registry()
+                .lock()
+                .ok()
+                .and_then(|mut registry| registry.purge_one(&mut (), PurgePressure::Warn))
+                .is_some()
         {}
         let freed = before
             .zip(process_footprint_bytes())

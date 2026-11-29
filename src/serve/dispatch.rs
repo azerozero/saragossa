@@ -13,6 +13,7 @@
 //! file ; une synthèse longue ne retarde ni une transcription ni le chat.
 //! Chaque voie reste sérielle pour sa modalité (FIFO), seule à toucher ses
 //! poids : les caches portés par les poids restent sûrs.
+//! `SARAGOSSA_SERVE_AUDIO_LANES=0` rétablit le moteur sériel unique.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -325,7 +326,20 @@ fn spawn_lanes<S: ServeStream>(
     state: &ServeState,
     queue_depth: usize,
 ) -> ServeResult<(Lanes<S>, Vec<thread::JoinHandle<()>>)> {
-    let (stt, tts) = state.audio_lanes();
+    spawn_lanes_with(
+        state,
+        queue_depth,
+        saragossa::runtime_flags::serve_audio_lanes_enabled(),
+    )
+}
+
+/// `enabled = false` (kill-switch) : aucune voie, tout part au moteur principal.
+fn spawn_lanes_with<S: ServeStream>(
+    state: &ServeState,
+    queue_depth: usize,
+    enabled: bool,
+) -> ServeResult<(Lanes<S>, Vec<thread::JoinHandle<()>>)> {
+    let (stt, tts) = state.audio_lanes_with(enabled);
     let mut lanes = Lanes {
         stt: None,
         tts: None,
@@ -745,6 +759,7 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
         turn,
     } = job;
     drop(waiting);
+    let _busy = state.lane_busy();
     state.set_stt_turn(turn);
     let mut sent = Sent::new(&mut stream);
     let ok = guarded(state, |state| {
@@ -1039,11 +1054,23 @@ mod tests {
         assert!(tts.try_recv().is_err() && stt.try_recv().is_err());
     }
 
+    /// Un job de voie en cours suspend la purge d'inactivité du moteur
+    /// principal ; la fin du job (ou sa panique) la rend.
     #[test]
-    fn audio_lanes_follow_configured_modalities() {
+    fn open_lane_job_blocks_main_idle_purge() {
         let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
             .expect("invariant: args valides");
-        assert_eq!(ServeState::new(&args).audio_lanes(), (false, false));
+        let main = ServeState::new(&args);
+        assert!(main.lane_busy().is_none() && main.lanes_idle());
+        let lane = main.lane_seed(1).build();
+        let busy = lane.lane_busy();
+        assert!(busy.is_some() && !main.lanes_idle());
+        drop(busy);
+        assert!(main.lanes_idle());
+    }
+
+    #[test]
+    fn audio_lanes_kill_switch_restores_the_serial_engine() {
         #[cfg(all(feature = "stt", feature = "tts"))]
         {
             let args = ServeArgs::parse(
@@ -1056,7 +1083,35 @@ mod tests {
                 .map(String::from),
             )
             .expect("invariant: args valides");
-            assert_eq!(ServeState::new(&args).audio_lanes(), (true, true));
+            let state = ServeState::new(&args);
+            assert_eq!(state.audio_lanes_with(false), (false, false));
+            let (lanes, workers) = spawn_lanes_with::<TcpStream>(&state, 1, false)
+                .expect("invariant: aucune voie à lancer");
+            assert!(lanes.stt.is_none() && lanes.tts.is_none() && workers.is_empty());
+        }
+    }
+
+    #[test]
+    fn audio_lanes_follow_configured_modalities() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        assert_eq!(
+            ServeState::new(&args).audio_lanes_with(true),
+            (false, false)
+        );
+        #[cfg(all(feature = "stt", feature = "tts"))]
+        {
+            let args = ServeArgs::parse(
+                [
+                    "--stt-model",
+                    "/nonexistent/w",
+                    "--tts-model",
+                    "/nonexistent/t",
+                ]
+                .map(String::from),
+            )
+            .expect("invariant: args valides");
+            assert_eq!(ServeState::new(&args).audio_lanes_with(true), (true, true));
         }
     }
 

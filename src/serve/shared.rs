@@ -10,6 +10,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use super::error::ServeResult;
@@ -94,6 +95,26 @@ pub(super) struct EngineShared {
     #[cfg(feature = "stt")]
     pub(super) stt_sessions: Arc<Mutex<super::stt::SttSessions>>,
     pub(super) stt_order: Arc<SttOrder>,
+    /// Jobs en cours dans les voies audio : la purge d'inactivité du moteur
+    /// principal attend qu'il retombe à zéro.
+    pub(super) lanes_busy: Arc<AtomicUsize>,
+}
+
+/// Job en cours d'une voie audio, compté dans [`EngineShared::lanes_busy`]
+/// jusqu'au drop (panique comprise).
+pub(super) struct LaneBusy(Arc<AtomicUsize>);
+
+impl LaneBusy {
+    pub(super) fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for LaneBusy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for EngineShared {
@@ -104,6 +125,7 @@ impl Default for EngineShared {
             #[cfg(feature = "stt")]
             stt_sessions: Arc::default(),
             stt_order: Arc::default(),
+            lanes_busy: Arc::default(),
         }
     }
 }

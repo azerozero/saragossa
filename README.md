@@ -294,7 +294,8 @@ Add the crate as a git dependency (`saragossa = { git = "https://github.com/azer
 A multi-model local HTTP server. LLM inference is serial on one engine thread
 (see `--engines` for more); a configured STT (`--stt-model`, `--diar-model`)
 and TTS (`--tts-model`) each get their own engine thread and FIFO queue, so a
-long synthesis does not delay a transcription or a chat. The default behavior is
+long synthesis does not delay a transcription or a chat
+(`SARAGOSSA_SERVE_AUDIO_LANES=0` restores the single serial engine). The default behavior is
 single-user: the warm state is global to a model until a session key is supplied.
 The transport is a Unix socket by default (`/tmp/saragossa-serve.sock`, mode
 0600); TCP (loopback by default) requires a bearer (`SARAGOSSA_API_KEY`; `--api-key` is deprecated because `ps` shows it). A
