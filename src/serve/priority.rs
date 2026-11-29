@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use saragossa::runtime_flags::{BackgroundGuard, RealtimeGuard};
 
-use super::http::HttpRequest;
+use super::http::{HttpRequest, Route};
 
 static BACKGROUND_MODELS: OnceLock<Vec<String>> = OnceLock::new();
 
@@ -43,41 +43,37 @@ enum Class {
     Background,
 }
 
-/// Routes chat dont le corps nomme le modèle.
-const CHAT_ROUTES: [&str; 3] = ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
-
-/// Classe de `route` (`None` : hors GPU ou sans classe, rien n'est tenu).
-fn class_of(route: &str, body: &[u8], background: &[String]) -> Option<Class> {
-    if background.is_empty() {
-        return None;
+impl Route {
+    /// Classe de la route (`None` : hors GPU ou sans classe, rien n'est tenu).
+    fn class(self, body: &[u8], background: &[String]) -> Option<Class> {
+        if background.is_empty() {
+            return None;
+        }
+        if self.is_audio() {
+            return Some(Class::Realtime);
+        }
+        if !self.names_model() {
+            return None;
+        }
+        #[derive(serde::Deserialize)]
+        struct Model {
+            model: Option<String>,
+        }
+        // NOTE: corps illisible ou sans modèle : temps réel, la requête échouera
+        // ou ira au modèle par défaut sans jamais être bridée à tort.
+        let model = serde_json::from_slice::<Model>(body)
+            .ok()
+            .and_then(|m| m.model);
+        Some(match model {
+            Some(model) if background.contains(&model) => Class::Background,
+            _ => Class::Realtime,
+        })
     }
-    if route.starts_with("/v1/audio/") {
-        return Some(Class::Realtime);
-    }
-    if !CHAT_ROUTES.contains(&route) {
-        return None;
-    }
-    #[derive(serde::Deserialize)]
-    struct Model {
-        model: Option<String>,
-    }
-    // NOTE: corps illisible ou sans modèle : temps réel, la requête échouera
-    // ou ira au modèle par défaut sans jamais être bridée à tort.
-    let model = serde_json::from_slice::<Model>(body)
-        .ok()
-        .and_then(|m| m.model);
-    Some(match model {
-        Some(model) if background.contains(&model) => Class::Background,
-        _ => Class::Realtime,
-    })
 }
 
 /// Prend la garde de la classe de `request`, rendue à sa libération.
 pub(super) fn hold(request: &HttpRequest) -> Option<Hold> {
-    if request.method != "POST" {
-        return None;
-    }
-    take(class_of(request.route(), &request.body, background())?)
+    take(request.endpoint().class(&request.body, background())?)
 }
 
 /// Garde temps réel d'un job interne (session `/v1/realtime`), sans requête
@@ -122,10 +118,7 @@ mod tests {
         // Lot greedy streamé d'un seul modèle : le leader classe le lot entier.
         let bg = ["qwen-27b".to_string()];
         let leader = br#"{"model":"qwen-27b","stream":true,"messages":[]}"#;
-        assert_eq!(
-            class_of("/v1/chat/completions", leader, &bg),
-            Some(Class::Background)
-        );
+        assert_eq!(Route::Chat.class(leader, &bg), Some(Class::Background));
         let hold = take(Class::Background);
         assert!(matches!(hold, Some(Hold::Background(_))));
         drop(hold);
@@ -137,31 +130,18 @@ mod tests {
         let bg = ["qwen-27b".to_string()];
         let chat = br#"{"model":"qwen-27b","messages":[]}"#;
         let voice = br#"{"model":"qwen-35b","messages":[]}"#;
+        assert_eq!(Route::Chat.class(chat, &[]), None, "défaut inchangé");
+        assert_eq!(Route::Chat.class(chat, &bg), Some(Class::Background));
+        assert_eq!(Route::Messages.class(chat, &bg), Some(Class::Background));
+        assert_eq!(Route::Chat.class(voice, &bg), Some(Class::Realtime));
+        assert_eq!(Route::Speech.class(b"{}", &bg), Some(Class::Realtime));
         assert_eq!(
-            class_of("/v1/chat/completions", chat, &[]),
-            None,
-            "défaut inchangé"
-        );
-        assert_eq!(
-            class_of("/v1/chat/completions", chat, &bg),
-            Some(Class::Background)
-        );
-        assert_eq!(class_of("/v1/messages", chat, &bg), Some(Class::Background));
-        assert_eq!(
-            class_of("/v1/chat/completions", voice, &bg),
+            Route::Transcriptions.class(b"--multipart", &bg),
             Some(Class::Realtime)
         );
+        assert_eq!(Route::Embeddings.class(chat, &bg), None, "CPU");
         assert_eq!(
-            class_of("/v1/audio/speech", b"{}", &bg),
-            Some(Class::Realtime)
-        );
-        assert_eq!(
-            class_of("/v1/audio/transcriptions", b"--multipart", &bg),
-            Some(Class::Realtime)
-        );
-        assert_eq!(class_of("/v1/embeddings", chat, &bg), None, "CPU");
-        assert_eq!(
-            class_of("/v1/chat/completions", b"pas du json", &bg),
+            Route::Chat.class(b"pas du json", &bg),
             Some(Class::Realtime),
             "jamais bridé à tort"
         );
