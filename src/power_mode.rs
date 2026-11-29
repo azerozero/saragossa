@@ -75,7 +75,8 @@ pub(crate) fn apply_flag(config: &mut PowerConfig, flag: &str, value: &str) -> R
     match flag {
         "--power" => config.mode = parse_mode(value)?,
         "--power-temp-c" => config.temp_c = parse_bounded(flag, value, 30.0, 105.0)?,
-        _ => config.watts = parse_bounded(flag, value, 5.0, 300.0)?,
+        "--power-watts" => config.watts = parse_bounded(flag, value, 5.0, 300.0)?,
+        other => return Err(format!("option d'alimentation inconnue : {other}")),
     }
     Ok(())
 }
