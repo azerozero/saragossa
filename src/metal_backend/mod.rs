@@ -131,6 +131,7 @@ mod scratch;
 mod bf16_encode;
 #[cfg_attr(not(test), expect(dead_code, reason = "branché en A2"))]
 mod sparse;
+pub(crate) use self::sparse::checked_buffer;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg_attr(not(test), expect(dead_code, reason = "branché en A2"))]
@@ -269,6 +270,7 @@ pub struct MetalExecutor {
     affine_qmv_fast_aligned_u6_gs64_f32: ComputePipelineState,
     affine_gate_up_swiglu_aligned_u6_gs64_f32: ComputePipelineState,
     affine_qmv_residual_aligned_u6_gs64_f32: ComputePipelineState,
+    affine_qkv3_aligned_u6_gs64_f32: ComputePipelineState,
     affine_qmm_batched_u6_gs64_f32: ComputePipelineState,
     affine_qmm2_fast_aligned_u4_gs64_f32: ComputePipelineState,
     affine_qmm8_fast_aligned_u4_gs64_f32: ComputePipelineState,

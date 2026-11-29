@@ -1272,11 +1272,23 @@ impl CausalDecoder {
             {
                 continue;
             }
-            // Couche bornée à sa fenêtre : l'arène ne porte que sa queue.
-            kv_bytes = kv_bytes.saturating_add(checked_bytes(
-                &[2, arena_rows(layer_cache, capacity)?, kv_dim],
-                element,
-                "KV résident",
+            // Couche bornée à sa fenêtre : l'arène ne porte que sa queue, au
+            // format réellement alloué (dense pour fenêtre et sinks, comme
+            // l'appel de `resident_full_attention_state`).
+            let dense = self.plan.layers[index].resident.sliding_window.is_some()
+                || matches!(
+                    &self.layers[index].attention,
+                    AttentionBlock::Full(attention) if attention.sinks.is_some()
+                );
+            kv_bytes = kv_bytes.saturating_add(resident_kv_budget(
+                kv_bf16,
+                dense,
+                (
+                    self.config.num_attention_heads,
+                    self.plan.layers[index].resident.kv_heads,
+                    self.plan.layers[index].resident.head_dim()?,
+                ),
+                arena_rows(layer_cache, capacity)?,
             )?);
         }
         let base_bytes = checked_bytes(
@@ -1343,6 +1355,18 @@ fn checked_product(factors: &[usize], label: &str) -> Result<usize> {
         acc.checked_mul(*value)
             .ok_or_else(|| InferError::Dimension(format!("{label} déborde")))
     })
+}
+
+/// Octets K/V de l'arène d'une couche au format réellement alloué.
+#[cfg(gpu_metal)]
+fn resident_kv_budget(
+    kv_bf16: bool,
+    dense: bool,
+    heads: (usize, usize, usize),
+    rows: usize,
+) -> Result<u64> {
+    crate::decode_resident::resident_kv_bytes(kv_bf16, dense, heads, rows)
+        .ok_or_else(|| InferError::Dimension("KV résident bytes déborde".to_string()))
 }
 
 fn checked_bytes(factors: &[usize], element_bytes: usize, label: &str) -> Result<u64> {
@@ -1418,10 +1442,11 @@ fn resident_full_attention_state(
     // comptée.
     if let Some(guard) = budget {
         guard
-            .check_allocation(checked_bytes(
-                &[2, capacity, kv_dim],
-                crate::decode_resident::kv_element_bytes(kv_bf16),
-                "KV résident",
+            .check_allocation(resident_kv_budget(
+                kv_bf16,
+                dense,
+                (q_heads, kv_heads, head_dim),
+                capacity,
             )?)
             .map_err(InferError::MemoryGuard)?;
     }

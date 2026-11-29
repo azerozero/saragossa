@@ -350,6 +350,48 @@ pub(crate) fn kv_bf16_dense(default_bf16: bool) -> bool {
     kv_format_for(default_bf16) == KvFormat::Bf16
 }
 
+/// Format K/V qu'alloue une arène full-attn : `full_attention` (`dense` faux,
+/// repli bf16 si l'attention quantifiée refuse la géométrie) ou
+/// `full_attention_dense` (`dense` vrai, jamais quantifié).
+pub(crate) fn resident_kv_format(
+    default_bf16: bool,
+    dense: bool,
+    (q_heads, kv_heads, head_dim): (usize, usize, usize),
+) -> KvFormat {
+    match kv_format_for(default_bf16) {
+        KvFormat::F32 => KvFormat::F32,
+        format if format.is_quantized() && dense => KvFormat::Bf16,
+        format
+            if format.is_quantized()
+                && kv_quant_refusal(
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    flash_sdpa_enabled(),
+                    sdpa_2pass_enabled(),
+                )
+                .is_some() =>
+        {
+            KvFormat::Bf16
+        }
+        format => format,
+    }
+}
+
+/// Octets K/V réellement alloués par une arène de `rows` lignes au format
+/// [`resident_kv_format`] (codes, échelles et biais compris pour un KV
+/// quantifié) ; `None` si la taille déborde ou ne remplit pas des groupes.
+pub(crate) fn resident_kv_bytes(
+    default_bf16: bool,
+    dense: bool,
+    heads: (usize, usize, usize),
+    rows: usize,
+) -> Option<u64> {
+    let cells = rows.checked_mul(heads.1.checked_mul(heads.2)?)?;
+    let bytes = resident_kv_format(default_bf16, dense, heads).pair_bytes(cells)?;
+    u64::try_from(bytes).ok()
+}
+
 /// Octets par valeur du KV résident de défaut `default_bf16`, format résolu
 /// (overrides compris) ; un format quantifié est compté comme le bf16, borne
 /// haute de ses codes et échelles.
