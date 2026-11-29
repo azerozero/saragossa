@@ -148,15 +148,19 @@ SAR_ENV = {"SARAGOSSA_SERVE_PREFIX_CACHE": "0", "SARAGOSSA_RUST_PREFIX_CACHE": "
            "SARAGOSSA_API_KEY": "bench"}
 
 
+# Profondeurs MTP 3 et 4 (vérifieur général) : seulement via --configs.
+OPT_IN_CONFIGS = {"sar-mtp3", "sar-mtp4"}
+
+
 def configs(model, w, eng, port=PORT):
     """Configurations d'un modèle : id -> spec, ou {"unsupported": raison}."""
     out = {}
     p = str(port)
 
-    def sar(mode):
+    def sar(mode, depth=2):
         env = dict(SAR_ENV, SARAGOSSA_RUST_MTP_DECODE="0" if mode == "ar" else "1")
         if mode == "mtp":
-            env["SARAGOSSA_RUST_MTP_MAX_DRAFT"] = "2"
+            env["SARAGOSSA_RUST_MTP_MAX_DRAFT"] = str(depth)
         if mode == "dflash":
             env["SARAGOSSA_RUST_DFLASH_DRAFT_DIR"] = str(w["dflash"])
         if mode != "ar" and w["mtp_sidecar"]:
@@ -168,6 +172,8 @@ def configs(model, w, eng, port=PORT):
                 + ([w["mtp_sidecar"]] if mode != "ar" and w["mtp_sidecar"] else [])}
     for mode in ("ar", "mtp", "dflash"):
         out[f"sar-{mode}"] = sar(mode)
+    for depth in (3, 4):     # vérifieur général (hors D2 fusionné)
+        out[f"sar-mtp{depth}"] = sar("mtp", depth)
 
     if w["gguf"]:
         def llama(mode):
@@ -280,16 +286,20 @@ DIALECT = {
 
 # --- Plan -------------------------------------------------------------------
 
-def build_plan(model_order, cfgs, reps, lengths):
+def build_plan(model_order, cfgs, reps, lengths, interleave=False):
     """Entrées entrelacées : par modèle, round-robin des configurations, ordre
     inversé à chaque répétition (A B C | C B A | A B C…), longueurs tournées.
 
     Les concurrents passent d'abord ; saragossa ferme la campagne, compilé
-    depuis origin/main au début de son tour (décision du 19 nov.)."""
+    depuis origin/main au début de son tour (décision du 19 nov.). Avec
+    `interleave` (binaire saragossa déjà compilé), saragossa entre dans le même
+    round-robin que les concurrents : l'ordre est contrebalancé entre moteurs."""
     entries = []
-    for model, last in [(m, False) for m in model_order] + [(m, True) for m in model_order]:
+    passes = [(m, None) for m in model_order] if interleave else \
+        [(m, False) for m in model_order] + [(m, True) for m in model_order]
+    for model, last in passes:
         runnable = [c for c, spec in cfgs[model].items() if "unsupported" not in spec
-                    and (spec.get("engine") == "saragossa") == last]
+                    and (last is None or (spec.get("engine") == "saragossa") == last)]
         for rep in range(reps):
             order = runnable if rep % 2 == 0 else runnable[::-1]
             for config in order:
@@ -473,13 +483,13 @@ def gate(own, log):
         time.sleep(15)
 
 
-def cooldown():
-    """Plancher fixe, puis GPU <= 45 °C (macmon) au plus COOLDOWN_MAX_S."""
+def cooldown(floor_s=COOLDOWN_MIN_S, max_s=COOLDOWN_MAX_S, gpu_c=COOLDOWN_GPU_C):
+    """Plancher fixe, puis GPU <= gpu_c °C (macmon) au plus max_s."""
     start = time.monotonic()
-    time.sleep(COOLDOWN_MIN_S)
-    while time.monotonic() - start < COOLDOWN_MAX_S:
+    time.sleep(floor_s)
+    while time.monotonic() - start < max_s:
         temp = sensors.soc_sensors().get("gpu_temp_c")
-        if temp is None or temp <= COOLDOWN_GPU_C:
+        if temp is None or temp <= gpu_c:
             break
         time.sleep(5)
     return {"waited_s": round(time.monotonic() - start, 1), **sensors.soc_sensors()}
@@ -787,8 +797,13 @@ def main_run(args):
             "compilé depuis origin/main au tour de saragossa"
         eng = engines(ext, sar_bin)
         cfgs = {m: configs(m, inv[m], eng) for m in models}
-        if args.configs:
-            cfgs = {m: {c: s for c, s in v.items() if c in args.configs} for m, v in cfgs.items()}
+        if args.configs:     # l'ordre de --configs fixe celui du round-robin
+            cfgs = {m: {c: v[c] for c in args.configs if c in v} for m, v in cfgs.items()}
+        else:
+            cfgs = {m: {c: x for c, x in v.items() if c not in OPT_IN_CONFIGS}
+                    for m, v in cfgs.items()}
+        if args.interleave and not args.saragossa_bin:
+            raise SystemExit("--interleave exige --saragossa-bin (binaire compilé avant la campagne)")
         problems = []
         for m in models:
             for c, spec in cfgs[m].items():
@@ -818,7 +833,7 @@ def main_run(args):
                         "sha256": sha256_file(s["bin"]) if pathlib.Path(s["bin"]).is_file() else None}
                     for n, s in eng.items()}
         versions["saragossa"]["commit"] = commit
-        plan = build_plan(models, cfgs, args.reps, lengths)
+        plan = build_plan(models, cfgs, args.reps, lengths, args.interleave)
         freeze = {"created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "repo_commit": sh(
                       "git", "-C", REPO, "rev-parse", "HEAD"),
                   "engines": versions, "machine": machine(), "models": {
@@ -830,7 +845,7 @@ def main_run(args):
                   "protocol": {"lengths": lengths, "reps": args.reps, "max_tokens": MAX_TOKENS,
                                "warmup_tokens": WARMUP_TOKENS, "ctx": CTX, "port": PORT,
                                "load_max": LOAD_MAX, "cpu_max_pct": CPU_MAX,
-                               "cooldown": [COOLDOWN_MIN_S, COOLDOWN_MAX_S, COOLDOWN_GPU_C],
+                               "cooldown": list(args.cooldown), "interleave": args.interleave,
                                "sampling": "greedy, temperature 0, top_p 1"},
                   "plan": plan}
         freeze["estimate_min"] = estimate(plan, freeze)
@@ -955,7 +970,8 @@ def loop(args, run_dir, freeze, journal, child, log):
         if freeze["configs"][entry["model"]][entry["config"]]["engine"] == "saragossa":
             ensure_saragossa(args, run_dir, freeze, journal, log)
         if previous is not None:
-            journal.write({"kind": "cooldown", "before": entry["id"], **cooldown()})
+            journal.write({"kind": "cooldown", "before": entry["id"],
+                           **cooldown(*freeze["protocol"]["cooldown"])})
         log(f"entrée {entry['id']}")
         child["proc"] = subprocess.Popen(      # verrou GPU déjà tenu par la campagne
             [sys.executable, "-I", "-B", str(HERE / "campaign.py"), "_entry", str(run_dir),
@@ -998,6 +1014,10 @@ def _self_check():
     cfgs = {"m": {"a": {}, "b": {}, "c": {"unsupported": "x"}}}
     plan = build_plan(["m"], cfgs, 3, LENGTHS)
     assert [e["config"] for e in plan] == ["a", "b", "b", "a", "a", "b"]
+    cfgs = {"m": {"s": {"engine": "saragossa"}, "a": {}, "b": {"engine": "saragossa"}}}
+    assert [e["config"] for e in build_plan(["m"], cfgs, 2, LENGTHS)] == ["a", "a", "s", "b", "b", "s"]
+    assert [e["config"] for e in build_plan(["m"], cfgs, 2, LENGTHS, True)] == \
+        ["s", "a", "b", "b", "a", "s"]
     cfgs = {"m": {"s": {"engine": "saragossa"}, "l": {"engine": "llama"}},
             "n": {"s": {"engine": "saragossa"}, "l": {"engine": "llama"}}}
     order = [(e["model"], e["config"]) for e in build_plan(["m", "n"], cfgs, 1, LENGTHS)]
@@ -1029,6 +1049,7 @@ def _self_check():
     assert "--quant" in c4["mistralrs-ar"]["argv"]
     assert "--quant" not in configs("27b-bf16", inv["27b-bf16"], eng)["mistralrs-ar"]["argv"]
     assert c4["sar-ar"]["env"]["SARAGOSSA_RUST_MTP_DECODE"] == "0"
+    assert c4["sar-mtp4"]["env"]["SARAGOSSA_RUST_MTP_MAX_DRAFT"] == "4"
     assert SPECIAL.sub("", "a<|im_end|>b<|image_pad|>c || x|y") == "abc || x|y"
 
 
@@ -1057,6 +1078,11 @@ if __name__ == "__main__":
     parser.add_argument("--saragossa-bin", help="binaire existant (sans compilation)")
     parser.add_argument("--saragossa-commit",
                         help="commit du binaire --saragossa-bin (sinon enregistré « inconnu »)")
+    parser.add_argument("--interleave", action="store_true",
+                        help="saragossa dans le round-robin des concurrents (exige --saragossa-bin)")
+    parser.add_argument("--cooldown", type=int, nargs=3, metavar=("MIN_S", "MAX_S", "GPU_C"),
+                        default=[COOLDOWN_MIN_S, COOLDOWN_MAX_S, COOLDOWN_GPU_C],
+                        help="refroidissement entre entrées : plancher, plafond, GPU cible")
     parser.add_argument("--prompt-source", default=str(REPO / "src"),
                         help="sources .rs découpées en prompts (figées dans RUN_DIR/prompts)")
     parser.add_argument("--gpu-lock", default=os.environ.get("GPU_LOCK", f"{scratch}/gpu.lock"))
