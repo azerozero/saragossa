@@ -1,0 +1,211 @@
+//! Couches V Metal contre la référence CPU f32 (`src/olala_ref`).
+//!
+//! Tolérances pré-enregistrées le 30 nov. 2026, avant toute comparaison :
+//! le GPU refait les opérations de la référence dans le même ordre, sauf les
+//! projections (matmul f32 à réduction GPU) et `exp`/`tanh`/`sqrt` Metal ; ces
+//! écarts f32 de quelques ulp basculent des arrondis bf16 de `q`/`k`/`v` et de
+//! la sortie d'attention, mécanisme mesuré au jalon 1 entre PyTorch et la
+//! référence (couches V à 5,0e-4 au plus, seuil 2e-3 ; garde chaînée 2,28e-2,
+//! seuil 5e-2 ; KL 1,15e-5, seuil 1e-4). Mêmes seuils ici :
+//!
+//! - entrée CPU de chaque couche V (teacher forcing) : erreur relative du
+//!   résiduel de sortie de couche < 2e-3 ;
+//! - passe chaînée hybride (V Metal, M et MoE CPU) contre la référence avec
+//!   états exacts : KL < 1e-4 et argmax identique à chaque position, erreur
+//!   relative des logits < 5e-2 ; réel : greedy 8 tokens identique.
+//!
+//! Le synthétique (`olala_mini`, fenêtre 8 < 20 tokens) franchit la fenêtre
+//! glissante ; le réel prend le prompt `code` (24 tokens), prefill 16.
+
+use super::OlalaAttnMetal;
+use crate::olala_ref::tests::{argmax, env_dir, kl, mini, Golden};
+use crate::olala_ref::{OlalaCache, OlalaReference};
+use crate::qwen4_exp::math::relative_error;
+use crate::qwen_loader::olala::OlalaCheckpoint;
+use crate::Tensor;
+
+/// Résiduel de sortie d'une couche V, entrée CPU.
+const LAYER_TOL: f64 = 2.0e-3;
+/// KL(référence‖hybride) des logits à chaque position.
+const KL_TOL: f64 = 1.0e-4;
+/// Erreur relative des logits de la passe chaînée.
+const LOGITS_TOL: f64 = 5.0e-2;
+
+/// Appelle `forward_cached_with` par morceaux : `split` puis un token par
+/// appel ; renvoie le résiduel final `[T, hidden]` à plat.
+fn run(
+    reference: &OlalaReference,
+    ids: &[usize],
+    split: usize,
+    hook: &mut crate::olala_ref::MixerHook<'_>,
+) -> Vec<f32> {
+    let mut cache = OlalaCache::exact(&reference.checkpoint().config);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < ids.len() {
+        let len = if start == 0 { split } else { 1 }.min(ids.len() - start);
+        let hidden = reference
+            .forward_cached_with(&mut cache, &ids[start..start + len], hook)
+            .expect("invariant: forward avec cache");
+        out.extend_from_slice(hidden.data());
+        start += len;
+    }
+    out
+}
+
+fn logits(reference: &OlalaReference, hidden: &[f32]) -> Vec<f32> {
+    let width = reference.checkpoint().config.hidden;
+    let rows = Tensor::from_vec(vec![hidden.len() / width, width], hidden.to_vec())
+        .expect("invariant: forme");
+    reference
+        .logits(&rows)
+        .expect("invariant: logits")
+        .into_data()
+}
+
+/// Pire erreur relative du résiduel de chaque couche V, entrée CPU.
+fn teacher_forced(
+    reference: &OlalaReference,
+    ids: &[usize],
+    split: usize,
+) -> Vec<(usize, f64, f64)> {
+    let c = reference.checkpoint().config.clone();
+    let mut gpu = OlalaAttnMetal::new(reference, ids.len()).expect("invariant: couches V Metal");
+    let mut worst: Vec<(usize, f64, f64)> = Vec::new();
+    run(reference, ids, split, &mut |layer, x, cpu| {
+        let y = cpu()?;
+        if gpu.is_attention(layer) {
+            let y_gpu = gpu.mixer(layer, x)?;
+            let (rel_y, _) = relative_error(y_gpu.data(), y.data());
+            let want = reference.finish_layer(layer, x, &y)?.hidden;
+            let got = reference.finish_layer(layer, x, &y_gpu)?.hidden;
+            let (rel_h, _) = relative_error(got.data(), want.data());
+            match worst.iter_mut().find(|w| w.0 == layer) {
+                Some(w) => {
+                    w.1 = w.1.max(rel_y);
+                    w.2 = w.2.max(rel_h);
+                }
+                None => worst.push((layer, rel_y, rel_h)),
+            }
+        }
+        Ok(y)
+    });
+    assert_eq!(
+        worst.len(),
+        c.layer_kinds
+            .iter()
+            .filter(|k| **k == crate::qwen_loader::olala::OlalaLayerKind::Attention)
+            .count(),
+        "toutes les couches V comparées"
+    );
+    worst
+}
+
+/// Résiduel final hybride : couches V sur Metal, le reste sur CPU.
+fn hybrid(
+    reference: &OlalaReference,
+    gpu: &mut OlalaAttnMetal,
+    ids: &[usize],
+    split: usize,
+) -> Vec<f32> {
+    run(reference, ids, split, &mut |layer, x, cpu| {
+        if gpu.is_attention(layer) {
+            gpu.mixer(layer, x)
+        } else {
+            cpu()
+        }
+    })
+}
+
+/// Compare les deux passes et renvoie les échecs (toutes les mesures imprimées).
+fn check(reference: &OlalaReference, ids: &[usize], split: usize) -> Vec<String> {
+    let vocab = reference.checkpoint().config.vocab;
+    let mut failures = Vec::new();
+    for (layer, rel_y, rel_h) in teacher_forced(reference, ids, split) {
+        eprintln!("couche V {layer} : mélangeur rel={rel_y:.3e}, résiduel rel={rel_h:.3e}");
+        if rel_h >= LAYER_TOL {
+            failures.push(format!("couche {layer} : {rel_h:.3e}"));
+        }
+    }
+    let want = logits(
+        reference,
+        &run(reference, ids, split, &mut |_, _, cpu| cpu()),
+    );
+    let mut gpu = OlalaAttnMetal::new(reference, ids.len()).expect("invariant: couches V Metal");
+    let got = logits(reference, &hybrid(reference, &mut gpu, ids, split));
+    let (rel, _) = relative_error(&got, &want);
+    let mut worst_kl = 0.0_f64;
+    let mut flips = Vec::new();
+    for (pos, (a, b)) in want
+        .chunks_exact(vocab)
+        .zip(got.chunks_exact(vocab))
+        .enumerate()
+    {
+        worst_kl = worst_kl.max(kl(a, b));
+        if argmax(a) != argmax(b) {
+            flips.push(pos);
+        }
+    }
+    eprintln!("chaîné : logits rel={rel:.3e}, KL max={worst_kl:.3e}, argmax ≠ {flips:?}");
+    if rel >= LOGITS_TOL || worst_kl >= KL_TOL || !flips.is_empty() {
+        failures.push(format!(
+            "chaîné : rel {rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
+        ));
+    }
+    failures
+}
+
+#[test]
+#[ignore = "GPU Metal, poids synthétiques"]
+fn olala_v_layers_metal_match_cpu_reference_synthetic() {
+    let (reference, golden) = mini();
+    let ids = golden.ids("ids");
+    assert!(
+        reference.checkpoint().config.window < ids.len(),
+        "fenêtre non franchie"
+    );
+    let failures = check(&reference, &ids, 5);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+fn olala_v_layers_metal_match_cpu_reference_real() {
+    let reference = OlalaReference::new(
+        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids"),
+    );
+    let ids = Golden::open(&env_dir("SARAGOSSA_OLALA_GOLDEN").join("code.safetensors")).ids("ids");
+    let mut failures = check(&reference, &ids, 16);
+    // Greedy 8 tokens, états exacts des deux côtés.
+    let steps = 8;
+    let mut gpu =
+        OlalaAttnMetal::new(&reference, ids.len() + steps).expect("invariant: couches V Metal");
+    let c = reference.checkpoint().config.clone();
+    let (mut cpu_cache, mut gpu_cache) = (OlalaCache::exact(&c), OlalaCache::exact(&c));
+    let (mut cpu_in, mut gpu_in) = (ids.clone(), ids.clone());
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    let last = |h: Tensor| logits(&reference, h.last_row().expect("invariant: ligne"));
+    for _ in 0..steps {
+        let h = reference
+            .forward_cached_with(&mut cpu_cache, &cpu_in, &mut |_, _, cpu| cpu())
+            .expect("invariant: CPU");
+        want.push(argmax(&last(h)));
+        let h = reference
+            .forward_cached_with(&mut gpu_cache, &gpu_in, &mut |layer, x, cpu| {
+                if gpu.is_attention(layer) {
+                    gpu.mixer(layer, x)
+                } else {
+                    cpu()
+                }
+            })
+            .expect("invariant: hybride");
+        got.push(argmax(&last(h)));
+        cpu_in = vec![want[want.len() - 1]];
+        gpu_in = vec![got[got.len() - 1]];
+    }
+    eprintln!("greedy CPU {want:?}, hybride {got:?}");
+    if got != want {
+        failures.push("greedy".into());
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

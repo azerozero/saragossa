@@ -19,18 +19,18 @@ use crate::qwen_loader::olala::OlalaConfig;
 use crate::{Result, Tensor};
 
 /// Poids d'une couche d'attention (hors gate et `mixer_proj`).
-pub(super) struct AttnWeights {
-    pub(super) c_q: Tensor,
-    pub(super) a_k: Tensor,
-    pub(super) a_v: Tensor,
-    pub(super) b_k: Tensor,
-    pub(super) b_v: Tensor,
-    pub(super) shift_k: Tensor,
-    pub(super) shift_v: Tensor,
-    pub(super) lambda: Tensor,
-    pub(super) q_norm: Vec<f32>,
-    pub(super) k_norm: Vec<f32>,
-    pub(super) scaler: Vec<f32>,
+pub(crate) struct AttnWeights {
+    pub(crate) c_q: Tensor,
+    pub(crate) a_k: Tensor,
+    pub(crate) a_v: Tensor,
+    pub(crate) b_k: Tensor,
+    pub(crate) b_v: Tensor,
+    pub(crate) shift_k: Tensor,
+    pub(crate) shift_v: Tensor,
+    pub(crate) lambda: Tensor,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
+    pub(crate) scaler: Vec<f32>,
 }
 
 /// Cache d'une couche d'attention, vide avant le premier token.

@@ -79,12 +79,12 @@ fn sha256_file(path: &Path) -> String {
         .collect()
 }
 
-struct Golden {
+pub(crate) struct Golden {
     bytes: Vec<u8>,
 }
 
 impl Golden {
-    fn open(path: &Path) -> Self {
+    pub(crate) fn open(path: &Path) -> Self {
         Self {
             bytes: std::fs::read(path).expect("invariant: golden lisible"),
         }
@@ -105,7 +105,7 @@ impl Golden {
         (shape, data)
     }
 
-    fn ids(&self, name: &str) -> Vec<usize> {
+    pub(crate) fn ids(&self, name: &str) -> Vec<usize> {
         let (_, bytes) = self.raw(name);
         bytes
             .chunks_exact(8)
@@ -133,12 +133,12 @@ fn log_softmax(x: &[f32]) -> Vec<f64> {
 }
 
 /// `KL(p‖q)` sur des logits.
-fn kl(p: &[f32], q: &[f32]) -> f64 {
+pub(crate) fn kl(p: &[f32], q: &[f32]) -> f64 {
     let (lp, lq) = (log_softmax(p), log_softmax(q));
     lp.iter().zip(&lq).map(|(a, b)| a.exp() * (a - b)).sum()
 }
 
-fn argmax(x: &[f32]) -> usize {
+pub(crate) fn argmax(x: &[f32]) -> usize {
     x.iter()
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
@@ -164,7 +164,7 @@ fn teacher_forced(reference: &OlalaReference, hidden: &[Tensor]) -> Vec<f64> {
         .collect()
 }
 
-fn mini() -> (OlalaReference, Golden) {
+pub(crate) fn mini() -> (OlalaReference, Golden) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
     for (file, sha) in FIXTURE_SHA256 {
         assert_eq!(sha256_file(&dir.join(file)), *sha, "{file} modifié");
@@ -252,7 +252,7 @@ fn checkpoint_refuses_inventory_mismatch() {
     );
 }
 
-fn env_dir(key: &str) -> PathBuf {
+pub(crate) fn env_dir(key: &str) -> PathBuf {
     PathBuf::from(std::env::var(key).unwrap_or_else(|_| panic!("{key} requis")))
 }
 
