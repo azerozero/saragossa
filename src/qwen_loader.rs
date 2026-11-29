@@ -145,6 +145,7 @@ impl<'a> DecoderLoadContext<'a> {
 }
 
 pub mod lora;
+pub mod olala;
 mod quantized;
 pub mod qwen4_exp;
 mod shape_validation;
