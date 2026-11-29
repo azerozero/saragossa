@@ -251,26 +251,58 @@ struct Outbox {
 }
 
 impl Outbox {
-    /// Delta ou audio d'un job : refusé (`false`) si la session est en retard.
-    fn try_stream(&self, msg: Msg) -> bool {
-        if self.pending.fetch_add(1, Ordering::AcqRel) >= CHANNEL {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-            return false;
+    /// Prend une place parmi [`CHANNEL`], atomiquement ; `false` si plein.
+    fn reserve(&self) -> bool {
+        // NOTE: compare-exchange plutôt que `fetch_update`, comme
+        // `Reservation::acquire` (MSRV 1.85).
+        let mut pending = self.pending.load(Ordering::Acquire);
+        while pending < CHANNEL {
+            match self.pending.compare_exchange_weak(
+                pending,
+                pending + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => pending = actual,
+            }
+        }
+        false
+    }
+
+    /// Delta ou audio d'un job : refusé si la session est en retard
+    /// (`WouldBlock`) ou partie (`BrokenPipe`) ; le job s'arrête alors.
+    fn try_stream(&self, msg: Msg) -> io::Result<()> {
+        if !self.reserve() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "client realtime trop lent, réponse coupée",
+            ));
         }
         if self.tx.send((true, msg)).is_err() {
             self.pending.fetch_sub(1, Ordering::AcqRel);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "session realtime fermée",
+            ));
         }
-        true
+        Ok(())
     }
 
     /// Message du lecteur : attend de la place (contre-pression sur le
     /// client) ; `false` si la session est partie.
+    ///
+    /// ponytail: sondage toutes les 5 ms, un `Condvar` si la latence du
+    /// lecteur sous contre-pression compte.
     fn send_waiting(&self, msg: Msg) -> bool {
-        while self.pending.load(Ordering::Acquire) >= CHANNEL {
+        while !self.reserve() {
             thread::sleep(Duration::from_millis(5));
         }
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        self.tx.send((true, msg)).is_ok()
+        if self.tx.send((true, msg)).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     /// Fin de job : toujours remise tant que la session vit.
@@ -960,16 +992,11 @@ impl<W: Write> Session<'_, W> {
             );
             let result = engine.complete(chat, &mut |delta| {
                 check.check()?;
-                if tx.try_stream(Msg::Delta {
+                tx.try_stream(Msg::Delta {
                     seq,
                     text: delta.to_owned(),
-                }) {
-                    Ok(())
-                } else {
-                    Err(ServeError::args(
-                        "client realtime trop lent, réponse coupée",
-                    ))
-                }
+                })
+                .map_err(|e| ServeError::io("/v1/realtime", e))
             });
             reply.send(Msg::Completed {
                 seq,
@@ -1032,13 +1059,11 @@ impl<W: Write> Session<'_, W> {
                     .iter()
                     .flat_map(|&s| super::audio::pcm_i16(s).to_le_bytes())
                     .collect();
-                if tx.try_stream(Msg::Audio { seq, pcm }) {
-                    Ok(())
-                } else {
-                    Err(saragossa::InferError::Config(
-                        "client realtime trop lent, réponse coupée".into(),
-                    ))
-                }
+                tx.try_stream(Msg::Audio { seq, pcm })
+                    .map_err(|source| saragossa::InferError::Io {
+                        path: std::path::PathBuf::from("/v1/realtime"),
+                        source,
+                    })
             });
             reply.send(Msg::Spoken {
                 seq,

@@ -509,3 +509,60 @@ fn realtime_auth_accepts_header_or_subprotocols_and_picks_realtime() {
     assert_eq!(chosen_protocol(Some("openai-insecure-api-key.k")), None);
     assert_eq!(query_model("model=gpt&x=1").as_deref(), Some("gpt"));
 }
+
+fn outbox() -> (Outbox, Receiver<(bool, Msg)>) {
+    let (tx, rx) = channel();
+    let outbox = Outbox {
+        tx,
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    (outbox, rx)
+}
+
+/// Un job dont la session est partie s'arrête (`BrokenPipe`) sans compter de
+/// message ; une session en retard le coupe (`WouldBlock`).
+#[test]
+fn try_stream_stops_on_dead_or_lagging_session() {
+    let (tx, rx) = outbox();
+    for _ in 0..CHANNEL {
+        assert!(tx.try_stream(Msg::Pong(Vec::new())).is_ok());
+    }
+    let full = tx.try_stream(Msg::Pong(Vec::new())).map_err(|e| e.kind());
+    assert_eq!(full, Err(io::ErrorKind::WouldBlock));
+    assert_eq!(tx.pending.load(Ordering::Acquire), CHANNEL);
+
+    drop(rx);
+    tx.pending.store(0, Ordering::Release);
+    let dead = tx.try_stream(Msg::Pong(Vec::new())).map_err(|e| e.kind());
+    assert_eq!(dead, Err(io::ErrorKind::BrokenPipe));
+    assert_eq!(tx.pending.load(Ordering::Acquire), 0);
+    assert!(!tx.send_waiting(Msg::Pong(Vec::new())));
+    assert_eq!(tx.pending.load(Ordering::Acquire), 0);
+}
+
+/// Plusieurs écrivains en attente ne dépassent jamais [`CHANNEL`] messages
+/// comptés : la place est prise atomiquement.
+#[test]
+fn send_waiting_never_overfills_the_channel() {
+    let (tx, rx) = outbox();
+    for _ in 0..CHANNEL - 1 {
+        assert!(tx.try_stream(Msg::Pong(Vec::new())).is_ok());
+    }
+    let writers: Vec<_> = (0..8)
+        .map(|_| {
+            let tx = tx.clone();
+            thread::spawn(move || tx.send_waiting(Msg::Pong(Vec::new())))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(tx.pending.load(Ordering::Acquire), CHANNEL);
+    for _ in 0..CHANNEL + 7 {
+        let (counted, _) = rx.recv().expect("invariant: écrivains vivants");
+        assert!(counted);
+        assert!(tx.pending.fetch_sub(1, Ordering::AcqRel) <= CHANNEL);
+    }
+    for writer in writers {
+        assert!(writer.join().expect("invariant: écrivain fini"));
+    }
+    assert_eq!(tx.pending.load(Ordering::Acquire), 0);
+}
