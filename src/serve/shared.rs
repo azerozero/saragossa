@@ -22,11 +22,20 @@ type Slot = Weak<dyn Any + Send + Sync>;
 type SlotKey = (&'static str, PathBuf, String);
 
 /// Registre clonable (un `Arc` interne) : un par process serve.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct SharedWeights {
     slots: Arc<Mutex<HashMap<SlotKey, Slot>>>,
     /// Évictions demandées au moteur principal par une voie audio refusée.
     pub(super) evictions: Arc<Evictions>,
+    /// Garde unique du process : moteurs, décodeurs et voies audio voient les
+    /// mêmes réservations (K/V d'un prefill compris).
+    pub(super) memory_guard: saragossa::MemoryGuard,
+}
+
+impl Default for SharedWeights {
+    fn default() -> Self {
+        Self::with_guard(saragossa::MemoryGuard::serve())
+    }
 }
 
 /// Attente maximale d'une voie audio refusée par la garde mémoire : le moteur
@@ -90,6 +99,14 @@ impl Evictions {
 }
 
 impl SharedWeights {
+    pub(super) fn with_guard(memory_guard: saragossa::MemoryGuard) -> Self {
+        Self {
+            slots: Arc::default(),
+            evictions: Arc::default(),
+            memory_guard,
+        }
+    }
+
     /// Renvoie les poids `kind` de `path`, chargés par `load` s'ils ne sont plus
     /// tenus par aucun moteur. `load` s'exécute sous le verrou du registre :
     /// l'admission mémoire qu'il fait avant de charger ne peut pas croiser
@@ -115,7 +132,7 @@ impl SharedWeights {
         // Poids audio (STT, TTS, diarisation) admis avant chargement :
         // un refus rend un 503 explicite au lieu de faire swapper le serveur.
         let admit = || {
-            saragossa::MemoryGuard::serve()
+            self.memory_guard
                 .check_allocation(saragossa::memory_guard::estimate_safetensor_tree_bytes(
                     path,
                 ))
@@ -190,12 +207,11 @@ impl SharedWeights {
     }
 }
 
-/// Ce que les moteurs d'un process ont en commun : poids, sessions STT et
-/// garde mémoire (une seule réservation pour tous les moteurs).
-#[derive(Clone)]
+/// Ce que les moteurs d'un process ont en commun : poids et garde mémoire
+/// (une seule réservation pour tous les moteurs, dans `weights`), sessions STT.
+#[derive(Clone, Default)]
 pub(super) struct EngineShared {
     pub(super) weights: SharedWeights,
-    pub(super) memory_guard: saragossa::MemoryGuard,
     #[cfg(feature = "stt")]
     pub(super) stt_sessions: Arc<Mutex<super::stt::SttSessions>>,
     pub(super) stt_order: Arc<SttOrder>,
@@ -218,19 +234,6 @@ impl LaneBusy {
 impl Drop for LaneBusy {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-impl Default for EngineShared {
-    fn default() -> Self {
-        Self {
-            weights: SharedWeights::default(),
-            memory_guard: saragossa::MemoryGuard::serve(),
-            #[cfg(feature = "stt")]
-            stt_sessions: Arc::default(),
-            stt_order: Arc::default(),
-            lanes_busy: Arc::default(),
-        }
     }
 }
 
@@ -410,6 +413,33 @@ mod tests {
         });
         assert_eq!((loaded.ok().as_deref(), loads), (Some(&7), 1));
         server.join().expect("invariant: serveur fini");
+    }
+
+    /// Une réservation tenue sur la garde partagée (K/V d'un prefill) refuse
+    /// l'admission d'une voie audio ; relâchée, la même admission passe.
+    #[test]
+    fn lane_admission_sees_reservations_of_the_shared_guard() -> ServeResult<()> {
+        let limits = saragossa::memory_guard::MemoryLimits {
+            static_cap: Some(100),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        };
+        let guard = saragossa::MemoryGuard::from_limits(true, limits, Arc::new(|| Some(0)));
+        let shared = SharedWeights::with_guard(guard.clone());
+        let dir = tempfile::tempdir().map_err(|error| ServeError::args(error.to_string()))?;
+        std::fs::write(dir.path().join("w.safetensors"), [0_u8; 20])
+            .map_err(|error| ServeError::args(error.to_string()))?;
+
+        let prefill = guard
+            .reserve_allocation(90)
+            .map_err(|error| ServeError::memory(error.to_string()))?;
+        let refused = shared.get_or_load("tts", dir.path(), || Ok(1_u32));
+        assert!(matches!(refused, Err(ServeError::Memory(_))));
+        drop(prefill);
+        let admitted = shared.get_or_load("tts", dir.path(), || Ok(2_u32))?;
+        assert_eq!(*admitted, 2);
+        Ok(())
     }
 
     #[test]
