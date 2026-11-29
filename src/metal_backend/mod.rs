@@ -191,8 +191,6 @@ pub use self::profiling::{
 pub(crate) use self::profiling::{profile_dispatch, profile_dispatch_shape, trace_dispatch_path};
 pub(crate) use self::scratch::install_scratch_namespace;
 pub use self::scratch::set_scratch_engine;
-#[cfg(any(feature = "tts", feature = "denoise"))]
-pub(crate) use self::sparse::checked_buffer;
 #[cfg(test)]
 pub(crate) use self::verify_tree::with_verify_strict_override;
 pub(crate) use self::verify_tree::{
