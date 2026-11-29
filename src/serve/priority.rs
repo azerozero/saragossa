@@ -131,6 +131,9 @@ mod tests {
         let chat = br#"{"model":"qwen-27b","messages":[]}"#;
         let voice = br#"{"model":"qwen-35b","messages":[]}"#;
         assert_eq!(Route::Chat.class(chat, &[]), None, "défaut inchangé");
+        let decide = br#"{"model":"thx"}"#;
+        assert_eq!(Route::Decide.class(decide, &bg), Some(Class::Realtime));
+        assert_eq!(Route::SystemOne.class(chat, &bg), Some(Class::Background));
         assert_eq!(Route::Chat.class(chat, &bg), Some(Class::Background));
         assert_eq!(Route::Messages.class(chat, &bg), Some(Class::Background));
         assert_eq!(Route::Chat.class(voice, &bg), Some(Class::Realtime));

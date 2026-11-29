@@ -78,6 +78,8 @@ mod cache;
 mod cancel;
 #[cfg(feature = "serve")]
 mod completions;
+#[cfg(all(feature = "serve", feature = "decision"))]
+mod decision;
 #[cfg(feature = "serve")]
 mod dispatch;
 #[cfg(feature = "embed")]

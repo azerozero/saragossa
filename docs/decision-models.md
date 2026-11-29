@@ -1,4 +1,4 @@
-# Modèles de décision Qwen3.5 (THX-02, d3-flash, d3-mini, H2O-Lightning)
+# Modèles de décision Qwen3.5 (THX-02, pplx-decider, Clef, d3-flash, d3-mini, H2O-Lightning)
 
 `saragossa::decision` expose le Decider joint de THX-02 (HAL-X-AI/THX-02,
 Apache-2.0) et le format `d3-code-readout-v1` de d3-flash (vllm-sr/d3-flash,
@@ -125,6 +125,73 @@ SARAGOSSA_DECISION_MODEL=DOSSIER cargo test --release --all-features \
   decision_tta_real_weight_oracle -- --ignored
 cargo run --release --example decision_tta_bench -- DOSSIER
 ```
+
+## pplx-decider (Perplexity, Apache-2.0)
+
+pplx-decider-flash-v1.2 (Qwen3.5-4B) publie le protocole joint v3 de THX-02
+(`protocol.py` identique) avec la config `Qwen3_5Model` au premier niveau :
+aucun code propre. Son `tokenizer.json` porte la regex Qwen3.5, alors que le
+`release-manifest.json` et le runtime (transformers 5.17, `Qwen2Tokenizer`)
+utilisent la regex Qwen2 : saragossa la remplace, comme pour d3 et H2O
+(sondes à marques combinantes identiques à la référence).
+
+pplx-decider v1.3 (`joint_config` version 4, `joint-chunked-readout-v1`) :
+mode `separate` seul, celui de `Decider.decide` et des scores publiés. Une
+séquence par question : contexte (`system`, `State:` et l'état, tour
+utilisateur ouvert) suivi de `<|fim_middle|>`, puis `Question:`, instructions,
+options et `<|fim_suffix|>`, lu au marqueur ; contexte et question sont
+tokenisés séparément. Le mode `isolated` (masque par blocs), `tta` et
+`joint` sont refusés.
+
+Oracles (référence f32 Torch MPS du `Decider`, bruit bf16 mesuré) :
+`tests/fixtures/decision/pplx-flash-v1.2/` (corpus THX, prompts longs, sondes
+à marques) : écart 0,0045, tolérance figée 0,0208 ;
+`tests/fixtures/decision/pplx-flash-v1.3/` : écart 0,0035, tolérance figée
+0,0210. Le 27B v1.3 partage le protocole du flash, mais n'est pas mesuré.
+
+```sh
+SARAGOSSA_DECISION_PPLX_FLASH_MODEL=DOSSIER cargo test --release --all-features \
+  decision_pplx_flash_v12_real_weight_oracle -- --ignored
+SARAGOSSA_DECISION_PPLX_FLASH_V13_MODEL=DOSSIER cargo test --release --all-features \
+  decision_pplx_flash_v13_real_weight_oracle -- --ignored
+```
+
+## Clef (Cloudflare, Apache-2.0)
+
+`saragossa::decision::clef::ClefModel` porte `joint_schema_model.py` en texte
+seul : backbone Qwen3.5 **causal** (Clef-Flash : 9B), hidden normalisés de
+toutes les positions, puis `JointSchemaHead` (routage des preuves, 4 couches
+décodeur, score par option) en f32 sur CPU. Le prompt (`STATE:`,
+`SCHEMA FIELDS:`, un `FIELD` par question, options `choice` triées par clé,
+`noul` vrai puis faux) est tokenisé morceau par morceau comme
+`encode_record` ; l'état est tronqué à 16 384 tokens moins le schéma. Les
+lignes lexicales viennent de `lm_head`, lues à la demande. Réponses au format
+SystemOne (`round(x, 4)`, `choice` au premier maximum dans l'ordre de la
+requête). Images et vidéos sont refusées.
+
+Écart assumé : comme pour les autres modèles, les tokens spéciaux littéraux du
+contenu sont neutralisés, alors que la référence ne fait rien ; la requête du
+corpus qui en contient est exclue de l'oracle.
+
+Oracle : `tests/fixtures/decision/clef-flash/`, 16 requêtes (corpus THX,
+exemples de la model card, état JSON, critères objets, marques combinantes,
+état de 2783 tokens) : tokens, intervalles et réponses identiques, écart
+0,0022, tolérance figée 0,0090. La tête sur CPU coûte environ 1,3 s pour
+300 tokens (4 threads), contre 0,3 s pour le backbone.
+
+```sh
+SARAGOSSA_DECISION_CLEF_MODEL=DOSSIER cargo test --release --all-features \
+  decision_clef_flash_real_weight_oracle -- --ignored
+```
+
+## Serveur
+
+`saragossa serve --decide-model DOSSIER` expose `POST /v1/decide` (corps
+`Decider.decide` plus `tta` et `joint` ; `model` optionnel, renvoyé tel
+quel). Par défaut une lecture par question (règles de THX), `"joint": true`
+en opt-in. `--systemone-model DOSSIER` expose `POST /v1/systemone` (corps
+Jev/SystemOne `{model, state, questions}`). Les deux modèles sont chargés au
+premier appel.
 
 ## d3-flash
 

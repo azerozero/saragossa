@@ -40,6 +40,10 @@ pub(super) struct ServeArgs {
     pub(super) tts_model: Option<PathBuf>,
     /// Répertoire du modèle d'embeddings e5-small exposé sur `/v1/embeddings`.
     pub(super) embed_model: Option<PathBuf>,
+    /// Modèle de décision (pplx-decider, THX-02, d3) exposé sur `/v1/decide`.
+    pub(super) decide_model: Option<PathBuf>,
+    /// Modèle Clef exposé sur `/v1/systemone`.
+    pub(super) systemone_model: Option<PathBuf>,
     /// Poids DeepFilterNet3 (`dfn3.safetensors`) exposés sur `/v1/audio/enhance`.
     pub(super) enhance_model: Option<PathBuf>,
     /// Backend d'inférence.
@@ -132,6 +136,8 @@ impl ServeArgs {
         let mut tts_model = None;
         let mut diar_model = None;
         let mut embed_model = None;
+        let mut decide_model = None;
+        let mut systemone_model = None;
         let mut enhance_model = None;
         let mut backend = match &profile.engine.backend {
             Some(name) => RuntimeKind::parse(name).map_err(|e| ServeError::args(e.to_string()))?,
@@ -243,6 +249,14 @@ impl ServeArgs {
                 "--embed-model" => {
                     require_feature("--embed-model", "embed", cfg!(feature = "embed"))?;
                     embed_model = Some(next_value(&mut iter, "--embed-model")?.into());
+                }
+                "--decide-model" => {
+                    require_feature("--decide-model", "decision", cfg!(feature = "decision"))?;
+                    decide_model = Some(next_value(&mut iter, "--decide-model")?.into());
+                }
+                "--systemone-model" => {
+                    require_feature("--systemone-model", "decision", cfg!(feature = "decision"))?;
+                    systemone_model = Some(next_value(&mut iter, "--systemone-model")?.into());
                 }
                 "--enhance-model" => {
                     require_feature("--enhance-model", "denoise", cfg!(feature = "denoise"))?;
@@ -359,6 +373,8 @@ impl ServeArgs {
             diar_model,
             tts_model,
             embed_model,
+            decide_model,
+            systemone_model,
             enhance_model,
             backend,
             preload,
@@ -438,6 +454,16 @@ pub(super) fn help_text() -> String {
             "e5-small on /v1/embeddings",
         ),
         (
+            cfg!(feature = "decision"),
+            "--decide-model",
+            "decision model (pplx-decider, THX-02, d3) on /v1/decide",
+        ),
+        (
+            cfg!(feature = "decision"),
+            "--systemone-model",
+            "Clef on /v1/systemone",
+        ),
+        (
             cfg!(feature = "denoise"),
             "--enhance-model",
             "DeepFilterNet3 denoising on /v1/audio/enhance",
@@ -510,7 +536,7 @@ pub(super) fn help_text() -> String {
          plain HTTP: put an HTTPS proxy in front (tailscale serve, Caddy).\n\
          Endpoints: GET /v1/models, POST /v1/chat/completions, \\
          POST /v1/audio/transcriptions, POST /v1/audio/transcriptions/stream, \
-         POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings, \
+         POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings, POST /v1/decide, POST /v1/systemone, \
          GET /v1/realtime (WebSocket)"
     )
 }
@@ -789,12 +815,16 @@ mod tests {
             (cfg!(feature = "tts"), "--tts-model", "tts"),
             (cfg!(feature = "embed"), "--embed-model", "embed"),
             (cfg!(feature = "denoise"), "--enhance-model", "denoise"),
+            (cfg!(feature = "decision"), "--decide-model", "decision"),
+            (cfg!(feature = "decision"), "--systemone-model", "decision"),
         ] {
             assert_eq!(help.contains(flag), enabled, "{flag}");
             let parsed = ServeArgs::parse([flag.to_string(), "/m/modality".to_string()]);
             if enabled {
                 let args = parsed.expect("invariant: modalité compilée acceptée");
                 let path = match feature {
+                    "decision" if flag == "--decide-model" => args.decide_model,
+                    "decision" => args.systemone_model,
                     "diar" => args.diar_model,
                     "stt" => args.stt_model,
                     "tts" => args.tts_model,
