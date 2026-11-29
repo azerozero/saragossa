@@ -44,7 +44,12 @@ enum Class {
 }
 
 /// Routes chat dont le corps nomme le modèle.
-const CHAT_ROUTES: [&str; 3] = ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
+const CHAT_ROUTES: [&str; 4] = [
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/messages",
+];
 
 /// Classe de `route` (`None` : hors GPU ou sans classe, rien n'est tenu).
 fn class_of(route: &str, body: &[u8], background: &[String]) -> Option<Class> {

@@ -95,7 +95,9 @@ impl Engine for ServeState {
     ) -> ServeResult<()> {
         self.complete_streaming(chat, None, |event| match event {
             CompletionStreamEvent::Delta(delta) => on_delta(delta),
-            CompletionStreamEvent::Start(_) | CompletionStreamEvent::TerminalError(_) => Ok(()),
+            CompletionStreamEvent::Start(_)
+            | CompletionStreamEvent::TerminalError(_)
+            | CompletionStreamEvent::Logprob(_) => Ok(()),
         })
         .map(drop)
     }

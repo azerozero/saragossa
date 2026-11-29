@@ -360,6 +360,7 @@ fn fake_completion(
     output_tokens: usize,
 ) -> ServedCompletion {
     ServedCompletion {
+        logprobs: None,
         model: model.to_string(),
         content: content.to_string(),
         finish_reason,

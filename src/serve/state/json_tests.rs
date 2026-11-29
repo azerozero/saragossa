@@ -293,7 +293,7 @@ fn json_object_streaming_too_short_emits_terminal_error() {
                 CompletionStreamEvent::TerminalError(error) => {
                     terminal = Some((error.error_type, error.message.to_string()));
                 }
-                CompletionStreamEvent::Start(_) => {}
+                CompletionStreamEvent::Start(_) | CompletionStreamEvent::Logprob(_) => {}
             }
             Ok(())
         })
@@ -355,7 +355,7 @@ fn json_lines_streaming_multiple_objects_finishes_normally() {
             match event {
                 CompletionStreamEvent::Delta(delta) => deltas.push_str(delta),
                 CompletionStreamEvent::TerminalError(_) => saw_terminal_error = true,
-                CompletionStreamEvent::Start(_) => {}
+                CompletionStreamEvent::Start(_) | CompletionStreamEvent::Logprob(_) => {}
             }
             Ok(())
         })
@@ -417,7 +417,7 @@ fn json_lines_streaming_too_short_emits_terminal_error() {
                 CompletionStreamEvent::TerminalError(error) => {
                     terminal = Some((error.error_type, error.message.to_string()));
                 }
-                CompletionStreamEvent::Start(_) => {}
+                CompletionStreamEvent::Start(_) | CompletionStreamEvent::Logprob(_) => {}
             }
             Ok(())
         })

@@ -232,6 +232,8 @@ impl AnthropicMessagesRequest {
             presence_penalty: None,
             frequency_penalty: None,
             repetition_penalty: None,
+            logprobs: None,
+            top_logprobs: None,
         })
     }
 }
@@ -712,6 +714,8 @@ impl<S: Write> CompletionSink for AnthropicSse<'_, S> {
                     }),
                 )?;
             }
+            // NOTE: l'API Messages n'expose pas de logprobs.
+            CompletionStreamEvent::Logprob(_) => {}
         }
         self.flush()
     }

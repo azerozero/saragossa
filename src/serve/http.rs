@@ -29,8 +29,8 @@ use super::error::{ServeError, ServeResult};
 use super::flint_output::FlintEvent;
 use super::protocol::{
     created_now, json_bytes, sse_done, sse_event, AssistantMessage, ChatCompletionChunk,
-    ChatCompletionRequest, ChatCompletionResponse, HealthResponse, ModelInfo, ModelsResponse,
-    ResponseFormatMode, StreamErrorEvent,
+    ChatCompletionRequest, ChatCompletionResponse, HealthResponse, LogprobEntry, ModelInfo,
+    ModelsResponse, ResponseFormatMode, StreamErrorEvent,
 };
 use super::state::{ServeState, ServedCompletion};
 use super::streaming::{CompletionSink, CompletionStreamEvent};
@@ -361,6 +361,7 @@ fn route_engine<S: Write>(
             }
         }
         ("POST", "/v1/responses") => super::responses::handle(stream, state, &request.body),
+        ("POST", "/v1/completions") => super::completions::handle(stream, state, &request.body),
         ("POST", "/v1/messages") => match handle_anthropic_messages(
             stream,
             state,
@@ -470,7 +471,8 @@ fn handle_chat<S: Write>(
             message,
             finish_reason,
             completion.usage,
-        );
+        )
+        .with_logprobs(completion.logprobs);
         send_json(stream, 200, &response, headers)
     }
 }
@@ -608,11 +610,14 @@ fn write_flint_events<S: Write>(
     include_usage: bool,
     model: &str,
     events: Vec<FlintEvent>,
+    logprobs: &mut Vec<LogprobEntry>,
 ) -> ServeResult<()> {
     for event in events {
         let chunk = match event {
             FlintEvent::Reasoning(text) => ChatCompletionChunk::reasoning(model, text),
-            FlintEvent::Content(text) => ChatCompletionChunk::content(model, text),
+            FlintEvent::Content(text) => {
+                ChatCompletionChunk::content(model, text).with_logprobs(std::mem::take(logprobs))
+            }
             FlintEvent::ToolCall(call) => ChatCompletionChunk::tool_call(model, call),
         };
         write_sse_event(
@@ -649,6 +654,9 @@ struct OpenAiSse<'a, S> {
     id: String,
     /// Timestamp capturé une seule fois à l’ouverture du flux.
     created: u64,
+    /// Logprobs des tokens dont le texte n'est pas encore parti : portés
+    /// par le prochain chunk de contenu, le reste avant le chunk final.
+    logprobs: Vec<LogprobEntry>,
 }
 
 impl<'a, S: Write> OpenAiSse<'a, S> {
@@ -661,6 +669,7 @@ impl<'a, S: Write> OpenAiSse<'a, S> {
             include_usage,
             id: ChatCompletionChunk::stream_id(),
             created: created_now(),
+            logprobs: Vec::new(),
         }
     }
 
@@ -705,15 +714,21 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
                             self.include_usage,
                             &self.model,
                             parser.push(delta),
+                            &mut self.logprobs,
                         )?;
                     }
                     None => write_sse_event(
                         self.stream,
                         &ChatCompletionChunk::content(&self.model, delta.to_string())
+                            .with_logprobs(std::mem::take(&mut self.logprobs))
                             .with_identity(&self.id, self.created)
                             .with_usage_option(self.include_usage),
                     )?,
                 }
+            }
+            CompletionStreamEvent::Logprob(entry) => {
+                self.logprobs.push(entry.clone());
+                return Ok(());
             }
             CompletionStreamEvent::TerminalError(error) => {
                 write_sse_event(
@@ -743,8 +758,18 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
                 self.include_usage,
                 &completion.model,
                 parser.finish(),
+                &mut self.logprobs,
             )?;
             finish_reason = flint_finish_reason(finish_reason, parser.has_tool_calls());
+        }
+        if !self.logprobs.is_empty() {
+            write_sse_event(
+                self.stream,
+                &ChatCompletionChunk::content(&completion.model, String::new())
+                    .with_logprobs(std::mem::take(&mut self.logprobs))
+                    .with_identity(&self.id, self.created)
+                    .with_usage_option(self.include_usage),
+            )?;
         }
         write_sse_event(
             self.stream,
@@ -1273,8 +1298,23 @@ mod tests {
             ),
             (
                 "/v1/responses",
-                r#"{"model":"fixture","input":"x","include":[]}"#,
+                r#"{"model":"fixture","input":"x","include":["reasoning.encrypted_content"]}"#,
                 501,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"fixture","prompt":"x","max_tokens":16}"#,
+                501,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"fixture","prompt":"x","echo":true,"max_tokens":0,"logprobs":21}"#,
+                400,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"fixture","messages":[],"logprobs":true,"top_logprobs":21}"#,
+                400,
             ),
             ("/v1/responses", r#"{"model":"absent","input":"x"}"#, 404),
             ("/v1/responses", r#"{"model":"fixture","input":42}"#, 400),
@@ -2188,6 +2228,7 @@ mod tests {
             sink.event(CompletionStreamEvent::Delta(delta))
                 .expect("invariant: delta SSE");
             sink.finish(Ok(ServedCompletion {
+                logprobs: None,
                 model: "m".into(),
                 content: String::new(),
                 finish_reason: "stop",
@@ -2237,7 +2278,8 @@ mod tests {
             let start = super::super::streaming::StreamingCompletionStart { model:"m".into(), prompt_tokens:7, reused_prefix_tokens:0, prefill:Duration::ZERO };
             sink.event(CompletionStreamEvent::Start(&start)).expect("start");
             for ch in text.chars() { sink.event(CompletionStreamEvent::Delta(&ch.to_string())).expect("delta"); }
-            sink.finish(Ok(ServedCompletion { model:"m".into(), content:text.into(), finish_reason:"stop", matched_stop:None, usage:super::super::protocol::Usage::new(7,3), prompt_tokens:7, reused_prefix_tokens:0, timings:saragossa::GenerationTimings::default(), total:Duration::ZERO })).expect("finish");
+            sink.finish(Ok(ServedCompletion {
+ logprobs: None, model:"m".into(), content:text.into(), finish_reason:"stop", matched_stop:None, usage:super::super::protocol::Usage::new(7,3), prompt_tokens:7, reused_prefix_tokens:0, timings:saragossa::GenerationTimings::default(), total:Duration::ZERO })).expect("finish");
             let response = String::from_utf8(bytes).expect("utf8");
             let frames: Vec<serde_json::Value> = response.split_once("\r\n\r\n").expect("headers").1.split("\n\n").filter_map(|f| f.strip_prefix("data: ")).filter(|f| *f != "[DONE]").map(|f| serde_json::from_str(f).expect("frame")).collect();
             let content: String = frames.iter().filter_map(|f| f["choices"][0]["delta"]["content"].as_str()).collect();
@@ -2256,8 +2298,75 @@ mod tests {
     /// `stream_options.include_usage` : chunk d'usage entre le chunk de fin
     /// et `[DONE]` ; sans l'option, le flux reste inchangé.
     #[test]
+    fn openai_sse_attaches_logprobs_to_content_and_flushes_the_rest() {
+        let entry = |token: &str| LogprobEntry {
+            token: token.into(),
+            logprob: -0.5,
+            bytes: token.as_bytes().to_vec(),
+            top_logprobs: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        let mut sink = OpenAiSse::new(&mut bytes, None, false);
+        let start = super::super::streaming::StreamingCompletionStart {
+            model: "m".into(),
+            prompt_tokens: 1,
+            reused_prefix_tokens: 0,
+            prefill: Duration::ZERO,
+        };
+        sink.event(CompletionStreamEvent::Start(&start))
+            .expect("invariant: début");
+        let (first, held) = (entry("ok"), entry("<stop>"));
+        sink.event(CompletionStreamEvent::Logprob(&first))
+            .expect("invariant: logprob");
+        sink.event(CompletionStreamEvent::Delta("ok"))
+            .expect("invariant: delta");
+        sink.event(CompletionStreamEvent::Logprob(&held))
+            .expect("invariant: logprob retenu");
+        sink.finish(Ok(ServedCompletion {
+            logprobs: None,
+            model: "m".into(),
+            content: "ok".into(),
+            finish_reason: "stop",
+            matched_stop: None,
+            usage: super::super::protocol::Usage::new(1, 2),
+            prompt_tokens: 1,
+            reused_prefix_tokens: 0,
+            timings: saragossa::GenerationTimings::default(),
+            total: Duration::ZERO,
+        }))
+        .expect("invariant: fin");
+        let body = String::from_utf8(bytes).expect("invariant: UTF-8");
+        let chunks: Vec<serde_json::Value> = body
+            .split("\n\n")
+            .filter_map(|frame| frame.split("data: ").nth(1))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).expect("invariant: JSON"))
+            .collect();
+        let logprobs: Vec<_> = chunks
+            .iter()
+            .map(|chunk| chunk["choices"][0].get("logprobs").cloned())
+            .collect();
+        assert_eq!(logprobs.len(), 4, "{body}");
+        assert_eq!(logprobs[0], None, "rôle");
+        assert_eq!(
+            logprobs[1],
+            Some(serde_json::json!({"content":[{"token":"ok","logprob":-0.5,
+                "bytes":[111,107],"top_logprobs":[]}],"refusal":null}))
+        );
+        assert_eq!(chunks[2]["choices"][0]["delta"]["content"], "");
+        assert_eq!(
+            logprobs[2]
+                .as_ref()
+                .map(|l| l["content"][0]["token"].clone()),
+            Some(serde_json::json!("<stop>"))
+        );
+        assert_eq!(logprobs[3], None, "chunk final");
+    }
+
+    #[test]
     fn openai_sse_writes_usage_chunk_only_on_request() {
         let completion = || ServedCompletion {
+            logprobs: None,
             model: "m".to_string(),
             content: "ok".to_string(),
             finish_reason: "stop",
