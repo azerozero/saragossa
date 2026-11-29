@@ -29,6 +29,8 @@ use super::args::{ServeArgs, ServeModelConfig};
 ))]
 use super::audio::AudioState;
 use super::cache::{BlockAwarePrefixCache, BlockHash};
+#[cfg(feature = "decision")]
+use super::decision::DecisionState;
 #[cfg(feature = "embed")]
 use super::embeddings::EmbeddingsState;
 use super::error::{ServeError, ServeResult};
@@ -123,6 +125,8 @@ pub(super) struct ServeState {
     audio: AudioState,
     #[cfg(feature = "embed")]
     embeddings: EmbeddingsState,
+    #[cfg(feature = "decision")]
+    decision: DecisionState,
 }
 
 /// Graine `Send` d'un moteur secondaire, construite sur le thread principal.
@@ -186,6 +190,8 @@ impl ServeState {
             audio: AudioState::with_shared(args, &shared),
             #[cfg(feature = "embed")]
             embeddings: EmbeddingsState::new(args, shared.weights.clone()),
+            #[cfg(feature = "decision")]
+            decision: DecisionState::new(args, shared.weights.clone()),
             shared,
             args: Arc::clone(&launch),
         }
@@ -308,6 +314,13 @@ impl ServeState {
         &mut self.embeddings
     }
 
+    /// Renvoie l'état des endpoints `/v1/decide` et `/v1/systemone`.
+    #[cfg(feature = "decision")]
+    pub(super) fn decision_mut(&mut self) -> &mut DecisionState {
+        self.assert_engine_thread();
+        &mut self.decision
+    }
+
     /// Compte avec le template de génération sans ouvrir les poids ni le décodeur.
     pub(super) fn count_tokens(&self, request: &ChatCompletionRequest) -> ServeResult<usize> {
         let slot = self
@@ -402,6 +415,8 @@ impl ServeState {
         self.audio.invalidate();
         #[cfg(feature = "embed")]
         self.embeddings.invalidate();
+        #[cfg(feature = "decision")]
+        self.decision.invalidate();
     }
 
     /// Garde de l'invariant thread moteur (voir [`ServeState`]).
@@ -673,6 +688,10 @@ impl ServeState {
         #[cfg(feature = "embed")]
         {
             any |= self.embeddings.unload();
+        }
+        #[cfg(feature = "decision")]
+        {
+            any |= self.decision.unload();
         }
         // Les purgeables du process servent aussi les autres moteurs : seul le
         // moteur unique les vide à l'inactivité (la pression mémoire purge
