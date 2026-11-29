@@ -16,7 +16,7 @@ use super::{
     channel_slice, dispatch_1d, dispatch_2d, set_params, u32_of, weight_of, BufPool, CodecGpu,
     CodecGpuStream, GpuConv, GpuNlc,
 };
-use crate::metal_backend::post_dispatch_barrier;
+use crate::metal_backend::{checked_buffer, compile_library, pipeline, post_dispatch_barrier};
 use crate::tts::TtsDecoderConfig;
 use crate::{InferError, Result, Tensor};
 use metal::{
@@ -819,12 +819,8 @@ impl CodecGpu {
             let bytes = u64::try_from(capacity * row * std::mem::size_of::<f32>())
                 .map_err(|_| InferError::Metal("cache KV codec hors u64".to_string()))?;
             let fresh = GpuKv {
-                keys: self
-                    .device
-                    .new_buffer(bytes, MTLResourceOptions::StorageModeShared),
-                values: self
-                    .device
-                    .new_buffer(bytes, MTLResourceOptions::StorageModeShared),
+                keys: checked_buffer(&self.device, bytes, MTLResourceOptions::StorageModeShared)?,
+                values: checked_buffer(&self.device, bytes, MTLResourceOptions::StorageModeShared)?,
                 capacity,
                 len: past,
             };
@@ -982,20 +978,10 @@ fn dispatch_rows(encoder: &ComputeCommandEncoderRef, rows: usize) -> Result<()> 
 }
 
 fn compile_prefix(device: &Device) -> Result<Vec<ComputePipelineState>> {
-    let options = crate::metal_backend::compile_options(false);
-    let library = device
-        .new_library_with_source(PREFIX_KERNELS, &options)
-        .map_err(|error| InferError::Metal(format!("compilation préfixe codec: {error}")))?;
+    let library = compile_library(device, PREFIX_KERNELS, false, "préfixe codec")?;
     PIPELINES
         .iter()
-        .map(|name| {
-            let function = library
-                .get_function(name, None)
-                .map_err(|error| InferError::Metal(format!("fonction codec {name}: {error}")))?;
-            device
-                .new_compute_pipeline_state_with_function(&function)
-                .map_err(|error| InferError::Metal(format!("pipeline codec {name}: {error}")))
-        })
+        .map(|name| pipeline(&library, device, name))
         .collect()
 }
 

@@ -106,7 +106,8 @@ fn start_with(
         });
         let reader = server.try_clone().expect("invariant: clone");
         let mut writer = server;
-        let run = |token: TurnToken, work: Work| accept && jobs.send((token, work)).is_ok();
+        let run =
+            |token: TurnToken, _lane: Lane, work: Work| accept && jobs.send((token, work)).is_ok();
         let _ = serve_session(reader, &mut writer, Some("m".to_string()), &run);
         let _ = writer.shutdown(std::net::Shutdown::Both);
         drop(jobs);

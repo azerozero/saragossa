@@ -141,6 +141,118 @@ pub fn wav_to_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
     downsample(&mono, rate, WHISPER_SAMPLE_RATE)
 }
 
+/// Formats d'entrée décodés par [`audio_to_mono_16k`], pour les messages d'erreur.
+pub const SUPPORTED_AUDIO_INPUTS: &str =
+    "WAV, MP3, M4A/MP4 (AAC-LC), OGG (Vorbis, Opus), WebM/MKV (Opus, Vorbis), FLAC";
+
+/// Décode un fichier audio (WAV ou, avec la feature `stt`, un format
+/// compressé) en mono f32 @ 16 kHz. Le WAV garde son décodeur strict.
+pub fn audio_to_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.starts_with(b"RIFF") {
+        return wav_to_mono_16k(bytes);
+    }
+    #[cfg(feature = "stt")]
+    {
+        let (mono, rate) = compressed::decode_to_mono(bytes)?;
+        downsample(&mono, rate, WHISPER_SAMPLE_RATE)
+    }
+    #[cfg(not(feature = "stt"))]
+    Err(AudioParseError(
+        "format audio non pris en charge: WAV seul (formats compressés avec la feature stt)".into(),
+    ))
+}
+
+/// Formats compressés via Symphonia (pur Rust) et `symphonia-opus`.
+#[cfg(feature = "stt")]
+mod compressed {
+    use std::io::Cursor;
+    use std::sync::OnceLock;
+
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::codecs::registry::CodecRegistry;
+    use symphonia::core::common::Tier;
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+
+    use super::{validate_wav_limits, AudioParseError, Result, SUPPORTED_AUDIO_INPUTS};
+
+    fn codecs() -> &'static CodecRegistry {
+        static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+        CODECS.get_or_init(|| {
+            let mut registry = CodecRegistry::new();
+            symphonia::default::register_enabled_codecs(&mut registry);
+            // NOTE: en repli, un décodeur Opus de Symphonia passerait devant.
+            registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+            registry
+        })
+    }
+
+    fn unsupported(cause: impl std::fmt::Display) -> AudioParseError {
+        AudioParseError(format!(
+            "format audio non pris en charge ({cause}); formats acceptés: {SUPPORTED_AUDIO_INPUTS}"
+        ))
+    }
+
+    /// Décode la première piste audio en mono f32 à sa fréquence d'origine.
+    pub(super) fn decode_to_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
+        let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut format = symphonia::default::get_probe()
+            .probe(
+                &Hint::new(),
+                source,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(unsupported)?;
+        let (track_id, params) = format
+            .first_track_known_codec(TrackType::Audio)
+            .and_then(|track| Some((track.id, track.codec_params.as_ref()?.audio()?.clone())))
+            .ok_or_else(|| unsupported("aucune piste audio"))?;
+        let mut decoder = codecs()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .map_err(unsupported)?;
+        let invalid = |e: Error| AudioParseError(format!("audio invalide: {e}"));
+        let mut rate = params.sample_rate.unwrap_or(0);
+        let mut mono = Vec::new();
+        let mut frame: Vec<f32> = Vec::new();
+        loop {
+            let packet = match format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                // Fin de flux tronquée : on garde ce qui est décodé.
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(invalid(e)),
+            };
+            if packet.track_id != track_id {
+                continue;
+            }
+            let buffer = match decoder.decode(&packet) {
+                Ok(buffer) => buffer,
+                // Un paquet corrompu est sauté, comme le ferait un lecteur.
+                Err(Error::DecodeError(_)) => continue,
+                Err(e) => return Err(invalid(e)),
+            };
+            rate = buffer.spec().rate();
+            let channels = buffer.spec().channels().count().max(1);
+            buffer.copy_to_vec_interleaved(&mut frame);
+            mono.extend(
+                frame
+                    .chunks(channels)
+                    .map(|samples| samples.iter().sum::<f32>() / channels as f32),
+            );
+            validate_wav_limits(rate, 1, mono.len() as u64)?;
+        }
+        if mono.is_empty() {
+            return Err(AudioParseError("audio sans échantillon décodé".into()));
+        }
+        validate_wav_limits(rate, 1, mono.len() as u64)?;
+        Ok((mono, rate))
+    }
+}
+
 /// Décode et valide un WAV en échantillons mono f32, à sa fréquence d'origine.
 pub fn wav_to_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     wav_to_mono_validated(bytes, |_, _| Ok(()))

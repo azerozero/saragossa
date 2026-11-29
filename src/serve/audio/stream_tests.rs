@@ -168,13 +168,19 @@ fn speech_stream_is_flushed_during_synthesis_and_matches_batch_wav() -> ServeRes
                 &mut writer,
                 br#"{"input":" Bonjour. ","stream":true}"#,
                 Some("12"),
-                |stream, text, max_frames, streaming, voice, seed| {
+                |stream, text, max_frames, format, voice, seed| {
                     assert_eq!(voice, None);
                     assert_eq!(seed, None);
                     assert_eq!(text, "Bonjour.");
                     assert_eq!(max_frames, 12);
-                    assert!(streaming);
-                    send_speech_stream(stream, 24_000, None, |on_audio| {
+                    assert_eq!(
+                        format,
+                        SpeechFormat {
+                            container: AudioContainer::Pcm,
+                            stream: true
+                        }
+                    );
+                    send_speech_stream(stream, AudioContainer::Pcm, 24_000, None, |on_audio| {
                         assert_eq!(flushes.get(), 1);
                         on_audio(&[])?;
                         for (index, chunk) in samples.chunks(2).enumerate() {
@@ -233,7 +239,7 @@ fn speech_stream_is_flushed_during_synthesis_and_matches_batch_wav() -> ServeRes
 #[test]
 fn disconnect_and_timeout_stop_synthesis_without_second_response() -> ServeResult<()> {
     let mut reference = Vec::new();
-    send_speech_stream(&mut reference, 24_000, None, |_| {
+    send_speech_stream(&mut reference, AudioContainer::Pcm, 24_000, None, |_| {
         Ok(output(Vec::new(), false))
     })?;
     let header_len = find_sub(&reference, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
@@ -253,14 +259,15 @@ fn disconnect_and_timeout_stop_synthesis_without_second_response() -> ServeResul
         };
         let mut callbacks = 0;
         let mut finished = false;
-        let result = send_speech_stream(&mut writer, 24_000, None, |on_audio| {
-            for _ in 0..2 {
-                callbacks += 1;
-                on_audio(&[0.25, -0.25])?;
-            }
-            finished = true;
-            Ok(output(Vec::new(), false))
-        });
+        let result =
+            send_speech_stream(&mut writer, AudioContainer::Pcm, 24_000, None, |on_audio| {
+                for _ in 0..2 {
+                    callbacks += 1;
+                    on_audio(&[0.25, -0.25])?;
+                }
+                finished = true;
+                Ok(output(Vec::new(), false))
+            });
         // Même le gestionnaire externe ne doit pas ajouter de JSON au PCM.
         super::super::http::reply_on_error(&mut writer, result)?;
         assert_eq!(callbacks, expected_callbacks);
@@ -281,7 +288,7 @@ fn disconnect_and_timeout_stop_synthesis_without_second_response() -> ServeResul
 #[test]
 fn inference_failure_leaves_an_incomplete_chunked_body() -> ServeResult<()> {
     let mut bytes = Vec::new();
-    let result = send_speech_stream(&mut bytes, 24_000, None, |on_audio| {
+    let result = send_speech_stream(&mut bytes, AudioContainer::Pcm, 24_000, None, |on_audio| {
         on_audio(&[0.25])?;
         Err(ServeError::args("codec factice interrompu"))
     });
@@ -310,7 +317,7 @@ fn closed_socket_does_not_start_synthesis() -> ServeResult<()> {
     let (mut server, client) =
         std::os::unix::net::UnixStream::pair().map_err(|e| ServeError::io("socket de test", e))?;
     drop(client);
-    send_speech_stream(&mut server, 24_000, None, |_| {
+    send_speech_stream(&mut server, AudioContainer::Pcm, 24_000, None, |_| {
         unreachable!("invariant: socket fermée détectée avant synthèse")
     })
 }
@@ -328,11 +335,13 @@ fn stop_reason_is_exposed_in_wav_headers_and_stream_trailers() -> ServeResult<()
             out
         };
         let mut wav = Vec::new();
-        send_speech(&mut wav, &make_output(), None)?;
+        send_speech(&mut wav, AudioContainer::Wav, &make_output(), None)?;
         let header = format!("X-Saragossa-TTS-Stop-Reason: {}\r\n", reason.as_str());
         assert!(String::from_utf8_lossy(&wav).contains(&header));
         let mut pcm = Vec::new();
-        send_speech_stream(&mut pcm, 24_000, None, |_| Ok(make_output()))?;
+        send_speech_stream(&mut pcm, AudioContainer::Pcm, 24_000, None, |_| {
+            Ok(make_output())
+        })?;
         assert!(String::from_utf8_lossy(&pcm).ends_with(&format!("{header}\r\n")));
     }
     Ok(())
@@ -350,9 +359,14 @@ fn fallback_header_survives_wav_and_pcm_and_escapes_controls() -> ServeResult<()
         ),
     ] {
         let mut wav = Vec::new();
-        send_speech(&mut wav, &output(vec![0.0], false), requested)?;
+        send_speech(
+            &mut wav,
+            AudioContainer::Wav,
+            &output(vec![0.0], false),
+            requested,
+        )?;
         let mut pcm = Vec::new();
-        send_speech_stream(&mut pcm, 24_000, requested, |_| {
+        send_speech_stream(&mut pcm, AudioContainer::Pcm, 24_000, requested, |_| {
             Ok(output(Vec::new(), false))
         })?;
         for response in [wav, pcm] {
@@ -369,4 +383,104 @@ fn fallback_header_survives_wav_and_pcm_and_escapes_controls() -> ServeResult<()
         }
     }
     Ok(())
+}
+
+#[test]
+fn response_format_and_stream_format_follow_openai_names() {
+    for (body, expected) in [
+        (json!({"input": "a"}), Some((AudioContainer::Wav, false))),
+        (
+            json!({"input": "a", "stream": true}),
+            Some((AudioContainer::Pcm, true)),
+        ),
+        (
+            json!({"input": "a", "response_format": "PCM"}),
+            Some((AudioContainer::Pcm, false)),
+        ),
+        (
+            json!({"input": "a", "response_format": "wav", "stream": true}),
+            Some((AudioContainer::Wav, true)),
+        ),
+        (
+            json!({"input": "a", "stream_format": "audio"}),
+            Some((AudioContainer::Wav, false)),
+        ),
+        (json!({"input": "a", "response_format": "mp3"}), None),
+        (json!({"input": "a", "response_format": "opus"}), None),
+        (json!({"input": "a", "response_format": "flac"}), None),
+        (json!({"input": "a", "response_format": "ogg"}), None),
+        (json!({"input": "a", "stream_format": "sse"}), None),
+    ] {
+        let mut bytes = Vec::new();
+        let mut seen = None;
+        let result = handle_speech_with(
+            &mut bytes,
+            body.to_string().as_bytes(),
+            None,
+            |_, _, _, format, _, _| {
+                seen = Some((format.container, format.stream));
+                Ok(())
+            },
+        );
+        match expected {
+            Some(expected) => assert_eq!(seen, Some(expected), "{body}"),
+            None => {
+                let error = result.expect_err("invariant: format refusé avant synthèse");
+                assert_eq!(super::super::http::error_status(&error), 400, "{body}");
+                assert!(seen.is_none() && bytes.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn pcm_response_is_raw_s16le_with_its_sample_rate() -> ServeResult<()> {
+    let mut bytes = Vec::new();
+    send_speech(
+        &mut bytes,
+        AudioContainer::Pcm,
+        &output(vec![0.25, -0.25], false),
+        None,
+    )?;
+    let split = find_sub(&bytes, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+    let headers = String::from_utf8_lossy(&bytes[..split]);
+    assert!(headers.contains("Content-Type: audio/pcm\r\n"));
+    assert!(headers.contains("Content-Length: 4\r\n"));
+    assert!(headers.contains("X-Saragossa-Audio-Sample-Rate: 24000\r\n"));
+    assert_eq!(&bytes[split..], b"\xff\x1f\x01\xe0");
+    Ok(())
+}
+
+#[test]
+fn wav_stream_starts_with_an_open_ended_wav_header() -> ServeResult<()> {
+    let mut bytes = Vec::new();
+    send_speech_stream(&mut bytes, AudioContainer::Wav, 24_000, None, |on_audio| {
+        on_audio(&[0.25])?;
+        Ok(output(Vec::new(), false))
+    })?;
+    let split = find_sub(&bytes, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+    assert!(String::from_utf8_lossy(&bytes[..split]).contains("Content-Type: audio/wav\r\n"));
+    let body = &bytes[split..];
+    assert!(body.starts_with(b"2c\r\n"));
+    let header = &body[4..48];
+    // Même en-tête que le WAV complet, tailles RIFF et data mises à « inconnue ».
+    let mut complete = mono_f32_to_wav(&[], 24_000)?;
+    complete[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    complete[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(header, &complete[..]);
+    assert!(body[48..].starts_with(b"\r\n2\r\n\xff\x1f\r\n0\r\n"));
+    Ok(())
+}
+
+#[test]
+fn unknown_voice_lists_model_voices_but_openai_names_fall_back() {
+    assert!(is_openai_voice("alloy") && is_openai_voice("Nova"));
+    assert!(!is_openai_voice("serena"));
+    let voices = ["vivian".to_string(), "serena".to_string()];
+    let error = unknown_voice("bob", voices.iter());
+    assert_eq!(super::super::http::error_status(&error), 400);
+    assert!(error.to_string().contains("\"bob\""));
+    assert!(error
+        .to_string()
+        .contains("voix disponibles: serena, vivian"));
 }

@@ -8,11 +8,12 @@
 //! le seul écrivain de la socket (boucle de session). Un lecteur (second
 //! descripteur de la socket) décode les trames, lit les événements, tient le
 //! tampon d'entrée et la VAD, et pousse ses messages dans le canal de la
-//! session. Les inférences passent par la file du moteur en jobs internes :
-//! transcription à la fin d'un tour, LLM en flux, puis une clause à la fois en
-//! TTS, dans l'ordre. Avec `--engines N > 1`, la synthèse de la clause k
-//! recouvre la suite du LLM ; avec un moteur, le LLM finit avant la première
-//! clause, comme une chaîne HTTP sur le même serveur.
+//! session. Les inférences sont des jobs internes, chacun sur sa voie : la
+//! transcription d'un tour sur la voie STT, le LLM en flux sur le moteur
+//! principal, puis une clause à la fois, dans l'ordre, sur la voie TTS. La
+//! synthèse de la clause k recouvre donc la suite du LLM. Sous
+//! `SARAGOSSA_SERVE_AUDIO_LANES=0`, tout passe par le moteur principal : le LLM
+//! finit avant la première clause, sauf avec `--engines N > 1`.
 //!
 //! Interruption : un `speech_started` pendant une réponse (si
 //! `interrupt_response`) ou `response.cancel` périment le tour ; le decode ou
@@ -43,7 +44,7 @@ use self::clauses::Clauses;
 use self::events::{ClientEvent, SessionConfig, OUTPUT_RATE};
 use self::vad::{InputBuffer, VadEvent};
 use super::cancel::{TurnToken, Turns};
-use super::dispatch::{EngineWork, ServeStream};
+use super::dispatch::{EngineWork, Lane, ServeStream};
 use super::enhance::pcm::loopback_origin;
 use super::enhance::ws::{handshake, read_frame_max, valid_close, write_frame};
 use super::error::{ServeError, ServeResult};
@@ -118,14 +119,14 @@ impl Engine for ServeState {
 
 type Work = Box<dyn FnOnce(&mut dyn Engine) + Send>;
 /// Met un job en file moteur ; `false` si la file est pleine.
-type Run<'a> = &'a dyn Fn(TurnToken, Work) -> bool;
+type Run<'a> = &'a dyn Fn(TurnToken, Lane, Work) -> bool;
 
 /// Sert une connexion `GET /v1/realtime` déjà authentifiée.
 pub(super) fn handle<S: ServeStream>(
     mut socket: S,
     request: &mut HttpRequest,
     models: &[String],
-    submit: &dyn Fn(TurnToken, EngineWork) -> bool,
+    submit: &dyn Fn(TurnToken, Lane, EngineWork) -> bool,
 ) -> ServeResult<()> {
     // Une page tierce ne doit pas piloter le micro et le LLM locaux.
     if request
@@ -157,9 +158,10 @@ pub(super) fn handle<S: ServeStream>(
         .and_then(|()| socket.flush())
         .map_err(|e| ServeError::io("handshake WS realtime", e))?;
     let reader = Cursor::new(request.take_prefix()).chain(reader);
-    let run = |token: TurnToken, work: Work| {
+    let run = |token: TurnToken, lane: Lane, work: Work| {
         submit(
             token,
+            lane,
             Box::new(move |state: &mut ServeState| work(state as &mut dyn Engine)) as EngineWork,
         )
     };
@@ -892,7 +894,7 @@ impl<W: Write> Session<'_, W> {
                 result,
             });
         });
-        if !(self.run)(self.turns.session_token(), work) {
+        if !(self.run)(self.turns.session_token(), Lane::Stt, work) {
             return self.error("queue_full", "file d'inférence pleine, tour ignoré");
         }
         self.transcribing += 1;
@@ -974,7 +976,7 @@ impl<W: Write> Session<'_, W> {
                 result: result.map_err(|e| e.to_string()),
             });
         });
-        if !(self.run)(token, work) {
+        if !(self.run)(token, Lane::Main, work) {
             return self.queue_full();
         }
         Ok(())
@@ -1043,7 +1045,7 @@ impl<W: Write> Session<'_, W> {
                 result: result.map_err(|e| e.to_string()),
             });
         });
-        (self.run)(token, work)
+        (self.run)(token, Lane::Tts, work)
     }
 
     fn queue_full(&mut self) -> ServeResult<()> {

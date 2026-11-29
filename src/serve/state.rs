@@ -105,6 +105,8 @@ pub(super) struct ServeState {
     args: Arc<ServeArgs>,
     /// Dernier rechargement SIGHUP appliqué (moteurs secondaires).
     models_generation: u64,
+    /// Voie audio dédiée : ne purge pas à l'inactivité les caches LLM du process.
+    lane: bool,
     models: Vec<ModelSlot>,
     backend: RuntimeKind,
     max_tokens_cap: usize,
@@ -126,6 +128,7 @@ pub(super) struct EngineSeed {
     args: Arc<ServeArgs>,
     shared: EngineShared,
     engine: usize,
+    lane: bool,
 }
 
 impl EngineSeed {
@@ -138,7 +141,9 @@ impl EngineSeed {
         );
         #[cfg(not(gpu_metal))]
         let _ = self.engine;
-        ServeState::for_engine(self.args, self.shared)
+        let mut state = ServeState::for_engine(self.args, self.shared);
+        state.lane = self.lane;
+        state
     }
 }
 
@@ -160,6 +165,7 @@ impl ServeState {
         Self {
             engine_thread: thread::current().id(),
             models_generation: 0,
+            lane: false,
             models: args
                 .models
                 .iter()
@@ -194,7 +200,63 @@ impl ServeState {
             args: Arc::clone(&self.args),
             shared: self.shared.clone(),
             engine,
+            lane: false,
         }
+    }
+
+    /// Graine d'une voie audio dédiée, sur le scratch Metal `engine`.
+    pub(super) fn lane_seed(&self, engine: usize) -> EngineSeed {
+        EngineSeed {
+            lane: true,
+            ..self.engine_seed(engine)
+        }
+    }
+
+    /// Voies audio à ouvrir : (STT ou diarisation, TTS) configurés ; le
+    /// parsing refuse déjà une modalité absente de la compilation. `enabled`
+    /// à faux (`SARAGOSSA_SERVE_AUDIO_LANES=0`) n'en ouvre aucune.
+    pub(super) fn audio_lanes_with(&self, enabled: bool) -> (bool, bool) {
+        let args = &*self.args;
+        (
+            enabled && (args.stt_model.is_some() || args.diar_model.is_some()),
+            enabled && args.tts_model.is_some(),
+        )
+    }
+
+    /// Compte le job courant d'une voie audio (`None` hors voie).
+    pub(super) fn lane_busy(&self) -> Option<super::shared::LaneBusy> {
+        self.lane
+            .then(|| super::shared::LaneBusy::enter(&self.shared.lanes_busy))
+    }
+
+    /// Sert, entre deux jobs, les évictions demandées par une voie audio
+    /// refusée par la garde mémoire : le LLM le moins récent est déchargé.
+    pub(super) fn serve_evictions(&mut self) {
+        // Une voie n'a pas de LLM : acquitter à sa place tromperait la demande.
+        if self.lane {
+            return;
+        }
+        let evictions = Arc::clone(&self.shared.weights.evictions);
+        let Some(upto) = evictions.pending() else {
+            return;
+        };
+        if let Some(id) = self.evict_lru_model(None) {
+            eprintln!("saragossa serve evicted model={id} reason=voie-audio");
+        }
+        evictions.acknowledge(upto);
+    }
+
+    /// Le thread courant (moteur principal) sert les évictions des voies.
+    pub(super) fn serve_evictions_here(&self) {
+        self.shared.weights.evictions.serve_from_current_thread();
+    }
+
+    /// Aucune voie audio n'a de job en cours.
+    pub(super) fn lanes_idle(&self) -> bool {
+        self.shared
+            .lanes_busy
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
     }
 
     /// Ordre des morceaux STT streamés, commun aux moteurs.
@@ -613,14 +675,19 @@ impl ServeState {
         // Les purgeables du process servent aussi les autres moteurs : seul le
         // moteur unique les vide à l'inactivité (la pression mémoire purge
         // toujours).
-        if !any || self.engines() > 1 {
+        if !any || self.engines() > 1 || self.lane {
             return;
         }
-        while process_purge_registry()
-            .lock()
-            .ok()
-            .and_then(|mut registry| registry.purge_one(&mut (), PurgePressure::Warn))
-            .is_some()
+        // Les purgeables (caches de préfixe des décodeurs, talker TTS compris)
+        // servent aussi les voies audio : la purge d'inactivité s'arrête dès
+        // qu'une voie travaille. ponytail: un job de voie qui démarre pendant
+        // un `purge_one` voit au plus une entrée purgée (sous verrou du cache).
+        while self.lanes_idle()
+            && process_purge_registry()
+                .lock()
+                .ok()
+                .and_then(|mut registry| registry.purge_one(&mut (), PurgePressure::Warn))
+                .is_some()
         {}
         let freed = before
             .zip(process_footprint_bytes())

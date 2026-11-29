@@ -27,7 +27,7 @@ use saragossa::WhisperStream;
 use serde::Serialize;
 use serde_json::json;
 
-use super::audio::{parse_multipart, send_text, wav_to_mono_16k, AudioState};
+use super::audio::{audio_to_mono_16k, parse_multipart, send_text, AudioState};
 use super::error::{ServeError, ServeResult};
 use super::http::{send_json, write_headers};
 use super::protocol::sse_event;
@@ -162,7 +162,7 @@ pub(super) fn handle_transcription<S: Write>(
             message: "incompatible avec response_format=verbose_json",
         });
     }
-    let samples = wav_to_mono_16k(&file.data)?;
+    let samples = audio_to_mono_16k(&file.data)?;
     if streaming {
         return send_transcription_sse(stream, audio, &samples, &language);
     }
