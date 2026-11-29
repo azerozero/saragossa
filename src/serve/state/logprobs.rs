@@ -243,12 +243,15 @@ mod tests {
             }))
             .expect("requête");
             let ids = loaded.prepare(&request, 48).expect("prompt").tokens;
-            let state = decoder
-                .prefill_prompt_state_uncached(&ids)
-                .expect("prefill");
+            // Un prefill par chemin : un clone partage les états Metal mutés en place.
+            let prefill = || {
+                decoder
+                    .prefill_prompt_state_uncached(&ids)
+                    .expect("prefill")
+            };
             let ar = decoder
                 .generate_greedy_timed_from_prompt_state_with_options(
-                    state.clone(),
+                    prefill(),
                     Duration::ZERO,
                     48,
                     &options,
@@ -257,7 +260,7 @@ mod tests {
                 .tokens;
             let (output, entries) = decoder
                 .generate_with_logprobs_from_prompt_state(
-                    state,
+                    prefill(),
                     Duration::ZERO,
                     48,
                     &options,
@@ -265,6 +268,15 @@ mod tests {
                     |_| true,
                 )
                 .expect("logprobs");
+            let text = |tokens: &[usize]| {
+                let ids: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
+                loaded.llm.assets.decode_tokens(&ids, false).expect("texte")
+            };
+            eprintln!(
+                "AR : {:?}\nlogprobs : {:?}",
+                text(&ar),
+                text(&output.tokens)
+            );
             assert_eq!(output.tokens, ar, "logprobs contre AR");
             if loaded.llm.mtp_active {
                 let mtp = decoder
@@ -312,14 +324,16 @@ mod tests {
             values[values.len() / 2]
         };
         let (mut plain, mut with) = (Vec::new(), Vec::new());
-        for _ in 0..3 {
-            let state = decoder
+        let prefill = || {
+            decoder
                 .prefill_prompt_state_uncached(&ids)
-                .expect("prefill");
+                .expect("prefill")
+        };
+        for _ in 0..3 {
             plain.push(rate(
                 &decoder
                     .generate_greedy_timed_from_prompt_state_with_options(
-                        state.clone(),
+                        prefill(),
                         Duration::ZERO,
                         128,
                         &free,
@@ -329,7 +343,7 @@ mod tests {
             for top in [0, 20] {
                 let (output, _) = decoder
                     .generate_with_logprobs_from_prompt_state(
-                        state.clone(),
+                        prefill(),
                         Duration::ZERO,
                         128,
                         &free,
