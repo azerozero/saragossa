@@ -148,6 +148,10 @@ SAR_ENV = {"SARAGOSSA_SERVE_PREFIX_CACHE": "0", "SARAGOSSA_RUST_PREFIX_CACHE": "
            "SARAGOSSA_API_KEY": "bench"}
 
 
+# Profondeurs MTP 3 et 4 (vérifieur général) : seulement via --configs.
+OPT_IN_CONFIGS = {"sar-mtp3", "sar-mtp4"}
+
+
 def configs(model, w, eng, port=PORT):
     """Configurations d'un modèle : id -> spec, ou {"unsupported": raison}."""
     out = {}
@@ -795,6 +799,9 @@ def main_run(args):
         cfgs = {m: configs(m, inv[m], eng) for m in models}
         if args.configs:     # l'ordre de --configs fixe celui du round-robin
             cfgs = {m: {c: v[c] for c in args.configs if c in v} for m, v in cfgs.items()}
+        else:
+            cfgs = {m: {c: x for c, x in v.items() if c not in OPT_IN_CONFIGS}
+                    for m, v in cfgs.items()}
         if args.interleave and not args.saragossa_bin:
             raise SystemExit("--interleave exige --saragossa-bin (binaire compilé avant la campagne)")
         problems = []

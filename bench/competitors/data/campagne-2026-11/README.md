@@ -77,6 +77,10 @@ prompt depends on the commit of the sources.
 - `20-dfl/freeze.json` reports battery power, while the 9 `entry_start` events
   of the journal record `on_ac: true`. The freeze was probably written by an
   earlier launch; that launch is not in the published archives.
+- `28-27b4`: launched on Nov 28 at 18:56, the campaign was stopped after the
+  warmup of its first entry (load gate kept closed by other jobs) and resumed
+  from the same folder on Nov 29 at 06:26; no measurement was lost (25
+  `entry_start` for 24 `entry_done`, log `sar-mtp_r0-a1.log`).
 - `28-27b4`: configurations run in an interleaved ABBA order (the order of the
   eight configurations is reversed at each repetition). After a purge of `/tmp`,
   the competing engines were rebuilt identically: the sha256 values of llama.cpp,
