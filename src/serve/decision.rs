@@ -80,8 +80,11 @@ pub(super) fn handle_decide<S: Write>(
     state: &mut DecisionState,
     body: &[u8],
 ) -> ServeResult<()> {
-    let request: serde_json::Value =
+    let mut request: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| ServeError::json("désérialisation decide", e))?;
+    // `model` (convention des endpoints du serveur) n'entre pas dans le prompt ;
+    // il est renvoyé tel quel.
+    let name = request.as_object_mut().and_then(|o| o.remove("model"));
     if state.decide.is_none() {
         let metal = state.metal;
         state.decide = Some(load(
@@ -96,9 +99,12 @@ pub(super) fn handle_decide<S: Write>(
         .decide
         .as_ref()
         .ok_or_else(|| ServeError::args("modèle decide absent après chargement"))?;
-    let response = model
+    let mut response = model
         .decide(&request)
         .map_err(|e| ServeError::Http(format!("decide: {e}")))?;
+    if let Some(name) = name {
+        response["model"] = name;
+    }
     send_json(stream, 200, &response, Vec::new())
 }
 
