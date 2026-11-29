@@ -6353,21 +6353,26 @@ impl CausalDecoder {
     /// prolongé ne recompte pas le préfixe déjà dans l'empreinte.
     fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
-            let layers = self
-                .plan
-                .layers
-                .iter()
-                .filter_map(|layer| match &layer.mixer {
-                    super::layer_plan::MixerPlan::Full(full) => {
-                        full.kv_dim.map(|kv_dim| (kv_dim, full.sliding_window))
-                    }
-                    super::layer_plan::MixerPlan::Linear => None,
-                });
             guard
-                .check_allocation(crate::memory_guard::prompt_kv_bytes(tokens, layers, 2))
+                .check_allocation(self.cold_prefill_kv_bytes(tokens))
                 .map_err(InferError::MemoryGuard)?;
         }
         Ok(())
+    }
+
+    /// K/V (borne basse bf16) d'un prefill à froid de `tokens` tokens.
+    pub(in crate::decoder) fn cold_prefill_kv_bytes(&self, tokens: usize) -> u64 {
+        let layers = self
+            .plan
+            .layers
+            .iter()
+            .filter_map(|layer| match &layer.mixer {
+                super::layer_plan::MixerPlan::Full(full) => {
+                    full.kv_dim.map(|kv_dim| (kv_dim, full.sliding_window))
+                }
+                super::layer_plan::MixerPlan::Linear => None,
+            });
+        crate::memory_guard::prompt_kv_bytes(tokens, layers, 2)
     }
 
     /// Plafond de prompt flint, `None` hors flint ou sans prefill résident.

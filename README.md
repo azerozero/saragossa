@@ -418,6 +418,10 @@ the requested sampling distribution.
   single-token text. Tokenization matches `saragossa kl-eval` (special tokens,
   BOS included); `text_offset` counts characters of `text`, special tokens do
   not advance it. Generation through this endpoint returns HTTP 501.
+  Scoring runs the unchunked per-op prefill, whose attention is quadratic:
+  texts longer than 8192 tokens (or the model context) return HTTP 400, and
+  the memory guard refuses a score whose K/V, attention scores and states do
+  not fit with HTTP 503, before any allocation.
 
 ```json
 {"choices":[{"index":0,"message":{"role":"assistant","content":"Bonjour"},

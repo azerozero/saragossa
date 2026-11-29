@@ -6,6 +6,9 @@ use saragossa::TokenLogprob;
 use super::super::protocol::{LogprobEntry, TopLogprob};
 use super::{LoadedModel, ServeError, ServeResult, ServeState};
 
+/// Borne haute généreuse d'octets par token pour le refus avant tokenisation.
+const MAX_BYTES_PER_TOKEN: usize = 32;
+
 /// Texte noté par `/v1/completions` : tokens et leurs log-probabilités.
 pub(in crate::serve) struct ScoredPrompt {
     /// Tokens du texte, BOS compris quand le tokenizer en ajoute un.
@@ -50,6 +53,17 @@ impl LoadedModel {
     /// Tokenise comme `kl-eval` (tokens spéciaux du tokenizer compris) puis
     /// note chaque token par teacher forcing.
     pub(super) fn score(&self, prompt: &str, top_n: usize) -> ServeResult<ScoredPrompt> {
+        let cap = self.llm.decoder.score_max_tokens();
+        let too_long = |tokens: String| {
+            ServeError::Http(format!(
+                "prompt: {tokens} tokens, plafond du score {cap} tokens"
+            ))
+        };
+        // Refus avant tokenisation : aucun token ne dépasse en moyenne
+        // MAX_BYTES_PER_TOKEN octets, un corps de 16 Mio ne coûte rien.
+        if prompt.len() > cap.saturating_mul(MAX_BYTES_PER_TOKEN) {
+            return Err(too_long(format!("plus de {cap}")));
+        }
         let ids: Vec<usize> = self
             .llm
             .assets
@@ -57,6 +71,9 @@ impl LoadedModel {
             .into_iter()
             .map(|id| id as usize)
             .collect();
+        if ids.len() > cap {
+            return Err(too_long(ids.len().to_string()));
+        }
         if ids.is_empty() {
             return Err(ServeError::InvalidParameter {
                 param: "prompt",
@@ -187,6 +204,20 @@ mod tests {
             .complete(none, 4, None, &MemoryGuard::serve())
             .expect("complétion");
         assert!(completion.logprobs.is_none());
+    }
+
+    #[test]
+    fn score_refuses_too_long_prompts_with_a_400() {
+        let loaded = super::super::json_tests::tiny_loaded_model();
+        let cap = loaded.llm.decoder.score_max_tokens();
+        for prompt in [
+            "{} ".repeat(cap + 1),
+            "x".repeat(cap * MAX_BYTES_PER_TOKEN + 1),
+        ] {
+            let error = loaded.score(&prompt, 0).err().expect("refus");
+            assert!(matches!(error, ServeError::Http(_)), "{error}");
+            assert!(error.to_string().contains("plafond du score"), "{error}");
+        }
     }
 
     #[test]

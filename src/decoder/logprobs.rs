@@ -12,6 +12,11 @@ use super::*;
 /// le pic mémoire à `ROWS × vocab × 4` octets au lieu de `seq × vocab × 4`.
 const SCORE_ROWS: usize = 64;
 
+/// Plafond de tokens d'un texte noté. Le score passe par le prefill per-op
+/// non découpé, dont l'attention matérialise des scores `têtes × seq²` :
+/// au-delà, le coût mémoire croît quadratiquement sans garde utile.
+pub const SCORE_MAX_TOKENS: usize = 8192;
+
 /// Log-probabilité d'un token et alternatives les plus probables.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TokenLogprob {
@@ -142,6 +147,13 @@ impl CausalDecoder {
         if prompt.len() < 2 {
             return Ok(Vec::new());
         }
+        let cap = self.score_max_tokens();
+        if prompt.len() > cap {
+            return Err(InferError::Config(format!(
+                "score: {} tokens au-delà du plafond de {cap}",
+                prompt.len()
+            )));
+        }
         if !self.can_prefill_batched() {
             return Err(InferError::Config(
                 "score: prefill batché indisponible pour ce modèle".into(),
@@ -153,6 +165,8 @@ impl CausalDecoder {
                 "score: prefill en morceaux, désactiver SARAGOSSA_RUST_PREFILL_CHUNK".into(),
             ));
         }
+        self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        self.ensure_score_fits(prompt.len())?;
         // Prompt entier, comme `teacher_forced_logits` : les lignes notées
         // sortent des mêmes kernels batchés, la dernière ligne est ignorée.
         let (_, hidden, _) = self.prefill_cache_state_batched_per_op(prompt)?;
@@ -188,6 +202,43 @@ impl CausalDecoder {
             start = end;
         }
         Ok(entries)
+    }
+
+    /// Plafond de tokens d'un score : [`SCORE_MAX_TOKENS`] borné par le
+    /// contexte du modèle.
+    #[must_use]
+    pub fn score_max_tokens(&self) -> usize {
+        self.config
+            .max_position_embeddings
+            .map_or(SCORE_MAX_TOKENS, |context| context.min(SCORE_MAX_TOKENS))
+    }
+
+    /// Sous garde mémoire, refuse un score dont le K/V, les scores
+    /// d'attention per-op (`têtes × seq² × f32`, une couche à la fois) et les
+    /// états `seq × hidden` dépassent le budget restant. Le bloc de logits
+    /// (`SCORE_ROWS × vocab`, quelques dizaines de Mo) ne dépend pas de `seq`.
+    fn ensure_score_fits(&self, tokens: usize) -> Result<()> {
+        let Some(guard) = self.memory_guard.as_ref() else {
+            return Ok(());
+        };
+        let to_u64 = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+        let f32_bytes = |values: usize| to_u64(values).saturating_mul(4);
+        let attention = f32_bytes(
+            self.config
+                .num_attention_heads
+                .saturating_mul(tokens)
+                .saturating_mul(tokens),
+        );
+        // Résiduel, état normé et sortie de couche coexistent.
+        let states =
+            f32_bytes(tokens.saturating_mul(self.final_norm.data().len())).saturating_mul(3);
+        let total = self
+            .cold_prefill_kv_bytes(tokens)
+            .saturating_add(attention)
+            .saturating_add(states);
+        guard
+            .check_allocation(total)
+            .map_err(InferError::MemoryGuard)
     }
 
     /// Arène du decode résident complet si le modèle la porte, avec la même
@@ -317,6 +368,35 @@ mod tests {
             assert!((generated.logprob - scored.logprob).abs() < 1e-4);
             assert_eq!(generated.top[0].0, generated.token, "greedy = top 1");
         }
+    }
+
+    #[test]
+    fn score_refuses_long_prompts_before_any_prefill() {
+        let mut model = tiny_model();
+        assert_eq!(model.score_max_tokens(), SCORE_MAX_TOKENS);
+        let long = vec![0_usize; SCORE_MAX_TOKENS + 1];
+        let error = model.prompt_logprobs(&long, 0).expect_err("plafond");
+        assert!(error.to_string().contains("plafond"), "{error}");
+        model.config.max_position_embeddings = Some(16);
+        assert_eq!(model.score_max_tokens(), 16);
+        assert!(model.prompt_logprobs(&[0; 17], 0).is_err());
+        // Garde mémoire saturée : refus typé avant le prefill.
+        let guard = MemoryGuard::from_limits(
+            true,
+            crate::memory_guard::MemoryLimits {
+                static_cap: Some(1 << 20),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            std::sync::Arc::new(|| Some(1 << 20)),
+        );
+        let guarded = tiny_model().with_memory_guard(guard);
+        assert!(matches!(
+            guarded.prompt_logprobs(&[0, 1, 2], 0),
+            Err(InferError::MemoryGuard(_))
+        ));
+        assert!(tiny_model().prompt_logprobs(&[0, 1, 2], 0).is_ok());
     }
 
     fn tiny_model() -> CausalDecoder {
