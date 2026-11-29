@@ -352,17 +352,17 @@ fn route_engine<S: Write>(
     state: &mut ServeState,
     request: &HttpRequest,
 ) -> ServeResult<()> {
-    match (request.method.as_str(), request.route()) {
-        ("POST", "/v1/chat/completions") => handle_chat(stream, state, request),
-        ("POST", "/v1/messages/count_tokens") => {
+    match request.endpoint() {
+        Route::Chat => handle_chat(stream, state, request),
+        Route::CountTokens => {
             match super::anthropic::handle_count_tokens(stream, state, &request.body) {
                 Ok(()) => Ok(()),
                 Err(error) => send_failure(stream, &error, true),
             }
         }
-        ("POST", "/v1/responses") => super::responses::handle(stream, state, &request.body),
-        ("POST", "/v1/completions") => super::completions::handle(stream, state, &request.body),
-        ("POST", "/v1/messages") => match handle_anthropic_messages(
+        Route::Responses => super::responses::handle(stream, state, &request.body),
+        Route::Completions => super::completions::handle(stream, state, &request.body),
+        Route::Messages => match handle_anthropic_messages(
             stream,
             state,
             request.header(SESSION_HEADER),
@@ -372,21 +372,21 @@ fn route_engine<S: Write>(
             Err(error) => send_failure(stream, &error, true),
         },
         #[cfg(feature = "stt")]
-        ("POST", "/v1/audio/transcriptions") => handle_transcription(
+        Route::Transcriptions => handle_transcription(
             stream,
             state.audio_mut(),
             request.header("content-type"),
             &request.body,
         ),
         #[cfg(feature = "diar")]
-        ("POST", "/v1/audio/diarization") => handle_diarization(
+        Route::Diarization => handle_diarization(
             stream,
             state.audio_mut(),
             request.header("content-type"),
             &request.body,
         ),
         #[cfg(feature = "stt")]
-        ("POST", "/v1/audio/transcriptions/stream") => handle_transcription_stream(
+        Route::TranscriptionStream => handle_transcription_stream(
             stream,
             state.audio_mut(),
             &StreamChunkHeaders {
@@ -399,37 +399,35 @@ fn route_engine<S: Write>(
             &request.body,
         ),
         #[cfg(feature = "tts")]
-        ("POST", "/v1/audio/speech") => handle_speech(stream, state.audio_mut(), &request.body),
+        Route::Speech => handle_speech(stream, state.audio_mut(), &request.body),
         #[cfg(feature = "embed")]
-        ("POST", "/v1/embeddings") => {
-            handle_embeddings(stream, state.embeddings_mut(), &request.body)
-        }
+        Route::Embeddings => handle_embeddings(stream, state.embeddings_mut(), &request.body),
         #[cfg(not(feature = "stt"))]
-        ("POST", "/v1/audio/transcriptions" | "/v1/audio/transcriptions/stream") => send_error(
+        Route::Transcriptions | Route::TranscriptionStream => send_error(
             stream,
             501,
             "modalité STT absente : recompiler avec --features stt",
         ),
         #[cfg(not(feature = "diar"))]
-        ("POST", "/v1/audio/diarization") => send_error(
+        Route::Diarization => send_error(
             stream,
             501,
             "modalité diarisation absente : recompiler avec --features diar",
         ),
         #[cfg(not(feature = "tts"))]
-        ("POST", "/v1/audio/speech") => send_error(
+        Route::Speech => send_error(
             stream,
             501,
             "modalité TTS absente : recompiler avec --features tts",
         ),
         #[cfg(not(feature = "denoise"))]
-        ("POST", "/v1/audio/enhance") => send_error(
+        Route::Enhance => send_error(
             stream,
             501,
             "modalité débruitage absente : recompiler avec --features denoise",
         ),
         #[cfg(not(feature = "embed"))]
-        ("POST", "/v1/embeddings") => send_error(
+        Route::Embeddings => send_error(
             stream,
             501,
             "modalité embeddings absente : recompiler avec --features embed",
@@ -506,14 +504,14 @@ pub(super) fn batch_chat(
     mtp_model: impl Fn(&str) -> bool,
 ) -> Option<BatchChat> {
     let header = request.header(SESSION_HEADER);
-    let (chat, session_key, stream, anthropic) = match (request.method.as_str(), request.route()) {
-        ("POST", "/v1/chat/completions") => {
+    let (chat, session_key, stream, anthropic) = match request.endpoint() {
+        Route::Chat => {
             let chat: ChatCompletionRequest = serde_json::from_slice(&request.body).ok()?;
             let session_key = chat.session_key(header);
             let stream = chat.stream;
             (chat, session_key, stream, false)
         }
-        ("POST", "/v1/messages") => {
+        Route::Messages => {
             let (chat, session_key, stream) = anthropic_chat(&request.body, header).ok()?;
             (chat, session_key, stream, true)
         }
@@ -982,8 +980,70 @@ pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 pub(super) struct HttpRequest {
     pub(super) method: String,
     path: String,
+    endpoint: Route,
     headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
+}
+
+/// Route POST servie par le moteur, résolue une fois à la lecture des
+/// headers ; voie ([`Route::lane`]) et classe de priorité en découlent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Chat,
+    Completions,
+    Responses,
+    Messages,
+    CountTokens,
+    Transcriptions,
+    TranscriptionStream,
+    Diarization,
+    Speech,
+    Enhance,
+    Embeddings,
+    /// Autre méthode ou chemin : routes du front, upgrades ou 404.
+    Other,
+}
+
+impl Route {
+    fn resolve(method: &str, path: &str) -> Self {
+        if method != "POST" {
+            return Self::Other;
+        }
+        match path.split('?').next().unwrap_or(path) {
+            "/v1/chat/completions" => Self::Chat,
+            "/v1/completions" => Self::Completions,
+            "/v1/responses" => Self::Responses,
+            "/v1/messages" => Self::Messages,
+            "/v1/messages/count_tokens" => Self::CountTokens,
+            "/v1/audio/transcriptions" => Self::Transcriptions,
+            "/v1/audio/transcriptions/stream" => Self::TranscriptionStream,
+            "/v1/audio/diarization" => Self::Diarization,
+            "/v1/audio/speech" => Self::Speech,
+            "/v1/audio/enhance" => Self::Enhance,
+            "/v1/embeddings" => Self::Embeddings,
+            _ => Self::Other,
+        }
+    }
+
+    /// Route chat dont le corps nomme le modèle.
+    pub(super) fn names_model(self) -> bool {
+        matches!(
+            self,
+            Self::Chat | Self::Completions | Self::Responses | Self::Messages
+        )
+    }
+
+    /// Route audio (STT, diarisation, TTS, débruitage).
+    pub(super) fn is_audio(self) -> bool {
+        matches!(
+            self,
+            Self::Transcriptions
+                | Self::TranscriptionStream
+                | Self::Diarization
+                | Self::Speech
+                | Self::Enhance
+        )
+    }
 }
 
 impl HttpRequest {
@@ -996,7 +1056,12 @@ impl HttpRequest {
         self.headers.iter().filter(|(key, _)| key == name).count()
     }
     pub(super) fn is_enhance(&self) -> bool {
-        self.method == "POST" && self.route() == "/v1/audio/enhance"
+        self.endpoint == Route::Enhance
+    }
+
+    /// Route moteur résolue à la lecture.
+    pub(super) fn endpoint(&self) -> Route {
+        self.endpoint
     }
     #[cfg(feature = "denoise")]
     pub(super) fn take_prefix(&mut self) -> Vec<u8> {
@@ -1070,7 +1135,8 @@ pub(super) fn read_head<S: Read>(
     let header_text = str::from_utf8(header_bytes)
         .map_err(|e| ServeError::Http(format!("headers non UTF-8: {e}")))?;
     let (method, path, headers) = parse_headers(header_text)?;
-    let enhance = method == "POST" && path.split('?').next() == Some("/v1/audio/enhance");
+    let endpoint = Route::resolve(&method, &path);
+    let enhance = endpoint == Route::Enhance;
     let chunked = enhance && enhance_chunked(&headers)?;
     let content_length = if chunked {
         0
@@ -1087,6 +1153,7 @@ pub(super) fn read_head<S: Read>(
         HttpRequest {
             method,
             path,
+            endpoint,
             headers,
             body,
         },
@@ -1622,6 +1689,7 @@ mod tests {
         let request = HttpRequest {
             method: "GET".to_string(),
             path: "/v1/models".to_string(),
+            endpoint: Route::Other,
             headers: vec![("authorization".to_string(), "Bearer secret".to_string())],
             body: Vec::new(),
         };

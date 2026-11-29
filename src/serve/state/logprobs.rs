@@ -250,6 +250,7 @@ mod tests {
             "local",
             std::path::Path::new(&path),
             crate::RuntimeKind::Metal,
+            &MemoryGuard::serve(),
         )
         .expect("chargement");
         let loaded = LoadedModel {

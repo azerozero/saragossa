@@ -176,7 +176,7 @@ impl ServeState {
             backend: args.backend,
             max_tokens_cap: args.max_tokens_cap,
             clock: 0,
-            memory_guard: shared.memory_guard.clone(),
+            memory_guard: shared.weights.memory_guard.clone(),
             #[cfg(any(
                 feature = "stt",
                 feature = "tts",
@@ -637,7 +637,7 @@ impl ServeState {
             let additional = self.models[index].estimated_model_bytes();
             self.enforce_memory_budget(additional, Some(index))?;
             let slot = &self.models[index];
-            load_shared_llm(&slot.id, &slot.path, slot.backend)
+            load_shared_llm(&slot.id, &slot.path, slot.backend, &weights.memory_guard)
         })?;
         self.models[index].attach(llm);
         eprintln!(
@@ -853,7 +853,12 @@ impl ModelSlot {
 }
 
 /// Charge et chauffe les poids d'un modèle LLM ; une fois par process.
-fn load_shared_llm(id: &str, path: &Path, backend: RuntimeKind) -> ServeResult<SharedLlm> {
+fn load_shared_llm(
+    id: &str,
+    path: &Path,
+    backend: RuntimeKind,
+    memory_guard: &MemoryGuard,
+) -> ServeResult<SharedLlm> {
     eprintln!(
         "saragossa serve loading model={} path={}",
         id,
@@ -861,7 +866,7 @@ fn load_shared_llm(id: &str, path: &Path, backend: RuntimeKind) -> ServeResult<S
     );
     let preset = saragossa::runtime_preset_for_model_dir(path);
     let assets = ModelAssets::load_local(path)?;
-    let mut decoder = load_decoder_with_runtime(&assets, backend)?;
+    let mut decoder = load_decoder_with_runtime(&assets, backend, memory_guard)?;
     let mtp_active = mtp::active_for(&assets, backend);
     if mtp_active {
         let path = assets.mtp.path.as_ref().ok_or_else(|| {
@@ -1987,14 +1992,16 @@ fn encode_full_rendered_prompt(
 fn load_decoder_with_runtime(
     assets: &ModelAssets,
     backend: RuntimeKind,
+    memory_guard: &MemoryGuard,
 ) -> ServeResult<CausalDecoder> {
     match backend {
         RuntimeKind::Cpu => Ok(saragossa::load_causal_decoder(assets)?),
         RuntimeKind::Metal => load_decoder_metal(assets),
     }
     // NOTE: les poids sont admis par `enforce_memory_budget` avant l'appel ;
-    // la garde attachée budgète ensuite le K/V du prompt et l'arène.
-    .map(|decoder| decoder.with_memory_guard(MemoryGuard::serve()))
+    // la garde partagée attachée budgète ensuite le K/V du prompt et l'arène,
+    // en voyant les réservations des autres moteurs et des voies audio.
+    .map(|decoder| decoder.with_memory_guard(memory_guard.clone()))
 }
 
 #[cfg(gpu_metal)]
@@ -2647,6 +2654,30 @@ mod tests {
     #[test]
     fn usize_to_u64_saturating_keeps_small_values() {
         assert_eq!(usize_to_u64_saturating(42), 42);
+    }
+
+    /// Une voie audio n'acquitte jamais une éviction (elle n'a pas de LLM) ;
+    /// le moteur principal la sert et débloque la voie demandeuse.
+    #[test]
+    fn only_the_main_engine_serves_lane_evictions() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        let mut main = ServeState::new(&args);
+        main.serve_evictions_here();
+        let mut lane = main.lane_seed(1).build();
+        let evictions = Arc::clone(&main.shared.weights.evictions);
+        let requester = {
+            let evictions = Arc::clone(&evictions);
+            std::thread::spawn(move || evictions.request_and_wait(Duration::from_secs(30)))
+        };
+        while evictions.pending().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lane.serve_evictions();
+        assert!(evictions.pending().is_some(), "la voie n'acquitte pas");
+        main.serve_evictions();
+        assert!(evictions.pending().is_none());
+        assert!(requester.join().expect("invariant: demandeur fini"));
     }
 
     #[test]

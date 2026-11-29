@@ -37,7 +37,7 @@ use super::error::{ServeError, ServeResult};
 use super::http::configure_unix_stream;
 use super::http::{
     batch_chat, configure_tcp_stream, handle_batch, handle_job, read_body, read_head,
-    read_or_reject, reply_on_error, route_front, send_error, send_route_error, HttpRequest,
+    read_or_reject, reply_on_error, route_front, send_error, send_route_error, HttpRequest, Route,
 };
 use super::shared::{SttOrder, SttTicket};
 use super::state::ServeState;
@@ -123,6 +123,22 @@ struct HttpJob<S> {
     waiting: Reservation,
     /// Tour d'un morceau STT streamé, émis à la prise dans une file commune.
     turn: Option<SttTicket>,
+}
+
+impl<S> HttpJob<S> {
+    /// Prise par le moteur : rend la place d'attente ; la réservation
+    /// d'octets et le tour STT suivent le traitement.
+    fn into_parts(self) -> (HttpRequest, S, Reservation, Option<SttTicket>) {
+        let Self {
+            request,
+            stream,
+            _bytes,
+            waiting,
+            turn,
+        } = self;
+        drop(waiting);
+        (request, stream, _bytes, turn)
+    }
 }
 
 /// Travail confié au moteur par une session : il reçoit `ServeState` et rend
@@ -315,15 +331,13 @@ pub(super) enum Lane {
     Tts,
 }
 
-impl Lane {
-    fn of(request: &HttpRequest) -> Self {
-        if request.method != "POST" {
-            return Self::Main;
-        }
-        match request.route() {
-            "/v1/audio/transcriptions" | STT_STREAM_ROUTE | "/v1/audio/diarization" => Self::Stt,
-            "/v1/audio/speech" => Self::Tts,
-            _ => Self::Main,
+impl Route {
+    /// Voie de la route.
+    fn lane(self) -> Lane {
+        match self {
+            Self::Transcriptions | Self::TranscriptionStream | Self::Diarization => Lane::Stt,
+            Self::Speech => Lane::Tts,
+            _ => Lane::Main,
         }
     }
 }
@@ -358,7 +372,7 @@ impl<S> Lanes<S> {
         request: &HttpRequest,
         main: &'a SyncSender<Job<S>>,
     ) -> &'a SyncSender<Job<S>> {
-        self.pick_lane(Lane::of(request), main)
+        self.pick_lane(request.endpoint().lane(), main)
     }
 
     /// File de `lane` si elle existe (kill-switch : aucune), sinon `main`.
@@ -493,15 +507,13 @@ impl<S> SharedJobs<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut job = recv(&rx)?;
         if let Job::Http(http) = &mut job {
-            if http.request.method == "POST" && http.request.route() == STT_STREAM_ROUTE {
+            if http.request.endpoint() == Route::TranscriptionStream {
                 http.turn = Some(self.stt_order.issue());
             }
         }
         Some(job)
     }
 }
-
-const STT_STREAM_ROUTE: &str = "/v1/audio/transcriptions/stream";
 
 impl<S> JobQueue<Job<S>> for SharedJobs<S> {
     fn recv_timeout(&self, timeout: Duration) -> Result<Job<S>, RecvTimeoutError> {
@@ -545,25 +557,36 @@ fn spawn_enhance_reaper(front: std::sync::Weak<Front>) -> ServeResult<thread::Jo
 /// NOTE: seul l'identifiant du modèle est gardé, pas la requête décodée : la
 /// file locale ne retient que le corps brut déjà compté dans le budget
 /// d'octets. Le lot ré-analyse le corps au moment de servir.
-struct Queued<S> {
-    job: Job<S>,
-    model: Option<String>,
+enum Queued<S> {
+    /// Requête admissible à un lot de `model`.
+    Batch {
+        job: HttpJob<S>,
+        model: String,
+    },
+    Solo(Job<S>),
 }
 
 impl<S> Queued<S> {
     fn new(job: Job<S>, batching: Option<usize>, state: &ServeState) -> Self {
-        let model = match &job {
-            Job::Http(http) => batching.and_then(|cap| {
-                batch_chat(&http.request, cap, |model| state.model_routes_mtp(model))
-            }),
-            Job::Internal(_) => None,
+        match (job, batching) {
+            (Job::Http(job), Some(cap)) => {
+                match batch_chat(&job.request, cap, |model| state.model_routes_mtp(model)) {
+                    Some(chat) => Self::Batch {
+                        model: chat.model().to_string(),
+                        job,
+                    },
+                    None => Self::Solo(Job::Http(job)),
+                }
+            }
+            (job, _) => Self::Solo(job),
         }
-        .map(|chat| chat.model().to_string());
-        Self { job, model }
     }
 
-    fn model(&self) -> Option<&str> {
-        self.model.as_deref()
+    fn into_job(self) -> Job<S> {
+        match self {
+            Self::Batch { job, .. } => Job::Http(job),
+            Self::Solo(job) => job,
+        }
     }
 }
 
@@ -573,6 +596,10 @@ impl<S> Queued<S> {
 ///
 /// NOTE: l'admission n'a lieu qu'entre deux générations ; un job arrivé
 /// pendant un lot attend la fin de tout le lot.
+#[allow(
+    clippy::result_large_err,
+    reason = "l'Err de take_batch rend le job déplacé à la file locale, rien n'est copié en plus"
+)]
 fn run_engine<S: ServeStream>(
     queue: &impl JobQueue<Job<S>>,
     state: &mut ServeState,
@@ -600,25 +627,26 @@ fn run_engine<S: ServeStream>(
                 None => break,
             },
         };
-        let Some(model) = leader
-            .model()
-            .map(str::to_string)
-            .filter(|model| state.batch_ready(model))
-        else {
-            run_job(leader.job, state);
-            continue;
+        let (leader, model) = match leader {
+            Queued::Batch { job, model } if state.batch_ready(&model) => (job, model),
+            other => {
+                run_job(other.into_job(), state);
+                continue;
+            }
         };
         drain_queue(queue, &mut pending, pending_cap, |job| {
             Queued::new(job, batching(state), state)
         });
         let others = take_batch(
             &mut pending,
-            &model,
             max_streams.saturating_sub(1),
-            Queued::model,
+            |queued| match queued {
+                Queued::Batch { job, model: other } if other == model => Ok(job),
+                other => Err(other),
+            },
         );
         if others.is_empty() {
-            run_job(leader.job, state);
+            run_job(Job::Http(leader), state);
             continue;
         }
         let mut batch = vec![leader];
@@ -689,21 +717,23 @@ fn drain_queue<J, T>(
     }
 }
 
-/// Retire de `pending` au plus `max` éléments du modèle `model`, dans l'ordre ;
-/// les autres y restent dans leur ordre.
-fn take_batch<T>(
+/// Retire de `pending` au plus `max` éléments que `take` accepte (`Ok`),
+/// dans l'ordre ; les autres (`Err`) y restent dans leur ordre.
+fn take_batch<T, U>(
     pending: &mut VecDeque<T>,
-    model: &str,
     max: usize,
-    model_of: impl Fn(&T) -> Option<&str>,
-) -> Vec<T> {
+    take: impl Fn(T) -> Result<U, T>,
+) -> Vec<U> {
     let mut taken = Vec::new();
     let mut kept = VecDeque::with_capacity(pending.len());
     for item in pending.drain(..) {
-        if taken.len() < max && model_of(&item) == Some(model) {
-            taken.push(item);
-        } else {
+        if taken.len() >= max {
             kept.push_back(item);
+            continue;
+        }
+        match take(item) {
+            Ok(item) => taken.push(item),
+            Err(item) => kept.push_back(item),
         }
     }
     *pending = kept;
@@ -711,25 +741,14 @@ fn take_batch<T>(
 }
 
 /// Exécute un lot de jobs éligibles du même modèle.
-fn run_batch<S: ServeStream>(batch: Vec<Queued<S>>, state: &mut ServeState) {
-    // NOTE: un job interne n'a pas de modèle de lot ; s'il arrivait ici, il
-    // passe seul avant le lot.
-    let mut jobs: Vec<(S, HttpRequest, Reservation)> = Vec::with_capacity(batch.len());
-    for queued in batch {
-        match queued.job {
-            Job::Http(HttpJob {
-                request,
-                stream,
-                _bytes,
-                waiting,
-                turn,
-            }) => {
-                drop((waiting, turn));
-                jobs.push((stream, request, _bytes));
-            }
-            Job::Internal(job) => run_internal(job, state),
-        }
-    }
+fn run_batch<S: ServeStream>(batch: Vec<HttpJob<S>>, state: &mut ServeState) {
+    let mut jobs: Vec<(S, HttpRequest, Reservation)> = batch
+        .into_iter()
+        .map(|job| {
+            let (request, stream, bytes, _turn) = job.into_parts();
+            (stream, request, bytes)
+        })
+        .collect();
     // Un lot ne réunit qu'un modèle : la classe du premier vaut pour tous.
     let _class = jobs
         .first()
@@ -822,14 +841,7 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
         Job::Http(job) => job,
         Job::Internal(job) => return run_internal(job, state),
     };
-    let HttpJob {
-        request,
-        mut stream,
-        _bytes,
-        waiting,
-        turn,
-    } = job;
-    drop(waiting);
+    let (request, mut stream, _bytes, turn) = job.into_parts();
     let _busy = state.lane_busy();
     state.set_stt_turn(turn);
     // Classe tenue jusqu'à la fin du job, panique contenue comprise.
@@ -1335,14 +1347,21 @@ mod tests {
         .into_iter()
         .collect();
 
-        let taken = take_batch(&mut pending, "a", 2, |item| item.1);
+        let model_a = |item: (u32, Option<&'static str>)| {
+            if item.1 == Some("a") {
+                Ok(item)
+            } else {
+                Err(item)
+            }
+        };
+        let taken = take_batch(&mut pending, 2, model_a);
 
         assert_eq!(taken.iter().map(|item| item.0).collect::<Vec<_>>(), [1, 4]);
         assert_eq!(
             pending.iter().map(|item| item.0).collect::<Vec<_>>(),
             [2, 3, 5, 6]
         );
-        assert!(take_batch(&mut pending, "a", 0, |item| item.1).is_empty());
+        assert!(take_batch(&mut pending, 0, model_a).is_empty());
         assert_eq!(pending.len(), 4);
     }
 
