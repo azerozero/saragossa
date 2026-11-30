@@ -133,7 +133,12 @@
 //! indice, mêmes sommes et divisions que le thread 0), sortie des experts
 //! d'abord par `(t, j, c)` en somme séquentielle puis somme pondérée dans
 //! l'ordre des rangs, préparation Mamba en deux dispatchs (mêmes opérations
-//! par élément). Contre la même configuration sans réorganisation (exacte,
+//! par élément). Ajout du 30 nov. 2026, même tolérance (identité au bit),
+//! fixé avant comparaison : opérandes des sommes séquentielles des
+//! géodésiques, de `s·q_r` Mamba et du softmax d'attention copiés d'abord en
+//! mémoire de threadgroup, maximum et `exp` de l'attention en parallèle,
+//! poids `e/Σe` calculés une fois. Contre la même configuration sans
+//! réorganisation (exacte,
 //! et poids bf16) : logits de chaque appel et états identiques au bit, en
 //! morceaux et token par token ; synthétique longueurs 1, 15, 17, 300, réel
 //! 1, 17, 300 et 1000 puis 4 tokens.
@@ -885,12 +890,12 @@ fn olala_session_fast_route_flips_real() {
 
 /// Mesure sans seuil : budget GPU par poste (embed, V, M, MoE, lm_head), un
 /// command buffer par poste, du prefill puis de 32 tokens de decode après un
-/// contexte de 512 puis 4096 tokens.
+/// contexte de 512 puis 4096 tokens, kernels exacts, défaut puis tous les
+/// leviers.
 #[test]
 #[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
 fn olala_session_segment_profile_real() {
     let reference = real_reference();
-    let mut gpu = session(&reference, OlalaStateMode::Upstream);
     let text = real_text();
     let decode = 32;
     let show = |what: &str, acc: &std::collections::BTreeMap<&'static str, u64>, per: f64| {
@@ -915,21 +920,35 @@ fn olala_session_segment_profile_real() {
             parts.join(", ")
         );
     };
-    for context in [512_usize, 4096] {
-        gpu.reset().expect("invariant: remise à zéro");
-        let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
-        let mut acc = std::collections::BTreeMap::new();
-        let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
-        show(&format!("prefill {context} (total)"), &acc, 1.0);
-        let mut acc = std::collections::BTreeMap::new();
-        for _ in 0..decode {
-            next = gpu.profile(&[next], &mut acc).expect("invariant: decode");
+    for (name, fast) in [
+        ("exact", OlalaFast::EXACT),
+        ("défaut", OlalaFast::DEFAULT),
+        ("tous", OlalaFast::ALL),
+    ] {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            crate::runtime_flags::olala_prefill_chunk_tokens(),
+            fast,
+        )
+        .expect("invariant: session Olala");
+        for context in [512_usize, 4096] {
+            gpu.reset().expect("invariant: remise à zéro");
+            let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
+            let mut acc = std::collections::BTreeMap::new();
+            let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
+            show(&format!("{name}, prefill {context} (total)"), &acc, 1.0);
+            let mut acc = std::collections::BTreeMap::new();
+            for _ in 0..decode {
+                next = gpu.profile(&[next], &mut acc).expect("invariant: decode");
+            }
+            show(
+                &format!("{name}, decode à {context} (par token)"),
+                &acc,
+                decode as f64,
+            );
         }
-        show(
-            &format!("decode à {context} (par token)"),
-            &acc,
-            decode as f64,
-        );
     }
 }
 

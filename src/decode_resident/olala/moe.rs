@@ -172,8 +172,11 @@ static inline float tg_sum256(float v, threadgroup float* part, uint tid) {
 
 // Géodésique de la ligne `row` (`geodesic` de la référence), un threadgroup
 // de 256 threads par ligne : `g = ga (+ gb)`, sommes séquentielles par le thread 0, planchers
-// 1e-12 (|x|²), 1e-8 (|g_⊥|) et 1e-6 (|x|). `FAST` : sommes en arbre.
-template <bool FAST>
+// 1e-12 (|x|²), 1e-8 (|g_⊥|) et 1e-6 (|x|). `MODE` 1 (rapide) : sommes en
+// arbre ; 2 (réorganisation exacte) : `x` et `g` d'abord copiés en mémoire de
+// threadgroup par tous les threads, puis les mêmes sommes séquentielles du
+// thread 0 y lisent sans latence mémoire.
+template <uint MODE>
 kernel void olala_geodesic(
     device const float* x [[buffer(0)]],
     device const float* ga [[buffer(1)]],
@@ -196,7 +199,26 @@ kernel void olala_geodesic(
     threadgroup float radius;
     threadgroup float4 coef;
     threadgroup float part[8];
-    if (FAST) {
+    threadgroup float xs[MODE == 2u ? 2048 : 1];
+    threadgroup float gs[MODE == 2u ? 2048 : 1];
+    const bool FAST = MODE == 1u;
+    if (MODE == 2u) {
+        for (uint c = tid; c < width; c += 256u) {
+            xs[c] = x[c];
+            gs[c] = add ? ga[c] + gb[c] : ga[c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float norm_sq = 0.0f;
+            float dotv = 0.0f;
+            for (uint c = 0u; c < width; ++c) {
+                norm_sq += xs[c] * xs[c];
+                dotv += xs[c] * gs[c];
+            }
+            proj = div_cr(dotv, max(norm_sq, 1.0e-12f));
+            radius = max(sqrt_cr(norm_sq), 1.0e-6f);
+        }
+    } else if (FAST) {
         float norm_sq = 0.0f;
         float dotv = 0.0f;
         for (uint c = tid; c < width; c += 256u) {
@@ -732,8 +754,9 @@ kernel void olala_expert_out_grouped(
 }
 
 // Réorganisation exacte du routeur : logits répartis sur des threadgroups
-// de 64 threads (`e = tg.y·64 + tid` de la ligne `tg.x`), produit séquentiel
-// et σ identiques à `olala_router` ; la sélection passe par
+// de 64 threads (`e = tg.y·64 + tid` de la ligne `tg.x`, entrée copiée en
+// mémoire de threadgroup, poids lus par float4), produit séquentiel et σ
+// identiques à `olala_router` ; la sélection passe par
 // `olala_router_select_fast`, identique à celle d'`olala_router`.
 kernel void olala_router_logits_seq(
     device const float* x [[buffer(0)]],
@@ -746,13 +769,27 @@ kernel void olala_router_logits_seq(
     const uint hidden = dims.x;
     const uint experts = dims.y;
     const uint e = tg.y * 64u + tid;
+    threadgroup float xs[2048];
+    x += ulong(tg.x) * hidden;
+    for (uint c = tid; c < hidden; c += 64u) {
+        xs[c] = x[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (e >= experts) {
         return;
     }
-    x += ulong(tg.x) * hidden;
     float acc = 0.0f;
-    for (uint c = 0u; c < hidden; ++c) {
-        acc += x[c] * gate[ulong(e) * hidden + c];
+    device const float* g = gate + ulong(e) * hidden;
+    uint c = 0u;
+    for (; c + 4u <= hidden; c += 4u) {
+        const float4 w = *(device const float4*)(g + c);
+        acc += xs[c] * w.x;
+        acc += xs[c + 1u] * w.y;
+        acc += xs[c + 2u] * w.z;
+        acc += xs[c + 3u] * w.w;
+    }
+    for (; c < hidden; ++c) {
+        acc += xs[c] * g[c];
     }
     trace += ulong(tg.x) * 2u * experts;
     trace[e] = acc;
@@ -841,10 +878,13 @@ template [[host_name("olala_expert_out_fast_f32")]] kernel void olala_expert_out
 template [[host_name("olala_expert_out_fast_bf16")]] kernel void olala_expert_out_fast<bfloat>(
     device const float*, device const bfloat*, device const uint*, device const float*,
     device float*, constant uint4&, uint, uint, uint);
-template [[host_name("olala_geodesic")]] kernel void olala_geodesic<false>(
+template [[host_name("olala_geodesic")]] kernel void olala_geodesic<0u>(
     device const float*, device const float*, device const float*, device float*,
     constant uint2&, constant float4&, uint, uint);
-template [[host_name("olala_geodesic_fast")]] kernel void olala_geodesic<true>(
+template [[host_name("olala_geodesic_fast")]] kernel void olala_geodesic<1u>(
+    device const float*, device const float*, device const float*, device float*,
+    constant uint2&, constant float4&, uint, uint);
+template [[host_name("olala_geodesic_reorg")]] kernel void olala_geodesic<2u>(
     device const float*, device const float*, device const float*, device float*,
     constant uint2&, constant float4&, uint, uint);
 template [[host_name("olala_expert_in_f32")]] kernel void olala_expert_in<float>(
@@ -919,6 +959,7 @@ struct Kernels {
     /// experts par `(t, j, c)`.
     router_seq: ComputePipelineState,
     expert_out_parts: [ComputePipelineState; 2],
+    geodesic_reorg: ComputePipelineState,
     expert_in: [ComputePipelineState; 2],
     expert_out: [ComputePipelineState; 2],
     relu2: ComputePipelineState,
@@ -1093,6 +1134,7 @@ impl OlalaMoeMetal {
                     "olala_router_logits_seq",
                     "olala_expert_out_parts_f32",
                     "olala_expert_out_parts_bf16",
+                    "olala_geodesic_reorg",
                 ]
             } else {
                 [
@@ -1114,6 +1156,7 @@ impl OlalaMoeMetal {
                     "olala_router_logits_seq",
                     "olala_expert_out_parts_f32",
                     "olala_expert_out_parts_bf16",
+                    "olala_geodesic_reorg",
                 ]
             },
             false,
@@ -1138,6 +1181,7 @@ impl OlalaMoeMetal {
             combine: next()?,
             router_seq: next()?,
             expert_out_parts: [next()?, next()?],
+            geodesic_reorg: next()?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -1258,7 +1302,11 @@ impl OlalaMoeMetal {
         layer: usize,
         rows: usize,
     ) {
-        encoder.set_compute_pipeline_state(&self.kernels.geodesic);
+        encoder.set_compute_pipeline_state(if self.reorg && !self.fast {
+            &self.kernels.geodesic_reorg
+        } else {
+            &self.kernels.geodesic
+        });
         for (index, buffer) in buffers.iter().enumerate() {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }

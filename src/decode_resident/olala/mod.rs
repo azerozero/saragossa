@@ -40,7 +40,9 @@ pub(crate) struct OlalaFast {
     /// Réorganisations identiques au bit aux kernels exacts : logits du
     /// routeur répartis sur plusieurs threadgroups (somme séquentielle) et
     /// top-k par `simd_max`, sortie des experts en un thread par `(t, j, c)`,
-    /// préparation Mamba en deux dispatchs.
+    /// préparation Mamba en deux dispatchs, opérandes des sommes séquentielles
+    /// (géodésiques, `s·q_r` Mamba, softmax d'attention) copiés d'abord en
+    /// mémoire de threadgroup, maximum et `exp` de l'attention en parallèle.
     pub(crate) reorg: bool,
 }
 
@@ -288,6 +290,110 @@ kernel void olala_attention_softcap_bf16(
     }
 }
 
+// Réorganisation exacte de `olala_attention_softcap_bf16`, mêmes buffers :
+// `q` copié en mémoire de threadgroup, maximum réduit en parallèle (le
+// maximum ne dépend pas de l'ordre), `exp` en parallèle, somme séquentielle
+// du thread 0 par blocs de 1024 copiés en mémoire de threadgroup, poids
+// `e/Σe` calculés une fois en parallèle, puis la même somme `Σ (e/Σe)·v`
+// dans l'ordre des positions par blocs. Chaque valeur est celle du kernel
+// exact.
+kernel void olala_attention_softcap_reorg(
+    device const float* q [[buffer(0)]],
+    device const bfloat* keys [[buffer(1)]],
+    device const bfloat* values [[buffer(2)]],
+    device float* scores [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    constant uint4& ring [[buffer(6)]],
+    constant float2& scale_cap [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    #pragma METAL fp contract(off)
+    const uint q_heads = dims.x;
+    const uint kv_heads = dims.y;
+    const uint d = dims.z;
+    const uint t = dims.w + tg.y;
+    const uint p = ring.x + t;
+    const uint first = p > ring.y ? p - ring.y : 0u;
+    const uint count = p + 1u - first;
+    const uint cap = ring.z;
+    const uint q_head = tg.x;
+    q += ulong(t) * q_heads * d;
+    out += ulong(t) * q_heads * d;
+    const uint kv_head = q_head / (q_heads / kv_heads);
+    const uint kv_dim = kv_heads * d;
+    const ulong base = (ulong(tg.y) * q_heads + q_head) * ring.w;
+    threadgroup float qs[256];
+    threadgroup float block[1024];
+    threadgroup float part[256];
+    threadgroup float total;
+    for (uint c = tid; c < d; c += 256u) {
+        qs[c] = q[q_head * d + c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float local_max = -INFINITY;
+    for (uint i = tid; i < count; i += 256u) {
+        const ulong row = ulong((first + i) % cap) * kv_dim + kv_head * d;
+        float dot = 0.0f;
+        for (uint c = 0u; c < d; ++c) {
+            dot += qs[c] * float(keys[row + c]);
+        }
+        const float s = tanh(dot * scale_cap.x / scale_cap.y) * scale_cap.y;
+        scores[base + i] = s;
+        local_max = max(local_max, s);
+    }
+    part[tid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            part[tid] = max(part[tid], part[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float max_score = part[0];
+    float sum = 0.0f;
+    for (uint b = 0u; b < count; b += 1024u) {
+        const uint n = min(1024u, count - b);
+        for (uint i = tid; i < n; i += 256u) {
+            const float e = exp(scores[base + b + i] - max_score);
+            scores[base + b + i] = e;
+            block[i] = e;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            for (uint i = 0u; i < n; ++i) {
+                sum += block[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        total = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = total;
+    float acc = 0.0f;
+    const uint c = tid;
+    for (uint b = 0u; b < count; b += 1024u) {
+        const uint n = min(1024u, count - b);
+        for (uint i = tid; i < n; i += 256u) {
+            block[i] = scores[base + b + i] / tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c < d) {
+            for (uint i = 0u; i < n; ++i) {
+                const ulong row = ulong((first + b + i) % cap) * kv_dim + kv_head * d;
+                acc += block[i] * float(values[row + c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (c < d) {
+        out[q_head * d + c] = acc;
+    }
+}
+
 // Combinaison différentielle par groupe (`signal − σ(λ)·bruit`, sorties
 // d'attention arrondies en bf16) puis gate `silu(g + biais)`, `rows.x` lignes.
 kernel void olala_diff_gate(
@@ -480,6 +586,7 @@ struct Kernels {
     attention: ComputePipelineState,
     diff_gate: ComputePipelineState,
     attention_fast: ComputePipelineState,
+    attention_reorg: ComputePipelineState,
     attention_merge: ComputePipelineState,
 }
 
@@ -619,6 +726,8 @@ pub(crate) struct OlalaAttnMetal {
     /// Attention en softmax en ligne (`olala_attention_fast`) au lieu de
     /// l'ordre séquentiel exact.
     fast_attention: bool,
+    /// Attention exacte réorganisée (`olala_attention_softcap_reorg`).
+    reorg_attention: bool,
     /// Une entrée par couche du modèle, `Some` pour les couches V.
     layers: Vec<Option<VLayer>>,
     scratch: Scratch,
@@ -741,6 +850,7 @@ impl OlalaAttnMetal {
                 "olala_diff_gate",
                 "olala_attention_fast",
                 "olala_attention_merge",
+                "olala_attention_softcap_reorg",
             ],
             false,
         )?
@@ -757,6 +867,7 @@ impl OlalaAttnMetal {
             diff_gate: next()?,
             attention_fast: next()?,
             attention_merge: next()?,
+            attention_reorg: next()?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
@@ -836,6 +947,7 @@ impl OlalaAttnMetal {
                 && layout.d % 4 == 0
                 && layout.group() <= 32
                 && layout.group() * layout.d <= 4096,
+            reorg_attention: fast.reorg && layout.d <= 256,
             layers,
             scratch,
         })
@@ -1077,7 +1189,11 @@ impl OlalaAttnMetal {
                 dispatch(encoder, (lay.heads, rows), lay.d);
             }
         } else {
-            encoder.set_compute_pipeline_state(&kernels.attention);
+            encoder.set_compute_pipeline_state(if self.reorg_attention {
+                &kernels.attention_reorg
+            } else {
+                &kernels.attention
+            });
             encoder.set_buffer(0, Some(&scratch.q), 0);
             encoder.set_buffer(1, Some(&state.keys), 0);
             encoder.set_buffer(2, Some(&state.values), 0);

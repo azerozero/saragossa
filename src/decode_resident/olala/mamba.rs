@@ -294,8 +294,10 @@ kernel void olala_m_head_rows(
 // token, absent à la position 0), puis sortie `Σ_r out[h,r,pi]·(s·q_r +
 // D·v_r)·silu(z·mimo_z[h,r,pi])` : le thread `r < R` fait le produit
 // séquentiel `s·q_r`, le thread 0 somme les `R` termes dans l'ordre.
-// `FAST` : `s·q_r` réduit par `simd_sum` puis entre simdgroups.
-template <bool FAST>
+// `MODE` 1 (rapide) : `s·q_r` réduit par `simd_sum` puis entre simdgroups ;
+// 2 (réorganisation exacte, `R·N ≤ 2048`) : `q_r` copié en mémoire de
+// threadgroup par tous les threads avant les mêmes produits séquentiels.
+template <uint MODE>
 kernel void olala_m_state(
     device const float* proj [[buffer(0)]],
     device const float* coef [[buffer(1)]],
@@ -320,6 +322,7 @@ kernel void olala_m_state(
     const uint n = dims.y;
     const uint rank = dims.z;
     const uint groups = (n + 31u) / 32u;
+    const bool FAST = MODE == 1u;
     threadgroup float red[2048];
     const uint pi = tg.x;
     const uint h = tg.y;
@@ -358,6 +361,11 @@ kernel void olala_m_state(
             }
         } else {
             row[tid] = s;
+            if (MODE == 2u) {
+                for (uint r = 0u; r < rank; ++r) {
+                    red[r * n + tid] = qt[(h * rank + r) * n + tid];
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < rank) {
@@ -365,6 +373,10 @@ kernel void olala_m_state(
             if (FAST) {
                 for (uint g = 0u; g < groups; ++g) {
                     acc += red[tid * groups + g];
+                }
+            } else if (MODE == 2u) {
+                for (uint j = 0u; j < n; ++j) {
+                    acc += row[j] * red[tid * n + j];
                 }
             } else {
                 for (uint j = 0u; j < n; ++j) {
@@ -389,12 +401,17 @@ kernel void olala_m_state(
     ssm[idx] = s;
 }
 
-template [[host_name("olala_m_state")]] kernel void olala_m_state<false>(
+template [[host_name("olala_m_state")]] kernel void olala_m_state<0u>(
     device const float*, device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*, device float*,
     device float*, constant uint4&, constant uint4&, uint, uint2);
-template [[host_name("olala_m_state_fast")]] kernel void olala_m_state<true>(
+template [[host_name("olala_m_state_fast")]] kernel void olala_m_state<1u>(
+    device const float*, device const float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device float*,
+    device float*, constant uint4&, constant uint4&, uint, uint2);
+template [[host_name("olala_m_state_reorg")]] kernel void olala_m_state<2u>(
     device const float*, device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*, device const float*,
     device const float*, device const float*, device const float*, device float*,
@@ -690,6 +707,8 @@ impl OlalaMambaMetal {
                 "olala_m_head",
                 if fast.reductions {
                     "olala_m_state_fast"
+                } else if fast.reorg && layout.rank * layout.n <= 2048 {
+                    "olala_m_state_reorg"
                 } else {
                     "olala_m_state"
                 },
