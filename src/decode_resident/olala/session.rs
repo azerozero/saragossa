@@ -4,8 +4,12 @@
 //! Chaque token encode l'embedding normalisé (table bf16 sur GPU), les 36
 //! blocs ([`OlalaBlocksMetal`]) puis, au dernier token d'un appel, les
 //! arrondis du cache amont et lm_head bf16 suivi de l'argmax ou du sampler
-//! GPU existant ; seul l'identifiant du token est relu. Le prefill est joué
-//! token par token (le scan par morceaux est l'étape 9).
+//! GPU existant ; seul l'identifiant du token est relu. Le prefill passe par
+//! morceaux de `chunk` tokens, un command buffer par morceau : projections en
+//! matmul sur toutes les lignes, attention causale et récurrence Mamba dans
+//! l'ordre des tokens ; chaque ligne refait le calcul du decode d'un token
+//! dans le même ordre f32. `chunk = 1` rejoue le prefill token par token
+//! (`SARAGOSSA_OLALA_PREFILL_CHUNK=1`, oracle).
 //!
 //! [`OlalaStateMode::Upstream`] reproduit le cache de `modeling_olala.py`
 //! (`OlalaCache::new` de la référence) : en fin de chaque appel, dernier `k`/`x`
@@ -19,7 +23,8 @@ use super::block::OlalaBlocksMetal;
 use super::f32_buffer;
 use super::moe::exact_bf16;
 use crate::metal_backend::{
-    commit_and_wait, read_u32_buffer, EncoderEndGuard, MetalLinearWeightBuffers, MAX_SAMPLER_TOP_K,
+    commit_and_wait, post_dispatch_barrier, read_u32_buffer, EncoderEndGuard,
+    MetalLinearWeightBuffers, MAX_SAMPLER_TOP_K,
 };
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, MemoryGuard, Result};
@@ -95,13 +100,18 @@ pub(crate) struct OlalaSession {
     /// `[vocab, hidden]` bf16.
     embed: Buffer,
     lm_head: MetalLinearWeightBuffers,
+    /// Embeddings `[chunk, hidden]`.
     input: Buffer,
+    /// Résiduel final du dernier token d'un morceau, entrée de lm_head.
+    last: Buffer,
     index: Buffer,
     #[cfg(test)]
     logits: Buffer,
     hidden: usize,
     vocab: usize,
     mode: OlalaStateMode,
+    /// Tokens au plus par command buffer de prefill.
+    chunk: usize,
     /// Tokens déjà ajoutés, pour réutiliser un préfixe commun.
     tokens: Vec<usize>,
     /// Vrai après une erreur en cours d'appel : états GPU incohérents avec
@@ -122,6 +132,27 @@ impl OlalaSession {
         mode: OlalaStateMode,
         guard: &MemoryGuard,
     ) -> Result<Self> {
+        Self::with_chunk(
+            reference,
+            mode,
+            guard,
+            crate::runtime_flags::olala_prefill_chunk_tokens(),
+        )
+    }
+
+    /// [`Self::new`] avec des morceaux de prefill d'au plus `chunk` tokens
+    /// (1 à [`super::MAX_ROWS`] ; 1 joue le prefill token par token).
+    ///
+    /// # Errors
+    ///
+    /// Mêmes erreurs que [`Self::new`], plus une erreur de config si `chunk`
+    /// est hors bornes.
+    pub(crate) fn with_chunk(
+        reference: &OlalaReference,
+        mode: OlalaStateMode,
+        guard: &MemoryGuard,
+        chunk: usize,
+    ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         guard
             .check_allocation(crate::olala_chat::resident_bytes(ckpt))
@@ -131,7 +162,7 @@ impl OlalaSession {
             exact_bf16(&ckpt.floats(name)?)
                 .ok_or_else(|| InferError::Config(format!("olala session : {name} bf16 attendu")))
         };
-        let blocks = OlalaBlocksMetal::new(reference)?;
+        let blocks = OlalaBlocksMetal::new(reference, chunk)?;
         let device = blocks.v.executor.device().clone();
         let raw = |data: &[u16]| {
             device.new_buffer_with_data(
@@ -147,7 +178,8 @@ impl OlalaSession {
             in_dim: c.hidden,
         };
         let executor = &blocks.v.executor;
-        let input = f32_buffer(executor, &vec![0.0; c.hidden]);
+        let input = f32_buffer(executor, &vec![0.0; chunk * c.hidden]);
+        let last = f32_buffer(executor, &vec![0.0; c.hidden]);
         let index = device.new_buffer(4, MTLResourceOptions::StorageModeShared);
         #[cfg(test)]
         let logits = f32_buffer(executor, &vec![0.0; c.vocab]);
@@ -156,12 +188,14 @@ impl OlalaSession {
             embed,
             lm_head,
             input,
+            last,
             index,
             #[cfg(test)]
             logits,
             hidden: c.hidden,
             vocab: c.vocab,
             mode,
+            chunk,
             tokens: Vec::new(),
             dirty: false,
         })
@@ -300,13 +334,34 @@ impl OlalaSession {
     }
 
     fn play(&mut self, ids: &[u32], head: Head) -> Result<()> {
-        let Some((&last, prefix)) = ids.split_last() else {
-            return Err(InferError::Shape("olala session : séquence vide".into()));
-        };
-        for &id in prefix {
-            self.token(id, None)?;
+        let prefill = ids.len() > 1;
+        let mut parts = ids.chunks(self.chunk).peekable();
+        let mut head = Some(head);
+        while let Some(part) = parts.next() {
+            let last = if parts.peek().is_none() {
+                head.take().map(|h| (h, prefill))
+            } else {
+                None
+            };
+            self.pass(part, last)?;
         }
-        self.token(last, Some((head, ids.len() > 1)))
+        Ok(())
+    }
+
+    /// Joue les appels suivants par morceaux d'au plus `chunk` tokens (borné
+    /// à la capacité de la session ; 1 : token par token).
+    #[cfg(test)]
+    pub(crate) fn set_chunk(&mut self, chunk: usize) {
+        let capacity = self.input.length() as usize / (4 * self.hidden);
+        self.chunk = chunk.clamp(1, capacity);
+    }
+
+    /// États récurrents et KV visibles, bits par couche (V puis M).
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Result<Vec<(String, Vec<u32>)>> {
+        let mut out = self.blocks.v.snapshot()?;
+        out.extend(self.blocks.m.snapshot()?);
+        Ok(out)
     }
 
     /// Simule une erreur en cours d'appel.
@@ -316,23 +371,36 @@ impl OlalaSession {
         self.tokens.clear();
     }
 
-    /// Un token dans un command buffer ; `last` = `(sortie, prefill)` au
-    /// dernier token de l'appel.
-    fn token(&mut self, id: u32, last: Option<(Head, bool)>) -> Result<()> {
+    /// Un morceau de `ids` (au plus `chunk` tokens) dans un command buffer ;
+    /// `last` = `(sortie, prefill)` au dernier morceau de l'appel.
+    fn pass(&mut self, ids: &[u32], last: Option<(Head, bool)>) -> Result<()> {
         let command_buffer = self.blocks.queue.new_command_buffer().to_owned();
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
         let mut owned = Vec::new();
         let input = self.input.clone();
+        let rows = ids.len();
         self.blocks
             .moe
-            .encode_embed(encoder, &self.embed, id, &input);
-        let hidden = self.blocks.encode_layers(encoder, &input)?;
+            .encode_embed(encoder, &self.embed, ids, &input);
+        let mut hidden = self.blocks.encode_layers(encoder, &input, rows)?;
         if let Some((head, prefill)) = last {
             if self.mode == OlalaStateMode::Upstream {
                 self.blocks.m.encode_round(encoder, prefill);
             }
             let executor = &self.blocks.v.executor;
+            if rows > 1 {
+                executor.encode_copy_with_offsets(
+                    encoder,
+                    &hidden,
+                    ((rows - 1) * self.hidden * 4) as u64,
+                    &self.last,
+                    0,
+                    self.hidden,
+                )?;
+                post_dispatch_barrier(encoder);
+                hidden = self.last.clone();
+            }
             match head {
                 Head::Token(None) => executor.encode_lm_head_argmax_buffers(
                     encoder,

@@ -1,12 +1,16 @@
-//! Decode Metal des couches M d'Olala (Mamba-3 MIMO).
+//! Decode et prefill Metal des couches M d'Olala (Mamba-3 MIMO).
 //!
-//! Un token par command buffer et par couche : projection fusionnée
+//! Une passe de `T` tokens (1 en decode) par couche : projection fusionnée
+//! (un matmul sur les `T` lignes)
 //! (`in_proj` entrelacé par tête `[z, x, dt, A, trap]` puis `in_proj_dyn`
 //! `[B, C, angles]`), normes RMS de B et C, préparation par tête (pas de temps,
 //! angle cumulé non réduit, `q`/`k` biaisés et tournés), mise à jour de l'état
 //! SSM f32 `[H, P, N]` et sortie MIMO, puis `mixer_proj`. L'ordre des
 //! opérations f32 est celui de la référence CPU (`src/olala_ref/mamba.rs`) :
-//! sommes séquentielles, contraction FMA coupée.
+//! sommes séquentielles, contraction FMA coupée. La préparation par tête et
+//! l'état SSM bouclent sur les `T` tokens dans l'ordre, un dispatch chacun :
+//! récurrence séquentielle avec état initial, identique au bit au decode
+//! token par token (pas de scan par blocs, dont la sommation différerait).
 //!
 //! Les états (angle, SSM, dernier `k` et dernier `x`) restent f32 exacts,
 //! comme `OlalaCache::exact` ; le dernier `k`/`x` alterne entre deux buffers
@@ -41,21 +45,24 @@ static inline float softplus(float x) {
     return u == 1.0f ? e : log(u) * (e / (u - 1.0f));
 }
 
-// Normes RMS (gain `1 + w`) des groupes `N` de B (tg < R) et C (tg ≥ R),
-// somme séquentielle, `N` threads.
+// Normes RMS (gain `1 + w`) des groupes `N` de B (tg.x < R) et C (tg.x ≥ R)
+// de la ligne `tg.y`, somme séquentielle, `N` threads.
 kernel void olala_m_bc_norm(
     device const float* proj [[buffer(0)]],
     device const float* b_norm [[buffer(1)]],
     device const float* c_norm [[buffer(2)]],
     device float* bc [[buffer(3)]],
-    constant uint3& dims [[buffer(4)]],
+    constant uint4& dims [[buffer(4)]],
     constant float& eps [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
-    uint g [[threadgroup_position_in_grid]]
+    uint2 tg [[threadgroup_position_in_grid]]
 ) {
     #pragma METAL fp contract(off)
     const uint n = dims.x;
     const uint rank = dims.y;
+    const uint g = tg.x;
+    proj += ulong(tg.y) * dims.w;
+    bc += ulong(tg.y) * 2u * rank * n;
     const uint src = dims.z + g * n;
     threadgroup float inv;
     if (tid == 0u) {
@@ -70,9 +77,10 @@ kernel void olala_m_bc_norm(
     bc[g * n + tid] = (proj[src + tid] * inv) * (1.0f + w);
 }
 
-// Préparation d'une tête `h`, `N` threads : coefficients `(e^{A dt},
-// (1-trap)·dt·e^{A dt}, trap·dt)`, angle `+= tanh(a)·dt·π`, `q = C + biais` et
-// `k = B + biais` tournés par paires `(i, i + N/2)`, `x` brut copié.
+// Préparation d'une tête `h` sur `rows.x` lignes dans l'ordre, `N` threads :
+// coefficients `(e^{A dt}, (1-trap)·dt·e^{A dt}, trap·dt)`, angle `+=
+// tanh(a)·dt·π` (cumul séquentiel d'une ligne à la suivante), `q = C + biais`
+// et `k = B + biais` tournés par paires `(i, i + N/2)`, `x` brut copié.
 kernel void olala_m_head(
     device const float* proj [[buffer(0)]],
     device const float* bc [[buffer(1)]],
@@ -85,7 +93,7 @@ kernel void olala_m_head(
     device float* k [[buffer(8)]],
     device float* x [[buffer(9)]],
     constant uint4& dims [[buffer(10)]],
-    constant uint& dyn_off [[buffer(11)]],
+    constant uint4& rows [[buffer(11)]],
     uint tid [[thread_index_in_threadgroup]],
     uint h [[threadgroup_position_in_grid]]
 ) {
@@ -94,64 +102,79 @@ kernel void olala_m_head(
     const uint n = dims.y;
     const uint rank = dims.z;
     const uint angles = dims.w;
+    // rows : (lignes, début de `in_proj_dyn`, largeur de `proj`, têtes).
+    const uint dyn_off = rows.y;
+    const uint heads = rows.w;
     const uint head = h * (2u * p + 3u);
-    threadgroup float dt;
-    threadgroup float cs[512];
-    threadgroup float sn[512];
-    if (tid == 0u) {
-        dt = softplus(proj[head + 2u * p] + dt_bias[h]);
-        const float a = min(-softplus(proj[head + 2u * p + 1u]), -1.0e-4f);
-        const float trap = 1.0f / (1.0f + exp(-proj[head + 2u * p + 2u]));
-        const float decay = exp(a * dt);
-        coef[h * 3u] = decay;
-        coef[h * 3u + 1u] = (1.0f - trap) * dt * decay;
-        coef[h * 3u + 2u] = trap * dt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < angles; i += n) {
-        const float raw = proj[dyn_off + 2u * rank * n + i];
-        const float value = angle[h * angles + i] + tanh(raw) * dt * M_PI_F;
-        angle[h * angles + i] = value;
-        cs[i] = cos(value);
-        sn[i] = sin(value);
-    }
-    for (uint c = tid; c < p; c += n) {
-        x[h * p + c] = proj[head + p + c];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint half_n = n / 2u;
     const uint i = tid % half_n;
     const bool low = tid < half_n;
-    for (uint r = 0u; r < rank; ++r) {
-        const uint bias = (h * rank + r) * n;
-        const uint cb = rank * n + r * n;
-        const uint bb = r * n;
-        float qv = bc[cb + tid] + c_bias[bias + tid];
-        float kv = bc[bb + tid] + b_bias[bias + tid];
-        if (i < angles) {
-            const uint lo = low ? tid : tid - half_n;
-            const uint hi = lo + half_n;
-            const float qa = bc[cb + lo] + c_bias[bias + lo];
-            const float qb = bc[cb + hi] + c_bias[bias + hi];
-            const float ka = bc[bb + lo] + b_bias[bias + lo];
-            const float kb = bc[bb + hi] + b_bias[bias + hi];
-            if (low) {
-                qv = qa * cs[i] - qb * sn[i];
-                kv = ka * cs[i] - kb * sn[i];
-            } else {
-                qv = qa * sn[i] + qb * cs[i];
-                kv = ka * sn[i] + kb * cs[i];
-            }
+    threadgroup float dt;
+    threadgroup float cs[512];
+    threadgroup float sn[512];
+    for (uint t = 0u; t < rows.x; ++t) {
+        device const float* pr = proj + ulong(t) * rows.z;
+        device const float* bct = bc + ulong(t) * 2u * rank * n;
+        device float* co = coef + ulong(t) * 3u * heads;
+        device float* qt = q + ulong(t) * heads * rank * n;
+        device float* kt = k + ulong(t) * heads * rank * n;
+        device float* xt = x + ulong(t) * heads * p;
+        if (tid == 0u) {
+            dt = softplus(pr[head + 2u * p] + dt_bias[h]);
+            const float a = min(-softplus(pr[head + 2u * p + 1u]), -1.0e-4f);
+            const float trap = 1.0f / (1.0f + exp(-pr[head + 2u * p + 2u]));
+            const float decay = exp(a * dt);
+            co[h * 3u] = decay;
+            co[h * 3u + 1u] = (1.0f - trap) * dt * decay;
+            co[h * 3u + 2u] = trap * dt;
         }
-        q[bias + tid] = qv;
-        k[bias + tid] = kv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = tid; j < angles; j += n) {
+            const float raw = pr[dyn_off + 2u * rank * n + j];
+            const float value = angle[h * angles + j] + tanh(raw) * dt * M_PI_F;
+            angle[h * angles + j] = value;
+            cs[j] = cos(value);
+            sn[j] = sin(value);
+        }
+        for (uint c = tid; c < p; c += n) {
+            xt[h * p + c] = pr[head + p + c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < rank; ++r) {
+            const uint bias = (h * rank + r) * n;
+            const uint cb = rank * n + r * n;
+            const uint bb = r * n;
+            float qv = bct[cb + tid] + c_bias[bias + tid];
+            float kv = bct[bb + tid] + b_bias[bias + tid];
+            if (i < angles) {
+                const uint lo = low ? tid : tid - half_n;
+                const uint hi = lo + half_n;
+                const float qa = bct[cb + lo] + c_bias[bias + lo];
+                const float qb = bct[cb + hi] + c_bias[bias + hi];
+                const float ka = bct[bb + lo] + b_bias[bias + lo];
+                const float kb = bct[bb + hi] + b_bias[bias + hi];
+                if (low) {
+                    qv = qa * cs[i] - qb * sn[i];
+                    kv = ka * cs[i] - kb * sn[i];
+                } else {
+                    qv = qa * sn[i] + qb * cs[i];
+                    kv = ka * sn[i] + kb * cs[i];
+                }
+            }
+            qt[bias + tid] = qv;
+            kt[bias + tid] = kv;
+        }
+        // `dt`, `cs` et `sn` sont réécrits à la ligne suivante.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// État SSM d'une ligne `(h, pi)`, `N` threads : `s·e^{A dt} + Σ_r β·v'_r k'_r
-// + Σ_r γ·v_r k_r` avec `v_r = x·mimo_x[h,r]` (terme précédent absent au
-// premier token), puis sortie `Σ_r out[h,r,pi]·(s·q_r + D·v_r)·
-// silu(z·mimo_z[h,r,pi])` par le thread 0, produits scalaires séquentiels.
+// État SSM d'une ligne `(h, pi)` sur `rows.x` tokens dans l'ordre, `N`
+// threads : `s·e^{A dt} + Σ_r β·v'_r k'_r + Σ_r γ·v_r k_r` avec `v_r =
+// x·mimo_x[h,r]` (terme précédent lu dans `k_prev`/`x_prev` pour le premier
+// token, absent à la position 0), puis sortie `Σ_r out[h,r,pi]·(s·q_r +
+// D·v_r)·silu(z·mimo_z[h,r,pi])` : le thread `r < R` fait le produit
+// séquentiel `s·q_r`, le thread 0 somme les `R` termes dans l'ordre.
 kernel void olala_m_state(
     device const float* proj [[buffer(0)]],
     device const float* coef [[buffer(1)]],
@@ -167,6 +190,7 @@ kernel void olala_m_state(
     device float* ssm [[buffer(11)]],
     device float* y [[buffer(12)]],
     constant uint4& dims [[buffer(13)]],
+    constant uint4& rows [[buffer(14)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
@@ -176,38 +200,55 @@ kernel void olala_m_state(
     const uint rank = dims.z;
     const uint pi = tg.x;
     const uint h = tg.y;
+    // rows : (lignes, largeur de `proj`, têtes).
+    const uint heads = rows.z;
+    const ulong kn = ulong(heads) * rank * n;
+    const ulong xn = ulong(heads) * p;
     threadgroup float row[1024];
+    threadgroup float hq[64];
     const uint idx = (h * p + pi) * n + tid;
-    float s = ssm[idx] * coef[h * 3u];
-    if (dims.w != 0u) {
-        for (uint r = 0u; r < rank; ++r) {
-            const float vs = x_prev[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * coef[h * 3u + 1u];
-            s = s + vs * k_prev[(h * rank + r) * n + tid];
+    float s = ssm[idx];
+    for (uint t = 0u; t < rows.x; ++t) {
+        device const float* co = coef + ulong(t) * 3u * heads;
+        device const float* kt = k + ulong(t) * kn;
+        device const float* xt = x + ulong(t) * xn;
+        device const float* qt = q + ulong(t) * kn;
+        s = s * co[h * 3u];
+        if (t > 0u || dims.w != 0u) {
+            device const float* kp = t > 0u ? kt - kn : k_prev;
+            device const float* xp = t > 0u ? xt - xn : x_prev;
+            for (uint r = 0u; r < rank; ++r) {
+                const float vs = xp[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * co[h * 3u + 1u];
+                s = s + vs * kp[(h * rank + r) * n + tid];
+            }
         }
-    }
-    for (uint r = 0u; r < rank; ++r) {
-        const float vs = x[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * coef[h * 3u + 2u];
-        s = s + vs * k[(h * rank + r) * n + tid];
+        for (uint r = 0u; r < rank; ++r) {
+            const float vs = xt[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * co[h * 3u + 2u];
+            s = s + vs * kt[(h * rank + r) * n + tid];
+        }
+        row[tid] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rank) {
+            float acc = 0.0f;
+            for (uint j = 0u; j < n; ++j) {
+                acc += row[j] * qt[(h * rank + tid) * n + j];
+            }
+            hq[tid] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            const float z = proj[ulong(t) * rows.y + h * (2u * p + 3u) + pi];
+            float acc = 0.0f;
+            for (uint r = 0u; r < rank; ++r) {
+                const uint base = (h * rank + r) * p + pi;
+                const float o = hq[r] + d_skip[h] * (xt[h * p + pi] * mimo_x[base]);
+                const float g = z * mimo_z[base];
+                acc += mimo_out[base] * o * (g * (1.0f / (1.0f + exp(-g))));
+            }
+            y[ulong(t) * xn + h * p + pi] = acc;
+        }
     }
     ssm[idx] = s;
-    row[tid] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid != 0u) {
-        return;
-    }
-    const float z = proj[h * (2u * p + 3u) + pi];
-    float acc = 0.0f;
-    for (uint r = 0u; r < rank; ++r) {
-        float hq = 0.0f;
-        for (uint j = 0u; j < n; ++j) {
-            hq += row[j] * q[(h * rank + r) * n + j];
-        }
-        const uint base = (h * rank + r) * p + pi;
-        const float o = hq + d_skip[h] * (x[h * p + pi] * mimo_x[base]);
-        const float g = z * mimo_z[base];
-        acc += mimo_out[base] * o * (g * (1.0f / (1.0f + exp(-g))));
-    }
-    y[h * p + pi] = acc;
 }
 
 // Arrondis du cache amont en fin d'appel (`round` de la référence) : dernier
@@ -268,7 +309,14 @@ impl Layout {
             c.mimo,
             c.mamba_angles(),
         );
-        if n == 0 || n > 1024 || n % 2 != 0 || angles > n / 2 || p == 0 || rank == 0 {
+        if n == 0
+            || n > 1024
+            || n % 2 != 0
+            || angles > n / 2
+            || p == 0
+            || rank == 0
+            || rank > n.min(64)
+        {
             return Err(InferError::Config(format!(
                 "olala Metal : Mamba P {p}, N {n}, R {rank}, angles {angles} non supportés"
             )));
@@ -324,12 +372,15 @@ struct MLayer {
     pos: usize,
 }
 
-/// Intermédiaires partagés par les couches.
+/// Intermédiaires partagés par les couches, `rows` lignes.
 struct Scratch {
     proj: Buffer,
     bc: Buffer,
     coef: Buffer,
     q: Buffer,
+    /// `k` `[rows, H, R, N]` et `x` `[rows, H, P]` d'un morceau.
+    k: Buffer,
+    x: Buffer,
     inner: Buffer,
     #[cfg_attr(
         not(test),
@@ -352,6 +403,8 @@ pub(crate) struct OlalaMambaMetal {
     /// Une entrée par couche du modèle, `Some` pour les couches M.
     layers: Vec<Option<MLayer>>,
     scratch: Scratch,
+    /// Tokens au plus par passe.
+    rows: usize,
 }
 
 fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
@@ -361,12 +414,13 @@ fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
 }
 
 impl OlalaMambaMetal {
-    /// Charge les couches M de `reference` sur GPU, poids copiés en f32.
+    /// Charge les couches M de `reference` sur GPU, poids copiés en f32,
+    /// intermédiaires pour des passes d'au plus `rows` tokens.
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
@@ -428,12 +482,22 @@ impl OlalaMambaMetal {
                 pos: 0,
             }));
         }
+        let rows = rows.max(1);
+        let private = |len: usize| {
+            executor.device().new_buffer(
+                (4 * rows * len) as u64,
+                metal::MTLResourceOptions::StorageModePrivate,
+            )
+        };
+        let k_len = layout.heads * layout.rank * layout.n;
         let scratch = Scratch {
-            proj: buffer(layout.rows),
-            bc: buffer(2 * layout.rank * layout.n),
-            coef: buffer(3 * layout.heads),
-            q: buffer(layout.heads * layout.rank * layout.n),
-            inner: buffer(layout.inner()),
+            proj: private(layout.rows),
+            bc: private(2 * layout.rank * layout.n),
+            coef: private(3 * layout.heads),
+            q: private(k_len),
+            k: private(k_len),
+            x: private(layout.inner()),
+            inner: private(layout.inner()),
             y: buffer(layout.hidden),
         };
         Ok(Self {
@@ -444,6 +508,7 @@ impl OlalaMambaMetal {
             eps: c.norm_eps,
             layers,
             scratch,
+            rows,
         })
     }
 
@@ -484,6 +549,30 @@ impl OlalaMambaMetal {
     /// Repart de la position 0 (après remise à zéro de [`Self::reset_buffers`]).
     pub(super) fn reset(&mut self) {
         self.layers.iter_mut().flatten().for_each(|l| l.pos = 0);
+    }
+
+    /// États des couches M, bits par couche : SSM, angle, dernier `k` et `x`.
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> Result<Vec<(String, Vec<u32>)>> {
+        let lay = self.layout;
+        let mut out = Vec::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let Some(l) = layer else { continue };
+            let last = (l.pos + 1) % 2;
+            for (what, buffer, len) in [
+                ("ssm", &l.ssm, lay.inner() * lay.n),
+                ("angle", &l.angle, lay.heads * lay.angles),
+                ("k", &l.k[last], lay.heads * lay.rank * lay.n),
+                ("x", &l.x[last], lay.inner()),
+            ] {
+                let bits = read_f32_buffer(buffer, len)?
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                out.push((format!("couche {index} {what}"), bits));
+            }
+        }
+        Ok(out)
     }
 
     /// Vrai si `layer` est une couche M chargée.
@@ -530,26 +619,36 @@ impl OlalaMambaMetal {
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
         let y = self.scratch.y.clone();
-        self.encode(encoder, layer, &x_buf, &y)?;
+        self.encode(encoder, layer, &x_buf, &y, 1)?;
         guard.end();
         commit_and_wait(&command_buffer)?;
         read_f32_buffer(&y, self.layout.hidden)
     }
 
-    /// Encode le mélangeur de la couche M `layer` sur `x` `[hidden]` → `y`
-    /// `[hidden]` et avance l'état d'un token.
+    /// Encode le mélangeur de la couche M `layer` sur `rows` tokens, `x`
+    /// `[rows, hidden]` → `y` `[rows, hidden]`, et avance l'état d'autant :
+    /// projections en un matmul, récurrence séquentielle des tokens dans un
+    /// dispatch (même ordre f32 que le decode d'un token).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche M ou sur encodage.
+    /// Renvoie une erreur si `layer` n'est pas une couche M, si `rows` dépasse
+    /// la capacité ou sur encodage.
     pub(super) fn encode(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
         layer: usize,
         x_buf: &Buffer,
         y: &Buffer,
+        rows: usize,
     ) -> Result<()> {
         let lay = self.layout;
+        if rows == 0 || rows > self.rows {
+            return Err(InferError::Shape(format!(
+                "olala Metal : {rows} lignes pour une capacité de {}",
+                self.rows
+            )));
+        }
         let Self {
             executor,
             kernels,
@@ -562,11 +661,18 @@ impl OlalaMambaMetal {
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} non M")))?;
-        let (cur, prev) = (state.pos % 2, (state.pos + 1) % 2);
+        let (last, prev) = ((state.pos + rows + 1) % 2, (state.pos + 1) % 2);
+        // Un token écrit `k`/`x` directement dans l'état ; un morceau passe
+        // par le scratch, dernière ligne copiée après la récurrence.
+        let (k_rows, x_rows) = if rows == 1 {
+            (state.k[last].clone(), state.x[last].clone())
+        } else {
+            (scratch.k.clone(), scratch.x.clone())
+        };
         executor.encode_matmul_weight_buffers(
             encoder,
             x_buf,
-            1,
+            rows,
             lay.hidden,
             &state.proj,
             &scratch.proj,
@@ -581,10 +687,15 @@ impl OlalaMambaMetal {
         set_value(
             encoder,
             4,
-            &[lay.n as u32, lay.rank as u32, lay.dyn_off as u32],
+            &[
+                lay.n as u32,
+                lay.rank as u32,
+                lay.dyn_off as u32,
+                lay.rows as u32,
+            ],
         );
         set_value(encoder, 5, eps);
-        dispatch(encoder, (2 * lay.rank, 1), lay.n);
+        dispatch(encoder, (2 * lay.rank, rows), lay.n);
         encoder.set_compute_pipeline_state(&kernels.head);
         bind(
             encoder,
@@ -597,12 +708,21 @@ impl OlalaMambaMetal {
                 &state.angle,
                 &scratch.coef,
                 &scratch.q,
-                &state.k[cur],
-                &state.x[cur],
+                &k_rows,
+                &x_rows,
             ],
         );
         set_value(encoder, 10, &lay.dims(lay.angles));
-        set_value(encoder, 11, &(lay.dyn_off as u32));
+        set_value(
+            encoder,
+            11,
+            &[
+                rows as u32,
+                lay.dyn_off as u32,
+                lay.rows as u32,
+                lay.heads as u32,
+            ],
+        );
         dispatch(encoder, (lay.heads, 1), lay.n);
         encoder.set_compute_pipeline_state(&kernels.state);
         bind(
@@ -611,8 +731,8 @@ impl OlalaMambaMetal {
                 &scratch.proj,
                 &scratch.coef,
                 &scratch.q,
-                &state.k[cur],
-                &state.x[cur],
+                &k_rows,
+                &x_rows,
                 &state.k[prev],
                 &state.x[prev],
                 &state.mimo_x,
@@ -624,18 +744,44 @@ impl OlalaMambaMetal {
             ],
         );
         set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
+        set_value(
+            encoder,
+            14,
+            &[rows as u32, lay.rows as u32, lay.heads as u32, 0],
+        );
         dispatch(encoder, (lay.p, lay.heads), lay.n);
+        if rows > 1 {
+            let k_len = lay.heads * lay.rank * lay.n;
+            let tail = |len: usize| ((rows - 1) * len * 4) as u64;
+            executor.encode_copy_with_offsets(
+                encoder,
+                &scratch.k,
+                tail(k_len),
+                &state.k[last],
+                0,
+                k_len,
+            )?;
+            executor.encode_copy_with_offsets(
+                encoder,
+                &scratch.x,
+                tail(lay.inner()),
+                &state.x[last],
+                0,
+                lay.inner(),
+            )?;
+            post_dispatch_barrier(encoder);
+        }
         executor.encode_matmul_weight_buffers(
             encoder,
             &scratch.inner,
-            1,
+            rows,
             lay.inner(),
             &state.mixer_proj,
             y,
             true,
         )?;
         post_dispatch_barrier(encoder);
-        state.pos += 1;
+        state.pos += rows;
         Ok(())
     }
 }

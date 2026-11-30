@@ -18,7 +18,9 @@ pub fn is_olala_model_dir(dir: &Path) -> bool {
 
 /// Octets résidents estimés d'un checkpoint Olala chargé sur Metal : poids f32
 /// sauf experts, embeddings et lm_head gardés en bf16, anneau KV bf16 des
-/// couches V et transitoire de conversion du plus gros tenseur en f32.
+/// couches V (`W + morceau` lignes), intermédiaires f32 d'un morceau de
+/// prefill et transitoire de conversion du plus gros tenseur en f32. Le
+/// morceau est compté à son maximum (1024 tokens).
 pub fn resident_bytes(ckpt: &crate::qwen_loader::olala::OlalaCheckpoint) -> u64 {
     use crate::qwen_loader::olala::OlalaLayerKind;
     let c = &ckpt.config;
@@ -37,8 +39,18 @@ pub fn resident_bytes(ckpt: &crate::qwen_loader::olala::OlalaCheckpoint) -> u64 
         .iter()
         .filter(|k| **k == OlalaLayerKind::Attention)
         .count() as u64;
-    let kv = 2 * (c.window as u64 + 1) * (c.noise_heads() * c.head_dim) as u64 * 2;
-    total + attention * kv + largest
+    const CHUNK: u64 = 1024;
+    let kv = 2 * (c.window as u64 + CHUNK) * (c.noise_heads() * c.head_dim) as u64 * 2;
+    // Par token d'un morceau : projection, q, ctx et gate V (au plus
+    // 5·heads·head_dim), projection et q/k/x Mamba, fin de bloc.
+    let mamba_rows = (c.in_proj_width() + c.in_proj_dyn_width()) as u64
+        + 2 * (c.mamba_heads() * c.mimo * c.mamba_state) as u64
+        + 2 * (c.mamba_heads() * c.mamba_headdim) as u64;
+    let moe_rows = (6 * c.hidden + 2 * c.routed_dim + c.top_k * (c.routed_inter + 1)) as u64
+        + c.shared_inter as u64;
+    let per_token = 4 * (mamba_rows + moe_rows + (5 * c.heads * c.head_dim) as u64);
+    let scores = 4 * (16_u64 << 20).max((c.heads * (c.window + 1)) as u64);
+    total + attention * kv + CHUNK * per_token + scores + largest
 }
 
 /// [`resident_bytes`] du checkpoint de `dir`.
