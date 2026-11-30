@@ -43,18 +43,19 @@ pub(crate) struct OlalaBlocksMetal {
 }
 
 impl OlalaBlocksMetal {
-    /// Charge toutes les couches de `reference` (anneau KV de `W + 1` lignes).
+    /// Charge toutes les couches de `reference` pour des passes d'au plus
+    /// `rows` tokens (anneau KV de `W + rows` lignes).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize) -> Result<Self> {
         let c = &reference.checkpoint().config;
-        let v = OlalaAttnMetal::new(reference)?;
-        let m = OlalaMambaMetal::new(reference)?;
-        let moe = OlalaMoeMetal::new(reference)?;
+        let v = OlalaAttnMetal::new(reference, rows)?;
+        let m = OlalaMambaMetal::new(reference, rows)?;
+        let moe = OlalaMoeMetal::new(reference, rows)?;
         let queue = v.executor.device().new_command_queue();
-        let zeros = vec![0.0; c.hidden];
+        let zeros = vec![0.0; rows * c.hidden];
         let io = [0, 1].map(|_| f32_buffer(&v.executor, &zeros));
         let y = f32_buffer(&v.executor, &zeros);
         Ok(Self {
@@ -143,8 +144,8 @@ impl OlalaBlocksMetal {
             let x_buf = f32_buffer(&self.v.executor, row);
             parts.push(self.run(&out, |s, encoder| {
                 let y = s.y.clone();
-                s.encode_mixer(encoder, layer, &x_buf, &y)?;
-                s.moe.encode(encoder, layer, &x_buf, &y, &out)
+                s.encode_mixer(encoder, layer, &x_buf, &y, 1)?;
+                s.moe.encode(encoder, layer, &x_buf, &y, &out, 1)
             })?);
         }
         Self::collect(rows.len(), self.hidden, parts)
@@ -175,7 +176,7 @@ impl OlalaBlocksMetal {
             let x_buf = f32_buffer(&self.v.executor, xr);
             let y_buf = f32_buffer(&self.v.executor, yr);
             parts.push(self.run(&out, |s, encoder| {
-                s.moe.encode(encoder, layer, &x_buf, &y_buf, &out)
+                s.moe.encode(encoder, layer, &x_buf, &y_buf, &out, 1)
             })?);
         }
         Self::collect(pairs.len(), self.hidden, parts)
@@ -201,23 +202,24 @@ impl OlalaBlocksMetal {
         for row in &rows {
             let input = f32_buffer(&self.v.executor, row);
             let (h, _, _) = self.run(&out, |s, encoder| {
-                s.encode_layers(encoder, &input).map(drop)
+                s.encode_layers(encoder, &input, 1).map(drop)
             })?;
             hidden.extend(h);
         }
         Tensor::from_vec(vec![rows.len(), self.hidden], hidden)
     }
 
-    /// Encode toutes les couches d'un token sur `input` `[hidden]` et renvoie
-    /// le buffer du résiduel final.
+    /// Encode toutes les couches de `rows` tokens sur `input` `[rows, hidden]`
+    /// et renvoie le buffer du résiduel final `[rows, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur encodage.
+    /// Renvoie une erreur sur encodage ou si `rows` dépasse la capacité.
     pub(super) fn encode_layers(
         &mut self,
         encoder: &metal::ComputeCommandEncoderRef,
         input: &Buffer,
+        rows: usize,
     ) -> Result<Buffer> {
         let y = self.y.clone();
         for layer in 0..self.layers {
@@ -227,8 +229,8 @@ impl OlalaBlocksMetal {
                 self.io[layer % 2].clone()
             };
             let dst = self.io[(layer + 1) % 2].clone();
-            self.encode_mixer(encoder, layer, &src, &y)?;
-            self.moe.encode(encoder, layer, &src, &y, &dst)?;
+            self.encode_mixer(encoder, layer, &src, &y, rows)?;
+            self.moe.encode(encoder, layer, &src, &y, &dst, rows)?;
         }
         Ok(self.io[self.layers % 2].clone())
     }
@@ -239,11 +241,12 @@ impl OlalaBlocksMetal {
         layer: usize,
         x: &Buffer,
         y: &Buffer,
+        rows: usize,
     ) -> Result<()> {
         if self.v.is_attention(layer) {
-            self.v.encode(encoder, layer, x, y)
+            self.v.encode(encoder, layer, x, y, rows)
         } else {
-            self.m.encode(encoder, layer, x, y)
+            self.m.encode(encoder, layer, x, y, rows)
         }
     }
 }

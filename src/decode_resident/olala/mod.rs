@@ -1,9 +1,10 @@
-//! Decode Metal des couches V d'Olala (attention TPA différentielle).
+//! Decode et prefill Metal des couches V d'Olala (attention TPA différentielle).
 //!
-//! Un token par command buffer et par couche : une projection fusionnée
+//! Une passe de `T` tokens (1 en decode) par couche : une projection fusionnée
 //! (`c_q`, `W_A`/`W_B` de K et V, `shift_proj`, `lambda_proj`, `gate_proj`),
-//! normes et token shift, attention à softcap sur un anneau KV bf16 de `W + 1`
-//! lignes (fenêtre glissante `[pos − W, pos]`, sans borne de longueur), combinaison
+//! normes et token shift, attention causale à softcap sur un anneau KV bf16 de
+//! `W + T_max` lignes (fenêtre glissante `[pos − W, pos]`, sans borne de
+//! longueur ; le K/V d'une passe est écrit avant l'attention), combinaison
 //! différentielle et gate, puis `mixer_proj`. Chaque kernel transcrit l'ordre
 //! des opérations f32 de la référence CPU (`src/olala_ref/attention.rs`) :
 //! sommes séquentielles, contraction FMA coupée, arrondis bf16 de `q`/`k`/`v`
@@ -56,19 +57,26 @@ static inline float bf16r(float v) {
     return as_type<float>(b);
 }
 
-// q : un threadgroup de `d` threads par tête. Norme RMS à gain `1 + w`
-// (somme séquentielle), échelle `scaler[h]·ln(min(pos+1, W))`, arrondi bf16.
+// q : un threadgroup de `d` threads par (tête, ligne `t`). Norme RMS à gain
+// `1 + w` (somme séquentielle), échelle `scaler[h]·ln(min(pos_t+1, W))`
+// (`log_pos[t]`, calculé sur CPU), arrondi bf16.
 kernel void olala_q_prep(
     device const float* proj [[buffer(0)]],
     device const float* gain [[buffer(1)]],
     device const float* scaler [[buffer(2)]],
     device float* q [[buffer(3)]],
-    constant uint& d [[buffer(4)]],
-    constant float2& eps_log_pos [[buffer(5)]],
+    constant uint3& dims [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant float* log_pos [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
-    uint h [[threadgroup_position_in_grid]]
+    uint2 tg [[threadgroup_position_in_grid]]
 ) {
     #pragma METAL fp contract(off)
+    const uint d = dims.x;
+    const uint h = tg.x;
+    const uint t = tg.y;
+    proj += ulong(t) * dims.y;
+    q += ulong(t) * dims.z * d;
     threadgroup float inv;
     if (tid == 0u) {
         float ss = 0.0f;
@@ -76,18 +84,33 @@ kernel void olala_q_prep(
             const float v = proj[h * d + c];
             ss += v * v;
         }
-        inv = 1.0f / sqrt(ss / float(d) + eps_log_pos.x);
+        inv = 1.0f / sqrt(ss / float(d) + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint i = h * d + tid;
-    const float s = scaler[h] * eps_log_pos.y;
+    const float s = scaler[h] * log_pos[t];
     q[i] = bf16r(((proj[i] * inv) * (1.0f + gain[tid])) * s);
 }
 
-// K (tg.y = 0) et V (tg.y = 1) d'une tête KV `tg.x`, `d` threads :
-// `(A·B)/R`, token shift `α·brut_{t-1} + (1-α)·brut_t` (absent à la position
-// 0), brut courant rangé dans `prev`, norme RMS `1 + w` de K, arrondi bf16
-// écrit dans la ligne `slot` de l'anneau KV.
+// `(A·B)/R` brut de la tête KV `j` (K ou V selon les décalages) d'une ligne.
+static inline float olala_tpa_raw(
+    device const float* proj, uint a_off, uint b_off, uint j, uint rank, uint d, uint tid
+) {
+    #pragma METAL fp contract(off)
+    float raw = 0.0f;
+    for (uint r = 0u; r < rank; ++r) {
+        raw += proj[a_off + j * rank + r] * proj[b_off + r * d + tid];
+    }
+    return raw / float(rank);
+}
+
+// K (tg.y pair) et V (tg.y impair) d'une tête KV `tg.x` à la ligne
+// `t = tg.y / 2`, `d` threads : `(A·B)/R`, token shift `α·brut_{t-1} +
+// (1-α)·brut_t` (absent à la position 0 ; le brut précédent est recalculé
+// depuis la ligne `t - 1`, ou lu dans `prev` pour `t = 0`), norme RMS `1 + w`
+// de K, arrondi bf16 écrit dans la ligne `(slot0 + t) % ring` de l'anneau KV.
+// Le brut de la dernière ligne va dans `prev` pour un seul token, sinon dans
+// `last` (copié dans `prev` après le dispatch : `prev` est encore lu).
 kernel void olala_kv_prep(
     device const float* proj [[buffer(0)]],
     device const float* k_norm [[buffer(1)]],
@@ -98,7 +121,8 @@ kernel void olala_kv_prep(
     constant uint4& tpa [[buffer(6)]],
     constant uint2& shift [[buffer(7)]],
     constant float& eps [[buffer(8)]],
-    constant uint& slot [[buffer(9)]],
+    constant uint4& rows [[buffer(9)]],
+    device float* last [[buffer(10)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
@@ -107,21 +131,32 @@ kernel void olala_kv_prep(
     const uint rank = dims.y;
     const uint d = dims.z;
     const uint j = tg.x;
-    const bool is_v = tg.y == 1u;
+    const bool is_v = (tg.y & 1u) == 1u;
+    const uint t = tg.y / 2u;
+    const uint count = rows.x;
+    const uint stride = rows.w;
     const uint a_off = is_v ? tpa.z : tpa.x;
     const uint b_off = is_v ? tpa.w : tpa.y;
-    float raw = 0.0f;
-    for (uint r = 0u; r < rank; ++r) {
-        raw += proj[a_off + j * rank + r] * proj[b_off + r * d + tid];
-    }
-    raw /= float(rank);
+    device const float* pr = proj + ulong(t) * stride;
+    const float raw = olala_tpa_raw(pr, a_off, b_off, j, rank, d, tid);
     const uint cell = (is_v ? kv * d : 0u) + j * d + tid;
     float value = raw;
-    if (dims.w != 0u) {
-        const float al = 1.0f / (1.0f + exp(-proj[(is_v ? shift.y : shift.x) + j]));
-        value = al * prev[cell] + (1.0f - al) * raw;
+    // dims.w : la première ligne a un token précédent.
+    if (t > 0u || dims.w != 0u) {
+        const float before = t > 0u
+            ? olala_tpa_raw(pr - stride, a_off, b_off, j, rank, d, tid)
+            : prev[cell];
+        const float al = 1.0f / (1.0f + exp(-pr[(is_v ? shift.y : shift.x) + j]));
+        value = al * before + (1.0f - al) * raw;
     }
-    prev[cell] = raw;
+    if (t + 1u == count) {
+        if (count == 1u) {
+            prev[cell] = raw;
+        } else {
+            last[cell] = raw;
+        }
+    }
+    const uint slot = (rows.y + t) % rows.z;
     const ulong row_off = ulong(slot) * kv * d + j * d + tid;
     if (is_v) {
         values[row_off] = bfloat(bf16r(value));
@@ -142,10 +177,12 @@ kernel void olala_kv_prep(
     keys[row_off] = bfloat(bf16r((value * inv) * (1.0f + k_norm[tid])));
 }
 
-// Attention decode à softcap, 256 threads par tête q : scores des `count`
-// positions logiques `first..first+count` (ligne `pos % cap` de l'anneau,
-// produit séquentiel), `cap·tanh(s·scale/cap)`, softmax séquentiel (thread 0),
-// sortie `Σ (e/Σe)·v` dans l'ordre des positions, comme la référence.
+// Attention causale à softcap, 256 threads par (tête q, ligne `t0 + tg.y`) :
+// la ligne à la position `p = pos0 + t` voit les positions `first..=p`, `first
+// = max(p − W, 0)` (ligne `pos % cap` de l'anneau). Scores à produit
+// séquentiel, `cap·tanh(s·scale/cap)`, softmax séquentiel (thread 0), sortie
+// `Σ (e/Σe)·v` dans l'ordre des positions, comme la référence ; chaque ligne
+// refait exactement le calcul du decode d'un token.
 kernel void olala_attention_softcap_bf16(
     device const float* q [[buffer(0)]],
     device const bfloat* keys [[buffer(1)]],
@@ -153,21 +190,27 @@ kernel void olala_attention_softcap_bf16(
     device float* scores [[buffer(3)]],
     device float* out [[buffer(4)]],
     constant uint4& dims [[buffer(5)]],
-    constant uint2& ring [[buffer(6)]],
+    constant uint4& ring [[buffer(6)]],
     constant float2& scale_cap [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]],
-    uint q_head [[threadgroup_position_in_grid]]
+    uint2 tg [[threadgroup_position_in_grid]]
 ) {
     #pragma METAL fp contract(off)
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint d = dims.z;
-    const uint count = dims.w;
-    const uint first = ring.x;
-    const uint cap = ring.y;
+    // ring : (pos0, W, cap, largeur d'une ligne de scores) ; t0 = dims.w.
+    const uint t = dims.w + tg.y;
+    const uint p = ring.x + t;
+    const uint first = p > ring.y ? p - ring.y : 0u;
+    const uint count = p + 1u - first;
+    const uint cap = ring.z;
+    const uint q_head = tg.x;
+    q += ulong(t) * q_heads * d;
+    out += ulong(t) * q_heads * d;
     const uint kv_head = q_head / (q_heads / kv_heads);
     const uint kv_dim = kv_heads * d;
-    const ulong base = ulong(q_head) * cap;
+    const ulong base = (ulong(tg.y) * q_heads + q_head) * ring.w;
     for (uint i = tid; i < count; i += 256u) {
         const ulong row = ulong((first + i) % cap) * kv_dim + kv_head * d;
         float dot = 0.0f;
@@ -203,7 +246,7 @@ kernel void olala_attention_softcap_bf16(
 }
 
 // Combinaison différentielle par groupe (`signal − σ(λ)·bruit`, sorties
-// d'attention arrondies en bf16) puis gate `silu(g + biais)`.
+// d'attention arrondies en bf16) puis gate `silu(g + biais)`, `rows.x` lignes.
 kernel void olala_diff_gate(
     device const float* ctx [[buffer(0)]],
     device const float* proj [[buffer(1)]],
@@ -211,14 +254,21 @@ kernel void olala_diff_gate(
     constant uint4& dims [[buffer(3)]],
     constant uint2& offsets [[buffer(4)]],
     constant float& gate_bias [[buffer(5)]],
-    uint idx [[thread_position_in_grid]]
+    constant uint3& rows [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
 ) {
     #pragma METAL fp contract(off)
     const uint group = dims.y;
     const uint d = dims.z;
-    if (idx >= dims.w) {
+    if (gid >= rows.x * dims.w) {
         return;
     }
+    // rows : (lignes, largeur de `proj`, largeur de `ctx`).
+    const uint t = gid / dims.w;
+    const uint idx = gid % dims.w;
+    ctx += ulong(t) * rows.z;
+    proj += ulong(t) * rows.y;
+    out += ulong(t) * dims.w;
     const uint snr = group - 1u;
     const uint c = idx % d;
     const uint i = (idx / d) % snr;
@@ -230,6 +280,18 @@ kernel void olala_diff_gate(
     out[idx] = (sig - lam * noise) * (gv * (1.0f / (1.0f + exp(-gv))));
 }
 "#;
+
+/// Tokens au plus par passe : `ln(min(pos + 1, W))` de chaque ligne part en
+/// `set_bytes` (4 Kio).
+pub(crate) const MAX_ROWS: usize = 1024;
+
+/// Scores f32 d'attention d'une passe : une ligne `[heads, ring]` au moins,
+/// sinon un budget fixe découpé en sous-passes de lignes.
+const SCORES_BUDGET: usize = 16 << 20;
+
+fn scores_len(heads: usize, ring: usize, rows: usize) -> usize {
+    (heads * ring).max(SCORES_BUDGET.min(rows * heads * ring))
+}
 
 /// Pipelines des couches V.
 struct Kernels {
@@ -331,6 +393,9 @@ struct Scratch {
     scores: Buffer,
     ctx: Buffer,
     gated: Buffer,
+    /// `[2, kv·d]` : K/V bruts du dernier token d'un morceau, avant copie
+    /// dans `VLayer::prev`.
+    last: Buffer,
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "chemin couche par couche des tests")
@@ -349,8 +414,11 @@ pub(crate) struct OlalaAttnMetal {
     kernels: Kernels,
     layout: Layout,
     window: usize,
-    /// Lignes de l'anneau KV : `W + 1`.
+    /// Lignes de l'anneau KV : `W + rows` (un morceau de `rows` tokens écrit
+    /// son K/V avant l'attention sans écraser une position encore visible).
     ring: usize,
+    /// Tokens au plus par passe.
+    rows: usize,
     eps: f32,
     gate_bias: f32,
     softmax_scale: f32,
@@ -406,19 +474,24 @@ fn dispatch(encoder: &ComputeCommandEncoderRef, groups: (usize, usize), threads:
 }
 
 impl OlalaAttnMetal {
-    /// Charge les couches V de `reference` sur GPU, anneau KV de `W + 1`
-    /// lignes par couche.
+    /// Charge les couches V de `reference` sur GPU pour des passes d'au plus
+    /// `rows` tokens (1 à [`MAX_ROWS`]), anneau KV de `W + rows` lignes.
     ///
     /// Les poids sont copiés en f32 (exacts, la fixture mêle f32 et bf16).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
-        let ring = c.window + 1;
+        if rows == 0 || rows > MAX_ROWS {
+            return Err(InferError::Config(format!(
+                "olala Metal : morceau de {rows} tokens hors [1, {MAX_ROWS}]"
+            )));
+        }
+        let ring = c.window + rows;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let kv_bytes = (ring * layout.kv * layout.d * 2) as u64;
@@ -478,12 +551,18 @@ impl OlalaAttnMetal {
             }));
         }
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
+        let private = |len: usize| {
+            executor
+                .device()
+                .new_buffer(4 * len as u64, MTLResourceOptions::StorageModePrivate)
+        };
         let scratch = Scratch {
-            proj: buffer(layout.rows),
-            q: buffer(layout.heads * layout.d),
-            scores: buffer(layout.heads * ring),
-            ctx: buffer(layout.heads * layout.d),
-            gated: buffer(layout.gated()),
+            proj: private(rows * layout.rows),
+            q: private(rows * layout.heads * layout.d),
+            scores: private(scores_len(layout.heads, ring, rows)),
+            ctx: private(rows * layout.heads * layout.d),
+            gated: private(rows * layout.gated()),
+            last: private(2 * layout.kv * layout.d),
             y: buffer(layout.hidden),
         };
         Ok(Self {
@@ -493,6 +572,7 @@ impl OlalaAttnMetal {
             layout,
             window: c.window,
             ring,
+            rows,
             eps: c.norm_eps,
             gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
@@ -531,6 +611,43 @@ impl OlalaAttnMetal {
         self.layers.iter_mut().flatten().for_each(|l| l.pos = 0);
     }
 
+    /// États des couches V, bits par couche : K/V bruts du dernier token puis
+    /// lignes K et V des positions encore visibles `[pos − W, pos)`, dans
+    /// l'ordre des positions (indépendant de la taille de l'anneau).
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> Result<Vec<(String, Vec<u32>)>> {
+        let width = self.layout.kv * self.layout.d;
+        let mut out = Vec::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let Some(l) = layer else { continue };
+            let prev = read_f32_buffer(&l.prev, 2 * width)?;
+            out.push((
+                format!("couche {index} prev"),
+                prev.iter().map(|v| v.to_bits()).collect(),
+            ));
+            for (what, buffer) in [("K", &l.keys), ("V", &l.values)] {
+                let shared = self
+                    .executor
+                    .device()
+                    .new_buffer(buffer.length(), MTLResourceOptions::StorageModeShared);
+                let command_buffer = self.queue.new_command_buffer().to_owned();
+                let blit = command_buffer.new_blit_command_encoder();
+                blit.copy_from_buffer(buffer, 0, &shared, 0, buffer.length());
+                blit.end_encoding();
+                commit_and_wait(&command_buffer)?;
+                let all = crate::metal_backend::read_u16_buffer(&shared, self.ring * width)?;
+                let rows = (l.pos.saturating_sub(self.window)..l.pos).flat_map(|p| {
+                    let slot = p % self.ring;
+                    all[slot * width..(slot + 1) * width]
+                        .iter()
+                        .map(|&v| u32::from(v))
+                });
+                out.push((format!("couche {index} {what}"), rows.collect()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Vrai si `layer` est une couche V chargée.
     pub(crate) fn is_attention(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
@@ -548,26 +665,37 @@ impl OlalaAttnMetal {
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
         let y = self.scratch.y.clone();
-        self.encode(encoder, layer, &x_buf, &y)?;
+        self.encode(encoder, layer, &x_buf, &y, 1)?;
         guard.end();
         commit_and_wait(&command_buffer)?;
         read_f32_buffer(&y, self.layout.hidden)
     }
 
-    /// Encode le mélangeur de la couche V `layer` sur `x` `[hidden]` → `y`
-    /// `[hidden]` et avance la position d'un token.
+    /// Encode le mélangeur de la couche V `layer` sur `rows` tokens, `x`
+    /// `[rows, hidden]` → `y` `[rows, hidden]`, et avance la position d'autant.
+    /// Chaque ligne refait le calcul du decode d'un token dans le même ordre
+    /// f32 : le K/V du morceau est écrit dans l'anneau avant l'attention.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche V ou sur encodage.
+    /// Renvoie une erreur si `layer` n'est pas une couche V, si `rows` dépasse
+    /// la capacité, sur position hors u32 ou sur encodage.
     pub(super) fn encode(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
         layer: usize,
         x_buf: &Buffer,
         y: &Buffer,
+        rows: usize,
     ) -> Result<()> {
         let lay = self.layout;
+        let (window, ring) = (self.window, self.ring);
+        if rows == 0 || rows > self.rows {
+            return Err(InferError::Shape(format!(
+                "olala Metal : {rows} lignes pour une capacité de {}",
+                self.rows
+            )));
+        }
         let Self {
             executor,
             kernels,
@@ -580,11 +708,16 @@ impl OlalaAttnMetal {
             .and_then(Option::as_mut)
             .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} non V")))?;
         let pos = state.pos;
-        let log_pos = ((pos + 1).min(self.window) as f32).ln();
+        let pos_u32 = u32::try_from(pos + rows)
+            .map(|end| end - rows as u32)
+            .map_err(|_| InferError::Config("olala Metal : position hors u32".into()))?;
+        let log_pos: Vec<f32> = (pos..pos + rows)
+            .map(|p| ((p + 1).min(window) as f32).ln())
+            .collect();
         executor.encode_matmul_weight_buffers(
             encoder,
             x_buf,
-            1,
+            rows,
             lay.hidden,
             &state.proj,
             &scratch.proj,
@@ -596,9 +729,18 @@ impl OlalaAttnMetal {
         encoder.set_buffer(1, Some(&state.q_norm), 0);
         encoder.set_buffer(2, Some(&state.scaler), 0);
         encoder.set_buffer(3, Some(&scratch.q), 0);
-        set_value(encoder, 4, &(lay.d as u32));
-        set_value(encoder, 5, &[self.eps, log_pos]);
-        dispatch(encoder, (lay.heads, 1), lay.d);
+        set_value(
+            encoder,
+            4,
+            &[lay.d as u32, lay.rows as u32, lay.heads as u32],
+        );
+        set_value(encoder, 5, &self.eps);
+        encoder.set_bytes(
+            6,
+            std::mem::size_of_val(log_pos.as_slice()) as u64,
+            log_pos.as_ptr().cast(),
+        );
+        dispatch(encoder, (lay.heads, rows), lay.d);
         encoder.set_compute_pipeline_state(&kernels.kv_prep);
         encoder.set_buffer(0, Some(&scratch.proj), 0);
         encoder.set_buffer(1, Some(&state.k_norm), 0);
@@ -627,38 +769,53 @@ impl OlalaAttnMetal {
         );
         set_value(encoder, 7, &[lay.shift_k as u32, lay.shift_v as u32]);
         set_value(encoder, 8, &self.eps);
-        set_value(encoder, 9, &((pos % self.ring) as u32));
-        dispatch(encoder, (lay.kv, 2), lay.d);
-        // Positions visibles `[pos − W, pos]`, au plus `W + 1` lignes.
-        let first = pos.saturating_sub(self.window);
-        let as_u32 = |v: usize, what: &str| {
-            u32::try_from(v)
-                .map_err(|_| InferError::Config(format!("olala Metal : {what} hors u32")))
-        };
+        set_value(
+            encoder,
+            9,
+            &[
+                rows as u32,
+                (pos % ring) as u32,
+                ring as u32,
+                lay.rows as u32,
+            ],
+        );
+        encoder.set_buffer(10, Some(&scratch.last), 0);
+        dispatch(encoder, (lay.kv, 2 * rows), lay.d);
+        if rows > 1 {
+            executor.encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
+            post_dispatch_barrier(encoder);
+        }
         encoder.set_compute_pipeline_state(&kernels.attention);
         encoder.set_buffer(0, Some(&scratch.q), 0);
         encoder.set_buffer(1, Some(&state.keys), 0);
         encoder.set_buffer(2, Some(&state.values), 0);
         encoder.set_buffer(3, Some(&scratch.scores), 0);
         encoder.set_buffer(4, Some(&scratch.ctx), 0);
-        set_value(
-            encoder,
-            5,
-            &[
-                lay.heads as u32,
-                lay.kv as u32,
-                lay.d as u32,
-                (pos + 1 - first) as u32,
-            ],
-        );
-        // `first % ring` suffit : seule la ligne `(first + i) % ring` compte.
-        set_value(
-            encoder,
-            6,
-            &[as_u32(first % self.ring, "position")?, self.ring as u32],
-        );
         set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
-        dispatch(encoder, (lay.heads, 1), 256);
+        // Sous-passes de lignes : la ligne `[heads, largeur]` de scores de
+        // chaque token tient dans le budget, largeur = positions visibles du
+        // dernier token de la sous-passe.
+        let budget = scratch.scores.length() as usize / 4;
+        let visible = |t: usize| (pos + t).min(window) + 1;
+        let mut t0 = 0;
+        while t0 < rows {
+            let mut t1 = t0 + 1;
+            while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
+                t1 += 1;
+            }
+            set_value(
+                encoder,
+                5,
+                &[lay.heads as u32, lay.kv as u32, lay.d as u32, t0 as u32],
+            );
+            set_value(
+                encoder,
+                6,
+                &[pos_u32, window as u32, ring as u32, visible(t1 - 1) as u32],
+            );
+            dispatch(encoder, (lay.heads, t1 - t0), 256);
+            t0 = t1;
+        }
         encoder.set_compute_pipeline_state(&kernels.diff_gate);
         encoder.set_buffer(0, Some(&scratch.ctx), 0);
         encoder.set_buffer(1, Some(&scratch.proj), 0);
@@ -675,18 +832,23 @@ impl OlalaAttnMetal {
         );
         set_value(encoder, 4, &[lay.lambda as u32, lay.gate as u32]);
         set_value(encoder, 5, &self.gate_bias);
-        dispatch(encoder, (lay.gated().div_ceil(256), 1), 256);
+        set_value(
+            encoder,
+            6,
+            &[rows as u32, lay.rows as u32, (lay.heads * lay.d) as u32],
+        );
+        dispatch(encoder, ((rows * lay.gated()).div_ceil(256), 1), 256);
         executor.encode_matmul_weight_buffers(
             encoder,
             &scratch.gated,
-            1,
+            rows,
             lay.gated(),
             &state.mixer_proj,
             y,
             true,
         )?;
         post_dispatch_barrier(encoder);
-        state.pos += 1;
+        state.pos += rows;
         Ok(())
     }
 }

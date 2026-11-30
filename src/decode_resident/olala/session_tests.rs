@@ -17,6 +17,28 @@
 //!   remise à zéro reproduite au bit ;
 //! - réel, mode amont : greedy 32 tokens identique au fork OVH llama.cpp BF16
 //!   (`llamacpp_greedy4/greedy.json`) sur les 4 prompts, aucun écart toléré.
+//!
+//! Prefill par morceaux (étape 9), tolérances pré-enregistrées le 30 nov. 2026
+//! avant toute comparaison. Chaque ligne d'un morceau refait le calcul du
+//! decode d'un token avec les mêmes kernels : les matmuls f32 (qmv par ligne)
+//! réduisent chaque ligne indépendamment du nombre de lignes, l'attention et
+//! la récurrence Mamba parcourent les tokens dans l'ordre, sommes et arrondis
+//! inchangés. Bruit attendu entre morceaux et token par token : nul, aucun
+//! écart de sommation possible. Seuils :
+//!
+//! - contre la même session jouée token par token (`chunk = 1`, oracle) :
+//!   logits de chaque appel et états (SSM, angle, dernier `k`/`x`, K/V bruts,
+//!   lignes K/V visibles) identiques au bit, aucun écart toléré ; un écart
+//!   est un défaut, jamais un seuil à élargir. Synthétique : longueurs 1, 15,
+//!   16, 17 et 300 en un appel, puis appels de 7, 9, 1, 33 et 250 tokens,
+//!   morceaux de 4, 16 et 64 (fenêtre 8 franchie dans et entre morceaux),
+//!   decode de 3 tokens ensuite. Réel : longueurs 1, 15, 16, 17 et 300,
+//!   morceaux de 16 et 256 ;
+//! - contre la référence CPU, appels de 17, 133, 1 et 149 tokens en morceaux
+//!   de 16 : seuils de la session ci-dessus (KL < 1e-4, argmax, logits
+//!   < 5e-2) ;
+//! - réel : greedy 32 identique au fork llama.cpp sur les 4 prompts, prefill
+//!   par morceaux par défaut (test existant, inchangé).
 
 use super::{OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -204,6 +226,128 @@ fn olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic() {
     assert_eq!(warm, fresh);
 }
 
+/// Logits (bits) de chaque appel puis états de la session.
+type Played = (Vec<Vec<u32>>, Vec<(String, Vec<u32>)>);
+
+fn play_bits(gpu: &mut OlalaSession, calls: &[Vec<usize>], chunk: usize) -> Played {
+    gpu.reset().expect("invariant: remise à zéro");
+    gpu.set_chunk(chunk);
+    let logits = calls
+        .iter()
+        .map(|ids| {
+            gpu.logits(ids)
+                .expect("invariant: logits session")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        })
+        .collect();
+    (logits, gpu.snapshot().expect("invariant: états"))
+}
+
+/// Écarts au bit entre `got` et `want`, un par appel ou état divergent.
+fn bit_diffs(label: &str, got: &Played, want: &Played) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |name: &str, a: &[u32], b: &[u32]| {
+        let n = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        if n > 0 || a.len() != b.len() {
+            out.push(format!(
+                "{label} {name} : {n} écarts / {} ({} contre {})",
+                b.len(),
+                a.len(),
+                b.len()
+            ));
+        }
+    };
+    for (call, (a, b)) in got.0.iter().zip(&want.0).enumerate() {
+        check(&format!("logits appel {call}"), a, b);
+    }
+    for ((name, a), (_, b)) in got.1.iter().zip(&want.1) {
+        check(name, a, b);
+    }
+    out
+}
+
+/// Chaque scénario d'appels, joué par morceaux de `chunks`, contre le même
+/// scénario token par token ; renvoie les écarts.
+fn chunked_vs_token(
+    gpu: &mut OlalaSession,
+    scenarios: &[Vec<Vec<usize>>],
+    chunks: &[usize],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (index, calls) in scenarios.iter().enumerate() {
+        let want = play_bits(gpu, calls, 1);
+        for &chunk in chunks {
+            let got = play_bits(gpu, calls, chunk);
+            let diffs = bit_diffs(&format!("scénario {index}, morceaux {chunk}"), &got, &want);
+            eprintln!(
+                "scénario {index} ({} appels), morceaux {chunk} : {} écarts",
+                calls.len(),
+                diffs.len()
+            );
+            failures.extend(diffs);
+        }
+    }
+    failures
+}
+
+/// Prefill d'un appel par longueur, puis decode de `decode` tokens.
+fn length_scenarios(ids: &[usize], lengths: &[usize], decode: usize) -> Vec<Vec<Vec<usize>>> {
+    lengths
+        .iter()
+        .map(|&len| {
+            let mut calls = vec![ids[..len].to_vec()];
+            calls.extend(ids[len..len + decode].iter().map(|&t| vec![t]));
+            calls
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "GPU Metal, poids synthétiques"]
+fn olala_session_chunked_prefill_matches_token_by_token_synthetic() {
+    let (reference, _) = mini();
+    let c = reference.checkpoint().config.clone();
+    let ids: Vec<usize> = (0..400).map(|i| (i * 37 + 11) % c.vocab).collect();
+    let mut scenarios = length_scenarios(&ids, &[1, 15, 16, 17, 300], 3);
+    let mut calls = Vec::new();
+    let mut start = 0;
+    for len in [7, 9, 1, 33, 250, 1, 1, 1] {
+        calls.push(ids[start..start + len].to_vec());
+        start += len;
+    }
+    scenarios.push(calls);
+    let mut failures = Vec::new();
+    for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
+        let mut gpu = OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), 64)
+            .expect("invariant: session Olala");
+        failures.extend(chunked_vs_token(&mut gpu, &scenarios, &[4, 16, 64]));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "GPU Metal, poids synthétiques"]
+fn olala_session_chunked_prefill_matches_cpu_reference_synthetic() {
+    let (reference, _) = mini();
+    let c = reference.checkpoint().config.clone();
+    let ids: Vec<usize> = (0..300).map(|i| (i * 37 + 11) % c.vocab).collect();
+    let chunks = vec![
+        ids[..17].to_vec(),
+        ids[17..150].to_vec(),
+        ids[150..151].to_vec(),
+        ids[151..].to_vec(),
+    ];
+    let mut failures = Vec::new();
+    for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
+        let mut gpu = OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), 16)
+            .expect("invariant: session Olala");
+        failures.extend(compare(&reference, &mut gpu, mode, &chunks).0);
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 fn real_reference() -> OlalaReference {
     OlalaReference::new(
         OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids"),
@@ -266,17 +410,40 @@ fn olala_session_greedy_matches_llamacpp_real() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// Mesure sans seuil : decode greedy après un contexte de 512 puis 4096
-/// tokens (prefill joué token par token).
+/// Texte réel : prompts et greedy du fork llama.cpp mis bout à bout.
+fn real_text() -> Vec<usize> {
+    llamacpp_cases()
+        .into_iter()
+        .flat_map(|(_, prompt, greedy)| prompt.into_iter().chain(greedy))
+        .collect()
+}
+
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_chunked_prefill_matches_token_by_token_real() {
+    let reference = real_reference();
+    let text: Vec<usize> = real_text().into_iter().cycle().take(310).collect();
+    let scenarios = length_scenarios(&text, &[1, 15, 16, 17, 300], 2);
+    let mut gpu = OlalaSession::with_chunk(
+        &reference,
+        OlalaStateMode::Upstream,
+        &MemoryGuard::disabled(),
+        256,
+    )
+    .expect("invariant: session Olala");
+    let failures = chunked_vs_token(&mut gpu, &scenarios, &[16, 256]);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Mesure sans seuil : prefill puis decode greedy après un contexte de 512
+/// puis 4096 tokens (`SARAGOSSA_OLALA_PREFILL_CHUNK` : 1 rejoue le prefill
+/// token par token).
 #[test]
 #[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
 fn olala_session_decode_throughput_real() {
     let reference = real_reference();
     let mut gpu = session(&reference, OlalaStateMode::Upstream);
-    let text: Vec<usize> = llamacpp_cases()
-        .into_iter()
-        .flat_map(|(_, prompt, greedy)| prompt.into_iter().chain(greedy))
-        .collect();
+    let text = real_text();
     let decode = 128;
     for context in [512_usize, 4096] {
         gpu.reset().expect("invariant: remise à zéro");

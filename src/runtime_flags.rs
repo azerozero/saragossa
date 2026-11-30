@@ -2194,6 +2194,19 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     })
 }
 
+/// Tokens au plus par command buffer du prefill Olala
+/// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, défaut 256, borné à [1, 1024]). `1`
+/// rejoue le prefill token par token, oracle du prefill par morceaux.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_prefill_chunk_tokens() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(256, |chunk| chunk.clamp(1, 1024))
+    })
+}
+
 /// Plafond imposé de longueur d'un prompt flint, prefill à froid ou préfixe
 /// prolongé (`SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS`), prioritaire sur le
 /// plafond dérivé de la mémoire.
