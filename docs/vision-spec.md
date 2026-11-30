@@ -4,7 +4,8 @@ Base : `bdc2dadc3cbc6351d23aa4ec672beb9ebd5e8580`. La vision n'est pas
 implémentée de bout en bout dans le moteur. Ce document fige les poids, la
 référence et les portes nécessaires au portage. Le [prétraitement CPU
 image](vision-preprocess.md) est disponible sur entrée RGB déjà décodée ;
-il ne constitue pas une parité de l'encodeur ViT Rust.
+il ne constitue pas une parité de l'encodeur ViT Rust. Résultats : [étape 0](vision-stage0.md),
+[embeddings fournis au LLM](vision-llm.md) et [étape 3](vision-stage3.md).
 
 ## Inventaire vérifié
 

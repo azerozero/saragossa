@@ -252,7 +252,12 @@ mlx-community weights) is opt-in: point `SARAGOSSA_RUST_MTP_SIDECAR` at its
 requests stay on AR. Cost: +0.95 GB peak physical footprint in the CLI (+1.33 GB
 on a 424-token prompt), +0.96 GB in serve after a 5,078-token request: the head
 is quantized straight into shared Metal buffers, one copy. See
-`generate_greedy_mtp_streaming_with_options` and `docs/perf/mtp-pairwise.md`.
+`generate_greedy_mtp_streaming_with_options` and
+[docs/perf/mtp-pairwise.md](docs/perf/mtp-pairwise.md).
+
+`serve` and `run` find a DFlash drafter on their own
+([search order](docs/dflash-auto.md)); greedy requests then pick MTP or DFlash
+by prompt class ([routing](docs/perf/spec-route.md)).
 
 ## CLI usage
 
@@ -281,7 +286,7 @@ The main entry points are `qwen_loader` (LLM), `whisper` (STT), `tts` (TTS) and 
 ## Server: `saragossa serve`
 
 A multi-model local HTTP server. LLM inference is serial on one engine thread
-(see `--engines` for more); a configured STT (`--stt-model`, `--diar-model`)
+(see `--engines` and [docs/perf/serve-multi-moteur.md](docs/perf/serve-multi-moteur.md) for more); a configured STT (`--stt-model`, `--diar-model`)
 and TTS (`--tts-model`) each get their own engine thread and FIFO queue, so a
 long synthesis does not delay a transcription or a chat
 (`SARAGOSSA_SERVE_AUDIO_LANES=0` restores the single serial engine). The default behavior is
