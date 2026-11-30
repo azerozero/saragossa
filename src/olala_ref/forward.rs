@@ -95,7 +95,7 @@ pub struct OlalaReference {
 /// Mise à jour géodésique (`OlalaGeodesicNorm.forward`, modeling l. 1596-1617) :
 /// rotation de `x` vers la composante tangente de `g`, angle
 /// `min((min(|g_⊥|/|x|, π/4)·scale + bias)/(couche+1), π/4)`.
-pub(super) fn geodesic(
+pub(crate) fn geodesic(
     x: &Tensor,
     g: &Tensor,
     scale: f32,

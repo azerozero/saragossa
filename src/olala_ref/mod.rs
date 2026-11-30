@@ -14,5 +14,5 @@ mod moe;
 pub(crate) mod tests;
 
 #[cfg(all(test, gpu_metal))]
-pub(crate) use forward::MixerHook;
+pub(crate) use forward::{geodesic, MixerHook};
 pub use forward::{OlalaCache, OlalaLayerOutput, OlalaReference};

@@ -9,8 +9,10 @@
 //! partagé relu² ; somme partagé + routé dans la géodésique. Les probas restent
 //! f32 (dtype d'entrée de la référence). L'ordre des opérations f32 est celui
 //! de `src/olala_ref/moe.rs` et `forward.rs`, sauf les matmuls `down_proj`,
-//! `up_proj` et l'expert partagé (réduction GPU) et `exp`/`sqrt`/`sin`/`cos`
-//! Metal.
+//! `up_proj` et l'expert partagé (réduction GPU). `exp`, `sqrt`, `sin`, `cos`
+//! et les divisions de la géodésique et du routeur sont correctement arrondis,
+//! comme la libm CPU, pour que l'entrée et les σ du routeur soient ceux de la
+//! référence au bit près.
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
@@ -26,6 +28,131 @@ use crate::{InferError, Result};
 const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+
+// Fonctions correctement arrondies (hors cas à moins de ~2^-40 d'un milieu)
+// pour reproduire au bit la libm CPU de la référence : `sqrt` et division
+// corrigées par résidu fma, `exp`/`sin`/`cos` évaluées en double-float puis
+// arrondies une fois. Les versions Metal diffèrent de 1 à 2 ulp et basculent
+// le top-k du routeur sur les marges d'un ulp.
+#pragma METAL fp contract(off)
+struct ff { float hi; float lo; };
+static inline ff two_sum(float a, float b) {
+    const float s = a + b;
+    const float bb = s - a;
+    return {s, (a - (s - bb)) + (b - bb)};
+}
+static inline ff quick_sum(float a, float b) {
+    const float s = a + b;
+    return {s, b - (s - a)};
+}
+static inline ff ff_add(ff a, ff b) {
+    const ff s = two_sum(a.hi, b.hi);
+    return quick_sum(s.hi, s.lo + (a.lo + b.lo));
+}
+static inline ff ff_mul(ff a, ff b) {
+    const float p = a.hi * b.hi;
+    const float e = fma(a.hi, b.hi, -p);
+    return quick_sum(p, e + (a.hi * b.lo + a.lo * b.hi));
+}
+// Horner `Σ c_i t^i` (`c` du degré 0 au degré `n - 1`).
+static inline ff ff_poly(constant const float2* c, uint n, ff t) {
+    ff p = {c[n - 1u].x, c[n - 1u].y};
+    for (uint i = n - 1u; i > 0u; --i) {
+        p = ff_add(ff_mul(p, t), ff{c[i - 1u].x, c[i - 1u].y});
+    }
+    return p;
+}
+constant float2 EXP_C[13] = {
+    {1.0f, 0.0f}, {1.0f, 0.0f}, {0.5f, 0.0f},
+    {0.1666666716337204f, -4.967053879312289e-09f},
+    {0.0416666679084301f, -1.2417634698280722e-09f},
+    {0.008333333767950535f, -4.34617203337595e-10f},
+    {0.0013888889225199819f, -3.3631094437103215e-11f},
+    {0.00019841270113829523f, -2.725596874933456e-12f},
+    {2.4801587642286904e-05f, -3.40699609366682e-13f},
+    {2.7557318844628753e-06f, 3.793571224297229e-14f},
+    {2.755731998149713e-07f, -7.575112209051195e-15f},
+    {2.5052107943679403e-08f, 4.4176230446483665e-16f},
+    {2.0876755879584152e-09f, 1.1082839147459852e-16f},
+};
+constant float2 SIN_C[9] = {
+    {1.0f, 0.0f},
+    {-0.1666666716337204f, 4.967053879312289e-09f},
+    {0.008333333767950535f, -4.34617203337595e-10f},
+    {-0.00019841270113829523f, 2.725596874933456e-12f},
+    {2.7557318844628753e-06f, 3.793571224297229e-14f},
+    {-2.5052107943679403e-08f, -4.4176230446483665e-16f},
+    {1.6059044372074283e-10f, -5.352526511562726e-18f},
+    {-7.647163609812713e-13f, -1.2200710471178288e-20f},
+    {2.8114573589663704e-15f, -1.0462084739763658e-22f},
+};
+constant float2 COS_C[10] = {
+    {1.0f, 0.0f}, {-0.5f, 0.0f},
+    {0.0416666679084301f, -1.2417634698280722e-09f},
+    {-0.0013888889225199819f, 3.3631094437103215e-11f},
+    {2.4801587642286904e-05f, -3.40699609366682e-13f},
+    {-2.755731998149713e-07f, 7.575112209051195e-15f},
+    {2.0876755879584152e-09f, 1.1082839147459852e-16f},
+    {-1.147074536050896e-11f, -2.372207689231238e-19f},
+    {4.7794772561329454e-14f, 7.62544404448643e-22f},
+    {-1.5619206814541513e-16f, -1.5404471465941993e-24f},
+};
+static inline float exp_cr(float x) {
+    if (x > 88.8f) {
+        return INFINITY;
+    }
+    if (x < -104.0f) {
+        return 0.0f;
+    }
+    const float k = rint(x * 1.44269504f);
+    const ff r = ff_add(ff{x, 0.0f}, ff_mul(ff{-k, 0.0f}, ff{0.6931471824645996f, -1.9046542121259336e-09f}));
+    const ff e = ff_poly(EXP_C, 13u, r);
+    return ldexp(e.hi + e.lo, int(k));
+}
+// `(cos θ, sin θ)` pour |θ| ≤ 1 ; au-delà, fonctions Metal.
+static inline float2 cos_sin_cr(float t) {
+    if (fabs(t) > 1.0f) {
+        return float2(cos(t), sin(t));
+    }
+    const ff x = {t, 0.0f};
+    const ff x2 = ff_mul(x, x);
+    const ff c = ff_poly(COS_C, 10u, x2);
+    const ff s = ff_mul(ff_poly(SIN_C, 9u, x2), x);
+    return float2(c.hi + c.lo, s.hi + s.lo);
+}
+static inline float sqrt_cr(float x) {
+    const float r = sqrt(x);
+    float best = r;
+    float err = fabs(fma(-r, r, x));
+    const float down = nextafter(r, 0.0f);
+    const float up = nextafter(r, INFINITY);
+    if (fabs(fma(-down, down, x)) < err) {
+        best = down;
+        err = fabs(fma(-down, down, x));
+    }
+    if (fabs(fma(-up, up, x)) < err) {
+        best = up;
+    }
+    return best;
+}
+static inline float div_cr(float a, float b) {
+    const float q = a / b;
+    if (!isfinite(q) || q == 0.0f) {
+        return q;
+    }
+    float best = q;
+    float err = fabs(fma(-q, b, a));
+    const float down = nextafter(q, -INFINITY);
+    const float up = nextafter(q, INFINITY);
+    if (fabs(fma(-down, b, a)) < err) {
+        best = down;
+        err = fabs(fma(-down, b, a));
+    }
+    if (fabs(fma(-up, b, a)) < err) {
+        best = up;
+    }
+    return best;
+}
 
 // Géodésique d'une ligne (`geodesic` de la référence), un threadgroup de 256
 // threads : `g = ga (+ gb)`, sommes séquentielles par le thread 0, planchers
@@ -54,8 +181,8 @@ kernel void olala_geodesic(
             norm_sq += x[c] * x[c];
             dotv += x[c] * g;
         }
-        proj = dotv / max(norm_sq, 1.0e-12f);
-        radius = max(sqrt(norm_sq), 1.0e-6f);
+        proj = div_cr(dotv, max(norm_sq, 1.0e-12f));
+        radius = max(sqrt_cr(norm_sq), 1.0e-6f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < width; c += 256u) {
@@ -68,15 +195,16 @@ kernel void olala_geodesic(
         for (uint c = 0u; c < width; ++c) {
             tsq += grad[c] * grad[c];
         }
-        const float tangent = max(sqrt(tsq), 1.0e-8f);
+        const float tangent = max(sqrt_cr(tsq), 1.0e-8f);
         const float clamp = params.w;
-        float theta = min(tangent / radius, clamp);
-        theta = min((theta * params.x + params.y) / params.z, clamp);
-        coef = float4(cos(theta), sin(theta), tangent, radius);
+        float theta = min(div_cr(tangent, radius), clamp);
+        theta = min(div_cr(theta * params.x + params.y, params.z), clamp);
+        const float2 cs = cos_sin_cr(theta);
+        coef = float4(cs.x, cs.y, tangent, radius);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint c = tid; c < width; c += 256u) {
-        out[c] = x[c] * coef.x + grad[c] / coef.z * coef.w * coef.y;
+        out[c] = x[c] * coef.x + div_cr(grad[c], coef.z) * coef.w * coef.y;
     }
 }
 
@@ -93,6 +221,7 @@ kernel void olala_router(
     device float* weights [[buffer(4)]],
     constant uint3& dims [[buffer(5)]],
     constant float& scale [[buffer(6)]],
+    device float* trace [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     #pragma METAL fp contract(off)
@@ -106,9 +235,11 @@ kernel void olala_router(
         for (uint c = 0u; c < hidden; ++c) {
             acc += x[c] * gate[ulong(e) * hidden + c];
         }
-        const float s = 1.0f / (1.0f + exp(-acc));
+        const float s = div_cr(1.0f, 1.0f + exp_cr(-acc));
         score[e] = s;
         biased[e] = s + bias[e];
+        trace[e] = acc;
+        trace[experts + e] = s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid != 0u) {
@@ -143,7 +274,7 @@ kernel void olala_router(
     sum += 1.0e-20f;
     float w[64];
     for (uint j = 0u; j < top_k; ++j) {
-        w[j] = score[chosen[j]] / sum * scale;
+        w[j] = div_cr(score[chosen[j]], sum) * scale;
     }
     for (uint j = 1u; j < top_k; ++j) {
         uint ce = chosen[j];
@@ -290,6 +421,8 @@ struct Scratch {
     routed: Buffer,
     shared_h: Buffer,
     shared: Buffer,
+    /// `[E]` logits puis `[E]` σ du routeur, pour le diagnostic des bascules.
+    trace: Buffer,
 }
 
 /// Dimensions du MoE.
@@ -451,6 +584,7 @@ impl OlalaMoeMetal {
             routed: buffer(dims.hidden),
             shared_h: buffer(dims.shared_inter),
             shared: buffer(dims.hidden),
+            trace: buffer(2 * dims.experts),
         };
         Ok(Self {
             executor,
@@ -476,6 +610,20 @@ impl OlalaMoeMetal {
         Ok((
             ids.iter().map(|v| v.to_bits() as usize).collect(),
             weights[k],
+        ))
+    }
+
+    /// Entrée du routeur (sortie de la première géodésique), logits et σ du
+    /// dernier bloc encodé, pour diagnostiquer une bascule de routage.
+    #[cfg(test)]
+    pub(super) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let e = self.dims.experts;
+        let mut trace = read_f32_buffer(&self.scratch.trace, 2 * e)?;
+        let sigma = trace.split_off(e);
+        Ok((
+            read_f32_buffer(&self.scratch.mid, self.dims.hidden)?,
+            trace,
+            sigma,
         ))
     }
 
@@ -534,6 +682,7 @@ impl OlalaMoeMetal {
             &[d.hidden as u32, d.experts as u32, d.top_k as u32],
         );
         set_value(encoder, 6, &self.scale);
+        encoder.set_buffer(7, Some(&s.trace), 0);
         dispatch(encoder, (1, 1), 256);
         let matmul =
             |input: &Buffer, in_dim: usize, weight: &MetalLinearWeightBuffers, output: &Buffer| {

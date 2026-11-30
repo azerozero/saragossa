@@ -154,6 +154,12 @@ impl OlalaBlocksMetal {
         Self::collect(pairs.len(), self.hidden, parts)
     }
 
+    /// Entrée, logits et σ du routeur du dernier token exécuté.
+    #[cfg(test)]
+    pub(crate) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        self.moe.router_trace()
+    }
+
     /// Toutes les couches sur les embeddings `x` `[T, hidden]`, un command
     /// buffer par token → résiduel final `[T, hidden]`.
     ///
