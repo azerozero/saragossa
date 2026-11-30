@@ -1972,6 +1972,8 @@ impl CausalDecoder {
         retain_hidden: bool,
         after_submit: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<Option<ResidentMtpSpecTwoOutput>> {
+        #[cfg(feature = "devtools")]
+        let mut tour = TourTrace::start();
         if cache.vision_positions.is_some() {
             return Ok(None);
         }
@@ -2128,8 +2130,10 @@ impl CausalDecoder {
             )?;
         }
         if timer.is_some() {
-            segments.append_ns +=
-                cut_fused_segment(queue, &mut command_buffer, &mut encoder_guard)?;
+            let (wall, _gpu) = cut_fused_segment(queue, &mut command_buffer, &mut encoder_guard)?;
+            segments.append_ns += wall;
+            #[cfg(feature = "devtools")]
+            tour.segment(0, _gpu);
         }
 
         {
@@ -2293,7 +2297,10 @@ impl CausalDecoder {
             mtp.current_is_a = current_is_a;
         }
         if timer.is_some() {
-            segments.head_ns += cut_fused_segment(queue, &mut command_buffer, &mut encoder_guard)?;
+            let (wall, _gpu) = cut_fused_segment(queue, &mut command_buffer, &mut encoder_guard)?;
+            segments.head_ns += wall;
+            #[cfg(feature = "devtools")]
+            tour.segment(1, _gpu);
         }
 
         if crate::runtime_flags::mtp_gpu_embedding_enabled() {
@@ -2426,7 +2433,10 @@ impl CausalDecoder {
             }
             std::mem::swap(&mut current, &mut other);
             if timer.is_some() {
-                let elapsed = cut_fused_segment(queue, &mut command_buffer, &mut encoder_guard)?;
+                let (elapsed, _gpu) =
+                    cut_fused_segment(queue, &mut command_buffer, &mut encoder_guard)?;
+                #[cfg(feature = "devtools")]
+                tour.segment(if is_full { 2 } else { 3 }, _gpu);
                 if is_full {
                     segments.verify_full_ns += elapsed;
                     segments.verify_full_layers += 1;
@@ -2495,6 +2505,8 @@ impl CausalDecoder {
         scratch.push(verify_b);
 
         encoder_guard.end();
+        #[cfg(feature = "devtools")]
+        tour.commit();
         let started = timer.map(|_| std::time::Instant::now());
         let keep_going = if let Some(work) = after_submit {
             crate::metal_backend::commit_and_wait_with(command_buffer, work)?
@@ -2507,6 +2519,8 @@ impl CausalDecoder {
             segments.cycles = 1;
             timer.record_mtp_d2_segments(segments);
         }
+        #[cfg(feature = "devtools")]
+        tour.waited(command_buffer);
         if !keep_going {
             return Ok(None);
         }
@@ -2636,7 +2650,11 @@ impl CausalDecoder {
                         Some((layer.linear.metal_state()?, captures.as_deref()?))
                     })
                     .collect::<Vec<_>>();
+                #[cfg(feature = "devtools")]
+                let restore = tour.restore_start();
                 metal.restore_linear_attn_captures(&captured, capture_row)?;
+                #[cfg(feature = "devtools")]
+                tour.restore_end(restore);
             }
         }
         if let Some(arena) = resident.as_mut() {
@@ -2676,6 +2694,8 @@ impl CausalDecoder {
                 hidden,
             }
         };
+        #[cfg(feature = "devtools")]
+        tour.finish(target_position, committed_rows);
         Ok(Some(ResidentMtpSpecTwoOutput {
             drafts,
             targets,
@@ -2698,7 +2718,7 @@ fn cut_fused_segment<'q>(
     queue: &'q metal::CommandQueue,
     command_buffer: &mut &'q metal::CommandBufferRef,
     encoder_guard: &mut crate::metal_backend::EncoderEndGuard<'q>,
-) -> Result<u128> {
+) -> Result<(u128, u64)> {
     let next = queue.new_command_buffer();
     let previous = std::mem::replace(
         encoder_guard,
@@ -2707,8 +2727,137 @@ fn cut_fused_segment<'q>(
     previous.end();
     let started = std::time::Instant::now();
     crate::metal_backend::commit_and_wait(command_buffer)?;
+    let elapsed = started.elapsed().as_nanos();
+    let gpu = crate::metal_backend::command_buffer_gpu_ns(command_buffer);
     *command_buffer = next;
-    Ok(started.elapsed().as_nanos())
+    Ok((elapsed, gpu))
+}
+
+/// Trace par tour du cycle D2 fusionné (`SARAGOSSA_RUST_MTP_TOUR_TRACE`) : une
+/// ligne stderr par tour, sans toucher aux kernels ni au découpage en command
+/// buffers. Le nombre de CB et le GPU de la restauration exigent en plus
+/// `SARAGOSSA_RUST_DECODE_PROFILE` (zéros sinon) ; `seg_gpu_us` n'est rempli
+/// que sous `SARAGOSSA_RUST_GPU_COUNTERS` (append, tête, full, linear).
+#[cfg(all(gpu_metal, feature = "devtools"))]
+struct TourTrace {
+    started: std::time::Instant,
+    cb0: u64,
+    commit: Option<std::time::Instant>,
+    waited: Option<std::time::Instant>,
+    gpu_ns: u64,
+    segments_gpu_ns: [u64; 4],
+    restore_ns: u128,
+    restore_gpu_ns: u64,
+}
+
+#[cfg(all(gpu_metal, feature = "devtools"))]
+thread_local! {
+    static TOUR_LAST_END: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(gpu_metal, feature = "devtools"))]
+impl TourTrace {
+    fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED
+            .get_or_init(|| crate::decoder::flags::env_flag("SARAGOSSA_RUST_MTP_TOUR_TRACE", false))
+    }
+
+    fn start() -> Option<Self> {
+        Self::enabled().then(|| Self {
+            started: std::time::Instant::now(),
+            cb0: crate::metal_backend::decode_profile_snapshot().0,
+            commit: None,
+            waited: None,
+            gpu_ns: 0,
+            segments_gpu_ns: [0; 4],
+            restore_ns: 0,
+            restore_gpu_ns: 0,
+        })
+    }
+}
+
+#[cfg(all(gpu_metal, feature = "devtools"))]
+trait TourTraceExt {
+    fn segment(&mut self, index: usize, gpu_ns: u64);
+    fn commit(&mut self);
+    fn waited(&mut self, command_buffer: &metal::CommandBufferRef);
+    fn restore_start(&self) -> Option<(std::time::Instant, u64)>;
+    fn restore_end(&mut self, start: Option<(std::time::Instant, u64)>);
+    fn finish(&mut self, position: usize, committed_rows: usize);
+}
+
+#[cfg(all(gpu_metal, feature = "devtools"))]
+impl TourTraceExt for Option<TourTrace> {
+    fn segment(&mut self, index: usize, gpu_ns: u64) {
+        if let Some(slot) = self
+            .as_mut()
+            .and_then(|tour| tour.segments_gpu_ns.get_mut(index))
+        {
+            *slot += gpu_ns;
+        }
+    }
+
+    fn commit(&mut self) {
+        if let Some(tour) = self.as_mut() {
+            tour.commit = Some(std::time::Instant::now());
+        }
+    }
+
+    fn waited(&mut self, command_buffer: &metal::CommandBufferRef) {
+        if let Some(tour) = self.as_mut() {
+            tour.waited = Some(std::time::Instant::now());
+            tour.gpu_ns = crate::metal_backend::command_buffer_gpu_ns(command_buffer);
+        }
+    }
+
+    fn restore_start(&self) -> Option<(std::time::Instant, u64)> {
+        self.as_ref().map(|_| {
+            (
+                std::time::Instant::now(),
+                crate::metal_backend::decode_profile_gpu_ns(),
+            )
+        })
+    }
+
+    fn restore_end(&mut self, start: Option<(std::time::Instant, u64)>) {
+        if let (Some(tour), Some((started, gpu0))) = (self.as_mut(), start) {
+            tour.restore_ns = started.elapsed().as_nanos();
+            tour.restore_gpu_ns =
+                crate::metal_backend::decode_profile_gpu_ns().saturating_sub(gpu0);
+        }
+    }
+
+    fn finish(&mut self, position: usize, committed_rows: usize) {
+        let Some(tour) = self.take() else {
+            return;
+        };
+        let end = std::time::Instant::now();
+        let us = |from: std::time::Instant, to: std::time::Instant| {
+            to.saturating_duration_since(from).as_secs_f64() * 1e6
+        };
+        let commit = tour.commit.unwrap_or(end);
+        let waited = tour.waited.unwrap_or(end);
+        let gap = TOUR_LAST_END
+            .with(|last| last.replace(Some(end)))
+            .map_or(-1.0, |last| us(last, tour.started));
+        let cbs = crate::metal_backend::decode_profile_snapshot()
+            .0
+            .saturating_sub(tour.cb0);
+        let [append, head, full, linear] = tour.segments_gpu_ns.map(|ns| ns as f64 / 1e3);
+        eprintln!(
+            "mtp_tour pos={position} rows={committed_rows} gap_us={gap:.0} enc_us={:.0} \
+             wait_us={:.0} gpu_us={:.0} post_us={:.0} restore_us={:.0} restore_gpu_us={:.0} \
+             cbs={cbs} seg_gpu_us={append:.0},{head:.0},{full:.0},{linear:.0}",
+            us(tour.started, commit),
+            us(commit, waited),
+            tour.gpu_ns as f64 / 1e3,
+            us(waited, end),
+            tour.restore_ns as f64 / 1e3,
+            tour.restore_gpu_ns as f64 / 1e3,
+        );
+    }
 }
 
 /// Réserve l'oracle une seule fois, après contrôle du budget courant. Le

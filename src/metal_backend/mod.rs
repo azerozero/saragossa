@@ -147,7 +147,6 @@ mod verify_tree;
 #[cfg_attr(not(feature = "stt"), allow(dead_code))]
 mod whisper_encode;
 
-#[cfg(all(test, any(feature = "tts", feature = "denoise")))]
 pub(crate) use self::barriers::command_buffer_gpu_ns;
 #[doc(hidden)]
 pub use self::barriers::dump_commit_components;
