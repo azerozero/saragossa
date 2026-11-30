@@ -9,12 +9,17 @@
 //! sommes séquentielles, contraction FMA coupée, arrondis bf16 de `q`/`k`/`v`
 //! et de la sortie d'attention aux mêmes endroits.
 //!
-//! Étape hybride : les couches M (Mamba-3) et le MoE restent sur CPU
+//! Les couches M (Mamba-3 MIMO) passent par [`mamba::OlalaMambaMetal`].
+//! Étape hybride : le MoE reste sur CPU
 //! ([`OlalaReference::forward_cached_with`]) ; la sortie du mélangeur est
-//! relue à chaque couche V.
+//! relue à chaque couche.
 
+mod mamba;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+use mamba::OlalaMambaMetal;
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions, MTLSize};
 

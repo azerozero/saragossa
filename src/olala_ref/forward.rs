@@ -164,7 +164,7 @@ impl OlalaReference {
         Tensor::from_vec(vec![ids.len(), c.hidden], out)
     }
 
-    fn mamba_weights(&self, x: &str) -> Result<MambaWeights> {
+    pub(crate) fn mamba_weights(&self, x: &str) -> Result<MambaWeights> {
         let f = |n: &str| self.ckpt.floats(&format!("{x}{n}"));
         Ok(MambaWeights {
             in_proj: self.ckpt.matrix(&format!("{x}in_proj.weight"))?,

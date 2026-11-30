@@ -49,20 +49,20 @@ impl MambaState {
 }
 
 /// Poids d'une couche Mamba-3 (hors `mixer_proj`).
-pub(super) struct MambaWeights {
-    pub(super) in_proj: Tensor,
-    pub(super) in_proj_dyn: Tensor,
+pub(crate) struct MambaWeights {
+    pub(crate) in_proj: Tensor,
+    pub(crate) in_proj_dyn: Tensor,
     /// `[H, R, N]`.
-    pub(super) b_bias: Vec<f32>,
-    pub(super) c_bias: Vec<f32>,
-    pub(super) b_norm: Vec<f32>,
-    pub(super) c_norm: Vec<f32>,
-    pub(super) d: Vec<f32>,
-    pub(super) dt_bias: Vec<f32>,
+    pub(crate) b_bias: Vec<f32>,
+    pub(crate) c_bias: Vec<f32>,
+    pub(crate) b_norm: Vec<f32>,
+    pub(crate) c_norm: Vec<f32>,
+    pub(crate) d: Vec<f32>,
+    pub(crate) dt_bias: Vec<f32>,
     /// `[H, R, P]`.
-    pub(super) mimo_x: Vec<f32>,
-    pub(super) mimo_z: Vec<f32>,
-    pub(super) mimo_out: Vec<f32>,
+    pub(crate) mimo_x: Vec<f32>,
+    pub(crate) mimo_z: Vec<f32>,
+    pub(crate) mimo_out: Vec<f32>,
 }
 
 fn softplus(x: f32) -> f32 {
