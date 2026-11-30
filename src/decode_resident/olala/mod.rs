@@ -10,6 +10,12 @@
 //! sommes séquentielles, contraction FMA coupée, arrondis bf16 de `q`/`k`/`v`
 //! et de la sortie d'attention aux mêmes endroits.
 //!
+//! Ces kernels exacts restent l'oracle (`SARAGOSSA_OLALA_EXACT=1`). Le défaut
+//! ([`OlalaFast::DEFAULT`]) prend les poids denses bf16 (exacts sur le
+//! checkpoint, GEMM NAX au prefill) et des réorganisations identiques au bit ;
+//! attention en softmax en ligne et sommes en arbre restent hors défaut
+//! (tolérances non tenues, voir `session_tests.rs`).
+//!
 //! Les couches M (Mamba-3 MIMO) passent par [`mamba::OlalaMambaMetal`], les
 //! géodésiques et le MoE par [`moe::OlalaMoeMetal`] ;
 //! [`block::OlalaBlocksMetal`] enchaîne mélangeur et fin de bloc sur GPU sans
@@ -49,6 +55,7 @@ pub(crate) struct OlalaFast {
 
 impl OlalaFast {
     /// Tous les leviers.
+    #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         weights: true,
         attention: true,

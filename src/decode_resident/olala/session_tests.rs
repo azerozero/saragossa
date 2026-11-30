@@ -142,6 +142,13 @@
 //! réorganisation (exacte, et poids bf16) : logits de chaque appel et états identiques au bit, en
 //! morceaux et token par token ; synthétique longueurs 1, 15, 17, 300, réel
 //! 1, 17, 300 et 1000 puis 4 tokens.
+//!
+//! Mesures du 30 nov. 2026 : réorganisations identiques au bit (synthétique
+//! et réel, exactes et poids bf16, morceaux et token par token). Débit,
+//! ABBA exact contre défaut, 3 blocs (6 passes par bras), loadavg < 2,
+//! secteur : prefill 512 de 227-284 à 638-646 tok/s, prefill 4096 de 199-210
+//! à 426-516 tok/s, decode à 512 de 21,7-22,0 à 57,8-60,6 tok/s, decode à
+//! 4096 de 17,5-17,7 à 38,4-38,5 tok/s.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
