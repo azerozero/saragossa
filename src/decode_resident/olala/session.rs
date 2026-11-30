@@ -137,11 +137,7 @@ impl OlalaSession {
             mode,
             guard,
             crate::runtime_flags::olala_prefill_chunk_tokens(),
-            if crate::runtime_flags::olala_exact_kernels() {
-                OlalaFast::EXACT
-            } else {
-                OlalaFast::DEFAULT
-            },
+            OlalaFast::from_flags(),
         )
     }
 

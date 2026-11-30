@@ -23,6 +23,8 @@
 //! lm_head et sampling dans le même command buffer.
 
 mod block;
+#[cfg(test)]
+mod corpus_tests;
 mod mamba;
 mod moe;
 mod session;
@@ -78,6 +80,23 @@ impl OlalaFast {
         reductions: false,
         reorg: false,
     };
+
+    /// Leviers des drapeaux : `SARAGOSSA_OLALA_EXACT=1`, sinon la liste de
+    /// `SARAGOSSA_OLALA_FAST`, sinon [`Self::DEFAULT`].
+    pub(crate) fn from_flags() -> Self {
+        if crate::runtime_flags::olala_exact_kernels() {
+            return Self::EXACT;
+        }
+        crate::runtime_flags::olala_fast_levers().map_or(
+            Self::DEFAULT,
+            |[weights, attention, reductions, reorg]| Self {
+                weights,
+                attention,
+                reductions,
+                reorg,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
