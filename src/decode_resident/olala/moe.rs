@@ -810,7 +810,10 @@ kernel void olala_router_logits_seq(
     float acc = 0.0f;
     device const float* g = gate + ulong(e) * hidden;
     uint c = 0u;
-    for (; c + 4u <= hidden; c += 4u) {
+    // float4 seulement si chaque ligne de `gate` est alignée sur 16 octets ;
+    // sinon la boucle scalaire fait toute la somme, dans le même ordre.
+    const uint vec_end = (hidden & 3u) == 0u ? hidden : 0u;
+    for (; c + 4u <= vec_end; c += 4u) {
         const float4 w = *(device const float4*)(g + c);
         acc += xs[c] * w.x;
         acc += xs[c + 1u] * w.y;
