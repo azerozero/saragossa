@@ -33,6 +33,12 @@
 //! - passe chaînée hybride (V et M Metal, MoE CPU) : mêmes seuils que les
 //!   couches V (KL < 1e-4, argmax identique, logits < 5e-2) ; réel : greedy 8
 //!   identique.
+//!
+//! Mesures du 30 nov. 2026, seuils tenus. Synthétique : résiduel M ≤ 1,6e-7
+//! (mélangeur ≤ 4,5e-7), chaîné V+M logits 2,0e-7, KL 1,5e-15. Réel : résiduel
+//! M de 9,9e-8 (couche 7) à 2,76e-6 (couche 35, mélangeur 3,1e-6 ; mélangeur
+//! au plus 5,6e-6 couche 23), chaîné V+M logits 3,9e-3, KL max 5,2e-5, argmax
+//! identiques, greedy 8 identique.
 
 use super::{OlalaAttnMetal, OlalaMambaMetal};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini, Golden};
