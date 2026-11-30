@@ -279,7 +279,124 @@ kernel void olala_diff_gate(
     const float gv = proj[offsets.y + idx] + gate_bias;
     out[idx] = (sig - lam * noise) * (gv * (1.0f / (1.0f + exp(-gv))));
 }
+
+// Attention à softcap rapide (softmax en ligne), mode rapide : un threadgroup
+// de `heads / kv` simdgroups par (tête KV `tg.x`, ligne `t0 + tg.y`, tranche
+// `tg.z` des positions visibles). Chaque simdgroup porte une tête q du groupe
+// (K/V lus une fois par groupe), la lane `l` les canaux `l + 32·i` ; le
+// produit q·k se réduit par `simd_sum`. Une seule tranche écrit la sortie
+// normalisée ; plusieurs (decode) écrivent `(m, l, acc)` dans `partial`,
+// fusionnés par `olala_attention_merge`.
+kernel void olala_attention_fast(
+    device const float* q [[buffer(0)]],
+    device const bfloat* keys [[buffer(1)]],
+    device const bfloat* values [[buffer(2)]],
+    device float* partial [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    constant uint4& ring [[buffer(6)]],
+    constant float2& scale_cap [[buffer(7)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    // dims : (têtes q, têtes KV, d, tranches) ; ring : (pos0, W, cap, t0).
+    const uint heads = dims.x;
+    const uint kv = dims.y;
+    const uint d = dims.z;
+    const uint splits = dims.w;
+    const uint per = (d + 31u) / 32u;
+    const uint t = ring.w + tg.y;
+    const uint p = ring.x + t;
+    const uint first = p > ring.y ? p - ring.y : 0u;
+    const uint count = p + 1u - first;
+    const uint chunk = (count + splits - 1u) / splits;
+    const uint begin = first + min(count, tg.z * chunk);
+    const uint end = first + min(count, (tg.z + 1u) * chunk);
+    const uint head = tg.x * (heads / kv) + sg;
+    float qv[8];
+    float acc[8];
+    device const float* qh = q + (ulong(t) * heads + head) * d;
+    for (uint i = 0u; i < per; ++i) {
+        const uint c = lane + 32u * i;
+        qv[i] = c < d ? qh[c] : 0.0f;
+        acc[i] = 0.0f;
+    }
+    const float scale = scale_cap.x / scale_cap.y;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (uint pos = begin; pos < end; ++pos) {
+        const ulong row = (ulong(pos % ring.z) * kv + tg.x) * d + lane;
+        float dot = 0.0f;
+        for (uint i = 0u; i < per; ++i) {
+            if (lane + 32u * i < d) {
+                dot += qv[i] * float(keys[row + 32u * i]);
+            }
+        }
+        const float s = tanh(simd_sum(dot) * scale) * scale_cap.y;
+        const float m_new = max(m, s);
+        const float corr = exp(m - m_new);
+        const float e = exp(s - m_new);
+        l = l * corr + e;
+        for (uint i = 0u; i < per; ++i) {
+            if (lane + 32u * i < d) {
+                acc[i] = acc[i] * corr + e * float(values[row + 32u * i]);
+            }
+        }
+        m = m_new;
+    }
+    if (splits == 1u) {
+        device float* o = out + (ulong(t) * heads + head) * d;
+        for (uint i = 0u; i < per; ++i) {
+            if (lane + 32u * i < d) {
+                o[lane + 32u * i] = acc[i] / l;
+            }
+        }
+        return;
+    }
+    device float* part = partial + ((ulong(tg.y) * heads + head) * splits + tg.z) * (d + 2u);
+    if (lane == 0u) {
+        part[0] = m;
+        part[1] = l;
+    }
+    for (uint i = 0u; i < per; ++i) {
+        if (lane + 32u * i < d) {
+            part[2u + lane + 32u * i] = acc[i];
+        }
+    }
+}
+
+// Fusion des tranches de `olala_attention_fast` : `d` threads par (tête, ligne).
+kernel void olala_attention_merge(
+    device const float* partial [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint4& dims [[buffer(2)]],
+    constant uint& t0 [[buffer(3)]],
+    uint c [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    const uint heads = dims.x;
+    const uint d = dims.z;
+    const uint splits = dims.w;
+    device const float* part = partial + (ulong(tg.y) * heads + tg.x) * splits * (d + 2u);
+    float m = -INFINITY;
+    for (uint s = 0u; s < splits; ++s) {
+        m = max(m, part[s * (d + 2u)]);
+    }
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint s = 0u; s < splits; ++s) {
+        device const float* ps = part + s * (d + 2u);
+        const float w = ps[1] > 0.0f ? exp(ps[0] - m) : 0.0f;
+        l += ps[1] * w;
+        acc += ps[2u + c] * w;
+    }
+    out[(ulong(t0 + tg.y) * heads + tg.x) * d + c] = acc / l;
+}
 "#;
+
+/// Tranches de positions au plus de l'attention rapide d'un token seul.
+const MAX_SPLITS: usize = 64;
 
 /// Tokens au plus par passe : `ln(min(pos + 1, W))` de chaque ligne part en
 /// `set_bytes` (4 Kio).
@@ -299,6 +416,8 @@ struct Kernels {
     kv_prep: ComputePipelineState,
     attention: ComputePipelineState,
     diff_gate: ComputePipelineState,
+    attention_fast: ComputePipelineState,
+    attention_merge: ComputePipelineState,
 }
 
 /// Dimensions et décalages de la projection fusionnée `[rows, hidden]` :
@@ -319,10 +438,13 @@ struct Layout {
     lambda: usize,
     gate: usize,
     rows: usize,
+    /// Largeur d'une ligne de la projection : `rows`, complétée au multiple de
+    /// 64 en mode rapide (GEMM NAX).
+    stride: usize,
 }
 
 impl Layout {
-    fn new(c: &OlalaConfig) -> Result<Self> {
+    fn new(c: &OlalaConfig, fast: bool) -> Result<Self> {
         let (heads, kv, rank, d) = (c.heads, c.noise_heads(), c.tpa_rank, c.head_dim);
         if kv == 0 || heads % kv != 0 || heads / kv < 2 || d == 0 || d > 256 || rank == 0 {
             return Err(InferError::Config(format!(
@@ -358,6 +480,11 @@ impl Layout {
             lambda,
             gate,
             rows,
+            stride: if fast {
+                rows.next_multiple_of(64)
+            } else {
+                rows
+            },
         })
     }
 
@@ -396,6 +523,9 @@ struct Scratch {
     /// `[2, kv·d]` : K/V bruts du dernier token d'un morceau, avant copie
     /// dans `VLayer::prev`.
     last: Buffer,
+    /// `[heads, MAX_SPLITS, d + 2]` : tranches `(m, l, acc)` de l'attention
+    /// rapide d'un token seul.
+    partial: Buffer,
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "chemin couche par couche des tests")
@@ -423,6 +553,9 @@ pub(crate) struct OlalaAttnMetal {
     gate_bias: f32,
     softmax_scale: f32,
     softcap: f32,
+    /// Attention en softmax en ligne (`olala_attention_fast`) au lieu de
+    /// l'ordre séquentiel exact.
+    fast_attention: bool,
     /// Une entrée par couche du modèle, `Some` pour les couches V.
     layers: Vec<Option<VLayer>>,
     scratch: Scratch,
@@ -456,6 +589,45 @@ fn dense(
     })
 }
 
+/// Poids `[rows, cols]` d'un matmul, lignes complétées de zéros jusqu'à
+/// `stride` : bf16 en mode rapide si chaque valeur l'est exactement (lecture
+/// sans perte, GEMM NAX en prefill, qmv bf16 en decode), f32 sinon.
+fn weights(
+    executor: &MetalExecutor,
+    rows: usize,
+    stride: usize,
+    cols: usize,
+    data: &[f32],
+    fast: bool,
+) -> Result<MetalLinearWeightBuffers> {
+    if data.len() != rows * cols || stride < rows {
+        return Err(InferError::Shape(format!(
+            "olala Metal : poids [{rows}, {cols}] de {} valeurs",
+            data.len()
+        )));
+    }
+    let mut padded;
+    let data = if stride > rows {
+        padded = data.to_vec();
+        padded.resize(stride * cols, 0.0);
+        padded.as_slice()
+    } else {
+        data
+    };
+    match fast.then(|| moe::exact_bf16(data)).flatten() {
+        Some(bits) => Ok(MetalLinearWeightBuffers::DenseBf16 {
+            rhs: executor.device().new_buffer_with_data(
+                bits.as_ptr().cast(),
+                std::mem::size_of_val(bits.as_slice()) as u64,
+                MTLResourceOptions::StorageModeShared,
+            ),
+            out_dim: stride,
+            in_dim: cols,
+        }),
+        None => dense(executor, stride, cols, data),
+    }
+}
+
 fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
     encoder.set_bytes(
         index,
@@ -477,15 +649,16 @@ impl OlalaAttnMetal {
     /// Charge les couches V de `reference` sur GPU pour des passes d'au plus
     /// `rows` tokens (1 à [`MAX_ROWS`]), anneau KV de `W + rows` lignes.
     ///
-    /// Les poids sont copiés en f32 (exacts, la fixture mêle f32 et bf16).
+    /// Poids f32 (exacts, la fixture mêle f32 et bf16) ; si `fast`, bf16
+    /// quand ils le sont exactement et attention en softmax en ligne.
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, rows: usize) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: bool) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
-        let layout = Layout::new(c)?;
+        let layout = Layout::new(c, fast)?;
         if rows == 0 || rows > MAX_ROWS {
             return Err(InferError::Config(format!(
                 "olala Metal : morceau de {rows} tokens hors [1, {MAX_ROWS}]"
@@ -503,6 +676,8 @@ impl OlalaAttnMetal {
                 "olala_kv_prep",
                 "olala_attention_softcap_bf16",
                 "olala_diff_gate",
+                "olala_attention_fast",
+                "olala_attention_merge",
             ],
             false,
         )?
@@ -517,6 +692,8 @@ impl OlalaAttnMetal {
             kv_prep: next()?,
             attention: next()?,
             diff_gate: next()?,
+            attention_fast: next()?,
+            attention_merge: next()?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
@@ -535,8 +712,22 @@ impl OlalaAttnMetal {
             }
             let mixer = ckpt.matrix(&format!("{l}mixer_proj.weight"))?;
             layers.push(Some(VLayer {
-                proj: dense(&executor, layout.rows, layout.hidden, &fused)?,
-                mixer_proj: dense(&executor, layout.hidden, layout.gated(), mixer.data())?,
+                proj: weights(
+                    &executor,
+                    layout.rows,
+                    layout.stride,
+                    layout.hidden,
+                    &fused,
+                    fast,
+                )?,
+                mixer_proj: weights(
+                    &executor,
+                    layout.hidden,
+                    layout.hidden,
+                    layout.gated(),
+                    mixer.data(),
+                    fast,
+                )?,
                 q_norm: f32_buffer(&executor, &w.q_norm),
                 k_norm: f32_buffer(&executor, &w.k_norm),
                 scaler: f32_buffer(&executor, &w.scaler),
@@ -557,12 +748,13 @@ impl OlalaAttnMetal {
                 .new_buffer(4 * len as u64, MTLResourceOptions::StorageModePrivate)
         };
         let scratch = Scratch {
-            proj: private(rows * layout.rows),
+            proj: private(rows * layout.stride),
             q: private(rows * layout.heads * layout.d),
             scores: private(scores_len(layout.heads, ring, rows)),
             ctx: private(rows * layout.heads * layout.d),
             gated: private(rows * layout.gated()),
             last: private(2 * layout.kv * layout.d),
+            partial: private(layout.heads * MAX_SPLITS * (layout.d + 2)),
             y: buffer(layout.hidden),
         };
         Ok(Self {
@@ -577,6 +769,7 @@ impl OlalaAttnMetal {
             gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
             softcap: c.softcap,
+            fast_attention: fast && layout.group() <= 32,
             layers,
             scratch,
         })
@@ -732,7 +925,7 @@ impl OlalaAttnMetal {
         set_value(
             encoder,
             4,
-            &[lay.d as u32, lay.rows as u32, lay.heads as u32],
+            &[lay.d as u32, lay.stride as u32, lay.heads as u32],
         );
         set_value(encoder, 5, &self.eps);
         encoder.set_bytes(
@@ -776,7 +969,7 @@ impl OlalaAttnMetal {
                 rows as u32,
                 (pos % ring) as u32,
                 ring as u32,
-                lay.rows as u32,
+                lay.stride as u32,
             ],
         );
         encoder.set_buffer(10, Some(&scratch.last), 0);
@@ -785,36 +978,70 @@ impl OlalaAttnMetal {
             executor.encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
             post_dispatch_barrier(encoder);
         }
-        encoder.set_compute_pipeline_state(&kernels.attention);
-        encoder.set_buffer(0, Some(&scratch.q), 0);
-        encoder.set_buffer(1, Some(&state.keys), 0);
-        encoder.set_buffer(2, Some(&state.values), 0);
-        encoder.set_buffer(3, Some(&scratch.scores), 0);
-        encoder.set_buffer(4, Some(&scratch.ctx), 0);
-        set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
-        // Sous-passes de lignes : la ligne `[heads, largeur]` de scores de
-        // chaque token tient dans le budget, largeur = positions visibles du
-        // dernier token de la sous-passe.
-        let budget = scratch.scores.length() as usize / 4;
-        let visible = |t: usize| (pos + t).min(window) + 1;
-        let mut t0 = 0;
-        while t0 < rows {
-            let mut t1 = t0 + 1;
-            while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
-                t1 += 1;
+        if self.fast_attention {
+            // Un token seul découpe ses positions visibles en tranches de 64
+            // au moins ; un morceau a assez de lignes pour remplir le GPU.
+            let splits = if rows == 1 {
+                ((pos.min(window) + 1).div_ceil(64)).clamp(1, MAX_SPLITS)
+            } else {
+                1
+            };
+            let dims = [lay.heads as u32, lay.kv as u32, lay.d as u32, splits as u32];
+            encoder.set_compute_pipeline_state(&kernels.attention_fast);
+            encoder.set_buffer(0, Some(&scratch.q), 0);
+            encoder.set_buffer(1, Some(&state.keys), 0);
+            encoder.set_buffer(2, Some(&state.values), 0);
+            encoder.set_buffer(3, Some(&scratch.partial), 0);
+            encoder.set_buffer(4, Some(&scratch.ctx), 0);
+            set_value(encoder, 5, &dims);
+            set_value(encoder, 6, &[pos_u32, window as u32, ring as u32, 0u32]);
+            set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
+            crate::metal_backend::profile_dispatch();
+            encoder.dispatch_thread_groups(
+                MTLSize::new(lay.kv as u64, rows as u64, splits as u64),
+                MTLSize::new((32 * lay.group()) as u64, 1, 1),
+            );
+            post_dispatch_barrier(encoder);
+            if splits > 1 {
+                encoder.set_compute_pipeline_state(&kernels.attention_merge);
+                encoder.set_buffer(0, Some(&scratch.partial), 0);
+                encoder.set_buffer(1, Some(&scratch.ctx), 0);
+                set_value(encoder, 2, &dims);
+                set_value(encoder, 3, &0u32);
+                dispatch(encoder, (lay.heads, rows), lay.d);
             }
-            set_value(
-                encoder,
-                5,
-                &[lay.heads as u32, lay.kv as u32, lay.d as u32, t0 as u32],
-            );
-            set_value(
-                encoder,
-                6,
-                &[pos_u32, window as u32, ring as u32, visible(t1 - 1) as u32],
-            );
-            dispatch(encoder, (lay.heads, t1 - t0), 256);
-            t0 = t1;
+        } else {
+            encoder.set_compute_pipeline_state(&kernels.attention);
+            encoder.set_buffer(0, Some(&scratch.q), 0);
+            encoder.set_buffer(1, Some(&state.keys), 0);
+            encoder.set_buffer(2, Some(&state.values), 0);
+            encoder.set_buffer(3, Some(&scratch.scores), 0);
+            encoder.set_buffer(4, Some(&scratch.ctx), 0);
+            set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
+            // Sous-passes de lignes : la ligne `[heads, largeur]` de scores de
+            // chaque token tient dans le budget, largeur = positions visibles
+            // du dernier token de la sous-passe.
+            let budget = scratch.scores.length() as usize / 4;
+            let visible = |t: usize| (pos + t).min(window) + 1;
+            let mut t0 = 0;
+            while t0 < rows {
+                let mut t1 = t0 + 1;
+                while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
+                    t1 += 1;
+                }
+                set_value(
+                    encoder,
+                    5,
+                    &[lay.heads as u32, lay.kv as u32, lay.d as u32, t0 as u32],
+                );
+                set_value(
+                    encoder,
+                    6,
+                    &[pos_u32, window as u32, ring as u32, visible(t1 - 1) as u32],
+                );
+                dispatch(encoder, (lay.heads, t1 - t0), 256);
+                t0 = t1;
+            }
         }
         encoder.set_compute_pipeline_state(&kernels.diff_gate);
         encoder.set_buffer(0, Some(&scratch.ctx), 0);
@@ -835,7 +1062,7 @@ impl OlalaAttnMetal {
         set_value(
             encoder,
             6,
-            &[rows as u32, lay.rows as u32, (lay.heads * lay.d) as u32],
+            &[rows as u32, lay.stride as u32, (lay.heads * lay.d) as u32],
         );
         dispatch(encoder, ((rows * lay.gated()).div_ceil(256), 1), 256);
         executor.encode_matmul_weight_buffers(

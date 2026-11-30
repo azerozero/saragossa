@@ -46,6 +46,36 @@
 //! Débit prefill réel (loadavg < 2, secteur) : 512 tokens 22,7 → 281,9 tok/s,
 //! 4096 tokens 20,3 → 242,7 tok/s (201,9 → 16,9 s) en morceaux de 256 contre
 //! token par token ; 64 et 1024 un peu en dessous ; decode inchangé.
+//!
+//! Kernels rapides (défaut, `SARAGOSSA_OLALA_EXACT=1` rend les kernels exacts
+//! ci-dessus, oracle), tolérances pré-enregistrées le 30 nov. 2026 avant toute
+//! comparaison. Les kernels rapides cassent l'identité au bit : poids denses
+//! bf16 (exacts sur le checkpoint réel, `exact_bf16`) en GEMM NAX hi + lo au
+//! prefill et qmv bf16 au decode, attention en softmax en ligne (tranches
+//! fusionnées au decode), sommes en arbre (géodésiques, routeur, experts). Les
+//! valeurs restent f32 ; seuls l'ordre des sommes, `exp`/`tanh` Metal et le
+//! lo bf16 de l'activation changent, d'où quelques ulp par opération, qui
+//! basculent des arrondis bf16 (`q`/`k`/`v`, sortie d'attention) et, sur une
+//! marge d'un ulp, un expert du top-k. Bruit de référence déjà mesuré :
+//! PyTorch f32 contre la référence CPU KL 1,15e-5 (jalon 1) ; kernels exacts
+//! contre la référence CPU, réel, KL max 5,2e-5 et logits 3,9e-3
+//! (`tests.rs`) ; PyTorch bf16 contre f32 bien au-dessus (logits jusqu'à 1,38,
+//! greedy 29/32 sur `fr`, `compare_llamacpp.log`). Le bruit des kernels
+//! rapides doit rester de l'ordre du premier. Seuils (pas d'élargissement des
+//! seuils existants, qui restent tous en vigueur) :
+//!
+//! - rapide contre exact (même mode d'état amont, réel) : à chaque appel KL <
+//!   1e-4, erreur relative des logits < 5e-2 et argmax identique ; un argmax
+//!   différent est un échec, rapporté avec la marge top-2 des logits exacts
+//!   (near-tie), jamais absorbé. Scénarios : prefill de 17, 300 et 4096
+//!   tokens puis 16 tokens de decode, en morceaux de 256 et token par token ;
+//!   synthétique : longueurs 1, 15, 17 et 300 puis 3 tokens, morceaux 16 ;
+//! - rapide contre la référence CPU : seuils existants de la session (KL <
+//!   1e-4, argmax, logits < 5e-2), tests existants joués par défaut en rapide ;
+//! - réel : greedy 32 identique au fork llama.cpp sur les 4 prompts (test
+//!   existant, rapide par défaut) ; une divergence est diagnostiquée par marge.
+//! - plancher de bruit mesuré à part (sans seuil) : kernels exacts, états f32
+//!   exacts contre états amont arrondis bf16, mêmes scénarios.
 
 use super::{OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -327,8 +357,9 @@ fn olala_session_chunked_prefill_matches_token_by_token_synthetic() {
     scenarios.push(calls);
     let mut failures = Vec::new();
     for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
-        let mut gpu = OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), 64)
-            .expect("invariant: session Olala");
+        let mut gpu =
+            OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), 64, true)
+                .expect("invariant: session Olala");
         failures.extend(chunked_vs_token(&mut gpu, &scenarios, &[4, 16, 64]));
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -348,8 +379,9 @@ fn olala_session_chunked_prefill_matches_cpu_reference_synthetic() {
     ];
     let mut failures = Vec::new();
     for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
-        let mut gpu = OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), 16)
-            .expect("invariant: session Olala");
+        let mut gpu =
+            OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), 16, true)
+                .expect("invariant: session Olala");
         failures.extend(compare(&reference, &mut gpu, mode, &chunks).0);
     }
     assert!(failures.is_empty(), "{failures:?}");
@@ -436,10 +468,174 @@ fn olala_session_chunked_prefill_matches_token_by_token_real() {
         OlalaStateMode::Upstream,
         &MemoryGuard::disabled(),
         256,
+        true,
     )
     .expect("invariant: session Olala");
     let failures = chunked_vs_token(&mut gpu, &scenarios, &[16, 256]);
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Logits de chaque appel de chaque scénario (session remise à zéro avant
+/// chaque scénario, morceaux de `chunk`).
+fn scenario_logits(
+    gpu: &mut OlalaSession,
+    scenarios: &[Vec<Vec<usize>>],
+    chunk: usize,
+) -> Vec<Vec<Vec<f32>>> {
+    gpu.set_chunk(chunk);
+    scenarios
+        .iter()
+        .map(|calls| {
+            gpu.reset().expect("invariant: remise à zéro");
+            calls
+                .iter()
+                .map(|ids| gpu.logits(ids).expect("invariant: logits session"))
+                .collect()
+        })
+        .collect()
+}
+
+/// Écart de `got` à `want` (logits par scénario et appel) : imprime KL et
+/// erreur relative max et chaque argmax différent avec la marge top-2 de
+/// `want` ; renvoie les échecs aux seuils de la session si `check`.
+fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], check: bool) -> Vec<String> {
+    let (mut worst_rel, mut worst_kl) = (0.0_f64, 0.0_f64);
+    let mut flips = Vec::new();
+    for (index, (w, g)) in want.iter().zip(got).enumerate() {
+        for (call, (a, b)) in w.iter().zip(g).enumerate() {
+            worst_rel = worst_rel.max(relative_error(b, a).0);
+            worst_kl = worst_kl.max(kl(a, b));
+            if argmax(a) != argmax(b) {
+                let mut sorted = a.clone();
+                sorted.sort_by(|x, y| y.total_cmp(x));
+                flips.push(format!(
+                    "scénario {index} appel {call} : {} → {} (marge top-2 {:.3e})",
+                    argmax(a),
+                    argmax(b),
+                    sorted[0] - sorted[1]
+                ));
+            }
+        }
+    }
+    eprintln!("{label} : logits rel={worst_rel:.3e}, KL max={worst_kl:.3e}, argmax ≠ {flips:?}");
+    if check && (worst_rel >= LOGITS_TOL || worst_kl >= KL_TOL || !flips.is_empty()) {
+        vec![format!(
+            "{label} : rel {worst_rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Kernels rapides contre exacts sur `scenarios` (mode amont), morceaux de
+/// `chunk` puis token par token, et plancher de bruit des états amont.
+fn fast_vs_exact(reference: &OlalaReference, scenarios: &[Vec<Vec<usize>>], chunk: usize) {
+    let guard = MemoryGuard::disabled();
+    let open = |mode, exact| {
+        OlalaSession::with_chunk(reference, mode, &guard, chunk, exact)
+            .expect("invariant: session Olala")
+    };
+    let mut exact = open(OlalaStateMode::Upstream, true);
+    let want = scenario_logits(&mut exact, scenarios, chunk);
+    drop(exact);
+    let mut floor = open(OlalaStateMode::Exact, true);
+    let exact_states = scenario_logits(&mut floor, scenarios, chunk);
+    drop(floor);
+    drift(
+        "plancher : états exacts contre amont",
+        &want,
+        &exact_states,
+        false,
+    );
+    let mut fast = open(OlalaStateMode::Upstream, false);
+    let mut failures = drift(
+        &format!("rapide contre exact, morceaux {chunk}"),
+        &want,
+        &scenario_logits(&mut fast, scenarios, chunk),
+        true,
+    );
+    failures.extend(drift(
+        "rapide token par token contre exact",
+        &want,
+        &scenario_logits(&mut fast, scenarios, 1),
+        true,
+    ));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "GPU Metal, poids synthétiques"]
+fn olala_session_fast_matches_exact_synthetic() {
+    let (reference, _) = mini();
+    let c = reference.checkpoint().config.clone();
+    let ids: Vec<usize> = (0..310).map(|i| (i * 37 + 11) % c.vocab).collect();
+    fast_vs_exact(
+        &reference,
+        &length_scenarios(&ids, &[1, 15, 17, 300], 3),
+        16,
+    );
+}
+
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_fast_matches_exact_real() {
+    let reference = real_reference();
+    let text: Vec<usize> = real_text().into_iter().cycle().take(4112).collect();
+    fast_vs_exact(
+        &reference,
+        &length_scenarios(&text, &[17, 300, 4096], 16),
+        256,
+    );
+}
+
+/// Mesure sans seuil : budget GPU par poste (embed, V, M, MoE, lm_head), un
+/// command buffer par poste, du prefill puis de 32 tokens de decode après un
+/// contexte de 512 puis 4096 tokens.
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
+fn olala_session_segment_profile_real() {
+    let reference = real_reference();
+    let mut gpu = session(&reference, OlalaStateMode::Upstream);
+    let text = real_text();
+    let decode = 32;
+    let show = |what: &str, acc: &std::collections::BTreeMap<&'static str, u64>, per: f64| {
+        let total: u64 = acc
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(_, v)| v)
+            .sum();
+        let parts: Vec<String> = acc
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k} {:.3} ms ({:.1} %)",
+                    *v as f64 / 1e6 / per,
+                    100.0 * *v as f64 / total as f64
+                )
+            })
+            .collect();
+        eprintln!(
+            "{what} : total {:.3} ms ; {}",
+            total as f64 / 1e6 / per,
+            parts.join(", ")
+        );
+    };
+    for context in [512_usize, 4096] {
+        gpu.reset().expect("invariant: remise à zéro");
+        let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
+        let mut acc = std::collections::BTreeMap::new();
+        let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
+        show(&format!("prefill {context} (total)"), &acc, 1.0);
+        let mut acc = std::collections::BTreeMap::new();
+        for _ in 0..decode {
+            next = gpu.profile(&[next], &mut acc).expect("invariant: decode");
+        }
+        show(
+            &format!("decode à {context} (par token)"),
+            &acc,
+            decode as f64,
+        );
+    }
 }
 
 /// Mesure sans seuil : prefill puis decode greedy après un contexte de 512

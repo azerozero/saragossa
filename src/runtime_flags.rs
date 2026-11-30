@@ -2194,6 +2194,16 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     })
 }
 
+/// Kernels Olala exacts (`SARAGOSSA_OLALA_EXACT=1`) : poids f32, sommes
+/// séquentielles et ordre f32 de la référence CPU, identiques au bit au token
+/// par token ; oracle des kernels rapides (défaut), tenus à des tolérances
+/// pré-enregistrées.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_exact_kernels() -> bool {
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    *EXACT.get_or_init(|| env_flag("SARAGOSSA_OLALA_EXACT", false))
+}
+
 /// Tokens au plus par command buffer du prefill Olala
 /// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, défaut 256, borné à [1, 1024]). `1`
 /// rejoue le prefill token par token, oracle du prefill par morceaux.

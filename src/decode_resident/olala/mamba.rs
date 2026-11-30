@@ -20,7 +20,7 @@
 
 use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
 
-use super::{dense, dispatch, f32_buffer, set_value};
+use super::{dispatch, f32_buffer, set_value, weights};
 use crate::decode_resident::kernels::compile_kernels;
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
@@ -169,12 +169,133 @@ kernel void olala_m_head(
     }
 }
 
+// Mode rapide, préparation en deux dispatchs. Angle cumulé d'une tête `h`
+// sur les `rows.x` lignes dans l'ordre, un thread par angle, sans barrière :
+// chaque thread recalcule le pas de temps de la ligne (même expression que
+// `olala_m_head`) et écrit l'angle courant de chaque ligne dans `angles_t`
+// `[rows, H, angles]`.
+kernel void olala_m_angle(
+    device const float* proj [[buffer(0)]],
+    device const float* dt_bias [[buffer(1)]],
+    device float* angle [[buffer(2)]],
+    device float* angles_t [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    constant uint4& rows [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint h [[threadgroup_position_in_grid]]
+) {
+    #pragma METAL fp contract(off)
+    const uint p = dims.x;
+    const uint n = dims.y;
+    const uint rank = dims.z;
+    const uint angles = dims.w;
+    const uint heads = rows.w;
+    const uint head = h * (2u * p + 3u);
+    if (tid >= angles) {
+        return;
+    }
+    float value = angle[h * angles + tid];
+    for (uint t = 0u; t < rows.x; ++t) {
+        device const float* pr = proj + ulong(t) * rows.z;
+        const float dt = softplus(pr[head + 2u * p] + dt_bias[h]);
+        const float raw = pr[rows.y + 2u * rank * n + tid];
+        value = value + tanh(raw) * dt * M_PI_F;
+        angles_t[(ulong(t) * heads + h) * angles + tid] = value;
+    }
+    angle[h * angles + tid] = value;
+}
+
+// Mode rapide : le reste de `olala_m_head` pour la ligne `tg.y` et la tête
+// `tg.x` (coefficients, `q`/`k` tournés depuis `angles_t`, `x` copié), `N`
+// threads, toutes les lignes en parallèle.
+kernel void olala_m_head_rows(
+    device const float* proj [[buffer(0)]],
+    device const float* bc [[buffer(1)]],
+    device const float* b_bias [[buffer(2)]],
+    device const float* c_bias [[buffer(3)]],
+    device const float* dt_bias [[buffer(4)]],
+    device const float* angles_t [[buffer(5)]],
+    device float* coef [[buffer(6)]],
+    device float* q [[buffer(7)]],
+    device float* k [[buffer(8)]],
+    device float* x [[buffer(9)]],
+    constant uint4& dims [[buffer(10)]],
+    constant uint4& rows [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    #pragma METAL fp contract(off)
+    const uint p = dims.x;
+    const uint n = dims.y;
+    const uint rank = dims.z;
+    const uint angles = dims.w;
+    const uint heads = rows.w;
+    const uint h = tg.x;
+    const uint t = tg.y;
+    const uint head = h * (2u * p + 3u);
+    const uint half_n = n / 2u;
+    const uint i = tid % half_n;
+    const bool low = tid < half_n;
+    threadgroup float cs[512];
+    threadgroup float sn[512];
+    device const float* pr = proj + ulong(t) * rows.z;
+    device const float* bct = bc + ulong(t) * 2u * rank * n;
+    device float* co = coef + ulong(t) * 3u * heads;
+    device float* qt = q + ulong(t) * heads * rank * n;
+    device float* kt = k + ulong(t) * heads * rank * n;
+    device float* xt = x + ulong(t) * heads * p;
+    if (tid == 0u) {
+        const float dt = softplus(pr[head + 2u * p] + dt_bias[h]);
+        const float a = min(-softplus(pr[head + 2u * p + 1u]), -1.0e-4f);
+        const float trap = 1.0f / (1.0f + exp(-pr[head + 2u * p + 2u]));
+        const float decay = exp(a * dt);
+        co[h * 3u] = decay;
+        co[h * 3u + 1u] = (1.0f - trap) * dt * decay;
+        co[h * 3u + 2u] = trap * dt;
+    }
+    for (uint j = tid; j < angles; j += n) {
+        const float value = angles_t[(ulong(t) * heads + h) * angles + j];
+        cs[j] = cos(value);
+        sn[j] = sin(value);
+    }
+    for (uint c = tid; c < p; c += n) {
+        xt[h * p + c] = pr[head + p + c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < rank; ++r) {
+        const uint bias = (h * rank + r) * n;
+        const uint cb = rank * n + r * n;
+        const uint bb = r * n;
+        float qv = bct[cb + tid] + c_bias[bias + tid];
+        float kv = bct[bb + tid] + b_bias[bias + tid];
+        if (i < angles) {
+            const uint lo = low ? tid : tid - half_n;
+            const uint hi = lo + half_n;
+            const float qa = bct[cb + lo] + c_bias[bias + lo];
+            const float qb = bct[cb + hi] + c_bias[bias + hi];
+            const float ka = bct[bb + lo] + b_bias[bias + lo];
+            const float kb = bct[bb + hi] + b_bias[bias + hi];
+            if (low) {
+                qv = qa * cs[i] - qb * sn[i];
+                kv = ka * cs[i] - kb * sn[i];
+            } else {
+                qv = qa * sn[i] + qb * cs[i];
+                kv = ka * sn[i] + kb * cs[i];
+            }
+        }
+        qt[bias + tid] = qv;
+        kt[bias + tid] = kv;
+    }
+}
+
 // État SSM d'une ligne `(h, pi)` sur `rows.x` tokens dans l'ordre, `N`
 // threads : `s·e^{A dt} + Σ_r β·v'_r k'_r + Σ_r γ·v_r k_r` avec `v_r =
 // x·mimo_x[h,r]` (terme précédent lu dans `k_prev`/`x_prev` pour le premier
 // token, absent à la position 0), puis sortie `Σ_r out[h,r,pi]·(s·q_r +
 // D·v_r)·silu(z·mimo_z[h,r,pi])` : le thread `r < R` fait le produit
 // séquentiel `s·q_r`, le thread 0 somme les `R` termes dans l'ordre.
+// `FAST` : `s·q_r` réduit par `simd_sum` puis entre simdgroups.
+template <bool FAST>
 kernel void olala_m_state(
     device const float* proj [[buffer(0)]],
     device const float* coef [[buffer(1)]],
@@ -198,6 +319,8 @@ kernel void olala_m_state(
     const uint p = dims.x;
     const uint n = dims.y;
     const uint rank = dims.z;
+    const uint groups = (n + 31u) / 32u;
+    threadgroup float red[2048];
     const uint pi = tg.x;
     const uint h = tg.y;
     // rows : (lignes, largeur de `proj`, têtes).
@@ -226,12 +349,27 @@ kernel void olala_m_state(
             const float vs = xt[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * co[h * 3u + 2u];
             s = s + vs * kt[(h * rank + r) * n + tid];
         }
-        row[tid] = s;
+        if (FAST) {
+            for (uint r = 0u; r < rank; ++r) {
+                const float v = simd_sum(s * qt[(h * rank + r) * n + tid]);
+                if ((tid & 31u) == 0u) {
+                    red[r * groups + (tid >> 5)] = v;
+                }
+            }
+        } else {
+            row[tid] = s;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < rank) {
             float acc = 0.0f;
-            for (uint j = 0u; j < n; ++j) {
-                acc += row[j] * qt[(h * rank + tid) * n + j];
+            if (FAST) {
+                for (uint g = 0u; g < groups; ++g) {
+                    acc += red[tid * groups + g];
+                }
+            } else {
+                for (uint j = 0u; j < n; ++j) {
+                    acc += row[j] * qt[(h * rank + tid) * n + j];
+                }
             }
             hq[tid] = acc;
         }
@@ -250,6 +388,17 @@ kernel void olala_m_state(
     }
     ssm[idx] = s;
 }
+
+template [[host_name("olala_m_state")]] kernel void olala_m_state<false>(
+    device const float*, device const float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device float*,
+    device float*, constant uint4&, constant uint4&, uint, uint2);
+template [[host_name("olala_m_state_fast")]] kernel void olala_m_state<true>(
+    device const float*, device const float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device float*,
+    device float*, constant uint4&, constant uint4&, uint, uint2);
 
 // Arrondis du cache amont en fin d'appel (`round` de la référence) : dernier
 // `k`/`x` en bf16 au plus proche pair et, après un prefill (`dims.w`), angle
@@ -284,6 +433,8 @@ struct Kernels {
     head: ComputePipelineState,
     state: ComputePipelineState,
     round: ComputePipelineState,
+    angle: ComputePipelineState,
+    head_rows: ComputePipelineState,
 }
 
 /// Dimensions de la projection fusionnée `[in_proj ; in_proj_dyn]`.
@@ -298,10 +449,13 @@ struct Layout {
     /// Début de `in_proj_dyn` dans la projection.
     dyn_off: usize,
     rows: usize,
+    /// Largeur d'une ligne de la projection : `rows`, complétée au multiple de
+    /// 64 en mode rapide (GEMM NAX).
+    stride: usize,
 }
 
 impl Layout {
-    fn new(c: &OlalaConfig) -> Result<Self> {
+    fn new(c: &OlalaConfig, fast: bool) -> Result<Self> {
         let (heads, p, n, rank, angles) = (
             c.mamba_heads(),
             c.mamba_headdim,
@@ -337,6 +491,11 @@ impl Layout {
             angles,
             dyn_off,
             rows,
+            stride: if fast {
+                rows.next_multiple_of(64)
+            } else {
+                rows
+            },
         })
     }
 
@@ -382,6 +541,8 @@ struct Scratch {
     k: Buffer,
     x: Buffer,
     inner: Buffer,
+    /// `[rows, H, angles]` : angle cumulé de chaque ligne (mode rapide).
+    angles_t: Buffer,
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "chemin couche par couche des tests")
@@ -405,6 +566,9 @@ pub(crate) struct OlalaMambaMetal {
     scratch: Scratch,
     /// Tokens au plus par passe.
     rows: usize,
+    /// Préparation par tête en deux dispatchs (lignes en parallèle) et
+    /// sortie MIMO réduite en arbre, au lieu des kernels exacts.
+    fast: bool,
 }
 
 fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
@@ -414,16 +578,17 @@ fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
 }
 
 impl OlalaMambaMetal {
-    /// Charge les couches M de `reference` sur GPU, poids copiés en f32,
-    /// intermédiaires pour des passes d'au plus `rows` tokens.
+    /// Charge les couches M de `reference` sur GPU, poids f32
+    /// (bf16 exacts si `fast`, voir [`super::weights`]), intermédiaires pour
+    /// des passes d'au plus `rows` tokens.
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, rows: usize) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: bool) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
-        let layout = Layout::new(c)?;
+        let layout = Layout::new(c, fast)?;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let mut pipelines = compile_kernels(
@@ -432,8 +597,14 @@ impl OlalaMambaMetal {
             &[
                 "olala_m_bc_norm",
                 "olala_m_head",
-                "olala_m_state",
+                if fast {
+                    "olala_m_state_fast"
+                } else {
+                    "olala_m_state"
+                },
                 "olala_m_round",
+                "olala_m_angle",
+                "olala_m_head_rows",
             ],
             false,
         )?
@@ -448,6 +619,8 @@ impl OlalaMambaMetal {
             head: next()?,
             state: next()?,
             round: next()?,
+            angle: next()?,
+            head_rows: next()?,
         };
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
@@ -464,8 +637,22 @@ impl OlalaMambaMetal {
             let mixer = ckpt.matrix(&format!("{l}mixer_proj.weight"))?;
             let f = |v: &[f32]| f32_buffer(&executor, v);
             layers.push(Some(MLayer {
-                proj: dense(&executor, layout.rows, layout.hidden, &fused)?,
-                mixer_proj: dense(&executor, layout.hidden, layout.inner(), mixer.data())?,
+                proj: weights(
+                    &executor,
+                    layout.rows,
+                    layout.stride,
+                    layout.hidden,
+                    &fused,
+                    fast,
+                )?,
+                mixer_proj: weights(
+                    &executor,
+                    layout.hidden,
+                    layout.hidden,
+                    layout.inner(),
+                    mixer.data(),
+                    fast,
+                )?,
                 b_norm: f(&w.b_norm),
                 c_norm: f(&w.c_norm),
                 b_bias: f(&w.b_bias),
@@ -491,13 +678,14 @@ impl OlalaMambaMetal {
         };
         let k_len = layout.heads * layout.rank * layout.n;
         let scratch = Scratch {
-            proj: private(layout.rows),
+            proj: private(layout.stride),
             bc: private(2 * layout.rank * layout.n),
             coef: private(3 * layout.heads),
             q: private(k_len),
             k: private(k_len),
             x: private(layout.inner()),
             inner: private(layout.inner()),
+            angles_t: private(layout.heads * layout.angles),
             y: buffer(layout.hidden),
         };
         Ok(Self {
@@ -509,6 +697,7 @@ impl OlalaMambaMetal {
             layers,
             scratch,
             rows,
+            fast,
         })
     }
 
@@ -655,6 +844,7 @@ impl OlalaMambaMetal {
             scratch,
             layers,
             eps,
+            fast,
             ..
         } = self;
         let state = layers
@@ -691,12 +881,41 @@ impl OlalaMambaMetal {
                 lay.n as u32,
                 lay.rank as u32,
                 lay.dyn_off as u32,
-                lay.rows as u32,
+                lay.stride as u32,
             ],
         );
         set_value(encoder, 5, eps);
         dispatch(encoder, (2 * lay.rank, rows), lay.n);
-        encoder.set_compute_pipeline_state(&kernels.head);
+        let fast = *fast;
+        if fast {
+            encoder.set_compute_pipeline_state(&kernels.angle);
+            bind(
+                encoder,
+                &[
+                    &scratch.proj,
+                    &state.dt_bias,
+                    &state.angle,
+                    &scratch.angles_t,
+                ],
+            );
+            set_value(encoder, 4, &lay.dims(lay.angles));
+            set_value(
+                encoder,
+                5,
+                &[
+                    rows as u32,
+                    lay.dyn_off as u32,
+                    lay.stride as u32,
+                    lay.heads as u32,
+                ],
+            );
+            dispatch(encoder, (lay.heads, 1), lay.angles.max(1));
+        }
+        encoder.set_compute_pipeline_state(if fast {
+            &kernels.head_rows
+        } else {
+            &kernels.head
+        });
         bind(
             encoder,
             &[
@@ -705,7 +924,11 @@ impl OlalaMambaMetal {
                 &state.b_bias,
                 &state.c_bias,
                 &state.dt_bias,
-                &state.angle,
+                if fast {
+                    &scratch.angles_t
+                } else {
+                    &state.angle
+                },
                 &scratch.coef,
                 &scratch.q,
                 &k_rows,
@@ -719,11 +942,11 @@ impl OlalaMambaMetal {
             &[
                 rows as u32,
                 lay.dyn_off as u32,
-                lay.rows as u32,
+                lay.stride as u32,
                 lay.heads as u32,
             ],
         );
-        dispatch(encoder, (lay.heads, 1), lay.n);
+        dispatch(encoder, (lay.heads, if fast { rows } else { 1 }), lay.n);
         encoder.set_compute_pipeline_state(&kernels.state);
         bind(
             encoder,
@@ -747,7 +970,7 @@ impl OlalaMambaMetal {
         set_value(
             encoder,
             14,
-            &[rows as u32, lay.rows as u32, lay.heads as u32, 0],
+            &[rows as u32, lay.stride as u32, lay.heads as u32, 0],
         );
         dispatch(encoder, (lay.p, lay.heads), lay.n);
         if rows > 1 {

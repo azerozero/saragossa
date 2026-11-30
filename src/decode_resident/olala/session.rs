@@ -137,11 +137,14 @@ impl OlalaSession {
             mode,
             guard,
             crate::runtime_flags::olala_prefill_chunk_tokens(),
+            crate::runtime_flags::olala_exact_kernels(),
         )
     }
 
     /// [`Self::new`] avec des morceaux de prefill d'au plus `chunk` tokens
-    /// (1 à [`super::MAX_ROWS`] ; 1 joue le prefill token par token).
+    /// (1 à [`super::MAX_ROWS`] ; 1 joue le prefill token par token) et
+    /// les kernels exacts si `exact` (oracle, identiques au bit au token par
+    /// token), rapides sinon.
     ///
     /// # Errors
     ///
@@ -152,6 +155,7 @@ impl OlalaSession {
         mode: OlalaStateMode,
         guard: &MemoryGuard,
         chunk: usize,
+        exact: bool,
     ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         guard
@@ -162,7 +166,7 @@ impl OlalaSession {
             exact_bf16(&ckpt.floats(name)?)
                 .ok_or_else(|| InferError::Config(format!("olala session : {name} bf16 attendu")))
         };
-        let blocks = OlalaBlocksMetal::new(reference, chunk)?;
+        let blocks = OlalaBlocksMetal::new(reference, chunk, !exact)?;
         let device = blocks.v.executor.device().clone();
         let raw = |data: &[u16]| {
             device.new_buffer_with_data(
@@ -354,6 +358,62 @@ impl OlalaSession {
     pub(crate) fn set_chunk(&mut self, chunk: usize) {
         let capacity = self.input.length() as usize / (4 * self.hidden);
         self.chunk = chunk.clamp(1, capacity);
+    }
+
+    /// Ajoute `ids` en greedy comme [`Self::next_token`], un command buffer
+    /// par poste ; durées GPU (ns) ajoutées à `acc` (`embed`, `V`, `M`,
+    /// `MoE`, `lm_head`). Mesure seule : le résultat est celui de `next_token`.
+    #[cfg(test)]
+    pub(crate) fn profile(
+        &mut self,
+        ids: &[usize],
+        acc: &mut std::collections::BTreeMap<&'static str, u64>,
+    ) -> Result<usize> {
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        let prefill = ids.len() > 1;
+        let parts: Vec<&[u32]> = ids.chunks(self.chunk).collect();
+        let input = self.input.clone();
+        for (index, part) in parts.iter().enumerate() {
+            let rows = part.len();
+            let embed = self.embed.clone();
+            *acc.entry("embed").or_default() += self.blocks.timed(|s, e| {
+                s.moe.encode_embed(e, &embed, part, &input);
+                Ok(())
+            })?;
+            let mut hidden = self.blocks.profile_layers(&input, rows, acc, true)?;
+            if index + 1 < parts.len() {
+                continue;
+            }
+            let (last, width, mode) = (self.last.clone(), self.hidden, self.mode);
+            let (lm_head, index_buf) = (&self.lm_head, &self.index);
+            *acc.entry("lm_head").or_default() += self.blocks.timed(|s, e| {
+                if mode == OlalaStateMode::Upstream {
+                    s.m.encode_round(e, prefill);
+                }
+                if rows > 1 {
+                    s.v.executor.encode_copy_with_offsets(
+                        e,
+                        &hidden,
+                        ((rows - 1) * width * 4) as u64,
+                        &last,
+                        0,
+                        width,
+                    )?;
+                    post_dispatch_barrier(e);
+                    hidden = last.clone();
+                }
+                let mut owned = Vec::new();
+                s.v.executor.encode_lm_head_argmax_buffers(
+                    e, &mut owned, &hidden, lm_head, index_buf, width,
+                )
+            })?;
+        }
+        self.tokens.extend(ids.iter().map(|&id| id as usize));
+        let id = read_u32_buffer(&self.index, 1)?
+            .first()
+            .copied()
+            .ok_or_else(|| InferError::Metal("olala session : index vide".into()))?;
+        Ok(id as usize)
     }
 
     /// États récurrents et KV visibles, bits par couche (V puis M).
