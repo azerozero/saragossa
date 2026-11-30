@@ -22,6 +22,8 @@ use super::anthropic::{
 use super::audio::handle_diarization;
 #[cfg(feature = "tts")]
 use super::audio::handle_speech;
+#[cfg(feature = "decision")]
+use super::decision::{handle_decide, handle_systemone};
 use super::dispatch::{self, Front};
 #[cfg(feature = "embed")]
 use super::embeddings::handle_embeddings;
@@ -402,6 +404,16 @@ fn route_engine<S: Write>(
         Route::Speech => handle_speech(stream, state.audio_mut(), &request.body),
         #[cfg(feature = "embed")]
         Route::Embeddings => handle_embeddings(stream, state.embeddings_mut(), &request.body),
+        #[cfg(feature = "decision")]
+        Route::Decide => handle_decide(stream, state.decision_mut(), &request.body),
+        #[cfg(feature = "decision")]
+        Route::SystemOne => handle_systemone(stream, state.decision_mut(), &request.body),
+        #[cfg(not(feature = "decision"))]
+        Route::Decide | Route::SystemOne => send_error(
+            stream,
+            501,
+            "modalité décision absente : recompiler avec --features decision",
+        ),
         #[cfg(not(feature = "stt"))]
         Route::Transcriptions | Route::TranscriptionStream => send_error(
             stream,
@@ -1000,6 +1012,8 @@ pub(super) enum Route {
     Speech,
     Enhance,
     Embeddings,
+    Decide,
+    SystemOne,
     /// Autre méthode ou chemin : routes du front, upgrades ou 404.
     Other,
 }
@@ -1021,15 +1035,22 @@ impl Route {
             "/v1/audio/speech" => Self::Speech,
             "/v1/audio/enhance" => Self::Enhance,
             "/v1/embeddings" => Self::Embeddings,
+            "/v1/decide" => Self::Decide,
+            "/v1/systemone" => Self::SystemOne,
             _ => Self::Other,
         }
     }
 
-    /// Route chat dont le corps nomme le modèle.
+    /// Route GPU dont le corps nomme le modèle (chat, décision).
     pub(super) fn names_model(self) -> bool {
         matches!(
             self,
-            Self::Chat | Self::Completions | Self::Responses | Self::Messages
+            Self::Chat
+                | Self::Completions
+                | Self::Responses
+                | Self::Messages
+                | Self::Decide
+                | Self::SystemOne
         )
     }
 
@@ -2102,6 +2123,30 @@ mod tests {
         let response = String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
         assert!(response.contains("embeddings non configuré"));
+    }
+
+    #[test]
+    #[cfg(feature = "decision")]
+    fn decision_routes_without_model_return_400() {
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let mut state = ServeState::new(&args);
+        for (route, flag) in [
+            ("/v1/decide", "--decide-model"),
+            ("/v1/systemone", "--systemone-model"),
+        ] {
+            let body = r#"{"model":"m","state":"s","questions":{"q":{"type":"noul"}}}"#;
+            let raw = format!(
+                "POST {route} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = Cursor::new(raw.into_bytes());
+            let error = handle_connection(&mut stream, &mut state, None, far_deadline())
+                .expect_err("invariant: décision non configurée refusée");
+            assert!(error.to_string().contains(flag), "{route}");
+            let response =
+                String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+            assert!(response.contains("HTTP/1.1 400 Bad Request"), "{route}");
+        }
     }
 
     #[test]
