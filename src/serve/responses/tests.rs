@@ -9,8 +9,12 @@ fn request(extra: Value) -> Request {
     body.as_object_mut()
         .expect("invariant: objet")
         .extend(extra.as_object().expect("invariant: options").clone());
-    Request::parse(&serde_json::to_vec(&body).expect("invariant: JSON"), 512)
-        .expect("invariant: requête valide")
+    Request::parse(
+        &serde_json::to_vec(&body).expect("invariant: JSON"),
+        512,
+        None,
+    )
+    .expect("invariant: requête valide")
 }
 
 fn completion(reason: &'static str) -> ServedCompletion {
@@ -122,7 +126,7 @@ fn converts_function_history_and_checks_call_ids() {
     ] {
         let bytes =
             serde_json::to_vec(&json!({"model":"fixture","input":input})).expect("invariant: JSON");
-        assert!(Request::parse(&bytes, 512).is_err());
+        assert!(Request::parse(&bytes, 512, None).is_err());
     }
 }
 
@@ -130,7 +134,9 @@ fn converts_function_history_and_checks_call_ids() {
 fn rejects_unsupported_and_invalid_options_before_loading() {
     for extra in [
         json!({"previous_response_id":"r"}),
-        json!({"store":true}),
+        json!({"store":"yes"}),
+        json!({"previous_response_id":3}),
+        json!({"input":[42, "x", null]}),
         json!({"background":false}),
         json!({"include":["file_search_call.results"]}),
         json!({"include":"message.output_text.logprobs"}),
@@ -149,7 +155,12 @@ fn rejects_unsupported_and_invalid_options_before_loading() {
             .expect("invariant: objet")
             .extend(extra.as_object().expect("invariant: options").clone());
         assert!(
-            Request::parse(&serde_json::to_vec(&body).expect("invariant: JSON"), 512).is_err(),
+            Request::parse(
+                &serde_json::to_vec(&body).expect("invariant: JSON"),
+                512,
+                None
+            )
+            .is_err(),
             "{body}"
         );
     }
@@ -400,9 +411,13 @@ fn strict_tools_return_http_501_with_indexed_parameter() {
         {"type":"function","name":"ordinary"},
         {"type":"function","name":"strict","strict":true}
     ]});
-    let error = Request::parse(&serde_json::to_vec(&body).expect("invariant: JSON"), 512)
-        .err()
-        .expect("invariant: refus strict");
+    let error = Request::parse(
+        &serde_json::to_vec(&body).expect("invariant: JSON"),
+        512,
+        None,
+    )
+    .err()
+    .expect("invariant: refus strict");
     // Le chemin de réplication doit aussi conserver le paramètre structuré.
     for error in [error.replicate(), error] {
         let mut bytes = Vec::new();
@@ -623,6 +638,191 @@ fn intermediate_assistant_keeps_history_validation() {
     ] {
         let body =
             serde_json::to_vec(&json!({"model":"fixture","input":input})).expect("invariant: JSON");
-        assert!(Request::parse(&body, 512).is_err());
+        assert!(Request::parse(&body, 512, None).is_err());
+    }
+}
+
+#[test]
+fn previous_response_id_chains_stored_inputs_outputs_and_function_results() {
+    let store = ResponseStore::default();
+    let mut previous: Option<String> = None;
+    let mut call_id = Value::Null;
+    // Tour 1 : texte ; tour 2 : appel d'outil ; tour 3 : retour de l'outil.
+    for (input, content, parser) in [
+        (json!("Bonjour"), "Salut", None),
+        (
+            json!("Météo ?"),
+            tool_fixtures()[1].1,
+            Some(fixture_parser(tool_fixtures()[1].0)),
+        ),
+        (
+            json!([{"type":"function_call_output","call_id":null,"output":"beau"}]),
+            "Il fait beau",
+            None,
+        ),
+    ] {
+        let mut body = json!({"model":"fixture","input":input,"instructions":"bref"});
+        if let Some(id) = &previous {
+            body["previous_response_id"] = json!(id);
+        }
+        if body["input"].is_array() {
+            body["input"][0]["call_id"] = call_id.clone();
+        }
+        let bytes = serde_json::to_vec(&body).expect("invariant: JSON");
+        let request = Request::parse(&bytes, 512, Some(&store)).expect("invariant: tour valide");
+        let messages = request.chat.template_messages();
+        assert_eq!(
+            messages[0].content.as_deref(),
+            Some("bref"),
+            "instructions du tour seul"
+        );
+        assert_eq!(messages.iter().filter(|m| m.role == "system").count(), 1);
+        assert!(request
+            .input_items
+            .iter()
+            .all(|item| item["id"].is_string()));
+        let mut response = Response::new(&request);
+        assert_eq!(response.value["store"], true);
+        assert_eq!(response.value["previous_response_id"], json!(previous));
+        response.value["output"] = output(content, parser, "stop");
+        response.complete(&completion("stop"));
+        if let Some(call) = response.value["output"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["type"] == "function_call"))
+        {
+            call_id = call["call_id"].clone();
+        }
+        previous = response.value["id"].as_str().map(str::to_owned);
+        assert!(store.insert(response.value, request.input_items));
+    }
+    let last = store
+        .get(previous.as_deref().unwrap_or_default())
+        .expect("invariant: stockée");
+    let kinds: Vec<_> = last
+        .history()
+        .iter()
+        .map(|item| item["type"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "message",
+            "message",
+            "message",
+            "function_call",
+            "function_call_output",
+            "message"
+        ]
+    );
+    let unknown = serde_json::to_vec(
+        &json!({"model":"fixture","input":"x","previous_response_id":"resp_absent"}),
+    )
+    .expect("invariant: JSON");
+    assert!(matches!(
+        Request::parse(&unknown, 512, Some(&store)),
+        Err(ServeError::InvalidParameter {
+            param: "previous_response_id",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn stored_routes_get_delete_and_page_input_items() {
+    let store = ResponseStore::default();
+    let request = request(json!({"input":[
+        {"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}
+    ]}));
+    let mut response = Response::new(&request);
+    response.complete(&completion("stop"));
+    let id = response.value["id"]
+        .as_str()
+        .expect("invariant: id")
+        .to_owned();
+    assert!(store.insert(response.value, request.input_items));
+    let call = |method: &str, path: &str, query: &str| {
+        let mut wire = Vec::new();
+        route_stored(&mut wire, &store, method, path, query).map(|result| {
+            assert!(result.is_ok());
+            let wire = String::from_utf8(wire).expect("invariant: UTF-8");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("invariant: HTTP");
+            let status = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            let body: Value = serde_json::from_str(body).expect("invariant: JSON");
+            (status, body)
+        })
+    };
+    let path = format!("/v1/responses/{id}");
+    let items = format!("{path}/input_items");
+    let (status, body) = call("GET", &path, "").expect("invariant: routée");
+    assert_eq!((status.as_str(), &body["id"]), ("200", &json!(id)));
+    let (_, page) = call("GET", &items, "limit=2").expect("invariant: routée");
+    assert_eq!(page["object"], "list");
+    assert_eq!(
+        page["data"][0]["content"][0]["text"], "c",
+        "desc par défaut"
+    );
+    assert_eq!(page["data"][1]["content"][0]["type"], "output_text");
+    assert_eq!(page["has_more"], true);
+    let after = page["last_id"].as_str().unwrap_or_default().to_owned();
+    let (_, rest) = call("GET", &items, &format!("after={after}")).expect("invariant: routée");
+    assert_eq!(rest["data"][0]["content"][0]["text"], "a");
+    assert_eq!(rest["has_more"], false);
+    let (_, asc) = call("GET", &items, "order=asc&limit=1").expect("invariant: routée");
+    assert_eq!(asc["data"][0]["content"][0]["text"], "a");
+    assert!(matches!(
+        route_stored(&mut Vec::new(), &store, "GET", &items, "limit=0"),
+        Some(Err(ServeError::InvalidParameter { param: "limit", .. }))
+    ));
+    assert!(call("POST", &path, "").is_none(), "POST laissé au moteur");
+    assert!(call("DELETE", &items, "").is_none());
+    let (status, deleted) = call("DELETE", &path, "").expect("invariant: routée");
+    assert_eq!(
+        (status.as_str(), &deleted["deleted"]),
+        ("200", &json!(true))
+    );
+    for method in ["GET", "DELETE"] {
+        let (status, missing) = call(method, &path, "").expect("invariant: routée");
+        assert_eq!(status, "404");
+        assert_eq!(missing["error"]["type"], "invalid_request_error");
+    }
+}
+
+#[test]
+fn refused_storage_reports_store_false_in_json_and_final_event() {
+    for (cap, stored) in [(1 << 20, true), (16, false)] {
+        let store = Arc::new(ResponseStore::new(cap));
+        let req = request(json!({}));
+        let mut response = Response::new(&req);
+        assert_eq!(response.value["store"], true, "annoncé avant la fin");
+        response.complete(&completion("stop"));
+        response.keep(&store, req.input_items.clone());
+        assert_eq!(response.value["store"], stored, "JSON, plafond {cap}");
+        let id = response.value["id"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(store.get(&id).is_some(), stored);
+
+        let mut bytes = Vec::new();
+        let mut sink = ResponsesSse::new(&mut bytes, Response::new(&req), None);
+        sink.keep = Some((Arc::clone(&store), req.input_items));
+        sink.event(CompletionStreamEvent::Start(&start()))
+            .expect("invariant: start");
+        sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+        let events = events(bytes);
+        let last = events.last().expect("invariant: événement final");
+        assert_eq!(last["type"], "response.completed");
+        assert_eq!(last["response"]["store"], stored, "SSE, plafond {cap}");
+        let id = last["response"]["id"].as_str().unwrap_or_default();
+        assert_eq!(store.get(id).is_some(), stored);
+    }
+}
+
+#[test]
+fn identities_are_unique_and_unpredictable() {
+    let ids: Vec<String> = (0..64).map(|_| identity("resp")).collect();
+    let suffixes: std::collections::HashSet<&str> =
+        ids.iter().filter_map(|id| id.rsplit('_').next()).collect();
+    assert_eq!(suffixes.len(), ids.len(), "suffixe aléatoire distinct");
+    for suffix in suffixes {
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

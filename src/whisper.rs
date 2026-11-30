@@ -17,6 +17,8 @@
 //! [`WhisperModel::transcribe_verbose`] décode les mêmes fenêtres avec les
 //! tokens `<|t.tt|>` ; [`WhisperModel::transcribe_with_deltas`] émet le texte
 //! token par token ; [`WhisperStream`] accepte le PCM par morceaux.
+//! [`WhisperModel::translate`] et [`WhisperModel::translate_verbose`] posent
+//! `<|translate|>` à la place de `<|transcribe|>` : texte rendu en anglais.
 
 mod decoder;
 mod segments;

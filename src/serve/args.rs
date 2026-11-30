@@ -72,6 +72,8 @@ pub(super) struct ServeArgs {
     pub(super) background_models: Vec<String>,
     /// Part de GPU du fond pendant une requête temps réel (10 à 100).
     pub(super) background_share: u8,
+    /// Plafond du magasin `/v1/responses` en Mio (0 : `store` ignoré).
+    pub(super) responses_store_mib: usize,
 }
 
 /// Modèle exposé par `saragossa serve`.
@@ -194,6 +196,7 @@ impl ServeArgs {
         // invariant: `Profile::validate` borne `serve.background_share` à 10..=100.
         let mut background_share = profile.serve.background_share.map_or(10, |v| v as u8);
         let mut engines_cli = None;
+        let mut responses_store_mib = super::responses::store::DEFAULT_STORE_MIB;
         let mut iter = args.into_iter();
 
         while let Some(arg) = iter.next() {
@@ -283,6 +286,16 @@ impl ServeArgs {
                 "--read-timeout-secs" => {
                     read_timeout =
                         Duration::from_secs(parse_positive_u64("--read-timeout-secs", &mut iter)?);
+                }
+                "--responses-store-mib" => {
+                    // Borne haute : la taille reste un plafond mémoire local.
+                    responses_store_mib = next_value(&mut iter, "--responses-store-mib")?
+                        .parse()
+                        .ok()
+                        .filter(|mib| *mib <= 1 << 16)
+                        .ok_or_else(|| {
+                            ServeError::args("--responses-store-mib attend un entier de 0 à 65536")
+                        })?;
                 }
                 "--max-tokens-cap" => {
                     max_tokens_cap = parse_positive_usize("--max-tokens-cap", &mut iter)?;
@@ -397,6 +410,7 @@ impl ServeArgs {
             engines,
             background_models,
             background_share,
+            responses_store_mib,
         })
     }
 
@@ -485,7 +499,7 @@ pub(super) fn help_text() -> String {
         "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
-         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
+         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
          Config: optional TOML profile (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI/--set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
@@ -534,8 +548,12 @@ pub(super) fn help_text() -> String {
          --port enables TCP on --host (default {DEFAULT_HOST}) and requires \\
          {API_KEY_ENV} (or --api-key); a non-loopback --host such as 0.0.0.0 is \\
          plain HTTP: put an HTTPS proxy in front (tailscale serve, Caddy).\n\
-         Endpoints: GET /v1/models, POST /v1/chat/completions, \\
-         POST /v1/audio/transcriptions, POST /v1/audio/transcriptions/stream, \
+         Responses store: POST /v1/responses keeps each response in memory (store, default \
+         true; never on disk) for GET|DELETE /v1/responses/ID, GET /v1/responses/ID/input_items \
+         and previous_response_id; --responses-store-mib N (default 64, 0 disables) caps \
+         its size, with at most 1024 responses kept 24 h each, least recently used evicted.\n\
+         Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/responses, \\
+         POST /v1/audio/transcriptions, POST /v1/audio/translations, POST /v1/audio/transcriptions/stream, \
          POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings, POST /v1/decide, POST /v1/systemone, \
          GET /v1/realtime (WebSocket)"
     )

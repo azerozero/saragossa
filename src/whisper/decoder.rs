@@ -54,6 +54,15 @@ pub struct WhisperDecoder {
     layer_norm: WhisperLayerNorm,
 }
 
+/// Tâche Whisper du préfixe : texte dans la langue parlée, ou en anglais.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhisperTask {
+    /// `<|transcribe|>` : texte dans la langue source.
+    Transcribe,
+    /// `<|translate|>` : texte traduit en anglais (modèles multilingues).
+    Translate,
+}
+
 /// Pipeline STT Whisper complet, du PCM vers le texte.
 #[derive(Clone, Debug)]
 pub struct WhisperModel {
@@ -62,6 +71,8 @@ pub struct WhisperModel {
     tokenizer: RustTokenizer,
     sot_token: u32,
     transcribe_token: u32,
+    /// Absent des modèles anglais seuls (`.en`) : la traduction est refusée.
+    translate_token: Option<u32>,
     eot_token: u32,
     no_timestamps_token: u32,
     /// `<|0.00|>` : absent, `verbose_json` est refusé.
@@ -652,15 +663,15 @@ impl WhisperModel {
         let no_speech_token = NO_SPEECH_TOKENS
             .iter()
             .find_map(|token| tokenizer.token_to_id(token));
-        let language_end = tokenizer
-            .token_to_id(TRANSLATE_TOKEN)
-            .unwrap_or(sot_token + 1);
+        let translate_token = tokenizer.token_to_id(TRANSLATE_TOKEN);
+        let language_end = translate_token.unwrap_or(sot_token + 1);
         Ok(Self {
             encoder,
             decoder,
             tokenizer,
             sot_token,
             transcribe_token,
+            translate_token,
             eot_token,
             no_timestamps_token,
             timestamp_begin,
@@ -682,7 +693,30 @@ impl WhisperModel {
         lang: &str,
         runtime: ForwardRuntime<'_>,
     ) -> Result<(String, String)> {
-        self.transcribe_inner(samples, lang, runtime, None)
+        self.transcribe_inner(samples, lang, WhisperTask::Transcribe, runtime, None)
+    }
+
+    /// `false` pour un modèle anglais seul (`*.en`), sans `<|translate|>`.
+    #[must_use]
+    pub fn can_translate(&self) -> bool {
+        self.translate_token.is_some()
+    }
+
+    /// Comme [`Self::transcribe`] avec la tâche `<|translate|>` : le texte
+    /// rendu est en anglais. `lang` désigne la langue SOURCE (`auto` : aucun
+    /// token de langue, comme la transcription).
+    ///
+    /// # Errors
+    ///
+    /// Mêmes erreurs que [`Self::transcribe`], plus un refus si le tokenizer
+    /// n'a pas `<|translate|>` (modèle anglais seul).
+    pub fn translate(
+        &self,
+        samples: &[f32],
+        lang: &str,
+        runtime: ForwardRuntime<'_>,
+    ) -> Result<(String, String)> {
+        self.transcribe_inner(samples, lang, WhisperTask::Translate, runtime, None)
     }
 
     /// Comme [`Self::transcribe`], en appelant `on_delta` dès qu'un morceau de
@@ -698,25 +732,32 @@ impl WhisperModel {
         runtime: ForwardRuntime<'_>,
         on_delta: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<(String, String)> {
-        self.transcribe_inner(samples, lang, runtime, Some(on_delta))
+        self.transcribe_inner(
+            samples,
+            lang,
+            WhisperTask::Transcribe,
+            runtime,
+            Some(on_delta),
+        )
     }
 
     fn transcribe_inner(
         &self,
         samples: &[f32],
         lang: &str,
+        task: WhisperTask,
         runtime: ForwardRuntime<'_>,
         mut on_delta: Option<&mut DeltaSink<'_>>,
     ) -> Result<(String, String)> {
         if samples.len() <= super::N_SAMPLES {
-            return self.decode_segment(samples, lang, runtime, on_delta, false);
+            return self.decode_segment(samples, (lang, task), runtime, on_delta, false);
         }
         let mut texts: Vec<String> = Vec::new();
         for range in super::segments::audio_segments(samples) {
             let separator = !texts.is_empty();
             let (text, _) = self.decode_segment(
                 &samples[range],
-                lang,
+                (lang, task),
                 runtime,
                 on_delta.as_deref_mut(),
                 separator,
@@ -735,13 +776,19 @@ impl WhisperModel {
         lang: &str,
         runtime: ForwardRuntime<'_>,
     ) -> Result<(String, String)> {
-        self.decode_segment(samples, lang, runtime, None, false)
+        self.decode_segment(
+            samples,
+            (lang, WhisperTask::Transcribe),
+            runtime,
+            None,
+            false,
+        )
     }
 
     fn decode_segment(
         &self,
         samples: &[f32],
-        lang: &str,
+        lang: (&str, WhisperTask),
         runtime: ForwardRuntime<'_>,
         on_delta: Option<&mut DeltaSink<'_>>,
         separator: bool,
@@ -801,24 +848,32 @@ impl WhisperModel {
     ) -> Result<(String, String)> {
         self.decode_text(
             AudioFeatures::Host(audio_features),
-            lang,
+            (lang, WhisperTask::Transcribe),
             runtime,
             None,
             false,
         )
     }
 
-    fn prompt(&self, lang: &str, timestamps: bool) -> Vec<u32> {
+    fn prompt(&self, lang: &str, task: WhisperTask, timestamps: bool) -> Result<Vec<u32>> {
+        let task_token = match task {
+            WhisperTask::Transcribe => self.transcribe_token,
+            WhisperTask::Translate => self.translate_token.ok_or_else(|| {
+                InferError::Config(format!(
+                    "tokenizer Whisper sans {TRANSLATE_TOKEN} : modèle anglais seul, traduction indisponible"
+                ))
+            })?,
+        };
         let mut prompt = Vec::with_capacity(4);
         prompt.push(self.sot_token);
         if let Some(language_token) = self.language_token(lang) {
             prompt.push(language_token);
         }
-        prompt.push(self.transcribe_token);
+        prompt.push(task_token);
         if !timestamps {
             prompt.push(self.no_timestamps_token);
         }
-        prompt
+        Ok(prompt)
     }
 
     fn token_budget(&self) -> usize {
@@ -873,16 +928,45 @@ impl WhisperModel {
         ))
     }
 
+    /// Langue la plus probable après le SOT, comme la détection d'openai-whisper.
+    fn detect_language(
+        &self,
+        features: AudioFeatures<'_>,
+        runtime: ForwardRuntime<'_>,
+    ) -> Result<Option<u32>> {
+        let mut probe =
+            TimestampRules::new(self.eot_token, u32::MAX, None, self.language_tokens.clone());
+        probe.mode = RulesMode::Probe;
+        self.decoder.generate(
+            features,
+            &[self.sot_token],
+            (self.token_budget(), self.eot_token),
+            runtime,
+            Some(&mut probe),
+            &mut |_| Ok(()),
+        )?;
+        Ok(probe.language)
+    }
+
     fn decode_text(
         &self,
         features: AudioFeatures<'_>,
-        lang: &str,
+        (lang, task): (&str, WhisperTask),
         runtime: ForwardRuntime<'_>,
         on_delta: Option<&mut DeltaSink<'_>>,
         separator: bool,
     ) -> Result<(String, String)> {
         let timing = crate::runtime_flags::env_var_os("SARAGOSSA_STT_TIMING").is_some();
-        let prompt = self.prompt(lang, false);
+        let mut prompt = self.prompt(lang, task, false)?;
+        // Sans token de langue, `<|translate|>` suit directement le SOT, hors
+        // distribution : whisper-tiny traduit alors du bruit. La langue lue sur
+        // les logits du SOT (sondage d'un seul pas) est posée dans le préfixe.
+        // La transcription garde son préfixe `auto` historique (goldens).
+        if task == WhisperTask::Translate && lang == "auto" {
+            if let Some(language) = self.detect_language(features, runtime)? {
+                prompt.insert(1, language);
+            }
+        }
         let effective_lang = if lang == "auto" { "auto" } else { lang }.to_string();
         if self.is_silence(features, &prompt, runtime)? {
             return Ok((String::new(), effective_lang));
@@ -950,10 +1034,35 @@ impl WhisperModel {
         lang: &str,
         runtime: ForwardRuntime<'_>,
     ) -> Result<WhisperTranscript> {
+        self.verbose(samples, lang, WhisperTask::Transcribe, runtime)
+    }
+
+    /// Comme [`Self::transcribe_verbose`] avec la tâche `<|translate|>` :
+    /// segments horodatés en anglais, `language` reste la langue source.
+    ///
+    /// # Errors
+    ///
+    /// Mêmes erreurs que [`Self::transcribe_verbose`] et [`Self::translate`].
+    pub fn translate_verbose(
+        &self,
+        samples: &[f32],
+        lang: &str,
+        runtime: ForwardRuntime<'_>,
+    ) -> Result<WhisperTranscript> {
+        self.verbose(samples, lang, WhisperTask::Translate, runtime)
+    }
+
+    fn verbose(
+        &self,
+        samples: &[f32],
+        lang: &str,
+        task: WhisperTask,
+        runtime: ForwardRuntime<'_>,
+    ) -> Result<WhisperTranscript> {
         let ts_begin = self.timestamp_begin.ok_or_else(|| {
             InferError::Config(format!("tokenizer Whisper sans {FIRST_TIMESTAMP_TOKEN}"))
         })?;
-        let prompt = self.prompt(lang, true);
+        let prompt = self.prompt(lang, task, true)?;
         let mut segments: Vec<WhisperSegment> = Vec::new();
         let mut language = None;
         for range in super::segments::audio_segments(samples) {
@@ -970,9 +1079,18 @@ impl WhisperModel {
                 self.no_speech_token,
                 self.language_tokens.clone(),
             );
+            // Même préfixe que `decode_text` : traduire `auto` exige la langue.
+            let mut window_prompt = prompt.clone();
+            if task == WhisperTask::Translate && lang == "auto" {
+                if let Some(language) =
+                    self.detect_language(AudioFeatures::Host(&features), runtime)?
+                {
+                    window_prompt.insert(1, language);
+                }
+            }
             let generated = self.decoder.generate(
                 AudioFeatures::Host(&features),
-                &prompt,
+                &window_prompt,
                 (self.token_budget(), self.eot_token),
                 runtime,
                 Some(&mut rules),

@@ -220,6 +220,8 @@ pub(super) struct EngineShared {
     /// Jobs en cours dans les voies audio : la purge d'inactivité du moteur
     /// principal attend qu'il retombe à zéro.
     pub(super) lanes_busy: Arc<AtomicUsize>,
+    /// Réponses `/v1/responses` stockées, lisibles par tous les moteurs.
+    pub(super) responses: Arc<super::responses::store::ResponseStore>,
 }
 
 /// Job en cours d'une voie audio, compté dans [`EngineShared::lanes_busy`]
