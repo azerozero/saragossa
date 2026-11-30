@@ -20,8 +20,7 @@
 
 use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
 
-use super::{dispatch, f32_buffer, set_value, weights, OlalaFast};
-use crate::decode_resident::kernels::compile_kernels;
+use super::{bind, dispatch, f32_buffer, pipelines, set_value, weights, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -681,12 +680,6 @@ pub(crate) struct OlalaMambaMetal {
     split: bool,
 }
 
-fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
-    for (index, buffer) in buffers.iter().enumerate() {
-        encoder.set_buffer(index as u64, Some(buffer), 0);
-    }
-}
-
 impl OlalaMambaMetal {
     /// Charge les couches M de `reference` sur GPU, poids f32
     /// (bf16 exacts si `fast`, voir [`super::weights`]), intermédiaires pour
@@ -701,40 +694,34 @@ impl OlalaMambaMetal {
         let layout = Layout::new(c, fast)?;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
-        let mut pipelines = compile_kernels(
-            executor.device(),
+        let state_name = if fast.reductions {
+            "olala_m_state_fast"
+        } else if fast.reorg && layout.n % 4 == 0 {
+            "olala_m_state_reorg"
+        } else {
+            "olala_m_state"
+        };
+        let [bc_norm, head, state, round, angle, head_rows, state_simd] = pipelines(
+            &executor,
             SOURCE,
-            &[
+            [
                 "olala_m_bc_norm",
                 "olala_m_head",
-                if fast.reductions {
-                    "olala_m_state_fast"
-                } else if fast.reorg && layout.n % 4 == 0 {
-                    "olala_m_state_reorg"
-                } else {
-                    "olala_m_state"
-                },
+                state_name,
                 "olala_m_round",
                 "olala_m_angle",
                 "olala_m_head_rows",
                 "olala_m_state_simd",
             ],
-            false,
-        )?
-        .into_iter();
-        let mut next = || {
-            pipelines
-                .next()
-                .ok_or_else(|| InferError::Metal("pipeline olala M manquant".into()))
-        };
+        )?;
         let kernels = Kernels {
-            bc_norm: next()?,
-            head: next()?,
-            state: next()?,
-            round: next()?,
-            angle: next()?,
-            head_rows: next()?,
-            state_simd: next()?,
+            bc_norm,
+            head,
+            state,
+            round,
+            angle,
+            head_rows,
+            state_simd,
         };
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
@@ -783,7 +770,6 @@ impl OlalaMambaMetal {
                 pos: 0,
             }));
         }
-        let rows = rows.max(1);
         let private = |len: usize| {
             executor.device().new_buffer(
                 (4 * rows * len) as u64,

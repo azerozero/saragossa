@@ -55,6 +55,14 @@ impl OlalaBlocksMetal {
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
+        // Garde unique : `ln(min(pos + 1, W))` de chaque ligne part en
+        // `set_bytes` (4 Kio, `MAX_ROWS` lignes) ; les couches s'y fient.
+        if rows == 0 || rows > super::MAX_ROWS {
+            return Err(InferError::Config(format!(
+                "olala Metal : morceau de {rows} tokens hors [1, {}]",
+                super::MAX_ROWS
+            )));
+        }
         let c = &reference.checkpoint().config;
         let v = OlalaAttnMetal::new(reference, rows, fast)?;
         let m = OlalaMambaMetal::new(reference, rows, fast)?;

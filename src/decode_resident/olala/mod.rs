@@ -829,6 +829,24 @@ fn weights(
     }
 }
 
+/// Lie `buffers` aux indices 0, 1, 2… de `encoder`.
+fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
+    for (index, buffer) in buffers.iter().enumerate() {
+        encoder.set_buffer(index as u64, Some(buffer), 0);
+    }
+}
+
+/// Pipelines `names` de `source`, dans l'ordre des noms.
+fn pipelines<const N: usize>(
+    executor: &MetalExecutor,
+    source: &str,
+    names: [&str; N],
+) -> Result<[ComputePipelineState; N]> {
+    compile_kernels(executor.device(), source, &names, false)?
+        .try_into()
+        .map_err(|_| InferError::Metal("pipelines olala incomplets".into()))
+}
+
 fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
     encoder.set_bytes(
         index,
@@ -860,43 +878,32 @@ impl OlalaAttnMetal {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c, fast)?;
-        if rows == 0 || rows > MAX_ROWS {
-            return Err(InferError::Config(format!(
-                "olala Metal : morceau de {rows} tokens hors [1, {MAX_ROWS}]"
-            )));
-        }
         let ring = c.window + rows;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let kv_bytes = (ring * layout.kv * layout.d * 2) as u64;
-        let mut pipelines = compile_kernels(
-            executor.device(),
-            SOURCE,
-            &[
-                "olala_q_prep",
-                "olala_kv_prep",
-                "olala_attention_softcap_bf16",
-                "olala_diff_gate",
-                "olala_attention_fast",
-                "olala_attention_merge",
-                "olala_attention_softcap_reorg",
-            ],
-            false,
-        )?
-        .into_iter();
-        let mut next = || {
-            pipelines
-                .next()
-                .ok_or_else(|| InferError::Metal("pipeline olala manquant".into()))
-        };
+        let [q_prep, kv_prep, attention, diff_gate, attention_fast, attention_merge, attention_reorg] =
+            pipelines(
+                &executor,
+                SOURCE,
+                [
+                    "olala_q_prep",
+                    "olala_kv_prep",
+                    "olala_attention_softcap_bf16",
+                    "olala_diff_gate",
+                    "olala_attention_fast",
+                    "olala_attention_merge",
+                    "olala_attention_softcap_reorg",
+                ],
+            )?;
         let kernels = Kernels {
-            q_prep: next()?,
-            kv_prep: next()?,
-            attention: next()?,
-            diff_gate: next()?,
-            attention_fast: next()?,
-            attention_merge: next()?,
-            attention_reorg: next()?,
+            q_prep,
+            kv_prep,
+            attention,
+            diff_gate,
+            attention_fast,
+            attention_merge,
+            attention_reorg,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
@@ -1125,10 +1132,10 @@ impl OlalaAttnMetal {
         )?;
         post_dispatch_barrier(encoder);
         encoder.set_compute_pipeline_state(&kernels.q_prep);
-        encoder.set_buffer(0, Some(&scratch.proj), 0);
-        encoder.set_buffer(1, Some(&state.q_norm), 0);
-        encoder.set_buffer(2, Some(&state.scaler), 0);
-        encoder.set_buffer(3, Some(&scratch.q), 0);
+        bind(
+            encoder,
+            &[&scratch.proj, &state.q_norm, &state.scaler, &scratch.q],
+        );
         set_value(
             encoder,
             4,
@@ -1142,11 +1149,16 @@ impl OlalaAttnMetal {
         );
         dispatch(encoder, (lay.heads, rows), lay.d);
         encoder.set_compute_pipeline_state(&kernels.kv_prep);
-        encoder.set_buffer(0, Some(&scratch.proj), 0);
-        encoder.set_buffer(1, Some(&state.k_norm), 0);
-        encoder.set_buffer(2, Some(&state.prev), 0);
-        encoder.set_buffer(3, Some(&state.keys), 0);
-        encoder.set_buffer(4, Some(&state.values), 0);
+        bind(
+            encoder,
+            &[
+                &scratch.proj,
+                &state.k_norm,
+                &state.prev,
+                &state.keys,
+                &state.values,
+            ],
+        );
         set_value(
             encoder,
             5,
@@ -1195,11 +1207,16 @@ impl OlalaAttnMetal {
             };
             let dims = [lay.heads as u32, lay.kv as u32, lay.d as u32, splits as u32];
             encoder.set_compute_pipeline_state(&kernels.attention_fast);
-            encoder.set_buffer(0, Some(&scratch.q), 0);
-            encoder.set_buffer(1, Some(&state.keys), 0);
-            encoder.set_buffer(2, Some(&state.values), 0);
-            encoder.set_buffer(3, Some(&scratch.partial), 0);
-            encoder.set_buffer(4, Some(&scratch.ctx), 0);
+            bind(
+                encoder,
+                &[
+                    &scratch.q,
+                    &state.keys,
+                    &state.values,
+                    &scratch.partial,
+                    &scratch.ctx,
+                ],
+            );
             set_value(encoder, 5, &dims);
             set_value(encoder, 6, &[pos_u32, window as u32, ring as u32, 0u32]);
             set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
@@ -1211,8 +1228,7 @@ impl OlalaAttnMetal {
             post_dispatch_barrier(encoder);
             if splits > 1 {
                 encoder.set_compute_pipeline_state(&kernels.attention_merge);
-                encoder.set_buffer(0, Some(&scratch.partial), 0);
-                encoder.set_buffer(1, Some(&scratch.ctx), 0);
+                bind(encoder, &[&scratch.partial, &scratch.ctx]);
                 set_value(encoder, 2, &dims);
                 set_value(encoder, 3, &0u32);
                 dispatch(encoder, (lay.heads, rows), lay.d);
@@ -1223,11 +1239,16 @@ impl OlalaAttnMetal {
             } else {
                 &kernels.attention
             });
-            encoder.set_buffer(0, Some(&scratch.q), 0);
-            encoder.set_buffer(1, Some(&state.keys), 0);
-            encoder.set_buffer(2, Some(&state.values), 0);
-            encoder.set_buffer(3, Some(&scratch.scores), 0);
-            encoder.set_buffer(4, Some(&scratch.ctx), 0);
+            bind(
+                encoder,
+                &[
+                    &scratch.q,
+                    &state.keys,
+                    &state.values,
+                    &scratch.scores,
+                    &scratch.ctx,
+                ],
+            );
             set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
             // Sous-passes de lignes : la ligne `[heads, largeur]` de scores de
             // chaque token tient dans le budget, largeur = positions visibles
@@ -1255,9 +1276,7 @@ impl OlalaAttnMetal {
             }
         }
         encoder.set_compute_pipeline_state(&kernels.diff_gate);
-        encoder.set_buffer(0, Some(&scratch.ctx), 0);
-        encoder.set_buffer(1, Some(&scratch.proj), 0);
-        encoder.set_buffer(2, Some(&scratch.gated), 0);
+        bind(encoder, &[&scratch.ctx, &scratch.proj, &scratch.gated]);
         set_value(
             encoder,
             3,

@@ -159,7 +159,7 @@ impl OlalaSession {
     ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         guard
-            .check_allocation(crate::olala_chat::resident_bytes(ckpt))
+            .check_allocation(crate::qwen_loader::olala::resident_bytes(ckpt))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
         let bf16 = |name: &str| -> Result<Vec<u16>> {

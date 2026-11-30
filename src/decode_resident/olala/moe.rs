@@ -16,8 +16,7 @@
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
-use super::{dispatch, f32_buffer, set_value, weights, OlalaFast};
-use crate::decode_resident::kernels::compile_kernels;
+use super::{bind, dispatch, f32_buffer, pipelines, set_value, weights, OlalaFast};
 use crate::metal_backend::{
     post_dispatch_barrier, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
 };
@@ -1143,39 +1142,24 @@ impl OlalaMoeMetal {
         let c = &ckpt.config;
         let dims = Dims::new(c)?;
         let executor = MetalExecutor::new()?;
-        let mut pipelines = compile_kernels(
-            executor.device(),
-            SOURCE,
-            &if fast.reductions {
-                [
-                    "olala_geodesic_fast",
-                    "olala_router_logits_fast",
-                    "olala_expert_in_fast_f32",
-                    "olala_expert_in_fast_bf16",
-                    "olala_expert_out_fast_f32",
-                    "olala_expert_out_fast_bf16",
-                    "olala_relu2",
-                    "olala_embed",
-                    "olala_router_select_fast",
-                    "olala_moe_group",
-                    "olala_expert_in_grouped_f32",
-                    "olala_expert_in_grouped_bf16",
-                    "olala_expert_out_grouped_f32",
-                    "olala_expert_out_grouped_bf16",
-                    "olala_expert_combine",
-                    "olala_router_logits_seq",
-                    "olala_expert_out_parts_f32",
-                    "olala_expert_out_parts_bf16",
-                    "olala_geodesic_reorg",
-                ]
+        let fast_or = |fast_name, exact_name| {
+            if fast.reductions {
+                fast_name
             } else {
+                exact_name
+            }
+        };
+        let [geodesic, router, in_f32, in_bf16, out_f32, out_bf16, relu2, embed, router_select, group, in_grouped_f32, in_grouped_bf16, out_grouped_f32, out_grouped_bf16, combine, router_seq, parts_f32, parts_bf16, geodesic_reorg] =
+            pipelines(
+                &executor,
+                SOURCE,
                 [
-                    "olala_geodesic",
-                    "olala_router",
-                    "olala_expert_in_f32",
-                    "olala_expert_in_bf16",
-                    "olala_expert_out_f32",
-                    "olala_expert_out_bf16",
+                    fast_or("olala_geodesic_fast", "olala_geodesic"),
+                    fast_or("olala_router_logits_fast", "olala_router"),
+                    fast_or("olala_expert_in_fast_f32", "olala_expert_in_f32"),
+                    fast_or("olala_expert_in_fast_bf16", "olala_expert_in_bf16"),
+                    fast_or("olala_expert_out_fast_f32", "olala_expert_out_f32"),
+                    fast_or("olala_expert_out_fast_bf16", "olala_expert_out_bf16"),
                     "olala_relu2",
                     "olala_embed",
                     "olala_router_select_fast",
@@ -1189,31 +1173,23 @@ impl OlalaMoeMetal {
                     "olala_expert_out_parts_f32",
                     "olala_expert_out_parts_bf16",
                     "olala_geodesic_reorg",
-                ]
-            },
-            false,
-        )?
-        .into_iter();
-        let mut next = || {
-            pipelines
-                .next()
-                .ok_or_else(|| InferError::Metal("pipeline olala MoE manquant".into()))
-        };
+                ],
+            )?;
         let kernels = Kernels {
-            geodesic: next()?,
-            router: next()?,
-            expert_in: [next()?, next()?],
-            expert_out: [next()?, next()?],
-            relu2: next()?,
-            embed: next()?,
-            router_select: next()?,
-            group: next()?,
-            expert_in_grouped: [next()?, next()?],
-            expert_out_grouped: [next()?, next()?],
-            combine: next()?,
-            router_seq: next()?,
-            expert_out_parts: [next()?, next()?],
-            geodesic_reorg: next()?,
+            geodesic,
+            router,
+            expert_in: [in_f32, in_bf16],
+            expert_out: [out_f32, out_bf16],
+            relu2,
+            embed,
+            router_select,
+            group,
+            expert_in_grouped: [in_grouped_f32, in_grouped_bf16],
+            expert_out_grouped: [out_grouped_f32, out_grouped_bf16],
+            combine,
+            router_seq,
+            expert_out_parts: [parts_f32, parts_bf16],
+            geodesic_reorg,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -1240,7 +1216,6 @@ impl OlalaMoeMetal {
                 ],
             });
         }
-        let rows = rows.max(1);
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; rows * len]);
         let scratch = Scratch {
             mid: buffer(dims.hidden),
@@ -1318,8 +1293,7 @@ impl OlalaMoeMetal {
         out: &Buffer,
     ) {
         encoder.set_compute_pipeline_state(&self.kernels.embed);
-        encoder.set_buffer(0, Some(table), 0);
-        encoder.set_buffer(1, Some(out), 0);
+        bind(encoder, &[table, out]);
         encoder.set_bytes(2, std::mem::size_of_val(ids) as u64, ids.as_ptr().cast());
         set_value(encoder, 3, &(self.dims.hidden as u32));
         dispatch(encoder, (ids.len(), 1), 256);
@@ -1339,9 +1313,7 @@ impl OlalaMoeMetal {
         } else {
             &self.kernels.geodesic
         });
-        for (index, buffer) in buffers.iter().enumerate() {
-            encoder.set_buffer(index as u64, Some(buffer), 0);
-        }
+        bind(encoder, &buffers);
         set_value(encoder, 4, &[self.dims.hidden as u32, u32::from(add)]);
         set_value(
             encoder,
@@ -1383,45 +1355,8 @@ impl OlalaMoeMetal {
         if self.step(0) {
             self.encode_geodesic(encoder, [x, y, y, &s.mid], false, w.geo[0], layer, rows);
         }
-        if self.step(1) && (self.fast || self.reorg) {
-            let dims = [d.hidden as u32, d.experts as u32, d.top_k as u32];
-            for (index, buffer) in [&s.mid, &w.gate, &s.trace].iter().enumerate() {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 3, &dims);
-            if self.fast {
-                encoder.set_compute_pipeline_state(&self.kernels.router);
-                dispatch(encoder, (rows, d.experts.div_ceil(8)), 256);
-            } else {
-                encoder.set_compute_pipeline_state(&self.kernels.router_seq);
-                dispatch(encoder, (rows, d.experts.div_ceil(64)), 64);
-            }
-            encoder.set_compute_pipeline_state(&self.kernels.router_select);
-            for (index, buffer) in [&s.trace, &w.expert_bias, &s.ids, &s.weights]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 4, &dims);
-            set_value(encoder, 5, &self.scale);
-            dispatch(encoder, (rows, 1), 32);
-        } else if self.step(1) {
-            encoder.set_compute_pipeline_state(&self.kernels.router);
-            for (index, buffer) in [&s.mid, &w.gate, &w.expert_bias, &s.ids, &s.weights]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(
-                encoder,
-                5,
-                &[d.hidden as u32, d.experts as u32, d.top_k as u32],
-            );
-            set_value(encoder, 6, &self.scale);
-            encoder.set_buffer(7, Some(&s.trace), 0);
-            dispatch(encoder, (rows, 1), 256);
+        if self.step(1) {
+            self.encode_router(encoder, w, rows);
         }
         let matmul = |input: &Buffer,
                       in_dim: usize,
@@ -1434,91 +1369,14 @@ impl OlalaMoeMetal {
         if self.step(2) {
             matmul(&s.mid, d.hidden, &w.down, &s.latent)?;
         }
-        let variant = usize::from(w.experts.bf16);
-        // Rapide : un simdgroup (8 par threadgroup) par sortie, sinon un thread.
-        let per_group = if self.fast { 8 } else { 256 };
         // Morceau de plusieurs lignes : couples regroupés par expert, poids
         // lus une fois par morceau ; mêmes sommes que le chemin par ligne.
         let grouped = self.fast && rows > 1 && d.latent <= 512 && d.inter <= 1024;
-        if grouped && self.step(3) {
-            encoder.set_compute_pipeline_state(&self.kernels.group);
-            for (index, buffer) in [&s.ids, &s.offsets, &s.slots].iter().enumerate() {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 3, &[d.experts as u32, (rows * d.top_k) as u32]);
-            dispatch(encoder, (1, 1), 256);
-            encoder.set_compute_pipeline_state(&self.kernels.expert_in_grouped[variant]);
-            for (index, buffer) in [&s.latent, &w.experts.w_in, &s.offsets, &s.slots, &s.h]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 5, &d.moe(rows));
-            dispatch(encoder, (d.experts, d.inter.div_ceil(8)), 256);
-        } else if self.step(3) {
-            encoder.set_compute_pipeline_state(&self.kernels.expert_in[variant]);
-            for (index, buffer) in [&s.latent, &w.experts.w_in, &s.ids, &s.h]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 4, &d.moe(rows));
-            dispatch(
-                encoder,
-                ((rows * d.top_k * d.inter).div_ceil(per_group), 1),
-                256,
-            );
+        if self.step(3) {
+            self.encode_experts_in(encoder, w, rows, grouped);
         }
-        if grouped && self.step(4) {
-            encoder.set_compute_pipeline_state(&self.kernels.expert_out_grouped[variant]);
-            for (index, buffer) in [&s.h, &w.experts.w_out, &s.offsets, &s.slots, &s.partial]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 5, &d.moe(rows));
-            dispatch(encoder, (d.experts, d.latent.div_ceil(8)), 256);
-            encoder.set_compute_pipeline_state(&self.kernels.combine);
-            for (index, buffer) in [&s.partial, &s.weights, &s.routed_latent]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 3, &d.moe(rows));
-            dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
-        } else if self.step(4) && self.reorg && !self.fast {
-            encoder.set_compute_pipeline_state(&self.kernels.expert_out_parts[variant]);
-            for (index, buffer) in [&s.h, &w.experts.w_out, &s.ids, &s.partial]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 4, &d.moe(rows));
-            dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
-            encoder.set_compute_pipeline_state(&self.kernels.combine);
-            for (index, buffer) in [&s.partial, &s.weights, &s.routed_latent]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 3, &d.moe(rows));
-            dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
-        } else if self.step(4) {
-            encoder.set_compute_pipeline_state(&self.kernels.expert_out[variant]);
-            for (index, buffer) in [&s.h, &w.experts.w_out, &s.ids, &s.weights, &s.routed_latent]
-                .iter()
-                .enumerate()
-            {
-                encoder.set_buffer(index as u64, Some(buffer), 0);
-            }
-            set_value(encoder, 5, &d.moe(rows));
-            dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
+        if self.step(4) {
+            self.encode_experts_out(encoder, w, rows, grouped);
         }
         if self.step(5) {
             matmul(&s.routed_latent, d.latent, &w.up, &s.routed)?;
@@ -1526,7 +1384,7 @@ impl OlalaMoeMetal {
         if self.step(6) {
             matmul(&s.mid, d.hidden, &w.fc_1, &s.shared_h)?;
             encoder.set_compute_pipeline_state(&self.kernels.relu2);
-            encoder.set_buffer(0, Some(&s.shared_h), 0);
+            bind(encoder, &[&s.shared_h]);
             set_value(encoder, 1, &((rows * d.shared_inter) as u32));
             dispatch(encoder, ((rows * d.shared_inter).div_ceil(256), 1), 256);
             matmul(&s.shared_h, d.shared_inter, &w.fc_2, &s.shared)?;
@@ -1542,6 +1400,117 @@ impl OlalaMoeMetal {
             );
         }
         Ok(())
+    }
+
+    /// Routeur : experts choisis `ids`, poids et marge `weights`, logits et σ
+    /// dans `trace` (rapide, réorganisé exact ou exact).
+    fn encode_router(&self, encoder: &ComputeCommandEncoderRef, w: &Layer, rows: usize) {
+        let (d, s) = (self.dims, &self.scratch);
+        let dims = [d.hidden as u32, d.experts as u32, d.top_k as u32];
+        if !(self.fast || self.reorg) {
+            encoder.set_compute_pipeline_state(&self.kernels.router);
+            bind(
+                encoder,
+                &[&s.mid, &w.gate, &w.expert_bias, &s.ids, &s.weights],
+            );
+            set_value(encoder, 5, &dims);
+            set_value(encoder, 6, &self.scale);
+            encoder.set_buffer(7, Some(&s.trace), 0);
+            dispatch(encoder, (rows, 1), 256);
+            return;
+        }
+        bind(encoder, &[&s.mid, &w.gate, &s.trace]);
+        set_value(encoder, 3, &dims);
+        if self.fast {
+            encoder.set_compute_pipeline_state(&self.kernels.router);
+            dispatch(encoder, (rows, d.experts.div_ceil(8)), 256);
+        } else {
+            encoder.set_compute_pipeline_state(&self.kernels.router_seq);
+            dispatch(encoder, (rows, d.experts.div_ceil(64)), 64);
+        }
+        encoder.set_compute_pipeline_state(&self.kernels.router_select);
+        bind(encoder, &[&s.trace, &w.expert_bias, &s.ids, &s.weights]);
+        set_value(encoder, 4, &dims);
+        set_value(encoder, 5, &self.scale);
+        dispatch(encoder, (rows, 1), 32);
+    }
+
+    /// Entrée des experts choisis `h` : regroupée par expert (`grouped`), ou
+    /// par ligne (un simdgroup par sortie en rapide, un thread sinon).
+    fn encode_experts_in(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Layer,
+        rows: usize,
+        grouped: bool,
+    ) {
+        let (d, s) = (self.dims, &self.scratch);
+        let variant = usize::from(w.experts.bf16);
+        if grouped {
+            encoder.set_compute_pipeline_state(&self.kernels.group);
+            bind(encoder, &[&s.ids, &s.offsets, &s.slots]);
+            set_value(encoder, 3, &[d.experts as u32, (rows * d.top_k) as u32]);
+            dispatch(encoder, (1, 1), 256);
+            encoder.set_compute_pipeline_state(&self.kernels.expert_in_grouped[variant]);
+            bind(
+                encoder,
+                &[&s.latent, &w.experts.w_in, &s.offsets, &s.slots, &s.h],
+            );
+            set_value(encoder, 5, &d.moe(rows));
+            dispatch(encoder, (d.experts, d.inter.div_ceil(8)), 256);
+            return;
+        }
+        let per_group = if self.fast { 8 } else { 256 };
+        encoder.set_compute_pipeline_state(&self.kernels.expert_in[variant]);
+        bind(encoder, &[&s.latent, &w.experts.w_in, &s.ids, &s.h]);
+        set_value(encoder, 4, &d.moe(rows));
+        dispatch(
+            encoder,
+            ((rows * d.top_k * d.inter).div_ceil(per_group), 1),
+            256,
+        );
+    }
+
+    /// Sortie des experts, somme pondérée dans `routed_latent` : regroupée,
+    /// réorganisée exacte par `(t, j, c)`, ou par ligne.
+    fn encode_experts_out(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Layer,
+        rows: usize,
+        grouped: bool,
+    ) {
+        let (d, s) = (self.dims, &self.scratch);
+        let variant = usize::from(w.experts.bf16);
+        if grouped || (self.reorg && !self.fast) {
+            if grouped {
+                encoder.set_compute_pipeline_state(&self.kernels.expert_out_grouped[variant]);
+                bind(
+                    encoder,
+                    &[&s.h, &w.experts.w_out, &s.offsets, &s.slots, &s.partial],
+                );
+                set_value(encoder, 5, &d.moe(rows));
+                dispatch(encoder, (d.experts, d.latent.div_ceil(8)), 256);
+            } else {
+                encoder.set_compute_pipeline_state(&self.kernels.expert_out_parts[variant]);
+                bind(encoder, &[&s.h, &w.experts.w_out, &s.ids, &s.partial]);
+                set_value(encoder, 4, &d.moe(rows));
+                dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
+            }
+            encoder.set_compute_pipeline_state(&self.kernels.combine);
+            bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
+            set_value(encoder, 3, &d.moe(rows));
+            dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
+            return;
+        }
+        let per_group = if self.fast { 8 } else { 256 };
+        encoder.set_compute_pipeline_state(&self.kernels.expert_out[variant]);
+        bind(
+            encoder,
+            &[&s.h, &w.experts.w_out, &s.ids, &s.weights, &s.routed_latent],
+        );
+        set_value(encoder, 5, &d.moe(rows));
+        dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
     }
 
     /// Vrai si l'étape `k` de [`Self::encode`] est encodée : toujours, sauf

@@ -348,7 +348,7 @@ fn olala_corpus_floor_real() {
         let mut cache = OlalaCache::new(c);
         let mut first = None;
         let mut feed = case.ids.clone();
-        for k in 0..16 {
+        for (k, exact) in want[i].iter().enumerate().take(16) {
             let hidden = reference
                 .forward_cached(&mut cache, &feed)
                 .expect("invariant: forward CPU");
@@ -359,7 +359,7 @@ fn olala_corpus_floor_real() {
                 .into_data();
             let lp_cpu = log_softmax(&logits);
             // KL(CPU‖exact GPU) : la référence CPU est la distribution vraie.
-            cpu.kl.push(kl(&lp_cpu, &want[i][k]));
+            cpu.kl.push(kl(&lp_cpu, exact));
             if first.is_none() && argmax(&lp_cpu) != case.greedy[k] {
                 first = Some(k);
                 cpu.divergences
