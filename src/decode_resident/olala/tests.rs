@@ -16,6 +16,11 @@
 //!
 //! Le synthétique (`olala_mini`, fenêtre 8 < 20 tokens) franchit la fenêtre
 //! glissante ; le réel prend le prompt `code` (24 tokens), prefill 16.
+//!
+//! Mesures du 30 nov. 2026, seuils tenus. Synthétique : résiduel ≤ 4,3e-8
+//! (mélangeur ≤ 3,0e-7), logits 1,2e-7, KL 1,1e-15. Réel : résiduel de 7,5e-5
+//! (couche 34) à 8,8e-4 (couche 29, mélangeur 1,27e-3), logits 3,1e-3, KL
+//! max 3,8e-5, argmax identiques, greedy 8 identique.
 
 use super::OlalaAttnMetal;
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini, Golden};
