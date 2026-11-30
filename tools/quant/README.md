@@ -63,7 +63,7 @@ Limites de l'importance fictive :
   bloc de moins de 256 lignes n'en reçoit pas, et au-delà de 65 536 colonnes
   aucun bloc n'atteint 256 lignes.
 
-Ablation Mistral-7B v0.3 u4 (KL moyen contre bf16, `kl_mlx.py`) : base 0,188,
+Ablation Mistral-7B v0.3 u4 (KL moyen contre bf16, `kl_mlx.py`, script hors dépôt) : base 0,188,
 grille à zéro seule 0,1887, grille + importance fictive 0,169, `--imatrix`
 0,120 (0,126 avant ce changement). NOTE: le 0,120 avec imatrix est à refaire
 avec le code final (fusion de la branche imatrix à jour) ; non remesuré.

@@ -89,7 +89,7 @@ est sous 0,97 : le verdict ne dépend pas de cette lecture. Le prefill de (b) es
 - Quand la qualité prime sur la vitesse spéculative : `saragossa convert --imatrix FICHIER`, avec
   une imatrix de `tools/quant/imatrix.py` calculée sur un corpus disjoint des prompts
   d'évaluation. Gain mesuré à budget égal, sans différence de débit AR détectée : Qwen3.8-27B 0,0323 → 0,0220 en KL.
-  Mistral-7B v0.3 u4 : 0,188 → 0,126 (`kl_mlx.py`, ablation dans
+  Mistral-7B v0.3 u4 : 0,188 → 0,126 (`kl_mlx.py` hors dépôt, ablation dans
   [`tools/quant/README.md`](../../tools/quant/README.md)).
 - `--bits-for motif=N,…` sert aux recettes mixtes. La recette (d) mesurée ici sort du budget de
   4,6 bpw et coûte du débit. D'autres choix de largeurs n'ont pas été mesurés.
