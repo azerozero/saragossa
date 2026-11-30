@@ -50,7 +50,7 @@ saragossa run mlx-community/Qwen3-4B-4bit
 # List the models already present in the local Hugging Face cache.
 saragossa list
 
-# Serve it on the default Unix socket, then send a chat request.
+# Serve it on the default Unix socket; send a request from a second terminal.
 saragossa serve --model mlx-community/Qwen3-4B-4bit
 curl --unix-socket /tmp/saragossa-serve.sock http://localhost/v1/chat/completions \
   -H 'Content-Type: application/json' \
