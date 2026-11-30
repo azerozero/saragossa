@@ -419,7 +419,7 @@ fn olala_corpus_v3_real() {
                 ..OlalaFast::EXACT
             },
         ),
-        ("défaut actuel (poids + reorg)", base),
+        ("poids bf16 (qmv) + reorg", base),
         (
             "+ attention en ligne",
             OlalaFast {

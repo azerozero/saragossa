@@ -11,8 +11,8 @@
 //! et de la sortie d'attention aux mêmes endroits.
 //!
 //! Ces kernels exacts restent l'oracle (`SARAGOSSA_OLALA_EXACT=1`). Le défaut
-//! ([`OlalaFast::DEFAULT`]) ne prend que des réorganisations identiques au
-//! bit ; poids denses bf16 (GEMM NAX au prefill), attention en softmax en
+//! ([`OlalaFast::DEFAULT`]) prend les poids denses bf16 par le qmv bf16 et
+//! des réorganisations, identiques au bit à l'exact ; attention en softmax en
 //! ligne et sommes en arbre restent hors défaut (tolérances v3 non tenues,
 //! voir `corpus_tests.rs`), disponibles par `SARAGOSSA_OLALA_FAST`.
 //!
@@ -65,12 +65,12 @@ impl OlalaFast {
         reorg: true,
     };
     /// Leviers par défaut : la configuration la plus rapide qui tient les
-    /// tolérances v3 du corpus (`corpus_tests.rs`) : réorganisations seules,
-    /// identiques au bit aux kernels exacts ; poids bf16, attention en ligne
-    /// et sommes en arbre échouent v3 et restent hors défaut
-    /// (`SARAGOSSA_OLALA_FAST`).
+    /// tolérances v3 du corpus (`corpus_tests.rs`) : poids bf16 par le qmv
+    /// bf16 et réorganisations, tous deux identiques au bit aux kernels
+    /// exacts ; attention en ligne et sommes en arbre échouent v3 et restent
+    /// hors défaut (`SARAGOSSA_OLALA_FAST`).
     pub(crate) const DEFAULT: Self = Self {
-        weights: false,
+        weights: true,
         attention: false,
         reductions: false,
         reorg: true,
