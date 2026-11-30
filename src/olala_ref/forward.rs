@@ -1,19 +1,27 @@
-//! Forward de référence CPU f32 `olala`, couche par couche, sans cache.
+//! Forward de référence CPU f32 `olala`, couche par couche, avec ou sans cache.
 //!
 //! Chaque couche est lue, exécutée puis libérée ; les experts routés sont lus
-//! un par un et lm_head par blocs de lignes.
+//! un par un et lm_head par blocs de lignes. Le chemin avec cache
+//! ([`OlalaCache`]) enchaîne les mêmes calculs ligne par ligne : seuls les
+//! arrondis du cache amont (états Mamba `k`/`x` bf16, angle réduit après un
+//! prefill) le distinguent du forward complet.
 
-use super::attention::{attention, AttnWeights};
+use super::attention::{attention_cached, AttnState, AttnWeights};
 #[cfg(test)]
 use super::attention::{attention_with, FlipStats, ForcedQkv};
-use super::mamba::{mamba, MambaWeights};
+use super::mamba::{mamba, MambaState, MambaWeights};
 use super::moe::{moe, MoeOutput, MoeWeights};
 use crate::qwen4_exp::math::{linear, silu};
-use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
+use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
 use crate::{InferError, Result, Tensor};
 
 /// Lignes de lm_head converties par bloc (≈ 150 Mo f32 à hidden 1536).
 const LM_HEAD_BLOCK_ROWS: usize = 25_600;
+
+/// Crochet de mélangeur : `(couche, entrée [T, hidden], mélangeur CPU)` → sortie
+/// du mélangeur `[T, hidden]` (après `mixer_proj`).
+pub(crate) type MixerHook<'a> =
+    dyn FnMut(usize, &Tensor, &mut dyn FnMut() -> Result<Tensor>) -> Result<Tensor> + 'a;
 
 /// Sortie d'une couche.
 pub struct OlalaLayerOutput {
@@ -21,6 +29,60 @@ pub struct OlalaLayerOutput {
     pub hidden: Tensor,
     /// Écart minimal au seuil du top-k du routeur (score biaisé) sur les tokens.
     pub route_margin: f32,
+}
+
+/// État d'une couche.
+enum LayerCache {
+    Mamba(MambaState),
+    Attention(AttnState),
+}
+
+impl LayerCache {
+    fn new(c: &OlalaConfig, kind: OlalaLayerKind) -> Self {
+        match kind {
+            OlalaLayerKind::Mamba => Self::Mamba(MambaState::new(c)),
+            OlalaLayerKind::Attention => Self::Attention(AttnState::default()),
+        }
+    }
+}
+
+/// Cache de decode : états Mamba et KV à fenêtre glissante de chaque couche.
+pub struct OlalaCache {
+    layers: Vec<LayerCache>,
+    /// Arrondis du cache amont (bf16, angle réduit) ; faux = états f32 exacts.
+    round: bool,
+}
+
+impl OlalaCache {
+    /// Cache vide, arrondis amont actifs.
+    pub fn new(c: &OlalaConfig) -> Self {
+        Self {
+            layers: c
+                .layer_kinds
+                .iter()
+                .map(|&k| LayerCache::new(c, k))
+                .collect(),
+            round: true,
+        }
+    }
+
+    /// Cache vide sans arrondi : le decode reproduit le forward complet au bit près.
+    #[cfg(test)]
+    pub(crate) fn exact(c: &OlalaConfig) -> Self {
+        Self {
+            round: false,
+            ..Self::new(c)
+        }
+    }
+}
+
+fn argmax(logits: &[f32]) -> Result<usize> {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+        .map(|(i, _)| i)
+        .ok_or_else(|| InferError::Shape("vocabulaire vide".into()))
 }
 
 /// Référence CPU f32 sur un checkpoint HF `olala`.
@@ -119,7 +181,7 @@ impl OlalaReference {
         })
     }
 
-    pub(super) fn attn_weights(&self, x: &str) -> Result<AttnWeights> {
+    pub(crate) fn attn_weights(&self, x: &str) -> Result<AttnWeights> {
         let m = |n: &str| self.ckpt.matrix(&format!("{x}{n}.weight"));
         Ok(AttnWeights {
             c_q: m("c_q")?,
@@ -143,7 +205,19 @@ impl OlalaReference {
     /// Renvoie une erreur si la couche n'existe pas ou sur lecture.
     pub fn layer(&self, layer: usize, x: &Tensor) -> Result<OlalaLayerOutput> {
         let c = &self.ckpt.config;
-        self.layer_with(layer, x, &mut |w| attention(c, w, x))
+        let kind = *c
+            .layer_kinds
+            .get(layer)
+            .ok_or_else(|| InferError::Shape(format!("couche {layer} absente")))?;
+        let mut cache = LayerCache::new(c, kind);
+        self.layer_with(
+            layer,
+            x,
+            &mut cache,
+            false,
+            &mut |w, s| attention_cached(c, w, x, s),
+            &mut |_, _, cpu| cpu(),
+        )
     }
 
     /// [`Self::layer`] avec `q/k/v` bf16 imposés et bascules d'arrondi comptées.
@@ -156,11 +230,19 @@ impl OlalaReference {
     ) -> Result<(OlalaLayerOutput, FlipStats)> {
         let c = &self.ckpt.config;
         let mut flips = FlipStats::default();
-        let out = self.layer_with(layer, x, &mut |w| {
-            let (y, trace) = attention_with(c, w, x, Some(forced))?;
-            flips = trace.flips;
-            Ok(y)
-        })?;
+        let mut cache = LayerCache::Attention(AttnState::default());
+        let out = self.layer_with(
+            layer,
+            x,
+            &mut cache,
+            false,
+            &mut |w, s| {
+                let (y, trace) = attention_with(c, w, x, s, Some(forced))?;
+                flips = trace.flips;
+                Ok(y)
+            },
+            &mut |_, _, cpu| cpu(),
+        )?;
         Ok((out, flips))
     }
 
@@ -168,29 +250,49 @@ impl OlalaReference {
         &self,
         layer: usize,
         x: &Tensor,
-        attn: &mut dyn FnMut(&AttnWeights) -> Result<Tensor>,
+        cache: &mut LayerCache,
+        round: bool,
+        attn: &mut dyn FnMut(&AttnWeights, &mut AttnState) -> Result<Tensor>,
+        hook: &mut MixerHook<'_>,
     ) -> Result<OlalaLayerOutput> {
         let c = &self.ckpt.config;
-        let kind = *c
-            .layer_kinds
-            .get(layer)
-            .ok_or_else(|| InferError::Shape(format!("couche {layer} absente")))?;
         let l = format!("model.layers.{layer}.");
         let mixer = format!("{l}mixer.");
-        let y = match kind {
-            OlalaLayerKind::Mamba => mamba(c, &self.mamba_weights(&mixer)?, x)?,
-            OlalaLayerKind::Attention => {
-                let y = attn(&self.attn_weights(&mixer)?)?;
-                let gate = linear(x, &self.ckpt.matrix(&format!("{l}gate_proj.weight"))?)?;
-                let gate = gate.map(|g| silu(g + c.gate_bias));
-                y.mul_elementwise(&gate)?
-            }
+        let mut cpu = || -> Result<Tensor> {
+            let y = match &mut *cache {
+                LayerCache::Mamba(state) => {
+                    mamba(c, &self.mamba_weights(&mixer)?, x, state, round)?
+                }
+                LayerCache::Attention(state) => {
+                    let y = attn(&self.attn_weights(&mixer)?, state)?;
+                    let gate = linear(x, &self.ckpt.matrix(&format!("{l}gate_proj.weight"))?)?;
+                    let gate = gate.map(|g| silu(g + c.gate_bias));
+                    y.mul_elementwise(&gate)?
+                }
+            };
+            linear(&y, &self.ckpt.matrix(&format!("{l}mixer_proj.weight"))?)
         };
-        let y = linear(&y, &self.ckpt.matrix(&format!("{l}mixer_proj.weight"))?)?;
+        let y = hook(layer, x, &mut cpu)?;
+        self.finish_layer(layer, x, &y)
+    }
+
+    /// Fin du bloc `layer` après le mélangeur : géodésique, MoE, géodésique,
+    /// à partir de l'entrée `x` et de la sortie `y` du mélangeur (`[T, hidden]`).
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur forme ou lecture.
+    pub(crate) fn finish_layer(
+        &self,
+        layer: usize,
+        x: &Tensor,
+        y: &Tensor,
+    ) -> Result<OlalaLayerOutput> {
+        let l = format!("model.layers.{layer}.");
         let s = |n: &str| self.ckpt.scalar(&format!("{l}{n}"));
         let x = geodesic(
             x,
-            &y,
+            y,
             s("geodesic_mixer.scale")?,
             s("geodesic_mixer.bias")?,
             layer,
@@ -268,6 +370,79 @@ impl OlalaReference {
         Tensor::from_vec(vec![rows, vocab], out)
     }
 
+    /// Ajoute `ids` au cache (prefill si plusieurs, decode si un seul) et
+    /// renvoie le résiduel final `[T, hidden]` de ces tokens.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur séquence vide, token invalide, cache d'une autre
+    /// config ou lecture.
+    pub fn forward_cached(&self, cache: &mut OlalaCache, ids: &[usize]) -> Result<Tensor> {
+        self.forward_cached_with(cache, ids, &mut |_, _, cpu| cpu())
+    }
+
+    /// [`Self::forward_cached`] dont le mélangeur de chaque couche passe par
+    /// `hook(couche, entrée, mélangeur CPU)`, qui renvoie la sortie du
+    /// mélangeur (après `mixer_proj`) : chemin GPU hybride ou observation.
+    /// Une couche dont le crochet n'appelle pas le mélangeur CPU laisse son
+    /// cache CPU intact.
+    ///
+    /// # Errors
+    ///
+    /// Mêmes erreurs que [`Self::forward_cached`], plus celles du crochet.
+    pub(crate) fn forward_cached_with(
+        &self,
+        cache: &mut OlalaCache,
+        ids: &[usize],
+        hook: &mut MixerHook<'_>,
+    ) -> Result<Tensor> {
+        let c = &self.ckpt.config;
+        if ids.is_empty() {
+            return Err(InferError::Shape("séquence vide".into()));
+        }
+        if cache.layers.len() != c.layer_kinds.len() {
+            return Err(InferError::Shape("cache d'une autre config".into()));
+        }
+        let mut x = self.embed(ids)?;
+        for (layer, state) in cache.layers.iter_mut().enumerate() {
+            let input = x;
+            x = self
+                .layer_with(
+                    layer,
+                    &input,
+                    state,
+                    cache.round,
+                    &mut |w, s| attention_cached(c, w, &input, s),
+                    hook,
+                )?
+                .hidden;
+        }
+        Ok(x)
+    }
+
+    /// Génération gloutonne de `steps` tokens avec cache : prefill de `ids`
+    /// puis un pas de decode par token.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur séquence vide, token invalide ou lecture.
+    pub fn greedy_cached(&self, ids: &[usize], steps: usize) -> Result<Vec<usize>> {
+        let mut cache = OlalaCache::new(&self.ckpt.config);
+        let mut out = Vec::with_capacity(steps);
+        let mut input = ids.to_vec();
+        for _ in 0..steps {
+            let hidden = self.forward_cached(&mut cache, &input)?;
+            let last = hidden.last_row()?.to_vec();
+            let next = argmax(
+                self.logits(&Tensor::from_vec(vec![1, last.len()], last)?)?
+                    .data(),
+            )?;
+            out.push(next);
+            input = vec![next];
+        }
+        Ok(out)
+    }
+
     /// Logits du dernier token.
     ///
     /// # Errors
@@ -292,14 +467,7 @@ impl OlalaReference {
     pub fn greedy(&self, ids: &[usize], steps: usize) -> Result<Vec<usize>> {
         let mut seq = ids.to_vec();
         for _ in 0..steps {
-            let logits = self.last_logits(&seq)?;
-            let next = logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
-                .map(|(i, _)| i)
-                .ok_or_else(|| InferError::Shape("vocabulaire vide".into()))?;
-            seq.push(next);
+            seq.push(argmax(&self.last_logits(&seq)?)?);
         }
         Ok(seq[ids.len()..].to_vec())
     }

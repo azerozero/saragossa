@@ -22,6 +22,8 @@ use super::anthropic::{
 use super::audio::handle_diarization;
 #[cfg(feature = "tts")]
 use super::audio::handle_speech;
+#[cfg(feature = "decision")]
+use super::decision::{handle_decide, handle_systemone};
 use super::dispatch::{self, Front};
 #[cfg(feature = "embed")]
 use super::embeddings::handle_embeddings;
@@ -29,8 +31,8 @@ use super::error::{ServeError, ServeResult};
 use super::flint_output::FlintEvent;
 use super::protocol::{
     created_now, json_bytes, sse_done, sse_event, AssistantMessage, ChatCompletionChunk,
-    ChatCompletionRequest, ChatCompletionResponse, HealthResponse, ModelInfo, ModelsResponse,
-    ResponseFormatMode, StreamErrorEvent,
+    ChatCompletionRequest, ChatCompletionResponse, HealthResponse, LogprobEntry, ModelInfo,
+    ModelsResponse, ResponseFormatMode, StreamErrorEvent,
 };
 use super::state::{ServeState, ServedCompletion};
 use super::streaming::{CompletionSink, CompletionStreamEvent};
@@ -352,16 +354,17 @@ fn route_engine<S: Write>(
     state: &mut ServeState,
     request: &HttpRequest,
 ) -> ServeResult<()> {
-    match (request.method.as_str(), request.route()) {
-        ("POST", "/v1/chat/completions") => handle_chat(stream, state, request),
-        ("POST", "/v1/messages/count_tokens") => {
+    match request.endpoint() {
+        Route::Chat => handle_chat(stream, state, request),
+        Route::CountTokens => {
             match super::anthropic::handle_count_tokens(stream, state, &request.body) {
                 Ok(()) => Ok(()),
                 Err(error) => send_failure(stream, &error, true),
             }
         }
-        ("POST", "/v1/responses") => super::responses::handle(stream, state, &request.body),
-        ("POST", "/v1/messages") => match handle_anthropic_messages(
+        Route::Responses => super::responses::handle(stream, state, &request.body),
+        Route::Completions => super::completions::handle(stream, state, &request.body),
+        Route::Messages => match handle_anthropic_messages(
             stream,
             state,
             request.header(SESSION_HEADER),
@@ -371,21 +374,21 @@ fn route_engine<S: Write>(
             Err(error) => send_failure(stream, &error, true),
         },
         #[cfg(feature = "stt")]
-        ("POST", "/v1/audio/transcriptions") => handle_transcription(
+        Route::Transcriptions => handle_transcription(
             stream,
             state.audio_mut(),
             request.header("content-type"),
             &request.body,
         ),
         #[cfg(feature = "diar")]
-        ("POST", "/v1/audio/diarization") => handle_diarization(
+        Route::Diarization => handle_diarization(
             stream,
             state.audio_mut(),
             request.header("content-type"),
             &request.body,
         ),
         #[cfg(feature = "stt")]
-        ("POST", "/v1/audio/transcriptions/stream") => handle_transcription_stream(
+        Route::TranscriptionStream => handle_transcription_stream(
             stream,
             state.audio_mut(),
             &StreamChunkHeaders {
@@ -398,37 +401,45 @@ fn route_engine<S: Write>(
             &request.body,
         ),
         #[cfg(feature = "tts")]
-        ("POST", "/v1/audio/speech") => handle_speech(stream, state.audio_mut(), &request.body),
+        Route::Speech => handle_speech(stream, state.audio_mut(), &request.body),
         #[cfg(feature = "embed")]
-        ("POST", "/v1/embeddings") => {
-            handle_embeddings(stream, state.embeddings_mut(), &request.body)
-        }
+        Route::Embeddings => handle_embeddings(stream, state.embeddings_mut(), &request.body),
+        #[cfg(feature = "decision")]
+        Route::Decide => handle_decide(stream, state.decision_mut(), &request.body),
+        #[cfg(feature = "decision")]
+        Route::SystemOne => handle_systemone(stream, state.decision_mut(), &request.body),
+        #[cfg(not(feature = "decision"))]
+        Route::Decide | Route::SystemOne => send_error(
+            stream,
+            501,
+            "modalité décision absente : recompiler avec --features decision",
+        ),
         #[cfg(not(feature = "stt"))]
-        ("POST", "/v1/audio/transcriptions" | "/v1/audio/transcriptions/stream") => send_error(
+        Route::Transcriptions | Route::TranscriptionStream => send_error(
             stream,
             501,
             "modalité STT absente : recompiler avec --features stt",
         ),
         #[cfg(not(feature = "diar"))]
-        ("POST", "/v1/audio/diarization") => send_error(
+        Route::Diarization => send_error(
             stream,
             501,
             "modalité diarisation absente : recompiler avec --features diar",
         ),
         #[cfg(not(feature = "tts"))]
-        ("POST", "/v1/audio/speech") => send_error(
+        Route::Speech => send_error(
             stream,
             501,
             "modalité TTS absente : recompiler avec --features tts",
         ),
         #[cfg(not(feature = "denoise"))]
-        ("POST", "/v1/audio/enhance") => send_error(
+        Route::Enhance => send_error(
             stream,
             501,
             "modalité débruitage absente : recompiler avec --features denoise",
         ),
         #[cfg(not(feature = "embed"))]
-        ("POST", "/v1/embeddings") => send_error(
+        Route::Embeddings => send_error(
             stream,
             501,
             "modalité embeddings absente : recompiler avec --features embed",
@@ -470,7 +481,8 @@ fn handle_chat<S: Write>(
             message,
             finish_reason,
             completion.usage,
-        );
+        )
+        .with_logprobs(completion.logprobs);
         send_json(stream, 200, &response, headers)
     }
 }
@@ -504,14 +516,14 @@ pub(super) fn batch_chat(
     mtp_model: impl Fn(&str) -> bool,
 ) -> Option<BatchChat> {
     let header = request.header(SESSION_HEADER);
-    let (chat, session_key, stream, anthropic) = match (request.method.as_str(), request.route()) {
-        ("POST", "/v1/chat/completions") => {
+    let (chat, session_key, stream, anthropic) = match request.endpoint() {
+        Route::Chat => {
             let chat: ChatCompletionRequest = serde_json::from_slice(&request.body).ok()?;
             let session_key = chat.session_key(header);
             let stream = chat.stream;
             (chat, session_key, stream, false)
         }
-        ("POST", "/v1/messages") => {
+        Route::Messages => {
             let (chat, session_key, stream) = anthropic_chat(&request.body, header).ok()?;
             (chat, session_key, stream, true)
         }
@@ -608,11 +620,14 @@ fn write_flint_events<S: Write>(
     include_usage: bool,
     model: &str,
     events: Vec<FlintEvent>,
+    logprobs: &mut Vec<LogprobEntry>,
 ) -> ServeResult<()> {
     for event in events {
         let chunk = match event {
             FlintEvent::Reasoning(text) => ChatCompletionChunk::reasoning(model, text),
-            FlintEvent::Content(text) => ChatCompletionChunk::content(model, text),
+            FlintEvent::Content(text) => {
+                ChatCompletionChunk::content(model, text).with_logprobs(std::mem::take(logprobs))
+            }
             FlintEvent::ToolCall(call) => ChatCompletionChunk::tool_call(model, call),
         };
         write_sse_event(
@@ -649,6 +664,9 @@ struct OpenAiSse<'a, S> {
     id: String,
     /// Timestamp capturé une seule fois à l’ouverture du flux.
     created: u64,
+    /// Logprobs des tokens dont le texte n'est pas encore parti : portés
+    /// par le prochain chunk de contenu, le reste avant le chunk final.
+    logprobs: Vec<LogprobEntry>,
 }
 
 impl<'a, S: Write> OpenAiSse<'a, S> {
@@ -661,6 +679,7 @@ impl<'a, S: Write> OpenAiSse<'a, S> {
             include_usage,
             id: ChatCompletionChunk::stream_id(),
             created: created_now(),
+            logprobs: Vec::new(),
         }
     }
 
@@ -705,15 +724,21 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
                             self.include_usage,
                             &self.model,
                             parser.push(delta),
+                            &mut self.logprobs,
                         )?;
                     }
                     None => write_sse_event(
                         self.stream,
                         &ChatCompletionChunk::content(&self.model, delta.to_string())
+                            .with_logprobs(std::mem::take(&mut self.logprobs))
                             .with_identity(&self.id, self.created)
                             .with_usage_option(self.include_usage),
                     )?,
                 }
+            }
+            CompletionStreamEvent::Logprob(entry) => {
+                self.logprobs.push(entry.clone());
+                return Ok(());
             }
             CompletionStreamEvent::TerminalError(error) => {
                 write_sse_event(
@@ -743,8 +768,18 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
                 self.include_usage,
                 &completion.model,
                 parser.finish(),
+                &mut self.logprobs,
             )?;
             finish_reason = flint_finish_reason(finish_reason, parser.has_tool_calls());
+        }
+        if !self.logprobs.is_empty() {
+            write_sse_event(
+                self.stream,
+                &ChatCompletionChunk::content(&completion.model, String::new())
+                    .with_logprobs(std::mem::take(&mut self.logprobs))
+                    .with_identity(&self.id, self.created)
+                    .with_usage_option(self.include_usage),
+            )?;
         }
         write_sse_event(
             self.stream,
@@ -957,8 +992,79 @@ pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 pub(super) struct HttpRequest {
     pub(super) method: String,
     path: String,
+    endpoint: Route,
     headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
+}
+
+/// Route POST servie par le moteur, résolue une fois à la lecture des
+/// headers ; voie ([`Route::lane`]) et classe de priorité en découlent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Chat,
+    Completions,
+    Responses,
+    Messages,
+    CountTokens,
+    Transcriptions,
+    TranscriptionStream,
+    Diarization,
+    Speech,
+    Enhance,
+    Embeddings,
+    Decide,
+    SystemOne,
+    /// Autre méthode ou chemin : routes du front, upgrades ou 404.
+    Other,
+}
+
+impl Route {
+    fn resolve(method: &str, path: &str) -> Self {
+        if method != "POST" {
+            return Self::Other;
+        }
+        match path.split('?').next().unwrap_or(path) {
+            "/v1/chat/completions" => Self::Chat,
+            "/v1/completions" => Self::Completions,
+            "/v1/responses" => Self::Responses,
+            "/v1/messages" => Self::Messages,
+            "/v1/messages/count_tokens" => Self::CountTokens,
+            "/v1/audio/transcriptions" => Self::Transcriptions,
+            "/v1/audio/transcriptions/stream" => Self::TranscriptionStream,
+            "/v1/audio/diarization" => Self::Diarization,
+            "/v1/audio/speech" => Self::Speech,
+            "/v1/audio/enhance" => Self::Enhance,
+            "/v1/embeddings" => Self::Embeddings,
+            "/v1/decide" => Self::Decide,
+            "/v1/systemone" => Self::SystemOne,
+            _ => Self::Other,
+        }
+    }
+
+    /// Route GPU dont le corps nomme le modèle (chat, décision).
+    pub(super) fn names_model(self) -> bool {
+        matches!(
+            self,
+            Self::Chat
+                | Self::Completions
+                | Self::Responses
+                | Self::Messages
+                | Self::Decide
+                | Self::SystemOne
+        )
+    }
+
+    /// Route audio (STT, diarisation, TTS, débruitage).
+    pub(super) fn is_audio(self) -> bool {
+        matches!(
+            self,
+            Self::Transcriptions
+                | Self::TranscriptionStream
+                | Self::Diarization
+                | Self::Speech
+                | Self::Enhance
+        )
+    }
 }
 
 impl HttpRequest {
@@ -971,7 +1077,12 @@ impl HttpRequest {
         self.headers.iter().filter(|(key, _)| key == name).count()
     }
     pub(super) fn is_enhance(&self) -> bool {
-        self.method == "POST" && self.route() == "/v1/audio/enhance"
+        self.endpoint == Route::Enhance
+    }
+
+    /// Route moteur résolue à la lecture.
+    pub(super) fn endpoint(&self) -> Route {
+        self.endpoint
     }
     #[cfg(feature = "denoise")]
     pub(super) fn take_prefix(&mut self) -> Vec<u8> {
@@ -1045,7 +1156,8 @@ pub(super) fn read_head<S: Read>(
     let header_text = str::from_utf8(header_bytes)
         .map_err(|e| ServeError::Http(format!("headers non UTF-8: {e}")))?;
     let (method, path, headers) = parse_headers(header_text)?;
-    let enhance = method == "POST" && path.split('?').next() == Some("/v1/audio/enhance");
+    let endpoint = Route::resolve(&method, &path);
+    let enhance = endpoint == Route::Enhance;
     let chunked = enhance && enhance_chunked(&headers)?;
     let content_length = if chunked {
         0
@@ -1062,6 +1174,7 @@ pub(super) fn read_head<S: Read>(
         HttpRequest {
             method,
             path,
+            endpoint,
             headers,
             body,
         },
@@ -1273,8 +1386,23 @@ mod tests {
             ),
             (
                 "/v1/responses",
-                r#"{"model":"fixture","input":"x","include":[]}"#,
+                r#"{"model":"fixture","input":"x","include":["reasoning.encrypted_content"]}"#,
                 501,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"fixture","prompt":"x","max_tokens":16}"#,
+                501,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"fixture","prompt":"x","echo":true,"max_tokens":0,"logprobs":21}"#,
+                400,
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"fixture","messages":[],"logprobs":true,"top_logprobs":21}"#,
+                400,
             ),
             ("/v1/responses", r#"{"model":"absent","input":"x"}"#, 404),
             ("/v1/responses", r#"{"model":"fixture","input":42}"#, 400),
@@ -1582,6 +1710,7 @@ mod tests {
         let request = HttpRequest {
             method: "GET".to_string(),
             path: "/v1/models".to_string(),
+            endpoint: Route::Other,
             headers: vec![("authorization".to_string(), "Bearer secret".to_string())],
             body: Vec::new(),
         };
@@ -1997,6 +2126,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "decision")]
+    fn decision_routes_without_model_return_400() {
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let mut state = ServeState::new(&args);
+        for (route, flag) in [
+            ("/v1/decide", "--decide-model"),
+            ("/v1/systemone", "--systemone-model"),
+        ] {
+            let body = r#"{"model":"m","state":"s","questions":{"q":{"type":"noul"}}}"#;
+            let raw = format!(
+                "POST {route} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = Cursor::new(raw.into_bytes());
+            let error = handle_connection(&mut stream, &mut state, None, far_deadline())
+                .expect_err("invariant: décision non configurée refusée");
+            assert!(error.to_string().contains(flag), "{route}");
+            let response =
+                String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+            assert!(response.contains("HTTP/1.1 400 Bad Request"), "{route}");
+        }
+    }
+
+    #[test]
     fn anthropic_messages_errors_use_anthropic_shape() {
         let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
         let mut state = ServeState::new(&args);
@@ -2188,6 +2341,7 @@ mod tests {
             sink.event(CompletionStreamEvent::Delta(delta))
                 .expect("invariant: delta SSE");
             sink.finish(Ok(ServedCompletion {
+                logprobs: None,
                 model: "m".into(),
                 content: String::new(),
                 finish_reason: "stop",
@@ -2237,7 +2391,8 @@ mod tests {
             let start = super::super::streaming::StreamingCompletionStart { model:"m".into(), prompt_tokens:7, reused_prefix_tokens:0, prefill:Duration::ZERO };
             sink.event(CompletionStreamEvent::Start(&start)).expect("start");
             for ch in text.chars() { sink.event(CompletionStreamEvent::Delta(&ch.to_string())).expect("delta"); }
-            sink.finish(Ok(ServedCompletion { model:"m".into(), content:text.into(), finish_reason:"stop", matched_stop:None, usage:super::super::protocol::Usage::new(7,3), prompt_tokens:7, reused_prefix_tokens:0, timings:saragossa::GenerationTimings::default(), total:Duration::ZERO })).expect("finish");
+            sink.finish(Ok(ServedCompletion {
+ logprobs: None, model:"m".into(), content:text.into(), finish_reason:"stop", matched_stop:None, usage:super::super::protocol::Usage::new(7,3), prompt_tokens:7, reused_prefix_tokens:0, timings:saragossa::GenerationTimings::default(), total:Duration::ZERO })).expect("finish");
             let response = String::from_utf8(bytes).expect("utf8");
             let frames: Vec<serde_json::Value> = response.split_once("\r\n\r\n").expect("headers").1.split("\n\n").filter_map(|f| f.strip_prefix("data: ")).filter(|f| *f != "[DONE]").map(|f| serde_json::from_str(f).expect("frame")).collect();
             let content: String = frames.iter().filter_map(|f| f["choices"][0]["delta"]["content"].as_str()).collect();
@@ -2256,8 +2411,75 @@ mod tests {
     /// `stream_options.include_usage` : chunk d'usage entre le chunk de fin
     /// et `[DONE]` ; sans l'option, le flux reste inchangé.
     #[test]
+    fn openai_sse_attaches_logprobs_to_content_and_flushes_the_rest() {
+        let entry = |token: &str| LogprobEntry {
+            token: token.into(),
+            logprob: -0.5,
+            bytes: token.as_bytes().to_vec(),
+            top_logprobs: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        let mut sink = OpenAiSse::new(&mut bytes, None, false);
+        let start = super::super::streaming::StreamingCompletionStart {
+            model: "m".into(),
+            prompt_tokens: 1,
+            reused_prefix_tokens: 0,
+            prefill: Duration::ZERO,
+        };
+        sink.event(CompletionStreamEvent::Start(&start))
+            .expect("invariant: début");
+        let (first, held) = (entry("ok"), entry("<stop>"));
+        sink.event(CompletionStreamEvent::Logprob(&first))
+            .expect("invariant: logprob");
+        sink.event(CompletionStreamEvent::Delta("ok"))
+            .expect("invariant: delta");
+        sink.event(CompletionStreamEvent::Logprob(&held))
+            .expect("invariant: logprob retenu");
+        sink.finish(Ok(ServedCompletion {
+            logprobs: None,
+            model: "m".into(),
+            content: "ok".into(),
+            finish_reason: "stop",
+            matched_stop: None,
+            usage: super::super::protocol::Usage::new(1, 2),
+            prompt_tokens: 1,
+            reused_prefix_tokens: 0,
+            timings: saragossa::GenerationTimings::default(),
+            total: Duration::ZERO,
+        }))
+        .expect("invariant: fin");
+        let body = String::from_utf8(bytes).expect("invariant: UTF-8");
+        let chunks: Vec<serde_json::Value> = body
+            .split("\n\n")
+            .filter_map(|frame| frame.split("data: ").nth(1))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).expect("invariant: JSON"))
+            .collect();
+        let logprobs: Vec<_> = chunks
+            .iter()
+            .map(|chunk| chunk["choices"][0].get("logprobs").cloned())
+            .collect();
+        assert_eq!(logprobs.len(), 4, "{body}");
+        assert_eq!(logprobs[0], None, "rôle");
+        assert_eq!(
+            logprobs[1],
+            Some(serde_json::json!({"content":[{"token":"ok","logprob":-0.5,
+                "bytes":[111,107],"top_logprobs":[]}],"refusal":null}))
+        );
+        assert_eq!(chunks[2]["choices"][0]["delta"]["content"], "");
+        assert_eq!(
+            logprobs[2]
+                .as_ref()
+                .map(|l| l["content"][0]["token"].clone()),
+            Some(serde_json::json!("<stop>"))
+        );
+        assert_eq!(logprobs[3], None, "chunk final");
+    }
+
+    #[test]
     fn openai_sse_writes_usage_chunk_only_on_request() {
         let completion = || ServedCompletion {
+            logprobs: None,
             model: "m".to_string(),
             content: "ok".to_string(),
             finish_reason: "stop",

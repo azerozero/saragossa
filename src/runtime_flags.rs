@@ -858,9 +858,33 @@ pub(crate) fn gpu_share_generation() -> u64 {
     GPU_SHARE_GENERATION.load(AtomicOrdering::Relaxed)
 }
 
-/// Part de GPU visée en pourcentage (100 = pas de bridage).
+/// Part imposée par le mode silencieux (`--power quiet|auto`), 100 hors mode.
+static POWER_SHARE: AtomicU8 = AtomicU8::new(100);
+
+/// Part de GPU visée en pourcentage (100 = pas de bridage) : la plus basse de
+/// `--gpu-share` (ou du cédage automatique) et du mode silencieux.
 pub fn gpu_share() -> u8 {
-    GPU_SHARE.load(AtomicOrdering::Relaxed)
+    GPU_SHARE
+        .load(AtomicOrdering::Relaxed)
+        .min(POWER_SHARE.load(AtomicOrdering::Relaxed))
+}
+
+/// Règle la part du mode silencieux (10 à 100, borné), composée par minimum
+/// avec [`set_gpu_duty_share`]. La génération n'avance que si la part change :
+/// le régulateur publie chaque seconde et ne doit pas effacer le report de
+/// sommeil à chaque tour. Renvoie la part retenue.
+pub fn set_power_share(share: u8) -> u8 {
+    let share = share.clamp(MIN_GPU_SHARE, 100);
+    if POWER_SHARE.swap(share, AtomicOrdering::Relaxed) != share {
+        GPU_SHARE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    share
+}
+
+/// Kill-switch du mode silencieux. Défaut ON (le mode reste opt-in via
+/// `--power`) ; `SARAGOSSA_RUST_POWER_QUIET=0` ignore `--power quiet|auto`.
+pub fn power_quiet_enabled() -> bool {
+    env_flag("SARAGOSSA_RUST_POWER_QUIET", true)
 }
 
 /// Règle à chaud la part de GPU visée (10 à 100, borné) : après chaque command

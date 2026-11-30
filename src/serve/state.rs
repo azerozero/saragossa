@@ -29,11 +29,13 @@ use super::args::{ServeArgs, ServeModelConfig};
 ))]
 use super::audio::AudioState;
 use super::cache::{BlockAwarePrefixCache, BlockHash};
+#[cfg(feature = "decision")]
+use super::decision::DecisionState;
 #[cfg(feature = "embed")]
 use super::embeddings::EmbeddingsState;
 use super::error::{ServeError, ServeResult};
 use super::mtp;
-use super::protocol::{ChatCompletionRequest, ResponseFormatMode, Usage};
+use super::protocol::{ChatCompletionRequest, LogprobEntry, ResponseFormatMode, Usage};
 use super::shared::EngineShared;
 use super::streaming::{
     CompletionSink, CompletionStreamEvent, StreamTerminalError, StreamingCompletionStart,
@@ -63,6 +65,8 @@ pub(super) struct ServedCompletion {
     pub(super) timings: GenerationTimings,
     /// Mur total de génération.
     pub(super) total: Duration,
+    /// Log-probabilités des tokens générés, si la requête les demandait.
+    pub(super) logprobs: Option<Vec<LogprobEntry>>,
 }
 
 impl ServedCompletion {
@@ -121,6 +125,8 @@ pub(super) struct ServeState {
     audio: AudioState,
     #[cfg(feature = "embed")]
     embeddings: EmbeddingsState,
+    #[cfg(feature = "decision")]
+    decision: DecisionState,
 }
 
 /// Graine `Send` d'un moteur secondaire, construite sur le thread principal.
@@ -174,7 +180,7 @@ impl ServeState {
             backend: args.backend,
             max_tokens_cap: args.max_tokens_cap,
             clock: 0,
-            memory_guard: shared.memory_guard.clone(),
+            memory_guard: shared.weights.memory_guard.clone(),
             #[cfg(any(
                 feature = "stt",
                 feature = "tts",
@@ -184,6 +190,8 @@ impl ServeState {
             audio: AudioState::with_shared(args, &shared),
             #[cfg(feature = "embed")]
             embeddings: EmbeddingsState::new(args, shared.weights.clone()),
+            #[cfg(feature = "decision")]
+            decision: DecisionState::new(args, shared.weights.clone()),
             shared,
             args: Arc::clone(&launch),
         }
@@ -306,6 +314,13 @@ impl ServeState {
         &mut self.embeddings
     }
 
+    /// Renvoie l'état des endpoints `/v1/decide` et `/v1/systemone`.
+    #[cfg(feature = "decision")]
+    pub(super) fn decision_mut(&mut self) -> &mut DecisionState {
+        self.assert_engine_thread();
+        &mut self.decision
+    }
+
     /// Compte avec le template de génération sans ouvrir les poids ni le décodeur.
     pub(super) fn count_tokens(&self, request: &ChatCompletionRequest) -> ServeResult<usize> {
         let slot = self
@@ -400,6 +415,8 @@ impl ServeState {
         self.audio.invalidate();
         #[cfg(feature = "embed")]
         self.embeddings.invalidate();
+        #[cfg(feature = "decision")]
+        self.decision.invalidate();
     }
 
     /// Garde de l'invariant thread moteur (voir [`ServeState`]).
@@ -635,7 +652,7 @@ impl ServeState {
             let additional = self.models[index].estimated_model_bytes();
             self.enforce_memory_budget(additional, Some(index))?;
             let slot = &self.models[index];
-            load_shared_llm(&slot.id, &slot.path, slot.backend)
+            load_shared_llm(&slot.id, &slot.path, slot.backend, &weights.memory_guard)
         })?;
         self.models[index].attach(llm);
         eprintln!(
@@ -671,6 +688,10 @@ impl ServeState {
         #[cfg(feature = "embed")]
         {
             any |= self.embeddings.unload();
+        }
+        #[cfg(feature = "decision")]
+        {
+            any |= self.decision.unload();
         }
         // Les purgeables du process servent aussi les autres moteurs : seul le
         // moteur unique les vide à l'inactivité (la pression mémoire purge
@@ -851,7 +872,12 @@ impl ModelSlot {
 }
 
 /// Charge et chauffe les poids d'un modèle LLM ; une fois par process.
-fn load_shared_llm(id: &str, path: &Path, backend: RuntimeKind) -> ServeResult<SharedLlm> {
+fn load_shared_llm(
+    id: &str,
+    path: &Path,
+    backend: RuntimeKind,
+    memory_guard: &MemoryGuard,
+) -> ServeResult<SharedLlm> {
     eprintln!(
         "saragossa serve loading model={} path={}",
         id,
@@ -859,7 +885,7 @@ fn load_shared_llm(id: &str, path: &Path, backend: RuntimeKind) -> ServeResult<S
     );
     let preset = saragossa::runtime_preset_for_model_dir(path);
     let assets = ModelAssets::load_local(path)?;
-    let mut decoder = load_decoder_with_runtime(&assets, backend)?;
+    let mut decoder = load_decoder_with_runtime(&assets, backend, memory_guard)?;
     let mtp_active = mtp::active_for(&assets, backend);
     if mtp_active {
         let path = assets.mtp.path.as_ref().ok_or_else(|| {
@@ -1010,7 +1036,10 @@ impl LoadedModel {
     /// Le solo sert-il `request` en MTP ? Même règle en non-stream et stream.
     fn routes_mtp(&self, request: &ChatCompletionRequest, prepared: &PreparedRequest) -> bool {
         let sampled = mtp::sampled_for(&self.llm.assets.config);
-        self.llm.mtp_active
+        // NOTE: logprobs forcent l'AR : les valeurs viennent de la ligne de
+        // logits de la cible à chaque pas, sans passer par la vérification.
+        request.logprobs_top().is_none()
+            && self.llm.mtp_active
             && mtp::routes_request(request, prepared.response_format, sampled)
             && mtp::supports_options(&prepared.options, sampled)
     }
@@ -1033,6 +1062,7 @@ impl LoadedModel {
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
         let use_mtp = self.routes_mtp(&request, &prepared);
+        let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
             // NOTE: v1 MTP assume son propre prefill via le prefix-cache du
             // décodeur (longest-prefix + extension). Il by-passe donc les
@@ -1066,7 +1096,20 @@ impl LoadedModel {
                 )?;
             // TODO: Câbler une annulation non-stream quand serve aura un signal partagé fiable.
             // Sans stop texte, la variante sans callback garde le decode pipeliné.
-            let output = if stop_texts.is_empty() {
+            let output = if let Some(top) = request.logprobs_top() {
+                let mut text_stop = TextStop::new(&self.llm.assets, stop_texts, max_tokens);
+                let (output, entries) = self.llm.decoder.generate_with_logprobs_from_prompt_state(
+                    prompt_state,
+                    prefill,
+                    max_tokens,
+                    options,
+                    top,
+                    |entry| text_stop.push(entry.token),
+                )?;
+                text_stop.finish()?;
+                logprobs = Some(self.logprob_entries(&entries)?);
+                output
+            } else if stop_texts.is_empty() {
                 self.llm
                     .decoder
                     .generate_greedy_timed_from_prompt_state_with_options(
@@ -1093,7 +1136,7 @@ impl LoadedModel {
             (output, reused_prefix_tokens, "block-snapshots", None)
         };
         ensure_guided_finished(token_constraint.as_deref())?;
-        self.finish_completion(
+        let mut completion = self.finish_completion(
             &prepared,
             output,
             reused_prefix_tokens,
@@ -1104,7 +1147,9 @@ impl LoadedModel {
                 streaming: false,
                 speculative,
             },
-        )
+        )?;
+        completion.logprobs = logprobs;
+        Ok(completion)
     }
 
     fn complete_streaming(
@@ -1153,6 +1198,7 @@ impl LoadedModel {
         let mut stream_error = None;
         let mut stream_started = !use_mtp;
         let mut speculative = None;
+        let mut logprobs = None;
         let output = if use_mtp {
             // NOTE: comme le non-stream, MTP préremplit via le cache longest-prefix
             // du décodeur et by-passe les snapshots serve v1. Le callback observe
@@ -1199,6 +1245,36 @@ impl LoadedModel {
             reused_prefix_tokens = output.stats.reused_prefix_tokens;
             speculative = Some(output.stats.clone());
             mtp::into_generation_output(output, started.elapsed())
+        } else if let Some(top) = request.logprobs_top() {
+            let state = prompt_state
+                .ok_or_else(|| ServeError::args("état de prompt AR absent avant decode"))?;
+            let mut entries = Vec::new();
+            let (output, _) = self.llm.decoder.generate_with_logprobs_from_prompt_state(
+                state,
+                prefill,
+                max_tokens,
+                options,
+                top,
+                |raw| {
+                    if stream_error.is_some() {
+                        return false;
+                    }
+                    let sent = self.logprob_entry(raw).and_then(|entry| {
+                        on_event(CompletionStreamEvent::Logprob(&entry))?;
+                        entries.push(entry);
+                        detokenizer.push_token(raw.token, on_event)
+                    });
+                    match sent {
+                        Ok(()) => !detokenizer.stopped(),
+                        Err(error) => {
+                            stream_error = Some(error);
+                            false
+                        }
+                    }
+                },
+            )?;
+            logprobs = Some(entries);
+            output
         } else {
             self.llm
                 .decoder
@@ -1241,7 +1317,7 @@ impl LoadedModel {
             }
             return Err(error);
         }
-        let completion = self.finish_completion(
+        let mut completion = self.finish_completion(
             &prepared,
             output,
             reused_prefix_tokens,
@@ -1257,6 +1333,7 @@ impl LoadedModel {
                 speculative,
             },
         )?;
+        completion.logprobs = logprobs;
         detokenizer.finish(&completion.content, on_event)?;
         Ok(completion)
     }
@@ -1343,6 +1420,7 @@ impl LoadedModel {
             reused_prefix_tokens,
             timings: output.timings,
             total,
+            logprobs: None,
         })
     }
 
@@ -1933,14 +2011,16 @@ fn encode_full_rendered_prompt(
 fn load_decoder_with_runtime(
     assets: &ModelAssets,
     backend: RuntimeKind,
+    memory_guard: &MemoryGuard,
 ) -> ServeResult<CausalDecoder> {
     match backend {
         RuntimeKind::Cpu => Ok(saragossa::load_causal_decoder(assets)?),
         RuntimeKind::Metal => load_decoder_metal(assets),
     }
     // NOTE: les poids sont admis par `enforce_memory_budget` avant l'appel ;
-    // la garde attachée budgète ensuite le K/V du prompt et l'arène.
-    .map(|decoder| decoder.with_memory_guard(MemoryGuard::serve()))
+    // la garde partagée attachée budgète ensuite le K/V du prompt et l'arène,
+    // en voyant les réservations des autres moteurs et des voies audio.
+    .map(|decoder| decoder.with_memory_guard(memory_guard.clone()))
 }
 
 #[cfg(gpu_metal)]
@@ -2091,6 +2171,11 @@ fn check_thinking(requested: Option<bool>, renders_off: bool) -> ServeResult<()>
         _ => Ok(()),
     }
 }
+
+mod logprobs;
+pub(super) use logprobs::ScoredPrompt;
+#[cfg(test)]
+pub(super) use logprobs::TokenText;
 
 #[cfg(test)]
 mod count_tests;
@@ -2588,6 +2673,30 @@ mod tests {
     #[test]
     fn usize_to_u64_saturating_keeps_small_values() {
         assert_eq!(usize_to_u64_saturating(42), 42);
+    }
+
+    /// Une voie audio n'acquitte jamais une éviction (elle n'a pas de LLM) ;
+    /// le moteur principal la sert et débloque la voie demandeuse.
+    #[test]
+    fn only_the_main_engine_serves_lane_evictions() {
+        let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
+            .expect("invariant: args valides");
+        let mut main = ServeState::new(&args);
+        main.serve_evictions_here();
+        let mut lane = main.lane_seed(1).build();
+        let evictions = Arc::clone(&main.shared.weights.evictions);
+        let requester = {
+            let evictions = Arc::clone(&evictions);
+            std::thread::spawn(move || evictions.request_and_wait(Duration::from_secs(30)))
+        };
+        while evictions.pending().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lane.serve_evictions();
+        assert!(evictions.pending().is_some(), "la voie n'acquitte pas");
+        main.serve_evictions();
+        assert!(evictions.pending().is_none());
+        assert!(requester.join().expect("invariant: demandeur fini"));
     }
 
     #[test]

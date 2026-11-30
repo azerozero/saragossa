@@ -148,7 +148,7 @@ fn real_weight_oracle(env: &str, fixtures: &str, frozen: f64) -> Result<f64> {
         if let Some(answers) = record["answers"].as_object() {
             // Référence THX : `Decider.decide`, lecture jointe forcée.
             let mut request = record["request"].clone();
-            if model.marker_id.is_some() {
+            if model.marker_id.is_some() && model.separator_id.is_none() {
                 request["joint"] = json!(true);
             }
             let ours = model.decide(&request)?;
@@ -361,4 +361,26 @@ fn decision_tta_real_weight_oracle() -> Result<()> {
     );
     assert!(packing > 0, "aucune lecture empaquetée comparée");
     Ok(())
+}
+
+#[test]
+#[ignore = "poids pplx-decider-flash-v1.2 locaux, référence f32 et verrou GPU requis"]
+fn decision_pplx_flash_v12_real_weight_oracle() -> Result<()> {
+    real_weight_oracle(
+        "SARAGOSSA_DECISION_PPLX_FLASH_MODEL",
+        "tests/fixtures/decision/pplx-flash-v1.2",
+        0.020_821_021_629_333_497,
+    )
+    .map(drop)
+}
+
+#[test]
+#[ignore = "poids pplx-decider-flash-v1.3 locaux, référence f32 et verrou GPU requis"]
+fn decision_pplx_flash_v13_real_weight_oracle() -> Result<()> {
+    real_weight_oracle(
+        "SARAGOSSA_DECISION_PPLX_FLASH_V13_MODEL",
+        "tests/fixtures/decision/pplx-flash-v1.3",
+        0.021_005_676_818_847_657,
+    )
+    .map(drop)
 }

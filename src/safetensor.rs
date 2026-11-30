@@ -159,6 +159,8 @@ pub(crate) fn tensor_from_safetensor_parts(
     shape: &[usize],
     data: &[u8],
 ) -> Result<Tensor> {
+    // Un scalaire safetensors (forme `[]`) devient un vecteur `[1]`.
+    let shape = if shape.is_empty() { &[1][..] } else { shape };
     Tensor::from_vec(shape.to_vec(), bytes_to_dense_f32(data, dtype, name)?)
 }
 

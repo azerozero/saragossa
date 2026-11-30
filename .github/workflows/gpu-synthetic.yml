@@ -68,6 +68,7 @@ jobs:
             decode_resident::rope_tests::rope_prefill_matches_common_cpu_at_long_positions
             decode_resident::rope_tests::rope_prefill_and_decode_keys_are_bit_identical
             decode_resident::rope_tests::rope_only_rotates_without_norm
+            decode_resident::olala::tests::olala_v_layers_metal_match_cpu_reference_synthetic
             decode_resident::rope_tests::rope_only_llama3_tables_rotate_at_long_positions
             decode_resident::rows_tree_tests::rope_rows_tree_rotates_at_depth
             decode_resident::rows_tree_tests::compact_tree_rows_matches_cpu_and_refuses_invalid_paths

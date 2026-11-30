@@ -2,8 +2,8 @@
 //!
 //! Transcription de `modeling_olala.py` (révision HF `94836be2`, chemins
 //! PyTorch purs `OLALA_TORCH_MAMBA3=1`, `OLALA_TORCH_MOE=1`, attention eager),
-//! sans cache : passage unique sur toute la séquence. Le decode incrémental et
-//! les chemins Metal viendront ensuite ; cette référence sert d'oracle.
+//! avec ou sans cache (`OlalaCache` : prefill puis decode incrémental). Les
+//! chemins Metal viendront ensuite ; cette référence sert d'oracle.
 
 mod attention;
 mod forward;
@@ -11,6 +11,8 @@ mod mamba;
 mod moe;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub use forward::{OlalaLayerOutput, OlalaReference};
+#[cfg(all(test, gpu_metal))]
+pub(crate) use forward::MixerHook;
+pub use forward::{OlalaCache, OlalaLayerOutput, OlalaReference};

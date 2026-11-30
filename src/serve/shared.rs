@@ -22,11 +22,20 @@ type Slot = Weak<dyn Any + Send + Sync>;
 type SlotKey = (&'static str, PathBuf, String);
 
 /// Registre clonable (un `Arc` interne) : un par process serve.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct SharedWeights {
     slots: Arc<Mutex<HashMap<SlotKey, Slot>>>,
     /// Évictions demandées au moteur principal par une voie audio refusée.
     pub(super) evictions: Arc<Evictions>,
+    /// Garde unique du process : moteurs, décodeurs et voies audio voient les
+    /// mêmes réservations (K/V d'un prefill compris).
+    pub(super) memory_guard: saragossa::MemoryGuard,
+}
+
+impl Default for SharedWeights {
+    fn default() -> Self {
+        Self::with_guard(saragossa::MemoryGuard::serve())
+    }
 }
 
 /// Attente maximale d'une voie audio refusée par la garde mémoire : le moteur
@@ -57,7 +66,7 @@ impl Evictions {
 
     /// Demande une éviction et attend qu'elle soit servie, au plus `timeout`.
     /// `false` sans serveur, depuis le serveur lui-même ou au timeout.
-    fn request_and_wait(&self, timeout: Duration) -> bool {
+    pub(super) fn request_and_wait(&self, timeout: Duration) -> bool {
         let mut state = self.lock();
         if state
             .0
@@ -90,6 +99,14 @@ impl Evictions {
 }
 
 impl SharedWeights {
+    pub(super) fn with_guard(memory_guard: saragossa::MemoryGuard) -> Self {
+        Self {
+            slots: Arc::default(),
+            evictions: Arc::default(),
+            memory_guard,
+        }
+    }
+
     /// Renvoie les poids `kind` de `path`, chargés par `load` s'ils ne sont plus
     /// tenus par aucun moteur. `load` s'exécute sous le verrou du registre :
     /// l'admission mémoire qu'il fait avant de charger ne peut pas croiser
@@ -115,7 +132,7 @@ impl SharedWeights {
         // Poids audio (STT, TTS, diarisation) admis avant chargement :
         // un refus rend un 503 explicite au lieu de faire swapper le serveur.
         let admit = || {
-            saragossa::MemoryGuard::serve()
+            self.memory_guard
                 .check_allocation(saragossa::memory_guard::estimate_safetensor_tree_bytes(
                     path,
                 ))
@@ -126,7 +143,9 @@ impl SharedWeights {
 
     /// Admission puis chargement ; refusée, une voie audio demande l'éviction
     /// d'un LLM inactif au moteur principal et retente une fois, hors du
-    /// verrou du registre. ponytail: un LLM tenu par un autre moteur
+    /// verrou du registre. Le moteur principal ne sert la demande qu'entre
+    /// deux jobs : occupé par une génération, il la laisse expirer et la voie
+    /// rend son refus (503) après [`EVICTION_WAIT`], 2 s. ponytail: un LLM tenu par un autre moteur
     /// (`--engines N`) n'est pas libéré par cette seule éviction.
     fn get_or_load_admitted<T: Send + Sync + 'static>(
         &self,
@@ -190,12 +209,11 @@ impl SharedWeights {
     }
 }
 
-/// Ce que les moteurs d'un process ont en commun : poids, sessions STT et
-/// garde mémoire (une seule réservation pour tous les moteurs).
-#[derive(Clone)]
+/// Ce que les moteurs d'un process ont en commun : poids et garde mémoire
+/// (une seule réservation pour tous les moteurs, dans `weights`), sessions STT.
+#[derive(Clone, Default)]
 pub(super) struct EngineShared {
     pub(super) weights: SharedWeights,
-    pub(super) memory_guard: saragossa::MemoryGuard,
     #[cfg(feature = "stt")]
     pub(super) stt_sessions: Arc<Mutex<super::stt::SttSessions>>,
     pub(super) stt_order: Arc<SttOrder>,
@@ -218,19 +236,6 @@ impl LaneBusy {
 impl Drop for LaneBusy {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-impl Default for EngineShared {
-    fn default() -> Self {
-        Self {
-            weights: SharedWeights::default(),
-            memory_guard: saragossa::MemoryGuard::serve(),
-            #[cfg(feature = "stt")]
-            stt_sessions: Arc::default(),
-            stt_order: Arc::default(),
-            lanes_busy: Arc::default(),
-        }
     }
 }
 
@@ -410,6 +415,61 @@ mod tests {
         });
         assert_eq!((loaded.ok().as_deref(), loads), (Some(&7), 1));
         server.join().expect("invariant: serveur fini");
+    }
+
+    /// Une réservation tenue sur la garde partagée (K/V d'un prefill) refuse
+    /// l'admission d'une voie audio ; relâchée, la même admission passe.
+    #[test]
+    fn lane_admission_sees_reservations_of_the_shared_guard() -> ServeResult<()> {
+        let limits = saragossa::memory_guard::MemoryLimits {
+            static_cap: Some(100),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        };
+        let guard = saragossa::MemoryGuard::from_limits(true, limits, Arc::new(|| Some(0)));
+        let shared = SharedWeights::with_guard(guard.clone());
+        let dir = tempfile::tempdir().map_err(|error| ServeError::args(error.to_string()))?;
+        std::fs::write(dir.path().join("w.safetensors"), [0_u8; 20])
+            .map_err(|error| ServeError::args(error.to_string()))?;
+
+        let prefill = guard
+            .reserve_allocation(90)
+            .map_err(|error| ServeError::memory(error.to_string()))?;
+        let refused = shared.get_or_load("tts", dir.path(), || Ok(1_u32));
+        assert!(matches!(refused, Err(ServeError::Memory(_))));
+        drop(prefill);
+        let admitted = shared.get_or_load("tts", dir.path(), || Ok(2_u32))?;
+        assert_eq!(*admitted, 2);
+        Ok(())
+    }
+
+    /// Moteur principal occupé (il ne sert pas les évictions pendant un
+    /// job) : la voie refusée rend son 503 après `EVICTION_WAIT`, sans
+    /// charger.
+    #[test]
+    fn refused_lane_load_gives_up_after_eviction_wait_when_main_is_busy() {
+        let shared = SharedWeights::default();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let busy = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                shared.evictions.serve_from_current_thread();
+                ready_tx.send(()).expect("invariant: test vivant");
+                // Génération en cours : aucune demande servie jusqu'à la fin.
+                let _ = done_rx.recv();
+            })
+        };
+        ready_rx.recv().expect("invariant: moteur prêt");
+        let started = std::time::Instant::now();
+        let refused = || Err(ServeError::memory("garde"));
+        let loaded = shared.get_or_load_admitted("tts", Path::new("/t"), refused, || Ok(1_u32));
+        assert!(matches!(loaded, Err(ServeError::Memory(_))));
+        assert!(started.elapsed() >= EVICTION_WAIT);
+        assert!(shared.evictions.pending().is_some(), "demande non servie");
+        drop(done_tx);
+        busy.join().expect("invariant: moteur fini");
     }
 
     #[test]

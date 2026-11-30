@@ -55,8 +55,10 @@ pub(crate) mod flags;
 mod generation;
 mod lightbatch;
 mod loading;
+mod logprobs;
 mod lookup;
 mod suffix;
+pub use logprobs::{token_logprob, TokenLogprob};
 pub(crate) use suffix::SuffixParams;
 mod mtp;
 mod mtp_adaptive;
@@ -2166,19 +2168,44 @@ impl CausalDecoder {
         &self,
         sequences: &[(&[usize], &[usize])],
     ) -> Result<Vec<Tensor>> {
+        self.decision_rows(sequences, true)
+    }
+
+    /// Hidden normalisés de toutes les positions, masque causal habituel
+    /// (Clef : tête jointe sur les sorties du backbone), 16 384 tokens au plus.
+    ///
+    /// # Errors
+    /// Comme [`Self::decision_hidden`].
+    #[cfg(feature = "decision")]
+    pub fn decision_hidden_causal(&self, tokens: &[usize]) -> Result<Tensor> {
+        let rows: Vec<usize> = (0..tokens.len()).collect();
+        self.decision_rows(&[(tokens, &rows)], false)?
+            .pop()
+            .ok_or_else(|| InferError::Config("décision sans séquence".into()))
+    }
+
+    #[cfg(feature = "decision")]
+    fn decision_rows(
+        &self,
+        sequences: &[(&[usize], &[usize])],
+        noncausal: bool,
+    ) -> Result<Vec<Tensor>> {
         let hidden_dim = self.final_norm.len();
+        // Le chemin non causal est validé jusqu'à 2048 tokens ; le causal
+        // jusqu'au `max_length` par défaut de Clef.
+        let limit = if noncausal { 2048 } else { 16_384 };
         if sequences.is_empty()
             || !self.config.is_qwen
             || !self.config.attn_output_gate
             || sequences.iter().any(|(tokens, rows)| {
                 tokens.is_empty()
-                    || tokens.len() > 2048
+                    || tokens.len() > limit
                     || rows.iter().any(|&row| row >= tokens.len())
             })
         {
-            return Err(InferError::Config(
-                "décision Qwen3.5 : 1 à 2048 tokens requis".into(),
-            ));
+            return Err(InferError::Config(format!(
+                "décision Qwen3.5 : 1 à {limit} tokens requis"
+            )));
         }
         // Seules les lignes lues par le readout passent par la norme finale.
         let normed = |data: &[f32], first: usize, rows: &[usize]| -> Result<Tensor> {
@@ -2193,7 +2220,7 @@ impl CausalDecoder {
             let picked = Tensor::from_vec(vec![rows.len(), hidden_dim], picked)?;
             rms_norm(&picked, &self.final_norm, self.config.rms_eps)
         };
-        crate::runtime_flags::with_decision_noncausal(|| {
+        let run = || {
             #[cfg(gpu_metal)]
             if self.resident_metal().is_some() {
                 let tokens: Vec<usize> = sequences
@@ -2250,7 +2277,12 @@ impl CausalDecoder {
                     normed(hidden.data(), 0, rows)
                 })
                 .collect()
-        })
+        };
+        if noncausal {
+            crate::runtime_flags::with_decision_noncausal(run)
+        } else {
+            run()
+        }
     }
 
     /// Pré-remplit le cache depuis des embeddings déjà préparés.
