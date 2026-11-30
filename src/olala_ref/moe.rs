@@ -24,6 +24,8 @@ pub(super) struct MoeWeights {
 pub(super) struct MoeOutput {
     pub(super) output: Tensor,
     pub(super) min_margin: f32,
+    /// Experts choisis par token, indices croissants.
+    pub(super) routes: Vec<Vec<usize>>,
 }
 
 fn relu2(t: Tensor) -> Result<Tensor> {
@@ -50,6 +52,7 @@ pub(super) fn moe(
     let width = latent.as_matrix()?.1;
     let mut by_expert: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
     let mut min_margin = f32::INFINITY;
+    let mut routes = Vec::with_capacity(tokens);
     for (t, row) in logits.data().chunks_exact(experts).enumerate() {
         let scores: Vec<f32> = row.iter().map(|v| sigmoid(*v)).collect();
         let mut order: Vec<(usize, f32)> = scores
@@ -63,6 +66,9 @@ pub(super) fn moe(
             min_margin = min_margin.min(kth.1 - next.1);
         }
         let chosen = &order[..w.top_k];
+        let mut route: Vec<usize> = chosen.iter().map(|(e, _)| *e).collect();
+        route.sort_unstable();
+        routes.push(route);
         let sum: f32 = chosen.iter().map(|(e, _)| scores[*e]).sum::<f32>() + 1e-20;
         for &(e, _) in chosen {
             by_expert
@@ -95,5 +101,6 @@ pub(super) fn moe(
     Ok(MoeOutput {
         output: shared.add(&routed)?,
         min_margin,
+        routes,
     })
 }
