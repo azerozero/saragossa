@@ -637,13 +637,13 @@ struct Layout {
     lambda: usize,
     gate: usize,
     rows: usize,
-    /// Largeur d'une ligne de la projection : `rows`, complétée au multiple de
-    /// 64 en mode rapide (GEMM NAX).
+    /// Largeur d'une ligne de la projection (`rows` ; plus de complément
+    /// depuis le retrait du GEMM NAX).
     stride: usize,
 }
 
 impl Layout {
-    fn new(c: &OlalaConfig, fast: OlalaFast) -> Result<Self> {
+    fn new(c: &OlalaConfig) -> Result<Self> {
         let (heads, kv, rank, d) = (c.heads, c.noise_heads(), c.tpa_rank, c.head_dim);
         if kv == 0 || heads % kv != 0 || heads / kv < 2 || d == 0 || d > 256 || rank == 0 {
             return Err(InferError::Config(format!(
@@ -679,11 +679,7 @@ impl Layout {
             lambda,
             gate,
             rows,
-            stride: if fast.weights {
-                rows.next_multiple_of(64)
-            } else {
-                rows
-            },
+            stride: rows,
         })
     }
 
@@ -792,7 +788,7 @@ fn dense(
 
 /// Poids `[rows, cols]` d'un matmul, lignes complétées de zéros jusqu'à
 /// `stride` : bf16 en mode rapide si chaque valeur l'est exactement (lecture
-/// sans perte, GEMM NAX en prefill, qmv bf16 en decode), f32 sinon.
+/// sans perte, qmv bf16 de [`linear`]), f32 sinon.
 fn weights(
     executor: &MetalExecutor,
     rows: usize,
@@ -827,6 +823,35 @@ fn weights(
         }),
         None => dense(executor, stride, cols, data),
     }
+}
+
+/// Matmul `out = x·Wᵀ` de `rows` lignes. Poids bf16 : qmv bf16 (blocs de 256,
+/// en lignes de 16 au prefill), même arithmétique par ligne que le decode et
+/// mêmes bits que le qmv f32 exact, jamais le GEMM NAX hi + lo (activation
+/// tronquée à ~16 bits). Poids f32 : chemin résident habituel.
+fn linear(
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    x: &Buffer,
+    rows: usize,
+    in_dim: usize,
+    weight: &MetalLinearWeightBuffers,
+    out: &Buffer,
+) -> Result<()> {
+    match weight {
+        MetalLinearWeightBuffers::DenseBf16 {
+            rhs,
+            out_dim,
+            in_dim: weight_in,
+        } if *weight_in == in_dim => {
+            executor.encode_dense_qmv_rhs_bf16(encoder, x, rhs, out, rows, *out_dim, in_dim)?;
+        }
+        _ => {
+            executor.encode_matmul_weight_buffers(encoder, x, rows, in_dim, weight, out, true)?;
+        }
+    }
+    post_dispatch_barrier(encoder);
+    Ok(())
 }
 
 /// Lie `buffers` aux indices 0, 1, 2… de `encoder`.
@@ -877,7 +902,7 @@ impl OlalaAttnMetal {
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
-        let layout = Layout::new(c, fast)?;
+        let layout = Layout::new(c)?;
         let ring = c.window + rows;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
@@ -1121,16 +1146,15 @@ impl OlalaAttnMetal {
         let log_pos: Vec<f32> = (pos..pos + rows)
             .map(|p| ((p + 1).min(window) as f32).ln())
             .collect();
-        executor.encode_matmul_weight_buffers(
+        linear(
+            executor,
             encoder,
             x_buf,
             rows,
             lay.hidden,
             &state.proj,
             &scratch.proj,
-            true,
         )?;
-        post_dispatch_barrier(encoder);
         encoder.set_compute_pipeline_state(&kernels.q_prep);
         bind(
             encoder,
@@ -1295,16 +1319,15 @@ impl OlalaAttnMetal {
             &[rows as u32, lay.stride as u32, (lay.heads * lay.d) as u32],
         );
         dispatch(encoder, ((rows * lay.gated()).div_ceil(256), 1), 256);
-        executor.encode_matmul_weight_buffers(
+        linear(
+            executor,
             encoder,
             &scratch.gated,
             rows,
             lay.gated(),
             &state.mixer_proj,
             y,
-            true,
         )?;
-        post_dispatch_barrier(encoder);
         state.pos += rows;
         Ok(())
     }

@@ -20,7 +20,7 @@
 
 use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
 
-use super::{bind, dispatch, f32_buffer, pipelines, set_value, weights, OlalaFast};
+use super::{bind, dispatch, f32_buffer, linear, pipelines, set_value, weights, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -556,13 +556,13 @@ struct Layout {
     /// Début de `in_proj_dyn` dans la projection.
     dyn_off: usize,
     rows: usize,
-    /// Largeur d'une ligne de la projection : `rows`, complétée au multiple de
-    /// 64 en mode rapide (GEMM NAX).
+    /// Largeur d'une ligne de la projection (`rows` ; plus de complément
+    /// depuis le retrait du GEMM NAX).
     stride: usize,
 }
 
 impl Layout {
-    fn new(c: &OlalaConfig, fast: OlalaFast) -> Result<Self> {
+    fn new(c: &OlalaConfig) -> Result<Self> {
         let (heads, p, n, rank, angles) = (
             c.mamba_heads(),
             c.mamba_headdim,
@@ -598,11 +598,7 @@ impl Layout {
             angles,
             dyn_off,
             rows,
-            stride: if fast.weights {
-                rows.next_multiple_of(64)
-            } else {
-                rows
-            },
+            stride: rows,
         })
     }
 
@@ -691,7 +687,7 @@ impl OlalaMambaMetal {
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
-        let layout = Layout::new(c, fast)?;
+        let layout = Layout::new(c)?;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let state_name = if fast.reductions {
@@ -961,16 +957,15 @@ impl OlalaMambaMetal {
         } else {
             (scratch.k.clone(), scratch.x.clone())
         };
-        executor.encode_matmul_weight_buffers(
+        linear(
+            executor,
             encoder,
             x_buf,
             rows,
             lay.hidden,
             &state.proj,
             &scratch.proj,
-            true,
         )?;
-        post_dispatch_barrier(encoder);
         encoder.set_compute_pipeline_state(&kernels.bc_norm);
         bind(
             encoder,
@@ -1101,16 +1096,15 @@ impl OlalaMambaMetal {
             )?;
             post_dispatch_barrier(encoder);
         }
-        executor.encode_matmul_weight_buffers(
+        linear(
+            executor,
             encoder,
             &scratch.inner,
             rows,
             lay.inner(),
             &state.mixer_proj,
             y,
-            true,
         )?;
-        post_dispatch_barrier(encoder);
         state.pos += rows;
         Ok(())
     }
