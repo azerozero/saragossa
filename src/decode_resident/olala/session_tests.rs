@@ -968,6 +968,49 @@ fn olala_session_segment_profile_real() {
     }
 }
 
+/// Empreinte des bits des logits et états de chaque configuration (exacte,
+/// défaut, poids bf16, tous les leviers) sur un scénario réel, morceaux de
+/// 256 puis token par token : comparée avant et après un refactor, elle
+/// doit rester identique au bit.
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; empreinte"]
+fn olala_session_bits_digest_real() {
+    use std::hash::{Hash, Hasher};
+    let reference = real_reference();
+    let text: Vec<usize> = real_text().into_iter().cycle().take(700).collect();
+    let mut calls = vec![text[..600].to_vec()];
+    calls.extend(text[600..608].iter().map(|&t| vec![t]));
+    for (name, fast) in [
+        ("exact", OlalaFast::EXACT),
+        ("défaut", OlalaFast::DEFAULT),
+        (
+            "poids",
+            OlalaFast {
+                weights: true,
+                ..OlalaFast::EXACT
+            },
+        ),
+        ("tous", OlalaFast::ALL),
+    ] {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            256,
+            fast,
+        )
+        .expect("invariant: session Olala");
+        for chunk in [256, 1] {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            play_bits(&mut gpu, &calls, chunk).hash(&mut hasher);
+            eprintln!(
+                "empreinte {name}, morceaux {chunk} : {:016x}",
+                hasher.finish()
+            );
+        }
+    }
+}
+
 /// Mesure sans seuil : prefill puis decode greedy après un contexte de 512
 /// puis 4096 tokens (`SARAGOSSA_OLALA_PREFILL_CHUNK` : 1 rejoue le prefill
 /// token par token).
