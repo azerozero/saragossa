@@ -35,8 +35,13 @@ pub(crate) struct OlalaFast {
     /// Attention à softcap en softmax en ligne.
     pub(crate) attention: bool,
     /// Sommes en arbre ou par simdgroup : géodésiques, routeur, experts,
-    /// sortie MIMO ; préparation Mamba en deux dispatchs.
+    /// sortie MIMO ; experts regroupés par expert au prefill.
     pub(crate) reductions: bool,
+    /// Réorganisations identiques au bit aux kernels exacts : logits du
+    /// routeur répartis sur plusieurs threadgroups (somme séquentielle) et
+    /// top-k par `simd_max`, sortie des experts en un thread par `(t, j, c)`,
+    /// préparation Mamba en deux dispatchs.
+    pub(crate) reorg: bool,
 }
 
 impl OlalaFast {
@@ -45,15 +50,23 @@ impl OlalaFast {
         weights: true,
         attention: true,
         reductions: true,
+        reorg: true,
     };
     /// Leviers par défaut : ceux qui tiennent les tolérances pré-enregistrées
-    /// (`session_tests.rs`).
-    pub(crate) const DEFAULT: Self = Self::ALL;
+    /// (`session_tests.rs`) : poids bf16 (v2) et réorganisations (identité au
+    /// bit) ; attention et réductions échouent v2 et restent hors défaut.
+    pub(crate) const DEFAULT: Self = Self {
+        weights: true,
+        attention: false,
+        reductions: false,
+        reorg: true,
+    };
     /// Kernels exacts, oracle.
     pub(crate) const EXACT: Self = Self {
         weights: false,
         attention: false,
         reductions: false,
+        reorg: false,
     };
 }
 
@@ -313,10 +326,14 @@ kernel void olala_diff_gate(
 // Attention à softcap rapide (softmax en ligne), mode rapide : un threadgroup
 // de `heads / kv` simdgroups par (tête KV `tg.x`, ligne `t0 + tg.y`, tranche
 // `tg.z` des positions visibles). Chaque simdgroup porte une tête q du groupe
-// (K/V lus une fois par groupe), la lane `l` les canaux `l + 32·i` ; le
-// produit q·k se réduit par `simd_sum`. Une seule tranche écrit la sortie
-// normalisée ; plusieurs (decode) écrivent `(m, l, acc)` dans `partial`,
-// fusionnés par `olala_attention_merge`.
+// (K/V relus depuis le cache par les autres têtes) et parcourt les positions
+// par blocs de 32 : la lane `l` fait le produit q·k entier de la position
+// `bloc + l` (q en mémoire de threadgroup), softcap, `exp` et maximum une
+// fois par position, puis chaque lane accumule ses canaux `l + 32·i` de
+// `Σ p·v` (poids diffusés par `simd_shuffle`). Une seule tranche écrit la
+// sortie normalisée ; plusieurs (decode) écrivent `(m, l, acc)` dans
+// `partial`, fusionnés par `olala_attention_merge`. `d % 4 == 0`,
+// `(heads / kv)·d ≤ 4096`.
 kernel void olala_attention_fast(
     device const float* q [[buffer(0)]],
     device const bfloat* keys [[buffer(1)]],
@@ -344,33 +361,49 @@ kernel void olala_attention_fast(
     const uint begin = first + min(count, tg.z * chunk);
     const uint end = first + min(count, (tg.z + 1u) * chunk);
     const uint head = tg.x * (heads / kv) + sg;
-    float qv[8];
-    float acc[8];
+    threadgroup float qs_all[4096];
+    threadgroup float* qs = qs_all + sg * d;
     device const float* qh = q + (ulong(t) * heads + head) * d;
+    for (uint c = lane; c < d; c += 32u) {
+        qs[c] = qh[c];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = scale_cap.x / scale_cap.y;
+    float acc[8];
     for (uint i = 0u; i < per; ++i) {
-        const uint c = lane + 32u * i;
-        qv[i] = c < d ? qh[c] : 0.0f;
         acc[i] = 0.0f;
     }
-    const float scale = scale_cap.x / scale_cap.y;
     float m = -INFINITY;
     float l = 0.0f;
-    for (uint pos = begin; pos < end; ++pos) {
-        const ulong row = (ulong(pos % ring.z) * kv + tg.x) * d + lane;
-        float dot = 0.0f;
-        for (uint i = 0u; i < per; ++i) {
-            if (lane + 32u * i < d) {
-                dot += qv[i] * float(keys[row + 32u * i]);
+    for (uint base = begin; base < end; base += 32u) {
+        const uint pos = base + lane;
+        float sc = -INFINITY;
+        if (pos < end) {
+            device const bfloat4* k4 =
+                (device const bfloat4*)(keys + (ulong(pos % ring.z) * kv + tg.x) * d);
+            threadgroup const float4* q4 = (threadgroup const float4*)qs;
+            float4 dot4 = 0.0f;
+            for (uint c = 0u; c < d / 4u; ++c) {
+                dot4 += q4[c] * float4(k4[c]);
             }
+            sc = tanh((dot4.x + dot4.y + dot4.z + dot4.w) * scale) * scale_cap.y;
         }
-        const float s = tanh(simd_sum(dot) * scale) * scale_cap.y;
-        const float m_new = max(m, s);
+        const float m_new = max(m, simd_max(sc));
         const float corr = exp(m - m_new);
-        const float e = exp(s - m_new);
-        l = l * corr + e;
+        const float e = pos < end ? exp(sc - m_new) : 0.0f;
+        l = l * corr + simd_sum(e);
         for (uint i = 0u; i < per; ++i) {
-            if (lane + 32u * i < d) {
-                acc[i] = acc[i] * corr + e * float(values[row + 32u * i]);
+            acc[i] *= corr;
+        }
+        const uint n = min(32u, end - base);
+        for (uint j = 0u; j < n; ++j) {
+            const float pj = simd_shuffle(e, ushort(j));
+            device const bfloat* v =
+                values + (ulong((base + j) % ring.z) * kv + tg.x) * d + lane;
+            for (uint i = 0u; i < per; ++i) {
+                if (lane + 32u * i < d) {
+                    acc[i] += pj * float(v[32u * i]);
+                }
             }
         }
         m = m_new;
@@ -799,7 +832,10 @@ impl OlalaAttnMetal {
             gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
             softcap: c.softcap,
-            fast_attention: fast.attention && layout.group() <= 32,
+            fast_attention: fast.attention
+                && layout.d % 4 == 0
+                && layout.group() <= 32
+                && layout.group() * layout.d <= 4096,
             layers,
             scratch,
         })

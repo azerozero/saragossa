@@ -119,6 +119,24 @@
 //! suite : chaque levier seul est jugé aux seuils v2 inchangés, mêmes
 //! scénarios ; seuls les leviers qui passent forment [`OlalaFast::DEFAULT`],
 //! les autres restent disponibles mais hors défaut.
+//!
+//! Verdict v2 par levier (30 nov. 2026, sept scénarios, morceaux et token par
+//! token) : poids bf16 **tenu** (prefill de 300 : KL max 2,8e-4, moyenne
+//! 2,7e-5) ; attention (moyenne 1,006e-4) et réductions (1,027e-4) **non
+//! tenus**, au seul prefill de 300 ; tous les autres scénarios passent.
+//! Défaut : poids bf16, attention et réductions hors défaut.
+//!
+//! Réorganisations (`reorg`), tolérance pré-enregistrée le 30 nov. 2026 avant
+//! toute comparaison : identité au bit, aucun écart toléré. Logits du routeur
+//! en somme séquentielle répartis sur plusieurs threadgroups puis sélection
+//! top-k par `simd_max`/`simd_min` (mêmes choix, mêmes égalités au plus petit
+//! indice, mêmes sommes et divisions que le thread 0), sortie des experts
+//! d'abord par `(t, j, c)` en somme séquentielle puis somme pondérée dans
+//! l'ordre des rangs, préparation Mamba en deux dispatchs (mêmes opérations
+//! par élément). Contre la même configuration sans réorganisation (exacte,
+//! et poids bf16) : logits de chaque appel et états identiques au bit, en
+//! morceaux et token par token ; synthétique longueurs 1, 15, 17, 300, réel
+//! 1, 17, 300 et 1000 puis 4 tokens.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -692,6 +710,7 @@ fn olala_session_fast_matches_exact_real() {
         weights,
         attention,
         reductions,
+        reorg: false,
     };
     fast_vs_exact(
         &reference,
@@ -706,6 +725,72 @@ fn olala_session_fast_matches_exact_real() {
             ("défaut", OlalaFast::DEFAULT),
         ],
     );
+}
+
+/// Réorganisations (`reorg`) contre la même configuration sans elles, au bit :
+/// logits de chaque appel et états, chaque scénario en morceaux de `chunk`
+/// puis token par token.
+fn reorg_bits(reference: &OlalaReference, scenarios: &[Vec<Vec<usize>>], chunk: usize) {
+    let guard = MemoryGuard::disabled();
+    let mut failures = Vec::new();
+    for base in [
+        OlalaFast::EXACT,
+        OlalaFast {
+            weights: true,
+            ..OlalaFast::EXACT
+        },
+    ] {
+        let open = |fast| {
+            OlalaSession::with_chunk(reference, OlalaStateMode::Upstream, &guard, chunk, fast)
+                .expect("invariant: session Olala")
+        };
+        let mut want_gpu = open(base);
+        let mut got_gpu = open(OlalaFast {
+            reorg: true,
+            ..base
+        });
+        for (index, calls) in scenarios.iter().enumerate() {
+            for c in [chunk, 1] {
+                let want = play_bits(&mut want_gpu, calls, c);
+                let got = play_bits(&mut got_gpu, calls, c);
+                let diffs = bit_diffs(
+                    &format!("poids {}, scénario {index}, morceaux {c}", base.weights),
+                    &got,
+                    &want,
+                );
+                eprintln!(
+                    "réorganisations, poids {}, scénario {index}, morceaux {c} : {} écarts",
+                    base.weights,
+                    diffs.len()
+                );
+                failures.extend(diffs);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+#[ignore = "GPU Metal, poids synthétiques"]
+fn olala_session_reorg_matches_bits_synthetic() {
+    let (reference, _) = mini();
+    let c = reference.checkpoint().config.clone();
+    let ids: Vec<usize> = (0..310).map(|i| (i * 37 + 11) % c.vocab).collect();
+    reorg_bits(
+        &reference,
+        &length_scenarios(&ids, &[1, 15, 17, 300], 3),
+        16,
+    );
+}
+
+#[test]
+#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_reorg_matches_bits_real() {
+    let reference = real_reference();
+    let text: Vec<usize> = real_text().into_iter().cycle().take(1400).collect();
+    let mut scenarios = length_scenarios(&text, &[1, 17, 300], 4);
+    scenarios.extend(length_scenarios(&text[300..], &[1000], 4));
+    reorg_bits(&reference, &scenarios, 256);
 }
 
 /// Mesure sans seuil : écart de chaque levier rapide seul aux kernels exacts

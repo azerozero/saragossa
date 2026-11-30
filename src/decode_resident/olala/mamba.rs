@@ -400,6 +400,94 @@ template [[host_name("olala_m_state_fast")]] kernel void olala_m_state<true>(
     device const float*, device const float*, device const float*, device float*,
     device float*, constant uint4&, constant uint4&, uint, uint2);
 
+// Mode rapide, `N % 32 == 0` et `N ≤ 256` : un simdgroup par ligne `(h, pi)`
+// (`tg.x·8 + sg`), chaque lane porte les éléments `l + 32·i` de l'état. Mise
+// à jour élément par élément identique à `olala_m_state` ; `s·q_r` réduit
+// par `simd_sum`, sans barrière de threadgroup.
+kernel void olala_m_state_simd(
+    device const float* proj [[buffer(0)]],
+    device const float* coef [[buffer(1)]],
+    device const float* q [[buffer(2)]],
+    device const float* k [[buffer(3)]],
+    device const float* x [[buffer(4)]],
+    device const float* k_prev [[buffer(5)]],
+    device const float* x_prev [[buffer(6)]],
+    device const float* mimo_x [[buffer(7)]],
+    device const float* mimo_z [[buffer(8)]],
+    device const float* mimo_out [[buffer(9)]],
+    device const float* d_skip [[buffer(10)]],
+    device float* ssm [[buffer(11)]],
+    device float* y [[buffer(12)]],
+    constant uint4& dims [[buffer(13)]],
+    constant uint4& rows [[buffer(14)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    #pragma METAL fp contract(off)
+    const uint p = dims.x;
+    const uint n = dims.y;
+    const uint rank = dims.z;
+    const uint per = n / 32u;
+    const uint pi = tg.x * 8u + sg;
+    const uint h = tg.y;
+    if (pi >= p) {
+        return;
+    }
+    const uint heads = rows.z;
+    const ulong kn = ulong(heads) * rank * n;
+    const ulong xn = ulong(heads) * p;
+    device float* state = ssm + (h * p + pi) * n + lane;
+    float s[8];
+    for (uint i = 0u; i < per; ++i) {
+        s[i] = state[32u * i];
+    }
+    for (uint t = 0u; t < rows.x; ++t) {
+        device const float* co = coef + ulong(t) * 3u * heads;
+        device const float* kt = k + ulong(t) * kn;
+        device const float* xt = x + ulong(t) * xn;
+        device const float* qt = q + ulong(t) * kn;
+        for (uint i = 0u; i < per; ++i) {
+            s[i] = s[i] * co[h * 3u];
+        }
+        if (t > 0u || dims.w != 0u) {
+            device const float* kp = t > 0u ? kt - kn : k_prev;
+            device const float* xp = t > 0u ? xt - xn : x_prev;
+            for (uint r = 0u; r < rank; ++r) {
+                const float vs = xp[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * co[h * 3u + 1u];
+                for (uint i = 0u; i < per; ++i) {
+                    s[i] = s[i] + vs * kp[(h * rank + r) * n + lane + 32u * i];
+                }
+            }
+        }
+        for (uint r = 0u; r < rank; ++r) {
+            const float vs = xt[h * p + pi] * mimo_x[(h * rank + r) * p + pi] * co[h * 3u + 2u];
+            for (uint i = 0u; i < per; ++i) {
+                s[i] = s[i] + vs * kt[(h * rank + r) * n + lane + 32u * i];
+            }
+        }
+        const float z = proj[ulong(t) * rows.y + h * (2u * p + 3u) + pi];
+        float acc = 0.0f;
+        for (uint r = 0u; r < rank; ++r) {
+            float part = 0.0f;
+            for (uint i = 0u; i < per; ++i) {
+                part += s[i] * qt[(h * rank + r) * n + lane + 32u * i];
+            }
+            const float hq = simd_sum(part);
+            const uint base = (h * rank + r) * p + pi;
+            const float o = hq + d_skip[h] * (xt[h * p + pi] * mimo_x[base]);
+            const float g = z * mimo_z[base];
+            acc += mimo_out[base] * o * (g * (1.0f / (1.0f + exp(-g))));
+        }
+        if (lane == 0u) {
+            y[ulong(t) * xn + h * p + pi] = acc;
+        }
+    }
+    for (uint i = 0u; i < per; ++i) {
+        state[32u * i] = s[i];
+    }
+}
+
 // Arrondis du cache amont en fin d'appel (`round` de la référence) : dernier
 // `k`/`x` en bf16 au plus proche pair et, après un prefill (`dims.w`), angle
 // réduit `rem_euclid(2π)` ; `fmod` est exact.
@@ -435,6 +523,7 @@ struct Kernels {
     round: ComputePipelineState,
     angle: ComputePipelineState,
     head_rows: ComputePipelineState,
+    state_simd: ComputePipelineState,
 }
 
 /// Dimensions de la projection fusionnée `[in_proj ; in_proj_dyn]`.
@@ -566,9 +655,11 @@ pub(crate) struct OlalaMambaMetal {
     scratch: Scratch,
     /// Tokens au plus par passe.
     rows: usize,
-    /// Préparation par tête en deux dispatchs (lignes en parallèle) et
-    /// sortie MIMO réduite en arbre, au lieu des kernels exacts.
+    /// Sortie MIMO réduite par simdgroup au lieu du kernel exact.
     fast: bool,
+    /// Préparation par tête en deux dispatchs (lignes en parallèle),
+    /// identique au bit.
+    split: bool,
 }
 
 fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
@@ -605,6 +696,7 @@ impl OlalaMambaMetal {
                 "olala_m_round",
                 "olala_m_angle",
                 "olala_m_head_rows",
+                "olala_m_state_simd",
             ],
             false,
         )?
@@ -621,6 +713,7 @@ impl OlalaMambaMetal {
             round: next()?,
             angle: next()?,
             head_rows: next()?,
+            state_simd: next()?,
         };
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
@@ -698,6 +791,7 @@ impl OlalaMambaMetal {
             scratch,
             rows,
             fast: fast.reductions,
+            split: fast.reductions || fast.reorg,
         })
     }
 
@@ -845,6 +939,7 @@ impl OlalaMambaMetal {
             layers,
             eps,
             fast,
+            split,
             ..
         } = self;
         let state = layers
@@ -886,8 +981,8 @@ impl OlalaMambaMetal {
         );
         set_value(encoder, 5, eps);
         dispatch(encoder, (2 * lay.rank, rows), lay.n);
-        let fast = *fast;
-        if fast {
+        let (fast, split) = (*fast, *split);
+        if split {
             encoder.set_compute_pipeline_state(&kernels.angle);
             bind(
                 encoder,
@@ -911,7 +1006,7 @@ impl OlalaMambaMetal {
             );
             dispatch(encoder, (lay.heads, 1), lay.angles.max(1));
         }
-        encoder.set_compute_pipeline_state(if fast {
+        encoder.set_compute_pipeline_state(if split {
             &kernels.head_rows
         } else {
             &kernels.head
@@ -924,7 +1019,7 @@ impl OlalaMambaMetal {
                 &state.b_bias,
                 &state.c_bias,
                 &state.dt_bias,
-                if fast {
+                if split {
                     &scratch.angles_t
                 } else {
                     &state.angle
@@ -946,7 +1041,7 @@ impl OlalaMambaMetal {
                 lay.heads as u32,
             ],
         );
-        dispatch(encoder, (lay.heads, if fast { rows } else { 1 }), lay.n);
+        dispatch(encoder, (lay.heads, if split { rows } else { 1 }), lay.n);
         encoder.set_compute_pipeline_state(&kernels.state);
         bind(
             encoder,
@@ -972,7 +1067,12 @@ impl OlalaMambaMetal {
             14,
             &[rows as u32, lay.stride as u32, lay.heads as u32, 0],
         );
-        dispatch(encoder, (lay.p, lay.heads), lay.n);
+        if fast && lay.n % 32 == 0 && lay.n <= 256 {
+            encoder.set_compute_pipeline_state(&kernels.state_simd);
+            dispatch(encoder, (lay.p.div_ceil(8), lay.heads), 256);
+        } else {
+            dispatch(encoder, (lay.p, lay.heads), lay.n);
+        }
         if rows > 1 {
             let k_len = lay.heads * lay.rank * lay.n;
             let tail = |len: usize| ((rows - 1) * len * 4) as u64;
