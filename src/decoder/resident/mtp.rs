@@ -2759,9 +2759,7 @@ thread_local! {
 #[cfg(all(gpu_metal, feature = "devtools"))]
 impl TourTrace {
     fn enabled() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED
-            .get_or_init(|| crate::decoder::flags::env_flag("SARAGOSSA_RUST_MTP_TOUR_TRACE", false))
+        crate::runtime_flags::mtp_tour_trace_enabled()
     }
 
     fn start() -> Option<Self> {

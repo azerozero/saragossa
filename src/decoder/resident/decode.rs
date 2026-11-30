@@ -560,12 +560,11 @@ impl CausalDecoder {
                 let elapsed = started.elapsed().as_nanos();
                 // NOTE: sous la trace de tour MTP, temps GPU pur pour comparer au cycle D2.
                 #[cfg(feature = "devtools")]
-                let elapsed =
-                    if crate::decoder::flags::env_flag("SARAGOSSA_RUST_MTP_TOUR_TRACE", false) {
-                        u128::from(crate::metal_backend::command_buffer_gpu_ns(command_buffer))
-                    } else {
-                        elapsed
-                    };
+                let elapsed = if crate::runtime_flags::mtp_tour_trace_enabled() {
+                    u128::from(crate::metal_backend::command_buffer_gpu_ns(command_buffer))
+                } else {
+                    elapsed
+                };
                 timer.record_layer(is_full, elapsed);
                 command_buffer = arena.state.queue().new_command_buffer();
                 encoder = new_resident_compute_encoder(command_buffer);

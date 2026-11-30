@@ -95,6 +95,14 @@ pub(crate) fn decision_gemm_bf16_enabled() -> bool {
     decision_noncausal() && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_DECISION_GEMM_BF16", true))
 }
 
+/// Trace par tour du cycle MTP D2 (`SARAGOSSA_RUST_MTP_TOUR_TRACE`, devtools) ;
+/// gelée au premier appel pour rester hors du chemin chaud.
+#[cfg(all(gpu_metal, feature = "devtools"))]
+pub(crate) fn mtp_tour_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_TOUR_TRACE", false))
+}
+
 /// Nombre de threads du débruitage (`SARAGOSSA_DENOISE_THREADS`, défaut 1 :
 /// chemin trame par trame historique). Au-delà, encodeur et décodeurs tournent
 /// en parallèle par blocs de 2,56 s, les GRU restant séquentiels : sortie
