@@ -9,15 +9,19 @@
 //! sommes séquentielles, contraction FMA coupée, arrondis bf16 de `q`/`k`/`v`
 //! et de la sortie d'attention aux mêmes endroits.
 //!
-//! Les couches M (Mamba-3 MIMO) passent par [`mamba::OlalaMambaMetal`].
-//! Étape hybride : le MoE reste sur CPU
-//! ([`OlalaReference::forward_cached_with`]) ; la sortie du mélangeur est
-//! relue à chaque couche.
+//! Les couches M (Mamba-3 MIMO) passent par [`mamba::OlalaMambaMetal`], les
+//! géodésiques et le MoE par [`moe::OlalaMoeMetal`] ;
+//! [`block::OlalaBlocksMetal`] enchaîne mélangeur et fin de bloc sur GPU sans
+//! relecture intermédiaire.
 
+mod block;
 mod mamba;
+mod moe;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use block::OlalaBlocksMetal;
 #[cfg(test)]
 use mamba::OlalaMambaMetal;
 
@@ -499,10 +503,36 @@ impl OlalaAttnMetal {
     }
 
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
+        // ponytail: un buffer d'entrée par pas ; le bloc complet passe par
+        // `OlalaBlocksMetal` sans relecture.
+        let x_buf = f32_buffer(&self.executor, x);
+        let command_buffer = self.arena.queue().new_command_buffer().to_owned();
+        let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
+        let y = self.scratch.y.clone();
+        self.encode(encoder, layer, &x_buf, &y)?;
+        guard.end();
+        commit_and_wait(&command_buffer)?;
+        read_f32_buffer(&y, self.layout.hidden)
+    }
+
+    /// Encode le mélangeur de la couche V `layer` sur `x` `[hidden]` → `y`
+    /// `[hidden]` et avance la position d'un token.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si `layer` n'est pas une couche V, KV plein ou sur
+    /// encodage.
+    pub(super) fn encode(
+        &mut self,
+        encoder: &ComputeCommandEncoderRef,
+        layer: usize,
+        x_buf: &Buffer,
+        y: &Buffer,
+    ) -> Result<()> {
         let lay = self.layout;
         let Self {
             executor,
-            arena,
             kernels,
             scratch,
             layers,
@@ -512,17 +542,11 @@ impl OlalaAttnMetal {
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} non V")))?;
-        // ponytail: un buffer d'entrée par pas ; l'entrée restera sur GPU
-        // quand Mamba et le MoE y passeront (étapes 6-8).
-        let x_buf = f32_buffer(executor, x);
         let pos = state.pos;
         let log_pos = ((pos + 1).min(self.window) as f32).ln();
-        let command_buffer = arena.queue().new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
         executor.encode_matmul_weight_buffers(
             encoder,
-            &x_buf,
+            x_buf,
             1,
             lay.hidden,
             &state.proj,
@@ -601,12 +625,11 @@ impl OlalaAttnMetal {
             1,
             lay.gated(),
             &state.mixer_proj,
-            &scratch.y,
+            y,
             true,
         )?;
-        guard.end();
-        commit_and_wait(command_buffer)?;
+        post_dispatch_barrier(encoder);
         state.pos += 1;
-        read_f32_buffer(&scratch.y, lay.hidden)
+        Ok(())
     }
 }

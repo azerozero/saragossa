@@ -431,10 +431,35 @@ impl OlalaMambaMetal {
     }
 
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
+        // ponytail: un buffer d'entrée par pas, comme les couches V ; le bloc
+        // complet passe par `OlalaBlocksMetal` sans relecture.
+        let x_buf = f32_buffer(&self.executor, x);
+        let command_buffer = self.queue.new_command_buffer().to_owned();
+        let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
+        let y = self.scratch.y.clone();
+        self.encode(encoder, layer, &x_buf, &y)?;
+        guard.end();
+        commit_and_wait(&command_buffer)?;
+        read_f32_buffer(&y, self.layout.hidden)
+    }
+
+    /// Encode le mélangeur de la couche M `layer` sur `x` `[hidden]` → `y`
+    /// `[hidden]` et avance l'état d'un token.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si `layer` n'est pas une couche M ou sur encodage.
+    pub(super) fn encode(
+        &mut self,
+        encoder: &ComputeCommandEncoderRef,
+        layer: usize,
+        x_buf: &Buffer,
+        y: &Buffer,
+    ) -> Result<()> {
         let lay = self.layout;
         let Self {
             executor,
-            queue,
             kernels,
             scratch,
             layers,
@@ -445,16 +470,10 @@ impl OlalaMambaMetal {
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} non M")))?;
-        // ponytail: un buffer d'entrée par pas, comme les couches V ; l'entrée
-        // restera sur GPU avec la session résidente (étape 8).
-        let x_buf = f32_buffer(executor, x);
         let (cur, prev) = (state.pos % 2, (state.pos + 1) % 2);
-        let command_buffer = queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
         executor.encode_matmul_weight_buffers(
             encoder,
-            &x_buf,
+            x_buf,
             1,
             lay.hidden,
             &state.proj,
@@ -520,12 +539,11 @@ impl OlalaMambaMetal {
             1,
             lay.inner(),
             &state.mixer_proj,
-            &scratch.y,
+            y,
             true,
         )?;
-        guard.end();
-        commit_and_wait(command_buffer)?;
+        post_dispatch_barrier(encoder);
         state.pos += 1;
-        read_f32_buffer(&scratch.y, lay.hidden)
+        Ok(())
     }
 }

@@ -1,0 +1,201 @@
+//! Blocs Olala complets sur Metal : mélangeur (V ou M), géodésiques et MoE
+//! dans un même command buffer, sans relecture CPU entre mélangeur et MoE.
+//!
+//! [`OlalaBlocksMetal::forward`] enchaîne toutes les couches d'un token dans
+//! un command buffer ; embeddings et lm_head restent sur CPU jusqu'à la
+//! session résidente (étape 8).
+
+use metal::{Buffer, CommandQueue};
+
+use super::mamba::OlalaMambaMetal;
+use super::moe::OlalaMoeMetal;
+use super::{f32_buffer, OlalaAttnMetal};
+use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard};
+use crate::olala_ref::OlalaReference;
+use crate::{InferError, Result, Tensor};
+
+/// Sortie d'un bloc par token : résiduel `[T, hidden]`, experts choisis et
+/// marge du routeur par token.
+pub(crate) struct BlockOutput {
+    pub(crate) hidden: Tensor,
+    pub(crate) routes: Vec<Vec<usize>>,
+    pub(crate) margins: Vec<f32>,
+}
+
+/// Couches V, M et fins de bloc d'Olala sur Metal.
+pub(crate) struct OlalaBlocksMetal {
+    v: OlalaAttnMetal,
+    m: OlalaMambaMetal,
+    moe: OlalaMoeMetal,
+    queue: CommandQueue,
+    hidden: usize,
+    layers: usize,
+    /// Résiduels alternés entre couches, puis sortie du mélangeur.
+    io: [Buffer; 2],
+    y: Buffer,
+}
+
+impl OlalaBlocksMetal {
+    /// Charge toutes les couches de `reference`, KV de `capacity` tokens.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur de config, de lecture ou de compilation Metal.
+    pub(crate) fn new(reference: &OlalaReference, capacity: usize) -> Result<Self> {
+        let c = &reference.checkpoint().config;
+        let v = OlalaAttnMetal::new(reference, capacity)?;
+        let m = OlalaMambaMetal::new(reference)?;
+        let moe = OlalaMoeMetal::new(reference)?;
+        let queue = v.executor.device().new_command_queue();
+        let zeros = vec![0.0; c.hidden];
+        let io = [0, 1].map(|_| f32_buffer(&v.executor, &zeros));
+        let y = f32_buffer(&v.executor, &zeros);
+        Ok(Self {
+            v,
+            m,
+            moe,
+            queue,
+            hidden: c.hidden,
+            layers: c.layer_kinds.len(),
+            io,
+            y,
+        })
+    }
+
+    fn rows<'a>(&self, x: &'a Tensor) -> Result<std::slice::ChunksExact<'a, f32>> {
+        let (_, width) = x.as_matrix()?;
+        if width != self.hidden {
+            return Err(InferError::Shape(format!("olala Metal : largeur {width}")));
+        }
+        Ok(x.data().chunks_exact(width))
+    }
+
+    /// Exécute `encode` dans un command buffer puis lit `out` et la route.
+    fn run(
+        &mut self,
+        out: &Buffer,
+        encode: impl FnOnce(&mut Self, &metal::ComputeCommandEncoderRef) -> Result<()>,
+    ) -> Result<(Vec<f32>, Vec<usize>, f32)> {
+        let command_buffer = self.queue.new_command_buffer().to_owned();
+        let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
+        encode(self, encoder)?;
+        guard.end();
+        commit_and_wait(&command_buffer)?;
+        let (route, margin) = self.moe.route()?;
+        Ok((read_f32_buffer(out, self.hidden)?, route, margin))
+    }
+
+    fn collect(
+        rows: usize,
+        width: usize,
+        parts: Vec<(Vec<f32>, Vec<usize>, f32)>,
+    ) -> Result<BlockOutput> {
+        let mut hidden = Vec::with_capacity(rows * width);
+        let mut routes = Vec::with_capacity(rows);
+        let mut margins = Vec::with_capacity(rows);
+        for (h, r, m) in parts {
+            hidden.extend(h);
+            routes.push(r);
+            margins.push(m);
+        }
+        Ok(BlockOutput {
+            hidden: Tensor::from_vec(vec![rows, width], hidden)?,
+            routes,
+            margins,
+        })
+    }
+
+    /// Bloc complet `layer` sur `x` `[T, hidden]`, un command buffer par token
+    /// (prefill joué token par token).
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    pub(crate) fn block(&mut self, layer: usize, x: &Tensor) -> Result<BlockOutput> {
+        let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
+        let out = self.io[1].clone();
+        let mut parts = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let x_buf = f32_buffer(&self.v.executor, row);
+            parts.push(self.run(&out, |s, encoder| {
+                let y = s.y.clone();
+                s.encode_mixer(encoder, layer, &x_buf, &y)?;
+                s.moe.encode(encoder, layer, &x_buf, &y, &out)
+            })?);
+        }
+        Self::collect(rows.len(), self.hidden, parts)
+    }
+
+    /// Fin de bloc seule (géodésiques et MoE) sur `x` et la sortie `y` du
+    /// mélangeur, `[T, hidden]` chacune ; l'état des mélangeurs est intact.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    pub(crate) fn finish(&mut self, layer: usize, x: &Tensor, y: &Tensor) -> Result<BlockOutput> {
+        if x.shape() != y.shape() {
+            return Err(InferError::Shape("olala Metal : formes divergentes".into()));
+        }
+        let pairs: Vec<(Vec<f32>, Vec<f32>)> = self
+            .rows(x)?
+            .zip(self.rows(y)?)
+            .map(|(a, b)| (a.to_vec(), b.to_vec()))
+            .collect();
+        let out = self.io[1].clone();
+        let mut parts = Vec::with_capacity(pairs.len());
+        for (xr, yr) in &pairs {
+            let x_buf = f32_buffer(&self.v.executor, xr);
+            let y_buf = f32_buffer(&self.v.executor, yr);
+            parts.push(self.run(&out, |s, encoder| {
+                s.moe.encode(encoder, layer, &x_buf, &y_buf, &out)
+            })?);
+        }
+        Self::collect(pairs.len(), self.hidden, parts)
+    }
+
+    /// Toutes les couches sur les embeddings `x` `[T, hidden]`, un command
+    /// buffer par token → résiduel final `[T, hidden]`.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur forme, KV plein ou échec Metal.
+    pub(crate) fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
+        let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
+        let out = self.io[self.layers % 2].clone();
+        let mut hidden = Vec::with_capacity(rows.len() * self.hidden);
+        for row in &rows {
+            let input = f32_buffer(&self.v.executor, row);
+            let (h, _, _) = self.run(&out, |s, encoder| {
+                let y = s.y.clone();
+                for layer in 0..s.layers {
+                    let src = if layer == 0 {
+                        input.clone()
+                    } else {
+                        s.io[layer % 2].clone()
+                    };
+                    let dst = s.io[(layer + 1) % 2].clone();
+                    s.encode_mixer(encoder, layer, &src, &y)?;
+                    s.moe.encode(encoder, layer, &src, &y, &dst)?;
+                }
+                Ok(())
+            })?;
+            hidden.extend(h);
+        }
+        Tensor::from_vec(vec![rows.len(), self.hidden], hidden)
+    }
+
+    fn encode_mixer(
+        &mut self,
+        encoder: &metal::ComputeCommandEncoderRef,
+        layer: usize,
+        x: &Buffer,
+        y: &Buffer,
+    ) -> Result<()> {
+        if self.v.is_attention(layer) {
+            self.v.encode(encoder, layer, x, y)
+        } else {
+            self.m.encode(encoder, layer, x, y)
+        }
+    }
+}

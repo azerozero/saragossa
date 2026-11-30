@@ -29,6 +29,8 @@ pub struct OlalaLayerOutput {
     pub hidden: Tensor,
     /// Écart minimal au seuil du top-k du routeur (score biaisé) sur les tokens.
     pub route_margin: f32,
+    /// Experts choisis par token (indices croissants).
+    pub routes: Vec<Vec<usize>>,
 }
 
 /// État d'une couche.
@@ -308,6 +310,7 @@ impl OlalaReference {
         Ok(OlalaLayerOutput {
             hidden,
             route_margin: out.min_margin,
+            routes: out.routes,
         })
     }
 
