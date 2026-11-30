@@ -140,7 +140,7 @@ impl OlalaSession {
             if crate::runtime_flags::olala_exact_kernels() {
                 OlalaFast::EXACT
             } else {
-                OlalaFast::ALL
+                OlalaFast::DEFAULT
             },
         )
     }

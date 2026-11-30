@@ -46,6 +46,9 @@ impl OlalaFast {
         attention: true,
         reductions: true,
     };
+    /// Leviers par défaut : ceux qui tiennent les tolérances pré-enregistrées
+    /// (`session_tests.rs`).
+    pub(crate) const DEFAULT: Self = Self::ALL;
     /// Kernels exacts, oracle.
     pub(crate) const EXACT: Self = Self {
         weights: false,

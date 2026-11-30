@@ -111,6 +111,14 @@
 //!   scénarios neufs, même texte décalé de 1000 tokens, prefill de 17, 300,
 //!   1000 et 4096 puis 16 tokens, morceaux de 256 et token par token ;
 //! - inchangés : références CPU et greedy 32 du fork, synthétique v1.
+//!
+//! Résultat v2 du 30 nov. 2026 (tous les leviers) : **non tenu**, au seul
+//! scénario v1 du prefill de 300 (KL moyenne 1,07e-4, portée par l'appel à
+//! 1,75e-3) ; les sept autres scénarios et le token par token passent (KL
+//! max 2,4e-5, moyenne ≤ 8,4e-6, argmax identiques). Décision fixée avant la
+//! suite : chaque levier seul est jugé aux seuils v2 inchangés, mêmes
+//! scénarios ; seuls les leviers qui passent forment [`OlalaFast::DEFAULT`],
+//! les autres restent disponibles mais hors défaut.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -603,13 +611,16 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
     failures
 }
 
-/// Kernels rapides contre exacts sur `scenarios` (mode amont), morceaux de
-/// `chunk` puis token par token, et plancher de bruit des états amont.
+/// Leviers `configs` contre kernels exacts sur `scenarios` (mode amont),
+/// morceaux de `chunk` puis token par token, et plancher de bruit des états
+/// amont ; imprime le verdict de chaque configuration et exige que
+/// [`OlalaFast::DEFAULT`] passe (il doit figurer dans `configs`).
 fn fast_vs_exact(
     reference: &OlalaReference,
     scenarios: &[Vec<Vec<usize>>],
     chunk: usize,
     tol: Tol,
+    configs: &[(&str, OlalaFast)],
 ) {
     let guard = MemoryGuard::disabled();
     let open = |mode, fast| {
@@ -628,20 +639,30 @@ fn fast_vs_exact(
         &exact_states,
         Tol::None,
     );
-    let mut fast = open(OlalaStateMode::Upstream, OlalaFast::ALL);
-    let mut failures = drift(
-        &format!("rapide contre exact, morceaux {chunk}"),
-        &want,
-        &scenario_logits(&mut fast, scenarios, chunk),
-        tol,
-    );
-    failures.extend(drift(
-        "rapide token par token contre exact",
-        &want,
-        &scenario_logits(&mut fast, scenarios, 1),
-        tol,
-    ));
-    assert!(failures.is_empty(), "{failures:#?}");
+    let mut verdicts = Vec::new();
+    for &(name, config) in configs {
+        let mut fast = open(OlalaStateMode::Upstream, config);
+        let mut failures = drift(
+            &format!("{name} contre exact, morceaux {chunk}"),
+            &want,
+            &scenario_logits(&mut fast, scenarios, chunk),
+            tol,
+        );
+        failures.extend(drift(
+            &format!("{name} token par token contre exact"),
+            &want,
+            &scenario_logits(&mut fast, scenarios, 1),
+            tol,
+        ));
+        eprintln!("verdict {name} : {} échecs", failures.len());
+        verdicts.push((config, failures));
+    }
+    let failures: Vec<&String> = verdicts
+        .iter()
+        .filter(|(config, _)| *config == OlalaFast::DEFAULT)
+        .flat_map(|(_, f)| f)
+        .collect();
+    assert!(failures.is_empty(), "défaut : {failures:#?}");
 }
 
 #[test]
@@ -655,6 +676,7 @@ fn olala_session_fast_matches_exact_synthetic() {
         &length_scenarios(&ids, &[1, 15, 17, 300], 3),
         16,
         Tol::PerCall,
+        &[("tous", OlalaFast::ALL), ("défaut", OlalaFast::DEFAULT)],
     );
 }
 
@@ -666,7 +688,24 @@ fn olala_session_fast_matches_exact_real() {
     let mut scenarios = length_scenarios(&text, &[17, 300, 4096], 16);
     // Scénarios neufs (v2) : même texte décalé de 1000 tokens.
     scenarios.extend(length_scenarios(&text[1000..], &[17, 300, 1000, 4096], 16));
-    fast_vs_exact(&reference, &scenarios, 256, Tol::Routing);
+    let only = |weights, attention, reductions| OlalaFast {
+        weights,
+        attention,
+        reductions,
+    };
+    fast_vs_exact(
+        &reference,
+        &scenarios,
+        256,
+        Tol::Routing,
+        &[
+            ("poids", only(true, false, false)),
+            ("attention", only(false, true, false)),
+            ("réductions", only(false, false, true)),
+            ("tous", OlalaFast::ALL),
+            ("défaut", OlalaFast::DEFAULT),
+        ],
+    );
 }
 
 /// Mesure sans seuil : écart de chaque levier rapide seul aux kernels exacts
