@@ -1,7 +1,7 @@
 //! Blocs Olala complets sur Metal : mélangeur (V ou M), géodésiques et MoE
 //! dans un même command buffer, sans relecture CPU entre mélangeur et MoE.
 //!
-//! [`OlalaBlocksMetal::forward`] enchaîne toutes les couches d'un token dans
+//! [`OlalaBlocksMetal::encode_layers`] enchaîne toutes les couches d'un token dans
 //! un command buffer ; [`super::OlalaSession`] y ajoute embeddings et lm_head.
 
 use metal::{Buffer, CommandQueue};
