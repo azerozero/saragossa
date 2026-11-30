@@ -27,6 +27,33 @@ mod tests;
 
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
+/// Leviers des kernels rapides, chacun avec son oracle exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OlalaFast {
+    /// Poids denses bf16 exacts (GEMM NAX au prefill, qmv bf16 au decode).
+    pub(crate) weights: bool,
+    /// Attention à softcap en softmax en ligne.
+    pub(crate) attention: bool,
+    /// Sommes en arbre ou par simdgroup : géodésiques, routeur, experts,
+    /// sortie MIMO ; préparation Mamba en deux dispatchs.
+    pub(crate) reductions: bool,
+}
+
+impl OlalaFast {
+    /// Tous les leviers.
+    pub(crate) const ALL: Self = Self {
+        weights: true,
+        attention: true,
+        reductions: true,
+    };
+    /// Kernels exacts, oracle.
+    pub(crate) const EXACT: Self = Self {
+        weights: false,
+        attention: false,
+        reductions: false,
+    };
+}
+
 #[cfg(test)]
 use block::OlalaBlocksMetal;
 #[cfg(test)]
@@ -444,7 +471,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(c: &OlalaConfig, fast: bool) -> Result<Self> {
+    fn new(c: &OlalaConfig, fast: OlalaFast) -> Result<Self> {
         let (heads, kv, rank, d) = (c.heads, c.noise_heads(), c.tpa_rank, c.head_dim);
         if kv == 0 || heads % kv != 0 || heads / kv < 2 || d == 0 || d > 256 || rank == 0 {
             return Err(InferError::Config(format!(
@@ -480,7 +507,7 @@ impl Layout {
             lambda,
             gate,
             rows,
-            stride: if fast {
+            stride: if fast.weights {
                 rows.next_multiple_of(64)
             } else {
                 rows
@@ -655,7 +682,7 @@ impl OlalaAttnMetal {
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: bool) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c, fast)?;
@@ -718,7 +745,7 @@ impl OlalaAttnMetal {
                     layout.stride,
                     layout.hidden,
                     &fused,
-                    fast,
+                    fast.weights,
                 )?,
                 mixer_proj: weights(
                     &executor,
@@ -726,7 +753,7 @@ impl OlalaAttnMetal {
                     layout.hidden,
                     layout.gated(),
                     mixer.data(),
-                    fast,
+                    fast.weights,
                 )?,
                 q_norm: f32_buffer(&executor, &w.q_norm),
                 k_norm: f32_buffer(&executor, &w.k_norm),
@@ -769,7 +796,7 @@ impl OlalaAttnMetal {
             gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
             softcap: c.softcap,
-            fast_attention: fast && layout.group() <= 32,
+            fast_attention: fast.attention && layout.group() <= 32,
             layers,
             scratch,
         })

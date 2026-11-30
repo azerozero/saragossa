@@ -20,7 +20,7 @@
 
 use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
 
-use super::{dispatch, f32_buffer, set_value, weights};
+use super::{dispatch, f32_buffer, set_value, weights, OlalaFast};
 use crate::decode_resident::kernels::compile_kernels;
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
@@ -455,7 +455,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(c: &OlalaConfig, fast: bool) -> Result<Self> {
+    fn new(c: &OlalaConfig, fast: OlalaFast) -> Result<Self> {
         let (heads, p, n, rank, angles) = (
             c.mamba_heads(),
             c.mamba_headdim,
@@ -491,7 +491,7 @@ impl Layout {
             angles,
             dyn_off,
             rows,
-            stride: if fast {
+            stride: if fast.weights {
                 rows.next_multiple_of(64)
             } else {
                 rows
@@ -585,7 +585,7 @@ impl OlalaMambaMetal {
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: bool) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c, fast)?;
@@ -597,7 +597,7 @@ impl OlalaMambaMetal {
             &[
                 "olala_m_bc_norm",
                 "olala_m_head",
-                if fast {
+                if fast.reductions {
                     "olala_m_state_fast"
                 } else {
                     "olala_m_state"
@@ -643,7 +643,7 @@ impl OlalaMambaMetal {
                     layout.stride,
                     layout.hidden,
                     &fused,
-                    fast,
+                    fast.weights,
                 )?,
                 mixer_proj: weights(
                     &executor,
@@ -651,7 +651,7 @@ impl OlalaMambaMetal {
                     layout.hidden,
                     layout.inner(),
                     mixer.data(),
-                    fast,
+                    fast.weights,
                 )?,
                 b_norm: f(&w.b_norm),
                 c_norm: f(&w.c_norm),
@@ -697,7 +697,7 @@ impl OlalaMambaMetal {
             layers,
             scratch,
             rows,
-            fast,
+            fast: fast.reductions,
         })
     }
 

@@ -16,7 +16,7 @@
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
-use super::{dispatch, f32_buffer, set_value, weights};
+use super::{dispatch, f32_buffer, set_value, weights, OlalaFast};
 use crate::decode_resident::kernels::compile_kernels;
 use crate::metal_backend::{
     post_dispatch_barrier, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
@@ -811,7 +811,7 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(super) fn new(reference: &OlalaReference, rows: usize, fast: bool) -> Result<Self> {
+    pub(super) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let dims = Dims::new(c)?;
@@ -819,7 +819,7 @@ impl OlalaMoeMetal {
         let mut pipelines = compile_kernels(
             executor.device(),
             SOURCE,
-            &if fast {
+            &if fast.reductions {
                 [
                     "olala_geodesic_fast",
                     "olala_router_logits_fast",
@@ -868,7 +868,7 @@ impl OlalaMoeMetal {
             let mat = |n: &str| ckpt.matrix(&format!("{m}{n}.weight"));
             let s = |n: &str| ckpt.scalar(&format!("{l}{n}"));
             let dense = |rows: usize, cols: usize, n: &str| {
-                weights(&executor, rows, rows, cols, mat(n)?.data(), fast)
+                weights(&executor, rows, rows, cols, mat(n)?.data(), fast.weights)
             };
             let w_in = ckpt.floats(&format!("{m}experts.experts.weight"))?;
             let w_out = ckpt.floats(&format!("{m}experts.output_experts.weight"))?;
@@ -908,7 +908,7 @@ impl OlalaMoeMetal {
             layers,
             scratch,
             rows,
-            fast,
+            fast: fast.reductions,
             #[cfg(test)]
             only: std::cell::Cell::new(None),
         })

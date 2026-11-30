@@ -103,9 +103,11 @@ struct Gpu {
 impl Gpu {
     fn new(reference: &OlalaReference, mamba: bool) -> Self {
         Self {
-            v: OlalaAttnMetal::new(reference, 1, false).expect("invariant: couches V Metal"),
+            v: OlalaAttnMetal::new(reference, 1, super::OlalaFast::EXACT)
+                .expect("invariant: couches V Metal"),
             m: mamba.then(|| {
-                OlalaMambaMetal::new(reference, 1, false).expect("invariant: couches M Metal")
+                OlalaMambaMetal::new(reference, 1, super::OlalaFast::EXACT)
+                    .expect("invariant: couches M Metal")
             }),
         }
     }
@@ -377,7 +379,8 @@ fn block_teacher_forced(
     split: usize,
 ) -> Vec<BlockStats> {
     let layers = reference.checkpoint().config.layer_kinds.len();
-    let mut gpu = OlalaBlocksMetal::new(reference, 1, false).expect("invariant: blocs Metal");
+    let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
+        .expect("invariant: blocs Metal");
     let mut stats: Vec<BlockStats> = (0..layers)
         .map(|_| BlockStats {
             min_margin: f32::INFINITY,
@@ -422,7 +425,8 @@ fn block_teacher_forced(
 
 /// Logits de toutes les positions, tout GPU.
 fn gpu_logits(reference: &OlalaReference, ids: &[usize]) -> Vec<f32> {
-    let mut gpu = OlalaBlocksMetal::new(reference, 1, false).expect("invariant: blocs Metal");
+    let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
+        .expect("invariant: blocs Metal");
     let hidden = gpu
         .forward(&reference.embed(ids).expect("invariant: embed"))
         .expect("invariant: forward Metal");
@@ -483,7 +487,8 @@ fn check_blocks(reference: &OlalaReference, ids: &[usize], split: usize) -> Vec<
 /// Greedy 8 tokens tout GPU contre la référence à états exacts.
 fn greedy_gpu_matches(reference: &OlalaReference, ids: &[usize]) -> bool {
     let steps = 8;
-    let mut gpu = OlalaBlocksMetal::new(reference, 1, false).expect("invariant: blocs Metal");
+    let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
+        .expect("invariant: blocs Metal");
     let mut cache = OlalaCache::exact(&reference.checkpoint().config);
     let (mut cpu_in, mut gpu_in) = (ids.to_vec(), ids.to_vec());
     let (mut want, mut got) = (Vec::new(), Vec::new());
@@ -531,7 +536,8 @@ fn olala_blocks_metal_match_cpu_reference_real() {
 fn olala_router_bits_real() {
     let (reference, ids) = real();
     let ckpt = reference.checkpoint();
-    let mut gpu = OlalaBlocksMetal::new(&reference, 1, false).expect("invariant: blocs Metal");
+    let mut gpu = OlalaBlocksMetal::new(&reference, 1, super::OlalaFast::EXACT)
+        .expect("invariant: blocs Metal");
     // (valeurs comparées, géodésique ≠, logits ≠, σ ≠, pire écart σ en ulp)
     let mut counts = (0_usize, 0_usize, 0_usize, 0_usize, 0_u32);
     run(&reference, &ids, 16, &mut |layer, x, mixer| {
@@ -605,7 +611,8 @@ fn olala_blocks_metal_chain_routes_real() {
         Ok(y)
     });
     let want = logits(&reference, &want_hidden);
-    let mut gpu = OlalaBlocksMetal::new(&reference, 1, false).expect("invariant: blocs Metal");
+    let mut gpu = OlalaBlocksMetal::new(&reference, 1, super::OlalaFast::EXACT)
+        .expect("invariant: blocs Metal");
     let embed = reference.embed(&ids).expect("invariant: embed");
     let mut got_hidden = Vec::new();
     for t in 0..ids.len() {

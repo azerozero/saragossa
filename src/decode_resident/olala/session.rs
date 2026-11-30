@@ -20,8 +20,8 @@
 use metal::{Buffer, MTLResourceOptions, NSRange};
 
 use super::block::OlalaBlocksMetal;
-use super::f32_buffer;
 use super::moe::exact_bf16;
+use super::{f32_buffer, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_u32_buffer, EncoderEndGuard,
     MetalLinearWeightBuffers, MAX_SAMPLER_TOP_K,
@@ -96,7 +96,7 @@ enum Head {
 
 /// Session de génération Olala résidente sur Metal.
 pub(crate) struct OlalaSession {
-    blocks: OlalaBlocksMetal,
+    pub(super) blocks: OlalaBlocksMetal,
     /// `[vocab, hidden]` bf16.
     embed: Buffer,
     lm_head: MetalLinearWeightBuffers,
@@ -137,14 +137,18 @@ impl OlalaSession {
             mode,
             guard,
             crate::runtime_flags::olala_prefill_chunk_tokens(),
-            crate::runtime_flags::olala_exact_kernels(),
+            if crate::runtime_flags::olala_exact_kernels() {
+                OlalaFast::EXACT
+            } else {
+                OlalaFast::ALL
+            },
         )
     }
 
     /// [`Self::new`] avec des morceaux de prefill d'au plus `chunk` tokens
     /// (1 à [`super::MAX_ROWS`] ; 1 joue le prefill token par token) et
-    /// les kernels exacts si `exact` (oracle, identiques au bit au token par
-    /// token), rapides sinon.
+    /// les leviers rapides `fast` ([`OlalaFast::EXACT`] : kernels exacts,
+    /// oracle identique au bit au token par token).
     ///
     /// # Errors
     ///
@@ -155,7 +159,7 @@ impl OlalaSession {
         mode: OlalaStateMode,
         guard: &MemoryGuard,
         chunk: usize,
-        exact: bool,
+        fast: OlalaFast,
     ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         guard
@@ -166,7 +170,7 @@ impl OlalaSession {
             exact_bf16(&ckpt.floats(name)?)
                 .ok_or_else(|| InferError::Config(format!("olala session : {name} bf16 attendu")))
         };
-        let blocks = OlalaBlocksMetal::new(reference, chunk, !exact)?;
+        let blocks = OlalaBlocksMetal::new(reference, chunk, fast)?;
         let device = blocks.v.executor.device().clone();
         let raw = |data: &[u16]| {
             device.new_buffer_with_data(
@@ -380,7 +384,12 @@ impl OlalaSession {
                 s.moe.encode_embed(e, &embed, part, &input);
                 Ok(())
             })?;
-            let mut hidden = self.blocks.profile_layers(&input, rows, acc, true)?;
+            let mut hidden = self.blocks.profile_layers(
+                &input,
+                rows,
+                acc,
+                self.blocks.trace_routes.is_none(),
+            )?;
             if index + 1 < parts.len() {
                 continue;
             }

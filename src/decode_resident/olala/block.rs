@@ -8,7 +8,7 @@ use metal::{Buffer, CommandQueue};
 
 use super::mamba::OlalaMambaMetal;
 use super::moe::OlalaMoeMetal;
-use super::{f32_buffer, OlalaAttnMetal};
+use super::{f32_buffer, OlalaAttnMetal, OlalaFast};
 use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard};
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, Result, Tensor};
@@ -40,17 +40,21 @@ pub(crate) struct OlalaBlocksMetal {
     /// Résiduels alternés entre couches, puis sortie du mélangeur.
     io: [Buffer; 2],
     y: Buffer,
+    /// Mesure : experts choisis (ligne 0) et marge du routeur de chaque
+    /// couche, ajoutés par [`Self::profile_layers`] si présent.
+    #[cfg(test)]
+    pub(super) trace_routes: Option<Vec<(Vec<usize>, f32)>>,
 }
 
 impl OlalaBlocksMetal {
     /// Charge toutes les couches de `reference` pour des passes d'au plus
     /// `rows` tokens (anneau KV de `W + rows` lignes) ; `fast` choisit les
-    /// kernels rapides, sinon les kernels exacts (oracle).
+    /// leviers des kernels rapides ([`OlalaFast::EXACT`] : oracle).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: bool) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let c = &reference.checkpoint().config;
         let v = OlalaAttnMetal::new(reference, rows, fast)?;
         let m = OlalaMambaMetal::new(reference, rows, fast)?;
@@ -68,6 +72,8 @@ impl OlalaBlocksMetal {
             layers: c.layer_kinds.len(),
             io,
             y,
+            #[cfg(test)]
+            trace_routes: None,
         })
     }
 
@@ -278,6 +284,10 @@ impl OlalaBlocksMetal {
             }
             *acc.entry("MoE").or_default() +=
                 self.timed(|s, e| s.moe.encode(e, layer, &src, &y, &dst, rows))?;
+            if self.trace_routes.is_some() {
+                let route = self.moe.route()?;
+                self.trace_routes.get_or_insert_with(Vec::new).push(route);
+            }
         }
         Ok(self.io[self.layers % 2].clone())
     }
