@@ -16,6 +16,40 @@ pub fn is_olala_model_dir(dir: &Path) -> bool {
         .is_some_and(|c| c.get("model_type").and_then(serde_json::Value::as_str) == Some("olala"))
 }
 
+/// Octets résidents estimés d'un checkpoint Olala chargé sur Metal : poids f32
+/// sauf experts, embeddings et lm_head gardés en bf16, anneau KV bf16 des
+/// couches V et transitoire de conversion du plus gros tenseur en f32.
+pub fn resident_bytes(ckpt: &crate::qwen_loader::olala::OlalaCheckpoint) -> u64 {
+    use crate::qwen_loader::olala::OlalaLayerKind;
+    let c = &ckpt.config;
+    let mut total = 0_u64;
+    let mut largest = 0_u64;
+    for (name, shape) in ckpt.tensor_shapes() {
+        let elems = shape.iter().product::<usize>() as u64;
+        let bf16 = name.contains(".experts.")
+            || name == "model.embedding.weight"
+            || name == "lm_head.weight";
+        total += elems * if bf16 { 2 } else { 4 };
+        largest = largest.max(elems * 4);
+    }
+    let attention = c
+        .layer_kinds
+        .iter()
+        .filter(|k| **k == OlalaLayerKind::Attention)
+        .count() as u64;
+    let kv = 2 * (c.window as u64 + 1) * (c.noise_heads() * c.head_dim) as u64 * 2;
+    total + attention * kv + largest
+}
+
+/// [`resident_bytes`] du checkpoint de `dir`.
+///
+/// # Errors
+///
+/// Renvoie une erreur si le checkpoint est illisible ou refusé.
+pub fn resident_bytes_of_dir(dir: &Path) -> crate::Result<u64> {
+    crate::qwen_loader::olala::OlalaCheckpoint::open(dir).map(|ckpt| resident_bytes(&ckpt))
+}
+
 const CHANNEL_START: &str = "<|channel_start|>";
 const CONTENT: &str = "<|content|>";
 const CHANNEL_END: &str = "<|channel_end|>";
@@ -82,13 +116,23 @@ impl OlalaChannels {
         self.pending.push_str(delta);
         let mut out = Vec::new();
         loop {
-            let marker = match self.cursor {
-                Cursor::In(_) => CHANNEL_END,
-                Cursor::Between => CHANNEL_START,
-                Cursor::Header => CONTENT,
+            // Dans un canal, `<|channel_start|>` vaut fin implicite : c'est le
+            // cas après une invite qui ferme déjà `analysis` (effort `none`).
+            let markers: &[&str] = match self.cursor {
+                Cursor::In(_) => &[CHANNEL_END, CHANNEL_START],
+                Cursor::Between => &[CHANNEL_START],
+                Cursor::Header => &[CONTENT],
             };
-            let Some(at) = self.pending.find(marker) else {
-                let keep = partial_marker(&self.pending, marker);
+            let found = markers
+                .iter()
+                .filter_map(|m| self.pending.find(m).map(|at| (at, *m)))
+                .min_by_key(|(at, _)| *at);
+            let Some((at, marker)) = found else {
+                let keep = markers
+                    .iter()
+                    .map(|m| partial_marker(&self.pending, m))
+                    .max()
+                    .unwrap_or(0);
                 let ready = self.pending.len() - keep;
                 let text: String = self.pending.drain(..ready).collect();
                 self.emit(text, &mut out);
@@ -98,6 +142,7 @@ impl OlalaChannels {
             self.pending.drain(..marker.len());
             self.emit(text, &mut out);
             self.cursor = match self.cursor {
+                Cursor::In(_) if marker == CHANNEL_START => Cursor::Header,
                 Cursor::In(_) => Cursor::Between,
                 Cursor::Between => Cursor::Header,
                 Cursor::Header => {
@@ -107,11 +152,15 @@ impl OlalaChannels {
         }
     }
 
-    /// Vide le reste (marqueur partiel compris) dans le canal courant.
+    /// Vide le reste (marqueur partiel compris) dans le canal courant ; un nom
+    /// de canal resté ouvert est rendu comme réponse.
     pub fn finish(&mut self) -> Vec<(OlalaChannel, String)> {
         let mut out = Vec::new();
         let text = std::mem::take(&mut self.pending);
         self.emit(text, &mut out);
+        if matches!(self.cursor, Cursor::Header) && !self.name.is_empty() {
+            out.push((OlalaChannel::Final, std::mem::take(&mut self.name)));
+        }
         out
     }
 
@@ -214,6 +263,16 @@ mod engine {
         session: OlalaSession,
         tokenizer: RustTokenizer,
         stop: Vec<usize>,
+        max_context: usize,
+    }
+
+    fn sampling(options: &GenerationOptions) -> Option<OlalaSampling> {
+        (options.temperature > f32::EPSILON).then_some(OlalaSampling {
+            temperature: options.temperature,
+            top_p: options.top_p,
+            top_k: options.top_k,
+            seed: options.seed,
+        })
     }
 
     impl OlalaChat {
@@ -225,6 +284,7 @@ mod engine {
         /// Renvoie une erreur de config, de garde mémoire, de lecture ou Metal.
         pub fn load(dir: &Path, guard: &MemoryGuard) -> Result<Self> {
             let ckpt = OlalaCheckpoint::open(dir)?;
+            let max_context = ckpt.config.max_positions;
             let eos = usize::try_from(ckpt.config.eos)
                 .map_err(|_| InferError::Config("olala : eos_token_id hors plage".into()))?;
             let reference = OlalaReference::new(ckpt);
@@ -240,7 +300,23 @@ mod engine {
                 session,
                 tokenizer,
                 stop,
+                max_context,
             })
+        }
+
+        /// Contexte maximal prompt + génération (`max_position_embeddings`
+        /// de la config, 100 000 pour Olala-v1.0-mini).
+        pub fn max_context(&self) -> usize {
+            self.max_context
+        }
+
+        /// Vérifie les options de sampling sans rien exécuter.
+        ///
+        /// # Errors
+        ///
+        /// Renvoie une erreur de config hors domaine du sampler GPU.
+        pub fn check_options(&self, options: &GenerationOptions) -> Result<()> {
+            sampling(options).map_or(Ok(()), |s| s.check())
         }
 
         /// Rend et tokenise `messages` avec l'invite de génération.
@@ -278,12 +354,7 @@ mod engine {
             options: &GenerationOptions,
             mut on_text: impl FnMut(&str) -> bool,
         ) -> Result<OlalaCompletion> {
-            let sampling = (options.temperature > f32::EPSILON).then_some(OlalaSampling {
-                temperature: options.temperature,
-                top_p: options.top_p,
-                top_k: options.top_k,
-                seed: options.seed,
-            });
+            let sampling = sampling(options);
             let started = Instant::now();
             let mut first = None;
             let mut text = String::new();
@@ -356,6 +427,44 @@ mod tests {
                 "coupe {cut}"
             );
         }
+    }
+
+    #[test]
+    fn channel_start_closes_the_current_channel() {
+        // Invite à effort `none` : `analysis` déjà fermé, le modèle ouvre `final`.
+        let text = "<|channel_start|>final<|content|>Rome.<|channel_end|>";
+        for cut in 0..=text.len() {
+            let mut parser = OlalaChannels::default();
+            let mut parts = parser.push(&text[..cut]);
+            parts.extend(parser.push(&text[cut..]));
+            parts.extend(parser.finish());
+            assert_eq!(
+                by_channel(&parts),
+                (String::new(), "Rome.".to_string()),
+                "coupe {cut}"
+            );
+        }
+        assert_eq!(
+            OlalaChannels::split("a<|channel_start|>final<|content|>b"),
+            ("a".into(), "b".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn unfinished_header_is_kept_as_answer() {
+        let (reasoning, answer, _) = OlalaChannels::split("r<|channel_end|><|channel_start|>fin");
+        assert_eq!((reasoning.as_str(), answer.as_str()), ("r", "fin"));
+    }
+
+    fn by_channel(parts: &[(OlalaChannel, String)]) -> (String, String) {
+        let pick = |c: OlalaChannel| -> String {
+            parts
+                .iter()
+                .filter(|(ch, _)| *ch == c)
+                .map(|(_, t)| t.as_str())
+                .collect()
+        };
+        (pick(OlalaChannel::Analysis), pick(OlalaChannel::Final))
     }
 
     #[test]

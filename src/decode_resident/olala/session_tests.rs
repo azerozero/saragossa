@@ -158,6 +158,52 @@ fn olala_session_generate_reuses_prefix_synthetic() {
     assert_eq!(other, cold);
 }
 
+#[test]
+#[ignore = "GPU Metal, poids synthétiques"]
+fn olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic() {
+    use super::session::OlalaSampling;
+    let (reference, golden) = mini();
+    let ids = golden.ids("ids");
+    let vocab = reference.checkpoint().config.vocab;
+    let mut gpu = session(&reference, OlalaStateMode::Upstream);
+    let mut cold = session(&reference, OlalaStateMode::Upstream);
+    gpu.next_token(&ids[..6], None).expect("invariant: prefill");
+    cold.next_token(&ids[..6], None)
+        .expect("invariant: prefill");
+    // Token hors vocabulaire en fin d'appel, puis top_k hors sampler GPU :
+    // refus avant tout dispatch, état et position intacts.
+    let mut bad = ids[6..9].to_vec();
+    bad.push(vocab);
+    assert!(gpu.next_token(&bad, None).is_err());
+    let sampling = OlalaSampling {
+        temperature: 1.0,
+        top_p: 1.0,
+        top_k: 64,
+        seed: 1,
+    };
+    assert!(gpu.next_token(&ids[6..9], Some((sampling, 0))).is_err());
+    assert_eq!(gpu.position(), 6);
+    let got = gpu.logits(&ids[6..9]).expect("invariant: logits");
+    let want = cold.logits(&ids[6..9]).expect("invariant: logits");
+    assert!(
+        got.iter()
+            .zip(&want)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "état modifié par un appel refusé"
+    );
+    // Erreur en cours d'appel : session sale, appel suivant refusé, puis
+    // `generate` repart de zéro au lieu de réutiliser le préfixe.
+    gpu.poison();
+    assert!(gpu.next_token(&ids[9..10], None).is_err());
+    let warm = gpu
+        .generate(&ids[..12], 4, &[], None, |_| true)
+        .expect("invariant: génération");
+    let fresh = session(&reference, OlalaStateMode::Upstream)
+        .generate(&ids[..12], 4, &[], None, |_| true)
+        .expect("invariant: génération");
+    assert_eq!(warm, fresh);
+}
+
 fn real_reference() -> OlalaReference {
     OlalaReference::new(
         OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids"),

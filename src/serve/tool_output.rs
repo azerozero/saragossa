@@ -72,10 +72,14 @@ impl OlalaParser {
                 OlalaChannel::Tools => self.tools.push_str(&text),
             }
         }
-        if done || self.tools.contains("</toolcalls>") {
-            for call in
-                saragossa::olala_chat::parse_olala_tool_calls(&std::mem::take(&mut self.tools))
-            {
+        if (done && !self.tools.is_empty()) || self.tools.contains("</toolcalls>") {
+            let raw = std::mem::take(&mut self.tools);
+            let calls = saragossa::olala_chat::parse_olala_tool_calls(&raw);
+            // Canal `tools` illisible : rendu en contenu plutôt que perdu.
+            if calls.is_empty() {
+                content_event(&mut events, raw);
+            }
+            for call in calls {
                 if self.calls >= self.max_calls {
                     break;
                 }

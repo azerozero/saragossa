@@ -22,7 +22,6 @@ use crate::metal_backend::{
     commit_and_wait, read_u32_buffer, EncoderEndGuard, MetalLinearWeightBuffers, MAX_SAMPLER_TOP_K,
 };
 use crate::olala_ref::OlalaReference;
-use crate::qwen_loader::olala::OlalaCheckpoint;
 use crate::{InferError, MemoryGuard, Result};
 
 /// Arrondis des états récurrents entre deux appels.
@@ -47,6 +46,42 @@ pub(crate) struct OlalaSampling {
     pub(crate) seed: u64,
 }
 
+impl OlalaSampling {
+    /// Top-k passé au sampler GPU : `top_p` seul prend le top-k maximal.
+    fn gpu_top_k(&self) -> usize {
+        // ponytail: top_p seul passe par le top-k maximal du sampler GPU (32) ;
+        // sampler CPU si un client l'exige.
+        if self.top_k == 0 {
+            MAX_SAMPLER_TOP_K
+        } else {
+            self.top_k
+        }
+    }
+
+    /// Vérifie les paramètres avant tout dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur de config hors domaine du sampler GPU.
+    pub(crate) fn check(&self) -> Result<()> {
+        let valid = self.temperature.is_finite()
+            && self.temperature > 0.0
+            && self.top_p.is_finite()
+            && self.top_p > 0.0
+            && self.top_p <= 1.0
+            && self.top_k <= MAX_SAMPLER_TOP_K;
+        if valid {
+            Ok(())
+        } else {
+            Err(InferError::Config(format!(
+                "olala : sampling température {}, top_p {}, top_k {} hors domaine \
+                 (top_k ≤ {MAX_SAMPLER_TOP_K}, top_p dans ]0, 1])",
+                self.temperature, self.top_p, self.top_k
+            )))
+        }
+    }
+}
+
 /// Sortie du dernier token d'un appel.
 enum Head {
     Token(Option<(OlalaSampling, u64)>),
@@ -69,30 +104,9 @@ pub(crate) struct OlalaSession {
     mode: OlalaStateMode,
     /// Tokens déjà ajoutés, pour réutiliser un préfixe commun.
     tokens: Vec<usize>,
-}
-
-/// Octets résidents estimés : poids f32 sur GPU sauf experts, embeddings et
-/// lm_head gardés en bf16, plus l'anneau KV bf16 des couches V et les
-/// transitoires de conversion d'une couche (pile d'experts en f32).
-pub(crate) fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
-    let c = &ckpt.config;
-    let mut total = 0_u64;
-    let mut largest = 0_u64;
-    for (name, shape) in ckpt.tensor_shapes() {
-        let elems = shape.iter().product::<usize>() as u64;
-        let bf16 = name.contains(".experts.")
-            || name == "model.embedding.weight"
-            || name == "lm_head.weight";
-        total += elems * if bf16 { 2 } else { 4 };
-        largest = largest.max(elems * 4);
-    }
-    let attention = c
-        .layer_kinds
-        .iter()
-        .filter(|k| **k == crate::qwen_loader::olala::OlalaLayerKind::Attention)
-        .count() as u64;
-    let kv = 2 * (c.window as u64 + 1) * (c.noise_heads() * c.head_dim) as u64 * 2;
-    total + attention * kv + largest
+    /// Vrai après une erreur en cours d'appel : états GPU incohérents avec
+    /// `tokens`, remise à zéro obligatoire.
+    dirty: bool,
 }
 
 impl OlalaSession {
@@ -110,7 +124,7 @@ impl OlalaSession {
     ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         guard
-            .check_allocation(resident_bytes(ckpt))
+            .check_allocation(crate::olala_chat::resident_bytes(ckpt))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
         let bf16 = |name: &str| -> Result<Vec<u16>> {
@@ -149,6 +163,7 @@ impl OlalaSession {
             vocab: c.vocab,
             mode,
             tokens: Vec::new(),
+            dirty: false,
         })
     }
 
@@ -174,6 +189,7 @@ impl OlalaSession {
         self.blocks.v.reset();
         self.blocks.m.reset();
         self.tokens.clear();
+        self.dirty = false;
         Ok(())
     }
 
@@ -229,7 +245,8 @@ impl OlalaSession {
         if prompt.is_empty() {
             return Err(InferError::Shape("olala session : prompt vide".into()));
         }
-        let reuse = self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens);
+        let reuse =
+            !self.dirty && self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens);
         if !reuse {
             self.reset()?;
         }
@@ -246,27 +263,57 @@ impl OlalaSession {
         Ok(out)
     }
 
+    /// Valide `ids` et le sampler avant tout dispatch, puis joue l'appel ;
+    /// une erreur en cours d'appel rend la session sale.
     fn run(&mut self, ids: &[usize], head: Head) -> Result<()> {
+        if self.dirty {
+            return Err(InferError::Config(
+                "olala session : état incohérent après une erreur, remise à zéro requise".into(),
+            ));
+        }
+        if ids.is_empty() {
+            return Err(InferError::Shape("olala session : séquence vide".into()));
+        }
+        let vocab = self.vocab;
+        let checked = ids
+            .iter()
+            .map(|&id| {
+                u32::try_from(id)
+                    .ok()
+                    .filter(|_| id < vocab)
+                    .ok_or_else(|| {
+                        InferError::Shape(format!("olala session : token {id} hors vocabulaire"))
+                    })
+            })
+            .collect::<Result<Vec<u32>>>()?;
+        if let Head::Token(Some((sampling, _))) = &head {
+            sampling.check()?;
+        }
+        let result = self.play(&checked, head);
+        if result.is_ok() {
+            self.tokens.extend_from_slice(ids);
+        } else {
+            self.dirty = true;
+            self.tokens.clear();
+        }
+        result
+    }
+
+    fn play(&mut self, ids: &[u32], head: Head) -> Result<()> {
         let Some((&last, prefix)) = ids.split_last() else {
             return Err(InferError::Shape("olala session : séquence vide".into()));
         };
-        let vocab = self.vocab;
-        let token_id = |id: usize| {
-            u32::try_from(id)
-                .ok()
-                .filter(|_| id < vocab)
-                .ok_or_else(|| {
-                    InferError::Shape(format!("olala session : token {id} hors vocabulaire"))
-                })
-        };
         for &id in prefix {
-            let id = token_id(id)?;
             self.token(id, None)?;
         }
-        let id = token_id(last)?;
-        self.token(id, Some((head, ids.len() > 1)))?;
-        self.tokens.extend_from_slice(ids);
-        Ok(())
+        self.token(last, Some((head, ids.len() > 1)))
+    }
+
+    /// Simule une erreur en cours d'appel.
+    #[cfg(test)]
+    pub(crate) fn poison(&mut self) {
+        self.dirty = true;
+        self.tokens.clear();
     }
 
     /// Un token dans un command buffer ; `last` = `(sortie, prefill)` au
@@ -308,18 +355,7 @@ impl OlalaSession {
                             None,
                         )?;
                     } else {
-                        // ponytail: top_p seul passe par le top-k maximal du
-                        // sampler GPU (32) ; sampler CPU si un client l'exige.
-                        let top_k = if s.top_k == 0 {
-                            MAX_SAMPLER_TOP_K
-                        } else {
-                            s.top_k
-                        };
-                        if top_k > MAX_SAMPLER_TOP_K {
-                            return Err(InferError::Config(format!(
-                                "olala session : top_k {top_k} > {MAX_SAMPLER_TOP_K}"
-                            )));
-                        }
+                        let top_k = s.gpu_top_k();
                         executor.encode_lm_head_sample_topk_topp_buffers(
                             encoder,
                             &mut owned,

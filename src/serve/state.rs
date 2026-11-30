@@ -655,7 +655,7 @@ impl ServeState {
         self.models
             .iter()
             .find(|slot| slot.id == model)
-            .is_some_and(|slot| saragossa::olala_chat::is_olala_model_dir(&slot.path))
+            .is_some_and(|slot| slot.is_olala)
     }
 
     /// Indice du slot Olala `model`, chargé au besoin ; `None` hors Olala.
@@ -673,6 +673,7 @@ impl ServeState {
         self.models[index].last_used = self.clock;
         #[cfg(gpu_metal)]
         if self.models[index].olala.is_none() {
+            self.enforce_model_pool_limit(index);
             let started = Instant::now();
             let additional = self.models[index].estimated_model_bytes();
             self.enforce_memory_budget(additional, Some(index))?;
@@ -734,8 +735,16 @@ impl ServeState {
             .olala
             .as_mut()
             .ok_or_else(|| ServeError::args(format!("modèle {model} absent après chargement")))?;
+        chat.check_options(&options)
+            .map_err(|error| ServeError::Http(error.to_string()))?;
         let prompt = chat.encode_chat(&messages, &tools, effort)?;
         let prompt_tokens = prompt.len();
+        if prompt_tokens.saturating_add(max_tokens) > chat.max_context() {
+            return Err(ServeError::Http(format!(
+                "olala : prompt {prompt_tokens} + max_tokens {max_tokens} > contexte {}",
+                chat.max_context()
+            )));
+        }
         let started = Instant::now();
         let start = |model: &str| StreamingCompletionStart {
             model: model.to_string(),
@@ -912,7 +921,7 @@ impl ServeState {
     fn loaded_count(&self) -> usize {
         self.models
             .iter()
-            .filter(|model| model.loaded.is_some())
+            .filter(|model| model.is_occupied())
             .count()
     }
 
@@ -947,7 +956,7 @@ impl ServeState {
             .models
             .iter()
             .enumerate()
-            .filter(|(index, model)| Some(*index) != protected && model.loaded.is_some())
+            .filter(|(index, model)| Some(*index) != protected && model.is_occupied())
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
         let id = self.models[index].id.clone();
@@ -1007,6 +1016,8 @@ struct ModelSlot {
     /// Session Olala résidente (famille servie hors `CausalDecoder`).
     #[cfg(gpu_metal)]
     olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
+    /// Famille Olala, lue une fois dans `config.json` à la création du slot.
+    is_olala: bool,
     last_used: u64,
     estimated_model_bytes: u64,
 }
@@ -1020,14 +1031,31 @@ impl ModelSlot {
             loaded: None,
             #[cfg(gpu_metal)]
             olala: None,
+            is_olala: saragossa::olala_chat::is_olala_model_dir(&model.path),
             last_used: 0,
             estimated_model_bytes: 0,
         }
     }
 
+    /// Poids présents en mémoire : `CausalDecoder` ou session Olala.
+    fn is_occupied(&self) -> bool {
+        #[cfg(gpu_metal)]
+        if self.olala.is_some() {
+            return true;
+        }
+        self.loaded.is_some()
+    }
+
+    /// Occupation estimée ; Olala garde ses poids hors experts en f32 sur GPU,
+    /// au-delà de la taille du fichier.
     fn estimated_model_bytes(&mut self) -> u64 {
         if self.estimated_model_bytes == 0 {
-            self.estimated_model_bytes = estimate_model_bytes(&self.path);
+            self.estimated_model_bytes = if self.is_olala {
+                saragossa::olala_chat::resident_bytes_of_dir(&self.path)
+                    .unwrap_or_else(|_| estimate_model_bytes(&self.path))
+            } else {
+                estimate_model_bytes(&self.path)
+            };
         }
         self.estimated_model_bytes
     }
@@ -2489,6 +2517,47 @@ mod tests {
             path: path.into(),
             hf_repo: None,
         }
+    }
+
+    #[test]
+    fn olala_slot_is_detected_once_and_estimates_resident_bytes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
+        let mut slot = ModelSlot::new(
+            &cfg("o", dir.to_str().expect("invariant: chemin UTF-8")),
+            RuntimeKind::Cpu,
+        );
+        assert!(slot.is_olala);
+        assert!(!slot.is_occupied());
+        let want = saragossa::olala_chat::resident_bytes_of_dir(&dir).expect("invariant: fixture");
+        assert!(
+            want > estimate_model_bytes(&dir),
+            "occupation au-delà du fichier"
+        );
+        assert_eq!(slot.estimated_model_bytes(), want);
+        assert!(!ModelSlot::new(&cfg("a", "/x/a"), RuntimeKind::Cpu).is_olala);
+    }
+
+    #[cfg(gpu_metal)]
+    #[test]
+    #[ignore = "poids réels : SARAGOSSA_OLALA_DIR"]
+    fn olala_slot_counts_as_loaded_and_is_evicted_real() {
+        let dir = std::env::var("SARAGOSSA_OLALA_DIR").expect("SARAGOSSA_OLALA_DIR requis");
+        let args = ServeArgs::parse([
+            "--model".to_string(),
+            format!("o={dir}"),
+            "--model".into(),
+            "a=/x/a".into(),
+        ])
+        .expect("args");
+        let mut state = ServeState::new(&args);
+        assert_eq!(
+            state.olala_index("o").expect("invariant: chargement"),
+            Some(0)
+        );
+        assert_eq!(state.loaded_count(), 1);
+        assert_eq!(state.evict_lru_model(Some(1)).as_deref(), Some("o"));
+        assert_eq!(state.loaded_count(), 0);
+        assert!(state.models[0].olala.is_none());
     }
 
     // Le moteur applique la liste entre deux requêtes : tant qu'il ne l'a pas

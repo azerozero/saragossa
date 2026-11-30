@@ -63,6 +63,8 @@ pub struct OlalaConfig {
     pub shared_inter: usize,
     pub routed_scale: f32,
     pub eos: u64,
+    /// Contexte maximal (`max_position_embeddings`, fenêtre à défaut).
+    pub max_positions: usize,
 }
 
 impl OlalaConfig {
@@ -233,6 +235,11 @@ impl OlalaConfig {
             return Err(cfg_err("mamba_ngroups≠1 non supporté"));
         }
         let head_dim = usize_of(c, "head_dim")?;
+        let window = usize_of(c, "slw_wsize")?;
+        let max_positions = match c.get("max_position_embeddings") {
+            None | Some(serde_json::Value::Null) => window,
+            Some(_) => usize_of(c, "max_position_embeddings")?,
+        };
         let cfg = Self {
             hidden: usize_of(c, "hidden_size")?,
             layer_kinds,
@@ -246,7 +253,7 @@ impl OlalaConfig {
             head_dim,
             tpa_rank: usize_of(c, "tpa_rank")?,
             softcap: f64_of(c, "softcap_attn")? as f32,
-            window: usize_of(c, "slw_wsize")?,
+            window,
             softmax_scale: if flag(c, "use_completed_p")? {
                 1.0 / head_dim as f32
             } else {
@@ -267,6 +274,7 @@ impl OlalaConfig {
                 .get("eos_token_id")
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| cfg_err("eos_token_id"))?,
+            max_positions,
         };
         cfg.validate()?;
         Ok(cfg)
