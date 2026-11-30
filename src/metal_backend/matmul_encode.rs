@@ -132,29 +132,33 @@ impl MetalExecutor {
                 scratch_resource_options(),
             )?;
             let prep = self.qmvt_pipeline("affine_qmvt_prep_u4_gs64_f32")?;
-            encoder.set_compute_pipeline_state(&prep);
-            encoder.set_buffer(0, Some(lhs_buffer), 0);
-            encoder.set_buffer(1, Some(&xt), 0);
-            encoder.set_buffer(2, Some(&sums), 0);
-            set_u32_bytes(
-                encoder,
-                3,
-                &[
-                    checked_u32(in_dim, "qmvt in_dim")?,
-                    checked_u32(batch, "qmvt batch")?,
-                ],
-                "qmvt_prep_shape",
-            )?;
-            profile_dispatch();
-            encoder.dispatch_thread_groups(
-                MTLSize::new(
-                    checked_nsuint(lanes.div_ceil(256), "qmvt prep groups")?,
-                    1,
-                    1,
-                ),
-                MTLSize::new(256, 1, 1),
-            );
-            post_dispatch_barrier(encoder);
+            // NOTE: `SARAGOSSA_RUST_QMVT_PREP_REPEAT` (mesure seulement) rejoue la
+            // préparation, idempotente : son surcoût chiffre prep + barrière.
+            for _ in 0..super::flags::qmvt_prep_repeat() {
+                encoder.set_compute_pipeline_state(&prep);
+                encoder.set_buffer(0, Some(lhs_buffer), 0);
+                encoder.set_buffer(1, Some(&xt), 0);
+                encoder.set_buffer(2, Some(&sums), 0);
+                set_u32_bytes(
+                    encoder,
+                    3,
+                    &[
+                        checked_u32(in_dim, "qmvt in_dim")?,
+                        checked_u32(batch, "qmvt batch")?,
+                    ],
+                    "qmvt_prep_shape",
+                )?;
+                profile_dispatch();
+                encoder.dispatch_thread_groups(
+                    MTLSize::new(
+                        checked_nsuint(lanes.div_ceil(256), "qmvt prep groups")?,
+                        1,
+                        1,
+                    ),
+                    MTLSize::new(256, 1, 1),
+                );
+                post_dispatch_barrier(encoder);
+            }
             let main = self.qmvt_pipeline(&format!("affine_qmvt_dev_u4_gs64_f32_r{batch}"))?;
             encoder.set_compute_pipeline_state(&main);
             encoder.set_buffer(0, Some(&xt), 0);

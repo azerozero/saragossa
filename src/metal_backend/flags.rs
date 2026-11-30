@@ -656,3 +656,16 @@ pub(super) fn fast_gather_qmv_enabled(weight: &StackedAffineBuffers) -> bool {
         _ => true,
     }
 }
+
+/// Nombre de préparations `xt`/`sum` du qmv-T device (défaut 1). Mesure seulement :
+/// la préparation est idempotente, la rejouer chiffre son coût avec sa barrière.
+/// `SARAGOSSA_RUST_QMVT_PREP_REPEAT`, borné à 1..=8.
+pub(super) fn qmvt_prep_repeat() -> usize {
+    static REPEAT: OnceLock<usize> = OnceLock::new();
+    *REPEAT.get_or_init(|| {
+        crate::runtime_flags::env_var("SARAGOSSA_RUST_QMVT_PREP_REPEAT")
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    })
+}
