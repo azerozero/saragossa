@@ -211,7 +211,23 @@ kernel void olala_geodesic(
         if (tid == 0u) {
             float norm_sq = 0.0f;
             float dotv = 0.0f;
-            for (uint c = 0u; c < width; ++c) {
+            // Lectures par float4, sommes toujours dans l'ordre des canaux.
+            threadgroup const float4* x4 = (threadgroup const float4*)xs;
+            threadgroup const float4* g4 = (threadgroup const float4*)gs;
+            uint c = 0u;
+            for (; c + 4u <= width; c += 4u) {
+                const float4 xv = x4[c / 4u];
+                const float4 gv = g4[c / 4u];
+                norm_sq += xv.x * xv.x;
+                dotv += xv.x * gv.x;
+                norm_sq += xv.y * xv.y;
+                dotv += xv.y * gv.y;
+                norm_sq += xv.z * xv.z;
+                dotv += xv.z * gv.z;
+                norm_sq += xv.w * xv.w;
+                dotv += xv.w * gv.w;
+            }
+            for (; c < width; ++c) {
                 norm_sq += xs[c] * xs[c];
                 dotv += xs[c] * gs[c];
             }
@@ -257,7 +273,20 @@ kernel void olala_geodesic(
         tsq = tg_sum256(tsq, part, tid);
     }
     if (tid == 0u) {
-        if (!FAST) {
+        if (MODE == 2u) {
+            threadgroup const float4* g4 = (threadgroup const float4*)grad;
+            uint c = 0u;
+            for (; c + 4u <= width; c += 4u) {
+                const float4 v = g4[c / 4u];
+                tsq += v.x * v.x;
+                tsq += v.y * v.y;
+                tsq += v.z * v.z;
+                tsq += v.w * v.w;
+            }
+            for (; c < width; ++c) {
+                tsq += grad[c] * grad[c];
+            }
+        } else if (!FAST) {
             for (uint c = 0u; c < width; ++c) {
                 tsq += grad[c] * grad[c];
             }

@@ -41,8 +41,9 @@ pub(crate) struct OlalaFast {
     /// routeur répartis sur plusieurs threadgroups (somme séquentielle) et
     /// top-k par `simd_max`, sortie des experts en un thread par `(t, j, c)`,
     /// préparation Mamba en deux dispatchs, opérandes des sommes séquentielles
-    /// (géodésiques, `s·q_r` Mamba, softmax d'attention) copiés d'abord en
-    /// mémoire de threadgroup, maximum et `exp` de l'attention en parallèle.
+    /// des géodésiques et du softmax d'attention copiés d'abord en mémoire de
+    /// threadgroup, `s·q_r` Mamba et géodésiques lus par float4, maximum et
+    /// `exp` de l'attention en parallèle.
     pub(crate) reorg: bool,
 }
 

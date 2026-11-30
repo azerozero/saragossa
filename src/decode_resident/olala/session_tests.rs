@@ -135,11 +135,11 @@
 //! l'ordre des rangs, préparation Mamba en deux dispatchs (mêmes opérations
 //! par élément). Ajout du 30 nov. 2026, même tolérance (identité au bit),
 //! fixé avant comparaison : opérandes des sommes séquentielles des
-//! géodésiques, de `s·q_r` Mamba et du softmax d'attention copiés d'abord en
-//! mémoire de threadgroup, maximum et `exp` de l'attention en parallèle,
-//! poids `e/Σe` calculés une fois. Contre la même configuration sans
-//! réorganisation (exacte,
-//! et poids bf16) : logits de chaque appel et états identiques au bit, en
+//! géodésiques et du softmax d'attention copiés d'abord en mémoire de
+//! threadgroup, maximum et `exp` de l'attention en parallèle, poids `e/Σe`
+//! calculés une fois ; sommes des géodésiques et `s·q_r` Mamba lus par
+//! float4, toujours dans l'ordre. Contre la même configuration sans
+//! réorganisation (exacte, et poids bf16) : logits de chaque appel et états identiques au bit, en
 //! morceaux et token par token ; synthétique longueurs 1, 15, 17, 300, réel
 //! 1, 17, 300 et 1000 puis 4 tokens.
 

@@ -295,8 +295,8 @@ kernel void olala_m_head_rows(
 // D·v_r)·silu(z·mimo_z[h,r,pi])` : le thread `r < R` fait le produit
 // séquentiel `s·q_r`, le thread 0 somme les `R` termes dans l'ordre.
 // `MODE` 1 (rapide) : `s·q_r` réduit par `simd_sum` puis entre simdgroups ;
-// 2 (réorganisation exacte, `R·N ≤ 2048`) : `q_r` copié en mémoire de
-// threadgroup par tous les threads avant les mêmes produits séquentiels.
+// 2 (réorganisation exacte, `N % 4 == 0`) : mêmes produits séquentiels lus
+// par float4.
 template <uint MODE>
 kernel void olala_m_state(
     device const float* proj [[buffer(0)]],
@@ -361,11 +361,6 @@ kernel void olala_m_state(
             }
         } else {
             row[tid] = s;
-            if (MODE == 2u) {
-                for (uint r = 0u; r < rank; ++r) {
-                    red[r * n + tid] = qt[(h * rank + r) * n + tid];
-                }
-            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < rank) {
@@ -375,8 +370,15 @@ kernel void olala_m_state(
                     acc += red[tid * groups + g];
                 }
             } else if (MODE == 2u) {
-                for (uint j = 0u; j < n; ++j) {
-                    acc += row[j] * red[tid * n + j];
+                threadgroup const float4* r4 = (threadgroup const float4*)row;
+                device const float4* q4 = (device const float4*)(qt + (h * rank + tid) * n);
+                for (uint j = 0u; j < n / 4u; ++j) {
+                    const float4 a = r4[j];
+                    const float4 b = q4[j];
+                    acc += a.x * b.x;
+                    acc += a.y * b.y;
+                    acc += a.z * b.z;
+                    acc += a.w * b.w;
                 }
             } else {
                 for (uint j = 0u; j < n; ++j) {
@@ -707,7 +709,7 @@ impl OlalaMambaMetal {
                 "olala_m_head",
                 if fast.reductions {
                     "olala_m_state_fast"
-                } else if fast.reorg && layout.rank * layout.n <= 2048 {
+                } else if fast.reorg && layout.n % 4 == 0 {
                     "olala_m_state_reorg"
                 } else {
                     "olala_m_state"
