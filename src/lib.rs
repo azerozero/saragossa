@@ -40,6 +40,7 @@ pub mod memory_guard;
 pub mod metal_backend;
 pub mod mlp;
 pub mod norm;
+pub mod olala_chat;
 pub mod olala_ref;
 pub mod quantization;
 pub mod qwen4_exp;

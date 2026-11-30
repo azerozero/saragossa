@@ -71,6 +71,10 @@ jobs:
             decode_resident::olala::tests::olala_v_layers_metal_match_cpu_reference_synthetic
             decode_resident::olala::tests::olala_m_layers_metal_match_cpu_reference_synthetic
             decode_resident::olala::tests::olala_blocks_metal_match_cpu_reference_synthetic
+            decode_resident::olala::session_tests::olala_session_exact_matches_cpu_reference_synthetic
+            decode_resident::olala::session_tests::olala_session_upstream_matches_cpu_reference_synthetic
+            decode_resident::olala::session_tests::olala_session_generate_reuses_prefix_synthetic
+            decode_resident::olala::session_tests::olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic
             decode_resident::rope_tests::rope_only_llama3_tables_rotate_at_long_positions
             decode_resident::rows_tree_tests::rope_rows_tree_rotates_at_depth
             decode_resident::rows_tree_tests::compact_tree_rows_matches_cpu_and_refuses_invalid_paths

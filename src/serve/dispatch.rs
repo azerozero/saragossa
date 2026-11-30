@@ -570,7 +570,9 @@ impl<S> Queued<S> {
     fn new(job: Job<S>, batching: Option<usize>, state: &ServeState) -> Self {
         match (job, batching) {
             (Job::Http(job), Some(cap)) => {
-                match batch_chat(&job.request, cap, |model| state.model_routes_mtp(model)) {
+                match batch_chat(&job.request, cap, |model| state.model_routes_mtp(model))
+                    .filter(|chat| !state.is_olala_model(chat.model()))
+                {
                     Some(chat) => Self::Batch {
                         model: chat.model().to_string(),
                         job,

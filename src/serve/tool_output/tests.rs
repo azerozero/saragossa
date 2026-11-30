@@ -523,3 +523,20 @@ fn qwen_nullable_string_keeps_native_text_and_rejects_malformed_numbers() {
         .tool_calls
         .is_empty());
 }
+
+#[test]
+fn olala_channels_map_to_reasoning_content_and_tool_calls() {
+    let text = "pense<|channel_end|><|channel_start|>tools<|content|><toolcalls><call id=\"c1\"><name>f</name><arguments>{\"a\": 1}</arguments></call></toolcalls><|channel_end|>";
+    let out = ToolOutputParser::olala(true).parse(text);
+    assert_eq!(out.reasoning.as_deref(), Some("pense"));
+    assert!(out.content.is_empty());
+    assert_eq!(out.tool_calls.len(), 1);
+    assert_eq!(out.tool_calls[0].function.arguments, "{\"a\": 1}");
+    let broken = "<|channel_end|><|channel_start|>tools<|content|><toolcalls><call>";
+    let out = ToolOutputParser::olala(true).parse(broken);
+    assert!(out.tool_calls.is_empty());
+    assert_eq!(out.content, "<toolcalls><call>");
+    let direct = "<|channel_start|>final<|content|>Rome.<|channel_end|>";
+    let out = ToolOutputParser::olala(false).parse(direct);
+    assert_eq!((out.reasoning, out.content.as_str()), (None, "Rome."));
+}

@@ -405,6 +405,10 @@ impl ServeState {
     pub(super) fn invalidate_models(&mut self) {
         for slot in &mut self.models {
             slot.loaded = None;
+            #[cfg(gpu_metal)]
+            {
+                slot.olala = None;
+            }
         }
         #[cfg(any(
             feature = "stt",
@@ -436,6 +440,9 @@ impl ServeState {
     ) -> ServeResult<ServedCompletion> {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
+        if let Some(index) = self.olala_index(&request.model)? {
+            return self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
+        }
         let index = self
             .models
             .iter()
@@ -464,6 +471,9 @@ impl ServeState {
     ) -> ServeResult<ServedCompletion> {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
+        if let Some(index) = self.olala_index(&request.model)? {
+            return self.complete_olala(index, &request, max_tokens, &mut on_event);
+        }
         let index = self
             .models
             .iter()
@@ -621,6 +631,11 @@ impl ServeState {
         &mut self,
         request: &ChatCompletionRequest,
     ) -> ServeResult<Option<super::tool_output::ToolOutputParser>> {
+        if self.is_olala_model(&request.model) {
+            return Ok(Some(super::tool_output::ToolOutputParser::olala(
+                request.parallel_tool_calls(),
+            )));
+        }
         let index = self
             .models
             .iter()
@@ -632,6 +647,160 @@ impl ServeState {
             .as_ref()
             .ok_or_else(|| ServeError::Http("modèle non chargé".into()))?;
         output_parser_for_config(&loaded.llm.assets.config, request)
+    }
+
+    /// Vrai si `model` est un modèle Olala, servi par sa session résidente
+    /// hors du `CausalDecoder` (ni lot, ni cache de préfixe serveur).
+    pub(super) fn is_olala_model(&self, model: &str) -> bool {
+        self.models
+            .iter()
+            .find(|slot| slot.id == model)
+            .is_some_and(|slot| slot.is_olala)
+    }
+
+    /// Indice du slot Olala `model`, chargé au besoin ; `None` hors Olala.
+    fn olala_index(&mut self, model: &str) -> ServeResult<Option<usize>> {
+        if !self.is_olala_model(model) {
+            return Ok(None);
+        }
+        let index = self
+            .models
+            .iter()
+            .position(|slot| slot.id == model)
+            .ok_or_else(|| ServeError::UnknownModel(model.to_string()))?;
+        self.assert_engine_thread();
+        self.clock = self.clock.saturating_add(1);
+        self.models[index].last_used = self.clock;
+        #[cfg(gpu_metal)]
+        if self.models[index].olala.is_none() {
+            self.enforce_model_pool_limit(index);
+            let started = Instant::now();
+            let additional = self.models[index].estimated_model_bytes();
+            self.enforce_memory_budget(additional, Some(index))?;
+            let chat = saragossa::olala_chat::OlalaChat::load(
+                &self.models[index].path,
+                &self.shared.weights.memory_guard,
+            )
+            .map_err(|error| match error {
+                saragossa::InferError::MemoryGuard(error) => ServeError::memory(error.to_string()),
+                other => ServeError::from(other),
+            })?;
+            self.models[index].olala = Some(Box::new(chat));
+            eprintln!(
+                "saragossa serve loaded model={} family=olala in_ms={}",
+                self.models[index].id,
+                started.elapsed().as_millis()
+            );
+        }
+        Ok(Some(index))
+    }
+
+    /// Complétion Olala : rendu `olala.rs`, session résidente, texte à
+    /// marqueurs de canal (découpé par le parseur Olala de la route).
+    #[cfg(gpu_metal)]
+    fn complete_olala(
+        &mut self,
+        index: usize,
+        request: &ChatCompletionRequest,
+        max_tokens: usize,
+        on_event: &mut dyn FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
+    ) -> ServeResult<ServedCompletion> {
+        if request.logprobs == Some(true)
+            || request.response_format.is_some()
+            || !request.stop_texts().is_empty()
+            || request.n.is_some_and(|n| n > 1)
+        {
+            return Err(ServeError::Http(
+                "olala : logprobs, response_format, stop et n > 1 non pris en charge".into(),
+            ));
+        }
+        let messages = request.template_messages();
+        let tools: Vec<String> = request
+            .active_tools()?
+            .iter()
+            .map(|tool| tool.json.clone())
+            .collect();
+        let effort = (request.enable_thinking()? == Some(false)).then_some("none");
+        let options = GenerationOptions {
+            stop_token_ids: Vec::new(),
+            stop_sequences: Vec::new(),
+            temperature: request.temperature.unwrap_or(0.0),
+            top_p: request.top_p.unwrap_or(1.0),
+            top_k: request.top_k.unwrap_or(0),
+            seed: request.sampler_seed(),
+            token_constraint: None,
+        };
+        let model = self.models[index].id.clone();
+        let chat = self.models[index]
+            .olala
+            .as_mut()
+            .ok_or_else(|| ServeError::args(format!("modèle {model} absent après chargement")))?;
+        chat.check_options(&options)
+            .map_err(|error| ServeError::Http(error.to_string()))?;
+        let prompt = chat.encode_chat(&messages, &tools, effort)?;
+        let prompt_tokens = prompt.len();
+        if prompt_tokens.saturating_add(max_tokens) > chat.max_context() {
+            return Err(ServeError::Http(format!(
+                "olala : prompt {prompt_tokens} + max_tokens {max_tokens} > contexte {}",
+                chat.max_context()
+            )));
+        }
+        let started = Instant::now();
+        let start = |model: &str| StreamingCompletionStart {
+            model: model.to_string(),
+            prompt_tokens,
+            reused_prefix_tokens: 0,
+            prefill: started.elapsed(),
+        };
+        let mut start_sent = false;
+        let mut failure = None;
+        let out = chat.generate(&prompt, max_tokens, &options, |delta| {
+            let mut result = Ok(());
+            if !start_sent {
+                start_sent = true;
+                result = on_event(CompletionStreamEvent::Start(&start(&model)));
+            }
+            match result.and_then(|()| on_event(CompletionStreamEvent::Delta(delta))) {
+                Ok(()) => true,
+                Err(error) => {
+                    failure = Some(error);
+                    false
+                }
+            }
+        })?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if !start_sent {
+            on_event(CompletionStreamEvent::Start(&start(&model)))?;
+        }
+        Ok(ServedCompletion {
+            model,
+            finish_reason: if out.stopped { "stop" } else { "length" },
+            matched_stop: None,
+            usage: Usage::new(prompt_tokens, out.tokens.len()),
+            prompt_tokens,
+            reused_prefix_tokens: 0,
+            timings: GenerationTimings {
+                prefill: out.prefill,
+                decode: out.decode,
+                decode_tokens: out.tokens.len(),
+            },
+            total: started.elapsed(),
+            logprobs: None,
+            content: out.text,
+        })
+    }
+
+    #[cfg(not(gpu_metal))]
+    fn complete_olala(
+        &mut self,
+        _index: usize,
+        _request: &ChatCompletionRequest,
+        _max_tokens: usize,
+        _on_event: &mut dyn FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
+    ) -> ServeResult<ServedCompletion> {
+        Err(ServeError::Http("olala : backend Metal requis".into()))
     }
 
     fn ensure_loaded_index(&mut self, index: usize) -> ServeResult<()> {
@@ -675,6 +844,10 @@ impl ServeState {
         let mut any = self.loaded_count() > 0;
         for slot in &mut self.models {
             slot.loaded = None;
+            #[cfg(gpu_metal)]
+            {
+                slot.olala = None;
+            }
         }
         #[cfg(any(
             feature = "stt",
@@ -748,7 +921,7 @@ impl ServeState {
     fn loaded_count(&self) -> usize {
         self.models
             .iter()
-            .filter(|model| model.loaded.is_some())
+            .filter(|model| model.is_occupied())
             .count()
     }
 
@@ -783,11 +956,15 @@ impl ServeState {
             .models
             .iter()
             .enumerate()
-            .filter(|(index, model)| Some(*index) != protected && model.loaded.is_some())
+            .filter(|(index, model)| Some(*index) != protected && model.is_occupied())
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
         let id = self.models[index].id.clone();
         self.models[index].loaded = None;
+        #[cfg(gpu_metal)]
+        {
+            self.models[index].olala = None;
+        }
         eprintln!("saragossa serve evicted model={id} reason=lru-memory");
         Some(id)
     }
@@ -836,6 +1013,11 @@ struct ModelSlot {
     path: PathBuf,
     backend: RuntimeKind,
     loaded: Option<LoadedModel>,
+    /// Session Olala résidente (famille servie hors `CausalDecoder`).
+    #[cfg(gpu_metal)]
+    olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
+    /// Famille Olala, lue une fois dans `config.json` à la création du slot.
+    is_olala: bool,
     last_used: u64,
     estimated_model_bytes: u64,
 }
@@ -847,14 +1029,33 @@ impl ModelSlot {
             path: model.path.clone(),
             backend,
             loaded: None,
+            #[cfg(gpu_metal)]
+            olala: None,
+            is_olala: saragossa::olala_chat::is_olala_model_dir(&model.path),
             last_used: 0,
             estimated_model_bytes: 0,
         }
     }
 
+    /// Poids présents en mémoire : `CausalDecoder` ou session Olala.
+    fn is_occupied(&self) -> bool {
+        #[cfg(gpu_metal)]
+        if self.olala.is_some() {
+            return true;
+        }
+        self.loaded.is_some()
+    }
+
+    /// Occupation estimée ; Olala garde ses poids hors experts en f32 sur GPU,
+    /// au-delà de la taille du fichier.
     fn estimated_model_bytes(&mut self) -> u64 {
         if self.estimated_model_bytes == 0 {
-            self.estimated_model_bytes = estimate_model_bytes(&self.path);
+            self.estimated_model_bytes = if self.is_olala {
+                saragossa::olala_chat::resident_bytes_of_dir(&self.path)
+                    .unwrap_or_else(|_| estimate_model_bytes(&self.path))
+            } else {
+                estimate_model_bytes(&self.path)
+            };
         }
         self.estimated_model_bytes
     }
@@ -2316,6 +2517,47 @@ mod tests {
             path: path.into(),
             hf_repo: None,
         }
+    }
+
+    #[test]
+    fn olala_slot_is_detected_once_and_estimates_resident_bytes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
+        let mut slot = ModelSlot::new(
+            &cfg("o", dir.to_str().expect("invariant: chemin UTF-8")),
+            RuntimeKind::Cpu,
+        );
+        assert!(slot.is_olala);
+        assert!(!slot.is_occupied());
+        let want = saragossa::olala_chat::resident_bytes_of_dir(&dir).expect("invariant: fixture");
+        assert!(
+            want > estimate_model_bytes(&dir),
+            "occupation au-delà du fichier"
+        );
+        assert_eq!(slot.estimated_model_bytes(), want);
+        assert!(!ModelSlot::new(&cfg("a", "/x/a"), RuntimeKind::Cpu).is_olala);
+    }
+
+    #[cfg(gpu_metal)]
+    #[test]
+    #[ignore = "poids réels : SARAGOSSA_OLALA_DIR"]
+    fn olala_slot_counts_as_loaded_and_is_evicted_real() {
+        let dir = std::env::var("SARAGOSSA_OLALA_DIR").expect("SARAGOSSA_OLALA_DIR requis");
+        let args = ServeArgs::parse([
+            "--model".to_string(),
+            format!("o={dir}"),
+            "--model".into(),
+            "a=/x/a".into(),
+        ])
+        .expect("args");
+        let mut state = ServeState::new(&args);
+        assert_eq!(
+            state.olala_index("o").expect("invariant: chargement"),
+            Some(0)
+        );
+        assert_eq!(state.loaded_count(), 1);
+        assert_eq!(state.evict_lru_model(Some(1)).as_deref(), Some("o"));
+        assert_eq!(state.loaded_count(), 0);
+        assert!(state.models[0].olala.is_none());
     }
 
     // Le moteur applique la liste entre deux requêtes : tant qu'il ne l'a pas

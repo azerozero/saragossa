@@ -365,6 +365,33 @@ template [[host_name("olala_expert_out_bf16")]] kernel void olala_expert_out<bfl
     device const float*, device const bfloat*, device const uint*, device const float*,
     device float*, constant uint3&, uint);
 
+// Embedding normalisé L2 du token `id` (`OlalaReference::embed`), 256
+// threads : somme séquentielle par le thread 0, plancher 1e-12, divisions
+// correctement arrondies.
+kernel void olala_embed(
+    device const bfloat* table [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    #pragma METAL fp contract(off)
+    const uint width = dims.y;
+    device const bfloat* row = table + ulong(dims.x) * width;
+    threadgroup float norm;
+    if (tid == 0u) {
+        float ss = 0.0f;
+        for (uint c = 0u; c < width; ++c) {
+            const float v = float(row[c]);
+            ss += v * v;
+        }
+        norm = max(sqrt_cr(ss), 1.0e-12f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = tid; c < width; c += 256u) {
+        out[c] = div_cr(float(row[c]), norm);
+    }
+}
+
 // relu² en place.
 kernel void olala_relu2(
     device float* v [[buffer(0)]],
@@ -386,6 +413,7 @@ struct Kernels {
     expert_in: [ComputePipelineState; 2],
     expert_out: [ComputePipelineState; 2],
     relu2: ComputePipelineState,
+    embed: ComputePipelineState,
 }
 
 /// Poids empilés des experts routés, bf16 quand le checkpoint l'est
@@ -447,7 +475,7 @@ pub(super) struct OlalaMoeMetal {
 }
 
 /// Convertit en bf16 si chaque valeur l'est exactement.
-fn exact_bf16(data: &[f32]) -> Option<Vec<u16>> {
+pub(super) fn exact_bf16(data: &[f32]) -> Option<Vec<u16>> {
     data.iter()
         .all(|v| v.to_bits() & 0xffff == 0)
         .then(|| data.iter().map(|v| (v.to_bits() >> 16) as u16).collect())
@@ -520,6 +548,7 @@ impl OlalaMoeMetal {
                 "olala_expert_out_f32",
                 "olala_expert_out_bf16",
                 "olala_relu2",
+                "olala_embed",
             ],
             false,
         )?
@@ -535,6 +564,7 @@ impl OlalaMoeMetal {
             expert_in: [next()?, next()?],
             expert_out: [next()?, next()?],
             relu2: next()?,
+            embed: next()?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -602,6 +632,10 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Renvoie une erreur si un buffer est illisible.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(super) fn route(&self) -> Result<(Vec<usize>, f32)> {
         let k = self.dims.top_k;
         // Les indices u32 relus comme f32 gardent leurs bits.
@@ -625,6 +659,22 @@ impl OlalaMoeMetal {
             trace,
             sigma,
         ))
+    }
+
+    /// Encode l'embedding normalisé du token `id` de `table` (bf16 `[vocab,
+    /// hidden]`) dans `out` `[hidden]`.
+    pub(super) fn encode_embed(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        table: &Buffer,
+        id: u32,
+        out: &Buffer,
+    ) {
+        encoder.set_compute_pipeline_state(&self.kernels.embed);
+        encoder.set_buffer(0, Some(table), 0);
+        encoder.set_buffer(1, Some(out), 0);
+        set_value(encoder, 2, &[id, self.dims.hidden as u32]);
+        dispatch(encoder, (1, 1), 256);
     }
 
     fn encode_geodesic(

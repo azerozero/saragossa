@@ -1,9 +1,8 @@
 //! Blocs Olala complets sur Metal : mélangeur (V ou M), géodésiques et MoE
 //! dans un même command buffer, sans relecture CPU entre mélangeur et MoE.
 //!
-//! [`OlalaBlocksMetal::forward`] enchaîne toutes les couches d'un token dans
-//! un command buffer ; embeddings et lm_head restent sur CPU jusqu'à la
-//! session résidente (étape 8).
+//! [`OlalaBlocksMetal::encode_layers`] enchaîne toutes les couches d'un token dans
+//! un command buffer ; [`super::OlalaSession`] y ajoute embeddings et lm_head.
 
 use metal::{Buffer, CommandQueue};
 
@@ -16,6 +15,10 @@ use crate::{InferError, Result, Tensor};
 
 /// Sortie d'un bloc par token : résiduel `[T, hidden]`, experts choisis et
 /// marge du routeur par token.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "chemin couche par couche des tests")
+)]
 pub(crate) struct BlockOutput {
     pub(crate) hidden: Tensor,
     pub(crate) routes: Vec<Vec<usize>>,
@@ -24,10 +27,14 @@ pub(crate) struct BlockOutput {
 
 /// Couches V, M et fins de bloc d'Olala sur Metal.
 pub(crate) struct OlalaBlocksMetal {
-    v: OlalaAttnMetal,
-    m: OlalaMambaMetal,
-    moe: OlalaMoeMetal,
-    queue: CommandQueue,
+    pub(super) v: OlalaAttnMetal,
+    pub(super) m: OlalaMambaMetal,
+    pub(super) moe: OlalaMoeMetal,
+    pub(super) queue: CommandQueue,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     hidden: usize,
     layers: usize,
     /// Résiduels alternés entre couches, puis sortie du mélangeur.
@@ -36,14 +43,14 @@ pub(crate) struct OlalaBlocksMetal {
 }
 
 impl OlalaBlocksMetal {
-    /// Charge toutes les couches de `reference`, KV de `capacity` tokens.
+    /// Charge toutes les couches de `reference` (anneau KV de `W + 1` lignes).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, capacity: usize) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference) -> Result<Self> {
         let c = &reference.checkpoint().config;
-        let v = OlalaAttnMetal::new(reference, capacity)?;
+        let v = OlalaAttnMetal::new(reference)?;
         let m = OlalaMambaMetal::new(reference)?;
         let moe = OlalaMoeMetal::new(reference)?;
         let queue = v.executor.device().new_command_queue();
@@ -62,6 +69,10 @@ impl OlalaBlocksMetal {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn rows<'a>(&self, x: &'a Tensor) -> Result<std::slice::ChunksExact<'a, f32>> {
         let (_, width) = x.as_matrix()?;
         if width != self.hidden {
@@ -71,6 +82,10 @@ impl OlalaBlocksMetal {
     }
 
     /// Exécute `encode` dans un command buffer puis lit `out` et la route.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn run(
         &mut self,
         out: &Buffer,
@@ -86,6 +101,10 @@ impl OlalaBlocksMetal {
         Ok((read_f32_buffer(out, self.hidden)?, route, margin))
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn collect(
         rows: usize,
         width: usize,
@@ -112,6 +131,10 @@ impl OlalaBlocksMetal {
     /// # Errors
     ///
     /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn block(&mut self, layer: usize, x: &Tensor) -> Result<BlockOutput> {
         let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
         let out = self.io[1].clone();
@@ -133,6 +156,10 @@ impl OlalaBlocksMetal {
     /// # Errors
     ///
     /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn finish(&mut self, layer: usize, x: &Tensor, y: &Tensor) -> Result<BlockOutput> {
         if x.shape() != y.shape() {
             return Err(InferError::Shape("olala Metal : formes divergentes".into()));
@@ -165,7 +192,8 @@ impl OlalaBlocksMetal {
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur forme, KV plein ou échec Metal.
+    /// Renvoie une erreur sur forme ou échec Metal.
+    #[cfg(test)]
     pub(crate) fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
         let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
         let out = self.io[self.layers % 2].clone();
@@ -173,22 +201,36 @@ impl OlalaBlocksMetal {
         for row in &rows {
             let input = f32_buffer(&self.v.executor, row);
             let (h, _, _) = self.run(&out, |s, encoder| {
-                let y = s.y.clone();
-                for layer in 0..s.layers {
-                    let src = if layer == 0 {
-                        input.clone()
-                    } else {
-                        s.io[layer % 2].clone()
-                    };
-                    let dst = s.io[(layer + 1) % 2].clone();
-                    s.encode_mixer(encoder, layer, &src, &y)?;
-                    s.moe.encode(encoder, layer, &src, &y, &dst)?;
-                }
-                Ok(())
+                s.encode_layers(encoder, &input).map(drop)
             })?;
             hidden.extend(h);
         }
         Tensor::from_vec(vec![rows.len(), self.hidden], hidden)
+    }
+
+    /// Encode toutes les couches d'un token sur `input` `[hidden]` et renvoie
+    /// le buffer du résiduel final.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur sur encodage.
+    pub(super) fn encode_layers(
+        &mut self,
+        encoder: &metal::ComputeCommandEncoderRef,
+        input: &Buffer,
+    ) -> Result<Buffer> {
+        let y = self.y.clone();
+        for layer in 0..self.layers {
+            let src = if layer == 0 {
+                input.clone()
+            } else {
+                self.io[layer % 2].clone()
+            };
+            let dst = self.io[(layer + 1) % 2].clone();
+            self.encode_mixer(encoder, layer, &src, &y)?;
+            self.moe.encode(encoder, layer, &src, &y, &dst)?;
+        }
+        Ok(self.io[self.layers % 2].clone())
     }
 
     fn encode_mixer(

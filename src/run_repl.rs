@@ -28,12 +28,104 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     crate::power_mode::spawn(args.power);
     let model_dir = hf_resolve::resolve_model(&args.model)?;
     eprintln!("saragossa run loading {}", model_dir.display());
-    let mut generator = ReplModel::load(&model_dir, &args)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
+    if saragossa::olala_chat::is_olala_model_dir(&model_dir) {
+        #[cfg(gpu_metal)]
+        {
+            let mut generator = olala::OlalaRepl::load(&model_dir, &args)?;
+            return run_repl_once(&mut reader, &mut writer, &mut generator);
+        }
+        #[cfg(not(gpu_metal))]
+        return Err(cli_error("olala : backend Metal requis"));
+    }
+    let mut generator = ReplModel::load(&model_dir, &args)?;
     run_repl_once(&mut reader, &mut writer, &mut generator)
+}
+
+/// REPL Olala : session résidente Metal, seul le canal `final` est affiché
+/// et gardé dans l'historique.
+#[cfg(gpu_metal)]
+mod olala {
+    use std::io::Write;
+    use std::path::Path;
+
+    use saragossa::{ChatTemplateMessage, GenerationOptions};
+
+    use super::{ChatTurnGenerator, RunArgs};
+    use crate::{cli_error, CliResult, RuntimeKind};
+
+    pub(super) struct OlalaRepl {
+        chat: saragossa::olala_chat::OlalaChat,
+        max_tokens: usize,
+        options: GenerationOptions,
+    }
+
+    impl OlalaRepl {
+        pub(super) fn load(model_dir: &Path, args: &RunArgs) -> CliResult<Self> {
+            if args.backend != RuntimeKind::Metal {
+                return Err(cli_error("olala : backend Metal requis"));
+            }
+            Ok(Self {
+                chat: saragossa::olala_chat::OlalaChat::load(
+                    model_dir,
+                    saragossa::memory_guard::process_memory_guard(),
+                )?,
+                max_tokens: args.max_tokens,
+                options: GenerationOptions {
+                    stop_token_ids: Vec::new(),
+                    stop_sequences: Vec::new(),
+                    temperature: args.temperature,
+                    top_p: args.top_p.unwrap_or(1.0),
+                    top_k: args.top_k.unwrap_or(0),
+                    seed: args.seed,
+                    token_constraint: None,
+                },
+            })
+        }
+    }
+
+    impl ChatTurnGenerator for OlalaRepl {
+        fn generate_turn(
+            &mut self,
+            history: &[ChatTemplateMessage],
+            writer: &mut dyn Write,
+        ) -> CliResult<String> {
+            use saragossa::olala_chat::{OlalaChannel, OlalaChannels};
+            let prompt = self.chat.encode_chat(history, &[], None)?;
+            let mut channels = OlalaChannels::default();
+            let mut answer = String::new();
+            let mut failure = None;
+            let mut show = |parts: Vec<(OlalaChannel, String)>, answer: &mut String| {
+                for (channel, text) in parts {
+                    if channel == OlalaChannel::Final {
+                        answer.push_str(&text);
+                        writer.write_all(text.as_bytes())?;
+                        writer.flush()?;
+                    }
+                }
+                std::io::Result::Ok(())
+            };
+            self.chat
+                .generate(&prompt, self.max_tokens, &self.options, |delta| match show(
+                    channels.push(delta),
+                    &mut answer,
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        failure = Some(error);
+                        false
+                    }
+                })?;
+            if let Some(error) = failure {
+                return Err(Box::new(error));
+            }
+            show(channels.finish(), &mut answer)?;
+            Ok(answer.trim().to_string())
+        }
+    }
 }
 
 fn print_run_help() {

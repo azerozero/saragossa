@@ -2,8 +2,8 @@
 //!
 //! Un token par command buffer et par couche : une projection fusionnée
 //! (`c_q`, `W_A`/`W_B` de K et V, `shift_proj`, `lambda_proj`, `gate_proj`),
-//! normes et token shift, attention à softcap sur le KV bf16 fenêtré
-//! ([`FullAttentionMetalState::encode_attention_decode_softcap`]), combinaison
+//! normes et token shift, attention à softcap sur un anneau KV bf16 de `W + 1`
+//! lignes (fenêtre glissante `[pos − W, pos]`, sans borne de longueur), combinaison
 //! différentielle et gate, puis `mixer_proj`. Chaque kernel transcrit l'ordre
 //! des opérations f32 de la référence CPU (`src/olala_ref/attention.rs`) :
 //! sommes séquentielles, contraction FMA coupée, arrondis bf16 de `q`/`k`/`v`
@@ -12,23 +12,31 @@
 //! Les couches M (Mamba-3 MIMO) passent par [`mamba::OlalaMambaMetal`], les
 //! géodésiques et le MoE par [`moe::OlalaMoeMetal`] ;
 //! [`block::OlalaBlocksMetal`] enchaîne mélangeur et fin de bloc sur GPU sans
-//! relecture intermédiaire.
+//! relecture intermédiaire ; [`session::OlalaSession`] y ajoute embeddings,
+//! lm_head et sampling dans le même command buffer.
 
 mod block;
 mod mamba;
 mod moe;
+mod session;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
 #[cfg(test)]
 use block::OlalaBlocksMetal;
 #[cfg(test)]
 use mamba::OlalaMambaMetal;
 
-use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions, MTLSize};
+use metal::{
+    Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions,
+    MTLSize,
+};
 
 use super::kernels::compile_kernels;
-use super::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -78,17 +86,19 @@ kernel void olala_q_prep(
 
 // K (tg.y = 0) et V (tg.y = 1) d'une tête KV `tg.x`, `d` threads :
 // `(A·B)/R`, token shift `α·brut_{t-1} + (1-α)·brut_t` (absent à la position
-// 0), brut courant rangé dans `prev`, norme RMS `1 + w` de K, arrondi bf16.
+// 0), brut courant rangé dans `prev`, norme RMS `1 + w` de K, arrondi bf16
+// écrit dans la ligne `slot` de l'anneau KV.
 kernel void olala_kv_prep(
     device const float* proj [[buffer(0)]],
     device const float* k_norm [[buffer(1)]],
     device float* prev [[buffer(2)]],
-    device float* k_out [[buffer(3)]],
-    device float* v_out [[buffer(4)]],
+    device bfloat* keys [[buffer(3)]],
+    device bfloat* values [[buffer(4)]],
     constant uint4& dims [[buffer(5)]],
     constant uint4& tpa [[buffer(6)]],
     constant uint2& shift [[buffer(7)]],
     constant float& eps [[buffer(8)]],
+    constant uint& slot [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
@@ -105,15 +115,16 @@ kernel void olala_kv_prep(
         raw += proj[a_off + j * rank + r] * proj[b_off + r * d + tid];
     }
     raw /= float(rank);
-    const uint slot = (is_v ? kv * d : 0u) + j * d + tid;
+    const uint cell = (is_v ? kv * d : 0u) + j * d + tid;
     float value = raw;
     if (dims.w != 0u) {
         const float al = 1.0f / (1.0f + exp(-proj[(is_v ? shift.y : shift.x) + j]));
-        value = al * prev[slot] + (1.0f - al) * raw;
+        value = al * prev[cell] + (1.0f - al) * raw;
     }
-    prev[slot] = raw;
+    prev[cell] = raw;
+    const ulong row_off = ulong(slot) * kv * d + j * d + tid;
     if (is_v) {
-        v_out[j * d + tid] = bf16r(value);
+        values[row_off] = bfloat(bf16r(value));
         return;
     }
     threadgroup float row[1024];
@@ -128,12 +139,13 @@ kernel void olala_kv_prep(
         inv = 1.0f / sqrt(ss / float(d) + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    k_out[j * d + tid] = bf16r((value * inv) * (1.0f + k_norm[tid]));
+    keys[row_off] = bfloat(bf16r((value * inv) * (1.0f + k_norm[tid])));
 }
 
-// Attention decode à softcap, 256 threads par tête q : scores des lignes
-// `window_start..len` (produit séquentiel), `cap·tanh(s·scale/cap)`, softmax
-// séquentiel (thread 0), sortie `Σ (e/Σe)·v` dans l'ordre des lignes.
+// Attention decode à softcap, 256 threads par tête q : scores des `count`
+// positions logiques `first..first+count` (ligne `pos % cap` de l'anneau,
+// produit séquentiel), `cap·tanh(s·scale/cap)`, softmax séquentiel (thread 0),
+// sortie `Σ (e/Σe)·v` dans l'ordre des positions, comme la référence.
 kernel void olala_attention_softcap_bf16(
     device const float* q [[buffer(0)]],
     device const bfloat* keys [[buffer(1)]],
@@ -141,7 +153,7 @@ kernel void olala_attention_softcap_bf16(
     device float* scores [[buffer(3)]],
     device float* out [[buffer(4)]],
     constant uint4& dims [[buffer(5)]],
-    constant uint& window_start [[buffer(6)]],
+    constant uint2& ring [[buffer(6)]],
     constant float2& scale_cap [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]],
     uint q_head [[threadgroup_position_in_grid]]
@@ -150,28 +162,31 @@ kernel void olala_attention_softcap_bf16(
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint d = dims.z;
-    const uint len = dims.w;
+    const uint count = dims.w;
+    const uint first = ring.x;
+    const uint cap = ring.y;
     const uint kv_head = q_head / (q_heads / kv_heads);
     const uint kv_dim = kv_heads * d;
-    const uint base = q_head * len;
-    for (uint r = window_start + tid; r < len; r += 256u) {
+    const ulong base = ulong(q_head) * cap;
+    for (uint i = tid; i < count; i += 256u) {
+        const ulong row = ulong((first + i) % cap) * kv_dim + kv_head * d;
         float dot = 0.0f;
         for (uint c = 0u; c < d; ++c) {
-            dot += q[q_head * d + c] * float(keys[r * kv_dim + kv_head * d + c]);
+            dot += q[q_head * d + c] * float(keys[row + c]);
         }
-        scores[base + r] = tanh(dot * scale_cap.x / scale_cap.y) * scale_cap.y;
+        scores[base + i] = tanh(dot * scale_cap.x / scale_cap.y) * scale_cap.y;
     }
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup float total;
     if (tid == 0u) {
         float max_score = -INFINITY;
-        for (uint r = window_start; r < len; ++r) {
-            max_score = max(max_score, scores[base + r]);
+        for (uint i = 0u; i < count; ++i) {
+            max_score = max(max_score, scores[base + i]);
         }
         float sum = 0.0f;
-        for (uint r = window_start; r < len; ++r) {
-            const float e = exp(scores[base + r] - max_score);
-            scores[base + r] = e;
+        for (uint i = 0u; i < count; ++i) {
+            const float e = exp(scores[base + i] - max_score);
+            scores[base + i] = e;
             sum += e;
         }
         total = sum;
@@ -179,8 +194,9 @@ kernel void olala_attention_softcap_bf16(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     for (uint c = tid; c < d; c += 256u) {
         float acc = 0.0f;
-        for (uint r = window_start; r < len; ++r) {
-            acc += scores[base + r] / total * float(values[r * kv_dim + kv_head * d + c]);
+        for (uint i = 0u; i < count; ++i) {
+            const ulong row = ulong((first + i) % cap) * kv_dim + kv_head * d;
+            acc += scores[base + i] / total * float(values[row + c]);
         }
         out[q_head * d + c] = acc;
     }
@@ -292,14 +308,16 @@ impl Layout {
     }
 }
 
-/// Couche V résidente : poids, KV bf16 et K/V bruts du dernier token.
+/// Couche V résidente : poids, anneau KV bf16 et K/V bruts du dernier token.
 struct VLayer {
     proj: MetalLinearWeightBuffers,
     mixer_proj: MetalLinearWeightBuffers,
     q_norm: Buffer,
     k_norm: Buffer,
     scaler: Buffer,
-    kv: FullAttentionMetalState,
+    /// `[W + 1, kv·d]` bf16 : la position `p` occupe la ligne `p % (W + 1)`.
+    keys: Buffer,
+    values: Buffer,
     /// `[2, kv·d]` f32 : K puis V bruts (avant shift) du dernier token.
     prev: Buffer,
     /// Position absolue du prochain token.
@@ -310,21 +328,29 @@ struct VLayer {
 struct Scratch {
     proj: Buffer,
     q: Buffer,
-    k: Buffer,
-    v: Buffer,
     scores: Buffer,
     ctx: Buffer,
     gated: Buffer,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     y: Buffer,
 }
 
 /// Couches V d'Olala sur Metal, pour le decode hybride.
 pub(crate) struct OlalaAttnMetal {
     executor: MetalExecutor,
-    arena: DecodeResidentState,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
+    queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
     window: usize,
+    /// Lignes de l'anneau KV : `W + 1`.
+    ring: usize,
     eps: f32,
     gate_bias: f32,
     softmax_scale: f32,
@@ -380,22 +406,22 @@ fn dispatch(encoder: &ComputeCommandEncoderRef, groups: (usize, usize), threads:
 }
 
 impl OlalaAttnMetal {
-    /// Charge les couches V de `reference` sur GPU, KV de `capacity` tokens.
+    /// Charge les couches V de `reference` sur GPU, anneau KV de `W + 1`
+    /// lignes par couche.
     ///
     /// Les poids sont copiés en f32 (exacts, la fixture mêle f32 et bf16).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, capacity: usize) -> Result<Self> {
-        // ponytail: KV plein de `capacity` lignes (fenêtre par début de
-        // lecture) ; anneau de W+1 lignes quand la session résidente (étape 8)
-        // devra dépasser 32k tokens.
+    pub(crate) fn new(reference: &OlalaReference) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
+        let ring = c.window + 1;
         let executor = MetalExecutor::new()?;
-        let arena = DecodeResidentState::new(executor.device().clone())?;
+        let queue = executor.device().new_command_queue();
+        let kv_bytes = (ring * layout.kv * layout.d * 2) as u64;
         let mut pipelines = compile_kernels(
             executor.device(),
             SOURCE,
@@ -441,13 +467,12 @@ impl OlalaAttnMetal {
                 q_norm: f32_buffer(&executor, &w.q_norm),
                 k_norm: f32_buffer(&executor, &w.k_norm),
                 scaler: f32_buffer(&executor, &w.scaler),
-                kv: arena.full_attention_dense(
-                    capacity,
-                    layout.heads,
-                    layout.kv,
-                    layout.d,
-                    true,
-                )?,
+                keys: executor
+                    .device()
+                    .new_buffer(kv_bytes, MTLResourceOptions::StorageModePrivate),
+                values: executor
+                    .device()
+                    .new_buffer(kv_bytes, MTLResourceOptions::StorageModePrivate),
                 prev: f32_buffer(&executor, &vec![0.0; 2 * layout.kv * layout.d]),
                 pos: 0,
             }));
@@ -456,19 +481,18 @@ impl OlalaAttnMetal {
         let scratch = Scratch {
             proj: buffer(layout.rows),
             q: buffer(layout.heads * layout.d),
-            k: buffer(layout.kv * layout.d),
-            v: buffer(layout.kv * layout.d),
-            scores: buffer(layout.heads * capacity),
+            scores: buffer(layout.heads * ring),
             ctx: buffer(layout.heads * layout.d),
             gated: buffer(layout.gated()),
             y: buffer(layout.hidden),
         };
         Ok(Self {
             executor,
-            arena,
+            queue,
             kernels,
             layout,
             window: c.window,
+            ring,
             eps: c.norm_eps,
             gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
@@ -483,8 +507,12 @@ impl OlalaAttnMetal {
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche V, sur forme, KV
-    /// plein ou échec Metal.
+    /// Renvoie une erreur si `layer` n'est pas une couche V, sur forme ou
+    /// échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
         let (tokens, width) = x.as_matrix()?;
         if width != self.layout.hidden {
@@ -497,16 +525,26 @@ impl OlalaAttnMetal {
         Tensor::from_vec(vec![tokens, width], out)
     }
 
+    /// Repart de la position 0 : l'anneau est réécrit avant d'être lu et le
+    /// token shift est absent à la position 0.
+    pub(super) fn reset(&mut self) {
+        self.layers.iter_mut().flatten().for_each(|l| l.pos = 0);
+    }
+
     /// Vrai si `layer` est une couche V chargée.
     pub(crate) fn is_attention(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
         // ponytail: un buffer d'entrée par pas ; le bloc complet passe par
         // `OlalaBlocksMetal` sans relecture.
         let x_buf = f32_buffer(&self.executor, x);
-        let command_buffer = self.arena.queue().new_command_buffer().to_owned();
+        let command_buffer = self.queue.new_command_buffer().to_owned();
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
         let y = self.scratch.y.clone();
@@ -521,8 +559,7 @@ impl OlalaAttnMetal {
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche V, KV plein ou sur
-    /// encodage.
+    /// Renvoie une erreur si `layer` n'est pas une couche V ou sur encodage.
     pub(super) fn encode(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
@@ -566,8 +603,8 @@ impl OlalaAttnMetal {
         encoder.set_buffer(0, Some(&scratch.proj), 0);
         encoder.set_buffer(1, Some(&state.k_norm), 0);
         encoder.set_buffer(2, Some(&state.prev), 0);
-        encoder.set_buffer(3, Some(&scratch.k), 0);
-        encoder.set_buffer(4, Some(&scratch.v), 0);
+        encoder.set_buffer(3, Some(&state.keys), 0);
+        encoder.set_buffer(4, Some(&state.values), 0);
         set_value(
             encoder,
             5,
@@ -590,18 +627,38 @@ impl OlalaAttnMetal {
         );
         set_value(encoder, 7, &[lay.shift_k as u32, lay.shift_v as u32]);
         set_value(encoder, 8, &self.eps);
+        set_value(encoder, 9, &((pos % self.ring) as u32));
         dispatch(encoder, (lay.kv, 2), lay.d);
-        state.kv.encode_append_kv(encoder, &scratch.k, &scratch.v)?;
-        post_dispatch_barrier(encoder);
-        state.kv.encode_attention_decode_softcap(
+        // Positions visibles `[pos − W, pos]`, au plus `W + 1` lignes.
+        let first = pos.saturating_sub(self.window);
+        let as_u32 = |v: usize, what: &str| {
+            u32::try_from(v)
+                .map_err(|_| InferError::Config(format!("olala Metal : {what} hors u32")))
+        };
+        encoder.set_compute_pipeline_state(&kernels.attention);
+        encoder.set_buffer(0, Some(&scratch.q), 0);
+        encoder.set_buffer(1, Some(&state.keys), 0);
+        encoder.set_buffer(2, Some(&state.values), 0);
+        encoder.set_buffer(3, Some(&scratch.scores), 0);
+        encoder.set_buffer(4, Some(&scratch.ctx), 0);
+        set_value(
             encoder,
-            &kernels.attention,
-            &scratch.q,
-            &scratch.scores,
-            &scratch.ctx,
-            pos.saturating_sub(self.window),
-            (self.softmax_scale, self.softcap),
-        )?;
+            5,
+            &[
+                lay.heads as u32,
+                lay.kv as u32,
+                lay.d as u32,
+                (pos + 1 - first) as u32,
+            ],
+        );
+        // `first % ring` suffit : seule la ligne `(first + i) % ring` compte.
+        set_value(
+            encoder,
+            6,
+            &[as_u32(first % self.ring, "position")?, self.ring as u32],
+        );
+        set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
+        dispatch(encoder, (lay.heads, 1), 256);
         encoder.set_compute_pipeline_state(&kernels.diff_gate);
         encoder.set_buffer(0, Some(&scratch.ctx), 0);
         encoder.set_buffer(1, Some(&scratch.proj), 0);

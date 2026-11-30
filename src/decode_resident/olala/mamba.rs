@@ -209,6 +209,32 @@ kernel void olala_m_state(
     }
     y[h * p + pi] = acc;
 }
+
+// Arrondis du cache amont en fin d'appel (`round` de la référence) : dernier
+// `k`/`x` en bf16 au plus proche pair et, après un prefill (`dims.w`), angle
+// réduit `rem_euclid(2π)` ; `fmod` est exact.
+kernel void olala_m_round(
+    device float* k [[buffer(0)]],
+    device float* x [[buffer(1)]],
+    device float* angle [[buffer(2)]],
+    constant uint4& dims [[buffer(3)]],
+    constant float& tau [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    #pragma METAL fp contract(off)
+    if (idx < dims.x) {
+        uint b = as_type<uint>(k[idx]);
+        k[idx] = as_type<float>((b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u);
+    }
+    if (idx < dims.y) {
+        uint b = as_type<uint>(x[idx]);
+        x[idx] = as_type<float>((b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u);
+    }
+    if (dims.w != 0u && idx < dims.z) {
+        const float r = fmod(angle[idx], tau);
+        angle[idx] = r < 0.0f ? r + tau : r;
+    }
+}
 "#;
 
 /// Pipelines des couches M.
@@ -216,6 +242,7 @@ struct Kernels {
     bc_norm: ComputePipelineState,
     head: ComputePipelineState,
     state: ComputePipelineState,
+    round: ComputePipelineState,
 }
 
 /// Dimensions de la projection fusionnée `[in_proj ; in_proj_dyn]`.
@@ -304,12 +331,20 @@ struct Scratch {
     coef: Buffer,
     q: Buffer,
     inner: Buffer,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     y: Buffer,
 }
 
 /// Couches M d'Olala sur Metal, pour le decode hybride.
 pub(crate) struct OlalaMambaMetal {
     executor: MetalExecutor,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
@@ -340,7 +375,12 @@ impl OlalaMambaMetal {
         let mut pipelines = compile_kernels(
             executor.device(),
             SOURCE,
-            &["olala_m_bc_norm", "olala_m_head", "olala_m_state"],
+            &[
+                "olala_m_bc_norm",
+                "olala_m_head",
+                "olala_m_state",
+                "olala_m_round",
+            ],
             false,
         )?
         .into_iter();
@@ -353,6 +393,7 @@ impl OlalaMambaMetal {
             bc_norm: next()?,
             head: next()?,
             state: next()?,
+            round: next()?,
         };
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
@@ -406,7 +447,50 @@ impl OlalaMambaMetal {
         })
     }
 
+    /// Arrondit l'état de toutes les couches M comme le cache amont en fin
+    /// d'appel : dernier `k`/`x` en bf16, angle réduit mod 2π si `prefill`.
+    pub(super) fn encode_round(&self, encoder: &ComputeCommandEncoderRef, prefill: bool) {
+        let lay = self.layout;
+        let k_len = lay.heads * lay.rank * lay.n;
+        let a_len = lay.heads * lay.angles;
+        let total = k_len.max(lay.inner()).max(a_len);
+        encoder.set_compute_pipeline_state(&self.kernels.round);
+        for state in self.layers.iter().flatten().filter(|s| s.pos > 0) {
+            let last = (state.pos + 1) % 2;
+            bind(encoder, &[&state.k[last], &state.x[last], &state.angle]);
+            set_value(
+                encoder,
+                3,
+                &[
+                    k_len as u32,
+                    lay.inner() as u32,
+                    a_len as u32,
+                    u32::from(prefill),
+                ],
+            );
+            set_value(encoder, 4, &std::f32::consts::TAU);
+            dispatch(encoder, (total.div_ceil(256), 1), 256);
+        }
+    }
+
+    /// États à remettre à zéro avant une nouvelle séquence (SSM et angle).
+    pub(super) fn reset_buffers(&self) -> impl Iterator<Item = &Buffer> {
+        self.layers
+            .iter()
+            .flatten()
+            .flat_map(|l| [&l.ssm, &l.angle])
+    }
+
+    /// Repart de la position 0 (après remise à zéro de [`Self::reset_buffers`]).
+    pub(super) fn reset(&mut self) {
+        self.layers.iter_mut().flatten().for_each(|l| l.pos = 0);
+    }
+
     /// Vrai si `layer` est une couche M chargée.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn is_mamba(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
@@ -418,6 +502,10 @@ impl OlalaMambaMetal {
     ///
     /// Renvoie une erreur si `layer` n'est pas une couche M, sur forme ou
     /// échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
         let (tokens, width) = x.as_matrix()?;
         if width != self.layout.hidden {
@@ -430,6 +518,10 @@ impl OlalaMambaMetal {
         Tensor::from_vec(vec![tokens, width], out)
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
         // ponytail: un buffer d'entrée par pas, comme les couches V ; le bloc
         // complet passe par `OlalaBlocksMetal` sans relecture.

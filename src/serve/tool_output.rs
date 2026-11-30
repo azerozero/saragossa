@@ -45,6 +45,58 @@ impl ToolFamily {
 pub(super) enum ToolOutputParser {
     Flint(Box<FlintOutputParser>),
     Framed(Box<FramedParser>),
+    Olala(Box<OlalaParser>),
+}
+
+/// Canaux Olala : `analysis` → raisonnement, `final` → contenu, `tools` →
+/// appels XML émis à la fin du canal (`<toolcalls>` complet).
+pub(super) struct OlalaParser {
+    channels: saragossa::olala_chat::OlalaChannels,
+    tools: String,
+    calls: usize,
+    max_calls: usize,
+}
+
+impl OlalaParser {
+    fn events(
+        &mut self,
+        parts: Vec<(saragossa::olala_chat::OlalaChannel, String)>,
+        done: bool,
+    ) -> Vec<FlintEvent> {
+        use saragossa::olala_chat::OlalaChannel;
+        let mut events = Vec::new();
+        for (channel, text) in parts {
+            match channel {
+                OlalaChannel::Analysis => events.push(FlintEvent::Reasoning(text)),
+                OlalaChannel::Final => content_event(&mut events, text),
+                OlalaChannel::Tools => self.tools.push_str(&text),
+            }
+        }
+        if (done && !self.tools.is_empty()) || self.tools.contains("</toolcalls>") {
+            let raw = std::mem::take(&mut self.tools);
+            let calls = saragossa::olala_chat::parse_olala_tool_calls(&raw);
+            // Canal `tools` illisible : rendu en contenu plutôt que perdu.
+            if calls.is_empty() {
+                content_event(&mut events, raw);
+            }
+            for call in calls {
+                if self.calls >= self.max_calls {
+                    break;
+                }
+                self.calls += 1;
+                events.push(FlintEvent::ToolCall(ToolCall {
+                    index: Some(self.calls - 1),
+                    id: call.id,
+                    kind: "function",
+                    function: ToolCallFunction {
+                        name: call.name,
+                        arguments: call.arguments,
+                    },
+                }));
+            }
+        }
+        events
+    }
 }
 
 impl From<FlintOutputParser> for ToolOutputParser {
@@ -54,6 +106,16 @@ impl From<FlintOutputParser> for ToolOutputParser {
 }
 
 impl ToolOutputParser {
+    /// Parseur des canaux Olala, outils déclarés ou non.
+    pub(super) fn olala(parallel: bool) -> Self {
+        Self::Olala(Box::new(OlalaParser {
+            channels: saragossa::olala_chat::OlalaChannels::default(),
+            tools: String::new(),
+            calls: 0,
+            max_calls: if parallel { MAX_CALLS } else { 1 },
+        }))
+    }
+
     pub(super) fn new(family: ToolFamily, tools: Vec<Value>, parallel: bool) -> Self {
         if family == ToolFamily::Flint {
             return FlintOutputParser::new(tools, parallel).into();
@@ -79,6 +141,10 @@ impl ToolOutputParser {
     pub(super) fn push(&mut self, delta: &str) -> Vec<FlintEvent> {
         match self {
             Self::Flint(p) => p.push(delta),
+            Self::Olala(p) => {
+                let parts = p.channels.push(delta);
+                p.events(parts, false)
+            }
             Self::Framed(p) => {
                 let mut events = Vec::new();
                 // Borner aussi un delta unique, indépendamment du budget de génération.
@@ -97,6 +163,10 @@ impl ToolOutputParser {
     pub(super) fn finish(&mut self) -> Vec<FlintEvent> {
         match self {
             Self::Flint(p) => p.finish(),
+            Self::Olala(p) => {
+                let parts = p.channels.finish();
+                p.events(parts, true)
+            }
             Self::Framed(p) => {
                 let mut events = Vec::new();
                 p.drain(true, &mut events);
@@ -107,6 +177,7 @@ impl ToolOutputParser {
     pub(super) fn has_tool_calls(&self) -> bool {
         match self {
             Self::Flint(p) => p.has_tool_calls(),
+            Self::Olala(p) => p.calls > 0,
             Self::Framed(p) => p.calls > 0,
         }
     }
