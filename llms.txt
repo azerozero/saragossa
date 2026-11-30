@@ -28,5 +28,5 @@
 
 - [Hooks locaux](prek.toml): fmt, clippy, gitleaks, deny, audit et machete
 - [Politique de dépendances](deny.toml): advisories, licences et sources
-- [Release](release-plz.toml): versions, changelog, tags et crates.io
+- [Release](release-plz.toml): versions, changelog et tags (pas de crates.io)
 - [Workflows](.github/workflows/): Rust, SAST, docs, nightly et release

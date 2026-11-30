@@ -44,8 +44,9 @@ Sont concernés :
 
 - Le binaire `saragossa`, sa bibliothèque Rust et leur configuration par défaut.
 - Le chargement des modèles et des tenseurs, les buffers et les kernels Metal.
-- L'API locale exposée par `saragossa serve` : chat, transcription, synthèse
-  vocale et embeddings.
+- L'API locale exposée par `saragossa serve`, sur toutes ses routes et tous
+  ses listeners : HTTP, WebSocket (`/v1/realtime`, débruitage), h2c et
+  WebTransport, avec le certificat généré.
 - Les fichiers et métadonnées distribués avec les assets des releases GitHub.
 - La formule Homebrew `azerozero/tap/saragossa`.
 

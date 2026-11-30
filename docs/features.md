@@ -16,7 +16,13 @@ emplacement ; les gardes portent sur leurs entrées et leurs dépendances.
 | `denoise` | DeepFilterNet3 CPU, commande `enhance` et route `/v1/audio/enhance` | `dep:rustfft`, `dep:hound` |
 | `embed` | Embedder texte e5-small | Aucune |
 | `serve` | Serveur HTTP/Unix et commandes `serve`, `bench-serve` | Aucune |
-| `decision` | Têtes de décision, lectures empaquetées et classifieurs | Aucune |
+| `decision` | Têtes de décision, classifieurs, routes `/v1/decide` et `/v1/systemone` | Aucune |
+| `ws` | WebSocket de `serve` : `/v1/realtime` et `/v1/audio/enhance/ws` | `dep:sha1_smol`, `dep:base64` |
+
+Deux features restent hors `default`, pour le débruitage en flux de
+[voice-isolation.md](voice-isolation.md) : `h2` (listener HTTP/2 h2c) et
+`webtransport` (HTTP/3 WebTransport, Rust 1.88 ou plus). `/v1/realtime` exige
+aussi `stt` et `tts`.
 
 Le classifieur spéculatif sur embeddings nécessite `decision` **et** `embed`.
 Sans lui, le routage heuristique du cœur LLM reste disponible. `serve` n'active
@@ -101,5 +107,6 @@ for feature in "${features[@]}"; do
 done
 ```
 
-La [conception des profils TOML](design/configuration.md) décrit l'étape
-suivante. `--profile` et le rechargement à chaud ne sont pas implémentés.
+Les features choisissent le code compilé ; les
+[profils TOML](design/configuration.md) règlent ensuite le serveur et ne
+réactivent jamais une modalité absente du binaire.
