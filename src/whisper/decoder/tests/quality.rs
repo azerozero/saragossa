@@ -72,3 +72,37 @@ fn quality_whisper_five_seconds_silence_is_empty() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "quality: Whisper local et Metal requis, aucun téléchargement"]
+fn quality_whisper_translate_french_voice_to_english() -> Result<()> {
+    let path = local_whisper_tiny_dir()
+        .ok_or_else(|| InferError::Config("snapshot Whisper local requis".into()))?;
+    let model = WhisperModel::from_model_dir(path)?;
+    let runtime = live_runtime();
+    let voice = voice_16k();
+    let (french, _) = model.transcribe(&voice, "fr", runtime)?;
+    // `auto` détecte le français et pose son token : même préfixe que `fr`.
+    assert_eq!(
+        model.translate(&voice, "auto", runtime)?.0,
+        model.translate(&voice, "fr", runtime)?.0
+    );
+    for lang in ["fr", "auto"] {
+        let (english, language) = model.translate(&voice, lang, runtime)?;
+        eprintln!("{lang}: {french:?} -> {english:?}");
+        assert_eq!(language, lang);
+        assert!(!english.trim().is_empty(), "traduction vide");
+        assert_ne!(english, french, "la tâche translate doit changer le texte");
+        // Oracle grossier mais indépendant : l'anglais n'a pas d'accents.
+        assert!(
+            !english.contains(['é', 'è', 'à', 'ê', 'ç']),
+            "texte non anglais: {english:?}"
+        );
+    }
+    let verbose = model.translate_verbose(&voice, "auto", runtime)?;
+    eprintln!("verbose auto: {:?}", verbose.text);
+    assert_eq!(verbose.language, "fr", "langue source détectée");
+    assert!(!verbose.segments.is_empty());
+    assert!(!verbose.text.contains(['é', 'è', 'à', 'ê', 'ç']));
+    Ok(())
+}

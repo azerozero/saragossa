@@ -7,6 +7,9 @@
 //!   tokens `<|t.tt|>`. `stream=true` répond en SSE : un
 //!   `transcript.text.delta` par morceau de texte décodé, puis
 //!   `transcript.text.done` avec le texte complet, identique à `json`.
+//! - `POST /v1/audio/translations` : même multipart et mêmes formats de
+//!   sortie (sans `stream`), tâche Whisper `<|translate|>` : texte anglais.
+//!   Comme OpenAI, pas de langue cible ; la langue source est détectée.
 //! - `POST /v1/audio/transcriptions/stream` : session à entrée incrémentale.
 //!   Le corps est du PCM s16le mono 16 kHz brut ; `X-Saragossa-STT-Session`
 //!   reprend une session (absent : nouvelle session), `X-Saragossa-STT-Language`
@@ -129,6 +132,26 @@ pub(super) fn handle_transcription<S: Write>(
     content_type: Option<&str>,
     body: &[u8],
 ) -> ServeResult<()> {
+    handle_audio_text(stream, audio, content_type, body, false)
+}
+
+/// Sert `POST /v1/audio/translations` : vers l'anglais, langue source détectée.
+pub(super) fn handle_translation<S: Write>(
+    stream: &mut S,
+    audio: &mut AudioState,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> ServeResult<()> {
+    handle_audio_text(stream, audio, content_type, body, true)
+}
+
+fn handle_audio_text<S: Write>(
+    stream: &mut S,
+    audio: &mut AudioState,
+    content_type: Option<&str>,
+    body: &[u8],
+    translate: bool,
+) -> ServeResult<()> {
     let content_type = content_type
         .ok_or_else(|| ServeError::Http("Content-Type multipart/form-data requis".to_string()))?;
     let boundary = extract_boundary(content_type).ok_or_else(|| {
@@ -139,10 +162,26 @@ pub(super) fn handle_transcription<S: Write>(
         .iter()
         .find(|field| field.name == "file")
         .ok_or_else(|| ServeError::Http("champ multipart 'file' requis".to_string()))?;
-    let language = text_field(&fields, "language").unwrap_or_else(|| "auto".to_string());
+    // La traduction n'a pas de langue cible (toujours l'anglais) : un champ
+    // `language` y est ignoré, comme chez OpenAI qui ne le définit pas.
+    let language = match text_field(&fields, "language") {
+        Some(language) if !translate => language,
+        _ => "auto".to_string(),
+    };
     let format = text_field(&fields, "response_format")
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if !matches!(
+        format.as_str(),
+        "" | "json" | "text" | "verbose_json" | "srt" | "vtt"
+    ) {
+        return Err(ServeError::InvalidParameter {
+            param: "response_format",
+            message: "valeurs acceptées: json, text, srt, vtt, verbose_json",
+        });
+    }
+    // `srt` et `vtt` sont rendus depuis les segments horodatés.
+    let subtitles = matches!(format.as_str(), "srt" | "vtt");
     let verbose = format == "verbose_json";
     let streaming = text_field(&fields, "stream").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     check_granularities(
@@ -156,6 +195,18 @@ pub(super) fn handle_transcription<S: Write>(
             }),
         verbose,
     )?;
+    if streaming && subtitles {
+        return Err(ServeError::InvalidParameter {
+            param: "stream",
+            message: "incompatible avec response_format=srt|vtt",
+        });
+    }
+    if streaming && translate {
+        return Err(ServeError::InvalidParameter {
+            param: "stream",
+            message: "non pris en charge par /v1/audio/translations",
+        });
+    }
     if streaming && verbose {
         return Err(ServeError::InvalidParameter {
             param: "stream",
@@ -166,17 +217,59 @@ pub(super) fn handle_transcription<S: Write>(
     if streaming {
         return send_transcription_sse(stream, audio, &samples, &language);
     }
-    if verbose {
+    if verbose || subtitles {
         let transcript = audio.with_stt(|model, runtime| {
-            Ok(model.transcribe_verbose(&samples, &language, runtime)?)
+            Ok(if translate {
+                model.translate_verbose(&samples, &language, runtime)?
+            } else {
+                model.transcribe_verbose(&samples, &language, runtime)?
+            })
         })?;
+        if subtitles {
+            return send_text(
+                stream,
+                &subtitles_text(&transcript.segments, format == "vtt"),
+            );
+        }
         return send_json(stream, 200, &transcript, Vec::new());
     }
-    let text = audio.transcribe(&samples, &language)?;
+    let text = if translate {
+        audio.with_stt(|model, runtime| Ok(model.translate(&samples, &language, runtime)?.0))?
+    } else {
+        audio.transcribe(&samples, &language)?
+    };
     if format == "text" {
         return send_text(stream, &text);
     }
     send_json(stream, 200, &json!({ "text": text }), Vec::new())
+}
+
+/// Sous-titres SRT ou WebVTT, un bloc par segment horodaté.
+fn subtitles_text(segments: &[saragossa::whisper::WhisperSegment], vtt: bool) -> String {
+    let stamp = |seconds: f32| {
+        let millis = (f64::from(seconds.max(0.0)) * 1000.0).round() as u64;
+        let (h, m, s, ms) = (
+            millis / 3_600_000,
+            millis / 60_000 % 60,
+            millis / 1000 % 60,
+            millis % 1000,
+        );
+        let sep = if vtt { '.' } else { ',' };
+        format!("{h:02}:{m:02}:{s:02}{sep}{ms:03}")
+    };
+    let mut out = String::from(if vtt { "WEBVTT\n\n" } else { "" });
+    for (index, segment) in segments.iter().enumerate() {
+        if !vtt {
+            out.push_str(&format!("{}\n", index + 1));
+        }
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            stamp(segment.start),
+            stamp(segment.end),
+            segment.text.trim()
+        ));
+    }
+    out
 }
 
 fn check_granularities(values: impl Iterator<Item = String>, verbose: bool) -> ServeResult<()> {
@@ -857,6 +950,65 @@ mod tests {
         assert!(
             response.starts_with("HTTP/1.1 400 ") && response.contains("30 s"),
             "{response}"
+        );
+    }
+
+    #[test]
+    fn translations_route_validates_like_transcriptions() {
+        // `stream=true` seul n'est refusé que par la route de traduction.
+        let multipart = "POST /v1/audio/translations HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=B\r\n";
+        for (fields, status, needle) in [
+            (vec![("file", "x"), ("stream", "true")], "400", "stream"),
+            (
+                vec![
+                    ("file", "x"),
+                    ("response_format", "srt"),
+                    ("stream", "true"),
+                ],
+                "400",
+                "stream",
+            ),
+            (
+                vec![("file", "x"), ("response_format", "docx")],
+                "400",
+                "response_format",
+            ),
+            (vec![("model", "whisper-1")], "400", "file"),
+        ] {
+            let (result, response) = route(multipart, &form(&fields));
+            assert!(result.is_err());
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")) && response.contains(needle),
+                "{fields:?}: {response}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtitles_follow_srt_and_webvtt_layouts() {
+        let segment = |id, start, end, text: &str| saragossa::whisper::WhisperSegment {
+            id,
+            seek: 0,
+            start,
+            end,
+            text: text.to_string(),
+            tokens: Vec::new(),
+            temperature: 0.0,
+            avg_logprob: 0.0,
+            compression_ratio: 1.0,
+            no_speech_prob: 0.0,
+        };
+        let segments = [
+            segment(0, 0.0, 2.5, " Hello."),
+            segment(1, 3_661.25, 3_662.0, " World."),
+        ];
+        assert_eq!(
+            subtitles_text(&segments, false),
+            "1\n00:00:00,000 --> 00:00:02,500\nHello.\n\n2\n01:01:01,250 --> 01:01:02,000\nWorld.\n\n"
+        );
+        assert_eq!(
+            subtitles_text(&segments, true),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nHello.\n\n01:01:01.250 --> 01:01:02.000\nWorld.\n\n"
         );
     }
 

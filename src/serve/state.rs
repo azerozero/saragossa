@@ -197,6 +197,11 @@ impl ServeState {
         }
     }
 
+    /// Magasin `/v1/responses` commun aux moteurs.
+    pub(super) fn responses(&self) -> Arc<super::responses::store::ResponseStore> {
+        Arc::clone(&self.shared.responses)
+    }
+
     /// Moteurs demandés par `--engines`.
     pub(super) fn engines(&self) -> usize {
         self.args.engines

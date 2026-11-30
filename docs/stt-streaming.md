@@ -12,6 +12,9 @@ Requête `multipart/form-data` compatible OpenAI : `file` (WAV), `language`
 | `json` (défaut) | `<\|notimestamps\|>` | `{"text": …}` |
 | `text` | `<\|notimestamps\|>` | texte brut |
 | `verbose_json` | tokens `<\|t.tt\|>` | `text`, `language`, `duration`, `segments[]` |
+| `srt`, `vtt` | tokens `<\|t.tt\|>` | sous-titres SRT ou WebVTT, un bloc par segment |
+
+Un autre `response_format` répond 400. `srt` et `vtt` n'acceptent pas `stream`.
 
 Chaque segment porte `id`, `seek`, `start`, `end`, `text`, `tokens`,
 `temperature` (toujours 0), `avg_logprob`, `compression_ratio` et
@@ -48,6 +51,26 @@ et un caractère UTF-8 incomplet attendent le token suivant. La concaténation
 des deltas égale `text`, qui égale la réponse `json`. `verbose_json` n'accepte
 pas `stream`. Une erreur après les en-têtes produit un événement
 `{"type":"error",…}` puis la fermeture.
+
+## Traduction vers l'anglais : `POST /v1/audio/translations`
+
+Même multipart, mêmes formats audio et mêmes `response_format` que la
+transcription, sur la même voie audio temps réel et sous la même garde
+mémoire. Le préfixe Whisper porte `<|translate|>` au lieu de `<|transcribe|>` :
+le texte rendu est en anglais. Comme chez OpenAI, il n'y a pas de langue
+cible ; un champ `language` est ignoré. La langue source est détectée sur
+les logits qui suivent `<|startoftranscript|>` (un pas de décodeur par fenêtre
+de 30 s) puis posée dans le préfixe, car `<|translate|>` sans token de langue
+dégrade nettement la sortie ; `verbose_json` la rend dans `language`.
+`stream=true` répond 400.
+Un modèle anglais seul (`*.en`, sans `<|translate|>`) répond 500 avec un
+message explicite. Whisper large-v3-turbo n'a pas été entraîné à la
+traduction : préférer `small`, `medium` ou `large-v3`.
+
+```sh
+curl --unix-socket /tmp/saragossa-serve.sock http://localhost/v1/audio/translations \
+  -F file=@entretien.mp3 -F response_format=srt
+```
 
 ## Entrée en flux : `POST /v1/audio/transcriptions/stream`
 

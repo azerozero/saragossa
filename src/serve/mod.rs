@@ -225,7 +225,12 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             args.engines
         );
     }
-    let shared = shared::EngineShared::default();
+    let shared = shared::EngineShared {
+        responses: std::sync::Arc::new(responses::store::ResponseStore::new(
+            args.responses_store_mib << 20,
+        )),
+        ..Default::default()
+    };
     let mut state = state::ServeState::with_shared(&args, shared.clone());
     // NOTE: en relais séquentiel, le moteur précharge après la sortie du parent.
     #[cfg(unix)]

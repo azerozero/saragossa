@@ -47,6 +47,8 @@ use super::state::ServeState;
 pub(super) struct Front {
     pub(super) api_key: Option<String>,
     pub(super) model_ids: Vec<String>,
+    /// Magasin `/v1/responses`, commun avec les moteurs.
+    pub(super) responses: Arc<super::responses::store::ResponseStore>,
     #[cfg(feature = "denoise")]
     pub(super) enhance: super::enhance::EnhanceService,
 }
@@ -56,6 +58,7 @@ impl Front {
         Self {
             api_key,
             model_ids,
+            responses: Arc::default(),
             #[cfg(feature = "denoise")]
             enhance: super::enhance::EnhanceService::new(None),
         }
@@ -237,8 +240,9 @@ where
     S: ServeStream,
     A: FnOnce(Dispatcher<S>) -> ServeResult<()> + Send + 'static,
 {
-    #[cfg(feature = "denoise")]
     let front = Front {
+        responses: state.responses(),
+        #[cfg(feature = "denoise")]
         enhance: super::enhance::EnhanceService::new(state.audio_mut().enhance_path()),
         ..front
     };
@@ -335,7 +339,10 @@ impl Route {
     /// Voie de la route.
     fn lane(self) -> Lane {
         match self {
-            Self::Transcriptions | Self::TranscriptionStream | Self::Diarization => Lane::Stt,
+            Self::Transcriptions
+            | Self::Translations
+            | Self::TranscriptionStream
+            | Self::Diarization => Lane::Stt,
             Self::Speech => Lane::Tts,
             _ => Lane::Main,
         }

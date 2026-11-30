@@ -1,4 +1,5 @@
-//! Profil Responses texte/fonctions, historique fourni par le client et sans stockage.
+//! Profil Responses texte/fonctions. L'historique vient du client ou d'une
+//! réponse stockée en mémoire (`store`, `previous_response_id`, voir [`store`]).
 
 use std::io::Write;
 
@@ -13,25 +14,39 @@ use super::streaming::{CompletionSink, CompletionStreamEvent};
 use super::tool_output::ToolOutputParser;
 
 mod request;
+pub(super) mod store;
 #[cfg(test)]
 mod tests;
 use request::Request;
+use store::ResponseStore;
 
 pub(super) fn handle<S: Write>(
     stream: &mut S,
     state: &mut ServeState,
     body: &[u8],
 ) -> ServeResult<()> {
-    let request = Request::parse(body, state.max_tokens_cap())?;
+    let store = state.responses();
+    let mut request = Request::parse(body, state.max_tokens_cap(), Some(store.as_ref()))?;
+    // Magasin désactivé (`--responses-store-mib 0`) : la réponse dit `store: false`.
+    request.store &= store.enabled();
     let parser = state.response_output_parser(&request.chat)?;
-    let response = Response::new(&request);
+    let mut response = Response::new(&request);
+    let keep = request.store.then_some(request.input_items);
     if request.chat.stream {
         let mut sink = ResponsesSse::new(stream, response, parser);
         let result = state.complete_streaming(request.chat, None, |event| sink.event(event));
-        sink.finish(result)
+        let sent = sink.finish(result);
+        if let Some(items) = keep {
+            if matches!(
+                sink.response.value["status"].as_str(),
+                Some("completed" | "incomplete")
+            ) {
+                store.insert(sink.response.value, items);
+            }
+        }
+        sent
     } else {
         let completion = state.complete(request.chat, None)?;
-        let mut response = response;
         response.value["output"] = output(&completion.content, parser, completion.finish_reason);
         // NOTE: tous les logprobs vont au premier texte, appels d'outils compris.
         if let Some(logprobs) = &completion.logprobs {
@@ -43,7 +58,127 @@ pub(super) fn handle<S: Write>(
             }
         }
         response.complete(&completion);
-        send_json(stream, 200, &response.value, completion.metric_headers())
+        let sent = send_json(stream, 200, &response.value, completion.metric_headers());
+        if let Some(items) = keep {
+            store.insert(response.value, items);
+        }
+        sent
+    }
+}
+
+/// Routes de lecture du magasin, servies hors thread moteur :
+/// `GET|DELETE /v1/responses/{id}` et `GET /v1/responses/{id}/input_items`.
+/// `None` : chemin ou méthode étrangers au magasin.
+pub(super) fn route_stored<S: Write>(
+    stream: &mut S,
+    store: &ResponseStore,
+    method: &str,
+    path: &str,
+    query: &str,
+) -> Option<ServeResult<()>> {
+    let rest = path.strip_prefix("/v1/responses/")?;
+    let (id, items) = match rest.split_once('/') {
+        Some((id, "input_items")) => (id, true),
+        Some(_) => return None,
+        None => (rest, false),
+    };
+    if id.is_empty() || !matches!((method, items), ("GET", _) | ("DELETE", false)) {
+        return None;
+    }
+    let not_found = |stream: &mut S| {
+        let body = json!({"error":{"message":format!("Response with id '{id}' not found."),
+            "type":"invalid_request_error","param":null,"code":null}});
+        send_json(stream, 404, &body, Vec::new())
+    };
+    if method == "DELETE" {
+        return Some(if store.delete(id) {
+            send_json(
+                stream,
+                200,
+                &json!({"id":id,"object":"response","deleted":true}),
+                Vec::new(),
+            )
+        } else {
+            not_found(stream)
+        });
+    }
+    let Some(stored) = store.get(id) else {
+        return Some(not_found(stream));
+    };
+    if !items {
+        return Some(send_json(stream, 200, stored.response.as_ref(), Vec::new()));
+    }
+    Some(match ItemsPage::parse(query) {
+        Ok(page) => send_json(stream, 200, &page.list(&stored.input_items), Vec::new()),
+        Err(error) => Err(error),
+    })
+}
+
+/// Pagination de `input_items` : `limit` (1 à 100, défaut 20), `order`
+/// (`desc` par défaut, comme OpenAI) et curseur `after`.
+struct ItemsPage {
+    limit: usize,
+    ascending: bool,
+    after: Option<String>,
+}
+
+impl ItemsPage {
+    fn parse(query: &str) -> ServeResult<Self> {
+        let mut page = Self {
+            limit: 20,
+            ascending: false,
+            after: None,
+        };
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "limit" => {
+                    page.limit = value
+                        .parse()
+                        .ok()
+                        .filter(|limit| (1..=100).contains(limit))
+                        .ok_or(ServeError::InvalidParameter {
+                            param: "limit",
+                            message: "entier de 1 à 100",
+                        })?;
+                }
+                "order" => {
+                    page.ascending = match value {
+                        "asc" => true,
+                        "desc" => false,
+                        _ => {
+                            return Err(ServeError::InvalidParameter {
+                                param: "order",
+                                message: "asc ou desc",
+                            })
+                        }
+                    };
+                }
+                "after" => page.after = Some(value.to_owned()),
+                // `include[]` et autres options d'affichage : sans effet ici.
+                _ => {}
+            }
+        }
+        Ok(page)
+    }
+
+    fn list(&self, items: &[Value]) -> Value {
+        let mut ordered: Vec<&Value> = items.iter().collect();
+        if !self.ascending {
+            ordered.reverse();
+        }
+        let start = self.after.as_deref().map_or(0, |after| {
+            ordered
+                .iter()
+                .position(|item| item["id"] == after)
+                .map_or(ordered.len(), |index| index + 1)
+        });
+        let rest = &ordered[start.min(ordered.len())..];
+        let data: Vec<&Value> = rest.iter().take(self.limit).copied().collect();
+        json!({"object":"list","data":data,
+            "first_id":data.first().map(|item| &item["id"]),
+            "last_id":data.last().map(|item| &item["id"]),
+            "has_more":rest.len() > data.len()})
     }
 }
 
@@ -106,7 +241,8 @@ impl Response {
             value: json!({
                 "id":identity("resp"),"object":"response","created_at":created_now(),
                 "status":"in_progress","model":request.chat.model,"output":[],"error":null,
-                "incomplete_details":null,"usage":null,"store":false,"background":false,
+                "incomplete_details":null,"usage":null,
+                "store":request.store,"background":false,
                 "instructions":request.options.get("instructions"),
                 "max_output_tokens":request.chat.max_tokens(),
                 "temperature":request.chat.temperature.unwrap_or(0.0),
@@ -115,7 +251,7 @@ impl Response {
                 "tool_choice":request.options.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or(json!("auto")),
                 "tools":request.options.get("tools").cloned().unwrap_or(json!([])),
                 "text":{"format":{"type":"text"}},"truncation":"disabled",
-                "metadata":{},"previous_response_id":null
+                "metadata":{},"previous_response_id":request.previous_response_id
             }),
         }
     }

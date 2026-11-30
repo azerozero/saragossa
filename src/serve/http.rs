@@ -38,8 +38,8 @@ use super::state::{ServeState, ServedCompletion};
 use super::streaming::{CompletionSink, CompletionStreamEvent};
 #[cfg(feature = "stt")]
 use super::stt::{
-    handle_transcription, handle_transcription_stream, StreamChunkHeaders, STT_FINAL_HEADER,
-    STT_LANGUAGE_HEADER, STT_SESSION_HEADER,
+    handle_transcription, handle_transcription_stream, handle_translation, StreamChunkHeaders,
+    STT_FINAL_HEADER, STT_LANGUAGE_HEADER, STT_SESSION_HEADER,
 };
 use super::tool_output::ToolOutputParser;
 
@@ -295,6 +295,15 @@ pub(super) fn route_front<S: Write>(
             None => send_error(stream, 503, "listener WebTransport non activé"),
         })());
     }
+    if let Some(result) = super::responses::route_stored(
+        stream,
+        &front.responses,
+        &request.method,
+        path,
+        request.path.split_once('?').map_or("", |(_, query)| query),
+    ) {
+        return Some(result);
+    }
     if request.method == "GET" && path == "/v1/models" {
         let models = ModelsResponse::from_ids(&super::reload::model_ids(&front.model_ids));
         return Some(send_json(stream, 200, &models, Vec::new()));
@@ -380,6 +389,13 @@ fn route_engine<S: Write>(
             request.header("content-type"),
             &request.body,
         ),
+        #[cfg(feature = "stt")]
+        Route::Translations => handle_translation(
+            stream,
+            state.audio_mut(),
+            request.header("content-type"),
+            &request.body,
+        ),
         #[cfg(feature = "diar")]
         Route::Diarization => handle_diarization(
             stream,
@@ -415,7 +431,7 @@ fn route_engine<S: Write>(
             "modalité décision absente : recompiler avec --features decision",
         ),
         #[cfg(not(feature = "stt"))]
-        Route::Transcriptions | Route::TranscriptionStream => send_error(
+        Route::Transcriptions | Route::Translations | Route::TranscriptionStream => send_error(
             stream,
             501,
             "modalité STT absente : recompiler avec --features stt",
@@ -1009,6 +1025,7 @@ pub(super) enum Route {
     Messages,
     CountTokens,
     Transcriptions,
+    Translations,
     TranscriptionStream,
     Diarization,
     Speech,
@@ -1032,6 +1049,7 @@ impl Route {
             "/v1/messages" => Self::Messages,
             "/v1/messages/count_tokens" => Self::CountTokens,
             "/v1/audio/transcriptions" => Self::Transcriptions,
+            "/v1/audio/translations" => Self::Translations,
             "/v1/audio/transcriptions/stream" => Self::TranscriptionStream,
             "/v1/audio/diarization" => Self::Diarization,
             "/v1/audio/speech" => Self::Speech,
@@ -1061,6 +1079,7 @@ impl Route {
         matches!(
             self,
             Self::Transcriptions
+                | Self::Translations
                 | Self::TranscriptionStream
                 | Self::Diarization
                 | Self::Speech
@@ -1350,7 +1369,10 @@ mod tests {
         let Some(request) = read_or_reject(stream, |s| read_request(s, read_deadline))? else {
             return Ok(());
         };
-        let front = Front::new(api_key.map(str::to_string), state.model_ids());
+        let front = Front {
+            responses: state.responses(),
+            ..Front::new(api_key.map(str::to_string), state.model_ids())
+        };
         if let Some(result) = route_front(stream, &front, &request) {
             return reply_on_error(stream, result);
         }
@@ -1383,8 +1405,8 @@ mod tests {
             ("/v1/messages/count_tokens", "{", 400),
             (
                 "/v1/responses",
-                r#"{"model":"fixture","input":"x","store":true}"#,
-                501,
+                r#"{"model":"fixture","input":"x","previous_response_id":"resp_absent"}"#,
+                400,
             ),
             (
                 "/v1/responses",

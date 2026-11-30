@@ -1,14 +1,53 @@
-//! Conversion du profil Responses sans stockage vers le chat du moteur.
+//! Conversion du profil Responses vers le chat du moteur ; l'historique
+//! vient du client ou d'une réponse stockée (`previous_response_id`).
 
 use saragossa::chat_template::{canonical_json, AssistantBlock};
 use serde_json::{json, Value};
 
 use super::super::error::{ServeError, ServeResult};
 use super::super::protocol::ChatCompletionRequest;
+use super::store::ResponseStore;
 
 pub(super) struct Request {
     pub chat: ChatCompletionRequest,
     pub options: Value,
+    /// `store` demandé (défaut `true`, comme OpenAI).
+    pub store: bool,
+    pub previous_response_id: Option<String>,
+    /// Contexte d'entrée complet (historique chaîné puis entrée du tour),
+    /// items normalisés et identifiés, tel que stocké.
+    pub input_items: Vec<Value>,
+}
+
+/// Item d'entrée au format stocké : `type` explicite, contenu en parties
+/// typées, identifiant attribué s'il manque.
+fn normalized(mut item: Value) -> Value {
+    // Un item non objet est refusé plus loin ; l'indexation mutable paniquerait.
+    if !item.is_object() {
+        return item;
+    }
+    if item.get("type").is_none() {
+        item["type"] = json!("message");
+    }
+    if item["type"] == "message" {
+        if let Some(text) = item["content"].as_str() {
+            let kind = if item["role"] == "assistant" {
+                "output_text"
+            } else {
+                "input_text"
+            };
+            item["content"] = json!([{"type":kind,"text":text}]);
+        }
+    }
+    if item.get("id").is_none_or(Value::is_null) {
+        let prefix = if item["type"] == "message" {
+            "msg"
+        } else {
+            "item"
+        };
+        item["id"] = json!(super::identity(prefix));
+    }
+    item
 }
 
 fn invalid(field: &str) -> ServeError {
@@ -45,19 +84,18 @@ fn text(value: &Value) -> ServeResult<String> {
 }
 
 impl Request {
-    pub fn parse(body: &[u8], cap: usize) -> ServeResult<Self> {
+    /// `store` résout `previous_response_id` ; sans magasin, il est refusé.
+    pub fn parse(body: &[u8], cap: usize, store: Option<&ResponseStore>) -> ServeResult<Self> {
         let mut value: Value = serde_json::from_slice(body).map_err(|_| invalid("JSON"))?;
         let fields = value.as_object().ok_or_else(|| invalid("corps"))?;
         for (key, val) in fields {
             match key.as_str() {
-                "previous_response_id" | "background" if !val.is_null() => {
+                "background" if !val.is_null() => {
                     return Err(ServeError::not_implemented(format!("Responses: {key}")));
                 }
-                "store" if val == &Value::Bool(true) => {
-                    return Err(ServeError::not_implemented("Responses: store=true"));
-                }
-                "store" if !val.is_null() && val != &Value::Bool(false) => {
-                    return Err(invalid("store"))
+                "store" if !val.is_null() && !val.is_boolean() => return Err(invalid("store")),
+                "previous_response_id" if !val.is_null() && !val.is_string() => {
+                    return Err(invalid("previous_response_id"))
                 }
                 "model"
                 | "input"
@@ -85,88 +123,94 @@ impl Request {
                 .ok_or_else(|| invalid("instructions"))?;
             messages.push(json!({"role":"system", "content":instructions}));
         }
+        let previous_response_id = value
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut input_items = match &previous_response_id {
+            Some(id) => store
+                .and_then(|store| store.get(id))
+                .ok_or(ServeError::InvalidParameter {
+                    param: "previous_response_id",
+                    message: "réponse précédente introuvable (inconnue, expirée, supprimée ou non stockée)",
+                })?
+                .history(),
+            None => Vec::new(),
+        };
+        match value.get("input") {
+            Some(Value::String(input)) => {
+                input_items.push(normalized(json!({"role":"user","content":input})));
+            }
+            Some(Value::Array(items)) => input_items.extend(items.iter().cloned().map(normalized)),
+            _ => return Err(invalid("input")),
+        }
         let mut calls = std::collections::HashSet::new();
         // Le template flint représente les retours par position. Les call_id
         // servent à les réordonner selon les appels, même s'ils arrivent à l'envers.
         let mut pending = std::collections::VecDeque::new();
         let mut results = std::collections::HashMap::new();
-        match value.get("input") {
-            Some(Value::String(input)) => messages.push(json!({"role":"user", "content":input})),
-            Some(Value::Array(items)) => {
-                for item in items {
-                    let kind = match item.get("type") {
-                        None => "message",
-                        Some(Value::String(kind)) => kind.as_str(),
-                        _ => return Err(invalid("input.type")),
-                    };
-                    match kind {
-                        "message" => {
-                            let role = string(item, "role")?;
-                            if !pending.is_empty() && role != "assistant" {
-                                return Err(invalid("function_call_output manquant"));
-                            }
-                            if !matches!(role, "user" | "assistant" | "system" | "developer") {
-                                return Err(invalid("role"));
-                            }
-                            messages
-                                .push(json!({"role":if role == "developer" {"system"} else {role},
+        for item in &input_items {
+            let kind = match item.get("type") {
+                None => "message",
+                Some(Value::String(kind)) => kind.as_str(),
+                _ => return Err(invalid("input.type")),
+            };
+            match kind {
+                "message" => {
+                    let role = string(item, "role")?;
+                    if !pending.is_empty() && role != "assistant" {
+                        return Err(invalid("function_call_output manquant"));
+                    }
+                    if !matches!(role, "user" | "assistant" | "system" | "developer") {
+                        return Err(invalid("role"));
+                    }
+                    messages.push(json!({"role":if role == "developer" {"system"} else {role},
                             "content":text(&item["content"])?}));
+                }
+                "function_call" => {
+                    if !results.is_empty() {
+                        return Err(invalid("retours d'outils incomplets"));
+                    }
+                    let id = string(item, "call_id")?;
+                    if !calls.insert(id.to_owned()) {
+                        return Err(invalid("call_id dupliqué"));
+                    }
+                    pending.push_back(id.to_owned());
+                    let name = string(item, "name")?;
+                    let arguments = string(item, "arguments")?;
+                    let parsed: Value =
+                        serde_json::from_str(arguments).map_err(|_| invalid("arguments"))?;
+                    if !parsed.is_object() {
+                        return Err(invalid("arguments"));
+                    }
+                    let call = json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}});
+                    if let Some(last) = messages.last_mut().filter(|m| m["tool_calls"].is_array()) {
+                        if let Some(previous) = last["tool_calls"].as_array_mut() {
+                            previous.push(call);
                         }
-                        "function_call" => {
-                            if !results.is_empty() {
-                                return Err(invalid("retours d'outils incomplets"));
-                            }
-                            let id = string(item, "call_id")?;
-                            if !calls.insert(id.to_owned()) {
-                                return Err(invalid("call_id dupliqué"));
-                            }
-                            pending.push_back(id.to_owned());
-                            let name = string(item, "name")?;
-                            let arguments = string(item, "arguments")?;
-                            let parsed: Value = serde_json::from_str(arguments)
-                                .map_err(|_| invalid("arguments"))?;
-                            if !parsed.is_object() {
-                                return Err(invalid("arguments"));
-                            }
-                            let call = json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}});
-                            if let Some(last) =
-                                messages.last_mut().filter(|m| m["tool_calls"].is_array())
-                            {
-                                if let Some(previous) = last["tool_calls"].as_array_mut() {
-                                    previous.push(call);
-                                }
-                            } else {
-                                messages.push(
-                                    json!({"role":"assistant","content":null,"tool_calls":[call]}),
-                                );
-                            }
-                        }
-                        "function_call_output" => {
-                            let id = string(item, "call_id")?;
-                            if !pending.iter().any(|pending| pending == id)
-                                || results.contains_key(id)
-                            {
-                                return Err(invalid("call_id du retour"));
-                            }
-                            results.insert(id.to_owned(), text(&item["output"])?);
-                            if results.len() == pending.len() {
-                                for id in pending.drain(..) {
-                                    let content = results
-                                        .remove(&id)
-                                        .ok_or_else(|| invalid("call_id du retour"))?;
-                                    messages.push(
-                                        json!({"role":"tool","tool_call_id":id,"content":content}),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(ServeError::not_implemented("Responses: type d'item input"))
+                    } else {
+                        messages
+                            .push(json!({"role":"assistant","content":null,"tool_calls":[call]}));
+                    }
+                }
+                "function_call_output" => {
+                    let id = string(item, "call_id")?;
+                    if !pending.iter().any(|pending| pending == id) || results.contains_key(id) {
+                        return Err(invalid("call_id du retour"));
+                    }
+                    results.insert(id.to_owned(), text(&item["output"])?);
+                    if results.len() == pending.len() {
+                        for id in pending.drain(..) {
+                            let content = results
+                                .remove(&id)
+                                .ok_or_else(|| invalid("call_id du retour"))?;
+                            messages
+                                .push(json!({"role":"tool","tool_call_id":id,"content":content}));
                         }
                     }
                 }
+                _ => return Err(ServeError::not_implemented("Responses: type d'item input")),
             }
-            _ => return Err(invalid("input")),
         }
         if !pending.is_empty() {
             return Err(invalid("function_call_output manquant"));
@@ -315,7 +359,10 @@ impl Request {
         chat.active_tools()?;
         Ok(Self {
             chat,
+            store: value.get("store").and_then(Value::as_bool).unwrap_or(true),
             options: value,
+            previous_response_id,
+            input_items,
         })
     }
 }

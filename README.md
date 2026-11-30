@@ -129,9 +129,11 @@ the **single-user latency × Apple Silicon** quadrant:
 | `GET /v1/models` | Served models |
 | `POST /v1/chat/completions` | OpenAI-compatible chat (SSE or not), `response_format`: `json_object`, `json_schema`, `logprobs` / `top_logprobs` |
 | `POST /v1/completions` | Legacy Completions, scoring only (`echo: true`, `max_tokens: 0`): per-token logprobs and perplexity |
-| `POST /v1/responses` | Stateless text and function calls (JSON or SSE) |
+| `POST /v1/responses` | Text and function calls (JSON or SSE), in-memory `store` + `previous_response_id` |
+| `GET`/`DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` | Read or delete a stored response (see [Responses](#responses-text-and-function-calls)) |
 | `POST /v1/messages` | Anthropic Messages shim + `tool_use` (drivable by Claude Code) |
-| `POST /v1/audio/transcriptions` | Whisper STT (multipart `file`: WAV, MP3, M4A/AAC, OGG Vorbis/Opus, WebM Opus, FLAC; `json`/`text`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
+| `POST /v1/audio/transcriptions` | Whisper STT (multipart `file`: WAV, MP3, M4A/AAC, OGG Vorbis/Opus, WebM Opus, FLAC; `json`/`text`/`srt`/`vtt`/`verbose_json`, SSE `stream=true`, opt-in `--stt-model`) |
+| `POST /v1/audio/translations` | Whisper speech-to-English (same multipart and formats, no `stream`; see [docs/stt-streaming.md](docs/stt-streaming.md)) |
 | `POST /v1/audio/transcriptions/stream` | Whisper STT with incremental input (chunked PCM, see [docs/stt-streaming.md](docs/stt-streaming.md)) |
 | `POST /v1/audio/speech` | Qwen3 TTS (JSON → `response_format` `wav`/`pcm`, chunked with `stream: true`; opt-in `--tts-model`; see [Details](#streaming-audio-over-http)) |
 | `POST /v1/embeddings` | e5-small embeddings (opt-in `--embed-model`) |
@@ -338,10 +340,36 @@ the API key. Bind `--host 0.0.0.0` directly only on a trusted network.
 
 ### Responses: text and function calls
 
-`POST /v1/responses` accepts client-provided history without server-side storage
-(`store: false`). JSON and SSE preserve the same text/function-call order. Replay
-all output items in `input`, then append `function_call_output` items associated
-by `call_id`; assistant text between calls and results is accepted.
+`POST /v1/responses` accepts client-provided history. JSON and SSE preserve the
+same text/function-call order. Replay all output items in `input`, then append
+`function_call_output` items associated by `call_id`; assistant text between
+calls and results is accepted.
+
+Like OpenAI, `store` defaults to `true`: each completed or incomplete response
+is kept **in memory only** (never on disk, lost on restart), with its full
+input context. `GET /v1/responses/{id}` returns it, `DELETE` removes it and
+`GET /v1/responses/{id}/input_items` lists the input items (`limit` 1-100,
+default 20, `order` `desc` by default, `after` cursor). A new request with
+`previous_response_id` replays the stored inputs and outputs before its own
+`input`, turn after turn; `instructions` are not carried over. The replayed
+prompt extends the previous one, so the block prefix cache reuses its KV.
+The store is shared by all engines and bounded: `--responses-store-mib N`
+(default 64, `0` disables it and every response reports `store: false`),
+at most 1024 responses, 24 h each, least recently used evicted first; a
+single response larger than the cap is not stored. An unknown, expired or
+deleted id returns 404 on the read routes and 400
+(`param: "previous_response_id"`) on `POST`. Send `store: false` to keep a
+response out of memory.
+
+```sh
+S=/tmp/saragossa-serve.sock
+ID=$(curl -s --unix-socket $S http://localhost/v1/responses \
+  -d '{"model":"qwen","input":"My name is Ada."}' | jq -r .id)
+curl -s --unix-socket $S http://localhost/v1/responses \
+  -d "{\"model\":\"qwen\",\"input\":\"What is my name?\",\"previous_response_id\":\"$ID\"}"
+curl -s --unix-socket $S http://localhost/v1/responses/$ID/input_items
+curl -s --unix-socket $S -X DELETE http://localhost/v1/responses/$ID
+```
 
 Tools run in non-strict mode when `strict` is omitted, `null`, or `false`.
 Every tool in the returned response explicitly includes `"strict": false`.
