@@ -38,6 +38,21 @@
 //!   d'accord à 32 et 128 tokens rapportés.
 //!
 //! Le défaut est la configuration la plus rapide qui tient v3.
+//!
+//! Verdict v3 du 30 nov. 2026 (`olala_corpus_v3_real`, même corpus) :
+//!
+//! | configuration | KL moy | KL p99 | accord 32 / 128 | v3 |
+//! |---|---|---|---|---|
+//! | exact | 0 | 0 | 76 / 46 | tenu |
+//! | poids bf16 + reorg | 6,56e-4 | 6,21e-3 | 76 / 45 | moyenne ≥ 5,4e-4 |
+//! | + attention en ligne | 5,34e-4 | 7,13e-3 | 78 / 43 | p99 ; écart `bash_loop` marge 0,73 |
+//! | + sommes en arbre | 5,17e-4 | 6,84e-3 | 78 / 45 | p99 ; écart `chat_pt` marge 1,87 |
+//! | tous | 5,96e-4 | 6,89e-3 | 80 / 44 | moyenne, p99, 2 écarts |
+//!
+//! Aucun levier numérique ne tient v3 : leurs statistiques tombent sur le
+//! plancher (états bf16 amont : 5,38e-4 / 6,84e-3) et le franchissent par
+//! les mêmes bascules rares (KL max 0,73 à 1,08, médiane ≤ 1,7e-5). Les
+//! réorganisations, identiques au bit, tiennent v3 trivialement : défaut.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::env_dir;
@@ -397,6 +412,13 @@ fn olala_corpus_v3_real() {
         ..OlalaFast::EXACT
     };
     let configs = [
+        (
+            "reorg seul",
+            OlalaFast {
+                reorg: true,
+                ..OlalaFast::EXACT
+            },
+        ),
         ("défaut actuel (poids + reorg)", base),
         (
             "+ attention en ligne",
