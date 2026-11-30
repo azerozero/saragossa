@@ -39,6 +39,13 @@
 //!   < 5e-2) ;
 //! - réel : greedy 32 identique au fork llama.cpp sur les 4 prompts, prefill
 //!   par morceaux par défaut (test existant, inchangé).
+//!
+//! Mesures du 30 nov. 2026, seuils tenus : synthétique et réel identiques au
+//! bit dans tous les scénarios et morceaux, référence CPU synthétique logits
+//! ≤ 7,6e-5 et KL ≤ 5,2e-11, greedy 32 identique au fork sur les 4 prompts.
+//! Débit prefill réel (loadavg < 2, secteur) : 512 tokens 22,7 → 281,9 tok/s,
+//! 4096 tokens 20,3 → 242,7 tok/s (201,9 → 16,9 s) en morceaux de 256 contre
+//! token par token ; 64 et 1024 un peu en dessous ; decode inchangé.
 
 use super::{OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
