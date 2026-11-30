@@ -441,6 +441,14 @@ impl OlalaCheckpoint {
         })
     }
 
+    /// Noms et formes de tous les tenseurs du checkpoint.
+    pub fn tensor_shapes(&self) -> impl Iterator<Item = (&str, &[usize])> {
+        self.header
+            .tensors
+            .iter()
+            .map(|(name, entry)| (name.as_str(), entry.shape.as_slice()))
+    }
+
     fn entry(&self, name: &str) -> Result<&ShardTensorEntry> {
         self.header
             .tensors
