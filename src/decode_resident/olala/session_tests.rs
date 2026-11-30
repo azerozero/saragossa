@@ -149,6 +149,15 @@
 //! secteur : prefill 512 de 227-284 à 638-646 tok/s, prefill 4096 de 199-210
 //! à 426-516 tok/s, decode à 512 de 21,7-22,0 à 57,8-60,6 tok/s, decode à
 //! 4096 de 17,5-17,7 à 38,4-38,5 tok/s.
+//!
+//! Verdict v2 final (30 nov. 2026, même test) : défaut tenu (prefill de 300 :
+//! KL max 2,8e-4, moyenne 2,7e-5 ; token par token identique au bit à
+//! l'exact), greedy 32 du fork identique sur les 4 prompts, référence CPU
+//! réelle KL 1,3e-5. Avec les noyaux hors défaut réécrits depuis (attention
+//! par blocs, état Mamba par simdgroup, experts regroupés), réductions et
+//! tous les leviers passent cette fois et l'attention seule échoue encore :
+//! la frontière tient à une bascule d'expert en quasi-égalité, le défaut
+//! n'est pas changé sur ce tirage.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
