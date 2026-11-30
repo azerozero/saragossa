@@ -220,6 +220,7 @@ fn handle_audio_text<S: Write>(
     if verbose || subtitles {
         let transcript = audio.with_stt(|model, runtime| {
             Ok(if translate {
+                require_translation(model)?;
                 model.translate_verbose(&samples, &language, runtime)?
             } else {
                 model.transcribe_verbose(&samples, &language, runtime)?
@@ -234,7 +235,10 @@ fn handle_audio_text<S: Write>(
         return send_json(stream, 200, &transcript, Vec::new());
     }
     let text = if translate {
-        audio.with_stt(|model, runtime| Ok(model.translate(&samples, &language, runtime)?.0))?
+        audio.with_stt(|model, runtime| {
+            require_translation(model)?;
+            Ok(model.translate(&samples, &language, runtime)?.0)
+        })?
     } else {
         audio.transcribe(&samples, &language)?
     };
@@ -243,6 +247,21 @@ fn handle_audio_text<S: Write>(
     }
     send_json(stream, 200, &json!({ "text": text }), Vec::new())
 }
+
+/// Un modèle anglais seul (`*.en`) n'a pas `<|translate|>` : erreur client
+/// (400), pas une panne d'inférence.
+fn require_translation(model: &saragossa::WhisperModel) -> ServeResult<()> {
+    if model.can_translate() {
+        Ok(())
+    } else {
+        Err(TRANSLATION_UNSUPPORTED)
+    }
+}
+
+const TRANSLATION_UNSUPPORTED: ServeError = ServeError::InvalidParameter {
+    param: "model",
+    message: "modèle Whisper anglais seul (sans <|translate|>) : traduction indisponible, servir un modèle multilingue",
+};
 
 /// Sous-titres SRT ou WebVTT, un bloc par segment horodaté.
 fn subtitles_text(segments: &[saragossa::whisper::WhisperSegment], vtt: bool) -> String {
@@ -982,6 +1001,18 @@ mod tests {
                 "{fields:?}: {response}"
             );
         }
+    }
+
+    #[test]
+    fn english_only_model_translation_is_a_client_error() {
+        assert_eq!(
+            super::super::http::error_status(&TRANSLATION_UNSUPPORTED),
+            400
+        );
+        assert!(matches!(
+            TRANSLATION_UNSUPPORTED,
+            ServeError::InvalidParameter { param: "model", .. }
+        ));
     }
 
     #[test]

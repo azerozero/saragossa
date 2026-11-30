@@ -63,7 +63,7 @@ les logits qui suivent `<|startoftranscript|>` (un pas de décodeur par fenêtre
 de 30 s) puis posée dans le préfixe, car `<|translate|>` sans token de langue
 dégrade nettement la sortie ; `verbose_json` la rend dans `language`.
 `stream=true` répond 400.
-Un modèle anglais seul (`*.en`, sans `<|translate|>`) répond 500 avec un
+Un modèle anglais seul (`*.en`, sans `<|translate|>`) répond 400 (`param: "model"`) avec un
 message explicite. Whisper large-v3-turbo n'a pas été entraîné à la
 traduction : préférer `small`, `medium` ou `large-v3`.
 

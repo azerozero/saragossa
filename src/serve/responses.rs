@@ -2,6 +2,7 @@
 //! réponse stockée en mémoire (`store`, `previous_response_id`, voir [`store`]).
 
 use std::io::Write;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -34,17 +35,9 @@ pub(super) fn handle<S: Write>(
     let keep = request.store.then_some(request.input_items);
     if request.chat.stream {
         let mut sink = ResponsesSse::new(stream, response, parser);
+        sink.keep = keep.map(|items| (store, items));
         let result = state.complete_streaming(request.chat, None, |event| sink.event(event));
-        let sent = sink.finish(result);
-        if let Some(items) = keep {
-            if matches!(
-                sink.response.value["status"].as_str(),
-                Some("completed" | "incomplete")
-            ) {
-                store.insert(sink.response.value, items);
-            }
-        }
-        sent
+        sink.finish(result)
     } else {
         let completion = state.complete(request.chat, None)?;
         response.value["output"] = output(&completion.content, parser, completion.finish_reason);
@@ -58,11 +51,10 @@ pub(super) fn handle<S: Write>(
             }
         }
         response.complete(&completion);
-        let sent = send_json(stream, 200, &response.value, completion.metric_headers());
         if let Some(items) = keep {
-            store.insert(response.value, items);
+            response.keep(&store, items);
         }
-        sent
+        send_json(stream, 200, &response.value, completion.metric_headers())
     }
 }
 
@@ -182,8 +174,24 @@ impl ItemsPage {
     }
 }
 
+/// Identifiant unique (compteur du processus) et imprévisible : l'id d'une
+/// réponse stockée suffit à la lire ou la supprimer, il ne doit pas se deviner.
 fn identity(prefix: &str) -> String {
-    format!("{prefix}_{}", ChatCompletionChunk::stream_id())
+    format!(
+        "{prefix}_{}_{:016x}{:016x}",
+        ChatCompletionChunk::stream_id(),
+        random_u64(),
+        random_u64()
+    )
+}
+
+/// 64 bits imprévisibles sans dépendance : SipHash à clés aléatoires du
+/// processus (`RandomState`), dont chaque instance dérive une clé distincte.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
 }
 
 fn message(text: &str, status: &str) -> Value {
@@ -256,6 +264,14 @@ impl Response {
         }
     }
 
+    /// Stocke la réponse terminée ; refusée par le magasin (plus grosse que
+    /// son plafond), elle annonce `store: false`.
+    fn keep(&mut self, store: &ResponseStore, items: Vec<Value>) {
+        if !store.insert(self.value.clone(), items) {
+            self.value["store"] = json!(false);
+        }
+    }
+
     fn complete(&mut self, completion: &ServedCompletion) {
         self.value["model"] = json!(completion.model);
         let incomplete = completion.finish_reason == "length";
@@ -291,6 +307,9 @@ struct ResponsesSse<'a, S> {
     text_index: Option<usize>,
     /// Logprobs reçus dont le texte n'est pas encore émis.
     logprobs: Vec<LogprobEntry>,
+    /// Magasin et contexte d'entrée si `store` : la réponse terminée y entre
+    /// avant l'événement final, qui porte alors le `store` effectif.
+    keep: Option<(Arc<ResponseStore>, Vec<Value>)>,
 }
 
 impl<'a, S: Write> ResponsesSse<'a, S> {
@@ -305,6 +324,7 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
             items: Vec::new(),
             text_index: None,
             logprobs: Vec::new(),
+            keep: None,
         }
     }
 
@@ -500,6 +520,9 @@ impl<S: Write> CompletionSink for ResponsesSse<'_, S> {
         })?;
         self.response.value["output"] = json!(self.items);
         self.response.complete(&completion);
+        if let Some((store, items)) = self.keep.take() {
+            self.response.keep(&store, items);
+        }
         self.terminal = true;
         let kind = if completion.finish_reason == "length" {
             "response.incomplete"

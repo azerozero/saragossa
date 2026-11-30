@@ -693,7 +693,7 @@ fn previous_response_id_chains_stored_inputs_outputs_and_function_results() {
             call_id = call["call_id"].clone();
         }
         previous = response.value["id"].as_str().map(str::to_owned);
-        store.insert(response.value, request.input_items);
+        assert!(store.insert(response.value, request.input_items));
     }
     let last = store
         .get(previous.as_deref().unwrap_or_default())
@@ -739,7 +739,7 @@ fn stored_routes_get_delete_and_page_input_items() {
         .as_str()
         .expect("invariant: id")
         .to_owned();
-    store.insert(response.value, request.input_items);
+    assert!(store.insert(response.value, request.input_items));
     let call = |method: &str, path: &str, query: &str| {
         let mut wire = Vec::new();
         route_stored(&mut wire, &store, method, path, query).map(|result| {
@@ -784,5 +784,45 @@ fn stored_routes_get_delete_and_page_input_items() {
         let (status, missing) = call(method, &path, "").expect("invariant: routée");
         assert_eq!(status, "404");
         assert_eq!(missing["error"]["type"], "invalid_request_error");
+    }
+}
+
+#[test]
+fn refused_storage_reports_store_false_in_json_and_final_event() {
+    for (cap, stored) in [(1 << 20, true), (16, false)] {
+        let store = Arc::new(ResponseStore::new(cap));
+        let req = request(json!({}));
+        let mut response = Response::new(&req);
+        assert_eq!(response.value["store"], true, "annoncé avant la fin");
+        response.complete(&completion("stop"));
+        response.keep(&store, req.input_items.clone());
+        assert_eq!(response.value["store"], stored, "JSON, plafond {cap}");
+        let id = response.value["id"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(store.get(&id).is_some(), stored);
+
+        let mut bytes = Vec::new();
+        let mut sink = ResponsesSse::new(&mut bytes, Response::new(&req), None);
+        sink.keep = Some((Arc::clone(&store), req.input_items));
+        sink.event(CompletionStreamEvent::Start(&start()))
+            .expect("invariant: start");
+        sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+        let events = events(bytes);
+        let last = events.last().expect("invariant: événement final");
+        assert_eq!(last["type"], "response.completed");
+        assert_eq!(last["response"]["store"], stored, "SSE, plafond {cap}");
+        let id = last["response"]["id"].as_str().unwrap_or_default();
+        assert_eq!(store.get(id).is_some(), stored);
+    }
+}
+
+#[test]
+fn identities_are_unique_and_unpredictable() {
+    let ids: Vec<String> = (0..64).map(|_| identity("resp")).collect();
+    let suffixes: std::collections::HashSet<&str> =
+        ids.iter().filter_map(|id| id.rsplit('_').next()).collect();
+    assert_eq!(suffixes.len(), ids.len(), "suffixe aléatoire distinct");
+    for suffix in suffixes {
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

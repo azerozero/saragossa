@@ -356,7 +356,7 @@ prompt extends the previous one, so the block prefix cache reuses its KV.
 The store is shared by all engines and bounded: `--responses-store-mib N`
 (default 64, `0` disables it and every response reports `store: false`),
 at most 1024 responses, 24 h each, least recently used evicted first; a
-single response larger than the cap is not stored. An unknown, expired or
+single response larger than the cap is not stored and reports `store: false` (in SSE, only in the final event). An unknown, expired or
 deleted id returns 404 on the read routes and 400
 (`param: "previous_response_id"`) on `POST`. Send `store: false` to keep a
 response out of memory.

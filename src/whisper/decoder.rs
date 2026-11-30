@@ -696,6 +696,12 @@ impl WhisperModel {
         self.transcribe_inner(samples, lang, WhisperTask::Transcribe, runtime, None)
     }
 
+    /// `false` pour un modèle anglais seul (`*.en`), sans `<|translate|>`.
+    #[must_use]
+    pub fn can_translate(&self) -> bool {
+        self.translate_token.is_some()
+    }
+
     /// Comme [`Self::transcribe`] avec la tâche `<|translate|>` : le texte
     /// rendu est en anglais. `lang` désigne la langue SOURCE (`auto` : aucun
     /// token de langue, comme la transcription).

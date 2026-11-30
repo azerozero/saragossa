@@ -84,19 +84,21 @@ impl ResponseStore {
 
     /// Stocke une réponse ; une réponse plus grosse que le plafond n'est pas
     /// gardée. Évince les entrées expirées puis les moins récemment utilisées.
-    pub fn insert(&self, response: Value, input_items: Vec<Value>) {
-        self.insert_at(response, input_items, Instant::now());
+    /// `false` : réponse refusée (sans id ou plus grosse que le plafond).
+    #[must_use]
+    pub fn insert(&self, response: Value, input_items: Vec<Value>) -> bool {
+        self.insert_at(response, input_items, Instant::now())
     }
 
-    fn insert_at(&self, response: Value, input_items: Vec<Value>, now: Instant) {
+    fn insert_at(&self, response: Value, input_items: Vec<Value>, now: Instant) -> bool {
         let Some(id) = response["id"].as_str().map(str::to_owned) else {
-            return;
+            return false;
         };
         let bytes = serde_json::to_vec(&response)
             .map_or(usize::MAX, |v| v.len())
             .saturating_add(serde_json::to_vec(&input_items).map_or(usize::MAX, |v| v.len()));
         if bytes > self.max_bytes {
-            return;
+            return false;
         }
         let mut inner = self.lock();
         inner.expire(now);
@@ -131,6 +133,7 @@ impl ResponseStore {
                 used,
             },
         );
+        true
     }
 
     /// Lit une réponse non expirée et la marque comme récente.
@@ -196,13 +199,13 @@ mod tests {
     fn evicts_least_recently_used_under_byte_cap() {
         let one = serde_json::to_vec(&response("r0", "x")).map_or(0, |v| v.len()) + 2;
         let store = ResponseStore::new(one * 2);
-        store.insert(response("r0", "x"), Vec::new());
-        store.insert(response("r1", "x"), Vec::new());
+        assert!(store.insert(response("r0", "x"), Vec::new()));
+        assert!(store.insert(response("r1", "x"), Vec::new()));
         assert!(store.get("r0").is_some(), "r0 devient le plus récent");
-        store.insert(response("r2", "x"), Vec::new());
+        assert!(store.insert(response("r2", "x"), Vec::new()));
         assert!(store.get("r1").is_none(), "r1 évincé (LRU)");
         assert!(store.get("r0").is_some() && store.get("r2").is_some());
-        store.insert(response("big", &"x".repeat(one * 2)), Vec::new());
+        assert!(!store.insert(response("big", &"x".repeat(one * 2)), Vec::new()));
         assert!(store.get("big").is_none(), "plus gros que le plafond");
         assert!(store.get("r0").is_some(), "le refus n'évince rien");
     }
@@ -231,7 +234,7 @@ mod tests {
     fn caps_entry_count() {
         let store = ResponseStore::default();
         for index in 0..MAX_ENTRIES + 3 {
-            store.insert(response(&format!("r{index}"), "x"), Vec::new());
+            assert!(store.insert(response(&format!("r{index}"), "x"), Vec::new()));
         }
         assert_eq!(store.lock().entries.len(), MAX_ENTRIES);
         assert!(store.get("r0").is_none());
