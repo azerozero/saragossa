@@ -331,12 +331,20 @@ struct Scratch {
     coef: Buffer,
     q: Buffer,
     inner: Buffer,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     y: Buffer,
 }
 
 /// Couches M d'Olala sur Metal, pour le decode hybride.
 pub(crate) struct OlalaMambaMetal {
     executor: MetalExecutor,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
@@ -479,6 +487,10 @@ impl OlalaMambaMetal {
     }
 
     /// Vrai si `layer` est une couche M chargée.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn is_mamba(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
@@ -490,6 +502,10 @@ impl OlalaMambaMetal {
     ///
     /// Renvoie une erreur si `layer` n'est pas une couche M, sur forme ou
     /// échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
         let (tokens, width) = x.as_matrix()?;
         if width != self.layout.hidden {
@@ -502,6 +518,10 @@ impl OlalaMambaMetal {
         Tensor::from_vec(vec![tokens, width], out)
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
         // ponytail: un buffer d'entrée par pas, comme les couches V ; le bloc
         // complet passe par `OlalaBlocksMetal` sans relecture.

@@ -632,6 +632,10 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Renvoie une erreur si un buffer est illisible.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(super) fn route(&self) -> Result<(Vec<usize>, f32)> {
         let k = self.dims.top_k;
         // Les indices u32 relus comme f32 gardent leurs bits.

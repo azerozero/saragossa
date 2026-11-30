@@ -24,7 +24,7 @@ mod session_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use session::{OlalaSession, OlalaStateMode};
+pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
 #[cfg(test)]
 use block::OlalaBlocksMetal;
@@ -331,12 +331,20 @@ struct Scratch {
     scores: Buffer,
     ctx: Buffer,
     gated: Buffer,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     y: Buffer,
 }
 
 /// Couches V d'Olala sur Metal, pour le decode hybride.
 pub(crate) struct OlalaAttnMetal {
     executor: MetalExecutor,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
@@ -501,6 +509,10 @@ impl OlalaAttnMetal {
     ///
     /// Renvoie une erreur si `layer` n'est pas une couche V, sur forme ou
     /// échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
         let (tokens, width) = x.as_matrix()?;
         if width != self.layout.hidden {
@@ -524,6 +536,10 @@ impl OlalaAttnMetal {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
         // ponytail: un buffer d'entrée par pas ; le bloc complet passe par
         // `OlalaBlocksMetal` sans relecture.

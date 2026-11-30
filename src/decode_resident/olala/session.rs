@@ -31,6 +31,10 @@ pub(crate) enum OlalaStateMode {
     /// Cache amont : `k`/`x` Mamba bf16, angle réduit après prefill.
     Upstream,
     /// États f32 exacts : le decode reproduit le forward complet.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     Exact,
 }
 

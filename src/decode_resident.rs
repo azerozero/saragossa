@@ -56,14 +56,8 @@ mod kv_quant;
 mod layers;
 mod moe_tail;
 mod multi;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "decode hybride Olala branché sur une session à l'étape 8"
-    )
-)]
 mod olala;
+pub(crate) use olala::{OlalaSampling, OlalaSession, OlalaStateMode};
 mod rows;
 #[cfg(feature = "tts")]
 mod tts_layer;

@@ -548,7 +548,9 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
     let mut batched = Vec::with_capacity(jobs.len());
     let mut solo = Vec::new();
     for (index, (_, request)) in jobs.iter().enumerate() {
-        match batch_chat(request, cap, |model| state.model_routes_mtp(model)) {
+        match batch_chat(request, cap, |model| state.model_routes_mtp(model))
+            .filter(|chat| !state.is_olala_model(chat.model()))
+        {
             Some(chat) => batched.push((index, chat)),
             None => solo.push(index),
         }

@@ -15,6 +15,10 @@ use crate::{InferError, Result, Tensor};
 
 /// Sortie d'un bloc par token : résiduel `[T, hidden]`, experts choisis et
 /// marge du routeur par token.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "chemin couche par couche des tests")
+)]
 pub(crate) struct BlockOutput {
     pub(crate) hidden: Tensor,
     pub(crate) routes: Vec<Vec<usize>>,
@@ -27,6 +31,10 @@ pub(crate) struct OlalaBlocksMetal {
     pub(super) m: OlalaMambaMetal,
     pub(super) moe: OlalaMoeMetal,
     pub(super) queue: CommandQueue,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     hidden: usize,
     layers: usize,
     /// Résiduels alternés entre couches, puis sortie du mélangeur.
@@ -61,6 +69,10 @@ impl OlalaBlocksMetal {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn rows<'a>(&self, x: &'a Tensor) -> Result<std::slice::ChunksExact<'a, f32>> {
         let (_, width) = x.as_matrix()?;
         if width != self.hidden {
@@ -70,6 +82,10 @@ impl OlalaBlocksMetal {
     }
 
     /// Exécute `encode` dans un command buffer puis lit `out` et la route.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn run(
         &mut self,
         out: &Buffer,
@@ -85,6 +101,10 @@ impl OlalaBlocksMetal {
         Ok((read_f32_buffer(out, self.hidden)?, route, margin))
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     fn collect(
         rows: usize,
         width: usize,
@@ -111,6 +131,10 @@ impl OlalaBlocksMetal {
     /// # Errors
     ///
     /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn block(&mut self, layer: usize, x: &Tensor) -> Result<BlockOutput> {
         let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
         let out = self.io[1].clone();
@@ -132,6 +156,10 @@ impl OlalaBlocksMetal {
     /// # Errors
     ///
     /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chemin couche par couche des tests")
+    )]
     pub(crate) fn finish(&mut self, layer: usize, x: &Tensor, y: &Tensor) -> Result<BlockOutput> {
         if x.shape() != y.shape() {
             return Err(InferError::Shape("olala Metal : formes divergentes".into()));
