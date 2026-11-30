@@ -11,6 +11,8 @@ mod mamba;
 mod moe;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
+#[cfg(all(test, gpu_metal))]
+pub(crate) use forward::MixerHook;
 pub use forward::{OlalaCache, OlalaLayerOutput, OlalaReference};
