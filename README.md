@@ -195,7 +195,7 @@ Caveats:
 - Results hold for this hardware, these models and these prompts; measure on
   your own machine before choosing.
 
-Older measurements, not rerun since July 6, 2026 (M5 Max): Whisper turbo STT
+Older measurements from July 6, 2026 (M5 Max): Whisper turbo STT
 rtf 0.107; Qwen3-TTS 0.747 end-to-end, streaming TTFA ~1.2 s.
 
 ## Quantization formats: footprint, throughput & quality
