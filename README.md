@@ -264,6 +264,12 @@ by prompt class ([routing](docs/perf/spec-route.md)).
 ## CLI usage
 
 ```sh
+# Inspect local models and total unified memory.
+saragossa doctor --model-root models --format json
+
+# Measure prefill and decode for a local model on Metal.
+saragossa bench --model-dir models/Qwen3.6-35B-A3B-oQ8 --backend metal --pp-tokens 512 --decode-tokens 128
+
 # Direct LLM generation:
 saragossa \
   --model-dir models/Qwen3.6-35B-A3B-oQ8 --backend metal \
