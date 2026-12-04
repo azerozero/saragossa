@@ -246,21 +246,21 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     };
     let expected = ple(
         &Tensor::from_vec(vec![tokens, width], h_all.clone())?,
-        &Tensor::from_vec(vec![tokens, ple_dim], emb)?,
+        &Tensor::from_vec(vec![tokens, ple_dim], emb.clone())?,
         &cpu_w,
         dims.hc,
         dims.hidden,
         dims.eps,
     )?;
 
-    let weights = PleWeights {
+    let mut weights = PleWeights {
         key_proj: key_gpu,
         value_proj: value_gpu,
         norm_key: buffer(&executor, &norm_key),
         norm_query: buffer(&executor, &norm_query),
         norm_conv: buffer(&executor, &norm_conv),
         conv: buffer(&executor, &conv),
-        lut: buffer(&executor, &lut),
+        lut: Some(buffer(&executor, &lut)),
         kernel: 4,
         dilation: 3,
         ple_dim,
@@ -283,23 +283,19 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
         step: 0,
     };
     let queue = executor.device().new_command_queue();
-    let run = |state: &mut PleState, t: usize| -> Result<Vec<f32>> {
-        state.stage_bytes(&bytes[t * ple_dim..(t + 1) * ple_dim])?;
+    let run = |weights: &PleWeights, state: &mut PleState, t: usize| -> Result<Vec<f32>> {
+        let input = if weights.lut.is_some() {
+            state.stage_bytes(&bytes[t * ple_dim..(t + 1) * ple_dim])?;
+            state.bytes.clone()
+        } else {
+            buffer(&executor, &emb[t * ple_dim..(t + 1) * ple_dim])
+        };
         let h = buffer(&executor, &h_all[t * width..(t + 1) * width]);
         let out = zeros(&executor, width);
         let command_buffer = queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         encode_ple(
-            &kernels,
-            &executor,
-            encoder,
-            &weights,
-            state,
-            &state.bytes.clone(),
-            &scratch,
-            dims,
-            &h,
-            &out,
+            &kernels, &executor, encoder, weights, state, &input, &scratch, dims, &h, &out,
         )?;
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
@@ -307,7 +303,7 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     };
     let mut first = Vec::new();
     for t in 0..tokens {
-        let got = run(&mut state, t)?;
+        let got = run(&weights, &mut state, t)?;
         let want = &expected.data()[t * width..(t + 1) * width];
         let reference: Vec<f32> = want
             .iter()
@@ -322,7 +318,21 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     }
     state.reset(3, 0);
     for (t, before) in first.iter().enumerate() {
-        assert_eq!(&run(&mut state, t)?, before, "pas {t} après reset");
+        assert_eq!(
+            &run(&weights, &mut state, t)?,
+            before,
+            "pas {t} après reset"
+        );
+    }
+    // La table affine de Qwen4-MoE fournit directement les mêmes lignes f32.
+    weights.lut = None;
+    state.reset(3, 0);
+    for (t, before) in first.iter().enumerate() {
+        assert_eq!(
+            &run(&weights, &mut state, t)?,
+            before,
+            "entrée affine au pas {t}"
+        );
     }
     Ok(())
 }

@@ -1,10 +1,9 @@
 //! PLE résident de Flash-Next (embedding n-gram de la couche d'indice 1).
 //!
-//! Protocole de synchronisation : le CPU hache le token, lit les lignes E4M3
-//! de la table (lectures parallèles) dans un buffer partagé, **avant le commit**
-//! du command buffer du token ; le GPU les décode par table de 256 valeurs
-//! (E4M3 × échelle). Le buffer d'octets n'est réécrit qu'au token suivant,
-//! après l'attente du command buffer précédent : le decode attend chaque token.
+//! Avant le commit du pas, le CPU hache le token et prépare ses lignes dans
+//! un buffer partagé. Flash-Next décode les octets E4M3 sur le GPU avec une
+//! LUT. Pour Qwen4-MoE, le CPU lit les lignes affines demandées et fournit
+//! directement les valeurs f32. Le buffer est réutilisé après la fin du pas.
 //!
 //! État résident : contexte n-gram (2 tokens précédents, CPU) et anneau des
 //! `span = (k−1)·dilation` dernières colonnes `normed` (GPU), indexé par le pas.
@@ -15,7 +14,8 @@ use super::hc::HcDims;
 use super::kernels::FlashNextKernels;
 use super::{dispatch_1d, dispatch_groups, set_value};
 use crate::metal_backend::{
-    post_dispatch_barrier, write_u8_buffer, MetalExecutor, MetalLinearWeightBuffers,
+    post_dispatch_barrier, write_f32_buffer, write_u8_buffer, MetalExecutor,
+    MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::{InferError, Result};
@@ -32,7 +32,7 @@ pub(crate) struct PleWeights {
     /// `[hc·hidden, 1, kernel]` aplati.
     pub(crate) conv: Buffer,
     /// E4M3 × échelle per-tensor, 256 valeurs.
-    pub(crate) lut: Buffer,
+    pub(crate) lut: Option<Buffer>,
     pub(crate) kernel: usize,
     pub(crate) dilation: usize,
     pub(crate) ple_dim: usize,
@@ -53,7 +53,7 @@ pub(crate) struct PleScratch {
 
 /// État PLE d'une séquence.
 pub(crate) struct PleState {
-    /// Octets E4M3 des lignes du token courant (`[ple_dim]`, partagé CPU/GPU).
+    /// Entrée partagée du token courant, octets E4M3 ou valeurs f32.
     pub(crate) bytes: Buffer,
     /// Anneau `[span, hc·hidden]` des colonnes `normed` passées.
     pub(crate) ring: Buffer,
@@ -75,6 +75,7 @@ impl PleState {
     /// # Errors
     ///
     /// Renvoie une erreur si la longueur ne correspond pas au buffer.
+    #[cfg(test)]
     pub(crate) fn stage_bytes(&mut self, rows: &[u8]) -> Result<()> {
         if rows.len() as u64 != self.bytes.length() {
             return Err(InferError::Dimension(format!(
@@ -90,9 +91,23 @@ impl PleState {
     }
 }
 
+/// Le buffer partagé est propre au pas courant (ou à la ligne de vérification).
+pub(crate) fn stage_rows(
+    ckpt: &crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
+    ids: &[u64],
+    buffer: &BufferRef,
+) -> Result<()> {
+    if ckpt.has_affine_ngrams() {
+        write_f32_buffer(buffer, &ckpt.ngram_rows(ids)?)
+    } else {
+        let mut bytes = vec![0; ckpt.config.ple_dim];
+        ckpt.ngram_rows_raw(ids, &mut bytes)?;
+        write_u8_buffer(buffer, &bytes)
+    }
+}
+
 /// Ajoute la contribution PLE du token courant : `out = h + PLE(h, lignes)`.
-/// `bytes` porte les octets E4M3 du token (`state.bytes` déposé par
-/// [`PleState::stage_bytes`], ou le tampon propre d'une ligne de vérification).
+/// `bytes` contient les lignes préparées par [`stage_rows`] pour ce token.
 #[expect(
     clippy::too_many_arguments,
     reason = "encodage Metal : pipelines, poids, état, scratch et buffers explicites"
@@ -110,13 +125,19 @@ pub(crate) fn encode_ple(
     out: &BufferRef,
 ) -> Result<()> {
     let width = dims.width();
-    encoder.set_compute_pipeline_state(&kernels.ple_gather);
-    encoder.set_buffer(0, Some(bytes), 0);
-    encoder.set_buffer(1, Some(&weights.lut), 0);
-    encoder.set_buffer(2, Some(&scratch.emb), 0);
-    set_value(encoder, 3, &(weights.ple_dim as u32));
-    dispatch_1d(encoder, weights.ple_dim);
-    post_dispatch_barrier(encoder);
+    let embedding = if let Some(lut) = &weights.lut {
+        encoder.set_compute_pipeline_state(&kernels.ple_gather);
+        encoder.set_buffer(0, Some(bytes), 0);
+        encoder.set_buffer(1, Some(lut), 0);
+        encoder.set_buffer(2, Some(&scratch.emb), 0);
+        set_value(encoder, 3, &(weights.ple_dim as u32));
+        dispatch_1d(encoder, weights.ple_dim);
+        post_dispatch_barrier(encoder);
+        &*scratch.emb
+    } else {
+        // Les lignes MLX affines sont déjà déquantifiées dans le buffer partagé.
+        bytes
+    };
 
     for (weight, target) in [
         (&weights.key_proj, &scratch.key),
@@ -124,7 +145,7 @@ pub(crate) fn encode_ple(
     ] {
         executor.encode_matmul_weight_buffers(
             encoder,
-            &scratch.emb,
+            embedding,
             1,
             weights.ple_dim,
             weight,

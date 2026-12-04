@@ -416,6 +416,24 @@ impl Qwen4ExpReference {
         self.logits(&final_hidden)
     }
 
+    /// Génération gloutonne de référence sur identifiants déjà tokenisés.
+    /// La longueur est fixe, y compris si EOS est émis, pour comparer deux moteurs.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si le prompt est vide, ou si le forward échoue.
+    pub fn greedy_ids(&self, prompt: &[usize], count: usize) -> Result<Vec<usize>> {
+        if prompt.is_empty() {
+            return Err(crate::InferError::Config("prompt Qwen4 vide".into()));
+        }
+        let mut sequence = prompt.to_vec();
+        for _ in 0..count {
+            let logits = self.forward_logits(&sequence)?;
+            sequence.push(crate::argmax(logits.last_row()?)?);
+        }
+        Ok(sequence.split_off(prompt.len()))
+    }
+
     /// Logits `[T, vocab]`, lm_head déquantifié par blocs de lignes.
     ///
     /// # Errors

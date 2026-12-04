@@ -1212,8 +1212,7 @@ fn bf16_step_up_positive(bits: u16) -> u16 {
     bits + 1
 }
 
-#[cfg(any(gpu_metal, feature = "devtools"))]
-fn bf16_round(value: f32) -> f32 {
+pub(crate) fn bf16_round(value: f32) -> f32 {
     let bits = value.to_bits();
     let rounding = 0x7fff_u32 + ((bits >> 16) & 1);
     f32::from_bits(bits.wrapping_add(rounding) & 0xffff_0000)
