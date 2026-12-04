@@ -118,7 +118,9 @@ struct VoiceChain {
 
 /// Exécute `saragossa doctor`.
 pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()> {
-    let args = DoctorArgs::parse(args)?;
+    let Some(args) = DoctorArgs::parse(args)? else {
+        return Ok(());
+    };
     let model_dirs = resolve_model_dirs(&args)?;
     if model_dirs.is_empty() {
         return Err(cli_error(
@@ -139,7 +141,9 @@ pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()
 
 /// Exécute `saragossa bench`.
 pub(crate) fn run_bench(args: impl IntoIterator<Item = String>) -> CliResult<()> {
-    let args = BenchArgs::parse(args)?;
+    let Some(args) = BenchArgs::parse(args)? else {
+        return Ok(());
+    };
     if let Some(preset) = saragossa::runtime_preset_for_model_dir(&args.model_dir) {
         if args.format == OutputFormat::Markdown {
             eprintln!(
@@ -162,7 +166,7 @@ pub(crate) fn run_bench(args: impl IntoIterator<Item = String>) -> CliResult<()>
 }
 
 impl DoctorArgs {
-    fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Self> {
+    fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Option<Self>> {
         let mut model_dirs = Vec::new();
         let mut model_roots = Vec::new();
         let mut format = OutputFormat::Markdown;
@@ -171,7 +175,7 @@ impl DoctorArgs {
             match arg.as_str() {
                 "--help" | "-h" => {
                     print_doctor_help();
-                    return Err(cli_error("help"));
+                    return Ok(None);
                 }
                 "--model-dir" => model_dirs.push(next_value(&mut iter, "--model-dir")?.into()),
                 "--model-root" => model_roots.push(next_value(&mut iter, "--model-root")?.into()),
@@ -179,16 +183,16 @@ impl DoctorArgs {
                 other => return Err(cli_error(format!("argument doctor inconnu: {other}"))),
             }
         }
-        Ok(Self {
+        Ok(Some(Self {
             model_dirs,
             model_roots,
             format,
-        })
+        }))
     }
 }
 
 impl BenchArgs {
-    fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Self> {
+    fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Option<Self>> {
         let mut model_dir = None;
         let mut backend = RuntimeKind::default_backend();
         let mut format = OutputFormat::Markdown;
@@ -205,7 +209,7 @@ impl BenchArgs {
             match arg.as_str() {
                 "--help" | "-h" => {
                     print_bench_help();
-                    return Err(cli_error("help"));
+                    return Ok(None);
                 }
                 "--model-dir" => model_dir = Some(next_value(&mut iter, "--model-dir")?.into()),
                 "--backend" | "--runtime" => {
@@ -243,7 +247,7 @@ impl BenchArgs {
         if pp_tokens.is_empty() {
             pp_tokens = vec![264, 8192, 32768];
         }
-        Ok(Self {
+        Ok(Some(Self {
             model_dir,
             backend,
             format,
@@ -255,7 +259,7 @@ impl BenchArgs {
             prompt,
             stt_ms,
             tts_ttfa_ms,
-        })
+        }))
     }
 }
 
@@ -1222,6 +1226,14 @@ fn print_bench_help() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn help_returns_before_loading_models() {
+        for flag in ["--help", "-h"] {
+            assert!(run_doctor([flag.to_owned()]).is_ok());
+            assert!(run_bench([flag.to_owned()]).is_ok());
+        }
+    }
+
     #[cfg(feature = "devtools")]
     #[test]
     fn bf16_detection_rejects_f16_and_f32() {
@@ -1242,7 +1254,8 @@ mod tests {
             "--format".to_string(),
             "json".to_string(),
         ])
-        .expect("invariant: args doctor valides");
+        .expect("invariant: args doctor valides")
+        .expect("invariant: commande doctor");
 
         assert_eq!(args.model_dirs.len(), 2);
         assert_eq!(args.format, OutputFormat::Json);
@@ -1256,7 +1269,8 @@ mod tests {
             "--repeats".to_string(),
             "2".to_string(),
         ])
-        .expect("invariant: args bench valides");
+        .expect("invariant: args bench valides")
+        .expect("invariant: commande bench");
 
         assert_eq!(args.pp_tokens, vec![264, 8192, 32768]);
         assert_eq!(args.repeats, 2);
