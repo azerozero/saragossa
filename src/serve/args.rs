@@ -62,6 +62,8 @@ pub(super) struct ServeArgs {
     pub(super) idle_unload_secs: u64,
     /// Cédage automatique du GPU quand l'utilisateur se sert du Mac (`None` : off).
     pub(super) auto_yield: Option<super::auto_yield::AutoYield>,
+    /// Journal local des capteurs et du débit de génération.
+    pub(super) monitor: bool,
     /// Mode silencieux (`--power`, `serve.power`).
     pub(super) power: crate::power_mode::PowerConfig,
     /// Cache persistant opt-in.
@@ -168,6 +170,7 @@ impl ServeArgs {
                 .and_then(|v| v.trim().parse().ok())
                 .or(profile.serve.idle_unload_secs)
                 .unwrap_or(0);
+        let mut monitor = false;
         let mut auto_yield = saragossa::runtime_flags::env_flag(
             "SARAGOSSA_SERVE_AUTO_YIELD",
             profile.serve.auto_yield.unwrap_or(false),
@@ -320,6 +323,7 @@ impl ServeArgs {
                         .parse()
                         .map_err(|_| ServeError::args("--idle-unload-secs attend un entier"))?;
                 }
+                "--monitor" => monitor = true,
                 "--auto-yield" => auto_yield = true,
                 "--power" => {
                     let value = next_value(&mut iter, "--power")?;
@@ -405,6 +409,7 @@ impl ServeArgs {
                     profile.serve.auto_yield_dynamic.unwrap_or(true),
                 ),
             }),
+            monitor,
             power,
             prefix_ssd,
             engines,
@@ -499,7 +504,7 @@ pub(super) fn help_text() -> String {
         "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
-         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
+         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--monitor] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
          Config: optional TOML profile (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI/--set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
@@ -523,6 +528,7 @@ pub(super) fn help_text() -> String {
          (100 - theirs - 10, within 10..=50, ioreg average over 5 s); \
          serve.auto_yield_dynamic = false (SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC=0) pins it to \
          serve.auto_yield_share (25), also the starting and fallback share.\n\
+         --monitor logs JSON host samples and per-generation token rates to stderr.\n\
          Quiet mode (macOS Metal, opt-in): --power quiet (serve.power) lowers the GPU share \
          (10..=90) to keep the mean GPU temperature (SMC Tg*) under --power-temp-c (55) and \
          the mean system power (SMC PSTR, 5 s) under --power-watts (30), which kept the fans \

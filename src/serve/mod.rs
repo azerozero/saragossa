@@ -96,6 +96,8 @@ mod flint_output;
 mod http;
 #[cfg(feature = "serve")]
 mod model_selection;
+#[cfg(feature = "serve")]
+mod monitor;
 pub(crate) mod mtp;
 #[cfg(feature = "serve")]
 mod priority;
@@ -214,6 +216,9 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         ))));
     }
     priority::configure(args.background_models.clone(), args.background_share);
+    if args.monitor {
+        monitor::start()?;
+    }
     crate::power_mode::spawn(args.power);
     reload::set_launch_models(&args.models);
     reload::set_idle_unload_secs(args.idle_unload_secs);

@@ -277,20 +277,20 @@ const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Utilisation GPU des autres processus entre deux relevés `ioreg`.
 #[cfg(target_os = "macos")]
-struct Sampler {
+pub(super) struct Sampler {
     last: Option<(ClientTimes, std::time::Instant)>,
 }
 
 #[cfg(target_os = "macos")]
 impl Sampler {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { last: None }
     }
 
     /// `None` si `ioreg` échoue, sans relevé de référence ou si la référence
     /// date de moins de [`MIN_SAMPLE_INTERVAL`] (elle est alors gardée). Les
     /// deux relevés sont datés au même point, après `ioreg`.
-    fn external(&mut self) -> Option<f64> {
+    pub(super) fn external(&mut self) -> Option<f64> {
         let Some(current) = gpu_time_snapshot() else {
             self.last = None;
             return None;

@@ -182,6 +182,9 @@ pub(crate) fn spawn(config: PowerConfig) {
     eprintln!("saragossa power: ignoré hors Metal");
 }
 
+#[cfg(all(gpu_metal, feature = "serve"))]
+pub(crate) use sensors::host_sampler;
+
 #[cfg(gpu_metal)]
 #[allow(
     unsafe_code,
@@ -365,6 +368,54 @@ mod sensors {
             // NOTE: `read_f32` écarte 0 (ventilateur arrêté) : il compte pour 0.
             let rpm: f64 = self.fan_keys.iter().filter_map(|&k| self.read_f32(k)).sum();
             (!self.fan_keys.is_empty()).then_some(rpm)
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    pub(crate) fn host_sampler() -> impl Fn() -> (Reading, Option<bool>, Option<&'static str>) {
+        let smc = Smc::open();
+        move || {
+            // SAFETY: IOKit renvoie une durée scalaire ou une constante sentinelle.
+            let estimate = unsafe { IOPSGetTimeRemainingEstimate() };
+            let ac = if estimate == -2.0 {
+                Some(true)
+            } else if estimate.is_finite() && estimate >= 0.0 {
+                Some(false)
+            } else {
+                None
+            };
+            (
+                smc.as_ref().map(Smc::reading).unwrap_or_default(),
+                ac,
+                thermal_state(),
+            )
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    #[link(name = "Foundation", kind = "framework")]
+    // SAFETY: assure la présence de la classe NSProcessInfo, sans déclaration FFI.
+    unsafe extern "C" {}
+
+    #[cfg(feature = "serve")]
+    fn thermal_state() -> Option<&'static str> {
+        use metal::objc::runtime::{Class, Object, Sel};
+        use metal::objc::Message;
+        let class = Class::get("NSProcessInfo")?;
+        // SAFETY: processInfo ne prend aucun argument et renvoie le singleton NSProcessInfo.
+        let ptr = unsafe { class.send_message::<_, *mut Object>(Sel::register("processInfo"), ()) }
+            .ok()?;
+        // SAFETY: le singleton reste vivant pendant cet appel. Un pointeur nul donne None.
+        let info = unsafe { ptr.as_ref() }?;
+        // SAFETY: thermalState renvoie un NSInteger, sans argument, sur NSProcessInfo.
+        let state =
+            unsafe { info.send_message::<_, isize>(Sel::register("thermalState"), ()) }.ok()?;
+        match state {
+            0 => Some("nominal"),
+            1 => Some("fair"),
+            2 => Some("serious"),
+            3 => Some("critical"),
+            _ => None,
         }
     }
 

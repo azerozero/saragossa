@@ -70,6 +70,11 @@ pub(super) struct ServedCompletion {
 }
 
 impl ServedCompletion {
+    fn observed(self) -> Self {
+        super::monitor::generation(&self);
+        self
+    }
+
     /// Renvoie les headers de diagnostic non standards.
     pub(super) fn metric_headers(&self) -> Vec<(&'static str, String)> {
         vec![
@@ -794,7 +799,8 @@ impl ServeState {
             total: started.elapsed(),
             logprobs: None,
             content: out.text,
-        })
+        }
+        .observed())
     }
 
     #[cfg(not(gpu_metal))]
@@ -1627,7 +1633,8 @@ impl LoadedModel {
             timings: output.timings,
             total,
             logprobs: None,
-        })
+        }
+        .observed())
     }
 
     /// Décode `streams` ensemble par le light-batch (pas multi-flux dense si
