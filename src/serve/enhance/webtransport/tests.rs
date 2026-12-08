@@ -25,13 +25,15 @@ async fn setup() -> Fixture {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(identity.der).unwrap();
     let endpoint = quinn::Endpoint::server(identity.config, addr).unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // NOTE: rustls 0.23.48 déprécie le fournisseur ring (pas d'algorithmes post-quantiques).
+    // On le garde : aws-lc-rs ajouterait une chaîne C/CMake au build ; à migrer si le PQ devient requis.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
