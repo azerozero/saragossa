@@ -8,6 +8,9 @@ updates:
       day: monday
     commit-message:
       prefix: chore(deps)
+    groups:
+      cargo-mineures:
+        update-types: [minor, patch]
 
   - package-ecosystem: github-actions
     directory: /
@@ -16,3 +19,7 @@ updates:
       day: monday
     commit-message:
       prefix: ci(deps)
+    groups:
+      # init et analyze de CodeQL doivent rester à la même version.
+      actions:
+        patterns: ["*"]

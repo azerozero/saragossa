@@ -44,14 +44,16 @@ pub(super) fn identity(addr: SocketAddr) -> ServeResult<Identity> {
     let cert = params.self_signed(&key).map_err(error)?;
     let der = cert.der().clone();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(error)?
-    .with_no_client_auth()
-    .with_single_cert(vec![der.clone()], key.into())
-    .map_err(error)?;
+    // NOTE: rustls 0.23.48 déprécie le fournisseur ring (pas d'algorithmes post-quantiques).
+    // On le garde : aws-lc-rs ajouterait une chaîne C/CMake au build ; à migrer si le PQ devient requis.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(error)?
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .map_err(error)?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(error)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
