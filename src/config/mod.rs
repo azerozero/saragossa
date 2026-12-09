@@ -1,4 +1,4 @@
-//! Chargement et normalisation des configurations de modèles Qwen.
+//! Loading and normalization of Qwen model configurations.
 
 mod accessors;
 mod gemma_defaults;

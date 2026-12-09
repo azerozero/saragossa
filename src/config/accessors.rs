@@ -5,10 +5,10 @@ use crate::{InferError, Result};
 use std::path::Path;
 
 impl RopeScalingConfig {
-    /// Renvoie le type de scaling effectif.
+    /// Returns the effective scaling type.
     ///
-    /// Même résolution que `initialize_rope` de mlx_lm : la clé historique
-    /// `type` prime sur `rope_type`, défaut `default` (aucun scaling).
+    /// Same resolution as mlx_lm's `initialize_rope`: the legacy
+    /// `type` key wins over `rope_type`, defaulting to `default` (no scaling).
     #[must_use]
     pub fn scaling_type(&self) -> &str {
         self.legacy_type
@@ -19,11 +19,11 @@ impl RopeScalingConfig {
 }
 
 impl ModelConfig {
-    /// Charge et normalise une configuration depuis un fichier JSON.
+    /// Loads and normalizes a configuration from a JSON file.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la lecture, le JSON ou la validation échoue.
+    /// Returns an error if reading, JSON parsing or validation fails.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = std::fs::File::open(path).map_err(|source| InferError::Io {
@@ -39,14 +39,14 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Renvoie la dimension d'une tête d'attention.
+    /// Returns the dimension of an attention head.
     pub fn head_dim(&self) -> usize {
         self.head_dim
             .unwrap_or_else(|| self.hidden_size / self.num_attention_heads)
     }
 
     #[must_use]
-    /// Renvoie le nombre de dimensions RoPE.
+    /// Returns the number of RoPE dimensions.
     pub fn rope_dims(&self) -> usize {
         match self.partial_rotary_factor {
             Some(factor) => (self.head_dim() as f32 * factor) as usize,
@@ -55,7 +55,7 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Renvoie la dimension intermédiaire MLP effective.
+    /// Returns the effective MLP intermediate dimension.
     pub fn mlp_intermediate_size(&self) -> usize {
         if self.intermediate_size > 0 {
             self.intermediate_size
@@ -65,13 +65,13 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Indique si le modèle alterne attention linéaire et full-attention.
+    /// Tells whether the model alternates linear attention and full attention.
     pub fn is_hybrid(&self) -> bool {
         self.full_attention_interval.is_some()
     }
 
     #[must_use]
-    /// Indique si une couche utilise la full-attention.
+    /// Tells whether a layer uses full attention.
     pub fn is_full_attention_layer(&self, layer_index: usize) -> bool {
         match self.full_attention_interval {
             Some(interval) if interval > 0 => (layer_index + 1).is_multiple_of(interval),
@@ -80,19 +80,19 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Indique si la configuration décrit un MoE.
+    /// Tells whether the configuration describes a MoE.
     pub fn is_moe(&self) -> bool {
         self.model_type.contains("moe") || self.num_experts.unwrap_or(0) > 0
     }
 
     #[must_use]
-    /// Indique si le modèle suit une architecture Gemma.
+    /// Tells whether the model follows a Gemma architecture.
     pub fn is_gemma(&self) -> bool {
         self.model_type.starts_with("gemma")
     }
 
     #[must_use]
-    /// Indique si la configuration suit l'architecture Gemma 4 textuelle.
+    /// Tells whether the configuration follows the text-only Gemma 4 architecture.
     pub fn is_gemma4(&self) -> bool {
         matches!(
             self.model_type.as_str(),
@@ -101,101 +101,101 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Indique un Llama 3.x (`model_type` `llama`, template à en-têtes).
+    /// Tells whether this is a Llama 3.x (`model_type` `llama`, header-based template).
     pub fn is_llama(&self) -> bool {
         self.model_type == "llama"
     }
 
     #[must_use]
-    /// Indique un Mistral dense (`model_type` `mistral`, template `[INST]`).
+    /// Tells whether this is a dense Mistral (`model_type` `mistral`, `[INST]` template).
     pub fn is_mistral(&self) -> bool {
         self.model_type == "mistral"
     }
 
     #[must_use]
-    /// Indique si la configuration suit l'architecture flint (RecursiveSI).
+    /// Tells whether the configuration follows the flint architecture (RecursiveSI).
     pub fn is_flint(&self) -> bool {
         self.model_type == "flint"
     }
 
     #[must_use]
-    /// Indique si la couche porte un MLP dense dans un modèle MoE.
+    /// Tells whether the layer carries a dense MLP in a MoE model.
     pub fn is_mlp_only_layer(&self, layer_index: usize) -> bool {
         self.mlp_only_layers.contains(&layer_index)
     }
 
     #[must_use]
-    /// Indique si les couches d'attention portent un sink appris par tête
-    /// (`self_attn.softmax_offset`). Seul flint en déclare.
+    /// Tells whether attention layers carry a learned per-head sink
+    /// (`self_attn.softmax_offset`). Only flint declares one.
     pub fn has_attention_sinks(&self) -> bool {
         self.is_flint()
     }
 
-    /// Renvoie la fonction de score du routeur MoE déclarée.
+    /// Returns the declared MoE router score function.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la fonction déclarée n'est pas implémentée.
+    /// Returns an error if the declared function is not implemented.
     pub fn router_score(&self) -> Result<crate::RouterScore> {
         match self.router_score_function.as_deref() {
-            // Défaut de `FlintConfig` dans la référence : sigmoïde ; softmax
-            // pour toutes les autres familles.
+            // Default of `FlintConfig` in the reference: sigmoid; softmax
+            // for all other families.
             None if self.is_flint() => Ok(crate::RouterScore::Sigmoid),
             None | Some("softmax") => Ok(crate::RouterScore::Softmax),
             Some("sigmoid") => Ok(crate::RouterScore::Sigmoid),
             Some(other) => Err(InferError::Config(format!(
-                "router_score_function {other} non supportée (attendu softmax ou sigmoid)"
+                "router_score_function {other} is unsupported (expected softmax or sigmoid)"
             ))),
         }
     }
 
     #[must_use]
-    /// Indique si l'expert partagé est pondéré par `shared_expert_gate`.
+    /// Tells whether the shared expert is weighted by `shared_expert_gate`.
     ///
-    /// flint ajoute son expert partagé tel quel : une gate nulle simulée
-    /// donnerait `sigmoid(0) = 0,5`, d'où une variante explicite.
+    /// flint adds its shared expert as is: a simulated zero gate
+    /// would give `sigmoid(0) = 0.5`, hence an explicit variant.
     pub fn shared_expert_gated(&self) -> bool {
         !self.is_flint()
     }
 
     #[must_use]
-    /// Indique si la couche déclarée est une couche Gemma 4 globale.
+    /// Tells whether the declared layer is a Gemma 4 global layer.
     ///
-    /// La classification historique du chargeur dépend de l'étiquette,
-    /// sans garde sur la famille du modèle.
+    /// The loader's historical classification depends on the label,
+    /// with no guard on the model family.
     pub fn is_gemma4_full_layer(&self, layer_index: usize) -> bool {
         LoaderLayerFields::build(self, layer_index).gemma_full
     }
 
     #[must_use]
-    /// Indique si la couche déclarée est une couche Gemma 4 locale.
+    /// Tells whether the declared layer is a Gemma 4 local layer.
     ///
-    /// La classification historique du chargeur dépend de l'étiquette,
-    /// sans garde sur la famille du modèle.
+    /// The loader's historical classification depends on the label,
+    /// with no guard on the model family.
     pub fn is_gemma4_sliding_layer(&self, layer_index: usize) -> bool {
         LoaderLayerFields::build(self, layer_index).gemma_sliding
     }
 
     #[must_use]
-    /// Renvoie la dimension de tête effective de la couche.
+    /// Returns the effective head dimension of the layer.
     pub fn layer_head_dim(&self, layer_index: usize) -> usize {
         LoaderLayerFields::build(self, layer_index).head_dim()
     }
 
     #[must_use]
-    /// Renvoie le nombre de têtes K/V effectif de la couche.
+    /// Returns the effective number of K/V heads of the layer.
     pub fn layer_num_key_value_heads(&self, layer_index: usize) -> usize {
         LoaderLayerFields::build(self, layer_index).kv_heads
     }
 
     #[must_use]
-    /// Renvoie les dimensions RoPE tournées de la couche.
+    /// Returns the rotated RoPE dimensions of the layer.
     pub fn layer_rope_dims(&self, layer_index: usize) -> usize {
         LoaderLayerFields::build(self, layer_index).rope_dims()
     }
 
     #[must_use]
-    /// Indique si l'activation MLP est un GeLU tanh-approché (Gemma).
+    /// Tells whether the MLP activation is a tanh-approximated GeLU (Gemma).
     pub fn uses_gelu_tanh(&self) -> bool {
         self.hidden_activation
             .as_deref()
@@ -204,13 +204,13 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Renvoie l'échelle multiplicative des positions RoPE (`1/factor`), ou `None`.
+    /// Returns the multiplicative scale of RoPE positions (`1/factor`), or `None`.
     ///
-    /// Seul le type `linear` étire les positions (`scale = 1/factor`, comme le
-    /// `initialize_rope` de mlx_lm — Gemma 3 ≥4B : linear ×8 des couches
-    /// globales). `default`, `null`, absent ou facteur invalide → `None`
-    /// (positions brutes, byte-identique) ; les autres types (yarn, llama3…)
-    /// renvoient aussi `None`, leur refus éventuel est porté par le chargeur.
+    /// Only the `linear` type stretches positions (`scale = 1/factor`, as in the
+    /// `initialize_rope` of mlx_lm: Gemma 3 ≥4B, linear ×8 on global
+    /// layers). `default`, `null`, absent or an invalid factor → `None`
+    /// (raw positions, byte-identical); other types (yarn, llama3…)
+    /// also return `None`; any refusal is the loader's job.
     pub fn rope_position_scale(&self) -> Option<f32> {
         let scaling = self.rope_scaling.as_ref()?;
         if scaling.scaling_type() != "linear" {
@@ -223,10 +223,10 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Renvoie les paramètres du scaling `llama3`, ou `None` pour un autre type.
+    /// Returns the `llama3` scaling parameters, or `None` for any other type.
     ///
-    /// Valeurs par défaut de transformers et mlx-lm pour les clés absentes
-    /// (low 1, high 4, contexte 8192) ; leur validité est portée par le chargeur.
+    /// Defaults from transformers and mlx-lm for absent keys
+    /// (low 1, high 4, context 8192); the loader validates them.
     pub fn rope_llama3_scaling(&self) -> Option<crate::rope::Llama3RopeScaling> {
         let scaling = self.rope_scaling.as_ref()?;
         (scaling.scaling_type() == "llama3").then(|| crate::rope::Llama3RopeScaling {
@@ -240,11 +240,11 @@ impl ModelConfig {
     }
 
     #[must_use]
-    /// Renvoie le facteur d'échelle des embeddings d'entrée (`√hidden` pour Gemma).
+    /// Returns the scale factor of the input embeddings (`√hidden` for Gemma).
     ///
-    /// L'échelle est arrondie en bf16 comme dans les implémentations de référence
-    /// (HF et mlx_lm castent `hidden_size**0.5` dans le dtype bf16 du modèle) :
-    /// c'est la constante vue à l'entraînement, pas le `√hidden` f32 exact.
+    /// The scale is rounded to bf16 as in the reference implementations
+    /// (HF and mlx_lm cast `hidden_size**0.5` to the model's bf16 dtype):
+    /// this is the constant seen during training, not the exact f32 `√hidden`.
     pub fn embed_scale(&self) -> Option<f32> {
         self.is_gemma()
             .then(|| bf16_round((self.hidden_size as f32).sqrt()))

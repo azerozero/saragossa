@@ -1,14 +1,14 @@
-/// Complète une config Gemma 3 avec les défauts de mlx_lm.
+/// Fills in a Gemma 3 config with mlx_lm's defaults.
 ///
-/// Les configs mlx-community des Gemma 3 multimodaux (4B/12B/27B) sont
-/// minimales : leur `text_config` n'énumère que les clés hors-défaut
+/// The mlx-community configs of multimodal Gemma 3 (4B/12B/27B) are
+/// minimal: their `text_config` lists only the non-default keys
 /// (hidden_size, intermediate_size, num_hidden_layers, rope_scaling,
-/// sliding_window). mlx_lm reconstruit le reste à deux niveaux — le wrapper
-/// `gemma3.py` (vocab 262208 écrasant celui du text_config, 8 têtes Q / 4 KV)
-/// puis `gemma3_text.ModelArgs` (head_dim 256, rope_theta 1e6, base locale
-/// 1e4, query_pre_attn_scalar 256, motif sliding 6, GeLU tanh câblé en dur).
-/// Sans ces défauts, le parsing échoue (champs requis absents) ou le forward
-/// diverge silencieusement (base locale, motif sliding, activation).
+/// sliding_window). mlx_lm rebuilds the rest at two levels: the wrapper
+/// `gemma3.py` (vocab 262208 overriding the text_config one, 8 Q heads / 4 KV)
+/// then `gemma3_text.ModelArgs` (head_dim 256, rope_theta 1e6, local base
+/// 1e4, query_pre_attn_scalar 256, sliding pattern 6, GeLU tanh hard-wired).
+/// Without these defaults, parsing fails (required fields missing) or the forward
+/// silently diverges (local base, sliding pattern, activation).
 pub(super) fn apply_gemma3_defaults(
     map: &mut serde_json::Map<String, serde_json::Value>,
     top_vocab_size: Option<serde_json::Value>,
@@ -19,8 +19,8 @@ pub(super) fn apply_gemma3_defaults(
         return;
     }
     if multimodal {
-        // gemma3.py __post_init__ : le vocab du wrapper (top-level, défaut
-        // 262208) ÉCRASE celui du text_config ; têtes Q/KV par défaut.
+        // gemma3.py __post_init__: the wrapper's vocab (top-level, default
+        // 262208) OVERRIDES the text_config one; default Q/KV heads.
         let vocab = top_vocab_size.unwrap_or_else(|| serde_json::json!(262_208));
         map.insert("vocab_size".to_string(), vocab);
         map.entry("num_attention_heads".to_string())
@@ -28,8 +28,8 @@ pub(super) fn apply_gemma3_defaults(
         map.entry("num_key_value_heads".to_string())
             .or_insert(serde_json::json!(4));
     }
-    // gemma3_text.ModelArgs : défauts du tronc texte (valeurs du 1B) ;
-    // l'activation est `gelu_approx` câblée en dur dans le MLP de mlx_lm.
+    // gemma3_text.ModelArgs: text trunk defaults (1B values);
+    // the activation is `gelu_approx`, hard-wired in mlx_lm's MLP.
     for (key, value) in [
         ("hidden_size", serde_json::json!(1152)),
         ("num_hidden_layers", serde_json::json!(26)),
@@ -50,12 +50,12 @@ pub(super) fn apply_gemma3_defaults(
     }
 }
 
-/// Complète une config Gemma 4 avec les défauts et alias de mlx_lm/HF.
+/// Fills in a Gemma 4 config with mlx_lm/HF defaults and aliases.
 ///
-/// Gemma 4 sépare les paramètres RoPE par type de couche et nomme le top-k MoE
-/// `top_k_experts`. Le décodeur Saragossa garde une config normalisée plate :
-/// cette fonction conserve les champs d'origine tout en ajoutant les alias
-/// consommés par le loader et le forward.
+/// Gemma 4 splits RoPE parameters by layer type and names the MoE top-k
+/// `top_k_experts`. The Saragossa decoder keeps a flat normalized config:
+/// this function keeps the original fields while adding the aliases
+/// consumed by the loader and the forward.
 pub(super) fn apply_gemma4_defaults(
     map: &mut serde_json::Map<String, serde_json::Value>,
     top_vocab_size: Option<serde_json::Value>,
@@ -109,7 +109,7 @@ pub(super) fn apply_gemma4_defaults(
         }
     }
 
-    // Les alias explicites sont résolus avant de compléter les défauts.
+    // Explicit aliases are resolved before the defaults are filled in.
     for (key, value) in [
         ("hidden_size", serde_json::json!(1536)),
         ("num_hidden_layers", serde_json::json!(35)),
