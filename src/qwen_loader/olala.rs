@@ -1122,20 +1122,23 @@ impl OlalaCheckpoint {
 mod quant_group_tests {
     use super::*;
 
+    fn mini() -> OlalaCheckpoint {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
+        OlalaCheckpoint::open(&dir).expect("invariant: fixture olala_mini")
+    }
+
     #[test]
     fn partly_quantized_fused_projection_is_refused() {
-        let expected: HashMap<String, Vec<usize>> = [
-            "model.layers.0.mixer.in_proj.weight",
-            "model.layers.0.mixer.in_proj_dyn.weight",
-        ]
-        .iter()
-        .map(|n| (n.to_string(), vec![64, 64]))
-        .collect();
-        let mut stored = HashMap::new();
-        stored.insert("model.layers.0.mixer.in_proj.weight".to_string(), ());
-        assert!(check_fused_groups(&stored, &expected).is_err());
-        stored.insert("model.layers.0.mixer.in_proj_dyn.weight".to_string(), ());
-        assert!(check_fused_groups(&stored, &expected).is_ok());
-        assert!(check_fused_groups(&HashMap::<String, ()>::new(), &expected).is_ok());
+        // Whole BF16 groups quantize together.
+        assert!(mini().with_quant_bits(4).is_ok());
+        // An F32 member leaves in_proj_dyn unquantized while in_proj would be
+        // quantized: with_quant_bits must refuse the split group.
+        let mut ckpt = mini();
+        ckpt.header
+            .tensors
+            .get_mut("model.layers.0.mixer.in_proj_dyn.weight")
+            .expect("invariant: mini has in_proj_dyn")
+            .dtype = Dtype::F32;
+        assert!(ckpt.with_quant_bits(4).is_err());
     }
 }
