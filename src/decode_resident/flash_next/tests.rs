@@ -5124,15 +5124,34 @@ fn session_width(session: &FlashNextSession) -> usize {
     session.hc_width()
 }
 
-/// Writes raw little-endian f32 values, for comparison against an MLX dump.
 type DiagResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 /// Expert sets `[layer][position]` and the logits of the evaluated rows.
 type RoutedRun = (Vec<Vec<Vec<usize>>>, Vec<f32>);
 
-fn write_f32(path: &std::path::Path, values: &[f32]) -> DiagResult {
+/// Writes raw little-endian f32 values and a `<file>.json` fingerprint (input
+/// sequence sha256, length, value count, f32 compute), so that a comparison
+/// can refuse stale or mismatched dumps of the same size.
+fn write_f32(path: &std::path::Path, values: &[f32], ids: &[usize]) -> DiagResult {
+    use sha2::{Digest, Sha256};
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(path, bytes)?;
+    let text = ids
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let digest = Sha256::digest(text.as_bytes());
+    let meta = serde_json::json!({
+        "ids_sha256": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "ids_len": ids.len(),
+        "values": values.len(),
+        "compute_dtype": "f32",
+        "source": "saragossa",
+    });
+    let mut meta_path = path.as_os_str().to_owned();
+    meta_path.push(".json");
+    std::fs::write(meta_path, serde_json::to_vec_pretty(&meta)?)?;
     Ok(())
 }
 
@@ -5183,9 +5202,10 @@ fn qwen4_layer_dump_last_position() -> DiagResult {
     write_f32(
         &out.join("metal-logits.f32"),
         &step.logits.ok_or("missing logits")?,
+        &ids,
     )?;
     let layers = step.layers.ok_or("missing layers")?;
-    write_f32(&out.join("metal-layers.f32"), &layers.concat())?;
+    write_f32(&out.join("metal-layers.f32"), &layers.concat(), &ids)?;
     drop(session);
     if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CPU").as_deref() != Some("1") {
         return Ok(());
@@ -5197,9 +5217,9 @@ fn qwen4_layer_dump_last_position() -> DiagResult {
         h = reference.layer(index, &h, &ids)?.hidden;
         rows.extend_from_slice(h.last_row()?);
     }
-    write_f32(&out.join("cpu-layers.f32"), &rows)?;
+    write_f32(&out.join("cpu-layers.f32"), &rows, &ids)?;
     let logits = reference.logits(&reference.final_mixer(&h)?)?;
-    write_f32(&out.join("cpu-logits.f32"), logits.last_row()?)?;
+    write_f32(&out.join("cpu-logits.f32"), logits.last_row()?, &ids)?;
     Ok(())
 }
 
@@ -5238,7 +5258,7 @@ fn qwen4_teacher_forced_logits() -> DiagResult {
             logits.extend(step.logits.ok_or("missing logits")?);
         }
     }
-    write_f32(&out.join("metal-tf-logits.f32"), &logits)?;
+    write_f32(&out.join("metal-tf-logits.f32"), &logits, &ids)?;
     drop(session);
     if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CPU").as_deref() != Some("1") {
         return Ok(());
@@ -5246,7 +5266,11 @@ fn qwen4_teacher_forced_logits() -> DiagResult {
     let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
     let all = reference.forward_logits(&ids)?;
     let vocab = all.data().len() / ids.len();
-    write_f32(&out.join("cpu-tf-logits.f32"), &all.data()[first * vocab..])?;
+    write_f32(
+        &out.join("cpu-tf-logits.f32"),
+        &all.data()[first * vocab..],
+        &ids,
+    )?;
     Ok(())
 }
 
@@ -5323,6 +5347,7 @@ fn qwen4_routing_proof() -> DiagResult {
     write_f32(
         &out.join("cpu-tf-logits.f32"),
         &logits.data()[first * vocab..],
+        &ids,
     )?;
     drop((reference, h, logits));
 
@@ -5354,7 +5379,7 @@ fn qwen4_routing_proof() -> DiagResult {
     };
 
     let (metal_sets, metal_logits) = run(false)?;
-    write_f32(&out.join("metal-tf-logits.f32"), &metal_logits)?;
+    write_f32(&out.join("metal-tf-logits.f32"), &metal_logits, &ids)?;
     let mut divergence = None;
     'scan: for position in 0..ids.len() {
         for layer in 0..layer_count {
@@ -5384,7 +5409,11 @@ fn qwen4_routing_proof() -> DiagResult {
         None => (0, f32::INFINITY),
     };
     let (_, forced_logits) = run(true)?;
-    write_f32(&out.join("metal-forced-tf-logits.f32"), &forced_logits)?;
+    write_f32(
+        &out.join("metal-forced-tf-logits.f32"),
+        &forced_logits,
+        &ids,
+    )?;
     let report = serde_json::json!({
         "positions": ids.len(),
         "layers": layer_count,
