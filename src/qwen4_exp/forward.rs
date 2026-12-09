@@ -25,6 +25,9 @@ pub struct LayerOutput {
     pub routing: Vec<Vec<usize>>,
     /// Écart de probabilité au seuil du top-k du routeur, par token.
     pub routing_margins: Vec<f32>,
+    /// Logit gap at the router top-k threshold, per token (the space the
+    /// Metal top-k ranks).
+    pub routing_logit_margins: Vec<f32>,
     /// `(k-ième, (k+1)-ième)` experts au seuil du top-k, par token.
     pub routing_boundary: Vec<(usize, usize)>,
     /// Trace QSA (couches d'attention seulement).
@@ -381,6 +384,7 @@ impl Qwen4ExpReference {
             hidden: combine(&h, &moe_out.output, &inject, c.hc_count)?,
             routing: moe_out.routing,
             routing_margins: moe_out.margins,
+            routing_logit_margins: moe_out.logit_margins,
             routing_boundary: moe_out.boundary,
             qsa: selected,
         })

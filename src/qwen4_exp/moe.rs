@@ -23,6 +23,9 @@ pub(crate) struct MoeOutput {
     pub(crate) routing: Vec<Vec<usize>>,
     /// Écart de probabilité entre le k-ième et le (k+1)-ième expert, par token.
     pub(crate) margins: Vec<f32>,
+    /// Logit gap between the k-th and (k+1)-th expert, per token, in the
+    /// space the Metal top-k ranks.
+    pub(crate) logit_margins: Vec<f32>,
     /// `(k-ième, (k+1)-ième)` experts au seuil du top-k, par token.
     pub(crate) boundary: Vec<(usize, usize)>,
 }
@@ -52,6 +55,7 @@ pub(crate) fn moe(
     let experts = logits.as_matrix()?.1;
     let mut chosen: Vec<Vec<(usize, f32)>> = Vec::with_capacity(tokens);
     let mut margins = Vec::with_capacity(tokens);
+    let mut logit_margins = Vec::with_capacity(tokens);
     let mut boundary = Vec::with_capacity(tokens);
     // Sélection propre du routeur, conservée même quand une sélection est imposée.
     let mut natural: Vec<Vec<usize>> = Vec::with_capacity(tokens);
@@ -59,17 +63,20 @@ pub(crate) fn moe(
         let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let exp: Vec<f32> = row.iter().map(|v| (v - max).exp()).collect();
         let sum: f32 = exp.iter().sum();
-        let mut probs: Vec<(usize, f32)> = exp.iter().map(|e| e / sum).enumerate().collect();
-        probs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        boundary.push(match (probs.get(w.top_k - 1), probs.get(w.top_k)) {
-            (Some(kth), Some(next)) => (kth.0, next.0),
-            _ => (usize::MAX, usize::MAX),
-        });
-        margins.push(match (probs.get(w.top_k - 1), probs.get(w.top_k)) {
-            (Some(kth), Some(next)) => kth.1 - next.1,
-            _ => f32::INFINITY,
-        });
-        probs.truncate(w.top_k);
+        let all: Vec<f32> = exp.iter().map(|e| e / sum).collect();
+        // NOTE: rank on logits like the Metal top-k (`topk_better`: logit
+        // descending, index ascending). Rounding in exp and the division is
+        // monotone but not strict, so ranking probabilities could break a
+        // tie by index where the logits still differ. `+ 0.0` folds -0.0
+        // into +0.0, which Metal's `==` already treats as equal.
+        let mut order: Vec<usize> = (0..experts).collect();
+        order.sort_by(|&a, &b| (row[b] + 0.0).total_cmp(&(row[a] + 0.0)).then(a.cmp(&b)));
+        let pair = order.get(w.top_k - 1).zip(order.get(w.top_k));
+        boundary.push(pair.map_or((usize::MAX, usize::MAX), |(&k, &n)| (k, n)));
+        margins.push(pair.map_or(f32::INFINITY, |(&k, &n)| all[k] - all[n]));
+        logit_margins.push(pair.map_or(f32::INFINITY, |(&k, &n)| row[k] - row[n]));
+        order.truncate(w.top_k);
+        let mut probs: Vec<(usize, f32)> = order.iter().map(|&e| (e, all[e])).collect();
         let mut own: Vec<usize> = probs.iter().map(|p| p.0).collect();
         own.sort_unstable();
         natural.push(own);
@@ -79,7 +86,6 @@ pub(crate) fn moe(
             .and_then(|f| f.get(chosen.len()))
             .and_then(Option::as_ref)
         {
-            let all: Vec<f32> = exp.iter().map(|e| e / sum).collect();
             probs = set
                 .iter()
                 .map(|&e| {
@@ -143,6 +149,7 @@ pub(crate) fn moe(
         output: Tensor::from_vec(vec![tokens, hidden], out)?,
         routing,
         margins,
+        logit_margins,
         boundary,
     })
 }

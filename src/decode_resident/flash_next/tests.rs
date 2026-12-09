@@ -5335,11 +5335,13 @@ fn qwen4_routing_proof() -> DiagResult {
     let layer_count = reference.checkpoint().config.layer_kinds.len();
     let mut cpu_sets = Vec::with_capacity(layer_count);
     let mut margins = Vec::with_capacity(layer_count);
+    let mut logit_margins = Vec::with_capacity(layer_count);
     let mut h = reference.embed(&ids)?;
     for index in 0..layer_count {
         let layer = reference.layer(index, &h, &ids)?;
         cpu_sets.push(layer.routing);
         margins.push(layer.routing_margins);
+        logit_margins.push(layer.routing_logit_margins);
         h = layer.hidden;
     }
     let logits = reference.logits(&reference.final_mixer(&h)?)?;
@@ -5392,22 +5394,25 @@ fn qwen4_routing_proof() -> DiagResult {
     let before = |position: usize, layer: usize, p: usize, l: usize| {
         p < position || (p == position && l < layer)
     };
-    let (near_ties_before, min_margin_before) = match divergence {
+    let (near_ties_before, min_margin_before, min_logit_margin_before) = match divergence {
         Some((p0, l0)) => {
             let mut count = 0usize;
             let mut min = f32::INFINITY;
-            for (layer, row) in margins.iter().enumerate() {
-                for (position, &margin) in row.iter().enumerate() {
+            let mut min_logit = f32::INFINITY;
+            for (layer, (row, logit_row)) in margins.iter().zip(&logit_margins).enumerate() {
+                for (position, (&margin, &logit)) in row.iter().zip(logit_row).enumerate() {
                     if before(p0, l0, position, layer) {
                         min = min.min(margin);
+                        min_logit = min_logit.min(logit);
                         count += usize::from(margin <= 1e-6);
                     }
                 }
             }
-            (count, min)
+            (count, min, min_logit)
         }
-        None => (0, f32::INFINITY),
+        None => (0, f32::INFINITY, f32::INFINITY),
     };
+
     let (_, forced_logits) = run(true)?;
     write_f32(
         &out.join("metal-forced-tf-logits.f32"),
@@ -5421,11 +5426,13 @@ fn qwen4_routing_proof() -> DiagResult {
             "position": p,
             "layer": l,
             "cpu_margin": margins[l][p],
+            "cpu_logit_margin": logit_margins[l][p],
             "cpu_set": cpu_sets[l][p],
             "metal_set": metal_sets[l][p],
         })),
         "near_ties_before_without_flip": near_ties_before,
         "min_margin_before": if min_margin_before.is_finite() { Some(min_margin_before) } else { None },
+        "min_logit_margin_before": if min_logit_margin_before.is_finite() { Some(min_logit_margin_before) } else { None },
     });
     std::fs::write(
         out.join("routing-proof.json"),
