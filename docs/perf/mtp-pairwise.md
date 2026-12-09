@@ -672,8 +672,7 @@ and targets stay dense softmaxes (`Vec<f32>`) and the accept/reject works on the
 probability) pairs per row: 47.3 / 43.3 / 55.1 tok/s (T0 / T2 / T6), verify 41 ms
 per cycle on T2, T = 0.05 oracle bit-identical to the pair-based path.
 
-Real oracle (T2, T = 0.05, seed 1, 32 tokens): sampled AR and sampled MTP (night,
-#32, #34) give the same text, identical seed replay; greedy differs by a near-tie
+Real oracle (T2, T = 0.05, seed 1, 32 tokens): sampled AR and sampled MTP (night, PRs #32 and #34) give the same text, identical seed replay; greedy differs by a near-tie
 flip specific to the T>0 path (bf16 KV). `SARAGOSSA_RUST_MTP_SAMPLED` goes to 1 by
 default on October 21 on `serve`, `run` and the CLI (kill-switch `=0`).
 
