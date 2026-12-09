@@ -1,12 +1,12 @@
-//! Sondes mémoire opt-in, séparées des mesures de latence.
+//! Opt-in memory probes, kept separate from latency measurements.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) use crate::runtime_flags::tts_memory_profile_enabled as enabled;
 
-/// Une capture par phase et par processus : `footprint` perturbe les timings.
-/// Les champs sont des octets retenus, sauf mention explicite dans leur nom.
+/// One capture per phase and per process: `footprint` disturbs timings.
+/// Fields are retained bytes unless their name says otherwise.
 pub(crate) fn checkpoint(phase: &'static str, fields: &[(&str, usize)]) {
     if !enabled() {
         return;

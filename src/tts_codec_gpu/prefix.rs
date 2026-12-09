@@ -1,16 +1,16 @@
-//! Préfixe du codec TTS sur GPU (`SARAGOSSA_TTS_CODEC_GPU_PREFIX`).
+//! GPU prefix of the TTS codec (`SARAGOSSA_TTS_CODEC_GPU_PREFIX`).
 //!
-//! Le CPU ne garde que la somme des embeddings RVQ (16 lignes de 512 par
-//! trame). Les projections RVQ, `pre_conv`, les 8 couches du
-//! `pre_transformer` (KV résident par couche) et les deux blocs d'upsampling
-//! (transposée, ConvNeXt) sont encodés dans le command buffer de la section
-//! `decoder.decoder` : un seul aller-retour par lot de trames.
+//! The CPU keeps only the sum of the RVQ embeddings (16 rows of 512 per frame).
+//! The RVQ projections, `pre_conv`, the 8 layers of the `pre_transformer`
+//! (resident KV per layer) and the two upsampling blocks (transposed conv,
+//! ConvNeXt) are encoded in the command buffer of the `decoder.decoder`
+//! section: a single round trip per batch of frames.
 //!
-//! Numérique : chaque sortie dépend des mêmes entrées, dans le même ordre,
-//! quel que soit le découpage en lots ; le PCM streaming reste donc identique
-//! au PCM d'un seul appel. Face au préfixe CPU, seuls diffèrent les arrondis
-//! des réductions (normes, softmax, produits scalaires) : l'écart est mesuré
-//! par `codec_gpu_prefix_matches_cpu_prefix`.
+//! Numerics: each output depends on the same inputs, in the same order,
+//! however the frames are split into batches; the streaming PCM is therefore
+//! identical to the PCM of a single call. Against the CPU prefix, only the
+//! rounding of the reductions (norms, softmax, dot products) differs: the gap
+//! is measured by `codec_gpu_prefix_matches_cpu_prefix`.
 
 use super::{
     channel_slice, dispatch_1d, dispatch_2d, set_params, u32_of, weight_of, BufPool, CodecGpu,
@@ -24,12 +24,12 @@ use metal::{
 };
 use std::collections::HashMap;
 
-/// Compilés sans fast-math : mêmes formules que le CPU, arrondis IEEE.
+/// Compiled without fast-math: same formulas as the CPU, IEEE rounding.
 const PREFIX_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// RMSNorm par ligne. p = [channels, eps_bits]
+// RMSNorm per row. p = [channels, eps_bits]
 kernel void codec_rms_norm_f32(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
@@ -55,7 +55,7 @@ kernel void codec_rms_norm_f32(
     for (uint c = tid; c < ch; c += 256u) { out[row * ch + c] = xs[c] * inv * w[c]; }
 }
 
-// LayerNorm par ligne. p = [channels, eps_bits]
+// LayerNorm per row. p = [channels, eps_bits]
 kernel void codec_layer_norm_f32(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
@@ -97,7 +97,7 @@ kernel void codec_layer_norm_f32(
     }
 }
 
-// RoPE rotate-half en place. Le dénominateur base^(2i/d) vient du CPU.
+// In-place rotate-half RoPE. The base^(2i/d) denominator comes from the CPU.
 // p = [rows, heads, head_dim, position]
 kernel void codec_rope_f32(
     device float* x            [[buffer(0)]],
@@ -123,7 +123,7 @@ kernel void codec_rope_f32(
     x[right_idx] = left * s + right * c;
 }
 
-// Scores causaux q·k × scale. Grille (clé, ligne·tête).
+// Causal scores q·k × scale. Grid (key, row·head).
 // p = [rows, heads, kv_repeat, head_dim, past, stride, scale_bits]
 kernel void codec_attn_scores_f32(
     device const float* q  [[buffer(0)]],
@@ -150,7 +150,7 @@ kernel void codec_attn_scores_f32(
     scores[rh * p[5] + key] = dot * as_type<float>(p[6]);
 }
 
-// Softmax en place des clés 0..=past+ligne. p = [heads, past, stride]
+// In-place softmax over keys 0..=past+row. p = [heads, past, stride]
 kernel void codec_attn_softmax_f32(
     device float* scores [[buffer(0)]],
     constant uint* p     [[buffer(1)]],
@@ -189,7 +189,7 @@ kernel void codec_attn_softmax_f32(
     }
 }
 
-// Contexte Σ score·v. Grille (tête·dim, ligne).
+// Context Σ score·v. Grid (head·dim, row).
 // p = [rows, heads, kv_repeat, head_dim, past, stride]
 kernel void codec_attn_values_f32(
     device const float* scores [[buffer(0)]],
@@ -229,7 +229,7 @@ kernel void codec_silu_mul_f32(
     out[gid] = (g / (1.0f + exp(-g))) * up[gid];
 }
 
-// GELU erf (approximation d'Abramowitz-Stegun du CPU), en place. p = [total]
+// GELU erf (the CPU's Abramowitz-Stegun approximation), in place. p = [total]
 kernel void codec_gelu_f32(
     device float* x  [[buffer(0)]],
     constant uint* p [[buffer(1)]],
@@ -247,7 +247,7 @@ kernel void codec_gelu_f32(
     x[gid] = 0.5f * value * (1.0f + sign * y);
 }
 
-// a + b · w[canal]. p = [total, channels]
+// a + b · w[channel]. p = [total, channels]
 kernel void codec_add_scaled_f32(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
@@ -286,7 +286,7 @@ const PIPELINES: [&str; 10] = [
     "codec_copy_f32",
 ];
 
-/// Pipelines, poids vectoriels et dimensions du préfixe GPU.
+/// Pipelines, vector weights and dimensions of the GPU prefix.
 #[derive(Debug)]
 pub(super) struct GpuPrefix {
     pipelines: Vec<ComputePipelineState>,
@@ -300,7 +300,7 @@ pub(super) struct GpuPrefix {
     upsampling: Vec<usize>,
 }
 
-/// Cache K/V résident d'une couche du `pre_transformer`.
+/// Resident K/V cache of one `pre_transformer` layer.
 #[derive(Debug)]
 pub(super) struct GpuKv {
     keys: Buffer,
@@ -329,7 +329,8 @@ enum Kernel {
 }
 
 fn usize_of(value: i32, what: &str) -> Result<usize> {
-    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} codec négatif: {value}")))
+    usize::try_from(value)
+        .map_err(|_| InferError::Config(format!("negative codec {what}: {value}")))
 }
 
 impl GpuPrefix {
@@ -339,12 +340,12 @@ impl GpuPrefix {
 }
 
 impl CodecGpu {
-    /// Compile les kernels du préfixe et téléverse ses poids.
+    /// Compiles the prefix kernels and uploads its weights.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un poids manque, si une forme est incohérente ou
-    /// si Metal échoue.
+    /// Returns an error if a weight is missing, if a shape is inconsistent, or
+    /// if Metal fails.
     pub(super) fn register_prefix(
         &mut self,
         weights: &HashMap<String, Tensor>,
@@ -357,7 +358,7 @@ impl CodecGpu {
         let head_dim = usize_of(cfg.head_dim, "head_dim")?;
         if kv_heads == 0 || heads % kv_heads != 0 || head_dim % 2 != 0 {
             return Err(InferError::Dimension(format!(
-                "codec GPU: têtes {heads}/{kv_heads} ou head_dim {head_dim} invalides"
+                "codec GPU: invalid heads {heads}/{kv_heads} or head_dim {head_dim}"
             )));
         }
         let latent = usize_of(cfg.latent_dim, "latent_dim")?;
@@ -410,7 +411,7 @@ impl CodecGpu {
             if let Some(conv) = self.convs.get_mut(&format!("{block}.dwconv.conv")) {
                 if conv.inner != 1 || conv.out_dim != latent {
                     return Err(InferError::Dimension(format!(
-                        "codec GPU: dwconv {block} attendu depthwise {latent}"
+                        "codec GPU: dwconv {block} expected depthwise {latent}"
                     )));
                 }
                 conv.groups = latent;
@@ -418,7 +419,7 @@ impl CodecGpu {
             self.register_linear(weights, &format!("{block}.pwconv1"))?;
             self.register_linear(weights, &format!("{block}.pwconv2"))?;
         }
-        // Mêmes flottants que `rope_heads_at` : base.powf(2i/d) en f32.
+        // Same floats as `rope_heads_at`: base.powf(2i/d) in f32.
         let denominators = (0..head_dim / 2)
             .map(|pair| cfg.rope_theta.powf((2 * pair) as f32 / head_dim as f32))
             .collect::<Vec<_>>();
@@ -437,14 +438,14 @@ impl CodecGpu {
         Ok(())
     }
 
-    /// Linéaire `[out, in]` (biais optionnel) enregistrée comme conv k=1.
+    /// Linear layer `[out, in]` (optional bias) registered as a k=1 conv.
     fn register_linear(&mut self, weights: &HashMap<String, Tensor>, prefix: &str) -> Result<()> {
         let weight = weight_of(weights, &format!("{prefix}.weight"))?;
         let (out_dim, inner) = match weight.shape() {
             [out_dim, inner] | [out_dim, inner, 1] => (*out_dim, *inner),
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "linéaire codec {prefix} attendue [out,in], reçue {shape:?}"
+                    "codec linear {prefix} expected [out,in], got {shape:?}"
                 )));
             }
         };
@@ -461,19 +462,19 @@ impl CodecGpu {
         Ok(())
     }
 
-    /// Indique si le préfixe GPU est actif.
+    /// Tells whether the GPU prefix is active.
     pub(crate) fn has_prefix(&self) -> bool {
         self.prefix.is_some()
     }
 
-    /// Encode le préfixe depuis les sommes RVQ `[time, codebook_dim]` (premier
-    /// quantificateur, puis les suivants) et renvoie l'entrée de la section
-    /// `decoder.decoder`, résidente.
+    /// Encodes the prefix from the RVQ sums `[time, codebook_dim]` (first
+    /// quantizer, then the following ones) and returns the resident input of
+    /// the `decoder.decoder` section.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le préfixe est inactif, si une forme est
-    /// incohérente ou si un encodage échoue.
+    /// Returns an error if the prefix is inactive, if a shape is inconsistent,
+    /// or if an encoding fails.
     pub(super) fn encode_prefix_stream(
         &self,
         state: &mut CodecGpuStream,
@@ -486,12 +487,12 @@ impl CodecGpu {
         let prefix = self
             .prefix
             .as_ref()
-            .ok_or_else(|| InferError::Metal("préfixe codec GPU inactif".to_string()))?;
+            .ok_or_else(|| InferError::Metal("codec GPU prefix inactive".to_string()))?;
         let upload = |data: &[f32]| -> Result<GpuNlc> {
             let channels = data.len().checked_div(time).unwrap_or(0);
             if channels == 0 || channels * time != data.len() {
                 return Err(InferError::Dimension(format!(
-                    "somme RVQ de {} valeurs pour {time} trames",
+                    "RVQ sum of {} values for {time} frames",
                     data.len()
                 )));
             }
@@ -591,7 +592,7 @@ impl CodecGpu {
         Ok(hidden)
     }
 
-    /// Applique `step` à `x` puis libère `x`.
+    /// Applies `step` to `x`, then releases `x`.
     fn swap(
         &self,
         pool: &mut BufPool,
@@ -699,7 +700,7 @@ impl CodecGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "attention codec: état KV de la couche, encodeur et pool"
+        reason = "codec attention: layer KV state, encoder and pool"
     )]
     fn attention(
         &self,
@@ -720,7 +721,7 @@ impl CodecGpu {
             || v.channels != kv_dim
         {
             return Err(InferError::Dimension(format!(
-                "attention codec {name}: q={} k={} v={}",
+                "codec attention {name}: q={} k={} v={}",
                 q.channels, k.channels, v.channels
             )));
         }
@@ -745,14 +746,14 @@ impl CodecGpu {
         pool.release(k);
         pool.release(v);
         let keys = past + rows;
-        // Les kernels indexent `(ligne·têtes + tête)·clés + clé` et
-        // `clé·kv_dim` en u32.
+        // The kernels index `(row·heads + head)·keys + key` and
+        // `key·kv_dim` in u32.
         let fits = |a: usize, b: usize| a.checked_mul(b).is_some_and(|n| u32::try_from(n).is_ok());
         rows.checked_mul(prefix.heads)
             .filter(|n| fits(*n, keys) && fits(keys, kv_dim))
             .ok_or_else(|| {
                 InferError::Dimension(format!(
-                    "attention codec {name}: scores {rows}×{}×{keys} hors index u32",
+                    "codec attention {name}: scores {rows}×{}×{keys} exceed u32 index",
                     prefix.heads
                 ))
             })?;
@@ -801,8 +802,8 @@ impl CodecGpu {
         Ok(out)
     }
 
-    /// Ajoute les lignes K/V du lot au cache de la couche (capacité doublée
-    /// au besoin, anciennes lignes recopiées sur le GPU).
+    /// Appends the batch's K/V rows to the layer cache (capacity doubled when
+    /// needed, old rows copied over on the GPU).
     fn append_kv<'a>(
         &self,
         prefix: &GpuPrefix,
@@ -912,8 +913,8 @@ impl CodecGpu {
         Ok(out)
     }
 
-    /// `a + b · w[canal]` : multiplication par canal puis résiduel, comme
-    /// `mul_channel` suivi de `add` côté CPU.
+    /// `a + b · w[channel]`: per-channel multiplication then residual, like
+    /// `mul_channel` followed by `add` on the CPU.
     fn add_scaled(
         &self,
         prefix: &GpuPrefix,
@@ -942,7 +943,7 @@ impl CodecGpu {
         Ok(out)
     }
 
-    /// Kernel élément par élément : `buffers` liés dans l'ordre, puis `[total]`.
+    /// Element-wise kernel: `buffers` bound in order, then `[total]`.
     fn elementwise(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -978,7 +979,7 @@ fn dispatch_rows(encoder: &ComputeCommandEncoderRef, rows: usize) -> Result<()> 
 }
 
 fn compile_prefix(device: &Device) -> Result<Vec<ComputePipelineState>> {
-    let library = compile_library(device, PREFIX_KERNELS, false, "préfixe codec")?;
+    let library = compile_library(device, PREFIX_KERNELS, false, "codec prefix")?;
     PIPELINES
         .iter()
         .map(|name| pipeline(&library, device, name))

@@ -1,4 +1,4 @@
-//! Encodeur speaker ECAPA-TDNN du clone Qwen3-TTS Base.
+//! ECAPA-TDNN speaker encoder for the Qwen3-TTS Base clone.
 
 use crate::tts::{SafetensorPayload, TtsModelConfig, TtsSpeakerEncoderConfig};
 use crate::{InferError, Result, Tensor};
@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Encode le log-mel speaker en x-vector `[1, enc_dim]`.
+/// Encodes the speaker log-mel into an x-vector `[1, enc_dim]`.
 #[derive(Debug)]
 pub struct TtsSpeakerEncoder {
     cfg: TtsSpeakerEncoderConfig,
@@ -21,14 +21,16 @@ struct Ncl {
 }
 
 impl TtsSpeakerEncoder {
-    /// Charge les poids `speaker_encoder.*` depuis `model.safetensors`.
+    /// Loads the `speaker_encoder.*` weights from `model.safetensors`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le snapshot n'est pas Base ou si un poids manque.
+    /// Returns an error if the snapshot is not Base or if a weight is missing.
     pub fn load(model_dir: impl AsRef<Path>, model_config: &TtsModelConfig) -> Result<Self> {
         let cfg = model_config.speaker_encoder_config.clone().ok_or_else(|| {
-            InferError::Config("speaker_encoder_config TTS absent du snapshot Base".to_string())
+            InferError::Config(
+                "TTS speaker_encoder_config missing from the Base snapshot".to_string(),
+            )
         })?;
         let payload = SafetensorPayload::open(&model_dir.as_ref().join("model.safetensors"))?;
         let mut weights = HashMap::new();
@@ -43,11 +45,11 @@ impl TtsSpeakerEncoder {
         Ok(Self { cfg, weights })
     }
 
-    /// Calcule le x-vector ECAPA depuis un log-mel `[1, frames, 128]`.
+    /// Computes the ECAPA x-vector from a log-mel `[1, frames, 128]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le mel ou les poids sont incompatibles.
+    /// Returns an error if the mel or the weights are incompatible.
     pub fn embed_mel(&self, mel_nlc: &Tensor) -> Result<Tensor> {
         let mut x = Ncl::from_mel_nlc(mel_nlc)?;
         let channels = [512_usize, 512, 512, 512, 1536];
@@ -75,14 +77,14 @@ impl TtsSpeakerEncoder {
         let emb = self.conv1x1_ncl(&pooled, "speaker_encoder.fc")?;
         if emb.time != 1 {
             return Err(InferError::Dimension(format!(
-                "x-vector speaker attendu time=1, reçu {}",
+                "speaker x-vector expected time=1, got {}",
                 emb.time
             )));
         }
         let enc_dim = usize_from_i32(self.cfg.enc_dim, "speaker enc_dim")?;
         if emb.channels != enc_dim {
             return Err(InferError::Dimension(format!(
-                "x-vector speaker attendu {enc_dim}, reçu {}",
+                "speaker x-vector expected {enc_dim}, got {}",
                 emb.channels
             )));
         }
@@ -121,7 +123,7 @@ impl TtsSpeakerEncoder {
     ) -> Result<Ncl> {
         if scale == 0 || !x.channels.is_multiple_of(scale) {
             return Err(InferError::Dimension(format!(
-                "Res2Net split invalide channels={} scale={scale}",
+                "invalid Res2Net split channels={} scale={scale}",
                 x.channels
             )));
         }
@@ -141,7 +143,7 @@ impl TtsSpeakerEncoder {
             } else {
                 let prev = acc
                     .as_ref()
-                    .ok_or_else(|| InferError::Config("Res2Net speaker acc absent".to_string()))?;
+                    .ok_or_else(|| InferError::Config("Res2Net speaker acc missing".to_string()))?;
                 let inp = chunk.add(prev)?;
                 self.tdnn_block(
                     &inp,
@@ -170,7 +172,7 @@ impl TtsSpeakerEncoder {
     fn attentive_stats_pooling(&self, x: &Ncl, channels: usize) -> Result<Ncl> {
         if x.channels != channels {
             return Err(InferError::Dimension(format!(
-                "ASP attendu channels={channels}, reçu {}",
+                "ASP expected channels={channels}, got {}",
                 x.channels
             )));
         }
@@ -199,13 +201,13 @@ impl TtsSpeakerEncoder {
         let pad = (kernel - 1)
             .checked_mul(dilation)
             .map(|v| v / 2)
-            .ok_or_else(|| InferError::Shape("padding TDNN trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("TDNN padding too large".to_string()))?;
         let padded = x.reflect_pad_time(pad);
         let weight = self.weight(&format!("{prefix}.weight"))?;
         let [out_dim, weight_kernel, in_dim] = speaker_conv_shape(weight, prefix)?;
         if weight_kernel != kernel || in_dim != x.channels {
             return Err(InferError::Dimension(format!(
-                "TDNN {prefix} attendu kernel={kernel} in={}, poids={:?}",
+                "TDNN {prefix} expected kernel={kernel} in={}, weight={:?}",
                 x.channels,
                 weight.shape()
             )));
@@ -236,7 +238,7 @@ impl TtsSpeakerEncoder {
         let [out_dim, kernel, in_dim] = speaker_conv_shape(weight, prefix)?;
         if kernel != 1 || in_dim != x.channels {
             return Err(InferError::Dimension(format!(
-                "conv1x1 speaker {prefix} attendu [out,1,{}], reçu {:?}",
+                "speaker conv1x1 {prefix} expected [out,1,{}], got {:?}",
                 x.channels,
                 weight.shape()
             )));
@@ -274,11 +276,11 @@ impl Ncl {
     fn new(channels: usize, time: usize, data: Vec<f32>) -> Result<Self> {
         if channels
             .checked_mul(time)
-            .ok_or_else(|| InferError::Shape("NCL speaker trop grand".to_string()))?
+            .ok_or_else(|| InferError::Shape("speaker NCL too large".to_string()))?
             != data.len()
         {
             return Err(InferError::Shape(format!(
-                "NCL speaker [{channels},{time}] incompatible avec {} valeurs",
+                "speaker NCL [{channels},{time}] incompatible with {} values",
                 data.len()
             )));
         }
@@ -293,12 +295,12 @@ impl Ncl {
         let shape = mel.shape();
         let [batch, time, channels] = shape else {
             return Err(InferError::Dimension(format!(
-                "mel speaker attendu [1,T,128], reçu {shape:?}"
+                "speaker mel expected [1,T,128], got {shape:?}"
             )));
         };
         if *batch != 1 || *channels != 128 {
             return Err(InferError::Dimension(format!(
-                "mel speaker attendu [1,T,128], reçu {shape:?}"
+                "speaker mel expected [1,T,128], got {shape:?}"
             )));
         }
         let mut data = vec![0.0_f32; channels * time];
@@ -350,17 +352,17 @@ impl Ncl {
     fn concat_channels(parts: &[Self]) -> Result<Self> {
         let first = parts
             .first()
-            .ok_or_else(|| InferError::Dimension("concat speaker vide".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("speaker concat empty".to_string()))?;
         let time = first.time;
         let channels = parts.iter().try_fold(0_usize, |acc, part| {
             if part.time != time {
                 return Err(InferError::Dimension(format!(
-                    "concat speaker time incompatible {} != {time}",
+                    "speaker concat time incompatible {} != {time}",
                     part.time
                 )));
             }
             acc.checked_add(part.channels)
-                .ok_or_else(|| InferError::Shape("concat speaker trop grand".to_string()))
+                .ok_or_else(|| InferError::Shape("speaker concat too large".to_string()))
         })?;
         let mut data = Vec::with_capacity(channels * time);
         for part in parts {
@@ -448,7 +450,7 @@ impl Ncl {
     fn weighted_mean_time(&self, weights: &Self) -> Result<Self> {
         if self.channels != weights.channels || self.time != weights.time {
             return Err(InferError::Dimension(format!(
-                "weighted mean speaker shape gauche=[{},{}] droite=[{},{}]",
+                "speaker weighted mean shape left=[{},{}] right=[{},{}]",
                 self.channels, self.time, weights.channels, weights.time
             )));
         }
@@ -480,7 +482,7 @@ impl Ncl {
     ) -> Result<Self> {
         if self.channels != rhs.channels || self.time != rhs.time {
             return Err(InferError::Dimension(format!(
-                "NCL speaker {name} gauche=[{},{}] droite=[{},{}]",
+                "speaker NCL {name} left=[{},{}] right=[{},{}]",
                 self.channels, self.time, rhs.channels, rhs.time
             )));
         }
@@ -504,7 +506,7 @@ impl Ncl {
     ) -> Result<Self> {
         if self.channels != rhs.channels || rhs.time != 1 {
             return Err(InferError::Dimension(format!(
-                "NCL speaker {name} broadcast gauche=[{},{}] droite=[{},{}]",
+                "speaker NCL {name} broadcast left=[{},{}] right=[{},{}]",
                 self.channels, self.time, rhs.channels, rhs.time
             )));
         }
@@ -526,7 +528,7 @@ fn speaker_conv_shape(weight: &Tensor, name: &str) -> Result<[usize; 3]> {
     match weight.shape() {
         [out, kernel, input] => Ok([*out, *kernel, *input]),
         shape => Err(InferError::Dimension(format!(
-            "poids conv speaker {name} attendu [out,k,in], reçu {shape:?}"
+            "speaker conv weight {name} expected [out,k,in], got {shape:?}"
         ))),
     }
 }
@@ -536,7 +538,7 @@ fn channel_value(tensor: &Tensor, idx: usize) -> Result<f32> {
         [n] if idx < *n => Ok(tensor.data()[idx]),
         [1, n] if idx < *n => Ok(tensor.data()[idx]),
         shape => Err(InferError::Dimension(format!(
-            "paramètre speaker idx={idx} incompatible shape={shape:?}"
+            "speaker parameter idx={idx} incompatible with shape={shape:?}"
         ))),
     }
 }
@@ -556,7 +558,7 @@ fn softmax_in_place(values: &mut [f32]) {
 }
 
 fn usize_from_i32(value: i32, what: &str) -> Result<usize> {
-    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} négatif: {value}")))
+    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} is negative: {value}")))
 }
 
 fn relu_scalar(value: f32) -> f32 {

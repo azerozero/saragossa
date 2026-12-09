@@ -8,7 +8,7 @@ use crate::sampling::DeterministicSampler;
 use crate::{CausalDecoderCache, InferError, Result, Tensor};
 use std::time::Instant;
 
-/// Poids de la trame fusionnée du code predictor (jamais construits hors Metal).
+/// Fused-frame weights of the code predictor (never built outside Metal).
 #[cfg(gpu_metal)]
 type CpFusedWeights = crate::decoder::TtsCodebookWeights;
 #[cfg(not(gpu_metal))]
@@ -71,14 +71,14 @@ impl TtsModel {
             );
         }
         let n_groups = usize::try_from(cfg.num_code_groups)
-            .map_err(|_| InferError::Config("num_code_groups TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("num_code_groups TTS is negative".to_string()))?;
         if n_groups == 0 {
             return Err(InferError::Config("num_code_groups TTS nul".to_string()));
         }
         let eos = cfg.codec_eos_token_id;
         let vocab = cfg.vocab_size;
         let suppress_start = vocab.checked_sub(1024).ok_or_else(|| {
-            InferError::Config(format!("vocab TTS trop petit pour suppression: {vocab}"))
+            InferError::Config(format!("TTS vocab too small for suppression: {vocab}"))
         })?;
         let suppress = (suppress_start..vocab)
             .filter(|token| *token != eos)
@@ -204,7 +204,7 @@ impl TtsModel {
                         )?
                         .ok_or_else(|| {
                             InferError::Metal(
-                                "decode résident talker indisponible en cours de frame".to_string(),
+                                "resident talker decode unavailable mid-frame".to_string(),
                             )
                         })
                 } else {
@@ -224,7 +224,7 @@ impl TtsModel {
             };
             cb0_history.push(tok0);
             generated.push(codes_frame);
-            // Le callback streaming peut appeler un LLM sur le même thread.
+            // The streaming callback may call an LLM on the same thread.
             drop(qmm_scope);
             profile.time(Phase::Codec, || on_frame(&generated))?;
             if generated.len() == 1 && super::memory::enabled() {
@@ -270,8 +270,8 @@ impl TtsModel {
         })
     }
 
-    /// Couches du talker en 8 dispatches (`SARAGOSSA_TTS_TALKER_FUSED_KERNELS`),
-    /// identiques au bit au chemin général. `false` : chemin général.
+    /// Talker layers in 8 dispatches (`SARAGOSSA_TTS_TALKER_FUSED_KERNELS`),
+    /// bit-identical to the general path. `false`: general path.
     pub(super) fn enable_talker_fused_layers(
         &self,
         cache: &mut crate::CausalDecoderCache,
@@ -284,9 +284,9 @@ impl TtsModel {
         Ok(false)
     }
 
-    /// Poids de la trame fusionnée si le kill-switch et les paramètres le
-    /// permettent : température positive, `1 <= top_k < vocab`, `top_p` dans
-    /// `(0, 1]`. Sinon `None` et le chemin pas à pas (tirage CPU) reste actif.
+    /// Fused-frame weights if the kill-switch and the parameters
+    /// allow it: positive temperature, `1 <= top_k < vocab`, `top_p` in
+    /// `(0, 1]`. Otherwise `None`, and the step-by-step path (CPU sampling) stays active.
     fn cp_fused_weights(&self, sub: &TtsSampleParams) -> Result<Option<CpFusedWeights>> {
         #[cfg(gpu_metal)]
         {
@@ -318,8 +318,8 @@ impl TtsModel {
         }
     }
 
-    /// Entrée talker de la trame suivante : ligne de texte restante (ou pad)
-    /// plus la somme des embeddings codec des 16 codes, dans l'ordre historique.
+    /// Talker input for the next frame: remaining text row (or pad)
+    /// plus the sum of the codec embeddings of the 16 codes, in the historical order.
     pub(super) fn next_talker_input(
         &self,
         prepared: &super::PreparedVoiceDesign,
@@ -343,10 +343,10 @@ impl TtsModel {
         text_embed.add(&codec_embed)
     }
 
-    /// Sélectionne cb0 (token talker) depuis `final_state` : argmax greedy GPU
-    /// (quantifié + suppression de la plage `[suppress_start, vocab)` sauf `eos`)
-    /// si Metal est dispo, sinon fallback CPU `logits_from_final_state` +
-    /// `greedy_talker_token`. Byte-identique entre les deux chemins.
+    /// Selects cb0 (talker token) from `final_state`: GPU greedy argmax
+    /// (quantized, suppressing the range `[suppress_start, vocab)` except `eos`)
+    /// if Metal is available, otherwise the CPU fallback `logits_from_final_state` +
+    /// `greedy_talker_token`. Byte-identical between the two paths.
     fn talker_cb0(
         &self,
         final_state: &Tensor,
@@ -355,9 +355,9 @@ impl TtsModel {
         suppress: &[i32],
     ) -> Result<i32> {
         let suppress_start_usize = usize::try_from(suppress_start)
-            .map_err(|_| InferError::Config("suppress_start TTS négatif".to_string()))?;
-        let eos_usize =
-            usize::try_from(eos).map_err(|_| InferError::Config("eos TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("suppress_start TTS is negative".to_string()))?;
+        let eos_usize = usize::try_from(eos)
+            .map_err(|_| InferError::Config("eos TTS is negative".to_string()))?;
         match self
             .talker
             .talker_greedy_token(final_state, suppress_start_usize, eos_usize)?
@@ -371,17 +371,17 @@ impl TtsModel {
         }
     }
 
-    /// Prédit les codes d'un frame : `tok0` (talker) suivi des `n_groups-1`
-    /// codebooks du code_predictor, en decode KV-caché.
+    /// Predicts the codes of a frame: `tok0` (talker) followed by the `n_groups-1`
+    /// code_predictor codebooks, in KV-cached decode.
     ///
-    /// Si `cp_resident` est `Some`, chaque pas du code_predictor passe par le
-    /// decode GPU résident (1 pas = 1 command buffer) ; sinon le decode reste
-    /// per-op. Les deux chemins sont algorithmiquement identiques (préfixe
-    /// `[final_state, e0]` puis un pas par codebook). En échantillonné, avec
-    /// `cp_fused`, les 16 pas tiennent dans un seul command buffer.
+    /// If `cp_resident` is `Some`, each code_predictor step goes through the
+    /// resident GPU decode (1 step = 1 command buffer); otherwise decode stays
+    /// per-op. The two paths are algorithmically identical (prefix
+    /// `[final_state, e0]` then one step per codebook). When sampling, with
+    /// `cp_fused`, the 16 steps fit in a single command buffer.
     #[expect(
         clippy::too_many_arguments,
-        reason = "état talker, caches résident et fusionné, tirage et profil de trame"
+        reason = "talker state, resident and fused caches, sampling and frame profile"
     )]
     fn predict_codebooks(
         &self,
@@ -421,10 +421,10 @@ impl TtsModel {
                                 sampler.state(),
                                 false,
                             )?
-                            .ok_or_else(|| InferError::Metal("cp fusionné: arène absente".into()))
+                            .ok_or_else(|| InferError::Metal("fused cp: arena missing".into()))
                     })?;
                     for code in codes {
-                        // Un tirage GPU par codebook : le flux CPU avance d'autant.
+                        // One GPU draw per codebook: the CPU stream advances by the same amount.
                         sampler.advance();
                         codes_frame.push(i32::try_from(code).map_err(|_| {
                             InferError::Config(format!("code cp hors i32: {code}"))
@@ -434,10 +434,10 @@ impl TtsModel {
                 }
                 #[cfg(not(gpu_metal))]
                 let _ = cp_fused;
-                // position 0 : final_state (seed KV, pas de code). Puis un pas par
-                // codebook avec la tête dans le command buffer du pas. En greedy,
-                // on relit un u32 ; en sampling, uniquement les logits. Aucun état
-                // cp relu pour projeter la tête sur CPU. KV remis à zéro par frame.
+                // position 0: final_state (KV seed, no code). Then one step per
+                // codebook, with the head inside the step's command buffer. In greedy,
+                // we read back one u32; when sampling, only the logits. No state
+                // is read back from cp to project the head on CPU. KV is reset every frame.
                 self.code_predictor.reset_resident_decode_cache(cp_cache)?;
                 let fs_proj = profile.time(Phase::CpProjection, || {
                     self.code_predictor_projection.forward(final_state)
@@ -446,7 +446,7 @@ impl TtsModel {
                     self.code_predictor
                         .decode_step_resident_from_embedding(cp_cache, &fs_proj)?
                         .ok_or_else(|| {
-                            InferError::Metal("cp résident: pas final_state absent".to_string())
+                            InferError::Metal("resident cp: final_state step missing".to_string())
                         })
                 })?;
                 let mut next_input = profile.time(Phase::CpProjection, || {
@@ -465,7 +465,7 @@ impl TtsModel {
                                     head,
                                 )?
                                 .ok_or_else(|| {
-                                    InferError::Metal("cp résident: logits absents".into())
+                                    InferError::Metal("resident cp: logits missing".into())
                                 })
                         })?;
                         profile.time(Phase::CpSample, || {
@@ -480,7 +480,7 @@ impl TtsModel {
                                     head,
                                 )?
                                 .ok_or_else(|| {
-                                    InferError::Metal("cp résident: token absent".into())
+                                    InferError::Metal("resident cp: token missing".into())
                                 })
                         })?;
                         i32::try_from(token)
@@ -561,14 +561,14 @@ impl TtsModel {
             );
         }
         let n_groups = usize::try_from(cfg.num_code_groups)
-            .map_err(|_| InferError::Config("num_code_groups TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("num_code_groups TTS is negative".to_string()))?;
         if n_groups == 0 {
             return Err(InferError::Config("num_code_groups TTS nul".to_string()));
         }
         let eos = cfg.codec_eos_token_id;
         let vocab = cfg.vocab_size;
         let suppress_start = vocab.checked_sub(1024).ok_or_else(|| {
-            InferError::Config(format!("vocab TTS trop petit pour suppression: {vocab}"))
+            InferError::Config(format!("TTS vocab too small for suppression: {vocab}"))
         })?;
         let suppress = (suppress_start..vocab)
             .filter(|token| *token != eos)
@@ -589,9 +589,9 @@ impl TtsModel {
                 prefill_started.elapsed().as_millis()
             );
         }
-        // Decode résident GPU du talker : un pas = un command buffer (vs ~28 couches
-        // per-op). Seed le KV GPU depuis le cache du prefill ; si indisponible, on
-        // reste sur le per-op (`next_state_from_embedding`). Tout-ou-rien.
+        // Resident GPU decode of the talker: one step = one command buffer (vs ~28 layers
+        // per-op). Seeds the GPU KV from the prefill cache; if unavailable, we
+        // stay on per-op (`next_state_from_embedding`). All or nothing.
         let talker_resident = self
             .talker
             .setup_resident_decode_from_prefill(&mut talker_cache, effective_max_frames)?;
@@ -601,8 +601,8 @@ impl TtsModel {
                 "qwen3-tts rust diag: talker resident={talker_resident} fused={talker_fused}"
             );
         }
-        // Code predictor : arène résidente allouée une fois, remise à zéro par
-        // frame (séquence courte de num_code_groups+1 positions).
+        // Code predictor: resident arena allocated once, reset every
+        // frame (short sequence of num_code_groups+1 positions).
         let mut cp_resident_cache = if n_groups > 1 {
             self.code_predictor
                 .new_resident_decode_cache(n_groups + 1)?
@@ -632,8 +632,8 @@ impl TtsModel {
             let qmm_scope = crate::runtime_flags::install_tts_qmm_na_dequant_scope(
                 crate::runtime_flags::tts_qmm_na_dequant_enabled(),
             );
-            // cb0 talker : argmax greedy GPU (quantifié + suppression) on-device,
-            // sinon fallback CPU. Réplique greedy_talker_token byte-identique.
+            // cb0 talker: on-device GPU greedy argmax (quantized + suppression),
+            // otherwise CPU fallback. Byte-identical replica of greedy_talker_token.
             let tok0 = profile.time(Phase::Cb0Sample, || {
                 self.talker_cb0(&final_state, suppress_start, eos, &suppress)
             })?;
@@ -670,7 +670,7 @@ impl TtsModel {
                         .decode_step_resident_from_embedding(&mut talker_cache, &next_input)?
                         .ok_or_else(|| {
                             InferError::Metal(
-                                "decode résident talker indisponible en cours de frame".to_string(),
+                                "resident talker decode unavailable mid-frame".to_string(),
                             )
                         })
                 } else {
@@ -685,9 +685,9 @@ impl TtsModel {
                 1
             };
             generated.push(codes_frame);
-            // Hook streaming : permet au décodage codec incrémental d'émettre
-            // l'audio du préfixe au fil de la génération (byte-identique par
-            // causalité). No-op pour le chemin batch.
+            // Streaming hook: lets incremental codec decoding emit
+            // the prefix audio as generation proceeds (byte-identical by
+            // causality). No-op for the batch path.
             drop(qmm_scope);
             profile.time(Phase::Codec, || on_frame(&generated))?;
             if generated.len() == 1 && super::memory::enabled() {
@@ -747,7 +747,7 @@ impl TtsModel {
         let cfg = &self.assets.model_config.talker_config;
         let prepared = self.prepare_inputs(text)?;
         let n_groups = usize::try_from(cfg.num_code_groups)
-            .map_err(|_| InferError::Config("num_code_groups TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("num_code_groups TTS is negative".to_string()))?;
         if target_group >= n_groups {
             return Err(InferError::Config(format!(
                 "target_group TTS hors bornes: {target_group}"
@@ -756,7 +756,7 @@ impl TtsModel {
         let eos = cfg.codec_eos_token_id;
         let vocab = cfg.vocab_size;
         let suppress_start = vocab.checked_sub(1024).ok_or_else(|| {
-            InferError::Config(format!("vocab TTS trop petit pour suppression: {vocab}"))
+            InferError::Config(format!("TTS vocab too small for suppression: {vocab}"))
         })?;
         let suppress = (suppress_start..vocab)
             .filter(|token| *token != eos)

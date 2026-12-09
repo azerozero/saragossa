@@ -1,7 +1,7 @@
-//! Profil par kernel de la section `decoder.decoder` streaming (tests ignorés).
+//! Per-kernel profile of the streaming `decoder.decoder` section (ignored tests).
 //!
-//! Chaque opération passe dans son propre command buffer pour lire sa durée
-//! GPU ; la chaîne et l'état streaming sont ceux de `encode_tail_stream`.
+//! Each operation runs in its own command buffer so its GPU duration can be
+//! read; the chain and the streaming state are those of `encode_tail_stream`.
 
 use super::{BufPool, CodecGpu, CodecGpuStream, GpuNlc};
 use crate::metal_backend::{
@@ -10,7 +10,7 @@ use crate::metal_backend::{
 use crate::{InferError, Result};
 use metal::{ComputeCommandEncoderRef, MTLResourceOptions};
 
-/// Durée GPU, travail et trafic d'une opération du profil.
+/// GPU duration, work and traffic of one profiled operation.
 #[derive(Debug, Clone)]
 pub(crate) struct KernelTime {
     pub(crate) label: String,
@@ -32,7 +32,7 @@ impl CodecGpu {
         Ok((out, command_buffer_gpu_ns(command_buffer) as f64))
     }
 
-    /// Durée GPU de la section streaming en un seul command buffer.
+    /// GPU duration of the streaming section in a single command buffer.
     pub(crate) fn time_tail_stream(
         &self,
         state: &mut CodecGpuStream,
@@ -50,7 +50,7 @@ impl CodecGpu {
     fn upload_nlc(&self, time: usize, channels: usize, data: &[f32]) -> Result<GpuNlc> {
         if data.len() != time * channels || data.is_empty() {
             return Err(InferError::Dimension(
-                "profil codec: entrée invalide".to_string(),
+                "codec profile: invalid input".to_string(),
             ));
         }
         Ok(GpuNlc {
@@ -61,7 +61,7 @@ impl CodecGpu {
         })
     }
 
-    /// Même chaîne que `encode_tail_stream`, une opération par command buffer.
+    /// Same chain as `encode_tail_stream`, one operation per command buffer.
     pub(crate) fn profile_tail_stream(
         &self,
         state: &mut CodecGpuStream,
@@ -208,7 +208,7 @@ impl CodecGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "profil de test: état, pool et forme de la conv"
+        reason = "test profile: state, pool and conv shape"
     )]
     fn profile_conv(
         &self,

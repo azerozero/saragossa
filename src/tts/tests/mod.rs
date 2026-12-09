@@ -16,7 +16,7 @@ mod guards;
 mod inputs;
 mod policy;
 
-/// Charge le codec TTS réel depuis le snapshot VoiceDesign en cache HF.
+/// Loads the real TTS codec from the VoiceDesign snapshot in the HF cache.
 fn load_voicedesign_codec() -> Option<TtsCodec> {
     let codec = (|| {
         let model_dir = local_tts_snapshot(
@@ -29,14 +29,14 @@ fn load_voicedesign_codec() -> Option<TtsCodec> {
         let codec_config: TtsCodecConfig = read_json(&codec_config_path).ok()?;
         TtsCodec::load(&payload, &codec_config).ok()
     })();
-    crate::test_support::require_real_model(codec, "codec du snapshot Qwen3-TTS VoiceDesign")
+    crate::test_support::require_real_model(codec, "codec from the Qwen3-TTS VoiceDesign snapshot")
 }
 
-/// Génère `n` frames de codes RVQ déterministes (16 quantizers, valeurs bornées).
+/// Generates `n` frames of deterministic RVQ codes (16 quantizers, bounded values).
 ///
-/// Les valeurs restent < 500, donc valides pour tous les codebooks (≥ 2048
-/// lignes). Le contenu importe peu pour mesurer le coût du décodeur : seul le
-/// flux de features compte.
+/// Values stay below 500, so they are valid for every codebook (at least 2048
+/// rows). The content hardly matters when measuring decoder cost: only the
+/// feature flow counts.
 fn synthetic_codes(n: usize, quantizers: usize) -> Vec<Vec<i32>> {
     (0..n)
         .map(|time| {
@@ -47,7 +47,7 @@ fn synthetic_codes(n: usize, quantizers: usize) -> Vec<Vec<i32>> {
         .collect()
 }
 
-/// Hash FNV-1a 64 bits sur les octets bruts des échantillons PCM.
+/// 64-bit FNV-1a hash over the raw bytes of the PCM samples.
 fn fnv1a_f32(samples: &[f32]) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for sample in samples {
@@ -59,7 +59,7 @@ fn fnv1a_f32(samples: &[f32]) -> u64 {
     hash
 }
 
-/// Statistiques de dérive entre deux trains PCM de même longueur :
+/// Drift statistics between two PCM streams of equal length:
 /// `(max_abs_diff, rms_diff, mean_abs_diff, signal_max_abs)`.
 fn drift_stats(reference: &[f32], candidate: &[f32]) -> (f32, f32, f32, f32) {
     let mut max_abs = 0.0_f32;
@@ -84,9 +84,9 @@ fn drift_stats(reference: &[f32], candidate: &[f32]) -> (f32, f32, f32, f32) {
 
 fn clone_reference_assets() -> Result<(Vec<u8>, String)> {
     let wav = crate::test_support::voice_fixture("reti-fr.wav")
-        .ok_or_else(|| InferError::Config("fixture voix reti-fr.wav absente".to_string()))?;
+        .ok_or_else(|| InferError::Config("voice fixture reti-fr.wav missing".to_string()))?;
     let txt = crate::test_support::voice_fixture("reti-fr.txt")
-        .ok_or_else(|| InferError::Config("fixture voix reti-fr.txt absente".to_string()))?;
+        .ok_or_else(|| InferError::Config("voice fixture reti-fr.txt missing".to_string()))?;
     let wav_bytes = std::fs::read(&wav).map_err(|source| InferError::Io {
         path: wav.clone(),
         source,
@@ -98,13 +98,13 @@ fn clone_reference_assets() -> Result<(Vec<u8>, String)> {
     Ok((wav_bytes, ref_text))
 }
 
-/// Reconstruit la séquence d'ids ICL clone côté metal-rs (réf tronquée ⊕ cible
-/// tronquée) — miroir exact de la construction de `live_clone_icl_inputs_*`.
+/// Rebuilds the ICL clone id sequence on the metal-rs side (truncated ref plus
+/// truncated target), an exact mirror of how `live_clone_icl_inputs_*` builds it.
 fn clone_icl_rust_ids(rust: &TtsModel, text: &str) -> Result<Vec<i32>> {
     let ctx = rust
         .clone_ctx
         .as_ref()
-        .ok_or_else(|| InferError::Config("ctx clone absent".to_string()))?;
+        .ok_or_else(|| InferError::Config("clone ctx missing".to_string()))?;
     let target_chat = format!("<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n");
     let target_ids = rust.encode_ids(&target_chat)?;
     Ok(ctx
@@ -146,13 +146,13 @@ fn argmax_index(values: &[f32]) -> Result<usize> {
             left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(idx, _)| idx)
-        .ok_or_else(|| InferError::Dimension("argmax sur logits vides".to_string()))
+        .ok_or_else(|| InferError::Dimension("argmax over empty logits".to_string()))
 }
 
 fn max_abs_same_len(left: &[f32], right: &[f32]) -> Result<f32> {
     if left.len() != right.len() {
         return Err(InferError::Dimension(format!(
-            "longueurs incompatibles: gauche={} droite={}",
+            "incompatible lengths: left={} right={}",
             left.len(),
             right.len()
         )));

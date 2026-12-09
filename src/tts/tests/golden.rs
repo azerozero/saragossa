@@ -1,13 +1,13 @@
 use super::*;
 
 #[test]
-#[ignore = "live: charge les payloads Qwen3-TTS VoiceDesign et exécute le talker"]
+#[ignore = "live: loads the Qwen3-TTS VoiceDesign payloads and runs the talker"]
 fn live_loads_voicedesign_payloads_and_forwards_talker() -> Result<()> {
     let Some(model_dir) = local_tts_snapshot(
         "SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS VoiceDesign absent du cache HF");
+        eprintln!("skip: Qwen3-TTS VoiceDesign snapshot absent from the HF cache");
         return Ok(());
     };
     let model = TtsModel::load_local(model_dir)?;
@@ -29,13 +29,13 @@ fn live_loads_voicedesign_payloads_and_forwards_talker() -> Result<()> {
         summary.codec_payload_bytes_read,
         summary.codec_payload_bytes
     );
-    // Le snapshot est un poids réel (HF, live-only) : son checksum FNV-1a
-    // 64 n'est pas un vecteur connu à figer ici. L'égalité exacte sur
-    // vecteur de référence vit dans les tests isolés
+    // The snapshot holds real weights (HF, live-only): its 64-bit FNV-1a
+    // checksum is not a known vector to pin here. Exact equality on a
+    // reference vector lives in the isolated tests
     // `fnv1a64_update_matches_official_reference_vectors` et
     // `payload_summary_checksum_hashes_raw_tensor_bytes_fnv1a64`
-    // (payload synthétique déterministe) ; ce test-ci reste un smoke
-    // check de non-nullité sur données live.
+    // (deterministic synthetic payload); this test stays a smoke
+    // check for non-zero values on live data.
     assert_ne!(summary.codec_payload_checksum, 0);
     assert_eq!(
         out.logits.shape(),
@@ -47,10 +47,10 @@ fn live_loads_voicedesign_payloads_and_forwards_talker() -> Result<()> {
     Ok(())
 }
 
-/// Talker VoiceDesign metal-rs ≡ golden mlx-rs figé (sans mlx-rs). Même critère :
-/// argmax identique + `max_abs<=0.20`.
+/// VoiceDesign talker metal-rs ≡ frozen mlx-rs golden (without mlx-rs). Same criterion:
+/// identical argmax + `max_abs<=0.20`.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS VoiceDesign (cache HF) pour le talker metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS VoiceDesign (HF cache) for the metal-rs talker"]
 fn golden_voicedesign_talker_logits_matches_fixture() -> Result<()> {
     const TEXT: &str = "Bonjour.";
     const MAX_ABS_TOLERANCE: f32 = 0.20;
@@ -59,7 +59,7 @@ fn golden_voicedesign_talker_logits_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS VoiceDesign absent du cache HF");
+        eprintln!("skip: Qwen3-TTS VoiceDesign snapshot absent from the HF cache");
         return Ok(());
     };
     let rust = TtsModel::load_local(model_dir)?;
@@ -72,7 +72,7 @@ fn golden_voicedesign_talker_logits_matches_fixture() -> Result<()> {
     let (_, golden) = crate::golden::read_f32("voicedesign_talker_logits")?;
     if rust_logits.len() != golden.len() {
         return Err(InferError::Dimension(format!(
-            "logits TTS len rust={} golden={}",
+            "TTS logits len rust={} golden={}",
             rust_logits.len(),
             golden.len()
         )));
@@ -81,16 +81,16 @@ fn golden_voicedesign_talker_logits_matches_fixture() -> Result<()> {
     assert_eq!(argmax_index(&rust_logits)?, argmax_index(&golden)?);
     assert!(
         max_abs <= MAX_ABS_TOLERANCE,
-        "drift talker TTS max_abs={max_abs} > {MAX_ABS_TOLERANCE}"
+        "TTS talker drift max_abs={max_abs} > {MAX_ABS_TOLERANCE}"
     );
     Ok(())
 }
 
-/// Pipeline TTS VoiceDesign metal-rs ≡ golden mlx-rs figé (sans mlx-rs). Mêmes
-/// invariants : rate 24 kHz, longueurs égales, codes frame 0 + 6 premiers groupes
-/// frame 1 identiques, `max_abs<=0.5`, `rms<=0.1`.
+/// VoiceDesign TTS pipeline metal-rs ≡ frozen mlx-rs golden (without mlx-rs). Same
+/// invariants: 24 kHz rate, equal lengths, identical frame 0 codes plus the first 6 groups
+/// of frame 1, `max_abs<=0.5`, `rms<=0.1`.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS VoiceDesign (cache HF) pour la synthèse metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS VoiceDesign (HF cache) for metal-rs synthesis"]
 fn golden_voicedesign_e2e_audio_matches_fixture() -> Result<()> {
     const TEXT: &str = "Bonjour, test réel.";
     const MAX_FRAMES: usize = 2;
@@ -102,7 +102,7 @@ fn golden_voicedesign_e2e_audio_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS VoiceDesign absent du cache HF");
+        eprintln!("skip: Qwen3-TTS VoiceDesign snapshot absent from the HF cache");
         return Ok(());
     };
     let rust = TtsModel::load_local(model_dir)?;
@@ -120,7 +120,7 @@ fn golden_voicedesign_e2e_audio_matches_fixture() -> Result<()> {
 
     let common = rust_audio.samples.len().min(golden_samples.len());
     if common == 0 {
-        return Err(InferError::Dimension("audio TTS e2e vide".to_string()));
+        return Err(InferError::Dimension("empty e2e TTS audio".to_string()));
     }
     let max_abs = rust_audio
         .samples
@@ -160,10 +160,10 @@ fn golden_voicedesign_e2e_audio_matches_fixture() -> Result<()> {
     Ok(())
 }
 
-/// Inputs ICL clone metal-rs ≡ golden mlx-rs figé (sans mlx-rs). Mêmes critères :
-/// ids identiques + `max_abs<=0.18` sur input/trailing/tts_pad.
+/// ICL clone inputs metal-rs ≡ frozen mlx-rs golden (without mlx-rs). Same criteria:
+/// identical ids + `max_abs<=0.18` on input/trailing/tts_pad.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS Base clone (cache HF) pour prepare_icl metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS Base clone (HF cache) for metal-rs prepare_icl"]
 fn golden_clone_icl_inputs_matches_fixture() -> Result<()> {
     const TEXT: &str = "Bonjour, ceci est un test.";
     const MAX_ABS_TOLERANCE: f32 = 0.18;
@@ -172,7 +172,7 @@ fn golden_clone_icl_inputs_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot absent from the HF cache");
         return Ok(());
     };
     let (wav_bytes, ref_text) = clone_reference_assets()?;
@@ -204,10 +204,10 @@ fn golden_clone_icl_inputs_matches_fixture() -> Result<()> {
     Ok(())
 }
 
-/// Premier logit clone metal-rs ≡ golden mlx-rs figé (sans mlx-rs). Mêmes critères :
-/// cb0 identique + `max_abs<=0.56`.
+/// First clone logit metal-rs ≡ frozen mlx-rs golden (without mlx-rs). Same criteria:
+/// identical cb0 + `max_abs<=0.56`.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS Base clone (cache HF) pour le 1er cb0 metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS Base clone (HF cache) for the first metal-rs cb0"]
 fn golden_clone_first_cb0_matches_fixture() -> Result<()> {
     const TEXT: &str = "Bonjour, ceci est un test.";
     const MAX_ABS_TOLERANCE: f32 = 0.56;
@@ -216,7 +216,7 @@ fn golden_clone_first_cb0_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot absent from the HF cache");
         return Ok(());
     };
     let (wav_bytes, ref_text) = clone_reference_assets()?;
@@ -225,7 +225,7 @@ fn golden_clone_first_cb0_matches_fixture() -> Result<()> {
     let cfg = &rust.assets.model_config.talker_config;
     let suppress_start = cfg.vocab_size.checked_sub(1024).ok_or_else(|| {
         InferError::Config(format!(
-            "vocab TTS trop petit pour suppression: {}",
+            "TTS vocab too small for suppression: {}",
             cfg.vocab_size
         ))
     })?;
@@ -245,10 +245,10 @@ fn golden_clone_first_cb0_matches_fixture() -> Result<()> {
     Ok(())
 }
 
-/// Pipeline clone e2e metal-rs ≡ golden mlx-rs figé (sans mlx-rs). Mêmes tolérances :
+/// e2e clone pipeline metal-rs ≡ frozen mlx-rs golden (without mlx-rs). Same tolerances:
 /// `max_abs<=0.95`, `rms<=0.25`.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS Base clone (cache HF) pour la synthèse metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS Base clone (HF cache) for metal-rs synthesis"]
 fn golden_clone_e2e_audio_matches_fixture() -> Result<()> {
     const TEXT: &str = "Bonjour, ceci est un test.";
     const MAX_FRAMES: usize = 2;
@@ -259,7 +259,7 @@ fn golden_clone_e2e_audio_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot absent from the HF cache");
         return Ok(());
     };
     let (wav_bytes, ref_text) = clone_reference_assets()?;
@@ -271,7 +271,7 @@ fn golden_clone_e2e_audio_matches_fixture() -> Result<()> {
     let (_, golden_samples) = crate::golden::read_f32("clone_e2e_samples")?;
     let common = rust_audio.samples.len().min(golden_samples.len());
     if common == 0 {
-        return Err(InferError::Dimension("audio clone e2e vide".to_string()));
+        return Err(InferError::Dimension("empty e2e clone audio".to_string()));
     }
     let max_abs = rust_audio
         .samples
@@ -304,7 +304,7 @@ fn golden_clone_e2e_audio_matches_fixture() -> Result<()> {
 }
 
 #[test]
-#[ignore = "live: charge le snapshot Qwen3-TTS Base pour diagnostiquer le cap de frames clone"]
+#[ignore = "live: loads the Qwen3-TTS Base snapshot to diagnose the clone frame cap"]
 fn live_clone_generation_diagnoses_frame_cap() -> Result<()> {
     const TEXT: &str = "Bonjour, ceci est un test.";
     const MAX_FRAMES: usize = 2;
@@ -313,14 +313,14 @@ fn live_clone_generation_diagnoses_frame_cap() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot absent from the HF cache");
         return Ok(());
     };
     let (Some(wav), Some(txt)) = (
         crate::test_support::voice_fixture("reti-fr.wav"),
         crate::test_support::voice_fixture("reti-fr.txt"),
     ) else {
-        eprintln!("skip: fixtures voix de référence absentes");
+        eprintln!("skip: reference voice fixtures missing");
         return Ok(());
     };
     let wav_bytes = std::fs::read(&wav).map_err(|source| InferError::Io {
@@ -355,19 +355,19 @@ fn live_clone_generation_diagnoses_frame_cap() -> Result<()> {
     })?;
     assert!(
         codes.len() <= MAX_FRAMES.min(CLONE_GENERATION_HARD_CAP),
-        "le clone a dépassé le cap de frames"
+        "the clone exceeded the frame cap"
     );
     Ok(())
 }
 
 #[test]
-#[ignore = "live: charge le contrat header-only d'un snapshot Qwen3-TTS Base"]
+#[ignore = "live: loads the header-only contract of a Qwen3-TTS Base snapshot"]
 fn live_loads_base_snapshot_contract() -> Result<()> {
     let Some(model_dir) = local_tts_snapshot(
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot absent from the HF cache");
         return Ok(());
     };
     let assets = TtsAssets::load_local(model_dir)?;

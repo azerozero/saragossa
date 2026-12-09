@@ -1,20 +1,21 @@
-//! Forward GPU résident du vocodeur codec TTS (boucle `decoder.decoder`).
+//! Resident GPU forward pass of the TTS codec vocoder (`decoder.decoder` loop).
 //!
-//! Le codec CPU (`tts_codec.rs`) est compute-bound : ~94 % du temps part dans
-//! trois convolutions (`causal_conv1d`, `causal_transpose1d`, `conv1d_nopad`) aux
-//! résolutions montant jusqu'à 1920×N. Ce module porte cette section sur GPU en
-//! gardant les tenseurs **résidents** : un seul command buffer, zéro readback
-//! intermédiaire (barrières mémoire entre dispatches dépendants), une unique
-//! lecture finale du PCM. Les activations Snake-β et l'addition résiduelle sont
-//! aussi sur GPU pour ne jamais repasser par le CPU dans la section chaude.
+//! The CPU codec (`tts_codec.rs`) is compute-bound: ~94 % of its time goes into
+//! three convolutions (`causal_conv1d`, `causal_transpose1d`, `conv1d_nopad`) at
+//! resolutions up to 1920×N. This module ports that section to the GPU and keeps
+//! the tensors **resident**: a single command buffer, no intermediate readback
+//! (memory barriers between dependent dispatches), one final read of the PCM.
+//! The Snake-β activations and the residual addition also run on the GPU so the
+//! hot section never goes back through the CPU.
 //!
-//! Le reste (RVQ, `pre_transformer`, boucle d'upsampling/`convnext`) reste CPU :
-//! il est marginal (~5 %) et éviterait sinon de porter LayerNorm/Linear/GELU.
+//! The rest (RVQ, `pre_transformer`, upsampling/`convnext` loop) stays on the
+//! CPU: it is marginal (~5 %) and would otherwise require porting
+//! LayerNorm/Linear/GELU.
 //!
-//! Bibliothèque Metal **séparée** (kernels ci-dessous, compilés indépendamment) :
-//! aucun kernel partagé avec le LLM n'est touché. La numérique GPU diffère de la
-//! réduction scalaire CPU au niveau de l'arrondi f32 (FMA / ordre) ; le gate est
-//! une tolérance audio (cf. `tts_codec` tests), pas l'octet-à-octet.
+//! **Separate** Metal library (kernels below, compiled independently): no kernel
+//! shared with the LLM is touched. GPU numerics differ from the CPU scalar
+//! reduction at the f32 rounding level (FMA / order); the gate is an audio
+//! tolerance (see the `tts_codec` tests), not byte equality.
 
 #![cfg(gpu_metal)]
 
@@ -43,8 +44,8 @@ const CODEC_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// conv1d gather (causal ET valid/nopad) : un thread par (out_ch, out_time).
-// Poids réorganisé [out_dim, k, in_per_group] (mêmes valeurs que la version CPU).
+// conv1d gather (causal AND valid/nopad): one thread per (out_ch, out_time).
+// Weights reordered to [out_dim, k, in_per_group] (same values as the CPU version).
 // p = [out_time, out_dim, in_per_group, k, dilation, pad, out_per_group, channels, x_time, has_bias, out_start]
 kernel void codec_conv1d_f32(
     device const float* x      [[buffer(0)]],
@@ -83,8 +84,8 @@ kernel void codec_conv1d_f32(
     out[t * out_dim + oc] = acc;
 }
 
-// conv transposée 1d gather : un thread par (out_ch, out_time).
-// Poids réorganisé [out_dim, k, in_dim]. p = [out_time, out_dim, in_dim, k, stride, x_time, has_bias, out_start]
+// 1d transposed conv, gather form: one thread per (out_ch, out_time).
+// Weights reordered to [out_dim, k, in_dim]. p = [out_time, out_dim, in_dim, k, stride, x_time, has_bias, out_start]
 kernel void codec_transpose1d_f32(
     device const float* x      [[buffer(0)]],
     device const float* w      [[buffer(1)]],
@@ -119,22 +120,22 @@ kernel void codec_transpose1d_f32(
     out[out_row * out_dim + oc] = acc;
 }
 
-// conv1d et conv transposée en tuiles (im2col implicite) : threadgroup de 128
-// threads, tuile (16·TM) lignes × 32 canaux de sortie, TM×4 sorties par thread,
-// entrées et poids par tranches de 16 canaux d'entrée en mémoire threadgroup.
-// TM = 4 (64 lignes) par défaut, TM = 1 (16 lignes) quand la grille serait trop
-// petite pour occuper le GPU.
-// Chaque sortie garde l'accumulation du kernel gather (biais d'abord pour la conv,
-// à la fin pour la transposée ; prises puis canaux dans l'ordre croissant) : une
-// ligne hors bornes charge 0 au lieu d'être sautée, ce qui laisse l'accumulateur
-// inchangé tant qu'il n'est pas un zéro signé. Seule exception : un poids NaN ou
-// infini donne 0·w = NaN là où le gather sautait la prise ; les poids du codec
-// sont finis.
+// Tiled conv1d and transposed conv (implicit im2col): threadgroup of 128
+// threads, tile of (16·TM) rows × 32 output channels, TM×4 outputs per thread,
+// inputs and weights staged in threadgroup memory in slices of 16 input channels.
+// TM = 4 (64 rows) by default, TM = 1 (16 rows) when the grid would be too
+// small to occupy the GPU.
+// Each output keeps the accumulation order of the gather kernel (bias first for
+// the conv, last for the transposed one; taps then channels in increasing
+// order): an out-of-bounds row loads 0 instead of being skipped, which leaves
+// the accumulator unchanged unless it is a signed zero. Only exception: a NaN or
+// infinite weight gives 0·w = NaN where the gather skipped the tap; the codec
+// weights are finite.
 // p = [out_time, out_dim, inner, ksize, dilation, pad, x_time, has_bias, out_start,
 //      transpose, stride, taps, has_residual]
-// Conv : ligne de sortie `row`, prise k lit x[row + out_start + k·dilation - pad].
-// Transposée (phase r = grille z) : ligne q = out_start/stride + i, prise j lit
-// x[q - (taps-1) + j] avec le poids k = r + (taps-1-j)·stride, sortie i·stride + r.
+// Conv: output row `row`, tap k reads x[row + out_start + k·dilation - pad].
+// Transposed (phase r = grid z): row q = out_start/stride + i, tap j reads
+// x[q - (taps-1) + j] with weight k = r + (taps-1-j)·stride, output i·stride + r.
 #define CT_BN 32u
 #define CT_BK 16u
 template <uint TM>
@@ -241,8 +242,8 @@ kernel void NAME(                                                               
 CODEC_CONV_TILED_KERNEL(codec_conv_tiled_f32, 4u)
 CODEC_CONV_TILED_KERNEL(codec_conv_tiled_small_f32, 1u)
 
-// Snake-β : un thread par élément. a_exp/b_exp = exp(alpha)/exp(beta) par canal,
-// précalculés sur CPU (identiques à la version CPU). p = [total, channels]
+// Snake-β: one thread per element. a_exp/b_exp = exp(alpha)/exp(beta) per channel,
+// precomputed on the CPU (identical to the CPU version). p = [total, channels]
 kernel void codec_snake_beta_f32(
     device const float* x      [[buffer(0)]],
     device const float* a_exp  [[buffer(1)]],
@@ -260,7 +261,7 @@ kernel void codec_snake_beta_f32(
     out[gid] = v + (s * s) / (b_exp[ch] + 1.0e-9f);
 }
 
-// Addition élémentaire (raccord résiduel). p = [total]
+// Element-wise addition (residual connection). p = [total]
 kernel void codec_add_f32(
     device const float* a      [[buffer(0)]],
     device const float* b      [[buffer(1)]],
@@ -273,7 +274,7 @@ kernel void codec_add_f32(
     out[gid] = a[gid] + b[gid];
 }
 
-// Concatène un contexte `[context_time, channels]` et le nouveau bloc `[time, channels]`.
+// Concatenates a `[context_time, channels]` context and the new `[time, channels]` block.
 // p = [total, context_total]
 kernel void codec_concat_rows_f32(
     device const float* context [[buffer(0)]],
@@ -292,7 +293,7 @@ kernel void codec_concat_rows_f32(
     }
 }
 
-// Copie les dernières lignes d'un tenseur `[time, channels]` vers un contexte.
+// Copies the last rows of a `[time, channels]` tensor into a context.
 // p = [total, channels, start_row]
 kernel void codec_tail_rows_f32(
     device const float* x [[buffer(0)]],
@@ -312,22 +313,22 @@ kernel void codec_tail_rows_f32(
 
 const TG_2D: (u64, u64) = (32, 8);
 const TG_1D: u64 = 256;
-/// Tuile de `codec_conv_tiled_f32` : lignes (16·TM, TM = 4), canaux de sortie
-/// (`CT_BN`), canaux d'entrée par tranche (`CT_BK`) et threads de la
-/// disposition `tid`. Cohérence avec la source Metal vérifiée par le test
+/// Tile of `codec_conv_tiled_f32`: rows (16·TM, TM = 4), output channels
+/// (`CT_BN`), input channels per slice (`CT_BK`) and threads of the `tid`
+/// layout. Consistency with the Metal source is checked by the test
 /// `tile_constants_match_metal_source`.
 const TILE_M: u64 = 64;
 const TILE_N: usize = 32;
 const TILE_K: usize = 16;
 const TILE_THREADS: u64 = 128;
-/// Seuil de grille (threadgroups en tuiles de 64 lignes) sous lequel les tuiles
-/// de 16 lignes prennent le relais : 2 par cœur sur un M5 Max à 40 cœurs.
+/// Grid threshold (threadgroups with 64-row tiles) below which the 16-row tiles
+/// take over: 2 per core on a 40-core M5 Max.
 ///
-/// NOTE: seuil calé sur le M5 Max (40 cœurs GPU) ; une puce à moins de cœurs
-/// garde un PCM identique (même accumulation) mais peut préférer un autre seuil.
+/// NOTE: the threshold is tuned on the M5 Max (40 GPU cores); a chip with fewer
+/// cores keeps an identical PCM (same accumulation) but may prefer another threshold.
 const TILE_SMALL_BELOW: u64 = 80;
 
-/// Métadonnées + buffer GPU d'une convolution (poids réorganisé une fois).
+/// Metadata and GPU buffer of a convolution (weights reordered once).
 #[derive(Debug)]
 struct GpuConv {
     wkc: Buffer,
@@ -335,7 +336,7 @@ struct GpuConv {
     out_dim: usize,
     inner: usize,
     kernel: usize,
-    /// Groupes de la convolution (1, ou `out_dim` en depthwise).
+    /// Convolution groups (1, or `out_dim` for depthwise).
     groups: usize,
 }
 
@@ -345,7 +346,7 @@ impl GpuConv {
     }
 }
 
-/// Buffers GPU d'une activation Snake-β (`exp(alpha)`/`exp(beta)` par canal).
+/// GPU buffers of a Snake-β activation (`exp(alpha)`/`exp(beta)` per channel).
 #[derive(Debug)]
 struct GpuSnake {
     a_exp: Buffer,
@@ -353,7 +354,7 @@ struct GpuSnake {
     channels: usize,
 }
 
-/// Forward GPU résident du vocodeur (section `decoder.decoder` + tail).
+/// Resident GPU forward pass of the vocoder (`decoder.decoder` section + tail).
 #[derive(Debug)]
 pub(crate) struct CodecGpu {
     device: Device,
@@ -366,21 +367,21 @@ pub(crate) struct CodecGpu {
     tail_pipeline: ComputePipelineState,
     tiled_pipeline: ComputePipelineState,
     tiled_small_pipeline: ComputePipelineState,
-    /// Convolutions en tuiles (`SARAGOSSA_TTS_CODEC_CONV_TILED`).
+    /// Tiled convolutions (`SARAGOSSA_TTS_CODEC_CONV_TILED`).
     conv_tiled: bool,
     convs: HashMap<String, GpuConv>,
     transposes: HashMap<String, GpuConv>,
     snakes: HashMap<String, GpuSnake>,
     upsample_rates: Vec<usize>,
-    /// Préfixe GPU (RVQ → upsampling), `None` : préfixe CPU.
+    /// GPU prefix (RVQ → upsampling); `None` means the CPU prefix.
     prefix: Option<prefix::GpuPrefix>,
 }
 
-/// État streaming du codec GPU : contextes causaux par couche conv/transpose.
+/// Streaming state of the GPU codec: causal contexts per conv/transpose layer.
 #[derive(Debug, Default)]
 pub(crate) struct CodecGpuStream {
     contexts: HashMap<String, GpuContext>,
-    /// Cache K/V résident du `pre_transformer`, par couche (préfixe GPU).
+    /// Resident K/V cache of the `pre_transformer`, per layer (GPU prefix).
     kv: Vec<Option<prefix::GpuKv>>,
 }
 
@@ -391,7 +392,7 @@ struct GpuContext {
     channels: usize,
 }
 
-/// Tenseur GPU `[time, channels]` (row-major), éventuellement issu du pool.
+/// GPU tensor `[time, channels]` (row-major), possibly taken from the pool.
 struct GpuNlc {
     buffer: Buffer,
     pool_index: Option<usize>,
@@ -405,17 +406,16 @@ impl GpuNlc {
     }
 }
 
-/// Emplacement réutilisable du pool d'intermédiaires.
+/// Reusable slot of the intermediate pool.
 struct PoolSlot {
     buffer: Buffer,
     len: usize,
     busy: bool,
 }
 
-/// Pool de buffers intermédiaires (réemploi par longueur exacte, anti-aliasing
-/// par drapeau `busy`). Toutes les passes étant sérialisées par des barrières
-/// mémoire, réutiliser un slot libéré est sûr : la dernière lecture a été encodée
-/// avant la nouvelle écriture.
+/// Pool of intermediate buffers (reused by exact length, aliasing prevented by
+/// the `busy` flag). All passes are serialized by memory barriers, so reusing a
+/// released slot is safe: the last read was encoded before the new write.
 struct BufPool {
     device: Device,
     options: MTLResourceOptions,
@@ -435,13 +435,14 @@ impl BufPool {
         let len = time
             .checked_mul(channels)
             .filter(|n| *n > 0)
-            .ok_or_else(|| InferError::Metal("buffer codec GPU de taille nulle".to_string()))?;
+            .ok_or_else(|| InferError::Metal("zero-sized codec GPU buffer".to_string()))?;
         let free = self.slots.iter().position(|s| !s.busy && s.len == len);
         let index = match free {
             Some(index) => index,
             None => {
-                let bytes = u64::try_from(len * std::mem::size_of::<f32>())
-                    .map_err(|_| InferError::Metal("taille buffer codec hors u64".to_string()))?;
+                let bytes = u64::try_from(len * std::mem::size_of::<f32>()).map_err(|_| {
+                    InferError::Metal("codec buffer size does not fit in u64".to_string())
+                })?;
                 self.slots.push(PoolSlot {
                     buffer: checked_buffer(&self.device, bytes, self.options)?,
                     len,
@@ -504,31 +505,31 @@ impl CodecGpu {
         );
     }
 
-    /// Bascule les convolutions en tuiles (oracles gather contre tuiles).
+    /// Switches the convolutions to tiles (gather vs tiled oracles).
     #[cfg(test)]
     pub(crate) fn set_conv_tiled(&mut self, enabled: bool) {
         self.conv_tiled = enabled;
     }
 
-    /// Crée un état vide pour décoder un flux codec par suffixes.
+    /// Creates an empty state for decoding a codec stream by suffixes.
     pub(crate) fn new_stream(&self) -> CodecGpuStream {
         CodecGpuStream::default()
     }
 
-    /// Construit le forward GPU : compile les kernels et téléverse une fois tous
-    /// les poids de la section résidente (`decoder.decoder.*`).
+    /// Builds the GPU forward pass: compiles the kernels and uploads all the
+    /// weights of the resident section (`decoder.decoder.*`) once.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si Metal est indisponible, si la compilation échoue ou
-    /// si un poids attendu est absent / mal formé.
+    /// Returns an error if Metal is unavailable, if compilation fails, or if an
+    /// expected weight is missing or malformed.
     pub(crate) fn new(weights: &HashMap<String, Tensor>, cfg: &TtsDecoderConfig) -> Result<Self> {
         let upsample_rates = cfg
             .upsample_rates
             .iter()
             .map(|rate| usize::try_from(*rate))
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| InferError::Config("upsample_rate codec négatif".to_string()))?;
+            .map_err(|_| InferError::Config("negative codec upsample_rate".to_string()))?;
         let mut gpu = Self::without_weights(upsample_rates)?;
         gpu.register_weights(weights)?;
         if crate::runtime_flags::tts_codec_gpu_prefix_enabled() {
@@ -537,12 +538,12 @@ impl CodecGpu {
         Ok(gpu)
     }
 
-    /// Device, file et pipelines compilés, sans aucun poids enregistré.
+    /// Device, queue and compiled pipelines, with no weight registered.
     fn without_weights(upsample_rates: Vec<usize>) -> Result<Self> {
         let device = Device::system_default()
-            .ok_or_else(|| InferError::Metal("aucun device Metal pour le codec".to_string()))?;
+            .ok_or_else(|| InferError::Metal("no Metal device for the codec".to_string()))?;
         let queue = device.new_command_queue();
-        // Une compilation pour les huit pipelines : même source, mêmes options.
+        // One compilation for the eight pipelines: same source, same options.
         let library = compile_library(&device, CODEC_KERNELS, true, "codec")?;
         let compile = |name: &str| pipeline(&library, &device, name);
         let conv_pipeline = compile("codec_conv1d_f32")?;
@@ -573,7 +574,7 @@ impl CodecGpu {
         })
     }
 
-    /// Enregistre (réorganise + téléverse) les poids de toute la section résidente.
+    /// Registers (reorders and uploads) the weights of the whole resident section.
     fn register_weights(&mut self, weights: &HashMap<String, Tensor>) -> Result<()> {
         self.register_conv(weights, "decoder.decoder.0.conv")?;
         let blocks = self.upsample_rates.len();
@@ -598,7 +599,7 @@ impl CodecGpu {
     fn register_conv(&mut self, weights: &HashMap<String, Tensor>, prefix: &str) -> Result<()> {
         let weight = weight_of(weights, &format!("{prefix}.weight"))?;
         let [out_dim, inner, kernel] = conv_shape(weight, prefix)?;
-        // Réorganisation [out, in, k] -> [out, k, in] (identique à `causal_conv1d`).
+        // Reorder [out, in, k] -> [out, k, in] (identical to `causal_conv1d`).
         let mut wkc = vec![0.0_f32; out_dim * inner * kernel];
         let wdata = weight.data();
         for oc in 0..out_dim {
@@ -628,7 +629,7 @@ impl CodecGpu {
     ) -> Result<()> {
         let weight = weight_of(weights, &format!("{prefix}.weight"))?;
         let [in_dim, out_dim, kernel] = conv_shape(weight, prefix)?;
-        // Réorganisation [in, out, k] -> [out, k, in] (identique à `causal_transpose1d`).
+        // Reorder [in, out, k] -> [out, k, in] (identical to `causal_transpose1d`).
         let mut wkc = vec![0.0_f32; out_dim * in_dim * kernel];
         let wdata = weight.data();
         for oc in 0..out_dim {
@@ -686,18 +687,19 @@ impl CodecGpu {
 
     fn upload(&self, data: &[f32]) -> Result<Buffer> {
         if data.is_empty() {
-            return Err(InferError::Metal("upload codec GPU vide".to_string()));
+            return Err(InferError::Metal("empty codec GPU upload".to_string()));
         }
         shared_f32_buffer(&self.device, data)
     }
 
-    /// Décode la section résidente (de `decoder.decoder.0` au tail) sur GPU et
-    /// renvoie le PCM mono **non clampé** (le clamp `[-1,1]` reste côté CPU, comme
-    /// `decode_codes`). `hidden` est la sortie CPU de la boucle d'upsampling.
+    /// Decodes the resident section (from `decoder.decoder.0` to the tail) on the
+    /// GPU and returns the mono PCM **unclamped** (the `[-1,1]` clamp stays on the
+    /// CPU, as in `decode_codes`). `hidden` is the CPU output of the upsampling
+    /// loop.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si Metal échoue.
+    /// Returns an error if a dimension is incompatible or if Metal fails.
     pub(crate) fn decode_tail(
         &self,
         hidden_time: usize,
@@ -706,7 +708,7 @@ impl CodecGpu {
     ) -> Result<Vec<f32>> {
         if hidden.len() != hidden_time * hidden_channels {
             return Err(InferError::Dimension(format!(
-                "codec GPU hidden [{hidden_time},{hidden_channels}] != {} valeurs",
+                "codec GPU hidden [{hidden_time},{hidden_channels}] != {} values",
                 hidden.len()
             )));
         }
@@ -714,8 +716,8 @@ impl CodecGpu {
         let mut pool = BufPool::new(self.device.clone(), options);
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
-        // Barrière mémoire après chaque dispatch : la chaîne est séquentielle, les
-        // intermédiaires restent résidents, aucune lecture CPU avant la fin.
+        // Memory barrier after every dispatch: the chain is sequential, the
+        // intermediates stay resident, and there is no CPU read before the end.
         let _barrier_scope = install_dispatch_barrier_scope();
 
         let input = GpuNlc {
@@ -725,7 +727,7 @@ impl CodecGpu {
             channels: hidden_channels,
         };
 
-        // decoder.decoder.0 : conv causale 1×1 (dilation 1).
+        // decoder.decoder.0: causal 1×1 conv (dilation 1).
         let mut cur = self.conv(
             encoder,
             &mut pool,
@@ -783,7 +785,7 @@ impl CodecGpu {
 
         if wav.channels != 1 {
             return Err(InferError::Dimension(format!(
-                "codec GPU wav attendu mono, reçu {} canaux",
+                "codec GPU wav expected mono, got {} channels",
                 wav.channels
             )));
         }
@@ -792,7 +794,7 @@ impl CodecGpu {
         read_f32_buffer(&wav.buffer, wav.len())
     }
 
-    /// Unité résiduelle : `out = x + conv2(snake(conv1(snake(x))))`.
+    /// Residual unit: `out = x + conv2(snake(conv1(snake(x))))`.
     fn residual_unit(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -814,7 +816,7 @@ impl CodecGpu {
         pool.release(h);
         let h3 = self.snake(encoder, pool, &h2, &format!("{prefix}.act2"))?;
         pool.release(h2);
-        // conv2 + raccord résiduel en un dispatch (`x + conv2(...)`).
+        // conv2 + residual connection in one dispatch (`x + conv2(...)`).
         let out = self.conv(
             encoder,
             pool,
@@ -829,11 +831,11 @@ impl CodecGpu {
         Ok(out)
     }
 
-    /// conv1d causale (`nopad=false`, `pad=(k-1)·dilation`, `out_time=x_time`) ou
-    /// valide (`nopad=true`, `pad=0`, `out_time=x_time-k+1`). groupes = 1.
+    /// Causal conv1d (`nopad=false`, `pad=(k-1)·dilation`, `out_time=x_time`) or
+    /// valid conv1d (`nopad=true`, `pad=0`, `out_time=x_time-k+1`). Groups = 1.
     #[allow(
         clippy::too_many_arguments,
-        reason = "primitive codec GPU chaude: forme et résiduel suivent le dispatch Metal"
+        reason = "hot codec GPU primitive: shape and residual follow the Metal dispatch"
     )]
     fn conv(
         &self,
@@ -848,7 +850,7 @@ impl CodecGpu {
         self.conv_with_start(encoder, pool, x, prefix, dilation, nopad, 0, residual)
     }
 
-    /// conv transposée 1d causale (groupes = 1), `out_time = x_time·stride`.
+    /// Causal 1d transposed conv (groups = 1), `out_time = x_time·stride`.
     fn transpose(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -858,9 +860,9 @@ impl CodecGpu {
         stride: usize,
     ) -> Result<GpuNlc> {
         // out_time = (x_time-1)·stride + kernel - (kernel - stride) = x_time·stride
-        // (identique au trim causal de `causal_transpose1d`).
+        // (identical to the causal trim of `causal_transpose1d`).
         let out_time = x.time.checked_mul(stride).ok_or_else(|| {
-            InferError::Dimension(format!("transpose GPU {prefix} temps déborde"))
+            InferError::Dimension(format!("transpose GPU {prefix} time overflows"))
         })?;
         self.transpose_with_start(encoder, pool, x, prefix, stride, 0, out_time)
     }
@@ -878,7 +880,7 @@ impl CodecGpu {
             .ok_or_else(|| InferError::MissingWeight(format!("snake GPU {prefix}")))?;
         if x.channels != snake.channels {
             return Err(InferError::Dimension(format!(
-                "snake GPU {prefix} canaux={} reçu {}",
+                "snake GPU {prefix} channels={} got {}",
                 snake.channels, x.channels
             )));
         }
@@ -920,11 +922,11 @@ impl CodecGpu {
         Ok(out)
     }
 
-    /// Décode un suffixe de `hidden` en réutilisant les contextes causaux.
+    /// Decodes a suffix of `hidden`, reusing the causal contexts.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si Metal échoue.
+    /// Returns an error if a dimension is incompatible or if Metal fails.
     pub(crate) fn decode_tail_streaming(
         &self,
         state: &mut CodecGpuStream,
@@ -937,7 +939,7 @@ impl CodecGpu {
         }
         if hidden.len() != hidden_time * hidden_channels {
             return Err(InferError::Dimension(format!(
-                "codec GPU streaming hidden [{hidden_time},{hidden_channels}] != {} valeurs",
+                "codec GPU streaming hidden [{hidden_time},{hidden_channels}] != {} values",
                 hidden.len()
             )));
         }
@@ -960,14 +962,14 @@ impl CodecGpu {
         read_f32_buffer(&wav.buffer, wav.len())
     }
 
-    /// Décode `time` trames depuis leurs sommes RVQ (`first` : premier
-    /// quantificateur, `rest` : les suivants, `[time, codebook_dim]`) : préfixe
-    /// et section `decoder.decoder` dans un command buffer. PCM non clampé.
+    /// Decodes `time` frames from their RVQ sums (`first`: first quantizer,
+    /// `rest`: the following ones, `[time, codebook_dim]`): prefix and
+    /// `decoder.decoder` section in one command buffer. PCM is unclamped.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le préfixe GPU est inactif, si une forme est
-    /// incohérente ou si Metal échoue.
+    /// Returns an error if the GPU prefix is inactive, if a shape is
+    /// inconsistent, or if Metal fails.
     pub(crate) fn decode_rvq_streaming(
         &self,
         state: &mut CodecGpuStream,
@@ -991,8 +993,8 @@ impl CodecGpu {
         read_f32_buffer(&wav.buffer, wav.len())
     }
 
-    /// Encode la section `decoder.decoder` streaming depuis `input` et renvoie
-    /// le PCM mono résident.
+    /// Encodes the streaming `decoder.decoder` section from `input` and returns
+    /// the resident mono PCM.
     fn encode_tail_stream(
         &self,
         state: &mut CodecGpuStream,
@@ -1060,7 +1062,7 @@ impl CodecGpu {
 
         if wav.channels != 1 {
             return Err(InferError::Dimension(format!(
-                "codec GPU streaming wav attendu mono, reçu {} canaux",
+                "codec GPU streaming wav expected mono, got {} channels",
                 wav.channels
             )));
         }
@@ -1107,7 +1109,7 @@ impl CodecGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "chemin codec GPU chaud: état, buffers et paramètres de convolution restent explicites"
+        reason = "hot codec GPU path: state, buffers and convolution parameters stay explicit"
     )]
     fn conv_stream(
         &self,
@@ -1126,7 +1128,7 @@ impl CodecGpu {
             .ok_or_else(|| InferError::MissingWeight(format!("conv GPU {prefix}")))?;
         if x.channels != conv.in_channels() {
             return Err(InferError::Dimension(format!(
-                "conv GPU streaming {prefix} attendu in={}, reçu {}",
+                "conv GPU streaming {prefix} expected in={}, got {}",
                 conv.in_channels(),
                 x.channels
             )));
@@ -1134,7 +1136,7 @@ impl CodecGpu {
         if nopad {
             if conv.kernel != 1 {
                 return Err(InferError::Config(format!(
-                    "codec streaming: conv valid non causale {prefix} kernel={}",
+                    "codec streaming: non-causal valid conv {prefix} kernel={}",
                     conv.kernel
                 )));
             }
@@ -1142,7 +1144,7 @@ impl CodecGpu {
         }
 
         let keep_rows = (conv.kernel - 1).checked_mul(dilation).ok_or_else(|| {
-            InferError::Dimension(format!("codec streaming contexte déborde {prefix}"))
+            InferError::Dimension(format!("codec streaming context overflows {prefix}"))
         })?;
         let key = format!("conv:{prefix}");
         let (local, context_rows, release_local) =
@@ -1166,7 +1168,7 @@ impl CodecGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "primitive codec GPU chaude: offset et paramètres de convolution suivent le dispatch Metal"
+        reason = "hot codec GPU primitive: offset and convolution parameters follow the Metal dispatch"
     )]
     fn conv_with_start(
         &self,
@@ -1185,7 +1187,7 @@ impl CodecGpu {
             .ok_or_else(|| InferError::MissingWeight(format!("conv GPU {prefix}")))?;
         if x.channels != conv.in_channels() {
             return Err(InferError::Dimension(format!(
-                "conv GPU {prefix} attendu in={}, reçu {}",
+                "conv GPU {prefix} expected in={}, got {}",
                 conv.in_channels(),
                 x.channels
             )));
@@ -1204,7 +1206,7 @@ impl CodecGpu {
         if let Some(res) = residual {
             if res.time != out_time || res.channels != conv.out_dim {
                 return Err(InferError::Dimension(format!(
-                    "conv GPU {prefix} résiduel [{},{}] != [{out_time},{}]",
+                    "conv GPU {prefix} residual [{},{}] != [{out_time},{}]",
                     res.time, res.channels, conv.out_dim
                 )));
             }
@@ -1260,8 +1262,8 @@ impl CodecGpu {
         }
     }
 
-    /// Le kernel en tuiles couvre la conv : groupes = 1, canaux de sortie
-    /// multiples de 32 et d'entrée multiples de 16.
+    /// The tiled kernel covers the conv: groups = 1, output channels a multiple
+    /// of 32 and input channels a multiple of 16.
     fn tiled_eligible(&self, conv: &GpuConv) -> bool {
         self.conv_tiled
             && conv.groups == 1
@@ -1269,8 +1271,8 @@ impl CodecGpu {
             && conv.inner.is_multiple_of(TILE_K)
     }
 
-    /// Moins de 2 threadgroups par cœur en tuiles de 64 lignes : tuiles de 16
-    /// lignes, quatre fois plus nombreuses (même accumulation par sortie).
+    /// Fewer than 2 threadgroups per core with 64-row tiles: use 16-row tiles,
+    /// four times as many (same accumulation per output).
     fn tiled_small(&self, conv: &GpuConv, rows: usize, phases: usize) -> bool {
         let col_tiles = (conv.out_dim / TILE_N) as u64 * phases as u64;
         col_tiles * ceil_div(rows as u64, TILE_M) < TILE_SMALL_BELOW
@@ -1278,7 +1280,7 @@ impl CodecGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "dispatch Metal: buffers liés et grille de la tuile"
+        reason = "Metal dispatch: bound buffers and tile grid"
     )]
     fn dispatch_tiled(
         &self,
@@ -1327,7 +1329,7 @@ impl CodecGpu {
             .ok_or_else(|| InferError::MissingWeight(format!("transpose GPU {prefix}")))?;
         if x.channels != conv.inner {
             return Err(InferError::Dimension(format!(
-                "transpose GPU streaming {prefix} attendu in={}, reçu {}",
+                "transpose GPU streaming {prefix} expected in={}, got {}",
                 conv.inner, x.channels
             )));
         }
@@ -1343,10 +1345,12 @@ impl CodecGpu {
             prefix,
             stride,
             context_rows.checked_mul(stride).ok_or_else(|| {
-                InferError::Dimension(format!("codec streaming transpose offset déborde {prefix}"))
+                InferError::Dimension(format!(
+                    "codec streaming transpose offset overflows {prefix}"
+                ))
             })?,
             x.time.checked_mul(stride).ok_or_else(|| {
-                InferError::Dimension(format!("codec streaming transpose temps déborde {prefix}"))
+                InferError::Dimension(format!("codec streaming transpose time overflows {prefix}"))
             })?,
         )?;
         if release_local {
@@ -1357,7 +1361,7 @@ impl CodecGpu {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "primitive codec GPU chaude: fenêtre de sortie et stride suivent le dispatch Metal"
+        reason = "hot codec GPU primitive: output window and stride follow the Metal dispatch"
     )]
     fn transpose_with_start(
         &self,
@@ -1375,7 +1379,7 @@ impl CodecGpu {
             .ok_or_else(|| InferError::MissingWeight(format!("transpose GPU {prefix}")))?;
         if x.channels != conv.inner {
             return Err(InferError::Dimension(format!(
-                "transpose GPU {prefix} attendu in={}, reçu {}",
+                "transpose GPU {prefix} expected in={}, got {}",
                 conv.inner, x.channels
             )));
         }
@@ -1459,13 +1463,13 @@ impl CodecGpu {
         };
         if context.channels != x.channels {
             return Err(InferError::Dimension(format!(
-                "codec streaming contexte {key} canaux={} reçu {}",
+                "codec streaming context {key} channels={} got {}",
                 context.channels, x.channels
             )));
         }
         let context_time = context.time.min(keep_rows);
         let total_time = context_time.checked_add(x.time).ok_or_else(|| {
-            InferError::Dimension(format!("codec streaming contexte déborde {key}"))
+            InferError::Dimension(format!("codec streaming context overflows {key}"))
         })?;
         let out = pool.acquire(total_time, x.channels)?;
         let params = [u32_of(out.len())?, u32_of(context_time * x.channels)?];
@@ -1497,10 +1501,10 @@ impl CodecGpu {
             return Ok(());
         }
         let len = keep_time.checked_mul(source.channels).ok_or_else(|| {
-            InferError::Dimension(format!("codec streaming contexte taille déborde {key}"))
+            InferError::Dimension(format!("codec streaming context size overflows {key}"))
         })?;
         let bytes = u64::try_from(len * std::mem::size_of::<f32>())
-            .map_err(|_| InferError::Metal("contexte codec hors u64".to_string()))?;
+            .map_err(|_| InferError::Metal("codec context does not fit in u64".to_string()))?;
         let buffer = checked_buffer(&self.device, bytes, MTLResourceOptions::StorageModeShared)?;
         let params = [
             u32_of(len)?,
@@ -1531,10 +1535,10 @@ fn set_params(encoder: &ComputeCommandEncoderRef, index: u64, params: &[u32]) {
 }
 
 fn dispatch_2d(encoder: &ComputeCommandEncoderRef, dim_x: usize, dim_y: usize) {
-    // Une seule colonne (conv finale mono) : threadgroups en colonne, sinon
-    // 31 threads sur 32 sortent aussitôt. Même calcul par thread.
-    // NOTE: `SARAGOSSA_TTS_CODEC_CONV_TILED=0` ne restaure pas l'ancienne
-    // géométrie (32, 8) : elle reste en colonne pour le gather, PCM inchangé.
+    // Single column (final mono conv): column-shaped threadgroups, otherwise
+    // 31 threads out of 32 exit immediately. Same computation per thread.
+    // NOTE: `SARAGOSSA_TTS_CODEC_CONV_TILED=0` does not restore the old (32, 8)
+    // geometry: the gather kernel keeps the column shape, PCM unchanged.
     let (tgx, tgy) = if dim_x == 1 { (1, 256) } else { TG_2D };
     let groups = MTLSize::new(ceil_div(dim_x as u64, tgx), ceil_div(dim_y as u64, tgy), 1);
     encoder.dispatch_thread_groups(groups, MTLSize::new(tgx, tgy, 1));
@@ -1551,7 +1555,7 @@ fn ceil_div(value: u64, divisor: u64) -> u64 {
 
 fn u32_of(value: usize) -> Result<u32> {
     u32::try_from(value)
-        .map_err(|_| InferError::Metal(format!("dimension codec hors u32: {value}")))
+        .map_err(|_| InferError::Metal(format!("codec dimension does not fit in u32: {value}")))
 }
 
 fn weight_of<'a>(weights: &'a HashMap<String, Tensor>, key: &str) -> Result<&'a Tensor> {
@@ -1564,7 +1568,7 @@ fn conv_shape(weight: &Tensor, name: &str) -> Result<[usize; 3]> {
     match weight.shape() {
         [a, b, c] => Ok([*a, *b, *c]),
         shape => Err(InferError::Dimension(format!(
-            "poids conv codec {name} attendu rang 3, reçu {shape:?}"
+            "codec conv weight {name} expected rank 3, got {shape:?}"
         ))),
     }
 }
@@ -1573,7 +1577,7 @@ fn channel_slice(tensor: &Tensor) -> Result<&[f32]> {
     match tensor.shape() {
         [n] | [1, n] => Ok(&tensor.data()[..*n]),
         shape => Err(InferError::Dimension(format!(
-            "paramètre canal codec incompatible shape={shape:?}"
+            "incompatible codec channel parameter shape={shape:?}"
         ))),
     }
 }

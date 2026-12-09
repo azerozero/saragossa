@@ -34,18 +34,18 @@ pub(super) const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// Prime FNV-1a 64 bits (constante officielle de l'algorithme FNV).
 const FNV1A64_PRIME: u64 = 0x100000001b3;
 
-/// Combine un octet dans un hash FNV-1a 64 bits (`(hash XOR octet) * prime`).
+/// Mixes a byte into a 64-bit FNV-1a hash (`(hash XOR byte) * prime`).
 ///
-/// Sert de checksum de non-régression sur les octets bruts du payload codec
-/// TTS (détecte une corruption/dérive de poids) : ce n'est PAS un usage
-/// cryptographique, FNV n'offre aucune résistance aux collisions adverses.
+/// Serves as a non-regression checksum over the raw bytes of the codec
+/// TTS payload (detects weight corruption/drift): this is NOT a
+/// cryptographic use, FNV offers no resistance to adversarial collisions.
 pub(super) fn fnv1a64_update(hash: u64, byte: u8) -> u64 {
     (hash ^ u64::from(byte)).wrapping_mul(FNV1A64_PRIME)
 }
 
 impl SafetensorPayload {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        // Les relectures paresseuses doivent survivre à un changement de cwd.
+        // Lazy re-reads must survive a change of cwd.
         let path = path.canonicalize().map_err(|source| InferError::Io {
             path: path.to_path_buf(),
             source,
@@ -71,7 +71,7 @@ impl SafetensorPayload {
         let header_len_usize =
             usize::try_from(header_len).map_err(|_| InferError::SafetensorsHeader {
                 path: path.to_path_buf(),
-                message: format!("taille header non représentable: {header_len}"),
+                message: format!("header size not representable: {header_len}"),
             })?;
         let mut header = vec![0_u8; header_len_usize];
         file.read_exact(&mut header)
@@ -105,7 +105,7 @@ impl SafetensorPayload {
                 PayloadEntry {
                     dtype: parse_dtype(&raw.dtype).ok_or_else(|| {
                         InferError::Config(format!(
-                            "dtype safetensors TTS non supporté pour {name}: {}",
+                            "unsupported TTS safetensors dtype for {name}: {}",
                             raw.dtype
                         ))
                     })?,
@@ -144,9 +144,8 @@ impl SafetensorPayload {
         for name in names {
             let entry = self.entry(name)?;
             let entry_bytes = self.read_entry_bytes(entry)?;
-            let len = u64::try_from(entry_bytes.len()).map_err(|_| {
-                InferError::Shape("entrée safetensors codec trop grande".to_string())
-            })?;
+            let len = u64::try_from(entry_bytes.len())
+                .map_err(|_| InferError::Shape("codec safetensors entry too large".to_string()))?;
             bytes = bytes.checked_add(len).ok_or_else(|| {
                 InferError::Shape("payload safetensors codec trop grand".to_string())
             })?;
@@ -173,12 +172,12 @@ impl SafetensorPayload {
         )
     }
 
-    /// Table 2D lue ligne à ligne : bf16 conservé tel quel, sinon f32.
+    /// 2D table read row by row: bf16 kept as is, otherwise f32.
     pub(super) fn read_row_table(&self, name: &str) -> Result<super::helpers::RowTable> {
         let entry = self.entry(name)?;
         let &[rows, cols] = entry.shape.as_slice() else {
             return Err(InferError::Dimension(format!(
-                "{name} attendu rang 2, reçu {:?}",
+                "{name} expected rank 2, got {:?}",
                 entry.shape
             )));
         };
@@ -188,7 +187,7 @@ impl SafetensorPayload {
         let bytes = self.read_entry_bytes(entry)?;
         if Some(bytes.len()) != rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) {
             return Err(InferError::Shape(format!(
-                "{name} BF16 {:?} incompatible avec {} octets",
+                "{name} BF16 {:?} incompatible with {} bytes",
                 entry.shape,
                 bytes.len()
             )));
@@ -215,13 +214,13 @@ impl SafetensorPayload {
     fn read_entry_bytes(&self, entry: &PayloadEntry) -> Result<Vec<u8>> {
         let len = entry.offsets[1]
             .checked_sub(entry.offsets[0])
-            .ok_or_else(|| InferError::Shape("offset safetensors inversé".to_string()))?;
+            .ok_or_else(|| InferError::Shape("safetensors offset reversed".to_string()))?;
         let offset = self
             .data_start
             .checked_add(entry.offsets[0])
             .ok_or_else(|| InferError::Shape("offset safetensors absolu trop grand".to_string()))?;
         let len_usize = usize::try_from(len)
-            .map_err(|_| InferError::Shape(format!("entrée safetensors trop grande: {len}")))?;
+            .map_err(|_| InferError::Shape(format!("safetensors entry too large: {len}")))?;
         let mut file = std::fs::File::open(&self.path).map_err(|source| InferError::Io {
             path: self.path.clone(),
             source,

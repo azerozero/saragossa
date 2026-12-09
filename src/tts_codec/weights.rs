@@ -1,4 +1,4 @@
-//! Poids CPU du codec relus seulement si le chemin de référence les utilise.
+//! CPU codec weights, re-read only if the reference path uses them.
 
 use crate::tts::SafetensorPayload;
 use crate::{InferError, Result, Tensor};
@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 #[derive(Debug)]
 struct Weight {
     value: OnceLock<Tensor>,
-    /// Vérifie les bits relus : un snapshot remplacé ou modifié doit échouer.
+    /// Checks the re-read bits: a replaced or modified snapshot must fail.
     digest: Option<[u8; 32]>,
 }
 
@@ -62,17 +62,17 @@ impl CodecWeights {
         let value = self.payload.read_dense_tensor(key)?;
         if weight.digest != Some(digest(&value)) {
             return Err(InferError::Config(format!(
-                "poids codec modifié depuis l'upload: {key}"
+                "codec weight modified since upload: {key}"
             )));
         }
-        // Deux lecteurs peuvent relire simultanément le même poids immuable.
-        // Le premier gagne ; la copie perdante est libérée immédiatement.
+        // Two readers may re-read the same immutable weight concurrently.
+        // The first one wins; the losing copy is freed immediately.
         let _ = weight.value.set(value);
         weight
             .value
             .get()
             .map(Some)
-            .ok_or_else(|| InferError::Config(format!("poids codec non initialisé: {key}")))
+            .ok_or_else(|| InferError::Config(format!("codec weight not initialized: {key}")))
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -109,8 +109,8 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         const CHILD: &str = "SARAGOSSA_TEST_TTS_CWD_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // Un seul test dans un processus isolé : aucun autre lecteur de
-            // chemin relatif ne peut subir notre changement de cwd global.
+            // A single test in an isolated process: no other reader of
+            // relative path can be affected by our global cwd change.
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
@@ -133,14 +133,14 @@ mod tests {
         impl Drop for RestoreCwd {
             fn drop(&mut self) {
                 std::env::set_current_dir(&self.0)
-                    .expect("invariant: le répertoire initial existe encore");
+                    .expect("invariant: the initial directory still exists");
             }
         }
 
         let dir = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
-        // Déclarée après les répertoires temporaires, la garde restaure le cwd
-        // avant leur suppression, y compris en cas d'erreur ou de panique.
+        // Declared after the temporary directories, the guard restores the cwd
+        // before they are removed, including on error or panic.
         let restore = RestoreCwd(std::env::current_dir()?);
         let values = [0.0_f32, -0.0, 1.25, f32::from_bits(0x7fc00001)];
         write(&dir.path().join("codec.safetensors"), &values)?;
@@ -153,7 +153,7 @@ mod tests {
         );
         assert_eq!(lazy.retained_bytes(), 0);
         std::env::set_current_dir(other.path())?;
-        let loaded = lazy.get("weight")?.expect("invariant: poids présent");
+        let loaded = lazy.get("weight")?.expect("invariant: weight present");
         assert_eq!(
             loaded
                 .data()
@@ -173,7 +173,7 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("missing.safetensors");
-        let error = SafetensorPayload::open(&path).expect_err("invariant: fichier absent");
+        let error = SafetensorPayload::open(&path).expect_err("invariant: file missing");
         assert!(matches!(
             error,
             InferError::Io { path: failed, source }
@@ -202,7 +202,7 @@ mod tests {
         let lazy = make()?;
         let changed = make()?;
         assert_eq!(lazy.retained_bytes(), 0);
-        let loaded = lazy.get("weight")?.expect("invariant: poids présent");
+        let loaded = lazy.get("weight")?.expect("invariant: weight present");
         assert_eq!(
             loaded
                 .data()
@@ -217,7 +217,7 @@ mod tests {
         assert!(changed.get("weight").is_err());
         assert_eq!(
             lazy.get("weight")?
-                .expect("invariant: poids mémorisé")
+                .expect("invariant: weight memoized")
                 .data()
                 .as_ptr(),
             loaded.data().as_ptr()

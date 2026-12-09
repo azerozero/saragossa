@@ -1,4 +1,4 @@
-//! Encodeur Mimi du speech tokenizer Qwen3-TTS.
+//! Mimi encoder of the Qwen3-TTS speech tokenizer.
 
 use crate::tts::{SafetensorPayload, TtsCodecConfig, TtsEncoderConfig};
 use crate::{InferError, Result, Tensor};
@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Encode le PCM 24 kHz en codes RVQ `[1, valid_q, frames]`.
+/// Encodes 24 kHz PCM into RVQ codes `[1, valid_q, frames]`.
 #[derive(Debug)]
 pub struct TtsMimiEncoder {
     cfg: TtsEncoderConfig,
@@ -22,14 +22,14 @@ struct Nlc {
 }
 
 impl TtsMimiEncoder {
-    /// Charge l'encodeur Mimi depuis `speech_tokenizer/model.safetensors`.
+    /// Loads the Mimi encoder from `speech_tokenizer/model.safetensors`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les poids ou la config encodeur sont absents.
+    /// Returns an error if the weights or the encoder config are missing.
     pub fn load(model_dir: impl AsRef<Path>, codec_config: &TtsCodecConfig) -> Result<Self> {
         let cfg = codec_config.encoder_config.clone().ok_or_else(|| {
-            InferError::Config("encoder_config TTS absent du snapshot Base".to_string())
+            InferError::Config("TTS encoder_config missing from the Base snapshot".to_string())
         })?;
         let valid_quantizers = usize_from_i32(
             codec_config.encoder_valid_num_quantizers,
@@ -97,11 +97,11 @@ impl TtsMimiEncoder {
         })
     }
 
-    /// Encode une référence PCM mono 24 kHz en codes RVQ.
+    /// Encodes a mono 24 kHz PCM reference into RVQ codes.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un poids manque ou si une forme est incompatible.
+    /// Returns an error if a weight is missing or a shape is incompatible.
     pub fn encode_pcm_24k(&self, pcm_24k: &[f32]) -> Result<Vec<Vec<i32>>> {
         let audio = Nlc::new(pcm_24k.len(), 1, pcm_24k.to_vec())?;
         let xs = self.seanet_encode(&audio)?;
@@ -111,7 +111,7 @@ impl TtsMimiEncoder {
         let down_stride = (enc_frame_rate / self.cfg.frame_rate).round();
         if down_stride < 1.0 {
             return Err(InferError::Config(format!(
-                "stride downsample Mimi invalide: {down_stride}"
+                "invalid Mimi downsample stride: {down_stride}"
             )));
         }
         let down = self.streamable_conv1d(
@@ -248,7 +248,7 @@ impl TtsMimiEncoder {
         let n_kv = usize_from_i32(self.cfg.num_key_value_heads, "Mimi kv heads")?;
         if n_heads != n_kv {
             return Err(InferError::Config(format!(
-                "Mimi GQA non porté: heads={n_heads}, kv_heads={n_kv}"
+                "Mimi GQA not ported: heads={n_heads}, kv_heads={n_kv}"
             )));
         }
         let q = rope_heads(
@@ -324,7 +324,7 @@ impl TtsMimiEncoder {
             let (bins, dim) = matrix_shape(emb)?;
             if residual.channels != dim {
                 return Err(InferError::Dimension(format!(
-                    "RVQ {prefix} dim résiduelle={} codebook={dim}",
+                    "RVQ {prefix} residual dim={} codebook={dim}",
                     residual.channels
                 )));
             }
@@ -337,7 +337,7 @@ impl TtsMimiEncoder {
             let mut next = residual.data.clone();
             for (time, idx) in indices.iter().copied().enumerate() {
                 let idx_i32 = i32::try_from(idx)
-                    .map_err(|_| InferError::Config(format!("code RVQ hors i32: {idx}")))?;
+                    .map_err(|_| InferError::Config(format!("RVQ code out of i32 range: {idx}")))?;
                 codes[time].push(idx_i32);
                 let emb_row = emb.row_slice(idx)?;
                 let start = time * dim;
@@ -350,7 +350,7 @@ impl TtsMimiEncoder {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "convolution TTS chaude: stride, dilation, groupes et padding restent explicites dans la boucle"
+        reason = "hot TTS convolution: stride, dilation, groups and padding stay explicit in the loop"
     )]
     fn streamable_conv1d(
         &self,
@@ -367,12 +367,12 @@ impl TtsMimiEncoder {
         let [out_dim, in_per_group, kernel] = conv_weight_shape(weight, weight_key)?;
         if stride == 0 || dilation == 0 || groups == 0 {
             return Err(InferError::Config(format!(
-                "conv Mimi paramètres invalides stride={stride} dilation={dilation} groups={groups}"
+                "invalid Mimi conv parameters stride={stride} dilation={dilation} groups={groups}"
             )));
         }
         if x.channels != in_per_group * groups || out_dim % groups != 0 {
             return Err(InferError::Dimension(format!(
-                "conv {weight_key} incompatible x_channels={} groups={groups} weight={:?}",
+                "conv {weight_key} incompatible with x_channels={} groups={groups} weight={:?}",
                 x.channels,
                 weight.shape()
             )));
@@ -380,10 +380,10 @@ impl TtsMimiEncoder {
         let ksize = (kernel - 1)
             .checked_mul(dilation)
             .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| InferError::Shape(format!("kernel conv trop grand {weight_key}")))?;
+            .ok_or_else(|| InferError::Shape(format!("conv kernel too large {weight_key}")))?;
         let padding_total = ksize.checked_sub(stride).ok_or_else(|| {
             InferError::Dimension(format!(
-                "padding conv négatif {weight_key}: ksize={ksize}, stride={stride}"
+                "negative conv padding {weight_key}: ksize={ksize}, stride={stride}"
             ))
         })?;
         let extra = extra_padding(x.time, ksize, stride, padding_total);
@@ -428,7 +428,7 @@ impl TtsMimiEncoder {
         let (out_dim, in_dim) = matrix_shape(weight)?;
         if x.channels != in_dim {
             return Err(InferError::Dimension(format!(
-                "linear {prefix} attendu in={in_dim}, reçu {}",
+                "linear {prefix} expected in={in_dim}, got {}",
                 x.channels
             )));
         }
@@ -467,7 +467,7 @@ impl TtsMimiEncoder {
                 Nlc::new(x.time, *out_dim, out)
             }
             shape => Err(InferError::Dimension(format!(
-                "conv1x1 {weight_key} attendu [out,{},1], reçu {shape:?}",
+                "conv1x1 {weight_key} expected [out,{},1], got {shape:?}",
                 x.channels
             ))),
         }
@@ -529,11 +529,11 @@ impl Nlc {
     fn new(time: usize, channels: usize, data: Vec<f32>) -> Result<Self> {
         if time
             .checked_mul(channels)
-            .ok_or_else(|| InferError::Shape("NLC Mimi trop grand".to_string()))?
+            .ok_or_else(|| InferError::Shape("Mimi NLC too large".to_string()))?
             != data.len()
         {
             return Err(InferError::Shape(format!(
-                "NLC Mimi [{time},{channels}] incompatible avec {} valeurs",
+                "Mimi NLC [{time},{channels}] incompatible with {} values",
                 data.len()
             )));
         }
@@ -568,7 +568,7 @@ impl Nlc {
     fn add(&self, rhs: &Self) -> Result<Self> {
         if self.time != rhs.time || self.channels != rhs.channels {
             return Err(InferError::Dimension(format!(
-                "NLC Mimi add gauche=[{},{}] droite=[{},{}]",
+                "Mimi NLC add left=[{},{}] right=[{},{}]",
                 self.time, self.channels, rhs.time, rhs.channels
             )));
         }
@@ -603,7 +603,7 @@ fn pad_time(x: &Nlc, left: usize, right: usize, mode: PadMode) -> Result<Nlc> {
     let out_time = left
         .checked_add(x.time)
         .and_then(|v| v.checked_add(right))
-        .ok_or_else(|| InferError::Shape("pad Mimi trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("Mimi pad too large".to_string()))?;
     let mut out = vec![0.0_f32; out_time * x.channels];
     for time in 0..out_time {
         let src = if time < left {
@@ -646,14 +646,14 @@ fn codebook_embed(usage: &Tensor, sum: &Tensor) -> Result<Tensor> {
         [n] => *n,
         shape => {
             return Err(InferError::Dimension(format!(
-                "cluster_usage Mimi attendu [N], reçu {shape:?}"
+                "Mimi cluster_usage expected [N], got {shape:?}"
             )));
         }
     };
     let (sum_rows, cols) = matrix_shape(sum)?;
     if rows != sum_rows {
         return Err(InferError::Dimension(format!(
-            "cluster_usage Mimi rows={rows} incompatible embedding_sum rows={sum_rows}"
+            "Mimi cluster_usage rows={rows} incompatible with embedding_sum rows={sum_rows}"
         )));
     }
     let mut out = vec![0.0_f32; rows * cols];
@@ -666,10 +666,10 @@ fn codebook_embed(usage: &Tensor, sum: &Tensor) -> Result<Tensor> {
     Tensor::from_vec(vec![rows, cols], out)
 }
 
-/// Précalcule `0.5 * ||code||²` par ligne du codebook RVQ.
+/// Precomputes `0.5 * ||code||²` per row of the RVQ codebook.
 ///
-/// Terme constant de l'astuce de distance utilisée par [`nearest_code`] :
-/// évite de recalculer la norme du codebook à chaque appel.
+/// Constant term of the distance trick used by [`nearest_code`]:
+/// avoids recomputing the codebook norm on every call.
 fn codebook_half_norms(embed: &Tensor, bins: usize, dim: usize) -> Vec<f32> {
     (0..bins)
         .into_par_iter()
@@ -683,14 +683,14 @@ fn codebook_half_norms(embed: &Tensor, bins: usize, dim: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Trouve l'entrée du codebook RVQ la plus proche de `row` (recherche du
-/// plus proche voisin, distance euclidienne).
+/// Finds the RVQ codebook entry closest to `row` (nearest-neighbor search,
+/// Euclidean distance).
 ///
-/// Minimise `0.5·‖code‖² − row·code`, proportionnel à `‖row−code‖²` à une
-/// constante additive près (`‖row‖²`, indépendante du bin) et un facteur 2 —
-/// équivalent à l'argmin de distance euclidienne complète sans le recalculer.
-/// En cas d'égalité stricte de distance, conserve le premier bin rencontré
-/// (index le plus petit), car la comparaison est `<` et non `<=`.
+/// Minimizes `0.5·‖code‖² − row·code`, proportional to `‖row−code‖²` up to an
+/// additive constant (`‖row‖²`, independent of the bin) and a factor of 2 —
+/// equivalent to the argmin of the full Euclidean distance without recomputing it.
+/// On an exact distance tie, keeps the first bin encountered
+/// (lowest index), because the comparison is `<` and not `<=`.
 fn nearest_code(row: &[f32], embed: &Tensor, bins: usize, dim: usize, c2: &[f32]) -> usize {
     let mut best = 0_usize;
     let mut best_dist = f32::INFINITY;
@@ -705,8 +705,8 @@ fn nearest_code(row: &[f32], embed: &Tensor, bins: usize, dim: usize, c2: &[f32]
     best
 }
 
-/// Soustrait le code retenu du résidu RVQ à cet étage (`résidu -= code`),
-/// l'étage suivant quantifie l'erreur restante.
+/// Subtracts the chosen code from the RVQ residual at this stage (`residual -= code`),
+/// the next stage quantizes the remaining error.
 fn subtract_residual_row(residual: &mut [f32], code: &[f32]) {
     for (value, code_value) in residual.iter_mut().zip(code.iter()) {
         *value -= code_value;
@@ -721,7 +721,7 @@ fn conv_weight_shape(weight: &Tensor, name: &str) -> Result<[usize; 3]> {
     match weight.shape() {
         [a, b, c] => Ok([*a, *b, *c]),
         shape => Err(InferError::Dimension(format!(
-            "poids conv Mimi {name} attendu rang 3, reçu {shape:?}"
+            "Mimi conv weight {name} expected rank 3, got {shape:?}"
         ))),
     }
 }
@@ -731,7 +731,7 @@ fn channel_value(tensor: &Tensor, idx: usize) -> Result<f32> {
         [n] if idx < *n => Ok(tensor.data()[idx]),
         [1, n] if idx < *n => Ok(tensor.data()[idx]),
         shape => Err(InferError::Dimension(format!(
-            "paramètre Mimi idx={idx} incompatible shape={shape:?}"
+            "Mimi parameter idx={idx} incompatible with shape={shape:?}"
         ))),
     }
 }
@@ -739,7 +739,7 @@ fn channel_value(tensor: &Tensor, idx: usize) -> Result<f32> {
 fn rope_heads(x: &Nlc, heads: usize, head_dim: usize, base: f32) -> Result<Nlc> {
     if x.channels != heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "RoPE Mimi channels={} attendu {}",
+            "Mimi RoPE channels={} expected {}",
             x.channels,
             heads * head_dim
         )));
@@ -784,7 +784,7 @@ fn product(values: &[i32]) -> i32 {
 }
 
 fn usize_from_i32(value: i32, what: &str) -> Result<usize> {
-    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} négatif: {value}")))
+    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} is negative: {value}")))
 }
 
 fn dot(left: &[f32], right: &[f32]) -> f32 {

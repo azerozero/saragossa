@@ -10,7 +10,7 @@ use crate::{InferError, Result};
 use std::time::{Duration, Instant};
 
 impl TtsModel {
-    /// Graine par requête ; `None` rétablit la graine déterministe 0 hors clonage.
+    /// Per-request seed; `None` restores the deterministic seed 0 outside cloning.
     pub fn set_seed(&mut self, seed: Option<u64>) {
         self.seed = seed;
     }
@@ -44,12 +44,12 @@ impl TtsModel {
         }
     }
 
-    /// Exécute le forward talker autoregressif sur le préfixe VoiceDesign.
+    /// Runs the autoregressive talker forward pass on the VoiceDesign prefix.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la tokenisation, la préparation des embeddings ou le
-    /// forward échoue.
+    /// Returns an error if tokenization, embedding preparation or the
+    /// forward pass fails.
     pub fn forward_voicedesign_prefix(&self, text: &str) -> Result<TtsForwardOutput> {
         let _qmm_scope = crate::runtime_flags::install_tts_qmm_na_dequant_scope(
             crate::runtime_flags::tts_qmm_na_dequant_enabled(),
@@ -64,13 +64,13 @@ impl TtsModel {
         })
     }
 
-    /// Synthétise un texte en PCM f32 mono avec décodage greedy déterministe.
+    /// Synthesizes a text into mono f32 PCM with deterministic greedy decoding.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la génération des codes ou le codec échoue.
-    /// Renvoie la fréquence d'échantillonnage du codec (Hz) — pour le playback
-    /// streaming où le taux est requis avant la fin de la synthèse.
+    /// Returns an error if code generation or the codec fails.
+    /// Returns the codec sample rate (Hz), for streaming playback
+    /// where the rate is needed before synthesis ends.
     #[must_use]
     pub fn sample_rate(&self) -> u32 {
         self.codec.sample_rate()
@@ -94,11 +94,11 @@ impl TtsModel {
         })
     }
 
-    /// Synthétise avec la politique de décodage adaptée au mode.
+    /// Synthesizes with the decoding policy that fits the mode.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la génération des codes ou le codec échoue.
+    /// Returns an error if code generation or the codec fails.
     pub fn synthesize_default(&self, text: &str, max_frames: usize) -> Result<TtsSynthesisOutput> {
         if crate::runtime_flags::tts_greedy_enabled() {
             return self.synthesize_greedy(text, max_frames);
@@ -133,13 +133,13 @@ impl TtsModel {
         })
     }
 
-    /// Synthétise en streaming avec la politique de décodage adaptée au mode.
+    /// Streams synthesis with the decoding policy that fits the mode.
     ///
-    /// Utilise les mêmes paramètres et la même graine que [`Self::synthesize_default`].
+    /// Uses the same parameters and seed as [`Self::synthesize_default`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la génération, le codec, ou `on_audio` échoue.
+    /// Returns an error if generation, the codec or `on_audio` fails.
     pub fn synthesize_default_streaming<F>(
         &self,
         text: &str,
@@ -173,18 +173,18 @@ impl TtsModel {
         self.synthesize_greedy_streaming(text, effective_max_frames, on_audio)
     }
 
-    /// Synthétise en STREAMING : `on_audio(&[f32])` est appelé avec chaque nouveau
-    /// segment PCM dès qu'un lot de frames est généré puis décodé, pour un premier
-    /// son avant la fin de la synthèse. Le `TtsSynthesisOutput` agrège les segments.
-    /// La parité avec [`Self::synthesize_greedy`] reste soumise aux tests du codec.
+    /// Synthesizes in STREAMING mode: `on_audio(&[f32])` is called with each new
+    /// PCM segment as soon as a batch of frames is generated and decoded, so the
+    /// first sound plays before synthesis ends. `TtsSynthesisOutput` aggregates the segments.
+    /// Parity with [`Self::synthesize_greedy`] remains covered by the codec tests.
     ///
-    /// Lots fixes si le codec conserve ses contextes causaux ; seuils doublés
-    /// pour le repli CPU et le clone ICL, qui redécodent tout le préfixe.
-    /// `SARAGOSSA_TTS_STREAM_LOT` règle la taille du lot (défaut : 4 trames).
+    /// Fixed batches if the codec keeps its causal contexts; doubled thresholds
+    /// for the CPU fallback and ICL cloning, which re-decode the whole prefix.
+    /// `SARAGOSSA_TTS_STREAM_LOT` sets the batch size (default: 4 frames).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la génération, le codec, ou `on_audio` échoue.
+    /// Returns an error if generation, the codec or `on_audio` fails.
     pub fn synthesize_greedy_streaming<F>(
         &self,
         text: &str,
@@ -216,7 +216,7 @@ impl TtsModel {
         }
     }
 
-    /// `exact` : préfixe codec CPU, PCM historique au bit près (glouton).
+    /// `exact`: CPU codec prefix, bit-exact historical PCM (greedy).
     fn synthesize_streaming_from_frames<F, G>(
         &self,
         generate_codes: G,
@@ -251,8 +251,8 @@ impl TtsModel {
         )
     }
 
-    /// Décode `codes` (préfixe de référence du clone compris). `exact` garde le
-    /// préfixe codec CPU, au PCM historique près au bit (glouton, goldens).
+    /// Decodes `codes` (including the clone's reference prefix). `exact` keeps the
+    /// CPU codec prefix, matching the historical PCM bit for bit (greedy, goldens).
     pub(super) fn decode_codes_for_mode(
         &self,
         codes: &[Vec<i32>],
@@ -284,7 +284,7 @@ impl TtsModel {
                 self.assets.codec_config.decode_upsample_rate,
                 "decode_upsample_rate",
             )?)
-            .ok_or_else(|| InferError::Shape("trim clone TTS trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("TTS clone trim too large".to_string()))?;
         if skip >= samples.len() {
             return Ok(Vec::new());
         }
@@ -315,7 +315,7 @@ impl TtsModel {
                 let pcm = self.decode_codes_for_mode(codes, *exact)?;
                 if pcm.len() < *emitted {
                     return Err(InferError::Dimension(format!(
-                        "streaming TTS PCM régressif: {} < {}",
+                        "TTS streaming PCM regressed: {} < {}",
                         pcm.len(),
                         *emitted
                     )));
@@ -332,8 +332,8 @@ fn uses_fixed_lots(state: &TtsStreamDecodeState) -> bool {
     matches!(state, TtsStreamDecodeState::Incremental(codec) if codec.is_incremental())
 }
 
-// L'injection du codec et des trames vérifie le découpage et l'arrêt du callback
-// sans charger de modèle ; la production utilise exactement cette boucle.
+// Injecting the codec and the frames lets tests check batching and callback
+// stopping without loading a model; production runs exactly this loop.
 fn synthesize_streaming_from_frames<F, G, D>(
     generate_codes: G,
     mut on_audio: F,
@@ -385,7 +385,7 @@ where
     };
     let generated = generate_codes(&mut on_frame)?;
     let codes = generated.codes;
-    // Flush final : décode le suffixe non couvert par le dernier lot.
+    // Final flush: decode the suffix the last batch did not cover.
     let final_flush_started = Instant::now();
     let pcm = decode(&codes)?;
     let final_flush = final_flush_started.elapsed();
@@ -426,9 +426,9 @@ where
     })
 }
 
-/// Seuil du lot suivant, partagé par les variantes synchrone et recouverte.
+/// Next batch threshold, shared by the synchronous and overlapped variants.
 fn next_lot_threshold(generated: usize, threshold: usize, first_lot: usize, fixed: bool) -> usize {
-    // Seul le codec à contextes causaux évite de redécoder le passé.
+    // Only a codec with causal contexts avoids re-decoding the past.
     if fixed {
         generated.saturating_add(first_lot)
     } else {
@@ -436,12 +436,12 @@ fn next_lot_threshold(generated: usize, threshold: usize, first_lot: usize, fixe
     }
 }
 
-/// Variante de [`synthesize_streaming_from_frames`] où le codec tourne sur un
-/// thread dédié : la trame suivante du talker se calcule pendant le décodage
-/// du lot courant (double tampon). Les lots arrivés pendant un décodage sont
-/// fusionnés en un seul appel ; le codec étant causal, le PCM ne dépend pas du
-/// découpage. `on_audio` reste appelé sur le thread appelant, dans l'ordre,
-/// au fil des trames puis à la fin.
+/// Variant of [`synthesize_streaming_from_frames`] where the codec runs on a
+/// dedicated thread: the talker's next frame is computed while the current
+/// batch decodes (double buffering). Batches that arrive during a decode are
+/// merged into a single call; the codec is causal, so the PCM does not depend
+/// on the batching. `on_audio` is still called on the calling thread, in order,
+/// as frames arrive and then at the end.
 fn synthesize_streaming_overlapped<F, G, D>(
     generate_codes: G,
     mut on_audio: F,
@@ -473,10 +473,10 @@ where
             }
             Ok(())
         };
-        // Le worker s'arrête sur une erreur codec : la remonter plutôt que l'arrêt.
+        // The worker stops on a codec error: surface that error rather than the stop.
         let worker_gone = || match pcm_rx.try_recv() {
             Ok(Err(error)) => error,
-            _ => InferError::Metal("thread codec TTS arrêté".to_string()),
+            _ => InferError::Metal("TTS codec thread stopped".to_string()),
         };
         let outcome = (|| {
             let job_tx = job_tx;
@@ -496,7 +496,7 @@ where
                 threshold = next_lot_threshold(generated.len(), threshold, first_lot, fixed_lots);
                 Ok(())
             })?;
-            // Flush final : le suffixe non couvert par le dernier lot.
+            // Final flush: the suffix the last batch did not cover.
             if generated.codes.len() > sent {
                 job_tx
                     .send(generated.codes[sent..].to_vec())
@@ -508,10 +508,10 @@ where
             }
             Ok(generated)
         })();
-        // Canal de travaux fermé dans tous les cas : le thread codec se termine.
+        // The job channel is closed in every case, so the codec thread terminates.
         let stats = worker
             .join()
-            .map_err(|_| InferError::Metal("thread codec TTS en panique".to_string()))?;
+            .map_err(|_| InferError::Metal("TTS codec thread panicked".to_string()))?;
         let generated = outcome?;
         if profile {
             eprintln!(
@@ -543,8 +543,8 @@ struct CodecWorkerStats {
     first: Option<Duration>,
 }
 
-/// Décode les lots reçus dans l'ordre ; s'arrête au premier échec ou quand
-/// l'un des canaux est fermé.
+/// Decodes the received batches in order; stops at the first failure or when
+/// either channel is closed.
 fn codec_worker<D>(
     jobs: std::sync::mpsc::Receiver<Vec<Vec<i32>>>,
     results: std::sync::mpsc::Sender<Result<Vec<f32>>>,

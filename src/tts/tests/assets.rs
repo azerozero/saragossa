@@ -102,19 +102,19 @@ fn rejects_missing_talker_weights() -> Result<()> {
         &["decoder.model.layers.0.weight"],
     )?;
 
-    let err = TtsAssets::load_local(root).expect_err("invariant: poids talker absents");
+    let err = TtsAssets::load_local(root).expect_err("invariant: talker weights are absent");
     assert!(err.to_string().contains("talker.* weights"));
     Ok(())
 }
 
 #[test]
-#[ignore = "live: charge le contrat header-only d'un snapshot Qwen3-TTS VoiceDesign"]
+#[ignore = "live: loads the header-only contract of a Qwen3-TTS VoiceDesign snapshot"]
 fn live_loads_voicedesign_snapshot_contract() -> Result<()> {
     let Some(model_dir) = local_tts_snapshot(
         "SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS VoiceDesign absent du cache HF");
+        eprintln!("skip: Qwen3-TTS VoiceDesign snapshot absent from the HF cache");
         return Ok(());
     };
     let assets = TtsAssets::load_local(model_dir)?;
@@ -128,17 +128,17 @@ fn live_loads_voicedesign_snapshot_contract() -> Result<()> {
 #[test]
 fn custom_voice_resolves_speaker_and_orders_codec_prompt() {
     let mut cfg: TtsModelConfig = serde_json::from_str(&model_config_json("custom_voice", false))
-        .expect("invariant: fixture valide");
+        .expect("invariant: fixture is valid");
     cfg.talker_config
         .spk_id
         .extend([("serena".into(), 3066), ("vivian".into(), 3065)]);
     assert_eq!(
-        cfg.speaker_id(None).expect("invariant: Serena existe"),
+        cfg.speaker_id(None).expect("invariant: Serena exists"),
         Some(3066)
     );
     let speaker = cfg
         .speaker_id(Some("Vivian"))
-        .expect("invariant: Vivian existe");
+        .expect("invariant: Vivian exists");
     assert_eq!(
         cfg.talker_config.codec_prompt_ids(speaker),
         [3, 5, 42, 6, 3065, 0, 1]

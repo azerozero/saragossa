@@ -1,9 +1,9 @@
-//! Convolutions en tuiles contre le kernel gather, sur poids synthétiques.
+//! Tiled convolutions against the gather kernel, on synthetic weights.
 
 use super::*;
 use crate::metal_backend::{commit_and_wait, read_f32_buffer};
 
-/// Valeurs déterministes dans [-1, 1] (LCG), sans zéro exact.
+/// Deterministic values in [-1, 1] (LCG), with no exact zero.
 fn values(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)
@@ -45,7 +45,7 @@ fn input(gpu: &CodecGpu, time: usize, channels: usize, seed: u64) -> Result<GpuN
     })
 }
 
-/// Exécute `op` en gather puis en tuiles et renvoie les deux sorties.
+/// Runs `op` with the gather kernel then with tiles and returns both outputs.
 fn both(
     gpu: &mut CodecGpu,
     op: impl Fn(&CodecGpu, &ComputeCommandEncoderRef, &mut BufPool) -> Result<GpuNlc>,
@@ -65,20 +65,23 @@ fn both(
 }
 
 fn assert_same(case: &str, (gather, tiled): (Vec<f32>, Vec<f32>)) {
-    assert_eq!(gather.len(), tiled.len(), "{case}: longueurs");
-    assert!(gather.iter().any(|v| *v != 0.0), "{case}: sortie nulle");
+    assert_eq!(gather.len(), tiled.len(), "{case}: lengths");
+    assert!(gather.iter().any(|v| *v != 0.0), "{case}: zero output");
     let differ = gather
         .iter()
         .zip(&tiled)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    assert_eq!(differ, 0, "{case}: {differ} sorties diffèrent au bit");
+    assert_eq!(
+        differ, 0,
+        "{case}: {differ} outputs differ at the bit level"
+    );
 }
 
 #[test]
 fn tiled_convolutions_match_gather_bitwise() -> Result<()> {
     if Device::system_default().is_none() {
-        eprintln!("pas de device Metal : test ignoré");
+        eprintln!("no Metal device: test skipped");
         return Ok(());
     }
     let mut gpu = CodecGpu::without_weights(Vec::new())?;
@@ -98,7 +101,7 @@ fn tiled_convolutions_match_gather_bitwise() -> Result<()> {
         }
     }
 
-    // Causale dilatation 9 sur 40 lignes : pad 54, `src` négatif, tuiles TM = 1.
+    // Causal, dilation 9 over 40 rows: pad 54, negative `src`, TM = 1 tiles.
     assert!(gpu.tiled_small(&gpu.convs["d9"], 40, 1));
     let x = input(&gpu, 40, 32, 1)?;
     assert_same(
@@ -114,7 +117,7 @@ fn tiled_convolutions_match_gather_bitwise() -> Result<()> {
         both(&mut gpu, |g, e, p| g.conv(e, p, &x, "big", 1, false, None))?,
     );
 
-    // Streaming : 12 lignes de contexte, sorties à partir de out_start.
+    // Streaming: 12 context rows, outputs starting at out_start.
     let x = input(&gpu, 30, 32, 3)?;
     assert_same(
         "conv d3 out_start",
@@ -123,21 +126,21 @@ fn tiled_convolutions_match_gather_bitwise() -> Result<()> {
         })?,
     );
 
-    // conv k1 valide + raccord résiduel fusionné (gather : conv puis add).
+    // Valid k1 conv + fused residual connection (gather: conv then add).
     let x = input(&gpu, 50, 32, 4)?;
     let residual = input(&gpu, 50, 32, 5)?;
     assert_same(
-        "conv k1 résiduel",
+        "conv k1 residual",
         both(&mut gpu, |g, e, p| {
             g.conv(e, p, &x, "k1", 1, true, Some(&residual))
         })?,
     );
 
-    // Transposée k6 s3 : trois phases, contexte de 2 lignes, TM = 1 puis TM = 4.
+    // Transposed k6 s3: three phases, 2-row context, TM = 1 then TM = 4.
     let x = input(&gpu, 20, 32, 6)?;
     assert!(gpu.tiled_small(&gpu.transposes["t3"], 18, 3));
     assert_same(
-        "transposée phases TM=1",
+        "transposed phases TM=1",
         both(&mut gpu, |g, e, p| {
             g.transpose_with_start(e, p, &x, "t3", 3, 6, 18 * 3)
         })?,
@@ -145,14 +148,14 @@ fn tiled_convolutions_match_gather_bitwise() -> Result<()> {
     let x = input(&gpu, 900, 32, 7)?;
     assert!(!gpu.tiled_small(&gpu.transposes["t3"], 900, 3));
     assert_same(
-        "transposée phases TM=4",
+        "transposed phases TM=4",
         both(&mut gpu, |g, e, p| g.transpose(e, p, &x, "t3", 3))?,
     );
     Ok(())
 }
 
-/// Les constantes `TILE_*` décrivent la source Metal : `CT_BN`, `CT_BK`, les
-/// deux instanciations TM et les 128 threads de la disposition `tid`.
+/// The `TILE_*` constants describe the Metal source: `CT_BN`, `CT_BK`, the two
+/// TM instantiations and the 128 threads of the `tid` layout.
 #[test]
 fn tile_constants_match_metal_source() {
     assert!(CODEC_KERNELS.contains(&format!("#define CT_BN {TILE_N}u")));

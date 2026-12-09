@@ -1,16 +1,16 @@
-//! Oracles des chemins fusionnés du code predictor et du talker TTS.
+//! Oracles for the fused paths of the TTS code predictor and talker.
 //!
-//! Seuils fixés avant la première mesure, jamais élargis :
-//! - logits fusionnés contre pas à pas (projection CPU, mêmes codes imposés) :
-//!   `max_abs <= 1e-3`, la projection passant du CPU au GPU en amont de 5 couches ;
-//! - probabilités GPU contre `token_distribution_top_k_top_p` sur les mêmes
-//!   logits, comparées en vecteurs denses (hors support = 0) : `max_abs <= 1e-6`,
-//!   même ordre hors ex aequo. Avec `top_p = 1`, le CPU coupe le noyau dès que
-//!   le cumul arrondi atteint 1 ; la queue restante, sous l'ulp de 1, peut donc
-//!   différer d'un côté à l'autre : elle est comptée et reste sous ce seuil ;
-//! - tirages : le tirage CPU sur les logits GPU, au même état RNG, rend le même
-//!   code ; un écart n'est admis que si l'uniforme tombe à moins de 1e-5 d'une
-//!   frontière cumulée CPU (quasi-égalité), et il est compté.
+//! Thresholds fixed before the first measurement, never widened:
+//! - fused logits against step by step (CPU projection, same forced codes):
+//!   `max_abs <= 1e-3`, since the projection moves from CPU to GPU ahead of 5 layers;
+//! - GPU probabilities against `token_distribution_top_k_top_p` on the same
+//!   logits, compared as dense vectors (outside the support = 0): `max_abs <= 1e-6`,
+//!   same order except for ties. With `top_p = 1`, the CPU cuts the nucleus as soon as
+//!   the rounded cumulative sum reaches 1; the remaining tail, below the ulp of 1, can therefore
+//!   differ between the two sides: it is counted and stays under this threshold;
+//! - draws: the CPU draw on the GPU logits, at the same RNG state, returns the same
+//!   code; a gap is only allowed if the uniform falls within 1e-5 of a
+//!   CPU cumulative boundary (near tie), and it is counted.
 
 use super::*;
 use crate::decode_resident::TtsCodebookSample;
@@ -22,10 +22,10 @@ const LOGITS_MAX_ABS: f32 = 1e-3;
 const PROBS_MAX_ABS: f32 = 1e-6;
 const NEAR_TIE: f32 = 1e-5;
 
-/// Couches talker fusionnées contre le kill-switch : état final et logits
-/// identiques au bit sur 3 graines × 16 trames, avec deux caches indépendants.
+/// Fused talker layers against the kill-switch: final state and logits
+/// bit-identical over 3 seeds x 16 frames, with two independent caches.
 #[test]
-#[ignore = "inférence: snapshots TTS locaux et verrou GPU requis"]
+#[ignore = "inference: local TTS snapshots and the GPU lock are required"]
 fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
     use crate::runtime_flags::with_tts_talker_fused_kernels_override;
 
@@ -40,12 +40,12 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
         ),
     ] {
         let path = local_tts_snapshot(env, repo)
-            .ok_or_else(|| InferError::Config(format!("snapshot requis: {repo}")))?;
+            .ok_or_else(|| InferError::Config(format!("snapshot required: {repo}")))?;
         let model = TtsModel::load_local(path)?;
         let config = model
             .generation_config
             .as_ref()
-            .expect("invariant: snapshot avec sampling");
+            .expect("invariant: snapshot has sampling");
         let weights = model
             .code_predictor
             .resolve_tts_codebook_weights(
@@ -53,7 +53,7 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
                 &model.code_predictor_heads,
                 &model.code_predictor_embeddings,
             )?
-            .expect("invariant: trame fusionnée disponible");
+            .expect("invariant: fused frame is available");
         let prepared = model.prepare_inputs("Bonjour, comment allez-vous ?")?;
         let mut frames = 0;
         for seed in [0, 17, 42] {
@@ -73,18 +73,18 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
                 with_tts_talker_fused_kernels_override(true, || {
                     model.enable_talker_fused_layers(&mut fused_cache)
                 })?,
-                "couches talker fusionnées inactives sur {repo}"
+                "fused talker layers inactive on {repo}"
             );
             assert!(
                 !with_tts_talker_fused_kernels_override(false, || {
                     model.enable_talker_fused_layers(&mut general_cache)
                 })?,
-                "kill-switch talker inactif sur {repo}"
+                "talker kill-switch inactive on {repo}"
             );
             let mut cp = model
                 .code_predictor
                 .new_resident_decode_cache(17)?
-                .expect("invariant: code predictor résident");
+                .expect("invariant: code predictor is resident");
             let mut trailing = 0;
             for frame in 0..16 {
                 let tok = (seed as i32 + frame) % 2048;
@@ -100,13 +100,13 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
                         rng.state(),
                         false,
                     )?
-                    .expect("invariant: arène résidente");
+                    .expect("invariant: arena is resident");
                 for _ in 0..codes.len() {
                     rng.advance();
                 }
                 let mut frame_codes = vec![tok];
                 frame_codes.extend(codes.iter().map(|&code| code as i32));
-                // Les mêmes codes alimentent les deux historiques KV sur toute la séquence.
+                // The same codes feed both KV histories over the whole sequence.
                 let next = model.next_talker_input(&prepared, &mut trailing, &frame_codes)?;
                 let encoded_before = TTS_FUSED_LAYER_ENCODES.with(Cell::get);
                 let (fused_state, fused_logits) =
@@ -115,12 +115,12 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
                             .talker
                             .decode_state_logits_resident_from_embedding(&mut fused_cache, &next)
                     })?
-                    .expect("invariant: talker fusionné résident");
+                    .expect("invariant: fused talker is resident");
                 let encoded_fused = TTS_FUSED_LAYER_ENCODES.with(Cell::get) - encoded_before;
                 assert_eq!(
                     encoded_fused,
                     model.assets.model_config.talker_config.num_hidden_layers as usize,
-                    "toutes les couches du talker doivent passer par la voie fusionnée ({repo})"
+                    "every talker layer must go through the fused path ({repo})"
                 );
                 let (general_state, general_logits) =
                     with_tts_talker_fused_kernels_override(false, || {
@@ -128,17 +128,17 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
                             .talker
                             .decode_state_logits_resident_from_embedding(&mut general_cache, &next)
                     })?
-                    .expect("invariant: talker général résident");
+                    .expect("invariant: general talker is resident");
                 assert_eq!(
                     TTS_FUSED_LAYER_ENCODES.with(Cell::get) - encoded_before,
                     encoded_fused,
-                    "le chemin général ne doit encoder aucune couche fusionnée ({repo})"
+                    "the general path must encode no fused layer ({repo})"
                 );
                 for (name, fused, general) in [
-                    ("état", &fused_state, &general_state),
+                    ("state", &fused_state, &general_state),
                     ("logits", &fused_logits, &general_logits),
                 ] {
-                    assert!(!fused.data().is_empty(), "{name} vide sur {repo}");
+                    assert!(!fused.data().is_empty(), "{name} empty on {repo}");
                     assert_eq!(
                         fused.shape(),
                         general.shape(),
@@ -148,7 +148,7 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
                     for (index, (a, b)) in fused.data().iter().zip(general.data()).enumerate() {
                         assert!(
                             a.is_finite() && b.is_finite(),
-                            "{name} non fini {repo} seed={seed} frame={frame} index={index}"
+                            "{name} not finite {repo} seed={seed} frame={frame} index={index}"
                         );
                         assert_eq!(
                             a.to_bits(),
@@ -162,15 +162,13 @@ fn tts_talker_fused_kernels_match_general_layers() -> Result<()> {
             }
         }
         assert_eq!(frames, 48);
-        eprintln!(
-            "couches talker fusionnées {repo}: {frames} trames, état et logits identiques au bit"
-        );
+        eprintln!("fused talker layers {repo}: {frames} frames, state and logits bit-identical");
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "inférence: snapshots TTS locaux et verrou GPU requis"]
+#[ignore = "inference: local TTS snapshots and the GPU lock are required"]
 fn fused_codebooks_match_cpu_oracle() -> Result<()> {
     for (env, repo) in [
         (
@@ -183,12 +181,12 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
         ),
     ] {
         let path = local_tts_snapshot(env, repo)
-            .ok_or_else(|| InferError::Config(format!("snapshot requis: {repo}")))?;
+            .ok_or_else(|| InferError::Config(format!("snapshot required: {repo}")))?;
         let model = TtsModel::load_local(path)?;
         let config = model
             .generation_config
             .as_ref()
-            .expect("invariant: snapshot avec sampling");
+            .expect("invariant: snapshot has sampling");
         let weights = model
             .code_predictor
             .resolve_tts_codebook_weights(
@@ -196,7 +194,7 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
                 &model.code_predictor_heads,
                 &model.code_predictor_embeddings,
             )?
-            .expect("invariant: trame fusionnée disponible");
+            .expect("invariant: fused frame is available");
         let prepared = model.prepare_inputs("Bonjour, comment allez-vous ?")?;
         let cfg = &model.assets.model_config.talker_config;
         let eos = cfg.codec_eos_token_id;
@@ -210,7 +208,7 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
             let sub = config.subtalker_params(seed);
             assert!(
                 sub.top_k <= crate::decode_resident::TTS_SAMPLER_TRACE_K,
-                "top_k {} dépasse la trace GPU de {} rangs",
+                "top_k {} exceeds the GPU trace of {} ranks",
                 sub.top_k,
                 crate::decode_resident::TTS_SAMPLER_TRACE_K
             );
@@ -227,11 +225,11 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
             let mut fused_cp = model
                 .code_predictor
                 .new_resident_decode_cache(17)?
-                .expect("invariant: code predictor résident");
+                .expect("invariant: code predictor is resident");
             let mut step_cp = model
                 .code_predictor
                 .new_resident_decode_cache(17)?
-                .expect("invariant: code predictor résident");
+                .expect("invariant: code predictor is resident");
             let mut logits = model.talker.logits_from_final_state(&state)?;
             let mut history = Vec::new();
             let mut trailing = 0;
@@ -259,11 +257,11 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
                         rng.state(),
                         true,
                     )?
-                    .expect("invariant: arène résidente");
-                let trace = trace.expect("invariant: trace demandée");
+                    .expect("invariant: arena is resident");
+                let trace = trace.expect("invariant: trace was requested");
                 let vocab = weights.vocab();
 
-                // Pas à pas de référence, codes fusionnés imposés.
+                // Reference step by step, fused codes forced.
                 model
                     .code_predictor
                     .reset_resident_decode_cache(&mut step_cp)?;
@@ -271,14 +269,14 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
                 model
                     .code_predictor
                     .decode_step_resident_from_embedding(&mut step_cp, &seed_row)?
-                    .expect("invariant: amorce résidente");
+                    .expect("invariant: seed state is resident");
                 let mut input = model.code_predictor_projection.forward(&e0)?;
                 let mut frame_codes = vec![tok];
                 for (head_index, head) in model.code_predictor_heads.iter().enumerate() {
                     let reference = model
                         .code_predictor
                         .decode_logits_resident_from_embedding_head(&mut step_cp, &input, head)?
-                        .expect("invariant: logits résidents");
+                        .expect("invariant: logits are resident");
                     let fused = &trace.logits[head_index * vocab..(head_index + 1) * vocab];
                     for (&a, &b) in reference.data().iter().zip(fused) {
                         assert!(a.is_finite() && b.is_finite());
@@ -292,7 +290,7 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
                         sample.top_k,
                     )?;
                     let gpu = &trace.distributions[head_index];
-                    // Comparaison dense : un token hors d'un support compte pour 0.
+                    // Dense comparison: a token outside a support counts as 0.
                     let mut dense = vec![(0.0_f32, 0.0_f32); vocab];
                     for &(token, prob) in &cpu {
                         dense[token].0 = prob;
@@ -330,7 +328,7 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
                             .fold(f32::INFINITY, f32::min);
                         assert!(
                             gap < NEAR_TIE,
-                            "tirage {repo} seed={seed} frame={frame} tête={head_index}: CPU {cpu_code} GPU {gpu_code}, écart {gap:e}"
+                            "draw {repo} seed={seed} frame={frame} head={head_index}: CPU {cpu_code} GPU {gpu_code}, gap {gap:e}"
                         );
                         near_ties += 1;
                     }
@@ -344,26 +342,23 @@ fn fused_codebooks_match_cpu_oracle() -> Result<()> {
                 (state, logits) = model
                     .talker
                     .decode_state_logits_resident_from_embedding(&mut talker, &next)?
-                    .expect("invariant: talker résident");
+                    .expect("invariant: talker is resident");
                 history.push(tok);
             }
         }
         eprintln!(
-            "oracle fusionné {repo}: logits max_abs={max_logits:e}, probabilités max_abs={max_probs:e}, tirages={draws}, quasi-égalités={near_ties}, supports différents={support_diffs}"
+            "fused oracle {repo}: logits max_abs={max_logits:e}, probabilities max_abs={max_probs:e}, draws={draws}, near_ties={near_ties}, different supports={support_diffs}"
         );
-        assert!(
-            max_logits <= LOGITS_MAX_ABS,
-            "logits fusionnés: {max_logits:e}"
-        );
-        assert!(max_probs <= PROBS_MAX_ABS, "probabilités: {max_probs:e}");
+        assert!(max_logits <= LOGITS_MAX_ABS, "fused logits: {max_logits:e}");
+        assert!(max_probs <= PROBS_MAX_ABS, "probabilities: {max_probs:e}");
     }
     Ok(())
 }
 
-/// Couches TTS fusionnées (`SARAGOSSA_TTS_CP_FUSED_KERNELS`) contre le chemin
-/// général : mêmes logits au bit et mêmes codes sur 3 graines × 16 trames.
+/// Fused TTS layers (`SARAGOSSA_TTS_CP_FUSED_KERNELS`) against the general
+/// path: bit-identical logits and same codes over 3 seeds x 16 frames.
 #[test]
-#[ignore = "inférence: snapshots TTS locaux et verrou GPU requis"]
+#[ignore = "inference: local TTS snapshots and the GPU lock are required"]
 fn tts_cp_fused_kernels_match_general_layers() -> Result<()> {
     for (env, repo) in [
         (
@@ -376,12 +371,12 @@ fn tts_cp_fused_kernels_match_general_layers() -> Result<()> {
         ),
     ] {
         let path = local_tts_snapshot(env, repo)
-            .ok_or_else(|| InferError::Config(format!("snapshot requis: {repo}")))?;
+            .ok_or_else(|| InferError::Config(format!("snapshot required: {repo}")))?;
         let model = TtsModel::load_local(path)?;
         let config = model
             .generation_config
             .as_ref()
-            .expect("invariant: snapshot avec sampling");
+            .expect("invariant: snapshot has sampling");
         let resolve = || {
             model
                 .code_predictor
@@ -390,13 +385,13 @@ fn tts_cp_fused_kernels_match_general_layers() -> Result<()> {
                     &model.code_predictor_heads,
                     &model.code_predictor_embeddings,
                 )
-                .map(|weights| weights.expect("invariant: trame fusionnée disponible"))
+                .map(|weights| weights.expect("invariant: fused frame is available"))
         };
         let fused_weights = resolve()?;
         let mut general_weights = resolve()?;
         assert!(
             general_weights.take_fused_kernels(),
-            "couches fusionnées inactives sur {repo}"
+            "fused layers inactive on {repo}"
         );
         let prepared = model.prepare_inputs("Bonjour, comment allez-vous ?")?;
         let mut frames = 0_usize;
@@ -416,7 +411,7 @@ fn tts_cp_fused_kernels_match_general_layers() -> Result<()> {
                 model
                     .code_predictor
                     .new_resident_decode_cache(17)
-                    .map(|cache| cache.expect("invariant: code predictor résident"))
+                    .map(|cache| cache.expect("invariant: code predictor is resident"))
             });
             let [Ok(fused_cp), Ok(general_cp)] = &mut caches else {
                 return Err(InferError::Config("cache code predictor".into()));
@@ -437,7 +432,7 @@ fn tts_cp_fused_kernels_match_general_layers() -> Result<()> {
                             rng.state(),
                             true,
                         )
-                        .map(|out| out.expect("invariant: arène résidente"))
+                        .map(|out| out.expect("invariant: arena is resident"))
                 };
                 let (codes, fused_trace) = run(fused_cp, &fused_weights)?;
                 let (general_codes, general_trace) = run(general_cp, &general_weights)?;
@@ -463,11 +458,11 @@ fn tts_cp_fused_kernels_match_general_layers() -> Result<()> {
                 (state, _) = model
                     .talker
                     .decode_state_logits_resident_from_embedding(&mut talker, &next)?
-                    .expect("invariant: talker résident");
+                    .expect("invariant: talker is resident");
                 frames += 1;
             }
         }
-        eprintln!("couches TTS fusionnées {repo}: {frames} trames identiques au bit");
+        eprintln!("fused TTS layers {repo}: {frames} bit-identical frames");
     }
     Ok(())
 }

@@ -11,15 +11,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 impl TtsModel {
-    /// Charge les vrais payloads talker/codec Qwen3-TTS depuis un snapshot local.
+    /// Loads the real Qwen3-TTS talker/codec payloads from a local snapshot.
     ///
-    /// Le codec est validé en lisant tous ses payloads par offsets pour prouver
-    /// que le checkpoint complet est disponible ; le forward implémenté ici ne
-    /// consomme encore que le talker.
+    /// The codec is validated by reading all its payloads by offsets to prove
+    /// that the full checkpoint is available; the forward implemented here only
+    /// consumes the talker for now.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le snapshot est incomplet ou si un poids attendu est
+    /// Returns an error if the snapshot is incomplete or if an expected weight is
     /// absent/incompatible.
     pub fn load_local(model_dir: impl AsRef<Path>) -> Result<Self> {
         let assets = TtsAssets::load_local(model_dir)?;
@@ -32,9 +32,9 @@ impl TtsModel {
         let mut tensors = HashMap::new();
         let mut cp_tensors = HashMap::new();
         let q_group = usize::try_from(assets.model_config.quantization.group_size)
-            .map_err(|_| InferError::Config("group_size TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("group_size TTS is negative".to_string()))?;
         let q_bits = usize::try_from(assets.model_config.quantization.bits)
-            .map_err(|_| InferError::Config("bits TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("bits TTS is negative".to_string()))?;
 
         let text_embedding = talker_header.read_row_table("talker.model.text_embedding.weight")?;
         let codec_embedding =
@@ -63,8 +63,8 @@ impl TtsModel {
                 "talker.code_predictor.model.codec_embedding.{index}.weight"
             ))?);
         }
-        // La trame fusionnée stocke ces tables en bf16 : exact seulement si
-        // chaque valeur l'est déjà (16 bits de poids faible nuls).
+        // The fused frame stores these tables in bf16: exact only if
+        // every value already is (low 16 bits all zero).
         let code_predictor_embeddings_bf16_exact = code_predictor_embeddings
             .iter()
             .all(|table| table.data().iter().all(|v| v.to_bits() & 0xffff == 0));
@@ -75,10 +75,10 @@ impl TtsModel {
 
         tensors.insert(
             "embed_tokens.weight".to_string(),
-            // Le talker reçoit exclusivement des embeddings déjà projetés par
-            // `text_embed` : cette table n'est jamais consultée. L'arène générique
-            // l'upload néanmoins ; une seule ligne évite les deux copies du
-            // vocabulaire complet, comme pour le code predictor ci-dessous.
+            // The talker only receives embeddings already projected by
+            // `text_embed`: this table is never read. The generic arena
+            // uploads it anyway; a single row avoids the two copies of the
+            // full vocabulary, as for the code predictor below.
             DecoderTensor::Dense(
                 if crate::runtime_flags::tts_compact_talker_embedding_enabled() {
                     Tensor::zeros(vec![1, text_embedding.cols()?])?
@@ -149,8 +149,9 @@ impl TtsModel {
             }
         }
         let cp_cfg = &assets.model_config.talker_config.code_predictor_config;
-        let cp_hidden = usize::try_from(cp_cfg.hidden_size)
-            .map_err(|_| InferError::Config("hidden_size code_predictor négatif".to_string()))?;
+        let cp_hidden = usize::try_from(cp_cfg.hidden_size).map_err(|_| {
+            InferError::Config("hidden_size code_predictor is negative".to_string())
+        })?;
         cp_tensors.insert(
             "embed_tokens.weight".to_string(),
             DecoderTensor::Dense(Tensor::zeros(vec![1, cp_hidden])?),
@@ -231,24 +232,24 @@ impl TtsModel {
             rms_eps: assets.model_config.talker_config.rms_norm_eps,
             rope_theta: Some(assets.model_config.talker_config.rope_theta),
             num_hidden_layers: usize::try_from(assets.model_config.talker_config.num_hidden_layers)
-                .map_err(|_| InferError::Config("num_hidden_layers TTS négatif".to_string()))?,
+                .map_err(|_| InferError::Config("num_hidden_layers TTS is negative".to_string()))?,
             num_attention_heads: usize::try_from(
                 assets.model_config.talker_config.num_attention_heads,
             )
-            .map_err(|_| InferError::Config("num_attention_heads TTS négatif".to_string()))?,
+            .map_err(|_| InferError::Config("num_attention_heads TTS is negative".to_string()))?,
             num_key_value_heads: usize::try_from(
                 assets.model_config.talker_config.num_key_value_heads,
             )
-            .map_err(|_| InferError::Config("num_key_value_heads TTS négatif".to_string()))?,
+            .map_err(|_| InferError::Config("num_key_value_heads TTS is negative".to_string()))?,
             num_global_key_value_heads: None,
             head_dim: Some(
                 usize::try_from(assets.model_config.talker_config.head_dim)
-                    .map_err(|_| InferError::Config("head_dim TTS négatif".to_string()))?,
+                    .map_err(|_| InferError::Config("head_dim TTS is negative".to_string()))?,
             ),
             global_head_dim: None,
             rope_dims: Some(
                 usize::try_from(assets.model_config.talker_config.head_dim)
-                    .map_err(|_| InferError::Config("head_dim TTS négatif".to_string()))?,
+                    .map_err(|_| InferError::Config("head_dim TTS is negative".to_string()))?,
             ),
             rope_full_dims: None,
             rope_sliding_dims: None,
@@ -288,58 +289,57 @@ impl TtsModel {
             talker = talker.with_metal_runtime()?;
             super::memory::checkpoint("talker_gpu", &[]);
         }
-        let cp_config =
-            CausalDecoderConfig {
-                rms_eps: cp_cfg.rms_norm_eps,
-                rope_theta: Some(cp_cfg.rope_theta),
-                num_hidden_layers: usize::try_from(cp_cfg.num_hidden_layers).map_err(|_| {
-                    InferError::Config("num_hidden_layers code_predictor négatif".to_string())
-                })?,
-                num_attention_heads: usize::try_from(cp_cfg.num_attention_heads).map_err(|_| {
-                    InferError::Config("num_attention_heads code_predictor négatif".to_string())
-                })?,
-                num_key_value_heads: usize::try_from(cp_cfg.num_key_value_heads).map_err(|_| {
-                    InferError::Config("num_key_value_heads code_predictor négatif".to_string())
-                })?,
-                num_global_key_value_heads: None,
-                head_dim: Some(usize::try_from(cp_cfg.head_dim).map_err(|_| {
-                    InferError::Config("head_dim code_predictor négatif".to_string())
-                })?),
-                global_head_dim: None,
-                rope_dims: Some(usize::try_from(cp_cfg.head_dim).map_err(|_| {
-                    InferError::Config("head_dim code_predictor négatif".to_string())
-                })?),
-                rope_full_dims: None,
-                rope_sliding_dims: None,
-                attn_output_gate: false,
-                layer_types: Vec::new(),
-                full_attention_interval: None,
-                linear_num_value_heads: None,
-                linear_num_key_heads: None,
-                linear_key_head_dim: None,
-                linear_value_head_dim: None,
-                linear_conv_kernel_dim: None,
-                num_experts: None,
-                num_experts_per_tok: 1,
-                moe_intermediate_size: 0,
-                shared_expert_intermediate_size: 0,
-                embed_scale: None,
-                rope_local_base_freq: None,
-                rope_full_base_freq: None,
-                rope_position_scale: None,
-                sliding_window: None,
-                sliding_window_pattern: None,
-                attention_k_eq_v: false,
-                attention_value_norm: false,
-                parallel_moe: false,
-                final_logit_softcapping: None,
-                query_pre_attn_scalar: None,
-                activation: crate::Activation::Silu,
-                rope_style: crate::RopeStyle::Halves,
-                is_gemma4: false,
-                is_qwen: false,
-                ..CausalDecoderConfig::default()
-            };
+        let cp_config = CausalDecoderConfig {
+            rms_eps: cp_cfg.rms_norm_eps,
+            rope_theta: Some(cp_cfg.rope_theta),
+            num_hidden_layers: usize::try_from(cp_cfg.num_hidden_layers).map_err(|_| {
+                InferError::Config("num_hidden_layers code_predictor is negative".to_string())
+            })?,
+            num_attention_heads: usize::try_from(cp_cfg.num_attention_heads).map_err(|_| {
+                InferError::Config("num_attention_heads code_predictor is negative".to_string())
+            })?,
+            num_key_value_heads: usize::try_from(cp_cfg.num_key_value_heads).map_err(|_| {
+                InferError::Config("num_key_value_heads code_predictor is negative".to_string())
+            })?,
+            num_global_key_value_heads: None,
+            head_dim: Some(usize::try_from(cp_cfg.head_dim).map_err(|_| {
+                InferError::Config("head_dim code_predictor is negative".to_string())
+            })?),
+            global_head_dim: None,
+            rope_dims: Some(usize::try_from(cp_cfg.head_dim).map_err(|_| {
+                InferError::Config("head_dim code_predictor is negative".to_string())
+            })?),
+            rope_full_dims: None,
+            rope_sliding_dims: None,
+            attn_output_gate: false,
+            layer_types: Vec::new(),
+            full_attention_interval: None,
+            linear_num_value_heads: None,
+            linear_num_key_heads: None,
+            linear_key_head_dim: None,
+            linear_value_head_dim: None,
+            linear_conv_kernel_dim: None,
+            num_experts: None,
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 0,
+            shared_expert_intermediate_size: 0,
+            embed_scale: None,
+            rope_local_base_freq: None,
+            rope_full_base_freq: None,
+            rope_position_scale: None,
+            sliding_window: None,
+            sliding_window_pattern: None,
+            attention_k_eq_v: false,
+            attention_value_norm: false,
+            parallel_moe: false,
+            final_logit_softcapping: None,
+            query_pre_attn_scalar: None,
+            activation: crate::Activation::Silu,
+            rope_style: crate::RopeStyle::Halves,
+            is_gemma4: false,
+            is_qwen: false,
+            ..CausalDecoderConfig::default()
+        };
         let mut code_predictor = CausalDecoder::from_decoder_tensors(cp_tensors, cp_config)?;
         #[cfg(gpu_metal)]
         {
@@ -396,7 +396,7 @@ impl TtsModel {
         })
     }
 
-    /// Attache une garde mémoire aux décodeurs internes.
+    /// Attaches a memory guard to the internal decoders.
     #[must_use]
     pub fn with_memory_guard(mut self, guard: MemoryGuard) -> Self {
         self.talker = self.talker.with_memory_guard(guard.clone());
@@ -404,11 +404,11 @@ impl TtsModel {
         self
     }
 
-    /// Charge Qwen3-TTS Base avec une référence clone Base/ICL.
+    /// Loads Qwen3-TTS Base with a Base/ICL clone reference.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le snapshot ou la référence voix sont invalides.
+    /// Returns an error if the snapshot or the voice reference is invalid.
     pub fn load_clone_local(
         model_dir: impl AsRef<Path>,
         ref_wav: &[u8],
@@ -417,14 +417,14 @@ impl TtsModel {
         Self::load_clone_local_with_mode(model_dir, ref_wav, Some(ref_text), TtsCloneMode::Icl)
     }
 
-    /// Charge Qwen3-TTS Base avec une empreinte locuteur seule (`x_vector_only_mode`).
+    /// Loads Qwen3-TTS Base with a speaker embedding only (`x_vector_only_mode`).
     ///
-    /// Ce mode garde une voix stable à partir du WAV de référence, sans injecter
-    /// transcript + codes audio de référence dans chaque prompt.
+    /// This mode keeps a stable voice from the reference WAV, without injecting
+    /// the reference transcript + audio codes into every prompt.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le snapshot ou la référence voix sont invalides.
+    /// Returns an error if the snapshot or the voice reference is invalid.
     pub fn load_clone_xvec_local(model_dir: impl AsRef<Path>, ref_wav: &[u8]) -> Result<Self> {
         Self::load_clone_local_with_mode(model_dir, ref_wav, None, TtsCloneMode::XVectorOnly)
     }
@@ -438,7 +438,7 @@ impl TtsModel {
         let mut model = Self::load_local(model_dir)?;
         if model.assets.model_kind() != TtsModelKind::Base || !model.assets.clone_capable() {
             return Err(InferError::Config(format!(
-                "snapshot TTS clone attendu Base clone-capable, reçu {:?}",
+                "expected a clone-capable Base TTS snapshot, got {:?}",
                 model.assets.model_kind()
             )));
         }
@@ -485,15 +485,15 @@ impl TtsModel {
     }
 }
 
-/// Seule l'absence du fichier autorise le repli historique. Une erreur de
-/// lecture, un JSON mal formé ou des paramètres invalides restent des erreurs.
+/// Only a missing file allows the historical fallback. A read
+/// error, malformed JSON or invalid parameters remain errors.
 fn load_generation_config(path: &Path) -> Result<Option<super::config::TtsGenerationConfig>> {
     let config: super::config::TtsGenerationConfig = match super::read_json(path) {
         Ok(config) => config,
         Err(InferError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             static WARN_MISSING: std::sync::Once = std::sync::Once::new();
             WARN_MISSING.call_once(|| {
-                eprintln!("saragossa TTS: generation_config.json absent ; repli sur la génération gloutonne historique");
+                eprintln!("saragossa TTS: generation_config.json missing; falling back to the historical greedy generation");
             });
             return Ok(None);
         }
@@ -534,7 +534,7 @@ mod tests {
         std::fs::create_dir(&path)?;
         assert!(
             load_generation_config(&path).is_err(),
-            "un dossier n'est pas un fichier absent"
+            "a directory is not a missing file"
         );
         Ok(())
     }

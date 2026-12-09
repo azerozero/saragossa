@@ -7,33 +7,33 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct TtsAssets {
-    /// Répertoire racine du snapshot Qwen3-TTS local.
+    /// Root directory of the local Qwen3-TTS snapshot.
     pub model_dir: PathBuf,
-    /// Config racine du talker Qwen3-TTS.
+    /// Root config of the Qwen3-TTS talker.
     pub model_config: TtsModelConfig,
-    /// Config du speech tokenizer.
+    /// Speech tokenizer config.
     pub codec_config: TtsCodecConfig,
     /// Vocabulaire BPE Qwen3-TTS (`vocab.json`).
     pub vocab_path: PathBuf,
     /// Merges BPE Qwen3-TTS (`merges.txt`).
     pub merges_path: PathBuf,
-    /// Poids racine (`model.safetensors`) : talker + éventuellement speaker encoder.
+    /// Root weights (`model.safetensors`): talker + possibly speaker encoder.
     pub talker_weights: PathBuf,
-    /// Poids du speech tokenizer (`speech_tokenizer/model.safetensors`).
+    /// Speech tokenizer weights (`speech_tokenizer/model.safetensors`).
     pub codec_weights: PathBuf,
-    /// Catalogue des clés du safetensors racine.
+    /// Key catalog of the root safetensors.
     pub talker_catalog: TtsTalkerCatalog,
-    /// Catalogue des clés du speech tokenizer.
+    /// Key catalog of the speech tokenizer.
     pub codec_catalog: TtsCodecCatalog,
 }
 
 impl TtsAssets {
-    /// Charge le contrat d'un snapshot Qwen3-TTS local sans charger les poids.
+    /// Loads the contract of a local Qwen3-TTS snapshot without loading the weights.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un artefact obligatoire manque, si une config JSON
-    /// est invalide, ou si les safetensors ne ressemblent pas à un checkpoint TTS.
+    /// Returns an error if a required artifact is missing, if a JSON config
+    /// is invalid, or if the safetensors do not look like a TTS checkpoint.
     pub fn load_local(model_dir: impl AsRef<Path>) -> Result<Self> {
         let model_dir = model_dir.as_ref();
         if !model_dir.is_dir() {

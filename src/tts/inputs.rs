@@ -1,7 +1,7 @@
 use super::{add_into, gather_rows_i32, push_rows, PreparedVoiceDesign, TtsCloneContext, TtsModel};
 use crate::{InferError, Result, Tensor};
 
-/// Voix et graine d'une requête, rattachées à l'adresse du modèle visé.
+/// Voice and seed of a request, tied to the address of the target model.
 #[derive(Clone, Copy)]
 struct RequestVoice {
     model: usize,
@@ -10,11 +10,11 @@ struct RequestVoice {
 }
 
 thread_local! {
-    // Portée de [`TtsModel::with_request_voice`] ; `None` : champs du modèle.
+    // Scope of [`TtsModel::with_request_voice`]; `None`: model fields.
     static REQUEST_VOICE: std::cell::Cell<Option<RequestVoice>> = const { std::cell::Cell::new(None) };
 }
 
-/// Restaure la portée précédente, y compris si la synthèse panique.
+/// Restores the previous scope, including when synthesis panics.
 struct RestoreVoice(Option<RequestVoice>);
 
 impl Drop for RestoreVoice {
@@ -24,29 +24,29 @@ impl Drop for RestoreVoice {
 }
 
 impl TtsModel {
-    /// Fournit une instruction VoiceDesign ou CustomVoice explicite ; sans effet sur le clonage ICL.
+    /// Provides an explicit VoiceDesign or CustomVoice instruction; no effect on ICL cloning.
     #[must_use]
     pub fn with_voice_design_instruction(mut self, instruction: impl Into<String>) -> Self {
         self.voice_design_instruction = instruction.into();
         self
     }
 
-    /// Sélectionne un locuteur CustomVoice ; `None` rétablit Serena.
+    /// Selects a CustomVoice speaker; `None` restores Serena.
     pub fn set_voice(&mut self, voice: Option<&str>) -> Result<()> {
         self.speaker_id = self.assets.model_config.speaker_id(voice)?;
         Ok(())
     }
 
-    /// Exécute `run` avec la voix et la graine d'une requête sur un modèle
-    /// partagé (`&self`) : pendant `run`, les synthèses de **ce** modèle sur ce
-    /// thread lisent `voice` et `seed` au lieu des champs posés par
-    /// [`Self::set_voice`] et [`Self::set_seed`] ; les autres modèles gardent
-    /// les leurs. La portée précédente est restaurée au retour.
+    /// Runs `run` with the voice and seed of a request on a model
+    /// shared (`&self`): during `run`, syntheses of **this** model on this
+    /// thread read `voice` and `seed` instead of the fields set by
+    /// [`Self::set_voice`] and [`Self::set_seed`]; other models keep
+    /// theirs. The previous scope is restored on return.
     ///
     /// # Errors
     ///
-    /// Renvoie l'erreur de [`Self::set_voice`] pour une voix inconnue, sans
-    /// exécuter `run`.
+    /// Returns the [`Self::set_voice`] error for an unknown voice, without
+    /// running `run`.
     pub fn with_request_voice<R>(
         &self,
         voice: Option<&str>,
@@ -176,7 +176,7 @@ impl TtsModel {
         let prefix_len = codec_prefix.shape()[0];
         if prefix_len < 2 {
             return Err(InferError::Config(
-                "préfixe codec clone trop court".to_string(),
+                "clone codec prefix too short".to_string(),
             ));
         }
         let mut rows = Vec::new();
@@ -201,10 +201,10 @@ impl TtsModel {
 
     pub(super) fn ref_codec_embed_sum(&self, ref_codes: &[Vec<i32>]) -> Result<Tensor> {
         let n_groups = usize::try_from(self.assets.model_config.talker_config.num_code_groups)
-            .map_err(|_| InferError::Config("num_code_groups TTS négatif".to_string()))?;
+            .map_err(|_| InferError::Config("num_code_groups TTS is negative".to_string()))?;
         if ref_codes.iter().any(|frame| frame.len() < n_groups) {
             return Err(InferError::Dimension(
-                "ref_codes clone sans tous les codebooks".to_string(),
+                "clone ref_codes missing some codebooks".to_string(),
             ));
         }
         let cb0 = ref_codes.iter().map(|frame| frame[0]).collect::<Vec<_>>();
@@ -225,7 +225,7 @@ impl TtsModel {
         let ids = self.encode_ids(&chat)?;
         if ids.len() < 9 {
             return Err(InferError::Config(format!(
-                "prompt TTS trop court après tokenisation: {} tokens",
+                "TTS prompt too short after tokenization: {} tokens",
                 ids.len()
             )));
         }
@@ -245,9 +245,7 @@ impl TtsModel {
         let codec_len = codec_embed.shape()[0];
         let hidden = self.hidden_dim()?;
         if codec_len < 2 {
-            return Err(InferError::Config(
-                "préfixe codec TTS trop court".to_string(),
-            ));
+            return Err(InferError::Config("TTS codec prefix too short".to_string()));
         }
 
         let mut rows = Vec::new();
@@ -278,7 +276,7 @@ impl TtsModel {
         let trailing_end = ids
             .len()
             .checked_sub(5)
-            .ok_or_else(|| InferError::Config("prompt TTS trop court pour trailing".to_string()))?;
+            .ok_or_else(|| InferError::Config("TTS prompt too short for trailing".to_string()))?;
         let mut trailing_rows = Vec::new();
         if trailing_start < trailing_end {
             push_rows(
@@ -338,6 +336,6 @@ impl TtsModel {
 
     pub(super) fn hidden_dim(&self) -> Result<usize> {
         usize::try_from(self.assets.model_config.talker_config.hidden_size)
-            .map_err(|_| InferError::Config("hidden_size TTS négatif".to_string()))
+            .map_err(|_| InferError::Config("hidden_size TTS is negative".to_string()))
     }
 }
