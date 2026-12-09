@@ -1,16 +1,16 @@
-"""Prompts neufs du bench concurrents et empreintes attendues des ids.
+"""Fresh prompts for the competitor bench and the expected id fingerprints.
 
-Lancer avec le venv MLX (tokenizers, jinja2, transformers y sont déjà) :
+Run with the MLX venv (tokenizers, jinja2, transformers are already in it):
 
   models/mlxenv/bin/python -I bench/competitors/prompts.py build OUT_DIR
   models/mlxenv/bin/python -I bench/competitors/prompts.py expect OUT_DIR PLAN.json
 
-`build` découpe les sources publiques figées (rust-src de la toolchain
-épinglée, wikitext-2 raw train) au nombre exact de tokens visé, template et
-nonce compris, et écrit `OUT_DIR/prompts.json` (textes, sha, longueurs).
-`expect` calcule, pour chaque couple (prompt, nonce) du plan, l'empreinte des
-ids par deux chemins indépendants : `tokenizers` + rendu jinja2 du template
-du checkpoint, et `transformers.apply_chat_template` (le chemin de mlx-lm).
+`build` cuts the frozen public sources (rust-src of the pinned toolchain,
+wikitext-2 raw train) to the exact target number of tokens, template and
+nonce included, and writes `OUT_DIR/prompts.json` (texts, sha, lengths).
+`expect` computes, for each (prompt, nonce) pair of the plan, the id
+fingerprint through two independent paths: `tokenizers` + jinja2 rendering of
+the checkpoint template, and `transformers.apply_chat_template` (the mlx-lm path).
 """
 
 import hashlib
@@ -26,15 +26,15 @@ from config import path  # noqa: E402
 CHECKPOINT = path("MLX_CKPT")
 NVFP4 = path("NVFP4_CKPT")
 RUST_SRC = path("RUST_SRC")
-# wiki.train.raw extrait de wikitext-2-raw-v1.zip (source unique :
+# wiki.train.raw extracted from wikitext-2-raw-v1.zip (single source:
 # https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip).
 WIKITEXT = path("WIKITEXT_TRAIN")
-# sha256 publiés des sources : toute dérive arrête la construction.
+# Published sha256 of the sources: any drift stops the build.
 WIKITEXT_ZIP_SHA256 = "ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11"
 WIKITEXT_TRAIN_SHA256 = "6707892fa3788b5ab9ed78ab5ff37d9fe825f6011a2ad4fcd6a6d467f0e7da57"
 
-# Nonce : 16 chiffres, un token par chiffre (pré-tokeniseur \p{N}), donc une
-# longueur de prompt indépendante de sa valeur.
+# Nonce: 16 digits, one token per digit (\p{N} pre-tokenizer), so the prompt
+# length does not depend on its value.
 NONCE_PLACEHOLDER = "0" * 16
 NONCE_LINE = "Request id: {nonce}\n\n"
 
@@ -95,13 +95,13 @@ CHAT = {
                "chronometers and satellites, explaining the mathematics with worked examples.",
     "tune-chat-1": "Explain in depth how a garbage collector based on generational "
                    "copying works, with diagrams described in text and pseudo-code.",
-    # Sondes EOS de la validation : arrêt naturel attendu bien avant 400 tokens.
+    # EOS probes for validation: natural stop expected well before 400 tokens.
     "eos-short-1": "What is the capital of France? Answer with one word only.",
     "eos-short-2": "List the three primary colors of paint, separated by commas, and nothing else.",
 }
 
-# (id, split, target_tokens, source). Sources de code : chemin relatif à
-# RUST_SRC. Sources de prose : rang parmi les articles admissibles.
+# (id, split, target_tokens, source). Code sources: path relative to
+# RUST_SRC. Prose sources: rank among the admissible articles.
 DOCS = [
     ("code4k-1", "eval", 4096, ("rust", "alloc/src/collections/binary_heap/mod.rs")),
     ("code4k-2", "eval", 4096, ("rust", "core/src/str/pattern.rs")),
@@ -135,13 +135,13 @@ def sha256_bytes(data):
 
 
 def is_4k(prompt_id):
-    """Documents 4k d'évaluation, seuls concernés par les répétitions TTFT."""
+    """4k evaluation documents, the only ones covered by TTFT repetitions."""
     return any(p == prompt_id and split == "eval" and target == 4096
                for p, split, target, _ in DOCS)
 
 
 def fnv1a64(ids):
-    """Même empreinte que `prompt_fnv1a64` du journal saragossa serve."""
+    """Same fingerprint as `prompt_fnv1a64` in the saragossa serve log."""
     value = 0xCBF29CE484222325
     for token in ids:
         for byte in int(token).to_bytes(4, "little"):
@@ -154,12 +154,12 @@ def ids_sha256(ids):
 
 
 def has_combining_mark(text):
-    """Les deux tokenizers du checkpoint divergent sur \\p{M} : on les exclut."""
+    """The checkpoint's two tokenizers diverge on \\p{M}: such texts are excluded."""
     return any(unicodedata.category(char).startswith("M") for char in text)
 
 
 class Renderer:
-    """Template jinja du checkpoint + `tokenizers`, sans transformers."""
+    """Checkpoint jinja template + `tokenizers`, without transformers."""
 
     def __init__(self, checkpoint):
         import jinja2
@@ -193,8 +193,8 @@ class Renderer:
 
 
 def detokenize_wikitext(text):
-    """Espacement de prose ordinaire : pas d'espace avant la ponctuation fermante
-    ni après l'ouvrante, pas d'espace autour des sauts de ligne."""
+    """Ordinary prose spacing: no space before closing punctuation nor after
+    opening punctuation, no space around line breaks."""
     text = re.sub(r" ([,.;:!?)\]]|'s\b|'t\b|n't\b|'re\b|'ve\b|'m\b|'ll\b|'d\b)", r"\1", text)
     text = re.sub(r"([(\[]) ", r"\1", text)
     text = re.sub(r"[ \t]+\n", "\n", text)
@@ -204,17 +204,17 @@ def detokenize_wikitext(text):
 def wiki_articles():
     data = WIKITEXT.read_bytes()
     if sha256_bytes(data) != WIKITEXT_TRAIN_SHA256:
-        raise SystemExit(f"{WIKITEXT}: sha256 inattendu")
+        raise SystemExit(f"{WIKITEXT}: unexpected sha256")
     text = data.decode("utf-8")
-    # Titre d'article : « = Titre = » seul sur sa ligne (pas « = = Section = = »).
+    # Article title: "= Title =" alone on its line (not "= = Section = =").
     parts = re.split(r"\n (= [^=\n][^\n]*? =) \n", text)
     articles = []
     for index in range(1, len(parts) - 1, 2):
         title = parts[index].strip("= ").strip()
         body = parts[index + 1]
-        # Détokenisation wikitext des nombres, puis de l'espacement : le tokenizer de
-        # llmd découpait autrement le wikitext brut (prompt_tokens +7 à +102),
-        # pas la prose ordinaire (décision post-validation, protocole §15).
+        # Wikitext detokenization of numbers, then of spacing: the llmd tokenizer
+        # split raw wikitext differently (prompt_tokens +7 to +102), unlike
+        # ordinary prose (post-validation decision, protocol §15).
         body = body.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
         body = detokenize_wikitext(body)
         articles.append((title, f"{title}\n{body.strip()}\n"))
@@ -237,7 +237,7 @@ def rust_file(rel):
 
 
 def rust_concat(root, exclude, renderer, min_tokens):
-    """Fichiers .rs triés de `root`, tests exclus, jusqu'à `min_tokens`."""
+    """Sorted .rs files under `root`, tests excluded, up to `min_tokens`."""
     pieces, files, total = [], [], 0
     for path in sorted((RUST_SRC / root).rglob("*.rs")):
         rel = str(path.relative_to(RUST_SRC))
@@ -256,10 +256,10 @@ def rust_concat(root, exclude, renderer, min_tokens):
 
 
 def fit(renderer, doc, instruction, target):
-    """Plus long préfixe de `doc` (en tokens) tel que le prompt complet tienne en `target`.
+    """Longest prefix of `doc` (in tokens) such that the full prompt fits in `target`.
 
-    La longueur rendue est **au plus** la cible (publiée telle quelle) : la
-    frontière de tokenisation peut empêcher de l'atteindre exactement.
+    The rendered length is **at most** the target (published as is): the
+    tokenization boundary may prevent reaching it exactly.
     """
     doc_ids = renderer.encode(doc)
 
@@ -302,7 +302,7 @@ def build(out_dir):
             title, doc = wiki4k[source[1]]
             meta = {"origin": "wikitext-2-raw-v1 train", "articles": [title]}
         else:
-            # Articles admissibles consécutifs, à partir du rang donné.
+            # Consecutive admissible articles, starting at the given rank.
             chosen, total = [], 0
             for title, body in wiki4k[source[1]:]:
                 chosen.append((title, body))
@@ -318,19 +318,19 @@ def build(out_dir):
         if source[0] == "rustcat":
             instruction = LONG_CODE_INSTRUCTION
         if source[0] == "rust" and len(renderer.encode(doc)) < target:
-            raise SystemExit(f"{prompt_id}: source trop courte pour {target} tokens")
+            raise SystemExit(f"{prompt_id}: source too short for {target} tokens")
         content, actual = fit(renderer, doc, instruction, target)
         prompts.append({
             "id": prompt_id, "kind": kind, "split": split, "target_tokens": target,
             "content": content, "source": meta,
         })
     for prompt in prompts:
-        # Le rendu jinja du checkpoint doit égaler le ChatML natif de saragossa
-        # (`render_qwen_chatml`, thinking désactivé) octet pour octet.
+        # The checkpoint's jinja rendering must equal saragossa's native ChatML
+        # (`render_qwen_chatml`, thinking disabled) byte for byte.
         chatml = (f"<|im_start|>user\n{prompt['content']}<|im_end|>\n"
                   "<|im_start|>assistant\n<think>\n\n</think>\n\n")
         if renderer.render(prompt["content"]) != chatml:
-            raise SystemExit(f"{prompt['id']}: rendu jinja différent du ChatML saragossa")
+            raise SystemExit(f"{prompt['id']}: jinja rendering differs from saragossa ChatML")
         ids = renderer.ids(prompt["content"])
         prompt["prompt_tokens"] = len(ids)
         prompt["content_sha256"] = sha256_bytes(prompt["content"].encode("utf-8"))
@@ -352,12 +352,12 @@ def build(out_dir):
 def with_nonce(content, nonce):
     placeholder = NONCE_LINE.format(nonce=NONCE_PLACEHOLDER)
     if not content.startswith(placeholder) or len(nonce) != 16 or not nonce.isdigit():
-        raise ValueError("nonce invalide ou contenu sans ligne de nonce")
+        raise ValueError("invalid nonce or content without a nonce line")
     return NONCE_LINE.format(nonce=nonce) + content[len(placeholder):]
 
 
 def expect(out_dir, plan_path):
-    """Empreintes attendues de chaque couple (prompt, nonce) du plan."""
+    """Expected fingerprints of each (prompt, nonce) pair of the plan."""
     from transformers import AutoTokenizer
 
     out = pathlib.Path(out_dir)
@@ -366,7 +366,7 @@ def expect(out_dir, plan_path):
     renderer = Renderer(CHECKPOINT)
     llmd_renderer = Renderer(NVFP4)
     hf = AutoTokenizer.from_pretrained(str(CHECKPOINT))
-    # Les plans successifs d'un même run complètent le même fichier.
+    # Successive plans of the same run complete the same file.
     path = out / "expected.json"
     expected = json.loads(path.read_text()) if path.exists() else {}
     pairs = sorted({(r["prompt"], r["nonce"]) for r in plan["requests"]})
@@ -387,19 +387,19 @@ def expect(out_dir, plan_path):
             "content_sha256": sha256_bytes(content.encode("utf-8")),
         }
         if len(ids) != prompts[prompt_id]["prompt_tokens"]:
-            raise SystemExit(f"{prompt_id}: la longueur dépend du nonce")
+            raise SystemExit(f"{prompt_id}: length depends on the nonce")
     (out / "expected.json").write_text(json.dumps(expected, indent=1))
     disagree = sorted(key for key, e in expected.items()
                       if not e["fnv1a64"] == e["transformers_fnv1a64"] == e["llmd_offline_fnv1a64"])
-    print(f"{len(expected)} couples, {len(expected) - len(disagree)} identiques par les trois chemins")
-    # Bloquant : un désaccord entre tokenizers interdit la campagne sur ces prompts.
+    print(f"{len(expected)} pairs, {len(expected) - len(disagree)} identical across the three paths")
+    # Blocking: a disagreement between tokenizers forbids the campaign on these prompts.
     if disagree:
-        raise SystemExit(f"ids différents selon le tokenizer : {disagree[:5]}")
+        raise SystemExit(f"ids differ across tokenizers: {disagree[:5]}")
 
 
 def _self_check():
-    # Les rangs wiki sont ceux de la même liste admissible. Réserver toute la
-    # suite de wikicat évite un chevauchement quelle que soit sa longueur.
+    # Wiki ranks come from the same admissible list. Reserving the whole run
+    # of wikicat avoids an overlap whatever its length.
     wiki = [source[1] for _, _, _, source in DOCS if source[0] == "wiki"]
     starts = [source[1] for _, _, _, source in DOCS if source[0] == "wikicat"]
     assert len(wiki) == len(set(wiki)) and all(rank < min(starts) for rank in wiki)
@@ -411,7 +411,7 @@ def _self_check():
             assert all(not source[1].startswith(root + "/") for root in roots)
     assert all(is_4k(f"{kind}4k-{i}") for kind in ("code", "prose") for i in range(1, 10))
     assert not is_4k("tune-code4k-1") and not is_4k("code32k-1")
-    # Vecteur partagé avec le test Rust `prompt_fingerprint_matches_reference_fnv1a`.
+    # Vector shared with the Rust test `prompt_fingerprint_matches_reference_fnv1a`.
     assert fnv1a64([]) == "cbf29ce484222325"
     assert fnv1a64([248045, 872, 198]) == "a5c9734054dc81d8"
     assert with_nonce(NONCE_LINE.format(nonce=NONCE_PLACEHOLDER) + "x", "1" * 16).startswith(
@@ -428,6 +428,6 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 4 and sys.argv[1] == "expect":
         expect(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 1:
-        print("prompts: auto-test ok")
+        print("prompts: self-test ok")
     else:
         raise SystemExit(__doc__)

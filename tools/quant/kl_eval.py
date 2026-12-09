@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Divergence KL et accord top-1 d'un modèle quantifié contre sa référence bf16.
+"""KL divergence and top-1 agreement of a quantized model against its bf16 reference.
 
-Mesure, en teacher forcing, à quel point la distribution de sortie du modèle
-quantifié s'écarte de celle du modèle bf16 :
+Measures, with teacher forcing, how far the output distribution of the
+quantized model drifts from that of the bf16 model:
 
-    KL(bf16 ‖ quant) moyennée sur les positions de chaque prompt
-    accord top-1 : fraction des positions où l'argmax coïncide
+    KL(bf16 ‖ quant) averaged over the positions of each prompt
+    top-1 agreement: fraction of positions where the argmax matches
 
-Le teacher forcing (un seul forward sur le prompt, pas de génération) rend la
-mesure déterministe et indépendante de la stratégie d'échantillonnage.
+Teacher forcing (a single forward on the prompt, no generation) makes the
+measurement deterministic and independent of the sampling strategy.
 
-Les deux modèles sont chargés l'un après l'autre, jamais simultanément : un
-bf16 de 27B pèse déjà ~52 Go, les tenir ensemble saturerait la mémoire unifiée.
+The two models are loaded one after the other, never at the same time: a 27B
+bf16 already weighs ~52 GB, and holding both would saturate unified memory.
 
-Exemple
+Example
 -------
-    python kl_eval.py --reference MODELE-bf16 --candidate MODELE-quantifie
+    python kl_eval.py --reference MODEL-bf16 --candidate MODEL-quantized
 
-Repères d'interprétation : KL < 0,05 excellent, < 0,15 bon, > 0,3 dégradation
-notable ; un accord top-1 > 0,95 vaut quasi-sans-perte.
+Interpretation guide: KL < 0.05 excellent, < 0.15 good, > 0.3 noticeable
+degradation; a top-1 agreement > 0.95 is close to lossless.
 """
 
 from __future__ import annotations
@@ -30,9 +30,9 @@ from pathlib import Path
 import mlx.core as mx
 from mlx_lm import load
 
-# Prompts courts couvrant prose, code et raisonnement numérique. Le jeu est figé
-# dans le fichier pour que deux exécutions restent comparables : changer les
-# prompts change les valeurs de KL, pas seulement leur bruit.
+# Short prompts covering prose, code and numerical reasoning. The set is frozen
+# in the file so that two runs remain comparable: changing the
+# prompts changes the KL values, not just their noise.
 DEFAULT_PROMPTS = [
     "Explique en détail pourquoi le ciel est bleu et comment fonctionne la diffusion de Rayleigh.",
     "Résume les causes principales de la Révolution française de 1789.",
@@ -43,10 +43,10 @@ DEFAULT_PROMPTS = [
 
 
 def logits_for(model_path: Path, prompts: list[str]):
-    """Forward teacher-forcé sur chaque prompt, puis libère le modèle.
+    """Teacher-forced forward on each prompt, then frees the model.
 
-    Le `del` explicite est nécessaire : sans lui, le second chargement
-    s'ajoute au premier en mémoire unifiée au lieu de le remplacer.
+    The explicit `del` is necessary: without it, the second load
+    adds to the first in unified memory instead of replacing it.
     """
     model, tokenizer = load(str(model_path))
     outputs = []
@@ -61,7 +61,7 @@ def logits_for(model_path: Path, prompts: list[str]):
 
 
 def kl_and_agreement(reference_logits, candidate_logits) -> tuple[float, float]:
-    """KL(référence ‖ candidat) moyenne et accord top-1 sur les positions."""
+    """Mean KL(reference ‖ candidate) and top-1 agreement over the positions."""
     reference = mx.softmax(reference_logits.astype(mx.float32), axis=-1)
     log_reference = mx.log(reference + 1e-9)
     log_candidate = mx.log(
@@ -76,19 +76,19 @@ def kl_and_agreement(reference_logits, candidate_logits) -> tuple[float, float]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="KL et accord top-1 d'un modèle quantifié contre sa référence bf16.",
+        description="KL and top-1 agreement of a quantized model against its bf16 reference.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--reference", required=True, type=Path, help="modèle de référence (bf16)"
+        "--reference", required=True, type=Path, help="reference model (bf16)"
     )
     parser.add_argument(
-        "--candidate", required=True, type=Path, help="modèle quantifié à évaluer"
+        "--candidate", required=True, type=Path, help="quantized model to evaluate"
     )
     parser.add_argument(
         "--prompts",
         type=Path,
-        help="fichier texte optionnel, un prompt par ligne, en remplacement du jeu par défaut",
+        help="optional text file, one prompt per line, replacing the default set",
     )
     return parser.parse_args(argv)
 
@@ -97,24 +97,24 @@ def load_prompts(path: Path | None) -> list[str]:
     if path is None:
         return DEFAULT_PROMPTS
     if not path.is_file():
-        raise SystemExit(f"fichier de prompts introuvable: {path}")
+        raise SystemExit(f"prompt file not found: {path}")
     prompts = [line for line in path.read_text().splitlines() if line.strip()]
     if not prompts:
-        raise SystemExit(f"aucun prompt exploitable dans {path}")
+        raise SystemExit(f"no usable prompt in {path}")
     return prompts
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    for label, path in (("référence", args.reference), ("candidat", args.candidate)):
+    for label, path in (("reference", args.reference), ("candidate", args.candidate)):
         if not path.is_dir():
-            raise SystemExit(f"modèle {label} introuvable: {path}")
+            raise SystemExit(f"{label} model not found: {path}")
 
     prompts = load_prompts(args.prompts)
 
-    print(f"[1/2] forward référence {args.reference}...", flush=True)
+    print(f"[1/2] reference forward {args.reference}...", flush=True)
     reference_logits = logits_for(args.reference, prompts)
-    print(f"[2/2] forward candidat {args.candidate}...", flush=True)
+    print(f"[2/2] candidate forward {args.candidate}...", flush=True)
     candidate_logits = logits_for(args.candidate, prompts)
 
     divergences, agreements = [], []
@@ -125,16 +125,16 @@ def main(argv: list[str] | None = None) -> int:
         divergences.append(divergence)
         agreements.append(agreement)
         print(
-            f"prompt {index}: KL={divergence:.4f}  accord_top1={agreement:.3f}",
+            f"prompt {index}: KL={divergence:.4f}  top1_agreement={agreement:.3f}",
             flush=True,
         )
 
     mean_divergence = sum(divergences) / len(divergences)
     mean_agreement = sum(agreements) / len(agreements)
-    print(f"\nmoyenne: KL={mean_divergence:.4f}  accord_top1={mean_agreement:.3f}")
+    print(f"\nmean: KL={mean_divergence:.4f}  top1_agreement={mean_agreement:.3f}")
     print(
-        "repères: KL < 0,05 excellent, < 0,15 bon, > 0,3 dégradé ; "
-        "accord_top1 > 0,95 quasi-sans-perte"
+        "guide: KL < 0.05 excellent, < 0.15 good, > 0.3 degraded; "
+        "top1_agreement > 0.95 close to lossless"
     )
     return 0
 

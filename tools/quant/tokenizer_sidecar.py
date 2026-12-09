@@ -1,10 +1,10 @@
-"""Recopie de `tokenizer.json` à l'identique depuis le modèle source.
+"""Copy `tokenizer.json` unchanged from the source model.
 
-transformers 5.x (avant 5.18) charge les Qwen3.5 via `Qwen2Tokenizer`, qui
-impose sa regex `\\p{L}+` ; un `save_pretrained` réécrit alors le fichier avec
-cette regex et casse les écritures à marques combinantes (dévanagari, arabe
-vocalisé, thaï). Un outil de quantification ne doit donc jamais laisser
-transformers produire le `tokenizer.json` de sortie. Stdlib seule.
+transformers 5.x (before 5.18) loads Qwen3.5 through `Qwen2Tokenizer`, which
+forces its `\\p{L}+` regex; a `save_pretrained` then rewrites the file with
+that regex and breaks scripts with combining marks (Devanagari, vocalized
+Arabic, Thai). A quantization tool must therefore never let
+transformers produce the output `tokenizer.json`. Stdlib only.
 """
 
 import json
@@ -15,7 +15,7 @@ NAME = "tokenizer.json"
 
 
 def pretokenizer_regexes(path):
-    """Regex du pré-tokenizer, dans l'ordre du fichier."""
+    """Pre-tokenizer regexes, in file order."""
     found = []
 
     def walk(node):
@@ -34,7 +34,7 @@ def pretokenizer_regexes(path):
 
 
 def check_tokenizer(source, destination):
-    """Échoue si `tokenizer.json` de sortie diffère de celui de la source."""
+    """Fail if the output `tokenizer.json` differs from the source one."""
     src, dst = pathlib.Path(source) / NAME, pathlib.Path(destination) / NAME
     if not src.is_file():
         raise SystemExit(f"{NAME} absent de la source : {src}")
@@ -50,6 +50,6 @@ def check_tokenizer(source, destination):
 
 
 def copy_tokenizer(source, destination):
-    """Recopie `tokenizer.json` de la source à l'identique, puis le vérifie."""
+    """Copy the source `tokenizer.json` unchanged, then verify it."""
     shutil.copyfile(pathlib.Path(source) / NAME, pathlib.Path(destination) / NAME)
     check_tokenizer(source, destination)

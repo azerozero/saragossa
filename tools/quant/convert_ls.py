@@ -1,17 +1,17 @@
-"""Re-quantification affine gs64 par moindres carrés depuis les poids BF16.
+"""Affine gs64 re-quantization by least squares from the BF16 weights.
 
-  VENV_PY -I -B convert_ls.py --src BF16 --template U4 --dst NOUVEAU_DOSSIER
+  VENV_PY -I -B convert_ls.py --src BF16 --template U4 --dst NEW_DIRECTORY
 
-Recalcule les tenseurs quantifiés language_model du modèle de base ; recopie
-les autres tenseurs et fichiers du checkpoint MLX u4 fourni comme template, sauf
-tokenizer.json, recopié à l'identique depuis BF16.
-La largeur (3, 4, 5, 6 ou 8 bits) de chaque tenseur suit le template ; les experts
-fusionnés gate_up_proj (Gemma 4) sont découpés comme mlx-lm.
-L'échelle peut être négative. Le meilleur groupe entre min-max et ajustement
-est conservé après arrondi BF16, sans changer les kernels ni le format.
-Résultat mesuré : perplexité +1,7 % contre +2,9 % par rapport au BF16,
-forward mlx-lm, 8160 tokens. Cette mesure ne vaut que pour le checkpoint testé.
-Sans argument : auto-test stdlib des chemins et du mappage, sans MLX.
+Recomputes the quantized language_model tensors of the base model; copies
+the other tensors and files of the u4 MLX checkpoint given as template, except
+tokenizer.json, which is copied verbatim from BF16.
+The width (3, 4, 5, 6 or 8 bits) of each tensor follows the template; the fused
+gate_up_proj experts (Gemma 4) are split like mlx-lm.
+The scale can be negative. The better group between min-max and the fit
+is kept after BF16 rounding, without changing the kernels or the format.
+Measured result: perplexity +1.7 % versus +2.9 % relative to BF16,
+mlx-lm forward, 8160 tokens. This measurement only holds for the tested checkpoint.
+With no argument: stdlib self-test of the paths and mapping, without MLX.
 """
 
 import argparse
@@ -33,12 +33,12 @@ def bf16_key(base):
     if base == "language_model.lm_head":
         return "lm_head.weight"
     if not base.startswith("language_model.model."):
-        raise ValueError(f"tenseur BF16 non reconnu : {base}")
+        raise ValueError(f"unrecognized BF16 tensor : {base}")
     return "model.language_model." + base[len("language_model.model."):] + ".weight"
 
 
 def bf16_tensor(mx, weights, base):
-    """Tenseur BF16 du module quantifié base ; experts fusionnés découpés comme mlx-lm."""
+    """BF16 tensor of the quantized module base; fused experts split like mlx-lm."""
     key = bf16_key(base)
     if base + ".weight" in weights:
         return weights[base + ".weight"]
@@ -53,20 +53,20 @@ def bf16_tensor(mx, weights, base):
     if proj in ("gate_proj", "up_proj") and fused + "gate_up_proj" in weights:
         gate, up = mx.split(weights[fused + "gate_up_proj"], 2, axis=-2)
         return gate if proj == "gate_proj" else up
-    raise ValueError(f"clé BF16 absente : {key}")
+    raise ValueError(f"BF16 key missing: {key}")
 
 
 def validate(src, template, dst):
     if dst.exists() or dst.is_symlink():
-        raise FileExistsError(f"destination existante refusée : {dst}")
+        raise FileExistsError(f"existing destination refused : {dst}")
     sources = sorted(src.glob("model*.safetensors"))
     shards = sorted(template.glob("model*.safetensors"))
     if not sources or not shards:
-        raise ValueError("src et template doivent contenir des shards model*.safetensors")
+        raise ValueError("src and template must contain model*.safetensors shards")
     if not (template / "config.json").is_file():
-        raise ValueError("template : config.json absent")
+        raise ValueError("template: config.json missing")
     if not (src / "tokenizer.json").is_file():
-        raise ValueError("src : tokenizer.json absent")
+        raise ValueError("src: tokenizer.json missing")
     return sources, shards
 
 
@@ -79,22 +79,22 @@ def quantization_spec(config, base):
     spec = dict(config.get("quantization", {}))
     override = spec.get(base, {})
     if not isinstance(override, dict):
-        raise ValueError(f"configuration quantifiée invalide : {base}")
+        raise ValueError(f"invalid quantized configuration : {base}")
     spec.update(override)
     if (spec.get("bits") not in (3, 4, 5, 6, 8) or spec.get("group_size") != 64
             or spec.get("mode", "affine") != "affine"):
-        raise ValueError(f"format non pris en charge : {base} (affine gs64 3/4/5/6/8 requis)")
+        raise ValueError(f"unsupported format: {base} (affine gs64 3/4/5/6/8 required)")
     return spec["bits"]
 
 
 def validate_shapes(shard, base, shape, bits):
     if not shape or shape[-1] % 64:
-        raise ValueError(f"forme BF16 incompatible : {base}")
+        raise ValueError(f"incompatible BF16 shape : {base}")
     for suffix, columns in ((".weight", shape[-1] * bits // 32),
                             (".scales", shape[-1] // 64), (".biases", shape[-1] // 64)):
         tensor = shard.get(base + suffix)
         if tensor is None or tuple(tensor.shape) != (*shape[:-1], columns):
-            raise ValueError(f"forme du template incompatible : {base}{suffix}")
+            raise ValueError(f"incompatible template shape : {base}{suffix}")
 
 
 def convert(src, template, dst, imatrix=None, imatrix_blend=False,
@@ -103,21 +103,21 @@ def convert(src, template, dst, imatrix=None, imatrix_blend=False,
     if imatrix_blend and imatrix is None:
         raise ValueError("--imatrix-blend exige --imatrix")
     if uniform_fit and imatrix is not None:
-        raise ValueError("--uniform-fit exclut --imatrix")
+        raise ValueError("--uniform-fit excludes --imatrix")
     if workers <= 0:
-        raise ValueError("nombre de processus positif requis")
+        raise ValueError("positive number of processes required")
     if block_rows <= 0 or not math.isfinite(min_free_gib) or min_free_gib < 0:
-        raise ValueError("bloc positif et réserve disque finie positive ou nulle requis")
+        raise ValueError("positive block size and finite non-negative disk reserve required")
     config = json.loads((template / "config.json").read_text())
     allocation = template / "allocation.json"
     if allocation.is_file():
         report = json.loads(allocation.read_text())
-        # Les templates antérieurs au score poids n'ont pas de champ « allocation » : imatrix.
+        # Templates predating the weight score have no "allocation" field: imatrix.
         if imatrix is None and report.get("allocation", "imatrix") == "imatrix" and not uniform_fit:
-            raise ValueError("un template allocation.json imatrix exige --imatrix ou --uniform-fit")
+            raise ValueError("an imatrix allocation.json template requires --imatrix or --uniform-fit")
         if imatrix is not None and report.get("imatrix_blend", False) != imatrix_blend:
             raise ValueError("--imatrix-blend doit correspondre au mode du template allocation.json")
-    # Le refus d'une destination existante précède même l'import de MLX.
+    # Refusing an existing destination happens even before MLX is imported.
     import mlx.core as mx
 
     mx.set_default_device(mx.cpu)
@@ -125,7 +125,7 @@ def convert(src, template, dst, imatrix=None, imatrix_blend=False,
     weights = tensor_stream.catalog(sources)
     merged = tensor_stream.catalog(shards)
     owner = {key: tensor.path for key, tensor in merged.items()}
-    # Valider tous les modules depuis les en-têtes, avant de créer la sortie.
+    # Validate all modules from the headers, before creating the output.
     bases = sorted(quantized_names(merged),
                    key=lambda base: (shards.index(owner[base + ".scales"]), base))
     for base in bases:
@@ -134,17 +134,17 @@ def convert(src, template, dst, imatrix=None, imatrix_blend=False,
             bits = quantization_spec(config, base)
             validate_shapes(merged, base, x.shape, bits)
             if x.dtype not in ("BF16", "F16", "F32"):
-                raise ValueError(f"type source incompatible : {base}")
+                raise ValueError(f"incompatible source type : {base}")
             for suffix, dtype in ((".weight", "U32"), (".scales", "BF16"), (".biases", "BF16")):
                 if merged[base + suffix].dtype != dtype:
-                    raise ValueError(f"type du template incompatible : {base}{suffix}")
+                    raise ValueError(f"incompatible template type : {base}{suffix}")
             importance_for(matrix, base, x.shape[-1])
         except ValueError as error:
             raise ValueError(f"{error} ({owner[base + '.scales'].name})") from None
     tensor_stream.check_space(dst.parent, min_free_gib)
     dst.mkdir(parents=True, exist_ok=False)
-    # Les payloads non quantifiés sont copiés tels quels. Les sorties restent
-    # incomplètes (.partial) jusqu'à la réussite de tous les ajustements.
+    # Unquantized payloads are copied as is. The outputs stay
+    # incomplete (.partial) until all fits have succeeded.
     outputs = {path: dst / (path.name + ".partial") for path in shards}
     for path in shards:
         tensor_stream.copy_shard(path, outputs[path], min_free_gib)
@@ -161,12 +161,12 @@ def convert(src, template, dst, imatrix=None, imatrix_blend=False,
             rows = math.prod(source.shape[:-1])
             targets = [(merged[base + suffix], outputs[owner[base + suffix]])
                        for suffix in (".weight", ".scales", ".biases")]
-            # Aucun groupe ni aucune ligne du blend n'est coupé. La file ne
-            # contient que workers blocs du tenseur courant, jamais le modèle.
+            # No group or blend row is split. The queue holds
+            # only `workers` blocks of the current tensor, never the model.
             jobs = ((source, start, min(start + block_rows, rows), bits,
                      weight, blend, targets, min_free_gib)
                     for start in range(0, rows, block_rows))
-            print("ajustement", count + 1, "/", len(bases), base, bits, "bits", flush=True)
+            print("fitting", count + 1, "/", len(bases), base, bits, "bits", flush=True)
             for block, (error0, error1) in enumerate(
                     tensor_stream.fit_blocks(pool, jobs, workers), 1):
                 if matrix is not None and weight is None and base.endswith(".embed_tokens"):
@@ -175,29 +175,29 @@ def convert(src, template, dst, imatrix=None, imatrix_blend=False,
                 err0 += error0
                 err1 += error1
                 if block % 128 == 0:
-                    print("  lignes", min(block * block_rows, rows), "/", rows, flush=True)
+                    print("  rows", min(block * block_rows, rows), "/", rows, flush=True)
             gc.collect()
             count += 1
-            print("ajusté", count, "/", len(bases), base, bits, "bits",
+            print("fitted", count, "/", len(bases), base, bits, "bits",
                   f"MSE ls/minmax {err1 / err0 if err0 else 0:.4f}", flush=True)
     for path in shards:
         tensor_stream.check_space(dst, min_free_gib)
         outputs[path].rename(dst / path.name)
-        print("écrit", path.name, flush=True)
+        print("written", path.name, flush=True)
     for path in template.iterdir():
         if path.is_file() and path not in shards and path.name not in ("README.md", "tokenizer.json"):
             tensor_stream.check_space(dst, min_free_gib + path.stat().st_size / 2**30)
             shutil.copy2(path, dst / path.name)
-    # Le tokenizer vient de la source BF16 : celui d'un template mlx-lm peut
-    # avoir été réécrit par transformers avec la regex Qwen2.
+    # The tokenizer comes from the BF16 source: the one in an mlx-lm template may
+    # have been rewritten by transformers with the Qwen2 regex.
     copy_tokenizer(src, dst)
     tensor_stream.check_space(dst, min_free_gib + 4096 / 2**30)
     (dst / "README.md").write_text(
-        "Checkpoint MLX affine gs64 : échelles et biais ajustés aux moindres carrés "
-        "depuis les tenseurs BF16, format du template conservé. "
-        + ("Norme pondérée par E[x²] * sqrt(moyenne_ligne(W²) + W_ij²).\n" if imatrix_blend
-           else "Norme pondérée par E[x²].\n" if matrix is not None else "Norme uniforme.\n"))
-    print("fini", count, total / 2**30, "Gio", flush=True)
+        "MLX affine gs64 checkpoint: scales and biases fitted by least squares "
+        "from the BF16 tensors, template format kept. "
+        + ("Norm weighted by E[x²] * sqrt(row_mean(W²) + W_ij²).\n" if imatrix_blend
+           else "Norm weighted by E[x²].\n" if matrix is not None else "Uniform norm.\n"))
+    print("done", count, total / 2**30, "GiB", flush=True)
 
 
 def _self_check():
@@ -222,18 +222,18 @@ def _self_check():
         for name in ("existing", "template", "src"):
             try:
                 convert(src, template, root / name)
-                raise AssertionError("destination existante acceptée")
+                raise AssertionError("existing destination accepted")
             except FileExistsError:
                 pass
         assert not dst.exists() and "mlx.core" not in sys.modules
         try:
             convert(src, template, dst, imatrix_blend=True)
-            raise AssertionError("blend sans imatrix accepté")
+            raise AssertionError("blend without imatrix accepted")
         except ValueError as error:
             assert "exige --imatrix" in str(error)
         assert not dst.exists() and "mlx.core" not in sys.modules
-        # La clé absente est dans le dernier shard : aucun début de sortie,
-        # même si le premier shard et sa clé BF16 sont valides.
+        # The missing key is in the last shard: no output is started,
+        # even if the first shard and its BF16 key are valid.
         second = template / "model-2.safetensors"
         second.write_bytes(b"")
         base = "language_model.model.layers.0.mlp.up_proj"
@@ -262,19 +262,19 @@ def _self_check():
               patch.object(opt_quant, "fit") as fit):
             try:
                 convert(src, template, dst)
-                raise AssertionError("clé BF16 absente acceptée")
+                raise AssertionError("missing BF16 key accepted")
             except ValueError as error:
                 assert "lm_head.weight" in str(error)
             assert not dst.exists()
             fit.assert_not_called()
             try:
                 convert(src, template, dst, root / "imatrix.safetensors")
-                raise AssertionError("imatrix incomplète acceptée")
+                raise AssertionError("incomplete imatrix accepted")
             except ValueError as error:
                 assert "imatrix absente" in str(error)
             assert not dst.exists()
             fit.assert_not_called()
-    # Experts fusionnés Gemma 4 : moitié haute de gate_up_proj = gate, basse = up.
+    # Gemma 4 fused experts: upper half of gate_up_proj = gate, lower half = up.
     mx = ModuleType("mlx.core")
     mx.split = Mock(return_value=("G", "U"))
     stem = "language_model.model.layers.2.experts.switch_glu."
@@ -283,7 +283,7 @@ def _self_check():
     assert [bf16_tensor(mx, fused, stem + p) for p in ("gate_proj", "up_proj", "down_proj")] == [
         "G", "U", "D"]
     mx.split.assert_called_with("GU", 2, axis=-2)
-    # Qwen MoE place les tenseurs fusionnés sous mlp.experts, puis crée switch_mlp.
+    # Qwen MoE places the fused tensors under mlp.experts, then creates switch_mlp.
     stem = "language_model.model.layers.2.mlp.switch_mlp."
     fused_qwen = {"model.language_model.layers.2.mlp.experts.gate_up_proj": "GU",
                   "model.language_model.layers.2.mlp.experts.down_proj": "D"}
@@ -291,7 +291,7 @@ def _self_check():
         "G", "U", "D"]
     try:
         bf16_tensor(mx, fused, "language_model.model.layers.2.mlp.up_proj")
-        raise AssertionError("clé absente acceptée")
+        raise AssertionError("missing key accepted")
     except ValueError:
         pass
     opt_quant._self_check()
@@ -304,14 +304,14 @@ def _self_check():
         validate_shapes(shard, base, (2, 128), bits)
         try:
             validate_shapes(shard, base, (2, 128), 8 if bits != 8 else 4)
-            raise AssertionError("largeur du template incohérente acceptée")
+            raise AssertionError("inconsistent template width accepted")
         except ValueError:
             pass
     for field, value in (("bits", 7), ("group_size", 32), ("mode", "mxfp4")):
         bad = {"quantization": {"bits": 4, "group_size": 64, field: value}}
         try:
             quantization_spec(bad, base)
-            raise AssertionError("format invalide accepté")
+            raise AssertionError("invalid format accepted")
         except ValueError:
             pass
 
@@ -319,20 +319,20 @@ def _self_check():
 def main():
     if len(sys.argv) == 1:
         _self_check()
-        print("convert_ls: auto-test ok (aucune conversion)")
+        print("convert_ls: self-test ok (no conversion)")
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--src", type=pathlib.Path, required=True, help="checkpoint BF16")
-    parser.add_argument("--template", type=pathlib.Path, required=True, help="checkpoint MLX affine gs64 (3/4/5/6/8 bits)")
-    parser.add_argument("--dst", type=pathlib.Path, required=True, help="destination inexistante")
-    parser.add_argument("--imatrix", type=pathlib.Path, help="importance E[x²] par colonne ; linéaires manquants refusés")
-    parser.add_argument("--workers", type=int, default=1, help="processus CPU ; mémoire proportionnelle (défaut : 1)")
-    parser.add_argument("--block-rows", type=int, default=256, help="lignes par bloc CPU (défaut : 256)")
-    parser.add_argument("--min-free-gib", type=float, default=30, help="réserve disque minimale en Gio")
+    parser.add_argument("--src", type=pathlib.Path, required=True, help="BF16 checkpoint")
+    parser.add_argument("--template", type=pathlib.Path, required=True, help="affine gs64 MLX checkpoint (3/4/5/6/8 bits)")
+    parser.add_argument("--dst", type=pathlib.Path, required=True, help="destination that must not exist")
+    parser.add_argument("--imatrix", type=pathlib.Path, help="E[x²] importance per column; missing linear layers rejected")
+    parser.add_argument("--workers", type=int, default=1, help="CPU processes; memory scales with the count (default: 1)")
+    parser.add_argument("--block-rows", type=int, default=256, help="rows per CPU block (default: 256)")
+    parser.add_argument("--min-free-gib", type=float, default=30, help="minimum disk reserve in GiB")
     parser.add_argument("--imatrix-blend", action="store_true",
-                        help="pondérer E[x²] par sqrt(moyenne_ligne(W²) + W_ij²)")
+                        help="weight E[x²] by sqrt(row_mean(W²) + W_ij²)")
     parser.add_argument("--uniform-fit", action="store_true",
-                        help="fit uniforme explicite sur un template d'allocation imatrix (ablation E1)")
+                        help="explicit uniform fit on an imatrix allocation template (ablation E1)")
     args = parser.parse_args()
     if args.imatrix_blend and args.imatrix is None:
         parser.error("--imatrix-blend exige --imatrix")

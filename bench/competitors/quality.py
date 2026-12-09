@@ -1,19 +1,19 @@
-"""Contrôle de qualité des formats : perplexité MLX au protocole de llama-perplexity.
+"""Format quality check: MLX perplexity under the llama-perplexity protocol.
 
   models/mlxenv/bin/python -I bench/competitors/quality.py mlx-ppl CORPUS [CHECKPOINT]
   models/mlxenv/bin/python -I bench/competitors/quality.py llama-ids CORPUS PORT
 
-Protocole commun (identique à `llama-perplexity -c 512 --chunks 32`) :
-corpus wikitext-2-raw `wiki.test.raw` tokenisé d'un bloc, sans BOS (Qwen
-n'en ajoute pas : `tokenizer.ggml.add_bos_token` à relever dans le GGUF) ;
-fenêtres contiguës non chevauchantes de 512 tokens, les 32 premières ; dans
-chaque fenêtre, seuls les tokens 257 à 511 sont notés (la position j prédit
-le token j + 1 pour j de 256 à 510, soit 255 tokens), avec le contexte de la
-fenêtre seul. PPL = exp(somme des log-vraisemblances négatives / 8160).
+Shared protocol (identical to `llama-perplexity -c 512 --chunks 32`):
+the wikitext-2-raw `wiki.test.raw` corpus tokenized in one piece, without BOS
+(Qwen does not add one: check `tokenizer.ggml.add_bos_token` in the GGUF);
+contiguous, non-overlapping windows of 512 tokens, the first 32; in each
+window only tokens 257 to 511 are scored (position j predicts token j + 1
+for j from 256 to 510, i.e. 255 tokens), with the window as the only context.
+PPL = exp(sum of negative log-likelihoods / 8160).
 
-`llama-ids` compare les ids du corpus selon llama-server (`/tokenize`, GGUF
-chargé sur PORT) à ceux du tokenizer HF : la PPL n'est comparée entre outils
-que si les ids sont identiques.
+`llama-ids` compares the corpus ids according to llama-server (`/tokenize`,
+GGUF loaded on PORT) with those of the HF tokenizer: PPL is compared across
+tools only if the ids are identical.
 """
 
 import json
@@ -24,7 +24,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from prompts import CHECKPOINT, fnv1a64, sha256_bytes  # noqa: E402
 
-# sha256 publié de wiki.test.raw (wikitext-2-raw-v1.zip, sha256 ef7edb56…5a11).
+# Published sha256 of wiki.test.raw (wikitext-2-raw-v1.zip, sha256 ef7edb56…5a11).
 WIKITEXT_TEST_SHA256 = "173c87a53759e0201f33e0ccf978e510c2042d7f2cb78229d9a50d79b9e7dd08"
 
 N_CTX = 512
@@ -35,7 +35,7 @@ FIRST = N_CTX // 2
 def corpus_text(corpus):
     data = pathlib.Path(corpus).read_bytes()
     if sha256_bytes(data) != WIKITEXT_TEST_SHA256:
-        raise SystemExit(f"{corpus}: sha256 inattendu, corpus de perplexité refusé")
+        raise SystemExit(f"{corpus}: unexpected sha256, perplexity corpus rejected")
     return data.decode("utf-8")
 
 
@@ -86,9 +86,9 @@ def llama_ids(corpus, port):
                       "first_difference": first_diff,
                       "llama_fnv1a64": fnv1a64(llama[:span]),
                       "hf_fnv1a64": fnv1a64(hf[:span])}, indent=1))
-    # Bloquant : sans ids identiques, les PPL ne sont pas comparées comme telles.
+    # Blocking: without identical ids, the PPLs are not comparable.
     if not identical:
-        raise SystemExit("ids du corpus différents entre llama.cpp et le tokenizer HF")
+        raise SystemExit("corpus ids differ between llama.cpp and the HF tokenizer")
 
 
 if __name__ == "__main__":

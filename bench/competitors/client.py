@@ -1,10 +1,10 @@
-"""Client SSE du bench concurrents : une requête chat, chronométrée, stdlib seule.
+"""SSE client for the competitor bench: one timed chat request, stdlib only.
 
-Horloge : `time.perf_counter_ns`. La connexion TCP est ouverte avant t0 ;
-t0 est pris juste avant l'envoi de la requête. Le HTTP/1.1 est lu sur le
-socket brut (pas de tampon de bibliothèque) : chaque ligne SSE est datée à
-l'arrivée de son dernier octet. Les mesures dérivées (TTFT, débit, latences)
-sont calculées par `analyze.py` à partir des événements bruts conservés ici.
+Clock: `time.perf_counter_ns`. The TCP connection is opened before t0;
+t0 is taken just before the request is sent. HTTP/1.1 is read from the
+raw socket (no library buffering): each SSE line is timestamped at the
+arrival of its last byte. Derived measures (TTFT, throughput, latencies)
+are computed by `analyze.py` from the raw events kept here.
 """
 
 import http.client
@@ -12,14 +12,14 @@ import json
 import socket
 import time
 
-# Statuts d'une requête ; « ok » seul est une observation complète.
+# Request statuses; only "ok" is a complete observation.
 OK = "ok"
 HTTP_ERROR = "http_error"
 TIMEOUT = "timeout"
 CONNECTION_LOST = "connection_lost"
 STREAM_INCOMPLETE = "stream_incomplete"
-# Événement `error` ou JSON invalide dans le flux : terminal, même si la fin
-# du flux arrive ensuite (le contenu est alors incomplet ou inconnu).
+# `error` event or invalid JSON in the stream: terminal, even if the end of
+# the stream arrives afterwards (the content is then incomplete or unknown).
 STREAM_ERROR = "stream_error"
 
 
@@ -28,10 +28,10 @@ class _StreamError(Exception):
 
 
 class _Wire:
-    """Lecture HTTP/1.1 sur socket brut : chaque octet porte l'heure du `recv` qui l'a livré.
+    """HTTP/1.1 reader on a raw socket: each byte carries the time of the `recv` that delivered it.
 
-    Le tampon est entièrement consommé avant chaque nouveau `recv`, donc une
-    ligne SSE est datée à l'arrivée de son dernier octet.
+    The buffer is fully consumed before each new `recv`, so an SSE line is
+    timestamped at the arrival of its last byte.
     """
 
     def __init__(self, sock, t0, deadline_ns, recv=None):
@@ -72,7 +72,7 @@ class _Wire:
         return out
 
     def body(self, chunked, length):
-        """Morceaux décodés du corps, avec l'heure d'arrivée de leur dernier octet."""
+        """Decoded body pieces, with the arrival time of their last byte."""
         if chunked:
             while True:
                 size = int(self.line().split(b";")[0], 16)
@@ -95,9 +95,9 @@ class _Wire:
 
 
 def chat_stream(host, port, body, headers=None, deadline_s=3600.0):
-    """Envoie `body` en SSE et rend l'enregistrement brut de la réponse.
+    """Sends `body` over SSE and returns the raw record of the response.
 
-    `deadline_s` est absolu : de l'envoi à la fin du flux.
+    `deadline_s` is absolute: from the send to the end of the stream.
     """
     payload = json.dumps(body).encode("utf-8")
     lines = [
@@ -111,12 +111,12 @@ def chat_stream(host, port, body, headers=None, deadline_s=3600.0):
     sock = None
     record["t0_wall"] = time.time()
     t0 = time.perf_counter_ns()
-    # Origine commune aux échantillons mémoire (même horloge, valeur absolue).
+    # Common origin for the memory samples (same clock, absolute value).
     record["t0_ns"] = t0
     try:
         sock = socket.create_connection((host, port), timeout=60)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        # t0 au plus près de l'envoi : l'ouverture de connexion ne compte pas.
+        # t0 as close to the send as possible: connection setup is not counted.
         t0 = time.perf_counter_ns()
         record["t0_ns"] = t0
         wire = _Wire(sock, t0, int(deadline_s * 1e9))
@@ -178,14 +178,14 @@ def _read_response(wire, record):
             except json.JSONDecodeError:
                 record["events"].append({"t_ns": t, "bytes": len(line), "invalid": True,
                                          "raw": data[:2000].decode("utf-8", "replace")})
-                raise _StreamError("JSON invalide dans le flux") from None
+                raise _StreamError("invalid JSON in the stream") from None
             _absorb(chunk, t, len(line), record)
             if "error" in chunk:
-                raise _StreamError(f"événement error: {chunk['error']}")
+                raise _StreamError(f"error event: {chunk['error']}")
 
 
 def _absorb(chunk, t, nbytes, record):
-    """Ajoute un chunk : seuls `content` et `reasoning_content` non vides comptent comme sortie."""
+    """Adds a chunk: only non-empty `content` and `reasoning_content` count as output."""
     event = {"t_ns": t, "bytes": nbytes, "content_chars": 0, "reasoning_chars": 0, "text": ""}
     if "error" in chunk:
         event["error"] = chunk["error"]
@@ -198,7 +198,7 @@ def _absorb(chunk, t, nbytes, record):
         record["reasoning"] += reasoning
         event["content_chars"] += len(content)
         event["reasoning_chars"] += len(reasoning)
-        # Fragment brut conservé : le comptage par événement se recalcule.
+        # Raw fragment kept so the per-event count can be recomputed.
         event["text"] += reasoning + content
         if choice.get("finish_reason"):
             record["finish_reason"] = choice["finish_reason"]
@@ -212,7 +212,7 @@ def _absorb(chunk, t, nbytes, record):
 
 
 def http_json(host, port, method, path, body=None, headers=None, timeout=600.0):
-    """Petite requête JSON hors mesure (santé, /tokenize, /apply-template)."""
+    """Small JSON request outside the measurement (health, /tokenize, /apply-template)."""
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         payload = None if body is None else json.dumps(body).encode("utf-8")
@@ -229,8 +229,8 @@ def http_json(host, port, method, path, body=None, headers=None, timeout=600.0):
 
 
 def _self_check():
-    # Réponse chunked découpée en deux recv : le second événement et [DONE]
-    # arrivent ensemble et partagent leur heure.
+    # Chunked response split across two recv calls: the second event and [DONE]
+    # arrive together and share their timestamp.
     frames = [
         b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
         b'30\r\ndata: {"choices":[{"delta":{"content":"ab"}}]}\n\n\r\n',
@@ -248,7 +248,7 @@ def _self_check():
     assert [e["content_chars"] for e in record["events"]] == [2, 0]
     assert record["events"][0]["t_ns"] <= record["events"][1]["t_ns"]
     assert record["events"][0]["text"] == "ab"
-    # Un événement error est terminal même si finish_reason et [DONE] suivent.
+    # An error event is terminal even if finish_reason and [DONE] follow.
     frames = [b'HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n'
               b'data: {"error":{"message":"x"}}\n\n'
               b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']
@@ -257,7 +257,7 @@ def _self_check():
               "finish_reason": None, "timings": None, "done": False}
     try:
         _read_response(wire, record)
-        raise AssertionError("événement error non terminal")
+        raise AssertionError("error event not terminal")
     except _StreamError:
         pass
     assert record["finish_reason"] is None and not record["done"]
@@ -265,4 +265,4 @@ def _self_check():
 
 if __name__ == "__main__":
     _self_check()
-    print("client: auto-test ok")
+    print("client: self-test ok")

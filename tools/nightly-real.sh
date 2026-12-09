@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests ignorés de modèles réels : verrou coopératif obligatoire.
+# Ignored real-model tests: cooperative lock required.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -12,8 +12,8 @@ log_dir=${NIGHTLY_LOG_DIR:-target/nightly-real}
 mkdir -p "$log_dir"
 log_file="$log_dir/$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
 
-# Les filtres libtest sont réunis en une seule invocation (union sans doublon).
-# gpulock possède le groupe de processus et propage les signaux à ses enfants.
+# The libtest filters are combined into a single invocation (union without duplicates).
+# gpulock owns the process group and forwards signals to its children.
 set +e
 python3 -I -B "${GPU_LOCK_TOOL:-$root/tools/gpulock.py}" run \
     --owner "${GPU_LOCK_OWNER:-nightly-real}" --prio "${GPU_LOCK_PRIO:-5}" -- \
@@ -23,7 +23,7 @@ python3 -I -B "${GPU_LOCK_TOOL:-$root/tools/gpulock.py}" run \
 rc=${PIPESTATUS[0]}
 set -e
 if [[ "$rc" == 0 ]] && grep -Eiq "(^|[[:space:]])skip:" "$log_file"; then
-    printf "nightly-real: précondition sautée malgré le mode strict\n" | tee -a "$log_file"
+    printf "nightly-real: precondition skipped despite strict mode\n" | tee -a "$log_file"
     rc=1
 fi
 printf "nightly-real rc=%s\n" "$rc" | tee -a "$log_file"

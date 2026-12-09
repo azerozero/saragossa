@@ -1,14 +1,14 @@
-"""Échelle et biais affines ajustés aux moindres carrés, format MLX affine gs64 (3/4/5/6/8 bits).
+"""Least-squares affine scale and bias, MLX affine gs64 format (3/4/5/6/8 bits).
 
-Le min-max de MLX cale la grille sur les extrêmes du groupe. Ici, q et (s, b)
-sont réajustés en alternance, puis chaque groupe garde la meilleure des deux
-solutions : l'erreur quadratique ne peut pas augmenter, et les kernels ne changent pas.
-L'échelle s peut être négative : seul zéro est dégénéré.
+MLX min-max pins the grid to the extremes of the group. Here, q and (s, b)
+are refitted alternately, then each group keeps the better of the two
+solutions: the squared error cannot increase, and the kernels do not change.
+The scale s can be negative: only zero is degenerate.
 
-Résultat mesuré : perplexité +1,7 % contre +2,9 % pour le min-max par rapport
-au BF16, forward mlx-lm, 8160 tokens. Ce résultat décrit le checkpoint évalué,
-pas une garantie pour d'autres poids. Conversion : convert_ls.py --help.
-Sans argument, auto-test stdlib de l'ajustement scalaire partagé ; aucun import MLX.
+Measured result: perplexity +1.7 % versus +2.9 % for min-max relative
+to BF16, mlx-lm forward, 8160 tokens. This result describes the evaluated checkpoint,
+not a guarantee for other weights. Conversion: convert_ls.py --help.
+With no argument, stdlib self-test of the shared scalar fit; no MLX import.
 """
 import math
 import struct
@@ -24,19 +24,19 @@ def _bf16(mx, x):
     return x.astype(mx.bfloat16).astype(mx.float32)
 
 def validate_weight(weight, columns):
-    """Validation stdlib d'une importance par colonne ; zéro signifie canal ignoré."""
+    """Stdlib validation of a per-column importance; zero means the channel is ignored."""
     try:
         valid = len(weight) == columns and all(math.isfinite(v) and v >= 0 for v in weight)
     except (TypeError, ValueError, OverflowError):
         valid = False
     if not valid:
-        raise ValueError("importance : longueur incorrecte, valeur négative ou non finie")
+        raise ValueError("importance: wrong length, negative or non-finite value")
     if not any(weight):
-        raise ValueError("importance entièrement nulle")
+        raise ValueError("importance is entirely zero")
 
 
 def pack_codes(mx, q, shape, bits):
-    """Flux little-endian MLX ; 32 codes 3/5 bits ou 16 codes 6 bits par bloc."""
+    """MLX little-endian stream; 32 codes of 3/5 bits or 16 codes of 6 bits per block."""
     rows = math.prod(shape[:-1])
     if bits in (3, 5, 6):
         count = 32 // math.gcd(bits, 32)
@@ -49,7 +49,7 @@ def pack_codes(mx, q, shape, bits):
                 value = value | (q[..., i] << shift if shift >= 0 else q[..., i] >> -shift)
             words.append(value)
         return mx.stack(words, axis=-1).reshape(*shape[:-1], shape[-1] * bits // 32)
-    # Chemin historique 4/8 bits conservé, opérations et ordre inchangés.
+    # Original 4/8-bit path kept, operations and order unchanged.
     per = 32 // bits
     q = q.astype(mx.uint32).reshape(rows, shape[-1] // per, per)
     shifts = mx.array([bits * i for i in range(per)], mx.uint32)
@@ -67,16 +67,16 @@ def pack_terms(word, bits):
 
 
 def blend_importance(mx, w, importance):
-    """w: [lignes, groupes, 64] ; sigma² porte sur la ligne entière."""
+    """w: [rows, groups, 64]; sigma² covers the whole row."""
     sigma2 = (w * w).mean(axis=(-2, -1), keepdims=True)
     return importance * mx.sqrt(sigma2 + w * w)
 
 
 def error_mass(x, weight=None, imatrix_blend=False):
-    """Masse non normalisée pour reconvertir RMSE² en erreur totale du fit."""
+    """Unnormalized mass to convert RMSE² back into the total fit error."""
     if weight is None:
         if imatrix_blend:
-            raise ValueError("imatrix_blend exige une importance par colonne")
+            raise ValueError("imatrix_blend requires a per-column importance")
         return x.size
     values = weight.tolist() if hasattr(weight, "tolist") else list(weight)
     validate_weight(values, x.shape[-1])
@@ -89,30 +89,30 @@ def error_mass(x, weight=None, imatrix_blend=False):
 
 
 def fit(x, iters=8, bits=BITS, weight=None, imatrix_blend=False):
-    """x: BF16 [..., cols]. Retourne (poids u32 emballés, échelles bf16, biais bf16, rmse0, rmse1).
+    """x: BF16 [..., cols]. Returns (packed u32 weights, bf16 scales, bf16 biases, rmse0, rmse1).
 
-    weight: E[x²] par colonne, partagé entre lignes et experts. Les RMSE sont
-    pondérées et normalisées par la somme des importances si weight est fourni.
-    imatrix_blend: multiplie l'importance par sqrt(moyenne_ligne(w²) + w_ij²).
-    Les RMSE utilisent alors la somme des importances par élément.
-    rmse1 est recalculé par mx.dequantize sur la sortie emballée : il valide aussi l'emballage."""
+    weight: E[x²] per column, shared across rows and experts. The RMSEs are
+    weighted and normalized by the sum of the importances if weight is given.
+    imatrix_blend: multiplies the importance by sqrt(row_mean(w²) + w_ij²).
+    The RMSEs then use the sum of the importances per element.
+    rmse1 is recomputed by mx.dequantize on the packed output: it also validates the packing."""
     import mlx.core as mx
 
     shape = x.shape
     if not shape or shape[-1] % GROUP:
-        raise ValueError("la dernière dimension doit être un multiple de 64")
+        raise ValueError("the last dimension must be a multiple of 64")
     rows = x.size // shape[-1]
     groups = shape[-1] // GROUP
     w = x.astype(mx.float32).reshape(rows, groups, GROUP)
     if bits not in (3, 4, 5, 6, 8):
-        raise ValueError(f"largeur non prise en charge : {bits} bits (3, 4, 5, 6 ou 8)")
+        raise ValueError(f"unsupported width: {bits} bits (3, 4, 5, 6 or 8)")
     if imatrix_blend and weight is None:
-        raise ValueError("imatrix_blend exige une importance par colonne")
+        raise ValueError("imatrix_blend requires a per-column importance")
     importance = None
     if weight is not None:
         values = weight.tolist() if hasattr(weight, "tolist") else list(weight)
         validate_weight(values, shape[-1])
-        # Une normalisation globale améliore le conditionnement sans changer la norme.
+        # A global normalization improves conditioning without changing the norm.
         peak = max(values)
         importance = mx.array([v / peak for v in values], mx.float32).reshape(1, groups, GROUP)
         if imatrix_blend:
@@ -153,24 +153,24 @@ def fit(x, iters=8, bits=BITS, weight=None, imatrix_blend=False):
     packed = pack_codes(mx, q, shape, bits)
     scales, biases = s.astype(mx.bfloat16).reshape(*s0.shape), b.astype(mx.bfloat16).reshape(*b0.shape)
     rmse0 = mx.sqrt(e0.mean() / GROUP)
-    # Échelles en f32 : un résultat bf16 ajouterait son propre arrondi à l'erreur mesurée.
+    # Scales in f32: a bf16 result would add its own rounding to the measured error.
     back = mx.dequantize(packed, scales.astype(mx.float32), biases.astype(mx.float32),
                          group_size=GROUP, bits=bits, mode="affine")
     rmse1 = mx.sqrt(((back.reshape(w.shape) - w) ** 2).mean())
     if importance is not None:
-        # Le mélange contient déjà toutes les lignes ; les lignes nulles ont
-        # une masse nulle et une erreur nulle, y compris pour un tenseur nul.
+        # The blend already covers all rows; zero rows have
+        # zero mass and zero error, including for a zero tensor.
         denominator = mx.maximum(importance.sum() * (1 if imatrix_blend else rows), 1e-30)
         rmse0 = mx.sqrt(e0.sum() / denominator)
         rmse1 = mx.sqrt((importance * (back.reshape(w.shape) - w) ** 2).sum() / denominator)
-    # Le meilleur groupe ne peut pas faire pire que le min-max : sinon l'emballage est faux.
+    # The best group cannot do worse than min-max: otherwise the packing is wrong.
     if rmse1.item() > rmse0.item() * (1 + 1e-3):
-        raise ValueError(f"emballage {bits} bits incohérent : rmse {rmse1.item()} > {rmse0.item()}")
+        raise ValueError(f"inconsistent {bits}-bit packing : rmse {rmse1.item()} > {rmse0.item()}")
     return packed, scales, biases, rmse0, rmse1
 
 
 def least_squares(n, sq, sqq, sw, sqw, denominator=None):
-    """Équations normales scalaires ou MLX ; le signe de l'échelle est conservé."""
+    """Scalar or MLX normal equations; the sign of the scale is kept."""
     det = n * sqq - sq * sq if denominator is None else denominator
     if denominator is None and det == 0:
         return None, None
@@ -179,10 +179,10 @@ def least_squares(n, sq, sqq, sw, sqw, denominator=None):
 
 
 def fit_group(weights, scale, bias, iters=8, weight=None, bits=BITS, imatrix_blend=False):
-    """Oracle scalaire stdlib d'un groupe, à partir de sa grille affine initiale.
+    """Stdlib scalar oracle for one group, starting from its initial affine grid.
 
-    Le fit tensoriel utilise les mêmes équations normales. Cet oracle teste
-    aussi les échelles négatives, le retour BF16 et le repli vers le min-max.
+    The tensor fit uses the same normal equations. This oracle also tests
+    negative scales, the BF16 round trip and the fallback to min-max.
     """
     def codes(s, b):
         return [min(2**bits - 1, max(0, round((w - b) / s))) if s else 0 for w in weights]
@@ -197,7 +197,7 @@ def fit_group(weights, scale, bias, iters=8, weight=None, bits=BITS, imatrix_ble
     importance = [1.0] * len(weights) if weight is None else weight
     if imatrix_blend:
         if weight is None:
-            raise ValueError("imatrix_blend exige une importance par colonne")
+            raise ValueError("imatrix_blend requires a per-column importance")
         sigma2 = sum(w*w for w in weights) / len(weights)
         importance = [a * math.sqrt(sigma2 + w*w) for a, w in zip(importance, weights)]
     s, b = scale, bias
@@ -223,7 +223,7 @@ def fit_group(weights, scale, bias, iters=8, weight=None, bits=BITS, imatrix_ble
 
 
 def _self_check():
-    # Oracle indépendant : sérialisation LE, y compris les codes à cheval sur u32.
+    # Independent oracle: LE serialization, including codes straddling u32 words.
     for bits, count in ((3, 32), (5, 32), (6, 16)):
         maximum = (1 << bits) - 1
         for values in ([maximum]*count, [i & maximum for i in range(count)],
@@ -268,7 +268,7 @@ def _self_check():
     for bad in ([], [0]*64, [-1]*64, [math.nan]*64, [math.inf]*64, [[1]]*64):
         try:
             validate_weight(bad, 64)
-            raise AssertionError("importance invalide acceptée")
+            raise AssertionError("invalid importance accepted")
         except ValueError:
             pass
 
@@ -279,7 +279,7 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 1:
         _self_check()
-        print("opt_quant: auto-test scalaire ok (fit MLX non exécuté)")
+        print("opt_quant: scalar self-test ok (MLX fit not run)")
     else:
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         from convert_ls import main

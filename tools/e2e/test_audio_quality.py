@@ -1,4 +1,4 @@
-"""Vérifie les oracles avec des erreurs de transcription connues."""
+"""Checks the oracles against known transcription errors."""
 import sys
 from pathlib import Path
 import unittest

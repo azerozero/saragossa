@@ -1,27 +1,27 @@
-# Références externes
+# External references
 
-La référence vision Qwen de l'étape 0 a son propre environnement figé et son
-inventaire exhaustif : voir [le contrat vision](../../docs/vision-spec.md),
-`vision.py` et `test_vision.py`. Elle fonctionne hors ligne en CPU, uniquement
-avec des checkpoints locaux en lecture seule et un interpréteur existant en
-`-I -B` ; elle ne reprend pas les versions plus récentes de `common.py`.
+The Qwen vision reference for step 0 has its own frozen environment and an
+exhaustive inventory: see [the vision contract](../../docs/vision-spec.md),
+`vision.py` and `test_vision.py`. It runs offline on the CPU, using only
+read-only local checkpoints and an existing interpreter under `-I -B`. It does
+not adopt the newer versions pinned in `common.py`.
 
-Les scripts de capture de références n'utilisent que des modèles locaux, en lecture seule. Ils forcent
-le mode hors ligne et exigent `SARAGOSSA_GOLDEN_CAPTURE=1`. Installer les versions
-épinglées dans `common.py` dans un environnement **hors dépôt**, puis définir
-`REF_PYTHON` vers son interpréteur. Aucun script ne crée cet environnement.
+The reference capture scripts use only local, read-only models. They force
+offline mode and require `SARAGOSSA_GOLDEN_CAPTURE=1`. Install the versions
+pinned in `common.py` in an environment **outside the repository**, then set
+`REF_PYTHON` to its interpreter. No script creates this environment.
 
-Les fichiers dans `tests/fixtures/goldens/` reprennent le couple `.bin`/`.json`
-de `src/golden.rs` : f32 little-endian pour les vecteurs, JSON UTF-8 exact dans
-les `.bin` pour les structures et textes. Les headers contiennent dtype, shape,
-tolérance, date, SHA256 du payload et provenance : modèle, chemin portable via
-variable d'environnement, snapshot éventuel, SHA256 des configs/tokenizers et
-versions réellement chargées. Les poids ne sont ni copiés ni téléchargés.
-`mlx_sha=not-applicable` distingue ces références Python des anciens goldens mlx-rs.
-Les hooks de normalisation de texte excluent ces `.bin` : ajouter un saut de
-ligne à un payload UTF-8 invaliderait sa taille et son empreinte.
+The files in `tests/fixtures/goldens/` reuse the `.bin`/`.json` pair from
+`src/golden.rs`: little-endian f32 for vectors, exact UTF-8 JSON inside the
+`.bin` files for structures and texts. The headers contain dtype, shape,
+tolerance, date, payload SHA256 and provenance: model, portable path through an
+environment variable, snapshot if any, SHA256 of the configs/tokenizers and
+the versions actually loaded. Weights are neither copied nor downloaded.
+`mlx_sha=not-applicable` distinguishes these Python references from the old
+mlx-rs goldens. The text normalization hooks exclude these `.bin` files: adding
+a newline to a UTF-8 payload would invalidate its size and its fingerprint.
 
-| Nom | Variable locale | Référence |
+| Name | Local variable | Reference |
 |---|---|---|
 | qwen38 | `SARAGOSSA_QWEN38_DIR` | Qwen3.8-27B-u4ls |
 | qwen36_moe | `SARAGOSSA_QWEN36_MOE_DIR` | Qwen3.6-35B-A3B-4bit |
@@ -32,51 +32,52 @@ ligne à un payload UTF-8 invaliderait sa taille et son empreinte.
 | whisper_small | `SARAGOSSA_WHISPER_SMALL_DIR` | openai/whisper-small |
 | embedder | `SARAGOSSA_EMBEDDER_DIR` | intfloat/multilingual-e5-small |
 
-Les scripts résolvent sinon les snapshots uniques dans le cache HF local ; pour
-les deux Qwen LLM, ils cherchent le dossier de même nom sous `~/workspace/ai_model`.
-En cas de plusieurs snapshots, définir explicitement la variable. Les oracles
-Rust utilisent les variables ci-dessus et vérifient les empreintes avant l'inférence.
-Le helper unique `local()` saute la comparaison si une variable est absente,
-vide ou si le répertoire est introuvable. Avec `SARAGOSSA_REQUIRE_REAL_MODELS=1`,
-ces préconditions manquantes sont des erreurs explicites. Les commandes dédiées
-imposent ce garde-fou, commun aux tests réels.
-Les comparaisons avec assets locaux sont `#[ignore]`. Le suivi direct des
-templates reste actif et ne lit aucun modèle.
+Otherwise the scripts resolve unique snapshots in the local HF cache. For the
+two Qwen LLMs, they look for the folder of the same name under
+`~/workspace/ai_model`. If there are several snapshots, set the variable
+explicitly. The Rust oracles use the variables above and check the fingerprints
+before inference. The single `local()` helper skips the comparison if a
+variable is missing or empty, or if the directory cannot be found. With
+`SARAGOSSA_REQUIRE_REAL_MODELS=1`, these missing preconditions become explicit
+errors. The dedicated commands enforce this guard, shared with the real-model
+tests. Comparisons that use local assets are `#[ignore]`. Direct tracking of
+the templates stays active and reads no model.
 
-## Versions de capture
+## Capture versions
 
-### Chat long Gemma 4 q4a8-ls
+### Gemma 4 q4a8-ls long chat
 
-`gemma4_long.py` produit trois références distinctes `kld/gemma4_long_{1024,2048,4100}`.
-Le checkpoint est `gemma-4-26b-a4b-it-q4a8-ls`, indiqué par
-`SARAGOSSA_GEMMA4_DIR`. Les empreintes SHA256 des shards safetensors sont
-enregistrées et vérifiées en flux par Rust, en plus de la configuration et
-du tokenizer. Aucun poids n'est copié. Les références courtes restent intactes.
+`gemma4_long.py` produces three distinct references,
+`kld/gemma4_long_{1024,2048,4100}`. The checkpoint is
+`gemma-4-26b-a4b-it-q4a8-ls`, given by `SARAGOSSA_GEMMA4_DIR`. The SHA256
+fingerprints of the safetensors shards are recorded and verified by Rust in a
+stream, in addition to the configuration and the tokenizer. No weights are
+copied. The short references stay untouched.
 
-Les prompts sont une demande d'analyse littéraire en chat et des préfixes
-non répétés de `kld/corpus.txt` (même provenance publique que le corpus court).
-La consigne, le texte exact et les IDs sont conservés. La longueur inclut
-l'enveloppe du template local. Chaque référence note les **128 premières
-positions après le prefill**, sur la continuation greedy f32 ; un EOS précoce
-interrompt la capture avec une erreur.
+The prompts are a literary analysis request in chat and non-repeated prefixes
+of `kld/corpus.txt` (same public provenance as the short corpus). The
+instruction, the exact text and the IDs are kept. The length includes the local
+template envelope. Each reference scores the **first 128 positions after the
+prefill**, on the f32 greedy continuation. An early EOS aborts the capture with
+an error.
 
-MLX fait un seul prefill de la longueur entière, puis du decode avec cache.
-`set_dtype(float32)` conserve les poids packés uint32 4/8 bits et convertit
-les paramètres flottants en f32. Le script vérifie les dtypes des paramètres,
-des logits et du cache f32. Le facteur d'embedding suit `kld.py`. Il affiche
-les octets des paramètres et le pic mémoire MLX, limite l'allocateur à
-64 Gio (ou au budget recommandé inférieur) et son cache à 2 Gio. Le modèle
-f32 est libéré avant de recharger les poids natifs bf16.
+MLX does a single prefill of the whole length, then decodes with a cache.
+`set_dtype(float32)` keeps the packed uint32 4/8-bit weights and converts the
+floating-point parameters to f32. The script checks the dtypes of the
+parameters, the logits and the f32 cache. The embedding factor follows
+`kld.py`. It prints the parameter bytes and the MLX peak memory, limits the
+allocator to 64 GiB (or to the lower recommended budget) and its cache to
+2 GiB. The f32 model is released before the native bf16 weights are reloaded.
 
-Le bruit bf16 est mesuré sur **chaque prompt long et les mêmes 128 tokens**,
-contre sa référence f32. Comme `src/golden/kld.rs`, la normalisation des
-logits est en f64, la partition est top-64 f32 + masse restante, et le p99
-est l'élément `floor(0.99 * (128 - 1))` des 128 Δp maximaux triés. Le gate
-conserve KL moyen et p99 Δp <= 1,5 fois le bruit local, et same_top >= bf16.
-Les seuils courts ne servent pas de dénominateur à cette qualification.
-Ce script épingle aussi NumPy 2.5.4 pour le calcul f64 des métriques.
+The bf16 noise is measured on **each long prompt and the same 128 tokens**,
+against its f32 reference. As in `src/golden/kld.rs`, logit normalization is in
+f64, the partition is top-64 f32 + remaining mass, and the p99 is the element
+`floor(0.99 * (128 - 1))` of the 128 sorted maximum Δp values. The gate keeps
+mean KL and p99 Δp <= 1.5 times the local noise, and same_top >= bf16. The
+short thresholds are not used as the denominator for this qualification. This
+script also pins NumPy 2.5.4 for the f64 metric computation.
 
-Avec `GPU_LOCK`, `REF_PYTHON` et `SARAGOSSA_GEMMA4_DIR` configurés localement :
+With `GPU_LOCK`, `REF_PYTHON` and `SARAGOSSA_GEMMA4_DIR` configured locally:
 
 ```sh
 export SARAGOSSA_GOLDEN_CAPTURE=1
@@ -90,34 +91,33 @@ SARAGOSSA_REQUIRE_REAL_MODELS=1 SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKEN
   -- --ignored --nocapture --test-threads=1
 ```
 
-`--verify` recalcule indépendamment f32 et bf16, puis exige les mêmes octets
-f32, les mêmes tokens, les mêmes métriques bf16 et la même provenance,
-sans écraser les fichiers. Les six tests ignorés forcent chaque chemin de
-prefill sans repli et conservent le decode per-op commun. À 4100 tokens,
-le candidat résident doit produire cinq dispatches du kernel long d512.
-Les tests actifs contrôlent la structure, la provenance et la continuation
-greedy des trois références sans charger de modèle.
+`--verify` independently recomputes f32 and bf16, then requires the same f32
+bytes, the same tokens, the same bf16 metrics and the same provenance, without
+overwriting the files. The six ignored tests force each prefill path with no
+fallback and keep the common per-op decode. At 4100 tokens, the resident
+candidate must produce five dispatches of the long d512 kernel. The active
+tests check the structure, the provenance and the greedy continuation of the
+three references without loading a model.
 
-### Distributions épinglées
+### Pinned distributions
 
-Avant tout import de moteur ou chargement local, chaque script vérifie ses
-versions avec `importlib.metadata` et refuse toute version différente ou absente :
+Before any engine import or local load, each script checks its versions with
+`importlib.metadata` and rejects any different or missing version:
 
-| Scripts | Distributions épinglées |
+| Scripts | Pinned distributions |
 |---|---|
-| Tous | `transformers==5.22.2`, `tokenizers==0.23.3`, `jinja2==3.1.6` |
+| All | `transformers==5.22.2`, `tokenizers==0.23.3`, `jinja2==3.1.6` |
 | Logits | `mlx==0.32.4`, `mlx-lm==0.32.2` |
-| Embedder et Whisper | `torch==2.15.0` |
+| Embedder and Whisper | `torch==2.15.0` |
 | Embedder | `sentence-transformers==6.3.0` |
 
-Ces versions sont enregistrées dans les prochains headers. Les captures déjà
-produites restent intactes : leurs headers ne consignent pas tokenizers/Jinja2.
-Les versions 0.23.3/3.1.6 ont été relevées dans les métadonnées de l'environnement
-de capture existant ; elles ne constituent pas une preuve rétroactive de lancement.
-Aucun script n'installe de paquet. Vérification stdlib sans modèle :
-`python3 -I -B tools/goldens/test_common.py`.
+These versions are recorded in the next headers. The captures already produced
+stay untouched: their headers do not record tokenizers/Jinja2. Versions
+0.23.3/3.1.6 were read from the metadata of the existing capture environment;
+they are not retroactive proof of what was run. No script installs a package.
+Stdlib check without a model: `python3 -I -B tools/goldens/test_common.py`.
 
-## Capture CPU
+## CPU capture
 
 ```sh
 SARAGOSSA_GOLDEN_CAPTURE=1 taskpolicy -b "$REF_PYTHON" -I -B tools/goldens/chat_templates.py
@@ -126,91 +126,93 @@ SARAGOSSA_GOLDEN_CAPTURE=1 taskpolicy -b "$REF_PYTHON" -I -B tools/goldens/whisp
 SARAGOSSA_GOLDEN_CAPTURE=1 taskpolicy -b "$REF_PYTHON" -I -B tools/goldens/whisper.py --model whisper_small
 ```
 
-Templates : conversations multi-tours, outils déclarés, appel et résultat,
-avec/sans prompt de génération et thinking si le template le prévoit. Les
-rejets de rôle par transformers sont enregistrés comme tels. Qwen3-TTS n'a pas
-de template de chat dans ce snapshot : le fichier enregistre cette absence.
-Le test direct Gemma3 restitue le BOS fourni par le tokenizer ; le test de
-`serve` appelle réellement `LoadedModel::prompt_encoding` avec un décodeur
-sentinelle non exécuté, puis compare les IDs encodés à transformers. Les cas
-sans prompt de génération et thinking=true ne concernent que le test direct,
-car `serve` ne les expose pas.
+Templates: multi-turn conversations, declared tools, call and result, with and
+without generation prompt, and thinking when the template supports it. Role
+rejections by transformers are recorded as such. Qwen3-TTS has no chat
+template in this snapshot: the file records that absence. The direct Gemma3
+test restores the BOS supplied by the tokenizer. The `serve` test really calls
+`LoadedModel::prompt_encoding` with an unexecuted sentinel decoder, then
+compares the encoded IDs with transformers. The cases without generation prompt
+and thinking=true only concern the direct test, because `serve` does not expose
+them.
 
-Embedder : 20 phrases FR/EN/code, requêtes et passages alternés, préfixes E5
-explicites, mean pooling masqué et normalisation L2. Le cache n'a pas
-`modules.json` : ces modules sont construits explicitement avec
-sentence-transformers. Tolérances fixées avant comparaison : cosinus ≥ 0,9999
-et max |diff| ≤ 0,001. Le diagnostic donne les deux mesures pour chaque phrase.
+Embedder: 20 FR/EN/code sentences, alternating queries and passages, explicit
+E5 prefixes, masked mean pooling and L2 normalization. The cache has no
+`modules.json`: these modules are built explicitly with sentence-transformers.
+Tolerances fixed before comparison: cosine ≥ 0.9999 and max |diff| ≤ 0.001. The
+diagnostic gives both measures for each sentence.
 
-Whisper : PCM 16 kHz de `tests/golden/whisper_samples16k.bin`, langue française
-forcée. Les snapshots tiny/small n'ont pas de preprocessor/generation config :
-frontend Whisper explicite (80 mels, FFT 400, hop 160, fenêtre 30 s), IDs de
-langue/tâche issus du tokenizer local. Deux décodages indépendants sont capturés :
-greedy sans timestamps, et greedy avec contraintes temporelles transformers.
-Les deux utilisent les suppressions du config local. Vérification de la version
-5.22.2 : les champs `suppress_tokens=None` et `begin_suppress_tokens=None` sont
-remplacés par les valeurs du modèle (`begin_suppress_tokens=[220, 50257]`).
-Rust ne possède pas ces processeurs. Le champ `decoding` des deux headers
-initiaux mentionne à tort « raw greedy without suppression » : cette note
-corrige l'interprétation du protocole ; les headers et sorties déjà capturés
-sont conservés, sans recapture ni adaptation après les écarts. Le générateur
-décrit désormais ce repli dans les prochains headers, avec les mêmes appels.
-Les textes des segments sont le décodage brut des tokens, marqueurs temporels
-inclus. Texte et tokens non temporels sont comparés exactement en Rust.
-La tolérance temporelle cible est 0,02 s, un pas Whisper. **La parité temporelle
-n'est pas vérifiable actuellement** : Rust force `notimestamps` et son API ne
-renvoie pas d'horodatages. Le test actif valide la structure et la grille de la
-référence, sans prétendre à une comparaison temporelle avec le moteur.
-Le chemin comparé appelle l’encodeur puis `generate_greedy`, reconstruit le
-préfixe langue/tâche dans le test et limite la génération à 128 tokens.
-**L’API publique `WhisperModel::transcribe` n’est pas couverte** : une régression
-de sa construction du préfixe peut échapper à cet oracle.
+Whisper: 16 kHz PCM from `tests/golden/whisper_samples16k.bin`, French forced
+as the language. The tiny/small snapshots have no preprocessor/generation
+config: explicit Whisper frontend (80 mels, FFT 400, hop 160, 30 s window),
+language/task IDs taken from the local tokenizer. Two independent decodes are
+captured: greedy without timestamps, and greedy with transformers timestamp
+constraints. Both use the suppressions from the local config. Check for version
+5.22.2: the fields `suppress_tokens=None` and `begin_suppress_tokens=None` are
+replaced by the model's values (`begin_suppress_tokens=[220, 50257]`). Rust
+does not have these processors. The `decoding` field of the two initial headers
+wrongly says "raw greedy without suppression": this note corrects the reading
+of the protocol. The headers and outputs already captured are kept, with no
+recapture or adaptation after the discrepancies. The generator now describes
+this fallback in the next headers, with the same calls. The segment texts are
+the raw decoding of the tokens, timestamp markers included. Text and
+non-timestamp tokens are compared exactly in Rust. The target timestamp
+tolerance is 0.02 s, one Whisper step. **Timestamp parity cannot currently be
+verified**: Rust forces `notimestamps` and its API does not return timestamps.
+The active test validates the structure and the grid of the reference, without
+claiming a timestamp comparison with the engine. The compared path calls the
+encoder then `generate_greedy`, rebuilds the language/task prefix in the test
+and limits generation to 128 tokens. **The public `WhisperModel::transcribe`
+API is not covered**: a regression in how it builds the prefix can escape this
+oracle.
 
-### Provenance de l’audio Whisper
+### Provenance of the Whisper audio
 
-Le PCM historique vient du fichier embarqué `assets/voices/reti-fr.wav`, copie de
+The historical PCM comes from the embedded file `assets/voices/reti-fr.wav`, a
+copy of
 [`12080_11650_000047-0001_enhanced.wav`](https://huggingface.co/kyutai/tts-voices/blob/main/cml-tts/fr/12080_11650_000047-0001_enhanced.wav).
-Attribution : **CML-TTS / Kyutai tts-voices**, locuteur identifié par `12080_11650`.
-La [notice Kyutai](https://huggingface.co/kyutai/tts-voices/blob/323332d33f997de8394f24a193e1a76df720e01a/README.md#cml-ttsfr)
-indique [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) pour ce sous-ensemble
-et un débruitage « enhanced » par ai-coustics. L’identité civile du lecteur
-n’est pas fournie dans cette notice. Voir aussi `assets/voices/README.md`.
+Attribution: **CML-TTS / Kyutai tts-voices**, speaker identified by
+`12080_11650`. The
+[Kyutai notice](https://huggingface.co/kyutai/tts-voices/blob/323332d33f997de8394f24a193e1a76df720e01a/README.md#cml-ttsfr)
+gives [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) for this subset
+and an "enhanced" denoising by ai-coustics. The speaker's real identity is not
+provided in this notice. See also `assets/voices/README.md`.
 
-Le SHA256 du WAV local est identique au SHA256 publié par Kyutai :
+The SHA256 of the local WAV is identical to the SHA256 published by Kyutai:
 `266b428653f25d78dd5dc06d89afdaa26cb377ecd761c27b1e4e9da6639e46d5`.
-Transformation vérifiée : WAV mono PCM i16 à 32 kHz, division par 32768 en f32,
-puis conservation des échantillons 0, 2, 4… sans filtre. Les 138 880 échantillons
-obtenus (8,68 s) sont identiques octet pour octet au PCM golden, SHA256
+Verified transformation: mono PCM i16 WAV at 32 kHz, division by 32768 in f32,
+then keeping samples 0, 2, 4... with no filter. The 138,880 resulting samples
+(8.68 s) are byte-for-byte identical to the golden PCM, SHA256
 `1722dd7a13d6814fcd919d628c567f440929590393c49333d1b30842a7e0566e`.
-Le test actif `external_whisper_audio_matches_attributed_voice` prouve cette
-filiation sans modèle. Aucun audio, header capturé ni texte de référence n’a
-été remplacé ou modifié.
+The active test `external_whisper_audio_matches_attributed_voice` proves this
+lineage without a model. No audio, captured header or reference text was
+replaced or modified.
 
-## Inventaire logits GPU
+## GPU logits inventory
 
-Les quatre captures mlx-lm ont été fournies le 2026-11-11. L'inventaire
-`tests/fixtures/goldens/logits/inventory.json` est exhaustif ; le test actif
-exige chaque couple `.bin`/`.json` marqué `captured`, son SHA256 et son schéma.
-Supprimer un fichier capturé est un échec. Les deux contrôles float32 sont également marqués `captured` : leur présence,
-le couple complet, son SHA256, son schéma et la provenance
-`float32_control: true` sont obligatoires. Le lecteur conserve la prise en charge
-de `pending_capture` pour un inventaire de campagne avant sa première capture.
+The four mlx-lm captures were supplied on 2026-11-11. The inventory
+`tests/fixtures/goldens/logits/inventory.json` is exhaustive; the active test
+requires each `.bin`/`.json` pair marked `captured`, its SHA256 and its schema.
+Deleting a captured file is a failure. The two float32 controls are also marked
+`captured`: their presence, the full pair, its SHA256, its schema and the
+provenance `float32_control: true` are mandatory. The reader still supports
+`pending_capture` for a campaign inventory before its first capture.
 
-| Modèle | État | Octets du couple bin/json |
+| Model | State | Bytes of the bin/json pair |
 |---|---|---:|
-| qwen38 | capturé | 51 989 |
-| qwen36_moe | capturé | 52 581 |
-| gemma3 | capturé | 52 885 |
-| gemma4 | capturé | 53 490 |
-| qwen36_moe_f32 | capturé | 52 758 |
-| gemma4_f32 | capturé | 53 841 |
+| qwen38 | captured | 51,989 |
+| qwen36_moe | captured | 52,581 |
+| gemma3 | captured | 52,885 |
+| gemma4 | captured | 53,490 |
+| qwen36_moe_f32 | captured | 52,758 |
+| gemma4_f32 | captured | 53,841 |
 
-Total logits : **317 544 octets** hors inventaire. Les sorties n'ont pas été
-recapturées ni modifiées pendant cette correction. La comparaison Rust avec
-les nouvelles références float32 reste à lancer par l'opérateur.
+Logits total: **317,544 bytes**, inventory excluded. The outputs were not
+recaptured or modified during this correction. The Rust comparison with the new
+float32 references is still to be run by the operator.
 
-Commande de capture pour une campagne ultérieure explicitement autorisée
-(elle écrit des références ; ne pas la lancer pour valider les captures actuelles) :
+Capture command for a later, explicitly authorized campaign (it writes
+references; do not run it to validate the current captures):
 
 ```sh
 (
@@ -222,21 +224,22 @@ Commande de capture pour une campagne ultérieure explicitement autorisée
 )
 ```
 
-### Contrôles float32 de Gemma 4 et Qwen3.6 MoE
+### Float32 controls for Gemma 4 and Qwen3.6 MoE
 
-Les écarts observés face aux captures bf16 sont de **7/96 mismatches greedy
-pour Gemma 4** et **2/96 pour Qwen3.6 MoE**. Le diagnostic couche par couche
-fourni sur `g4rope` rattache ces écarts à la précision bf16 de mlx-lm et aux
-quasi-égalités du routage MoE ; le CPU suit la référence mlx-lm float32.
-Ce constat motive un oracle strict distinct, sans élargir les seuils.
+The discrepancies observed against the bf16 captures are **7/96 greedy
+mismatches for Gemma 4** and **2/96 for Qwen3.6 MoE**. The layer-by-layer
+diagnostic provided on `g4rope` attributes these discrepancies to the bf16
+precision of mlx-lm and to near-ties in MoE routing; the CPU follows the
+float32 mlx-lm reference. This finding motivates a separate strict oracle,
+without widening the thresholds.
 
-`--float32` appelle `model.set_dtype(mx.float32)` puis évalue les paramètres :
-poids flottants et échelles passent en f32, les poids quantifiés packés sont
-conservés. La provenance contient `float32_control: true`. Les fichiers
-`logits/<model>_f32.bin` et `.json` sont distincts des captures bf16 ; sans
-l'option, le protocole et les noms de capture restent inchangés.
+`--float32` calls `model.set_dtype(mx.float32)` then evaluates the parameters:
+floating-point weights and scales go to f32, and packed quantized weights are
+kept. The provenance contains `float32_control: true`. The files
+`logits/<model>_f32.bin` and `.json` are distinct from the bf16 captures;
+without the option, the protocol and the capture names are unchanged.
 
-Capture à lancer par l'opérateur, avec les variables locales du tableau :
+Capture to be run by the operator, with the local variables from the table:
 
 ```sh
 (
@@ -248,135 +251,136 @@ Capture à lancer par l'opérateur, avec les variables locales du tableau :
 )
 ```
 
-Chaque fichier contient six prompts (FR, EN, arithmétique, code, traduction,
-chat avec template), 16 pas greedy même après EOS, IDs de prompt et sortie,
-top-20 IDs et log-probabilités normalisées sur le vocabulaire entier. Les tests
-Rust alimentent le préfixe de référence après chaque pas pour isoler les écarts.
-Les oracles stricts (qwen38, gemma3 et les deux contrôles float32) exigent
-l'argmax exact et affichent sa marge log-p top1/top2 ; une marge
-≤ 0,01 est signalée `near_tie`, sans masquer l'échec. La KL est calculée sur
-21 catégories (top-20 référence + masse restante), seuil 0,02 nat ; le maximum
-Δp sur cette partition doit être ≤ 0,05. Ce n'est pas la KL complète du vocabulaire.
-Les seuils font foi dans `src/golden/logits.rs` (`MAX_KL21`, `MAX_DELTA_P`) ;
-le champ `tolerance` des captures antérieures au 13 nov. 2026 garde l'ancien
-texte provisoire (Δp ≤ 0,02).
+Each file contains six prompts (FR, EN, arithmetic, code, translation, chat
+with template), 16 greedy steps even after EOS, prompt and output IDs, top-20
+IDs and log-probabilities normalized over the whole vocabulary. The Rust tests
+feed the reference prefix after each step to isolate the discrepancies. The
+strict oracles (qwen38, gemma3 and the two float32 controls) require the exact
+argmax and print its top1/top2 log-p margin; a margin ≤ 0.01 is flagged
+`near_tie`, without hiding the failure. The KL is computed over 21 categories
+(top-20 reference + remaining mass), threshold 0.02 nat; the maximum Δp over
+this partition must be ≤ 0.05. This is not the full-vocabulary KL. The
+thresholds are authoritative in `src/golden/logits.rs` (`MAX_KL21`,
+`MAX_DELTA_P`); the `tolerance` field of captures made before 13 Nov 2026
+keeps the old provisional text (Δp ≤ 0.02).
 
-### Calibration des seuils KL et Δp
+### Calibration of the KL and Δp thresholds
 
-Mesure du 13 nov. 2026. Le seuil Δp provisoire de 0,02 n'avait jamais été
-validé sur GPU. Le gate est par pas, sans échec toléré sur 96 : seul le
-maximum compte. La preuve directe vient des modèles denses conformes :
+Measured on 13 Nov 2026. The provisional Δp threshold of 0.02 had never been
+validated on GPU. The gate is per step, with no failure tolerated out of 96:
+only the maximum counts. Direct proof comes from the conforming dense models:
 
-| comparaison | mismatches | KL21 max | Δp max |
+| comparison | mismatches | KL21 max | Δp max |
 |---|---|---|---|
-| saragossa / mlx bf16, qwen38 | 0/96 | 0,0017 | 0,028 |
-| saragossa / mlx bf16, gemma3 | 1/96 (near-tie) | 0,0033 | 0,039 |
+| saragossa / mlx bf16, qwen38 | 0/96 | 0.0017 | 0.028 |
+| saragossa / mlx bf16, gemma3 | 1/96 (near-tie) | 0.0033 | 0.039 |
 
-Ordre de grandeur attendu : avec tous les logits arrondis à ±½ ulp bf16
-(0,0625 pour |logit| ∈ [16, 32[), une probabilité bouge d'au plus δ/2 ≈ 0,031,
-et la comparaison cumule deux chemins bf16 (saragossa et mlx). Le seuil
-`MAX_DELTA_P = 0,05` garde environ 28 % de marge sur le pire mesuré.
+Expected order of magnitude: with all logits rounded to ±½ bf16 ulp (0.0625
+for |logit| ∈ [16, 32[), a probability moves by at most δ/2 ≈ 0.031, and the
+comparison accumulates two bf16 paths (saragossa and mlx). The threshold
+`MAX_DELTA_P = 0.05` keeps about 28% margin over the worst measured value.
 
-Repère indirect : la capture mlx bf16 de Qwen3.6 MoE s'écarte de sa propre
-capture float32 avec Δp p50 0,0045, p95 0,037, max 0,22 et KL21 p95 0,0077
-(82 pas à préfixe commun, `reference_noise.py qwen36_moe`). Ce modèle est un
-MoE à routage bruité. Le script borne par le haut la probabilité f32 des
-70 ids (sur 1 640) absents du top-20 f32, ce qui biaise sa KL vers le bas.
-Gemma 4 n'entre pas dans la calibration (p95 Δp 0,41, quasi-égalités de
-routage). La KL reste à 0,02 : les modèles conformes sont 6 à 12 fois en
-dessous. L'argmax exact reste exigé, near-tie compris.
+Indirect reference: the mlx bf16 capture of Qwen3.6 MoE departs from its own
+float32 capture with Δp p50 0.0045, p95 0.037, max 0.22 and KL21 p95 0.0077
+(82 steps with a common prefix, `reference_noise.py qwen36_moe`). This model is
+a MoE with noisy routing. The script upper-bounds the f32 probability of the 70
+ids (out of 1,640) absent from the f32 top-20, which biases its KL downward.
+Gemma 4 does not enter the calibration (p95 Δp 0.41, routing near-ties). The
+KL stays at 0.02: the conforming models are 6 to 12 times below it. The exact
+argmax is still required, near-ties included.
 
-Les comparaisons bf16 de Gemma 4 et Qwen3.6 MoE deviennent des rapports
-d'écarts connus : chaque pas affiche `mismatch`, `near_tie`, `KL21` et
-`delta_p`, puis un bilan compte les mismatches et near-ties et donne les
-maxima KL/Δp. Elles échouent si les mismatches dépassent respectivement
-7/96 et 2/96. KL et Δp restent mesurées aux mêmes seuils, mais ne bloquent
-pas ces deux rapports. Les erreurs de lecture, de provenance ou d'exécution
-restent des échecs. Une amélioration du nombre de mismatches est acceptée.
+The bf16 comparisons of Gemma 4 and Qwen3.6 MoE become reports of known
+discrepancies: each step prints `mismatch`, `near_tie`, `KL21` and `delta_p`,
+then a summary counts the mismatches and near-ties and gives the KL/Δp maxima.
+They fail if the mismatches exceed 7/96 and 2/96 respectively. KL and Δp are
+still measured against the same thresholds, but do not block these two reports.
+Read, provenance or execution errors remain failures. An improvement in the
+mismatch count is accepted.
 
-## KL sur corpus
+## KL on corpus
 
-Protocole inspiré de `llama-perplexity --kl-divergence` et du test par ratio
-du guide de précision vLLM d'AWS Neuron. Hors Gemma 4 (voir plus bas), `kld.py` note 2 048 positions :
-8 morceaux de 512 tokens de `kld/corpus.txt`, un extrait du domaine public
-(Project Gutenberg n°1661, « A Scandal in Bohemia »), dont les 256 dernières
-positions de chaque morceau sont notées. La référence est mlx-lm float32 ;
-chaque position garde le top-64 et la masse restante. Le même script mesure
-mlx-lm bf16 contre cette référence : c'est le bruit propre de la précision
-bf16, stocké dans `kld/<modèle>_meta.json`.
+Protocol inspired by `llama-perplexity --kl-divergence` and by the ratio test
+in the AWS Neuron vLLM accuracy guide. Apart from Gemma 4 (see below), `kld.py`
+scores 2,048 positions: 8 chunks of 512 tokens from `kld/corpus.txt`, a
+public-domain excerpt (Project Gutenberg no. 1661, "A Scandal in Bohemia"),
+where the last 256 positions of each chunk are scored. The reference is
+float32 mlx-lm; each position keeps the top-64 and the remaining mass. The same
+script measures bf16 mlx-lm against this reference: this is the intrinsic noise
+of bf16 precision, stored in `kld/<model>_meta.json`.
 
-L'oracle Rust (`golden::kld`, prefill de 256 tokens puis decode token par
-token) échoue si la KL moyenne ou le Δp p99 de saragossa dépasse 1,5 fois
-celui de mlx-lm bf16, ou si son taux de même top-1 est inférieur à celui de
-mlx-lm bf16. Ce critère ne demande aucun seuil absolu choisi à la main.
+The Rust oracle (`golden::kld`, 256-token prefill then token-by-token decode)
+fails if the mean KL or the p99 Δp of saragossa exceeds 1.5 times that of bf16
+mlx-lm, or if its same-top-1 rate is lower than that of bf16 mlx-lm. This
+criterion needs no hand-picked absolute threshold.
 
-Gemma 4 : la référence float32 applique l'échelle d'embedding canonique
-(√hidden arrondi en bf16, comme transformers et mlx-lm Gemma 3 ; mlx-lm
-Gemma 4 garde sinon la valeur exacte en float32). Même ainsi, mlx-lm bf16 et
-float32 ne s'accordent que sur 80 % des top-1, contre 98 à 99 % ailleurs :
-ce modèle est très sensible à la précision et les ratios y bornent peu.
-Réarrondir en bf16 un seul composant de la référence float32 (entrée ou
-poids du routeur, attention, MLP, experts ou résiduel) suffit à ramener
-l'accord à 86-90 %.
+Gemma 4: the float32 reference applies the canonical embedding scale (√hidden
+rounded to bf16, as in transformers and mlx-lm Gemma 3; mlx-lm Gemma 4 would
+otherwise keep the exact float32 value). Even so, bf16 and float32 mlx-lm agree
+on only 80% of top-1s, against 98 to 99% elsewhere: this model is very
+sensitive to precision and the ratios bound little there. Re-rounding a single
+component of the float32 reference to bf16 (input or router weights,
+attention, MLP, experts or residual) is enough to bring the agreement down to
+86-90%.
 
-**Gemma 4 sur texte brut (13 nov. 2026).** Sur le corpus, mlx-lm donne une
-perplexité d'au moins 533 (Qwen3.8 : 2), et les greedy bruts des goldens
-bouclent, alors que le chat répond juste. Arbitré contre les poids Google bf16
-dans transformers 5.22.2 : perplexité d'environ 10⁵ sur le même corpus, sur
-CPU comme sur MPS, et « The capital of France is » → « a bit is a bit is… » ;
-le chat répond « Paris ». C'est donc le modèle instruct qui ne prédit pas le
-texte brut, pas un bug commun à mlx-lm et saragossa.
+**Gemma 4 on raw text (13 Nov 2026).** On the corpus, mlx-lm gives a perplexity
+of at least 533 (Qwen3.8: 2), and the raw greedy outputs of the goldens loop,
+while chat answers correctly. Arbitrated against the Google bf16 weights in
+transformers 5.22.2: perplexity around 10⁵ on the same corpus, on CPU as on
+MPS, and "The capital of France is" → "a bit is a bit is…"; chat answers
+"Paris". So it is the instruct model that does not predict raw text, not a bug
+shared by mlx-lm and saragossa.
 
-**Gemma 4 en régime chat (14 nov. 2026).** L'oracle Gemma 4 n'utilise donc plus
-le corpus : ses morceaux sont les 8 prompts de `tools/quant/chat_kl.py` suivis
-de la réponse greedy (192 tokens au plus) de la référence float32, dont les 128
-derniers tokens sont notés, soit 1 024 positions. mlx-lm bf16 y suit le float32
-sur 98,8 % des top-1 (80 % sur le corpus). La perte de quantification contre
-les poids Google se mesure à part (tools/quant/README.md, section Gemma 4).
+**Gemma 4 in chat mode (14 Nov 2026).** The Gemma 4 oracle therefore no longer
+uses the corpus: its chunks are the 8 prompts of `tools/quant/chat_kl.py`
+followed by the greedy answer (192 tokens at most) of the float32 reference,
+of which the last 128 tokens are scored, i.e. 1,024 positions. There, bf16
+mlx-lm follows float32 on 98.8% of top-1s (80% on the corpus). The
+quantization loss against the Google weights is measured separately
+(tools/quant/README.md, Gemma 4 section).
 
-Mesure du 13 nov. 2026 (M5 Max) :
+Measured on 13 Nov 2026 (M5 Max):
 
-| modèle | même top-1, saragossa | même top-1, mlx bf16 | KL moy. saragossa | KL moy. mlx bf16 | ratio KL | ratio Δp p99 |
+| model | same top-1, saragossa | same top-1, mlx bf16 | mean KL saragossa | mean KL mlx bf16 | KL ratio | p99 Δp ratio |
 |---|---|---|---|---|---|---|
-| qwen38 (u4ls) | 99,95 % | 98,88 % | 0,000044 | 0,0016 | 0,03 | 0,18 |
-| gemma3 | 100 % | 97,85 % | 0,0000077 | 0,0016 | 0,005 | 0,08 |
-| qwen36_moe | 98,19 % | 97,71 % | 0,010 | 0,022 | 0,45 | 0,76 |
-| gemma4 (chat, 14 nov.) | 99,61 % | 98,83 % | 0,00015 | 0,0014 | 0,11 | 0,36 |
+| qwen38 (u4ls) | 99.95% | 98.88% | 0.000044 | 0.0016 | 0.03 | 0.18 |
+| gemma3 | 100% | 97.85% | 0.0000077 | 0.0016 | 0.005 | 0.08 |
+| qwen36_moe | 98.19% | 97.71% | 0.010 | 0.022 | 0.45 | 0.76 |
+| gemma4 (chat, 14 Nov) | 99.61% | 98.83% | 0.00015 | 0.0014 | 0.11 | 0.36 |
 
 ```sh
 SARAGOSSA_GOLDEN_CAPTURE=1 python -I tools/goldens/kld.py --model qwen38
 cargo test --release --all-features --lib golden::kld::external_kld_ -- --ignored --test-threads=1 --nocapture
 ```
 
-## Exécuter les comparaisons
+## Running the comparisons
 
-Définir les variables du tableau vers les snapshots locaux correspondants.
-Le filtre logits ci-dessous sélectionne les six comparaisons ignorées
-sur macOS avec la fonctionnalité `metal` explicite. Le verrou est commun aux
-captures et aux comparaisons. `REF_PYTHON` désigne l'interpréteur existant ; le
-script de verrou ne dépend que de la stdlib.
+Set the variables from the table to the corresponding local snapshots. The
+logits filter below selects the six comparisons ignored on macOS with the
+explicit `metal` feature. The lock is shared by captures and comparisons.
+`REF_PYTHON` designates the existing interpreter; the lock script depends only
+on the stdlib.
 
 ```sh
-# Tests CPU sans poids ni GPU, même sur un hôte disposant de Metal.
+# CPU tests without weights or GPU, even on a host that has Metal.
 taskpolicy -b cargo test --offline --locked --no-default-features --lib
 taskpolicy -b cargo test --offline --locked --bin saragossa external_serve_template_fixtures_parse
 taskpolicy -b cargo test --offline --locked --bin saragossa external_serve_rejection_requires_role_category
-# Suivi des écarts avec tokenizers locaux / embedder CPU :
+# Tracking of discrepancies with local tokenizers / CPU embedder:
 SARAGOSSA_REQUIRE_REAL_MODELS=1 taskpolicy -b cargo test --offline --locked --bin saragossa external_serve_templates_known_differences_are_stable -- --ignored --nocapture
 SARAGOSSA_REQUIRE_REAL_MODELS=1 taskpolicy -b cargo test --offline --locked --release --lib external_embedder_known_differences_are_stable -- --ignored --nocapture
-# Oracles stricts : templates conformes ; écart E5 encore suivi.
+# Strict oracles: templates conform; E5 discrepancy still tracked.
 SARAGOSSA_REQUIRE_REAL_MODELS=1 taskpolicy -b cargo test --offline --locked --lib external_chat_strict_parity_matches_transformers -- --nocapture
 SARAGOSSA_REQUIRE_REAL_MODELS=1 taskpolicy -b cargo test --offline --locked --bin saragossa external_serve_templates_strict_parity_matches_transformers -- --ignored --nocapture
 SARAGOSSA_REQUIRE_REAL_MODELS=1 taskpolicy -b cargo test --offline --locked --release --lib external_embedder_strict_parity_matches_sentence_transformers -- --ignored --nocapture
 SARAGOSSA_REQUIRE_REAL_MODELS=1 taskpolicy -b cargo test --offline --locked --release --lib external_whisper_ -- --ignored --nocapture --test-threads=1
-# Comparaison Rust des logits : quatre oracles stricts et deux rapports bf16.
+# Rust logits comparison: four strict oracles and two bf16 reports.
 SARAGOSSA_REQUIRE_REAL_MODELS=1 "$REF_PYTHON" -I -B tools/gpulock.py run \
   --owner goldens-reference --prio 10 -- \
   taskpolicy -b cargo test --offline --locked --features metal --lib golden::logits::external_logits_ \
   -- --ignored --nocapture --test-threads=1
 ```
 
-Pour comparer uniquement les nouveaux contrôles stricts float32 après capture :
+To compare only the new strict float32 controls after capture:
 
 ```sh
 (
@@ -390,153 +394,154 @@ Pour comparer uniquement les nouveaux contrôles stricts float32 après capture 
 )
 ```
 
-Pour les rapports bf16, reprendre cette boucle avec
-`"golden::logits::external_logits_${model}"` (sans `_f32`, conserver `--exact`).
-Les comparaisons dédiées exigent les captures, même si l'inventaire indique
-encore `pending_capture` ; seul le test de lecture autorise leur absence.
+For the bf16 reports, reuse this loop with
+`"golden::logits::external_logits_${model}"` (without `_f32`, keep `--exact`).
+The dedicated comparisons require the captures, even if the inventory still
+says `pending_capture`; only the read test allows their absence.
 
-Aucun écart n'autorise à régénérer une référence depuis Rust ni à modifier les
-seuils. Les tests de lecture demeurent actifs sans assets locaux.
+No discrepancy authorizes regenerating a reference from Rust or changing the
+thresholds. The read tests stay active without local assets.
 
-## Suivi des ecarts
+<a id="suivi-des-ecarts"></a>
 
-Les corrections de main (PR #159) résolvent les **21 anciens écarts sur
-28 templates** et les **5 anciens écarts sur 8 cas serve**. Les listes
-`KNOWN_DIFFERENCES` de `src/golden/chat.rs` et
-`src/serve/state/reference_goldens.rs` sont désormais vides. Les références
-restent inchangées : l'ordre des clés JSON est conservé pour les outils et
-appels, et les profils Qwen3.8/Qwen3.6 ainsi que le rendu Gemma 4 suivent main.
-Les deux rejets Gemma3 sont comparés comme des erreurs de template attendues.
-Le suivi direct et l'oracle strict sont actifs, sans poids ni tokenizer local.
+## Tracking of discrepancies
 
-Le chemin serve appelle `LoadedModel::prompt_encoding`, vérifie les huit cas
-exposés et reste ignoré car il exige les tokenizers locaux. Les erreurs
-techniques ne sont pas des écarts acceptables : un rejet de rôle exige la
-catégorie HTTP et le message précis d'alternance des rôles. Sa parité est
-attendue selon main ; cette fusion sans modèles ne la remesure pas.
+The fixes on main (PR #159) resolve the **21 former discrepancies out of 28
+templates** and the **5 former discrepancies out of 8 serve cases**. The
+`KNOWN_DIFFERENCES` lists in `src/golden/chat.rs` and
+`src/serve/state/reference_goldens.rs` are now empty. The references stay
+unchanged: the order of JSON keys is kept for tools and calls, and the
+Qwen3.8/Qwen3.6 profiles and the Gemma 4 rendering follow main. The two Gemma3
+rejections are compared as expected template errors. Direct tracking and the
+strict oracle are active, with no weights or local tokenizer.
 
-L'embedder exige toujours uniquement `8/query` (requête vide). Un écart qui
-apparaît **ou disparaît** fait échouer son suivi. Son oracle strict reste
-ignoré et exige zéro écart, avec les seuils inchangés 0,9999 / 0,001.
-L'adaptateur Anthropic et les réponses HTTP de tool calling ne sont pas
-couverts par ces goldens.
+The serve path calls `LoadedModel::prompt_encoding`, checks the eight exposed
+cases and stays ignored because it requires the local tokenizers. Technical
+errors are not acceptable discrepancies: a role rejection requires the HTTP
+category and the exact role-alternation message. Its parity is expected per
+main; this merge without models does not remeasure it.
 
-## Résultats de capture et écarts historiques
+The embedder still requires only `8/query` (empty query). A discrepancy that
+appears **or disappears** makes its tracking fail. Its strict oracle stays
+ignored and requires zero discrepancies, with the thresholds unchanged at
+0.9999 / 0.001. The Anthropic adapter and the HTTP tool-calling responses are
+not covered by these goldens.
 
-Capture CPU du 2026-11-11 : templates **55 651 octets** (28 cas, dont deux
-rejets Gemma3, plus constat d'absence TTS), embedder **33 175 octets**, Whisper
-**4 322 octets**, headers compris. Ces résultats CPU historiques sont conservés ;
-l’inventaire logits ci-dessus remplace l’ancien statut global d’attente.
+## Capture results and historical discrepancies
 
-Avant les corrections de main, le test direct constatait **21 écarts sur 28 cas** :
+CPU capture of 2026-11-11: templates **55,651 bytes** (28 cases, including two
+Gemma3 rejections, plus the TTS absence finding), embedder **33,175 bytes**,
+Whisper **4,322 bytes**, headers included. These historical CPU results are
+kept; the logits inventory above replaces the old global pending status.
 
-| Modèle | Écarts | Détail |
+Before the fixes on main, the direct test found **21 discrepancies out of 28 cases**:
+
+| Model | Discrepancies | Detail |
 |---|---:|---|
-| Qwen3.8 | 8/8 | L'historique assistant de référence inclut un bloc think vide ; thinking=true ajoute aussi un préambule système « Reasoning effort is set to xhigh » et ouvre `<think>`. Le rendu Rust direct omet ces éléments. Les quatre cas outils divergent aussi sur les déclarations et appels. |
-| Qwen3.6 MoE | 5/8 | La génération thinking=true doit ouvrir `<think>\n`. Les quatre cas outils omettent côté Rust les déclarations et appels au format `<function=…>/<parameter=…>`. Les trois autres cas multi-tours correspondent. |
-| Gemma3 | 2/4 | Transformers rejette la conversation avec rôle tool (« Conversation roles must alternate… »), que Rust rend sans validation. Les deux conversations multi-tours correspondent, BOS inclus. |
-| Gemma4 | 6/8 | Thinking=true doit insérer `<|think|>` dans le système (deux cas multi-tours). Les quatre cas outils divergent sur les blocs declaration/call/response et l'enchaînement des tours. Les deux cas multi-tours thinking=false correspondent. |
+| Qwen3.8 | 8/8 | The reference assistant history includes an empty think block; thinking=true also adds a system preamble "Reasoning effort is set to xhigh" and opens `<think>`. The direct Rust rendering omits these elements. The four tool cases also diverge on declarations and calls. |
+| Qwen3.6 MoE | 5/8 | Generation with thinking=true must open `<think>\n`. On the Rust side, the four tool cases omit the declarations and calls in the `<function=…>/<parameter=…>` format. The other three multi-turn cases match. |
+| Gemma3 | 2/4 | Transformers rejects the conversation with a tool role ("Conversation roles must alternate…"), which Rust renders without validation. The two multi-turn conversations match, BOS included. |
+| Gemma4 | 6/8 | Thinking=true must insert `<|think|>` in the system turn (two multi-turn cases). The four tool cases diverge on the declaration/call/response blocks and the turn sequencing. The two multi-turn cases with thinking=false match. |
 
-Ce tableau conserve le diagnostic historique ; ces écarts de rendu sont
-résolus par main. Aucun texte de référence n'a été modifié. Les assertions
-indiquent le premier octet divergent et les deux textes complets.
+This table keeps the historical diagnosis; these rendering discrepancies are
+resolved by main. No reference text was modified. The assertions give the first
+diverging byte and both full texts.
 
-Le chemin réel `serve::LoadedModel::prompt_encoding` constatait **5 écarts sur
-8 cas exposés par serve** : les quatre conversations outils divergent ; le
-multi-tour Qwen3.6 thinking=false diverge aussi, car serve ajoute un bloc
-think vide à l'historique assistant alors que ce tokenizer ne l'ajoute pas.
-Les multi-tours Qwen3.8, Gemma3 et Gemma4 correspondent après encodage, BOS
-compris. Le test de lecture des fixtures du binaire passe.
+The real path `serve::LoadedModel::prompt_encoding` found **5 discrepancies out
+of the 8 cases exposed by serve**: the four tool conversations diverge; the
+Qwen3.6 multi-turn with thinking=false also diverges, because serve adds an
+empty think block to the assistant history while this tokenizer does not. The
+Qwen3.8, Gemma3 and Gemma4 multi-turns match after encoding, BOS included. The
+binary's fixture read test passes.
 
-Embedder : **19/20 cas passent** (cosinus arrondi à 1,000000000, max |diff|
-≤ 1,9 × 10⁻⁷). Le cas 8, requête vide avec préfixe `query: `, échoue :
-cosinus **0,9545245355935004**, max |diff| **0,056011915**. Le vecteur de référence
-est conservé, ainsi que les seuils initiaux 0,9999 / 0,001.
-Le tokenizer chargé directement depuis `tokenizer.json` distingue `query: `
-(IDs `[0, 41, 1294, 12, 6, 2]`) de `query:` (`[0, 41, 1294, 12, 2]`) :
-l'espace final produit le token `▁` 6. En revanche, `AutoTokenizer`
-(`XLMRobertaTokenizer`, transformers 5.22.2), utilisé par sentence-transformers,
-renvoie `[0, 41, 1294, 12, 2]` pour les deux chaînes. Cette divergence de
-tokenisation est vérifiée sur les fichiers locaux ; les 19 cas non vides
-isolent une parité numérique bien plus serrée que le seuil initial.
+Embedder: **19/20 cases pass** (cosine rounded to 1.000000000, max |diff|
+≤ 1.9 × 10⁻⁷). Case 8, an empty query with the prefix `query: `, fails: cosine
+**0.9545245355935004**, max |diff| **0.056011915**. The reference vector is
+kept, as are the initial thresholds 0.9999 / 0.001. The tokenizer loaded
+directly from `tokenizer.json` distinguishes `query: ` (IDs
+`[0, 41, 1294, 12, 6, 2]`) from `query:` (`[0, 41, 1294, 12, 2]`): the trailing
+space produces the token `▁` 6. By contrast, `AutoTokenizer`
+(`XLMRobertaTokenizer`, transformers 5.22.2), used by sentence-transformers,
+returns `[0, 41, 1294, 12, 2]` for both strings. This tokenization divergence
+is verified on the local files; the 19 non-empty cases show a numerical parity
+much tighter than the initial threshold.
 
-Whisper-small : texte et **34 tokens identiques** entre le décodeur Rust CPU
-et transformers. Texte obtenu par les deux implémentations :
+Whisper-small: text and **34 identical tokens** between the Rust CPU decoder
+and transformers. Text obtained by both implementations:
 « Elle voyait l'avenir non pas avec terreur, suit était un sentiment vise,
-mais avec un dégoût bien rare à son âge. » La formulation est conservée telle
-que transcrite ; il ne s'agit pas d'une correction humaine de l'audio.
-Whisper-tiny : texte et **35 tokens identiques** également. Texte obtenu :
+mais avec un dégoût bien rare à son âge. » The wording is kept as transcribed;
+it is not a human correction of the audio.
+Whisper-tiny: text and **35 identical tokens** as well. Text obtained:
 « Elle voyait l'avenir non pas avec terreur, suité t'es un sentiment visse,
-mais avec un découpe bien rare à son âge. » Les deux oracles CPU passent
-(2/2) ; aucun écart texte/tokens n'est observé sur cet extrait. Les horodatages
-restent une référence externe sans équivalent retourné par l'API Rust.
+mais avec un découpe bien rare à son âge. » Both CPU oracles pass (2/2); no
+text/token discrepancy is observed on this excerpt. The timestamps remain an
+external reference with no equivalent returned by the Rust API.
 
-Vérifications historiques avant fusion, effectuées avec `taskpolicy -b` : `cargo fmt --all -- --check`,
-`cargo clippy --all-targets --all-features -- -D warnings` et `cargo build`
-passent. Les cinq tests actifs de lecture/métriques de la bibliothèque et
-celui du chemin serve passent. Les oracles ignorés restent volontairement
-stricts et échouent sur les écarts de parité décrits ci-dessus.
-La suite `cargo test --lib` a aussi signalé un échec du test existant
-`metal_backend::sparse::tests::missing_or_late_proof_never_recycles`, hors des
-fichiers modifiés. Son rejeu isolé passe (1/1) ; le passage debug n'est donc
-pas validé.
-Ce passage debug a été interrompu après près d'une heure d'exécution des
-tests : les trois oracles CPU d'attention sink préexistants calculaient
-encore leurs références. Les comparaisons des nouvelles fixtures étaient
-toutes terminées.
+Historical checks before the merge, run with `taskpolicy -b`:
+`cargo fmt --all -- --check`,
+`cargo clippy --all-targets --all-features -- -D warnings` and `cargo build`
+pass. The five active read/metrics tests of the library and the one for the
+serve path pass. The ignored oracles stay deliberately strict and fail on the
+parity discrepancies described above.
+The `cargo test --lib` suite also reported a failure in the existing test
+`metal_backend::sparse::tests::missing_or_late_proof_never_recycles`, outside
+the modified files. Its isolated rerun passes (1/1); the debug run is
+therefore not validated.
+This debug run was interrupted after nearly an hour of test execution: the
+three pre-existing attention-sink CPU oracles were still computing their
+references. The comparisons of the new fixtures had all finished.
 
-La suite complète `cargo test --release --lib`, exécutée ensuite sans
-changement de test ni de seuil, passe : **759 réussis, 184 ignorés, 0 échec**.
-Les 184 tests ignorés incluent les oracles réels lancés séparément ci-dessus.
-Les trois oracles d'attention sink et le test sparse passent dans ce profil.
+The full `cargo test --release --lib` suite, run afterwards with no change to
+tests or thresholds, passes: **759 passed, 184 ignored, 0 failed**.
+The 184 ignored tests include the real oracles launched separately above.
+The three attention-sink oracles and the sparse test pass in this profile.
 
 
-## Validation du suivi (sans modèles, 2026-11-11)
+## Tracking validation (no models, 2026-11-11)
 
-Exécutés sous `taskpolicy -b`, en mode Cargo hors ligne : fmt, clippy
-`--all-targets --all-features -- -D warnings`, build et
-`cargo test --no-default-features --lib` : **374 réussis, 37 ignorés**.
-La désactivation des fonctionnalités par défaut exclut Metal ; aucun GPU ni
-poids réel n’a été utilisé. Le test CPU de quantification utilisait trois
-accesseurs réservés à Metal : il consulte désormais les mêmes données internes
-sans ces accesseurs, avec les mêmes assertions. Le profil sans fonctionnalités
-émet encore des avertissements préexistants ; le clippy toutes fonctionnalités
-passe avec les avertissements traités comme erreurs.
+Run under `taskpolicy -b`, in offline Cargo mode: fmt, clippy
+`--all-targets --all-features -- -D warnings`, build and
+`cargo test --no-default-features --lib`: **374 passed, 37 ignored**.
+Disabling the default features excludes Metal; no GPU or real weights were
+used. The CPU quantization test used three accessors reserved for Metal: it now
+reads the same internal data without these accessors, with the same assertions.
+The profile without features still emits pre-existing warnings; clippy with all
+features passes with warnings treated as errors.
 
-Les deux tests serve sans assets passent (lecture et catégorie de rejet), ainsi
-que les quatre tests stdlib de versions Python. Les sept versions épinglées ont
-été vérifiées dans l’environnement de capture existant, sans import de moteur.
-À cette date, des lancements négatifs dédiés confirmaient l’échec sans assets pour serve,
-embedder et Whisper ; l’oracle strict de chat échouait sur les 21 écarts alors attendus.
-Ces constats sont remplacés par le suivi actuel ci-dessus.
-Les comparaisons numériques avec modèles restent à exécuter par l’opérateur.
-Les 65 fichiers de captures/références présents au début de cette correction
-sont identiques octet pour octet ; seul le manifeste d’attente est remplacé.
+The two serve tests without assets pass (read and rejection category), as do
+the four stdlib Python version tests. The seven pinned versions were verified
+in the existing capture environment, without any engine import. At that date,
+dedicated negative runs confirmed the failure without assets for serve,
+embedder and Whisper; the strict chat oracle failed on the 21 discrepancies
+then expected. These findings are replaced by the current tracking above.
+The numerical comparisons with models remain to be run by the operator.
+The 65 capture/reference files present at the start of this correction are
+byte-for-byte identical; only the pending manifest is replaced.
 
-## Diagnostic couche par couche — Gemma 4 MoE
+## Layer-by-layer diagnostic — Gemma 4 MoE
 
-Ces outils capturent le **pas 0** : un prefill sur les IDs exacts du prompt,
-les activations de toutes ses positions, puis les logits de sa dernière position
-après softcap (avant log-softmax). Aucun tokenizer n'est appelé pour construire
-le prompt. Ils ne génèrent pas de continuation.
+These tools capture **step 0**: a prefill on the exact prompt IDs, the
+activations of all its positions, then the logits of its last position after
+softcap (before log-softmax). No tokenizer is called to build the prompt. They
+do not generate a continuation.
 
-Le JSON du golden est un index de provenance ; les `prompt_ids` sont dans le
-payload UTF-8 `.bin` adjacent. L'extraction vérifie son SHA256. Le prompt 0 du
-golden Gemma 4 contient `[53406, 236764, 2185, 520, 236789, 101652]`.
+The golden's JSON is a provenance index; the `prompt_ids` are in the adjacent
+UTF-8 `.bin` payload. Extraction verifies its SHA256. Prompt 0 of the Gemma 4
+golden contains `[53406, 236764, 2185, 520, 236789, 101652]`.
 
-### Exécution locale
+### Local execution
 
-Définir les chemins locaux, hors dépôt public :
+Set the local paths, outside the public repository:
 
 ```sh
-export REF_PYTHON=/chemin/vers/venv-ref/bin/python
-export GOLD_WORKTREE=/chemin/vers/worktree/tool-gold
-export SARAGOSSA_GEMMA4_DIR=/chemin/vers/checkpoint-local
+export REF_PYTHON=/path/to/venv-ref/bin/python
+export GOLD_WORKTREE=/path/to/worktree/tool-gold
+export SARAGOSSA_GEMMA4_DIR=/path/to/local-checkpoint
 export DUMP_ROOT="$(mktemp -d /tmp/gemma4-layers.XXXXXX)"
 ```
 
-Depuis la racine du worktree de diagnostic, préparer les IDs et le binaire
-(sans inférence ni GPU, sans téléchargement) :
+From the root of the diagnostic worktree, prepare the IDs and the binary
+(no inference or GPU, no download):
 
 ```sh
 "$REF_PYTHON" -I -B tools/goldens/dump_layers_mlx.py \
@@ -545,8 +550,8 @@ Depuis la racine du worktree de diagnostic, préparer les IDs et le binaire
 taskpolicy -b cargo build --offline --release --example dump_layers
 ```
 
-Lancer ensuite chaque capture sous le verrou de l'opérateur. Le lanceur fourni
-par le dépôt peut exécuter les trois commandes séquentiellement :
+Then run each capture under the operator's lock. The launcher supplied by the
+repository can run the three commands sequentially:
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner gemma4-layers-mlx --prio 10 -- \
@@ -564,27 +569,26 @@ python3 -I -B tools/gpulock.py run --owner gemma4-layers-metal --prio 10 -- \
   "$SARAGOSSA_GEMMA4_DIR" "$DUMP_ROOT/prompt0.json" "$DUMP_ROOT/metal" metal
 ```
 
-Le backend par défaut du binaire est `metal`. `cpu` n'instancie aucun executor
-Metal. Le chemin Metal capturé est le prefill **per-op**, forcé par
-`SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0`. Le diagnostic court-circuite
-uniquement le prefix cache et les snapshots disque ; il conserve les réglages
-usuels de batching/chunking. Les captures sont agrégées par position si le
-prefill est découpé ou tokenwise. Le chemin résident fusionné, par défaut
-jusqu'à 4100 tokens, est explicitement refusé, car ses
-sous-étapes ne sont pas instrumentées. Ce diagnostic ne qualifie pas le decode
-entièrement résident.
+The binary's default backend is `metal`. `cpu` instantiates no Metal executor.
+The captured Metal path is the **per-op** prefill, forced by
+`SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0`. The diagnostic bypasses only the
+prefix cache and the disk snapshots; it keeps the usual batching/chunking
+settings. Captures are aggregated by position if the prefill is split or
+tokenwise. The fused resident path, the default up to 4100 tokens, is
+explicitly refused, because its sub-steps are not instrumented. This
+diagnostic does not qualify the fully resident decode.
 
-Côté bibliothèque, `CausalDecoder::dump_gemma4_layers(prompt, directory)` est
-exposé sous la feature existante `devtools`. Les observations sont limitées au
-thread appelant et désactivées hors de cette portée. Les sorties sont copiées,
-sans remplacement des calculs ni changement du dtype. Les modèles autres que
-Gemma 4 MoE sont refusés. MLX utilise `load_model(Path)` sur les shards locaux,
-sans téléchargement ni chargement du tokenizer. Versions exigées :
-`mlx-lm==0.32.2`, `mlx==0.32.4` ; NumPy est utilisé pour le format et la comparaison.
-Les méthodes originales de `gemma4_text.py` et de ses modules sont enveloppées
-en mémoire puis restaurées, sans modification du paquet.
+On the library side, `CausalDecoder::dump_gemma4_layers(prompt, directory)` is
+exposed under the existing `devtools` feature. Observations are limited to the
+calling thread and disabled outside that scope. Outputs are copied, with no
+replacement of the computations and no dtype change. Models other than Gemma 4
+MoE are refused. MLX uses `load_model(Path)` on the local shards, with no
+download and no tokenizer loading. Required versions: `mlx-lm==0.32.2`,
+`mlx==0.32.4`; NumPy is used for the format and the comparison. The original
+methods of `gemma4_text.py` and its modules are wrapped in memory then
+restored, without modifying the package.
 
-Comparer sur CPU, hors verrou :
+Compare on CPU, outside the lock:
 
 ```sh
 "$REF_PYTHON" -I -B tools/goldens/compare_layers.py "$DUMP_ROOT/mlx" "$DUMP_ROOT/cpu" \
@@ -595,70 +599,70 @@ Comparer sur CPU, hors verrou :
   --json "$DUMP_ROOT/cpu-metal.json"
 ```
 
-Codes de sortie : **0** accord selon les seuils, **1** divergence, **2** capture
-invalide. Un code 1 est attendu lors du diagnostic : lancer les comparaisons
-séparément si le shell utilise `set -e`. Les répertoires et rapports existants
-ne sont jamais écrasés.
+Exit codes: **0** agreement per the thresholds, **1** divergence, **2** invalid
+capture. A code 1 is expected during the diagnostic: run the comparisons
+separately if the shell uses `set -e`. Existing directories and reports are
+never overwritten.
 
-### Points de mesure et format
+### Measurement points and format
 
-Chaque répertoire contient `index.json` et un fichier par point : float32 IEEE
-754 little-endian, contigu en ordre C, forme `[tokens, largeur]`. Les logits et
-`final_norm` ne gardent que la dernière position, forme `[1, largeur]`. Les
-valeurs BF16 de MLX sont converties **après le calcul**, uniquement pour écrire
-le fichier ; `source_dtype` conserve le dtype observé. `index.json` n'est écrit
-qu'après une capture complète. Une interruption laisse un répertoire incomplet,
-que le comparateur refuse.
+Each directory contains `index.json` and one file per point: IEEE 754
+little-endian float32, contiguous in C order, shape `[tokens, width]`. The
+logits and `final_norm` keep only the last position, shape `[1, width]`. MLX
+BF16 values are converted **after the computation**, only to write the file;
+`source_dtype` keeps the observed dtype. `index.json` is written only after a
+complete capture. An interruption leaves an incomplete directory, which the
+comparator refuses.
 
-| Point | Valeur observée |
+| Point | Observed value |
 |---|---|
-| `embeddings` | Embeddings après multiplication par l'échelle Gemma |
-| `input` | Entrée de couche |
-| `attention_input` | Après `input_layernorm` |
-| `attention_raw` | Projection O de l'attention, avant norme post-attention |
-| `attention_out` | Après norme post-attention, avant addition résiduelle |
-| `post_attention_residual` | Entrée de couche + `attention_out` ; source du routeur |
-| `dense_input`, `dense_raw`, `dense_out` | Norme d'entrée dense, MLP dense, norme de sortie dense |
-| `router_input`, `router_logits` | Entrée normalisée du routeur, scores avant top-k |
-| `router_indices`, `router_weights` | Experts triés par ID, poids softmax après modulation par expert |
-| `moe_input`, `moe_raw`, `moe_out` | Norme d'entrée experts, somme pondérée des experts, norme de sortie MoE |
-| `ffn_sum` | Addition des branches dense et MoE normalisées |
-| `ffn_out` | Après norme feed-forward commune, avant résiduel |
-| `pre_scalar` | Résiduel post-attention + `ffn_out`, avant `layer_scalar` |
-| `output` | Sortie de couche après `layer_scalar` |
-| `final_norm`, `logits` | Norme finale et tête après softcap, dernière position |
+| `embeddings` | Embeddings after multiplication by the Gemma scale |
+| `input` | Layer input |
+| `attention_input` | After `input_layernorm` |
+| `attention_raw` | Attention O projection, before the post-attention norm |
+| `attention_out` | After the post-attention norm, before the residual addition |
+| `post_attention_residual` | Layer input + `attention_out`; router source |
+| `dense_input`, `dense_raw`, `dense_out` | Dense input norm, dense MLP, dense output norm |
+| `router_input`, `router_logits` | Normalized router input, scores before top-k |
+| `router_indices`, `router_weights` | Experts sorted by ID, softmax weights after per-expert modulation |
+| `moe_input`, `moe_raw`, `moe_out` | Experts input norm, weighted sum of the experts, MoE output norm |
+| `ffn_sum` | Sum of the normalized dense and MoE branches |
+| `ffn_out` | After the shared feed-forward norm, before the residual |
+| `pre_scalar` | Post-attention residual + `ffn_out`, before `layer_scalar` |
+| `output` | Layer output after `layer_scalar` |
+| `final_norm`, `logits` | Final norm and head after softcap, last position |
 
-`pre_scalar` côté MLX est la seule expression recalculée pour observation :
-`residual + ffn_out`, dans le dtype original. Elle ne remplace aucune valeur
-consommée par le modèle. Les indices d'experts sont des entiers exactement
-représentables en f32. Le tri affecte uniquement les copies de diagnostic.
+On the MLX side, `pre_scalar` is the only expression recomputed for
+observation: `residual + ffn_out`, in the original dtype. It replaces no value
+consumed by the model. Expert indices are integers exactly representable in
+f32. The sort affects only the diagnostic copies.
 
-### Lecture des résultats
+### Reading the results
 
-Le comparateur donne, par point et par couche : maximum absolu, erreur relative
-L-inf (`max|diff| / max|référence|`), maximum relatif élémentaire (dénominateur
-borné par `atol`), cosinus global, pire cosinus par position et maximum absolu
-sur la dernière position. Le rapport JSON conserve aussi la position/coordonnée
-du maximum, la première position hors seuil et le nombre d'éléments hors seuil.
-Les NaN/Inf, formes incompatibles, points manquants et prompts différents sont
-refusés, jamais assimilés à un accord.
+For each point and layer, the comparator gives: absolute maximum, relative L-inf
+error (`max|diff| / max|reference|`), elementwise relative maximum (denominator
+bounded by `atol`), global cosine, worst per-position cosine and absolute
+maximum on the last position. The JSON report also keeps the position/coordinate
+of the maximum, the first position beyond the threshold and the number of
+elements beyond the threshold. NaN/Inf, incompatible shapes, missing points and
+different prompts are refused, never treated as agreement.
 
-Par défaut, une différence est significative dès qu'un élément vérifie
-`abs(diff) > 1e-5 + 1e-3 * abs(référence)` ou qu'un cosinus par position est
-inférieur à `0.99999`. Ces seuils **diagnostiques** sont configurables via
-`--atol`, `--rtol`, `--min-cosine` ; ils ne sont pas un contrat d'équivalence BF16.
-Les ensembles d'experts sont comparés exactement, quels que soient ces seuils.
-Un changement d'experts affiche les IDs et la marge entre les scores classés
-k et k+1 pour chaque backend. Le greedy final est affiché séparément.
+By default, a difference is significant as soon as one element satisfies
+`abs(diff) > 1e-5 + 1e-3 * abs(reference)` or a per-position cosine is below
+`0.99999`. These **diagnostic** thresholds are configurable through `--atol`,
+`--rtol`, `--min-cosine`; they are not a BF16 equivalence contract. Expert sets
+are compared exactly, whatever these thresholds. A change of experts prints the
+IDs and the margin between the ranked scores k and k+1 for each backend. The
+final greedy is printed separately.
 
-La première divergence est cherchée dans l'ordre des couches puis dans l'ordre
-des dépendances ci-dessus. Les branches dense, routeur et experts partagent une
-entrée et certaines de leurs opérations sont indépendantes. Une divergence à
-`embeddings` ou `input` peut se propager partout : cela ne démontre pas un défaut
-dans chaque sous-étape suivante. Les sous-opérations internes de l'attention
-(Q/K, RoPE, SDPA) ne sont pas séparées dans cette première instrumentation.
+The first divergence is searched in layer order, then in the dependency order
+above. The dense, router and experts branches share an input and some of their
+operations are independent. A divergence at `embeddings` or `input` can
+propagate everywhere: this does not show a defect in each following sub-step.
+The internal attention sub-operations (Q/K, RoPE, SDPA) are not separated in
+this first instrumentation.
 
-Pour tester la piste BF16, effectuer une capture de contrôle MLX distincte :
+To test the BF16 hypothesis, make a separate MLX control capture:
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner gemma4-layers-mlx-f32 --prio 10 -- \
@@ -668,11 +672,12 @@ python3 -I -B tools/gpulock.py run --owner gemma4-layers-mlx-f32 --prio 10 -- \
 "$REF_PYTHON" -I -B tools/goldens/compare_layers.py "$DUMP_ROOT/mlx-f32" "$DUMP_ROOT/cpu"
 ```
 
-Ce contrôle convertit les paramètres flottants et les scales en F32, en gardant
-les poids quantifiés empaquetés. Il modifie le dtype de tout le forward, y
-compris les constantes d'échelle : il ne suffit pas à isoler le seul routeur.
+This control converts the floating-point parameters and the scales to F32,
+keeping the packed quantized weights. It changes the dtype of the whole
+forward pass, scale constants included: it is not enough to isolate the router
+alone.
 
-### Vérification sans GPU ni modèle réel
+### Check without GPU or real model
 
 ```sh
 "$REF_PYTHON" -I -B tools/goldens/test_layers.py
@@ -682,7 +687,7 @@ taskpolicy -b cargo build --offline
 taskpolicy -b cargo test --offline --lib --no-default-features --features devtools
 ```
 
-Les tests Rust utilisent la fixture synthétique Gemma 4 : ils vérifient que la
-capture laisse les logits inchangés, couvre tous les points et positions,
-respecte les frontières résiduelles et refuse l'écrasement. Metal est désactivé
-pour les tests bibliothèque car des tests GPU existants ne sont pas ignorés.
+The Rust tests use the synthetic Gemma 4 fixture: they check that the capture
+leaves the logits unchanged, covers all points and positions, respects the
+residual boundaries and refuses overwriting. Metal is disabled for the library
+tests because some existing GPU tests are not ignored.

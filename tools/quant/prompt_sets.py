@@ -1,13 +1,13 @@
-"""Ensembles de prompts figés de la campagne quant : sélection, validation aveugle.
+"""Frozen prompt sets of the quant campaign: selection, blind validation.
 
-  python3 -I prompt_sets.py                          # auto-tests stdlib
-  python3 -I prompt_sets.py check sets/*.json        # disjonction + SHA-256
+  python3 -I prompt_sets.py                          # stdlib self-tests
+  python3 -I prompt_sets.py check sets/*.json        # disjointness + SHA-256
   python3 -I prompt_sets.py build-validation --no-robots DIR --aya DIR --out sets/validation.json
 
-La validation vient d'autres provenances que la sélection (no_robots test,
-aya_dataset test) ; elle n'est ouverte que sur les finalistes. Deux ensembles
-sont disjoints s'ils ne partagent aucune fenêtre de 32 caractères alphanumériques
-après normalisation NFKC et casse : cela couvre la copie, pas la paraphrase.
+The validation set comes from different sources than the selection (no_robots test,
+aya_dataset test); it is opened only on the finalists. Two sets
+are disjoint if they share no 32-character alphanumeric window
+after NFKC normalization and case folding: this covers copying, not paraphrase.
 """
 import argparse
 import glob
@@ -35,15 +35,15 @@ def load(path):
     prompts = data["prompts"]
     ids = [p["id"] for p in prompts]
     if len(set(ids)) != len(ids):
-        raise ValueError(f"identifiants dupliqués dans {path}")
+        raise ValueError(f"duplicate identifiers in {path}")
     for p in prompts:
         if p["category"] not in CATEGORIES or not p["prompt"].strip():
-            raise ValueError(f"prompt invalide : {p['id']}")
+            raise ValueError(f"invalid prompt: {p['id']}")
     return prompts
 
 
 def overlaps(a, b):
-    """Paires (id_a, id_b) qui partagent une fenêtre normalisée."""
+    """Pairs (id_a, id_b) that share a normalized window."""
     index = {}
     for p in a:
         for w in windows(p["prompt"]):
@@ -61,13 +61,13 @@ def check(paths):
     names = list(sets)
     problems = []
     for name in names:
-        # Doublons internes : même test, en excluant la paire (p, p).
+        # Internal duplicates: same test, excluding the pair (p, p).
         problems += [(name, x, y) for x, y in overlaps(sets[name], sets[name])]
     for i, a in enumerate(names):
         for b in names[i + 1:]:
             problems += [(f"{a}|{b}", x, y) for x, y in overlaps(sets[a], sets[b])]
     if problems:
-        raise ValueError(f"ensembles non disjoints : {problems}")
+        raise ValueError(f"sets not disjoint: {problems}")
     return {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths}
 
 
@@ -79,13 +79,13 @@ def _rows(directory):
 
 
 def build_validation(no_robots, aya):
-    """Règle déterministe, fixée avant toute lecture des réponses du modèle.
+    """Deterministic rule, fixed before reading any model response.
 
-    no_robots : premier tour utilisateur seul (pas de message système), 40-600
-    caractères, réponse de référence > 600 caractères ; 5 Coding, puis 2 de
-    chacune des catégories Generation, Open QA, Brainstorm, dans l'ordre des lignes.
-    aya : 1 prompt par langue (turc, arabe, portugais, chinois, telugu), 30-400
-    caractères, réponse de référence > 400 caractères.
+    no_robots: first user turn only (no system message), 40-600
+    characters, reference answer > 600 characters; 5 Coding, then 2 from
+    each of the Generation, Open QA, Brainstorm categories, in row order.
+    aya: 1 prompt per language (Turkish, Arabic, Portuguese, Chinese, Telugu), 30-400
+    characters, reference answer > 400 characters.
     """
     quota = {"Coding": 5, "Generation": 2, "Open QA": 2, "Brainstorm": 2}
     prompts = []
@@ -108,9 +108,9 @@ def build_validation(no_robots, aya):
                                 source=f"CohereLabs/aya_dataset test row {idx} ({row['language']})",
                                 prompt=row["inputs"]))
     if any(quota.values()) or languages:
-        raise ValueError(f"sources insuffisantes : {quota}, {languages}")
+        raise ValueError(f"insufficient sources: {quota}, {languages}")
     return dict(name="validation", provenance="HuggingFaceH4/no_robots (test) + CohereLabs/aya_dataset (test), "
-                "datasets-server, 21 nov. 2026 ; ouverte une seule fois sur les finalistes (E4)",
+                "datasets-server, 21 Nov 2026; opened only once, on the finalists (E4)",
                 prompts=prompts)
 
 
@@ -134,7 +134,7 @@ def _self_check():
 def main():
     if len(sys.argv) == 1:
         _self_check()
-        print("prompt_sets: auto-tests stdlib ok")
+        print("prompt_sets: stdlib self-tests ok")
         return
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -149,7 +149,7 @@ def main():
         print(json.dumps({str(k): v for k, v in check(args.paths).items()}, indent=2))
     else:
         if args.out.exists():
-            raise SystemExit(f"destination existante refusée : {args.out}")
+            raise SystemExit(f"existing destination refused: {args.out}")
         args.out.write_text(json.dumps(build_validation(args.no_robots, args.aya), ensure_ascii=False, indent=1)
                             + "\n", encoding="utf-8")
 

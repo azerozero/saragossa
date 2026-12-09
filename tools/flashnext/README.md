@@ -1,71 +1,71 @@
-# Oracles Flash-Next (`qwen4_exp`)
+# Flash-Next oracles (`qwen4_exp`)
 
-Outils Python qui produisent les sorties de référence de la référence CPU
-`src/qwen4_exp/`. Ils sont annexes au moteur : le crate ne les exécute jamais
-et n'en dépend pas à l'exécution.
+Python tools that produce the reference outputs for the CPU reference in
+`src/qwen4_exp/`. They sit alongside the engine: the crate never runs them
+and does not depend on them at runtime.
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `make_mini_fixture.py` | Fixture N1 `tests/fixtures/qwen4exp_mini` : petit modèle aléatoire exactement représentable en q4e8, sorties officielles transformers |
-| `oracle_dump.py` | Goldens N2 sur les vrais poids q4e8 : couches officielles, routage, scores QSA, `provenance.json` |
-| `oracle_common.py` | Lecture des poids q4e8, construction des couches officielles, capture des top-k |
+| `make_mini_fixture.py` | N1 fixture `tests/fixtures/qwen4exp_mini`: small random model exactly representable in q4e8, official transformers outputs |
+| `oracle_dump.py` | N2 goldens on the real q4e8 weights: official layers, routing, QSA scores, `provenance.json` |
+| `oracle_common.py` | Reading the q4e8 weights, building the official layers, capturing the top-k |
 
-## Dépendances de développement (hors crate)
+## Development dependencies (outside the crate)
 
-Ces versions sont épinglées : elles produisent les goldens et les sha figés.
+These versions are pinned: they produce the frozen goldens and shas.
 
-| Paquet | Version |
+| Package | Version |
 |---|---|
 | torch (CPU) | 2.14.1 |
 | transformers (module `qwen4_exp`) | 5.20.2 |
 | safetensors | 0.8.0 |
 | numpy | 2.5.4 |
-| tokenizers | entraîné par transformers |
+| tokenizers | trained by transformers |
 
-Installation dans un environnement virtuel jetable, hors du dépôt. Lancer
-toujours Python avec `-I` :
+Install in a throwaway virtual environment, outside the repository. Always run
+Python with `-I`:
 
 ```bash
 python3 -m venv /tmp/venv-flashnext
 /tmp/venv-flashnext/bin/pip install torch==2.14.1 transformers==5.20.2 safetensors==0.8.0 numpy==2.5.4
 ```
 
-## Régénérer la fixture N1
+## Regenerating the N1 fixture
 
 ```bash
 /tmp/venv-flashnext/bin/python -I tools/flashnext/make_mini_fixture.py tests/fixtures/qwen4exp_mini
 ```
 
-Graine par défaut : 20261110, modifiable par `FIXTURE_SEED`. Le script refuse
-une graine dont un routeur a une marge inférieure à 1e-4 au seuil du top-k. Il
-cherche aussi une entrée QSA à marge nette, supérieure à 1e-3, pour le golden
-`qsa_clear.*`.
+Default seed: 20261110, overridable with `FIXTURE_SEED`. The script rejects a
+seed for which a router has a margin below 1e-4 at the top-k threshold. It also
+searches for a QSA input with a clear margin, above 1e-3, for the
+`qsa_clear.*` golden.
 
-Après régénération, mettre à jour les sha256 figés dans
+After regenerating, update the frozen sha256 values in
 `src/qwen4_exp/tests.rs`.
 
-## Produire les goldens N2
+## Producing the N2 goldens
 
 ```bash
 Q=ai_model/Qwen3.8-Flash-Next-MLX-q4e8
-/tmp/venv-flashnext/bin/python -I tools/flashnext/oracle_dump.py --layers $Q $Q/tokenizer.json docs/perf/mtp-pairwise.md <sortie>
-/tmp/venv-flashnext/bin/python -I tools/flashnext/oracle_dump.py --full   $Q $Q/tokenizer.json <sortie>
-SARAGOSSA_QWEN4EXP_DIR=$Q SARAGOSSA_QWEN4EXP_GOLDEN=<sortie> \
+/tmp/venv-flashnext/bin/python -I tools/flashnext/oracle_dump.py --layers $Q $Q/tokenizer.json docs/perf/mtp-pairwise.md <output>
+/tmp/venv-flashnext/bin/python -I tools/flashnext/oracle_dump.py --full   $Q $Q/tokenizer.json <output>
+SARAGOSSA_QWEN4EXP_DIR=$Q SARAGOSSA_QWEN4EXP_GOLDEN=<output> \
   cargo test --release --lib qwen4_exp::tests::n2 -- --ignored --nocapture
 ```
 
-Coût : environ 2 min pour `--layers` (8000 tokens, 4 couches) et 18 min pour
-`--full`. Le pic est d'environ 17 Go, dont les experts f32 d'une couche, soit
-10 Go.
+Cost: about 2 min for `--layers` (8000 tokens, 4 layers) and 18 min for
+`--full`. The peak is about 17 GB, including the f32 experts of one layer, which
+take 10 GB.
 
-Chaque golden a sa propre entrée dans `provenance.json`. Les tests la vérifient
-avant l'inférence :
-- l'empreinte du golden ;
-- les empreintes de `config.json` et de chaque fichier de poids ouvert,
-  recalculées sur disque, dont `ngram/meta.json` et la table qu'il désigne ;
-- la version de transformers et le backend `sdpa`.
+Each golden has its own entry in `provenance.json`. The tests check it
+before inference:
+- the fingerprint of the golden;
+- the fingerprints of `config.json` and of each opened weight file,
+  recomputed on disk, including `ngram/meta.json` and the table it points to;
+- the transformers version and the `sdpa` backend.
 
-Un même dossier refuse des goldens d'origines différentes. La compatibilité est
-vérifiée avant le calcul, puis de nouveau avant une publication atomique : en
-cas de refus, les fichiers existants restent intacts. Vérification :
+A given directory rejects goldens from different origins. Compatibility is
+checked before the computation, then again before an atomic publication: on
+refusal, the existing files stay intact. Check with:
 `python -I tools/flashnext/oracle_dump.py --selftest`.

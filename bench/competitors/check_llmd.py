@@ -1,12 +1,12 @@
-"""Contrôle court de llmd, sous verrou GPU : mémoire selon les fractions et
-`prompt_tokens` de chaque prompt d'évaluation (décision post-validation).
+"""Short llmd check, under the GPU lock: memory according to the fractions and
+`prompt_tokens` of each evaluation prompt (post-validation decision).
 
-  python3 -I check_llmd.py RUN_DIR CTX GPU_FRAC CACHE_FRAC [PROMPT...] > sortie.json
+  python3 -I check_llmd.py RUN_DIR CTX GPU_FRAC CACHE_FRAC [PROMPT...] > output.json
 
-Lance llmd (lanceur du bench, environnement maîtrisé) avec ces fractions,
-relève l'empreinte après chargement (`proc_pid_rusage`, `vmmap`), puis envoie
-chaque prompt avec `max_tokens=1` et compare le `prompt_tokens` rapporté à la
-longueur attendue de `prompts.json` (le nonce y compte toujours 16 tokens).
+Launches llmd (bench launcher, controlled environment) with these fractions,
+records the footprint after loading (`proc_pid_rusage`, `vmmap`), then sends
+each prompt with `max_tokens=1` and compares the reported `prompt_tokens` with
+the expected length from `prompts.json` (the nonce always counts 16 tokens there).
 """
 
 import json
@@ -33,7 +33,7 @@ def main(run_dir, ctx, gpu_frac, cache_frac, prompt_ids):
     (run_dir / "logs").mkdir(exist_ok=True)
     log = run_dir / "logs" / f"check-llmd-{ctx}-{gpu_frac}-{cache_frac}-{int(time.time())}.log"
     if not run_matrix.wait_port_free(matrix["port"]):
-        raise SystemExit("port occupé")
+        raise SystemExit("port in use")
     eng = run_matrix.Engine(matrix, entry, log)
     report = {"ctx": ctx, "gpu_memory_fraction": gpu_frac, "cache_memory_fraction": cache_frac,
               "argv": eng.argv, "log": str(log), "prompts": []}
@@ -59,7 +59,7 @@ def main(run_dir, ctx, gpu_frac, cache_frac, prompt_ids):
         report["group_gone"] = eng.stop()
     print(json.dumps(report, indent=1))
     if not report["group_gone"]:
-        raise SystemExit("llmd survit à l'arrêt")
+        raise SystemExit("llmd survives shutdown")
 
 
 if __name__ == "__main__":

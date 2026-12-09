@@ -99,11 +99,11 @@ class Matrix:
         value = self.complete(body, anthropic, allow_empty=option == "max_tokens")
         if option == "max_tokens":
             reason = value["stop_reason"] if anthropic else value["choices"][0]["finish_reason"]
-            c.require(reason == ("max_tokens" if anthropic else "length"), "limite tokens non signalée")
+            c.require(reason == ("max_tokens" if anthropic else "length"), "token limit not reported")
         else:
             output = self.output(value, anthropic).casefold()
             expected = {"simple": "bonjour", "system": "saphir", "multi_turn": "orchidee"}[option]
-            c.require(expected in output, f"contenu minimal absent: {expected}")
+            c.require(expected in output, f"minimal content missing: {expected}")
 
     @staticmethod
     def output(value, anthropic=False):
@@ -114,8 +114,8 @@ class Matrix:
     def deterministic(self):
         body = self.chat_body(seed=42)
         first, second = self.complete(body), self.complete(body)
-        c.require(first["choices"] == second["choices"], "seed + température 0 non déterministe")
-        c.require(first["usage"] == second["usage"], "usage non déterministe")
+        c.require(first["choices"] == second["choices"], "seed + temperature 0 not deterministic")
+        c.require(first["usage"] == second["usage"], "usage not deterministic")
 
     def stops(self, anthropic=False):
         # Derive a stop from a deterministic baseline: absence alone is not proof
@@ -123,18 +123,18 @@ class Matrix:
         body = self.chat_body()
         baseline = self.complete(body, anthropic)
         words = re.findall(r"\w+", self.output(baseline, anthropic))
-        c.require(bool(words), "aucun mot pour le contrôle stop")
+        c.require(bool(words), "no word for the stop check")
         stop = words[0]
         body["stop_sequences" if anthropic else "stop"] = [stop]
         value = self.complete(body, anthropic, allow_empty=True)
-        c.require(stop not in self.output(value, anthropic), "stop divulgué dans la sortie")
+        c.require(stop not in self.output(value, anthropic), "stop leaked into the output")
         if anthropic:
             c.require(value["stop_reason"] == "stop_sequence" and value["stop_sequence"] == stop,
-                      "stop_sequences non appliqué")
+                      "stop_sequences not applied")
         else:
             c.require(value["choices"][0]["finish_reason"] == "stop", "finish_reason stop")
             c.require(value["usage"]["completion_tokens"] <= baseline["usage"]["completion_tokens"],
-                      "stop ne réduit pas la génération")
+                      "stop does not shorten the generation")
 
     def stream(self, anthropic=False, include_usage=False, tools=False):
         body = self.tool_body(anthropic) if tools else self.chat_body()
@@ -189,14 +189,14 @@ class Matrix:
                                      for call in message["tool_calls"])
             body["tool_choice"] = "none"
         final = self.complete(body, anthropic)
-        c.require("17" in self.output(final, anthropic), "résultat outil absent de la réponse finale")
+        c.require("17" in self.output(final, anthropic), "tool result missing from the final response")
 
     def json_object(self):
         body = self.chat_body(response_format={"type": "json_object"})
         body["messages"] = [{"role": "user", "content": 'Return a JSON object with a greeting: "Bonjour".'}]
         value = self.complete(body)
-        # json_object garantit un objet JSON, pas son contenu : `{}` est conforme.
-        c.require(type(json.loads(self.output(value))) is dict, "objet JSON attendu")
+        # json_object guarantees a JSON object, not its content: `{}` is valid.
+        c.require(type(json.loads(self.output(value))) is dict, "JSON object expected")
 
     def json_schema(self, temperature=0, anthropic=False):
         schema = {"type": "object", "properties": {
@@ -212,8 +212,8 @@ class Matrix:
             body["response_format"] = {"type": "json_schema", "json_schema": {
                 "name": "weather", "schema": schema, "strict": True}}
         value = json.loads(self.output(self.complete(body, anthropic), anthropic))
-        c.require(type(value) is dict and set(value) == {"city", "greeting"}, "clés required du schéma absentes")
-        c.require(value["city"] in ("Paris", "Brest") and value["greeting"] == "Bonjour", "enum du schéma violé")
+        c.require(type(value) is dict and set(value) == {"city", "greeting"}, "required schema keys missing")
+        c.require(value["city"] in ("Paris", "Brest") and value["greeting"] == "Bonjour", "schema enum violated")
 
     def unsupported_request(self, option):
         if option == "n":
@@ -236,13 +236,13 @@ class Matrix:
             c.require(response.headers.get("content-type", "").startswith("audio/wav"), "Content-Type WAV")
             audio = response.read()
         with wave.open(io.BytesIO(audio), "rb") as wav:
-            c.require(wav.getnchannels() == 1 and wav.getsampwidth() == 2, "WAV mono PCM16 requis")
-            c.require(8000 <= wav.getframerate() <= 192000 and wav.getnframes() > 0, "WAV vide/fréquence")
+            c.require(wav.getnchannels() == 1 and wav.getsampwidth() == 2, "mono PCM16 WAV required")
+            c.require(8000 <= wav.getframerate() <= 192000 and wav.getnframes() > 0, "WAV empty/sample rate")
             duration = wav.getnframes() / wav.getframerate()
             c.require(duration >= minimum_seconds(text),
                       f"audio trop court: {duration:.3f}s < {minimum_seconds(text):.3f}s")
             frames = wav.readframes(wav.getnframes())
-            c.require(len(frames) == wav.getnframes() * 2 and any(frames), "WAV tronqué/silencieux")
+            c.require(len(frames) == wav.getnframes() * 2 and any(frames), "WAV truncated/silent")
         return audio
 
     def transcribe(self, audio, expected, fmt):
@@ -254,7 +254,7 @@ class Matrix:
             c.require(content_type.startswith("application/json"), "Content-Type transcription JSON")
             value = raw.http_response.json()
             output = c.text(value, "text")
-            c.require(parsed.text == output, "décodage transcription SDK")
+            c.require(parsed.text == output, "SDK transcription decoding")
         else:
             c.require(content_type.startswith("text/plain"), "Content-Type transcription texte")
             c.require(type(parsed) is str and bool(parsed.strip()), "transcription texte vide")
@@ -262,13 +262,13 @@ class Matrix:
         scores = transcription_scores(expected, output)
         threshold = max(0.8, self.similarity)
         c.require(scores["word_similarity"] >= threshold,
-                  f"similarité de mots {scores['word_similarity']:.3f} < {threshold:.3f}")
+                  f"word similarity {scores['word_similarity']:.3f} < {threshold:.3f}")
         c.require(scores["wer"] <= 0.2, f"WER {scores['wer']:.3f} > 0.200")
         return scores
 
     def custom_voice(self):
         voice = os.environ.get("E2E_CUSTOM_VOICE", "").strip()
-        c.require(bool(voice), "E2E_CUSTOM_VOICE requis avec un modèle CustomVoice local")
+        c.require(bool(voice), "E2E_CUSTOM_VOICE required with a local CustomVoice model")
         config = json.loads((local_path("E2E_QWEN3_TTS_MODEL") / "config.json").read_text())
         c.require(config.get("tts_model_type") == "custom_voice",
                   "le cas voice_custom exige un snapshot CustomVoice local")
@@ -280,7 +280,7 @@ class Matrix:
         else:
             audio = local_path("E2E_AUDIO_WAV", directory=False).read_bytes()
             expected = os.environ.get("E2E_AUDIO_TEXT", "")
-            c.require(bool(expected.strip()), "E2E_AUDIO_TEXT requis pour vérifier la transcription")
+            c.require(bool(expected.strip()), "E2E_AUDIO_TEXT required to check the transcription")
         return self.transcribe(audio, expected, fmt)
 
     def error_wire(self, endpoint, option):
@@ -288,7 +288,7 @@ class Matrix:
         if option == "auth_x_api_key_only":
             status, _, payload = self.clients.wire(endpoint, self.chat_body(), key=None,
                 headers={"x-api-key": self.clients.key, "anthropic-version": "2023-06-01"})
-            c.require(status == 200, f"x-api-key refusé: HTTP {status}")
+            c.require(status == 200, f"x-api-key rejected: HTTP {status}")
             c.anthropic(json.loads(payload), self.model, BUDGET)
             return
         elif option.startswith("auth_"):
@@ -307,13 +307,13 @@ class Matrix:
             status, value = self.clients.excessive(endpoint)
             payload, expected, contains = json.dumps(value), 400, "body"
         else:
-            raise AssertionError("cas d'erreur inconnu")
-        c.require(status == expected, f"HTTP attendu {expected}, reçu {status}")
+            raise AssertionError("unknown error case")
+        c.require(status == expected, f"HTTP expected {expected}, got {status}")
         value = json.loads(payload)
         c.error(value, anthropic, contains)
         expected_type = ("authentication_error" if status == 401 else "invalid_request_error") if anthropic else (
             "invalid_request_error" if status == 400 else "saragossa_error")
-        c.require(value["error"]["type"] == expected_type, "type d'erreur incorrect")
+        c.require(value["error"]["type"] == expected_type, "incorrect error type")
 
     def unknown(self, anthropic):
         body = self.chat_body()
@@ -338,7 +338,7 @@ class Matrix:
     def build(self):
         from endpoints import add_cases
         add_cases(self)
-        chat_disabled = "Profil sans LLM; lancer un profil chat pour ce cas."
+        chat_disabled = "Profile without an LLM; run a chat profile for this case."
         self.add("/v1/models", "list", lambda: c.models(decoded(self.clients.openai.models.with_raw_response.list()),
                  [self.model] if self.family == "chat" else []), smoke=True)
         for endpoint, anthropic in ((CHAT, False), (MESSAGES, True)):
@@ -367,7 +367,7 @@ class Matrix:
         self.add(MESSAGES, "auth_x_api_key_only", lambda: self.error_wire(MESSAGES, "auth_x_api_key_only"),
                  "" if self.family == "chat" else chat_disabled, smoke=True)
         no_tools = "" if self.supports_tools else (
-            "src/serve/tool_output.rs: outils réservés à flint, Qwen 3.5/3.6/3.8 et Gemma 4.")
+            "src/serve/tool_output.rs: tools reserved for flint, Qwen 3.5/3.6/3.8 and Gemma 4.")
         for option, action in (
             ("tools_auto", lambda: self.tool(choice="auto")),
             ("tools_none", lambda: self.tool(choice="none")),
@@ -376,7 +376,7 @@ class Matrix:
         ):
             self.add(CHAT, option, action, no_tools)
         for choice in ("required", "named"):
-            reason = no_tools or "src/serve/protocol.rs active_tools: choix contraint refusé HTTP 400; rejet vérifié."
+            reason = no_tools or "src/serve/protocol.rs active_tools: constrained choice rejected with HTTP 400; rejection verified."
             self.add(CHAT, "tools_" + choice,
                      (lambda o=choice: self.unsupported_request(o)) if not no_tools else None, reason,
                      verify_rejection=not no_tools)
@@ -388,28 +388,28 @@ class Matrix:
             self.add(MESSAGES, option, action, "" if self.family == "chat" else chat_disabled)
         for choice in ("any", "tool", "none"):
             self.add(MESSAGES, "tools_" + choice, unsupported=(
-                "src/serve/anthropic.rs AnthropicMessagesRequest: tool_choice absent/ignoré; "
-                "seule la sélection automatique par le prompt est disponible."))
+                "src/serve/anthropic.rs AnthropicMessagesRequest: tool_choice missing/ignored; "
+                "only automatic selection by the prompt is available."))
         for many in (False, True):
             self.add(EMBED, "list_dimensions_l2_float" if many else "single_dimensions_l2_float",
-                     lambda m=many: self.embed(m), "" if self.family == "embed" else "Profil sans embedder E5.")
+                     lambda m=many: self.embed(m), "" if self.family == "embed" else "Profile without the E5 embedder.")
         for option in ("dimensions_override", "encoding_base64", "usage"):
-            self.add(EMBED, option, unsupported="src/serve/embeddings.rs: dimension fixe 384, float seulement, usage absent.")
-        self.add(SPEECH, "wav", self.speech, "" if self.family in {"tts", "audio"} else "Profil sans Qwen3-TTS.")
+            self.add(EMBED, option, unsupported="src/serve/embeddings.rs: fixed dimension 384, float only, usage missing.")
+        self.add(SPEECH, "wav", self.speech, "" if self.family in {"tts", "audio"} else "Profile without Qwen3-TTS.")
         self.add(SPEECH, "wav_long", lambda: self.speech(text=LONG_AUDIO_TEXT),
-                 "" if self.family in {"tts", "audio"} else "Profil sans Qwen3-TTS.")
+                 "" if self.family in {"tts", "audio"} else "Profile without Qwen3-TTS.")
         self.add(SPEECH, "voice_custom", self.custom_voice,
-                 "Profil sans Qwen3-TTS." if self.family not in {"tts", "audio"}
-                 else "" if os.environ.get("E2E_CUSTOM_VOICE", "").strip() else "E2E_CUSTOM_VOICE absent.")
+                 "Profile without Qwen3-TTS." if self.family not in {"tts", "audio"}
+                 else "" if os.environ.get("E2E_CUSTOM_VOICE", "").strip() else "E2E_CUSTOM_VOICE not set.")
         for fmt in ("mp3", "opus", "aac", "flac", "pcm"):
             self.add(SPEECH, "format_" + fmt, unsupported=(
-                "src/serve/audio.rs SpeechRequest: response_format ignoré, WAV; PCM via extension stream seulement."))
+                "src/serve/audio.rs SpeechRequest: response_format ignored, WAV; PCM only through the stream extension."))
         for fmt in ("json", "text"):
             self.add(STT, "roundtrip_" + fmt if self.family == "audio" else "fixture_" + fmt,
                      lambda f=fmt: self.audio(f), "" if self.family in {"stt", "audio"} else (
-                         "Profil sans Whisper; profil audio requis pour texte → audio → texte."))
+                         "Profile without Whisper; audio profile required for text → audio → text."))
         for fmt in ("verbose_json", "srt", "vtt"):
-            self.add(STT, "format_" + fmt, unsupported="src/serve/audio.rs handle_transcription: JSON et text seulement.")
+            self.add(STT, "format_" + fmt, unsupported="src/serve/audio.rs handle_transcription: JSON and text only.")
         enabled = {EMBED: self.family == "embed", SPEECH: self.family in {"tts", "audio"},
                    STT: self.family in {"stt", "audio"}}
         for endpoint, active in enabled.items():

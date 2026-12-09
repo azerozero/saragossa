@@ -1,4 +1,4 @@
-"""Auto-tests sans poids externes : stdlib, puis --mlx-cpu facultatif."""
+"""Self-tests without external weights: stdlib, then optional --mlx-cpu."""
 import json
 import math
 from pathlib import Path
@@ -20,7 +20,7 @@ def raises(kind, fn, contains=""):
     except kind as error:
         assert contains in str(error), str(error)
     else:
-        raise AssertionError(f"{kind.__name__} attendu")
+        raise AssertionError(f"{kind.__name__} expected")
 
 
 def stdlib_checks():
@@ -64,7 +64,7 @@ def stdlib_checks():
         dst.mkdir()
         raises(FileExistsError, lambda: gptq.convert(src, template, dst, corpus))
     assert "mlx.core" not in sys.modules
-    print("gptq: auto-tests stdlib ok")
+    print("gptq: stdlib self-tests ok")
 
 
 def mlx_checks():
@@ -77,7 +77,7 @@ def mlx_checks():
     mx.random.seed(37)
     latent = mx.random.normal((256, 8))
     activations = latent @ mx.random.normal((8, 128)) + 0.15 * mx.random.normal((256, 128))
-    # Canal mort et corrélations entre groupes ; act-order doit traverser la frontière gs64.
+    # Dead channel and correlations across groups; act-order must cross the gs64 boundary.
     activations[:, 7] = 0
     h = activations.T @ activations / activations.shape[0]
     w = (mx.random.normal((6, 128)) * 0.2).astype(mx.bfloat16)
@@ -98,9 +98,9 @@ def mlx_checks():
                 assert actual <= expected * 1.0001, (bits, act_order, actual, expected)
             improvements.append(report["gptq_error"] < report["ls_error"] * 0.9)
             print(f"  {bits} bits act_order={act_order}: {report}")
-    # Le test doit prouver une amélioration GPTQ réelle, pas seulement le repli LS.
+    # The test must prove a real GPTQ improvement, not just the LS fallback.
     assert all(improvements)
-    # Le découpage en blocs n'affecte pas la quantification ; identité des codes.
+    # Blocking does not affect quantization; the codes are identical.
     a = gptq.fit(w, h, act_order=True, block_size=128)
     b = gptq.fit(w, h, act_order=True, block_size=32)
     assert all(mx.array_equal(x, y).item() for x, y in zip(a[:3], b[:3]))
@@ -112,7 +112,7 @@ def mlx_checks():
     constant = gptq.fit(mx.full((2, 128), 2, mx.bfloat16), mx.eye(128))
     assert constant[-1]["output_error"] == 0
 
-    # Diffusion des entrées gate/up puis entrées down propres à chaque route.
+    # Broadcast of the gate/up inputs, then down inputs specific to each route.
     x = mx.arange(4 * 64).reshape(1, 4, 1, 1, 64).astype(mx.float32)
     indices = mx.array([[[0, 1], [1, 2], [2, 0], [0, 2]]])
     values, positions = routed_rows(mx, x, indices, 3)
@@ -126,7 +126,7 @@ def mlx_checks():
     raises(ValueError, lambda: routed_rows(mx, x, indices, 2))
     raises(ValueError, lambda: routed_rows(mx, x, mx.zeros((5, 2), mx.int32), 3))
 
-    # Vrai SwitchGLU mlx-lm, avant ET après son tri des tokens par expert.
+    # Real mlx-lm SwitchGLU, both before AND after its per-expert token sorting.
     switch = SwitchGLU(64, 64, 3)
     for tokens in (8, 40):
         inputs = mx.random.normal((1, tokens, 64)).astype(mx.bfloat16)
@@ -137,13 +137,13 @@ def mlx_checks():
         modules = {"gate": switch.gate_proj, "down": switch.down_proj}
         targets = [(name, e) for name in modules for e in range(3)]
         matrices, counts = collect_hessians(Routed(), modules, [[0]], targets)
-        # Oracle indépendant, un expert à la fois sur les tokens réellement routés.
+        # Independent oracle, one expert at a time on the tokens actually routed.
         for e in range(3):
             selected = [i for i in range(tokens) if e in routes[0, i].tolist()]
             inp = inputs[0, mx.array(selected)].astype(mx.float32)
             assert counts[("gate", e)] == len(selected)
             assert mx.allclose(matrices[("gate", e)], inp.T @ inp / len(selected), atol=2e-5).item()
-            # Même dtype et même activation que SwitchGLU, sans gather_mm.
+            # Same dtype and activation as SwitchGLU, without gather_mm.
             inp_bf = inp.astype(mx.bfloat16)
             up = inp_bf @ switch.up_proj.weight[e].T
             gate = inp_bf @ switch.gate_proj.weight[e].T
@@ -156,7 +156,7 @@ def mlx_checks():
 
     gated_delta_checks(mx)
     checkpoint_checks(mx, nn, tree_flatten, SwitchGLU)
-    print("gptq: MLX CPU, GPTQ/LS 3/4/5/6/8, act-order, MoE, GatedDeltaNet et checkpoint ok")
+    print("gptq: MLX CPU, GPTQ/LS 3/4/5/6/8, act-order, MoE, GatedDeltaNet and checkpoint ok")
 
 
 def gated_delta_checks(mx):
@@ -173,8 +173,8 @@ def gated_delta_checks(mx):
     modules = {name: module for name, module in layer.named_modules()
                if name.startswith("in_proj_") or name == "out_proj"}
     targets = [(name, None) for name in modules]
-    with (patch.object(mx, "grad", side_effect=AssertionError("rétropropagation interdite")),
-          patch.object(mx, "value_and_grad", side_effect=AssertionError("rétropropagation interdite"))):
+    with (patch.object(mx, "grad", side_effect=AssertionError("backpropagation forbidden")),
+          patch.object(mx, "value_and_grad", side_effect=AssertionError("backpropagation forbidden"))):
         single, _ = collect_hessians(Recurrent(), modules, [[0]], targets)
         repeated, counts = collect_hessians(Recurrent(), modules, [[0], [0]], targets)
         for key in targets:
@@ -227,7 +227,7 @@ def checkpoint_checks(mx, nn, tree_flatten, SwitchGLU):
             p, s, b = mx.quantize(original[name + ".weight"], group_size=64, bits=bits)
             template_weights.update({name + suffix: value for suffix, value in zip(gptq.SUFFIXES, (p, s, b))})
             config["quantization"][name] = {"bits": bits, "group_size": 64}
-        # Les trois tenseurs d'un module n'ont pas besoin d'être dans le même shard.
+        # The three tensors of a module need not be in the same shard.
         split = [{k: v for k, v in template_weights.items() if k.endswith(suffix)} for suffix in gptq.SUFFIXES]
         weight_map = {}
         for i, tensors in enumerate(split):
@@ -240,8 +240,8 @@ def checkpoint_checks(mx, nn, tree_flatten, SwitchGLU):
         (template / "tokenizer.json").write_text('{"fixture": true}')
         gather_mm = mx.gather_mm
         def cpu_gather(x, weights, **kwargs):
-            # Le kernel CPU GatherMM de MLX 0.32 ne prend que f32 ; conserver
-            # les poids BF16 du fixture et arrondir la sortie comme le forward.
+            # The MLX 0.32 CPU GatherMM kernel only accepts f32; keep
+            # the fixture's BF16 weights and round the output like the forward pass.
             return gather_mm(x.astype(mx.float32), weights.astype(mx.float32),
                              **kwargs).astype(x.dtype)
         with (patch.object(imatrix, "load_bf16", return_value=(model, Tokenizer())),
@@ -256,7 +256,7 @@ def checkpoint_checks(mx, nn, tree_flatten, SwitchGLU):
             assert value.shape == template_weights[key].shape and value.dtype == template_weights[key].dtype
         for file in ("config.json", "allocation.json", "model.safetensors.index.json", "tokenizer.json"):
             assert (dst / file).read_bytes() == (template / file).read_bytes()
-        # Modules MLX standards rechargés avec les tenseurs du checkpoint écrit.
+        # Standard MLX modules reloaded with the tensors of the written checkpoint.
         restored = Tiny()
         nn.quantize(restored, group_size=64, bits=3,
                     class_predicate=lambda name, module: config["quantization"].get(name, False))
@@ -268,11 +268,11 @@ def checkpoint_checks(mx, nn, tree_flatten, SwitchGLU):
         for name, info in report["modules"].items():
             if "switch_mlp" in name:
                 assert set(info["experts"]) == {"0", "1"}
-        # Échec pendant la capture : restauration des hooks, nettoyage, dst absent.
+        # Failure during capture: hooks restored, cleanup done, dst absent.
         failed = root / "failed"
         original_call = type(model.language_model.lm_head).__call__
         with (patch.object(imatrix, "load_bf16", return_value=(model, Tokenizer())),
-              patch.object(gptq, "collect_hessians", side_effect=ValueError("expert non observé"))):
+              patch.object(gptq, "collect_hessians", side_effect=ValueError("expert not observed"))):
             raises(ValueError, lambda: gptq.convert(src, template, failed, corpus, samples=2, length=8))
         assert not failed.exists() and not list(root.glob(".gptq-*"))
         assert type(model.language_model.lm_head).__call__ is original_call
@@ -283,4 +283,4 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--mlx-cpu"]:
         mlx_checks()
     elif sys.argv[1:]:
-        raise SystemExit("seul argument accepté : --mlx-cpu")
+        raise SystemExit("only accepted argument: --mlx-cpu")

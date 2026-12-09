@@ -52,9 +52,9 @@ def configuration(target, mode):
             stt = local_path("E2E_WHISPER_MODEL")
             args += ["--stt-model", str(stt)]
             paths["E2E_WHISPER_MODEL"] = stt
-    require(mode == "ar" or family == "chat", "MTP/DFlash réservés aux profils chat")
+    require(mode == "ar" or family == "chat", "MTP/DFlash reserved for chat profiles")
     require(mode == "ar" or target in {"qwen38", "qwen36_moe"},
-            "MTP/DFlash non qualifiés pour ce profil")
+            "MTP/DFlash not qualified for this profile")
     # Avoid inherited performance/acceptance flags changing the experiment.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SARAGOSSA_", "RETI_"))}
     env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1")
@@ -128,7 +128,7 @@ def server(binary, args, env, startup_timeout, diagnostics=None, secrets=()):
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 while True:
                     code = process.poll()
-                    require(code is None, f"serve arrêté avant /health (code {code})")
+                    require(code is None, f"serve stopped before /health (code {code})")
                     try:
                         with opener.open(base + "/health", timeout=1) as response:
                             ready = response.status == 200 and json.load(response) == {"status": "ok"}
@@ -161,12 +161,12 @@ def verify_mode(mode, log_path, model):
     log = log_path.read_text(errors="replace")
     mtp = f"saragossa serve MTP actif model={model} " in log
     dflash = f"saragossa serve drafter DFlash actif model={model} " in log
-    require(mtp == (mode != "ar"), "mode MTP demandé non confirmé (ou actif en AR)")
-    require(dflash == (mode == "dflash"), "mode DFlash demandé non confirmé")
+    require(mtp == (mode != "ar"), "requested MTP mode not confirmed (or active in AR)")
+    require(dflash == (mode == "dflash"), "requested DFlash mode not confirmed")
     completions = [line for line in log.splitlines()
                    if f"saragossa serve completion model={model} " in line]
-    require(bool(completions), "aucune trace de complétion pour vérifier le mode")
+    require(bool(completions), "no completion trace to check the mode")
     paths = [re.search(r"decode_path=(\w+)", line) for line in completions]
     require(all(match is not None for match in paths), "trace decode_path absente")
     expected = {"ar", "batch"} if mode == "ar" else {"mtp"}
-    require(all(match.group(1) in expected for match in paths), "repli de decode détecté")
+    require(all(match.group(1) in expected for match in paths), "decode fallback detected")

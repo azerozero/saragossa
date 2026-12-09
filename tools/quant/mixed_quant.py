@@ -1,57 +1,57 @@
 #!/usr/bin/env python3
-r"""Quantification mixte par sensibilité au format MLX affine.
+r"""Sensitivity-based mixed quantization in the MLX affine format.
 
---target-bpw et --imatrix activent l'allocation 3/4/5/6/8 calibrée (sensitivity.py),
-échelles/biais et modules épinglés inclus dans le budget. Sans ces options,
-la recette historique ci-dessous reste indépendante d'un corpus.
+--target-bpw and --imatrix enable the calibrated 3/4/5/6/8 allocation (sensitivity.py),
+with scales/biases and pinned modules counted in the budget. Without these options,
+the historical recipe below stays independent of any corpus.
 
-Alloue deux largeurs de bits par couche selon l'erreur de quantification
-mesurée en espace des poids, puis écrit un modèle MLX chargeable par `mlx-lm`
-comme par `saragossa`.
+Allocates two bit widths per layer according to the quantization error
+measured in weight space, then writes an MLX model loadable by `mlx-lm`
+and by `saragossa`.
 
-Méthode
--------
-Pour chaque couche linéaire, on mesure l'erreur relative de la largeur basse :
+Method
+------
+For each linear layer, we measure the relative error of the low width:
 
     rel_err(W) = ‖W − dequant(quant(W))‖_F / ‖W‖_F
 
-Les couches sont classées par erreur décroissante et reçoivent la largeur haute
-tant qu'un budget en paramètres n'est pas épuisé ; les autres gardent la
-largeur basse. C'est calibration-free : aucun jeu de données n'intervient, ce
-qui rend le résultat déterministe et reproductible.
+Layers are ranked by decreasing error and receive the high width until a
+parameter budget is used up; the others keep the low width. It is
+calibration-free: no dataset is involved, which makes the result
+deterministic and reproducible.
 
-Sur les architectures hybrides GatedDeltaNet/SSM, ce classement en espace des
-poids bat le classement pondéré par activations (façon imatrix) : les
-projections de porte récurrentes sont systématiquement sous-protégées par les
-proxys d'activation d'entrée. Mesuré : KL 0,065 contre 0,18 à 0,20 pour trois
-variantes imatrix à bpw égal.
+On hybrid GatedDeltaNet/SSM architectures, this weight-space ranking beats
+the activation-weighted ranking (imatrix style): the recurrent gate
+projections are systematically under-protected by input-activation
+proxies. Measured: KL 0.065 versus 0.18 to 0.20 for three imatrix
+variants at equal bpw.
 
-Deux garde-fous structurels
----------------------------
-`--force-high` épingle en largeur haute, hors budget, ce dont l'erreur se
-propage. Le défaut dépend de l'architecture : en dense seuls `embed` et
-`lm_head` sont épinglés, tandis que `--moe` y ajoute la récurrence SSM, le
-routeur, les experts partagés et l'attention pleine. Appliquer la recette MoE
-à un dense épinglerait plus de la moitié des paramètres et ferait grimper le
-bpw en silence.
+Two structural safeguards
+-------------------------
+`--force-high` pins to the high width, outside the budget, whatever
+propagates its error. The default depends on the architecture: for dense
+models only `embed` and `lm_head` are pinned, while `--moe` adds the SSM
+recurrence, the router, the shared experts and full attention. Applying the
+MoE recipe to a dense model would pin more than half of the parameters and
+silently raise the bpw.
 
-`--moe` décide **par trio de couche** (gate/up/down ensemble) : les kernels
-experts fusionnés exigent des largeurs identiques, faute de quoi une couche
-dépareillée perd tout chemin rapide. Mesuré : 10 couches sur 40 dépareillées
-faisaient tomber le décodage de ≥140 à 95 tok/s.
+`--moe` decides **per layer trio** (gate/up/down together): the fused
+expert kernels require identical widths, otherwise a mismatched layer
+loses every fast path. Measured: 10 mismatched layers out of 40 dropped
+decoding from 140+ to 95 tok/s.
 
-Exemples
+Examples
 --------
-    # Dense 27B, mixte 3/4 bits, 30 % des paramètres en 4 bits
-    python mixed_quant.py --input MODELE-bf16 --output SORTIE \
+    # Dense 27B, mixed 3/4 bits, 30% of parameters in 4 bits
+    python mixed_quant.py --input MODEL-bf16 --output OUTPUT \
         --low-bits 3 --high-bits 4 --high-fraction 0.30
 
-    # MoE 35B-A3B : décision par trio + garde-fous structurels
-    python mixed_quant.py --input MODELE-bf16 --output SORTIE \
+    # MoE 35B-A3B: per-trio decision + structural safeguards
+    python mixed_quant.py --input MODEL-bf16 --output OUTPUT \
         --low-bits 3 --high-bits 4 --high-fraction 0.22 --moe
 
-    # Explorer un mixte 2/3 bits plus agressif
-    python mixed_quant.py --input MODELE-bf16 --output SORTIE \
+    # Explore a more aggressive 2/3-bit mix
+    python mixed_quant.py --input MODEL-bf16 --output OUTPUT \
         --low-bits 2 --high-bits 3 --high-fraction 0.35
 """
 
@@ -69,30 +69,30 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tokenizer_sidecar import check_tokenizer  # noqa: E402
 
-# Fichiers annexes recopiés tels quels depuis le modèle source (tokenizer,
-# gabarit de chat, etc.). `config.json` est réécrit par la quantification et
-# les index de shards ne valent plus rien une fois les poids réécrits.
+# Sidecar files copied as is from the source model (tokenizer, chat
+# template, etc.). `config.json` is rewritten by quantization and the shard
+# indexes are worthless once the weights are rewritten.
 SIDECAR_SUFFIXES = (".json", ".jinja", ".txt", ".model")
 
-# Épinglage minimal, valable pour un modèle dense : seules les tables
-# d'embedding et la tête de sortie sortent du budget. Les épingler davantage
-# gonflerait le bpw sans que rien ne le signale.
+# Minimal pinning, valid for a dense model: only the embedding tables and
+# the output head are taken out of the budget. Pinning more would inflate
+# the bpw with no signal.
 DENSE_FORCE_HIGH = r"embed|lm_head"
 
-# Épinglage des architectures hybrides SSM/MoE : tout ce dont l'erreur se
-# propage à travers la récurrence ou le routage reste en largeur haute.
-# Appliquer ceci à un modèle dense épinglerait toute l'attention, soit plus de
-# la moitié des paramètres (mesuré 55,7 % sur un 0,6B, 4,35 bpw au lieu de 3,85).
+# Pinning for hybrid SSM/MoE architectures: everything whose error
+# propagates through the recurrence or the routing stays at the high width.
+# Applying this to a dense model would pin all of attention, i.e. more than
+# half of the parameters (measured 55.7% on a 0.6B, 4.35 bpw instead of 3.85).
 MOE_FORCE_HIGH = (
     r"embed|lm_head|linear_attn|shared_expert|self_attn|\.mlp\.gate$"
 )
 
 
 def relative_quant_error(weight, bits: int, group_size: int) -> float:
-    """Erreur de quantification relative en norme de Frobenius.
+    """Relative quantization error in Frobenius norm.
 
-    Le epsilon au dénominateur évite la division par zéro sur une couche de
-    poids nuls, cas dégénéré mais possible sur un modèle élagué.
+    The epsilon in the denominator avoids a division by zero on a layer of
+    zero weights, a degenerate case that is possible on a pruned model.
     """
     import mlx.core as mx
     quantized, scales, biases = mx.quantize(weight, group_size=group_size, bits=bits)
@@ -105,10 +105,10 @@ def relative_quant_error(weight, bits: int, group_size: int) -> float:
 
 
 def scan_layers(model, force_high: re.Pattern | None, bits: int, group_size: int):
-    """Sépare les couches épinglées en largeur haute des couches arbitrables.
+    """Split the layers pinned to the high width from the tradeable ones.
 
-    Les poids 3D sont les stacks d'experts MoE (`SwitchLinear`) ; ils comptent
-    comme candidats au même titre que les 2D.
+    3D weights are MoE expert stacks (`SwitchLinear`); they count as
+    candidates just like the 2D ones.
     """
     import mlx.core as mx
     forced: dict[str, int] = {}
@@ -125,18 +125,18 @@ def scan_layers(model, force_high: re.Pattern | None, bits: int, group_size: int
             relative_quant_error(weight, bits, group_size),
             int(weight.size),
         )
-        # Sans ce vidage, le scan d'un 35B accumule les tampons de dequantize
-        # et sature la mémoire unifiée avant la fin.
+        # Without this flush, scanning a 35B accumulates dequantize buffers
+        # and saturates unified memory before the end.
         mx.clear_cache()
 
     return forced, candidates
 
 
 def rank_candidates(candidates: dict[str, tuple[float, int]], group_trios: bool):
-    """Classe les unités de décision par erreur décroissante.
+    """Rank the decision units by decreasing error.
 
-    En mode `group_trios`, l'unité est la couche entière (gate/up/down), dont
-    l'erreur est la moyenne pondérée par le nombre de paramètres.
+    In `group_trios` mode, the unit is the whole layer (gate/up/down), whose
+    error is the average weighted by parameter count.
     """
     if not group_trios:
         return [
@@ -160,7 +160,7 @@ def rank_candidates(candidates: dict[str, tuple[float, int]], group_trios: bool)
 
 
 def allocate_bits(forced, ranked, total_params, high_fraction, low_bits, high_bits):
-    """Alloue la largeur haute par ordre de sensibilité jusqu'à épuiser le budget."""
+    """Allocate the high width in order of sensitivity until the budget runs out."""
     assignment = {name: high_bits for name in forced}
     budget = high_fraction * total_params
     used = 0
@@ -187,46 +187,46 @@ def copy_sidecars(source: Path, destination: Path) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Quantification mixte par sensibilité (MLX affine).",
+        description="Sensitivity-based mixed quantization (MLX affine).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--input", required=True, type=Path, help="modèle source bf16 (répertoire)"
+        "--input", required=True, type=Path, help="bf16 source model (directory)"
     )
     parser.add_argument(
-        "--output", required=True, type=Path, help="répertoire du modèle quantifié"
+        "--output", required=True, type=Path, help="directory of the quantized model"
     )
-    parser.add_argument("--low-bits", type=int, default=None, help="largeur basse (défaut 3 ; --base-bits avec --target-bpw)")
+    parser.add_argument("--low-bits", type=int, default=None, help="low width (default 3; --base-bits with --target-bpw)")
     parser.add_argument("--base-bits", type=int, choices=(3, 4, 5, 6, 8), default=4,
-                        help="largeur de départ avec --target-bpw (défaut 4)")
-    parser.add_argument("--high-bits", type=int, default=None, help="largeur haute (défaut 4 ; 6 avec --target-bpw)")
-    parser.add_argument("--target-bpw", type=float, help="budget langage réel, allocation 3/4/5/6/8 gs64")
+                        help="starting width with --target-bpw (default 4)")
+    parser.add_argument("--high-bits", type=int, default=None, help="high width (default 4; 6 with --target-bpw)")
+    parser.add_argument("--target-bpw", type=float, help="actual language budget, 3/4/5/6/8 gs64 allocation")
     parser.add_argument("--imatrix", type=Path,
-                        help="E[x²] par colonne ; sans elle, --target-bpw classe en espace des poids")
+                        help="E[x²] per column; without it, --target-bpw ranks in weight space")
     parser.add_argument("--imatrix-blend", action="store_true",
-                        help="pondérer E[x²] par sqrt(moyenne_ligne(W²) + W_ij²) pendant le fit")
+                        help="weight E[x²] by sqrt(row_mean(W²) + W_ij²) during the fit")
     parser.add_argument(
         "--high-fraction",
         type=float,
         default=0.30,
-        help="part des paramètres promue en largeur haute (0.0 à 1.0)",
+        help="share of parameters promoted to the high width (0.0 to 1.0)",
     )
     parser.add_argument(
-        "--group-size", type=int, default=64, help="taille de groupe MLX affine"
+        "--group-size", type=int, default=64, help="MLX affine group size"
     )
     parser.add_argument(
         "--moe",
         action="store_true",
-        help="décider par trio gate/up/down (obligatoire pour les kernels experts fusés)",
+        help="decide per gate/up/down trio (required for the fused expert kernels)",
     )
     parser.add_argument(
         "--force-high",
         default=None,
-        help="regex des modules épinglés en largeur haute, hors budget high-fraction "
-        "mais inclus dans target-bpw. "
-        "Par défaut: minimal en dense (embed|lm_head), structurel avec --moe "
-        "(récurrence, routeur, experts partagés, attention). "
-        "Chaîne vide pour désactiver.",
+        help="regex of modules pinned to the high width, outside the high-fraction budget "
+        "but included in target-bpw. "
+        "Default: minimal for dense (embed|lm_head), structural with --moe "
+        "(recurrence, router, shared experts, attention). "
+        "Empty string to disable.",
     )
     args = parser.parse_args(argv)
     if args.low_bits is None:
@@ -234,47 +234,47 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.high_bits is None:
         args.high_bits = 6 if args.target_bpw is not None else 4
     if args.force_high is None:
-        # Le bon épinglage dépend de l'architecture : appliquer la recette MoE
-        # à un dense épinglerait toute l'attention et ferait grimper le bpw en
-        # silence. On la dérive donc du mode plutôt que de la laisser au hasard.
+        # The right pinning depends on the architecture: applying the MoE recipe
+        # to a dense model would pin all of attention and silently raise the
+        # bpw. So we derive it from the mode instead of leaving it to chance.
         args.force_high = MOE_FORCE_HIGH if args.moe else DENSE_FORCE_HIGH
     return args
 
 
 def validate(args: argparse.Namespace) -> None:
-    """Rejette les entrées invalides avant de charger des dizaines de Go."""
+    """Reject invalid inputs before loading tens of GB."""
     if not args.input.is_dir():
-        raise SystemExit(f"modèle source introuvable: {args.input}")
+        raise SystemExit(f"source model not found: {args.input}")
     if not (args.input / "config.json").is_file():
-        raise SystemExit(f"config.json absent de {args.input}")
+        raise SystemExit(f"config.json missing from {args.input}")
     if args.output.exists() or args.output.is_symlink():
-        raise SystemExit(f"destination existante refusée : {args.output}")
+        raise SystemExit(f"existing destination refused: {args.output}")
     if args.target_bpw is not None:
         import math
         if (not math.isfinite(args.target_bpw) or args.target_bpw <= 0
                 or args.low_bits != args.base_bits or args.high_bits not in (5, 6, 8)
                 or args.base_bits > args.high_bits or args.group_size != 64):
-            raise SystemExit("--target-bpw positif et fini, --low-bits égal à --base-bits, "
-                             "--base-bits <= --high-bits 5/6/8 et --group-size 64 requis")
+            raise SystemExit("--target-bpw must be positive and finite, --low-bits equal to --base-bits, "
+                             "--base-bits <= --high-bits 5/6/8 and --group-size 64")
         if args.imatrix is not None and not args.imatrix.is_file():
-            raise SystemExit(f"imatrix introuvable : {args.imatrix}")
+            raise SystemExit(f"imatrix not found: {args.imatrix}")
         if args.imatrix_blend and args.imatrix is None:
-            raise SystemExit("--imatrix-blend exige --imatrix")
+            raise SystemExit("--imatrix-blend requires --imatrix")
     elif args.imatrix is not None or args.imatrix_blend:
-        raise SystemExit("--imatrix et --imatrix-blend exigent --target-bpw")
+        raise SystemExit("--imatrix and --imatrix-blend require --target-bpw")
     elif args.base_bits != 4:
-        raise SystemExit("--base-bits exige --target-bpw")
+        raise SystemExit("--base-bits requires --target-bpw")
     if not (args.input / "tokenizer.json").is_file():
-        raise SystemExit(f"tokenizer.json absent de {args.input}")
+        raise SystemExit(f"tokenizer.json missing from {args.input}")
     if not 0.0 <= args.high_fraction <= 1.0:
-        raise SystemExit(f"--high-fraction hors de [0, 1]: {args.high_fraction}")
+        raise SystemExit(f"--high-fraction outside [0, 1]: {args.high_fraction}")
     if args.target_bpw is None and args.low_bits >= args.high_bits:
         raise SystemExit(
-            f"--low-bits ({args.low_bits}) doit être inférieur à "
+            f"--low-bits ({args.low_bits}) must be lower than "
             f"--high-bits ({args.high_bits})"
         )
     if args.group_size <= 0:
-        raise SystemExit(f"--group-size doit être positif: {args.group_size}")
+        raise SystemExit(f"--group-size must be positive: {args.group_size}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -290,18 +290,18 @@ def main(argv: list[str] | None = None) -> int:
 
     force_high = re.compile(args.force_high) if args.force_high else None
 
-    print(f"chargement de {args.input}...", flush=True)
+    print(f"loading {args.input}...", flush=True)
     if args.target_bpw is not None:
         return target_template(args)
     model, _ = load(str(args.input))
     config = json.loads((args.input / "config.json").read_text())
 
-    print(f"scan des erreurs {args.low_bits} bits par couche...", flush=True)
+    print(f"scanning {args.low_bits}-bit errors per layer...", flush=True)
     forced, candidates = scan_layers(model, force_high, args.low_bits, args.group_size)
     if not candidates:
         raise SystemExit(
-            "aucune couche arbitrable: --force-high est trop large, "
-            "tout le modèle serait en largeur haute"
+            "no tradeable layer: --force-high is too broad, "
+            "the whole model would be at the high width"
         )
 
     total = sum(forced.values()) + sum(size for _, size in candidates.values())
@@ -314,11 +314,11 @@ def main(argv: list[str] | None = None) -> int:
     pinned_share = sum(forced.values()) / total
     promoted_share = used / total
     print(
-        f"épinglé {args.high_bits} bits: {len(forced)} modules "
-        f"({pinned_share:.1%} des paramètres) | "
-        f"promu par sensibilité: {promoted_share:.1%} | "
+        f"pinned {args.high_bits} bits: {len(forced)} modules "
+        f"({pinned_share:.1%} of parameters) | "
+        f"promoted by sensitivity: {promoted_share:.1%} | "
         f"total {args.high_bits} bits: {pinned_share + promoted_share:.1%} "
-        f"des paramètres, {high_count}/{len(assignment)} modules",
+        f"of parameters, {high_count}/{len(assignment)} modules",
         flush=True,
     )
 
@@ -334,23 +334,23 @@ def main(argv: list[str] | None = None) -> int:
     save_model(str(args.output), model)
     save_config(config, str(args.output / "config.json"))
     copy_sidecars(args.input, args.output)
-    # `tokenizer.json` doit rester celui de la source, jamais un rendu de
-    # transformers (regex Qwen2 imposée aux Qwen3.5).
+    # `tokenizer.json` must stay the source's own, never a transformers
+    # rendering (Qwen2 regex forced onto Qwen3.5).
     check_tokenizer(args.input, args.output)
 
-    print(f"modèle écrit dans {args.output}", flush=True)
+    print(f"model written to {args.output}", flush=True)
     return 0
 
 
 def target_template(args):
-    """Écrit un vrai checkpoint min-max utilisable comme template par convert_ls."""
+    """Write a real min-max checkpoint usable as a template by convert_ls."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
     from mlx_lm.utils import quantize_model, save_config, save_model
     from imatrix import load_bf16
     from sensitivity import scan
 
-    # Sans imatrix : score en espace des poids, sans corpus (sensitivity.weight_space_score).
+    # Without imatrix: weight-space score, no corpus (sensitivity.weight_space_score).
     matrix = mx.load(str(args.imatrix)) if args.imatrix is not None else None
     model, _ = load_bf16(args.input)
     config = json.loads((args.input / "config.json").read_text())
@@ -365,20 +365,20 @@ def target_template(args):
     actual = config["quantization"]
     for name, bits in assignment.items():
         if actual.get(name, {}).get("bits") != bits:
-            raise ValueError(f"allocation non appliquée par mlx-lm : {name}")
+            raise ValueError(f"allocation not applied by mlx-lm: {name}")
     stored = sum(v.nbytes * 8 for name, v in tree_flatten(model.parameters())
                  if name.startswith("language_model."))
     actual_bpw = stored / report["total_parameters"]
     if abs(actual_bpw - report["actual_bpw"]) > 1e-9 or actual_bpw > args.target_bpw:
-        raise ValueError(f"budget réalisé différent du plan : {actual_bpw} bpw")
+        raise ValueError(f"achieved budget differs from the plan: {actual_bpw} bpw")
     args.output.mkdir(parents=True, exist_ok=False)
     save_model(str(args.output), model)
     save_config(config, str(args.output / "config.json"))
     copy_sidecars(args.input, args.output)
     check_tokenizer(args.input, args.output)
     (args.output / "allocation.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"template écrit : {report['actual_bpw']:.6f} bpw langage, "
-          f"cible {args.target_bpw} ; remplir avec convert_ls.py --imatrix", flush=True)
+    print(f"template written: {report['actual_bpw']:.6f} language bpw, "
+          f"target {args.target_bpw}; fill with convert_ls.py --imatrix", flush=True)
     return 0
 
 

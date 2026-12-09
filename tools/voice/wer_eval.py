@@ -1,5 +1,5 @@
-"""Transcrit des WAV avec mlx_whisper (large-v3-turbo local, hors ligne) et calcule le WER.
-Usage : wer_eval.py <jobs.json> <out.json> ; jobs = [{"id","wav","lang","text"}]"""
+"""Transcribes WAV files with mlx_whisper (local large-v3-turbo, offline) and computes the WER.
+Usage: wer_eval.py <jobs.json> <out.json> ; jobs = [{"id","wav","lang","text"}]"""
 import json, os, re, sys, unicodedata
 os.environ["HF_HUB_OFFLINE"] = "1"
 import numpy as np, soundfile as sf

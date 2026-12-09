@@ -1,12 +1,12 @@
-"""Fixture N1 : petit modèle Olala aléatoire et sorties de `modeling_olala.py`.
+"""N1 fixture: small random Olala model and outputs of `modeling_olala.py`.
 
-Le code de modélisation d'OVH (révision figée dans RECIPE.json) n'est pas
-vendu ici : `<src>` contient `modeling_olala.py` et `configuration_olala.py`
-copiés de la révision HF. Les poids suivent les dtypes du checkpoint publié
-(BF16, sauf les scalaires et biais F32) ; le forward d'oracle tourne en f32,
-attention eager, chemins PyTorch purs de Mamba-3 et du MoE.
+OVH's modeling code (revision pinned in RECIPE.json) is not vendored
+here: `<src>` contains `modeling_olala.py` and `configuration_olala.py`
+copied from the HF revision. The weights follow the dtypes of the published
+checkpoint (BF16, except F32 scalars and biases); the oracle forward runs in f32,
+eager attention, pure PyTorch paths for Mamba-3 and the MoE.
 
-Usage : python -I tools/olala/make_mini_fixture.py <src> tests/fixtures/olala_mini
+Usage: python -I tools/olala/make_mini_fixture.py <src> tests/fixtures/olala_mini
 """
 
 import hashlib
@@ -36,7 +36,7 @@ TOKENS = 20
 GREEDY = 8
 REVISION = "94836be2ae9bfd5c7c7e7f68f481c9f14f2ee6ea"
 
-# Dimensions réduites ; slw_wsize=8 < TOKENS exerce la fenêtre glissante.
+# Reduced dimensions; slw_wsize=8 < TOKENS exercises the sliding window.
 MINI = dict(
     hidden_size=64, mamba_headdim=16, mamba_d_state=16, mamba_mimo_dim=4,
     num_attention_heads=8, num_signal_heads_diff=6, head_dim=16, tpa_rank=4,
@@ -72,7 +72,7 @@ def randomize(name, t, g):
         return n(0.02)
     if t.dim() >= 2:
         return n(1.0 / t.shape[-1] ** 0.5)
-    raise SystemExit(f"paramètre non prévu : {name}")
+    raise SystemExit(f"unexpected parameter: {name}")
 
 
 def main():

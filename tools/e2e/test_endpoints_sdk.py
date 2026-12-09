@@ -51,7 +51,7 @@ class EndpointCapabilities(unittest.TestCase):
                     self.assertEqual(not bool(case.unsupported), expected, (family, case.option))
 
 
-@unittest.skipUnless(importlib.util.find_spec("openai") and importlib.util.find_spec("anthropic"), "SDK non installés")
+@unittest.skipUnless(importlib.util.find_spec("openai") and importlib.util.find_spec("anthropic"), "SDKs not installed")
 class EndpointSDK(unittest.TestCase):
     def setUp(self):
         import httpx2
@@ -78,7 +78,7 @@ class EndpointSDK(unittest.TestCase):
 
     def test_sdk_signatures_and_wire(self):
         inspect.signature(self.clients.openai.responses.create).bind(**self.endpoint.body(stream=True))
-        inspect.signature(self.clients.anthropic.messages.count_tokens).bind(model="fixture",messages=[],system="règle",tools=[])
+        inspect.signature(self.clients.anthropic.messages.count_tokens).bind(model="fixture",messages=[],system="rule",tools=[])
         self.endpoint.text()
         self.endpoint.count(tools=True)
         self.assertEqual([r.url.path for r in self.requests], ["/v1/responses","/v1/messages/count_tokens","/v1/messages"])

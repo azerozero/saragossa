@@ -1,15 +1,15 @@
-"""Comparaisons appariées par prompt des sorties `chat_kl.py eval --json`.
+"""Per-prompt paired comparisons of the outputs of `chat_kl.py eval --json`.
 
-  python3 -I paired.py diff CANDIDAT.json REFERENCE.json [--metric kl_mean]
+  python3 -I paired.py diff CANDIDATE.json REFERENCE.json [--metric kl_mean]
   python3 -I paired.py factorial A0F0.json A0F1.json A1F0.json A1F1.json
-  python3 -I paired.py                                   # auto-tests stdlib
+  python3 -I paired.py                                   # stdlib self-tests
 
-Unité statistique : le prompt (positions successives non indépendantes).
-IC 95 % par bootstrap percentile sur les prompts, 10 000 tirages, graine 0.
-`diff` retient un gain si l'IC de (candidat − référence) est entièrement sous 0
-et si aucune catégorie ne régresse de plus de 10 % en moyenne relative.
-`factorial` (plan 2×2, facteurs A et F, niveaux 0/1) donne les effets
-principaux et l'interaction, contrastes par prompt, avec le même bootstrap.
+Statistical unit: the prompt (successive positions are not independent).
+95 % CI by percentile bootstrap over the prompts, 10,000 draws, seed 0.
+`diff` reports a gain if the CI of (candidate − reference) lies entirely below 0
+and no category regresses by more than 10 % in relative mean.
+`factorial` (2×2 design, factors A and F, levels 0/1) gives the main effects
+and the interaction, as per-prompt contrasts, with the same bootstrap.
 """
 import argparse
 import json
@@ -37,7 +37,7 @@ def aligned(paths, metric):
     loaded = [load(p, metric) for p in paths]
     keys = set(loaded[0][0])
     if any(set(v) != keys for v, _, _ in loaded) or len({sha for _, _, sha in loaded}) != 1:
-        raise ValueError("comparaison refusée : prompts ou référence différents")
+        raise ValueError("comparison refused: different prompts or reference")
     order = sorted(keys)
     return [[v[k] for k in order] for v, _, _ in loaded], [loaded[0][1][k] for k in order], order
 
@@ -89,15 +89,15 @@ def _self_check():
         better = write("b.json", [0.01, 0.02, 0.015, 0.03])
         out = diff(better, ref)
         assert out["gain"] and out["ci95"][1] < 0 and out["regressed"] == []
-        mixed = write("m.json", [0.01, 0.05, 0.01, 0.06])  # code +60 % : refus
+        mixed = write("m.json", [0.01, 0.05, 0.01, 0.06])  # code +60 %: refused
         out = diff(mixed, ref)
         assert not out["gain"] and out["regressed"] == ["code"]
         try:
             diff(better, write("o.json", [0.02, 0.03, 0.02, 0.04], sha="y"))
-            raise AssertionError("références différentes acceptées")
+            raise AssertionError("different references accepted")
         except ValueError:
             pass
-        # Effet A pur de −0,01, aucun effet F ni interaction.
+        # Pure A effect of −0.01, no F effect or interaction.
         y = [0.02, 0.03, 0.025, 0.04]
         cells = [write(n, [v + da for v in y]) for n, da in (("00", 0), ("01", 0), ("10", -0.01), ("11", -0.01))]
         out = factorial(*cells)
@@ -108,7 +108,7 @@ def _self_check():
 def main():
     if len(sys.argv) == 1:
         _self_check()
-        print("paired: auto-tests stdlib ok")
+        print("paired: stdlib self-tests ok")
         return
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)

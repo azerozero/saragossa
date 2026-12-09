@@ -1,4 +1,4 @@
-"""Auto-tests des lanceurs sur copies et exécutables factices, sans moteur."""
+"""Self-tests of the launchers on copies and dummy executables, without an engine."""
 
 import json
 import os
@@ -12,7 +12,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 
 def check_power():
-    # Même politique et même tolérance aux erreurs de pmset que les mesures.
+    # Same policy and same tolerance of pmset errors as the measurements.
     sys.path.insert(0, str(HERE))
     from run_matrix import require_power
     from types import SimpleNamespace
@@ -28,8 +28,8 @@ def check_partial_freeze(run_dir):
     except (OSError, ValueError, AttributeError):
         valid = False
     if not valid:
-        print("partial exige matrix.frozen.json avec phases.eval-S.prompt_sets ; "
-              "utiliser run_matrix.py reuse-freeze RUN_DIR ANCIEN_GEL", file=sys.stderr)
+        print("partial requires matrix.frozen.json with phases.eval-S.prompt_sets; "
+              "use run_matrix.py reuse-freeze RUN_DIR OLD_FREEZE", file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -105,7 +105,7 @@ fi
             "eval-S", "sampled-S", "eval-L-mlx"]
         assert not any(" freeze " in c or " tune" in c for c in calls)
         assert frozen.read_bytes() == original
-        # Coupure à chaque contrôle : aucune sous-étape suivante ne démarre.
+        # Cut at each check: no following sub-step starts.
         for which in ("partial", "2"):
             trace.write_text("")
             counter.write_text("0")
@@ -115,7 +115,7 @@ fi
             baseline = trace.read_text().splitlines()
             guards = [i for i, c in enumerate(baseline) if c.endswith("night_checks.py power")]
             assert len(guards) == 9, baseline
-            # Avant serveur, ids, BF16, chaque Q4 et chaque bench, puis MLX.
+            # Before the server, ids, BF16, each Q4 and each bench, then MLX.
             for i, call in enumerate(baseline):
                 if " llama-ids " in call or " mlx-ppl " in call or call in ("llama-perplexity", "llama-bench"):
                     assert baseline[i - 1].endswith("night_checks.py power"), baseline
@@ -129,7 +129,7 @@ fi
                     return [c.rsplit(" ", 1)[0] if " env " in c else c for c in calls]
                 assert unstamped(trace.read_text().splitlines()) == unstamped(baseline[:boundary + 1]), (which, n)
         failure.write_text("999")
-        # Un auto-test en échec arrête la nuit avant environnement ou qualité.
+        # A failing self-test stops the night before environment or quality.
         fake.write_text('#!/bin/bash\nexit 9\n')
         trace.write_text("")
         assert night().returncode == 9 and trace.read_text() == ""
@@ -157,4 +157,4 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "partial-freeze":
         check_partial_freeze(sys.argv[2])
     else:
-        raise SystemExit("usage : night_checks.py [power|partial-freeze RUN_DIR]")
+        raise SystemExit("usage: night_checks.py [power|partial-freeze RUN_DIR]")

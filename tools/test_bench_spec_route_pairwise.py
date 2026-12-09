@@ -1,4 +1,4 @@
-"""Contrats CPU du protocole de routage, sans charger de modèle."""
+"""CPU contracts of the routing protocol, without loading a model."""
 import importlib.util
 from pathlib import Path
 import unittest
