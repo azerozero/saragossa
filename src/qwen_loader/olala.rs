@@ -400,74 +400,58 @@ impl OlalaAffine {
     }
 }
 
-/// Affine quantization of `data` (`[rows, cols]`), split over threads by
-/// rows: least squares of `saragossa convert` with `devtools`, bf16 min-max
-/// otherwise.
-pub(crate) fn quantize_rows(data: &[f32], cols: usize, bits: usize) -> Result<OlalaAffine> {
-    let rows = data.len() / cols;
-    let (words, groups) = (cols * bits / 32, cols / OLALA_GROUP_SIZE);
-    let mut out = OlalaAffine {
-        rows,
-        cols,
-        bits,
-        packed: vec![0; rows * words],
-        scales: vec![0; rows * groups],
-        biases: vec![0; rows * groups],
-    };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let per = rows.div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = data
-            .chunks(per * cols)
-            .zip(out.packed.chunks_mut(per * words))
-            .zip(out.scales.chunks_mut(per * groups))
-            .zip(out.biases.chunks_mut(per * groups))
-            .map(|(((d, p), s), b)| scope.spawn(move || quantize_chunk(d, cols, bits, p, s, b)))
-            .collect();
-        jobs.into_iter().try_for_each(|job| {
-            job.join()
-                .map_err(|_| InferError::Config("olala quantization: thread panicked".into()))?
-        })
-    })?;
-    Ok(out)
-}
-
-fn quantize_chunk(
+/// Affine quantization of `data` (`[rows, cols]`) as `saragossa convert`
+/// writes it (`quantize_as_convert`: least squares, proxy importance in the
+/// same row blocks for a dense matrix `dense`); bf16 min-max without the
+/// `devtools` feature.
+pub(crate) fn quantize_rows(
     data: &[f32],
     cols: usize,
     bits: usize,
-    packed: &mut [u32],
-    scales: &mut [u16],
-    biases: &mut [u16],
-) -> Result<()> {
+    dense: bool,
+) -> Result<OlalaAffine> {
+    let rows = data.len() / cols.max(1);
     #[cfg(feature = "devtools")]
-    let result = crate::devtools::convert::quantize_affine_ls_bf16(
-        data,
-        cols,
-        OLALA_GROUP_SIZE,
-        bits,
-        packed,
-        scales,
-        biases,
-    );
-    #[cfg(all(gpu_metal, not(feature = "devtools")))]
-    let result = crate::quantization::quantize_affine_bitstream_bf16(
-        data,
-        cols,
-        OLALA_GROUP_SIZE,
-        bits,
-        packed,
-        scales,
-        biases,
-    );
-    #[cfg(not(any(gpu_metal, feature = "devtools")))]
-    let result: Result<()> = {
-        let _ = (data, cols, bits, packed, scales, biases);
-        Err(InferError::Config(
-            "olala quantization needs the metal or devtools feature".into(),
-        ))
+    let (packed, scales, biases) =
+        crate::devtools::convert::quantize_as_convert(data, cols, bits, dense)?;
+    #[cfg(not(feature = "devtools"))]
+    let (packed, scales, biases) = {
+        let _ = dense;
+        minmax(data, cols, bits)?
     };
-    result.map(|_| ())
+    Ok(OlalaAffine {
+        rows,
+        cols,
+        bits,
+        packed,
+        scales,
+        biases,
+    })
+}
+
+#[cfg(not(feature = "devtools"))]
+fn minmax(data: &[f32], cols: usize, bits: usize) -> Result<(Vec<u32>, Vec<u16>, Vec<u16>)> {
+    let rows = data.len() / cols.max(1);
+    let groups = rows * cols / OLALA_GROUP_SIZE;
+    let mut out = (
+        vec![0; rows * cols * bits / 32],
+        vec![0; groups],
+        vec![0; groups],
+    );
+    #[cfg(gpu_metal)]
+    crate::quantization::quantize_affine_bitstream_bf16(
+        data,
+        cols,
+        OLALA_GROUP_SIZE,
+        bits,
+        &mut out.0,
+        &mut out.1,
+        &mut out.2,
+    )?;
+    #[cfg(not(gpu_metal))]
+    return Err(cfg_err("quantization needs the metal or devtools feature"));
+    #[cfg(gpu_metal)]
+    Ok(out)
 }
 
 fn io(path: &Path, source: std::io::Error) -> InferError {
@@ -724,6 +708,7 @@ impl OlalaCheckpoint {
             &self.read_raw(name, 0..count)?,
             cols,
             quant.bits,
+            entry.shape.len() == 2,
         )?);
         quant
             .cache

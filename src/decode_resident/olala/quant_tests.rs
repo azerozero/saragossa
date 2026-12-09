@@ -85,10 +85,10 @@ fn bits_of(buffer: &Buffer, len: usize) -> Vec<u32> {
 fn affine_concat_and_dequantize_match_fused_quantization() {
     let (a, b) = (values(3 * 128, 1), values(5 * 128, 2));
     for bits in [4, 8] {
-        let qa = quantize_rows(&a, 128, bits).expect("invariant: quantize a");
-        let qb = quantize_rows(&b, 128, bits).expect("invariant: quantize b");
+        let qa = quantize_rows(&a, 128, bits, false).expect("invariant: quantize a");
+        let qb = quantize_rows(&b, 128, bits, false).expect("invariant: quantize b");
         let fused: Vec<f32> = a.iter().chain(&b).copied().collect();
-        let whole = quantize_rows(&fused, 128, bits).expect("invariant: quantize fused");
+        let whole = quantize_rows(&fused, 128, bits, false).expect("invariant: quantize fused");
         let cat = OlalaAffine::concat(&[&qa, &qb], 10).expect("invariant: concat");
         assert_eq!(cat.packed[..whole.packed.len()], whole.packed[..]);
         assert_eq!(cat.scales[..whole.scales.len()], whole.scales[..]);
@@ -130,8 +130,8 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
         offsets[e + 1] += offsets[e];
     }
     for bits in [4, 8] {
-        let qi = quantize_rows(&w_in, latent, bits).expect("invariant: quantize in");
-        let qo = quantize_rows(&w_out, inter, bits).expect("invariant: quantize out");
+        let qi = quantize_rows(&w_in, latent, bits, false).expect("invariant: quantize in");
+        let qo = quantize_rows(&w_out, inter, bits, false).expect("invariant: quantize out");
         let di = qi.dequantize(0..qi.rows);
         let dq = qo.dequantize(0..qo.rows);
         let [f_in, f_parts, f_in_seq, f_out_seq] = pipelines(
