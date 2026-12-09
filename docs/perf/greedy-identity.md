@@ -323,7 +323,7 @@ exact. At 9 rows, the replicated qmv costs about twice the skinny kernel: gate
 
 Before this fix, a request that extended an entry of the decoder's prefix
 cache resumed prefill at the exact length of the previous prompt. The text was
-identical to cold prefill only up to the near-tie, which was already noted on
+identical to cold prefill except in near-tie cases, which was already noted on
 25 October ("Prefix extension and NAX gated delta" in
 [mtp-pairwise.md](mtp-pairwise.md)). No bit identity had been established.
 
@@ -374,8 +374,8 @@ Limits:
   placed on a quantized trunk, is not counted. Its head touches neither the
   trunk's K/V nor its linear state. But the MTP history of a resume may differ
   in bits, and with it the drafts and the width of the verifications. Greedy
-  stays that of AR in strict mode; with the default settings, it does up to
-  the near-tie (see "Current limits"). To avoid this, force
+  stays that of AR in strict mode; with the default settings, it matches AR except in
+  near-tie cases (see "Current limits"). To avoid this, force
   `SARAGOSSA_RUST_PREFIX_ALIGN=64`;
 - entries and snapshots predating the fix are not identical to the current
   cold prefill. This is the case for disk snapshots
@@ -464,7 +464,7 @@ Oracles:
   (NAX gated delta hv32: aligned prefixes and aligned chunks bit-identical,
   unaligned prefix different) and `prefix_cache_aligned_hits_match_cold_prefill`
   (cache hits against cold prefill, all entries aligned), in f32 (alignment
-  16) and in dense bf16 (alignment 64, with a witness: a 40-row tail
+  16) and in dense bf16 (alignment 64, with a control case: a 40-row tail
   differs);
 - real model, ignored:
 
