@@ -43,7 +43,7 @@ impl KvEncoding {
     pub(crate) fn payload_len(self, cells: usize) -> Option<usize> {
         match self.bits() {
             None => Some(cells),
-            Some(bits) if cells % KV_QUANT_GROUP == 0 => {
+            Some(bits) if cells.is_multiple_of(KV_QUANT_GROUP) => {
                 cells.checked_mul(bits).map(|total| total / 8)
             }
             Some(_) => None,
@@ -182,7 +182,7 @@ fn check_quant_rows(
     let bits = encoding
         .bits()
         .ok_or_else(|| InferError::Config(format!("KV quantifié: encodage {encoding:?} dense")))?;
-    if kv_dim == 0 || kv_dim % KV_QUANT_GROUP != 0 || values % kv_dim != 0 {
+    if kv_dim == 0 || !kv_dim.is_multiple_of(KV_QUANT_GROUP) || !values.is_multiple_of(kv_dim) {
         return Err(InferError::Dimension(format!(
             "KV quantifié: {values} valeurs pour des lignes de {kv_dim} (groupes de {KV_QUANT_GROUP})"
         )));
@@ -824,7 +824,7 @@ impl QuantTensor {
                 "KV quantifié: {cells} valeurs depuis la ligne {first_row} hors buffer"
             ))
         };
-        if kv_dim == 0 || kv_dim % KV_QUANT_GROUP != 0 || cells % kv_dim != 0 {
+        if kv_dim == 0 || !kv_dim.is_multiple_of(KV_QUANT_GROUP) || !cells.is_multiple_of(kv_dim) {
             return Err(invalid());
         }
         let start = first_row.checked_mul(kv_dim).ok_or_else(invalid)?;

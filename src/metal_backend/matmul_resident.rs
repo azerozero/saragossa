@@ -771,9 +771,9 @@ impl MetalExecutor {
             && *weight_in == in_dim
             && *weight_out == out_dim
             && in_dim > 0
-            && in_dim % 512 == 0
+            && in_dim.is_multiple_of(512)
             && out_dim > 0
-            && out_dim % 8 == 0
+            && out_dim.is_multiple_of(8)
             && AffineMatmulKernel::FastQmvU4.supports_offsets(
                 *packed_offset,
                 *scales_offset,
@@ -848,7 +848,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "fast packed_cols")?,
             checked_u32(groups, "fast groups")?,
         ];
-        let (pipeline, kernel_name) = if out_dim % 8 == 0 {
+        let (pipeline, kernel_name) = if out_dim.is_multiple_of(8) {
             (
                 &self.affine_qmv_fast_aligned_u4_gs64_f32,
                 "affine_qmv_fast_aligned_u4_gs64_f32",
@@ -867,7 +867,7 @@ impl MetalExecutor {
         encoder.set_buffer(4, Some(output_buffer), 0);
         set_u32_bytes(encoder, 5, &fast_dims, "fast_dims")?;
         profile_dispatch_shape(DispatchProfileShape::matmul(
-            if out_dim % 8 == 0 {
+            if out_dim.is_multiple_of(8) {
                 "affine_qmv_u4_aligned_gs64"
             } else {
                 "affine_qmv_u4_tail_gs64"
@@ -1081,7 +1081,7 @@ fn aligned_u6_view(
     if *bits != FAST_QMV_U6_BITS
         || *group_size != FAST_QMV_GROUP_SIZE
         || *weight_in != in_dim
-        || in_dim % 512 != 0
+        || !in_dim.is_multiple_of(512)
         || *out_dim % 8 != 0
         || *out_dim == 0
         || !AffineMatmulKernel::FastQmvU6.supports_offsets(

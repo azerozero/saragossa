@@ -175,7 +175,7 @@ fn benchmark_control(name: &str, rows: &[&Row], matrix: &[Row]) -> Result<Case> 
 }
 
 fn benchmark_order(pair: usize, reverse: bool) -> [bool; 2] {
-    let candidate_first = (pair % 2 != 0) ^ reverse;
+    let candidate_first = !pair.is_multiple_of(2) ^ reverse;
     [candidate_first, !candidate_first]
 }
 

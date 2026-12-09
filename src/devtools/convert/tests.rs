@@ -759,7 +759,7 @@ fn rewrite_header(path: &Path, edit: impl FnOnce(&mut serde_json::Map<String, se
         serde_json::from_slice(&bytes[8..8 + n]).expect("invariant: en-tête");
     edit(&mut header);
     let mut json = serde_json::to_vec(&header).expect("invariant: json");
-    while json.len() % 8 != 0 {
+    while !json.len().is_multiple_of(8) {
         json.push(b' ');
     }
     let mut out = (json.len() as u64).to_le_bytes().to_vec();

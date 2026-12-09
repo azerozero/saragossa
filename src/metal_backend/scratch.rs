@@ -93,7 +93,7 @@ pub(super) fn enter_scratch_row_capacity(rows: usize, capacity: usize) -> Scratc
 pub(super) fn scratch_len_for_rows(len: usize, cached: impl Fn(usize) -> bool) -> usize {
     SCRATCH_ROW_CAPACITY
         .with(Cell::get)
-        .filter(|&(rows, _)| len % rows == 0)
+        .filter(|&(rows, _)| len.is_multiple_of(rows))
         .and_then(|(rows, capacity)| (len / rows).checked_mul(capacity))
         .filter(|&rounded| cached(rounded))
         .unwrap_or(len)

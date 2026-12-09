@@ -454,7 +454,7 @@ impl MetalExecutor {
     /// Alloue le stockage partagé définitif d'un payload bf16 natif.
     #[cfg(test)]
     pub(crate) fn weight_buffer_from_bf16_bytes(&self, data: &[u8]) -> Result<metal::Buffer> {
-        if data.len() % std::mem::size_of::<u16>() != 0 {
+        if !data.len().is_multiple_of(std::mem::size_of::<u16>()) {
             return Err(InferError::Shape(format!(
                 "payload bf16 single-copy de {} octets",
                 data.len()
@@ -470,7 +470,7 @@ impl MetalExecutor {
         offset: u64,
         len_bytes: usize,
     ) -> Result<metal::Buffer> {
-        if len_bytes % std::mem::size_of::<u16>() != 0 {
+        if !len_bytes.is_multiple_of(std::mem::size_of::<u16>()) {
             return Err(InferError::Shape(format!(
                 "payload bf16 single-copy de {len_bytes} octets"
             )));
@@ -490,7 +490,7 @@ impl MetalExecutor {
         // NOTE: le fichier stocke des u32 little-endian ; la copie brute vaut
         // `u32::from_le_bytes` sur les cibles Metal, toutes little-endian.
         const _: () = assert!(cfg!(target_endian = "little"));
-        if len_bytes % std::mem::size_of::<u32>() != 0 {
+        if !len_bytes.is_multiple_of(std::mem::size_of::<u32>()) {
             return Err(InferError::Shape(format!(
                 "payload u32 single-copy de {len_bytes} octets"
             )));
@@ -517,12 +517,12 @@ impl MetalExecutor {
         element: usize,
     ) -> Result<(metal::Buffer, usize)> {
         const _: () = assert!(cfg!(target_endian = "little"));
-        if element == 0 || len_bytes % element != 0 {
+        if element == 0 || !len_bytes.is_multiple_of(element) {
             return Err(InferError::Shape(format!(
                 "payload single-copy de {len_bytes} octets pour des éléments de {element}"
             )));
         }
-        if crate::runtime_flags::mmap_weights_enabled() && offset % 16 == 0 {
+        if crate::runtime_flags::mmap_weights_enabled() && offset.is_multiple_of(16) {
             return self.weight_view_mmap(path, offset, len_bytes);
         }
         Ok((self.weight_buffer_from_file(path, offset, len_bytes)?, 0))
@@ -683,7 +683,7 @@ impl MetalExecutor {
         }
         crate::safetensor::check_file_range(file, offset, len_bytes, name)?;
         let width = dtype.bitsize() / 8;
-        if width == 0 || len_bytes == 0 || len_bytes % width != 0 {
+        if width == 0 || len_bytes == 0 || !len_bytes.is_multiple_of(width) {
             return Err(InferError::Shape(format!(
                 "payload dense invalide pour {name}"
             )));

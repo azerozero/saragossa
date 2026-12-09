@@ -755,9 +755,9 @@ impl MetalMoeRoutedWeights {
                 && b.group_size == 64
                 && b.in_dim > 0
                 && b.out_dim > 0
-                && b.in_dim % 64 == 0
-                && b.in_dim % 16 == 0
-                && b.out_dim % 32 == 0
+                && b.in_dim.is_multiple_of(64)
+                && b.in_dim.is_multiple_of(16)
+                && b.out_dim.is_multiple_of(32)
         };
         let dims_ok = stacked.gate.experts == stacked.up.experts
             && stacked.gate.experts == stacked.down.experts

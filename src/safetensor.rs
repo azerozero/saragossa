@@ -204,7 +204,7 @@ pub(crate) fn read_dense_f32_at(
         });
     }
     let width = dtype.bitsize() / 8;
-    if len_bytes % width != 0 {
+    if !len_bytes.is_multiple_of(width) {
         return Err(InferError::Shape(format!(
             "taille de payload invalide pour {name}"
         )));
@@ -233,7 +233,7 @@ pub(crate) fn read_u32_at(
     len_bytes: usize,
     name: &str,
 ) -> Result<Vec<u32>> {
-    if len_bytes % 4 != 0 {
+    if !len_bytes.is_multiple_of(4) {
         return Err(InferError::Shape(format!(
             "taille u32 invalide pour {name}"
         )));

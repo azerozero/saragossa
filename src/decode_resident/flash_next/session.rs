@@ -422,7 +422,7 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
             c.linear_key_dim, c.linear_value_dim, c.conv_kernel
         ));
     }
-    if c.linear_key_heads == 0 || c.linear_value_heads % c.linear_key_heads != 0 {
+    if c.linear_key_heads == 0 || !c.linear_value_heads.is_multiple_of(c.linear_key_heads) {
         return refuse(format!(
             "DeltaNet {} têtes V pour {} têtes K",
             c.linear_value_heads, c.linear_key_heads
@@ -430,10 +430,10 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
     }
     // Norme + RoPE par tête : un threadgroup de d threads (≤ 256, multiple de 32).
     if c.kv_heads == 0
-        || c.heads % c.kv_heads != 0
+        || !c.heads.is_multiple_of(c.kv_heads)
         || c.rotary_dim > c.head_dim
         || c.head_dim > 256
-        || c.head_dim % 32 != 0
+        || !c.head_dim.is_multiple_of(32)
     {
         return refuse(format!(
             "attention {} têtes / {} KV, RoPE {} sur {}",
@@ -444,7 +444,7 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
     // RoPE de l'indexeur (dimensions tournées ≤ d).
     if c.indexer_head_dim == 0
         || c.indexer_head_dim > 256
-        || c.indexer_head_dim % 32 != 0
+        || !c.indexer_head_dim.is_multiple_of(32)
         || c.rotary_dim > c.indexer_head_dim
         || c.indexer_heads == 0
     {
@@ -453,7 +453,7 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
             c.indexer_heads, c.indexer_head_dim, c.rotary_dim
         ));
     }
-    if c.indexer_compress == 0 || c.indexer_budget % c.indexer_compress != 0 {
+    if c.indexer_compress == 0 || !c.indexer_budget.is_multiple_of(c.indexer_compress) {
         return refuse(format!(
             "budget QSA {} par blocs de {}",
             c.indexer_budget, c.indexer_compress
@@ -1883,7 +1883,7 @@ impl FlashNextSession {
         // Les lignes retirées ont écrit `raw[ligne % compress]` : sans
         // instantané pris à `rows` lignes, le bloc en cours serait poolé avec
         // la clé d'une ligne retirée. Un bloc en cours vide n'en lit aucune.
-        let restore = rows % self.indexer_dims.compress != 0;
+        let restore = !rows.is_multiple_of(self.indexer_dims.compress);
         if restore && self.mtp_raw_rows != Some(rows) {
             return Err(InferError::Config(format!(
                 "troncature MTP à {rows} lignes sans instantané des clés brutes"

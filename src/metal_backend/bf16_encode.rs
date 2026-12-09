@@ -222,7 +222,7 @@ impl MetalExecutor {
         let use_bn128 = !matches!(
             crate::runtime_flags::env_var("SARAGOSSA_STT_NAX_BN128").as_deref(),
             Some("0" | "false" | "off" | "no")
-        ) && n % 128 == 0;
+        ) && n.is_multiple_of(128);
         let pso = if use_bn128 {
             self.na_gemm_bf16_bn128
                 .as_ref()

@@ -189,7 +189,7 @@ fn prefill_attn_steel_shape_supported(spec: PrefillAttentionSpec) -> bool {
         && matches!(spec.head_dim, 128 | 256)
         && spec.q_heads > 0
         && spec.kv_heads > 0
-        && spec.q_heads % spec.kv_heads == 0
+        && spec.q_heads.is_multiple_of(spec.kv_heads)
 }
 
 #[expect(
@@ -229,7 +229,7 @@ impl MetalExecutor {
                 v.shape()
             )));
         }
-        if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+        if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
             return Err(InferError::Dimension(format!(
                 "attention non causale heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
             )));
@@ -325,7 +325,7 @@ impl MetalExecutor {
                 v.shape()
             )));
         }
-        if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+        if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
             return Err(InferError::Dimension(format!(
                 "attention causale heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
             )));
@@ -889,7 +889,7 @@ impl MetalExecutor {
         let can_use_u4 = fast_affine_qmv_enabled(*out_dim)
             && *bits == FAST_QMV_BITS
             && *group_size == FAST_QMV_GROUP_SIZE
-            && in_dim % 512 == 0;
+            && in_dim.is_multiple_of(512);
         let can_use_u3 =
             can_use_fast_affine_qmv_u3_buffers(1, in_dim, *out_dim, *group_size, *bits);
         let can_use_u8 = self.kernel_profile.full_qkv_split_rms_u8
@@ -977,7 +977,7 @@ impl MetalExecutor {
         if fast_affine_qmv_enabled(*out_dim)
             && *bits == FAST_QMV_BITS
             && *group_size == FAST_QMV_GROUP_SIZE
-            && in_dim % 512 == 0
+            && in_dim.is_multiple_of(512)
         {
             Some(4)
         } else if can_use_fast_affine_qmv_u3_buffers(1, in_dim, *out_dim, *group_size, *bits) {
@@ -1137,7 +1137,7 @@ impl MetalExecutor {
         let can_use_u4 = fast_affine_qmv_enabled(*out_dim)
             && *bits == FAST_QMV_BITS
             && *group_size == FAST_QMV_GROUP_SIZE
-            && in_dim % 512 == 0;
+            && in_dim.is_multiple_of(512);
         let can_use_u8 = self.kernel_profile.full_o_proj_gated_u8
             && can_use_fast_affine_qmv_u8_buffers(1, in_dim, *out_dim, *group_size, *bits)
             && *group_size == FAST_QMV_GROUP_SIZE;
@@ -1590,7 +1590,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !matches!(spec.head_dim, 32 | 64 | 128 | 256)
             || spec.kv_heads == 0
-            || spec.q_heads % spec.kv_heads != 0
+            || !spec.q_heads.is_multiple_of(spec.kv_heads)
             || kv_rows < spec.seq
         {
             return Err(InferError::Dimension(format!(
@@ -2118,7 +2118,7 @@ pub(super) fn steel_attn_params(
             spec.seq
         )));
     }
-    if spec.kv_heads == 0 || spec.q_heads == 0 || spec.q_heads % spec.kv_heads != 0 {
+    if spec.kv_heads == 0 || spec.q_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
         return Err(InferError::Dimension(format!(
             "{label} heads invalides q_heads={} kv_heads={}",
             spec.q_heads, spec.kv_heads

@@ -315,7 +315,7 @@ impl MtpDims {
             Some(head_dim) => head_dim,
             None => {
                 let divisor = config.num_attention_heads * gate;
-                if divisor == 0 || q_rows % divisor != 0 {
+                if divisor == 0 || !q_rows.is_multiple_of(divisor) {
                     return Err(InferError::Dimension(format!(
                         "tête MTP : q_proj {q_rows} sorties, incompatible avec {} têtes (porte={})",
                         config.num_attention_heads, config.attn_output_gate

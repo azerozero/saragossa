@@ -511,12 +511,12 @@ impl MetalExecutor {
                 if spec.q_heads == 0
                     || spec.kv_heads == 0
                     || spec.head_dim == 0
-                    || spec.q_heads % spec.kv_heads != 0
+                    || !spec.q_heads.is_multiple_of(spec.kv_heads)
                     || (spec.rope_dims == 0 && sinks.is_none())
                     || spec.rope_dims > spec.head_dim
-                    || spec.rope_dims % 2 != 0
+                    || !spec.rope_dims.is_multiple_of(2)
                     || spec.rope_frequency_dim < spec.rope_dims
-                    || spec.rope_frequency_dim % 2 != 0
+                    || !spec.rope_frequency_dim.is_multiple_of(2)
                 {
                     return Err(InferError::Dimension(format!(
                         "prefill résident spec attention invalide couche {layer_index}: {spec:?}"

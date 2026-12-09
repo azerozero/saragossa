@@ -1012,7 +1012,9 @@ impl MetalExecutor {
         tree: &[u32],
     ) -> Result<()> {
         let rows = tree.len() / 2;
-        if std::ptr::eq(state_in.as_ptr(), state_out.as_ptr()) || row >= rows || tree.len() % 2 != 0
+        if std::ptr::eq(state_in.as_ptr(), state_out.as_ptr())
+            || row >= rows
+            || !tree.len().is_multiple_of(2)
         {
             return Err(InferError::Dimension(format!(
                 "linear-attn fenêtre conv arbre : ligne {row} sur {rows}, état en place interdit"
@@ -1169,7 +1171,7 @@ impl MetalExecutor {
         ];
         let use_dk128 = linear_delta_dk128_enabled()
             && spec.key_head_dim == 128
-            && spec.value_head_dim % 4 == 0;
+            && spec.value_head_dim.is_multiple_of(4);
         if ssm_bf16 && !use_dk128 {
             return Err(InferError::Metal(
                 "linear-attn SSM bf16 requiert le fast path dk128".to_string(),

@@ -38,7 +38,9 @@ impl AffineMatmulKernel {
             Self::QmmNaFusedTiledU4 | Self::QmmNaFusedTiledU4Align64 => 16,
             _ => 4,
         };
-        packed % packed_alignment == 0 && scales % 2 == 0 && biases % 2 == 0
+        packed.is_multiple_of(packed_alignment)
+            && scales.is_multiple_of(2)
+            && biases.is_multiple_of(2)
     }
 
     pub(super) fn with_offsets(self, packed: u64, scales: u64, biases: u64) -> Self {

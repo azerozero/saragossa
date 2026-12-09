@@ -152,7 +152,7 @@ impl<R: Read> WavStream<R> {
                 }
                 _ => discard(&mut reader, u64::from(size))?,
             }
-            if size % 2 != 0 {
+            if !size.is_multiple_of(2) {
                 read::<1>(&mut reader)?;
             }
             position += padded;

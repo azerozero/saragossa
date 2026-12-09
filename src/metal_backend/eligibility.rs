@@ -109,7 +109,7 @@ pub(super) fn can_use_fast_affine_qmv_buffers(
         && batch > 0
         && bits == FAST_QMV_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
 }
 
 pub(super) fn can_use_fast_affine_qmv_u5(
@@ -182,8 +182,8 @@ pub(super) fn can_use_fast_affine_qmm8_buffers(
         && batch < qmm_na_min_batch()
         && bits == FAST_QMV_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(8)
 }
 
 pub(super) fn can_use_fast_affine_qmm8(
@@ -230,8 +230,8 @@ pub(super) fn can_use_qmm_skinny_buffers(
         && batch < qmm_na_min_batch()
         && matches!(bits, 2..=FAST_QMV_BITS)
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
-        && out_dim % 32 == 0
+        && in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(32)
 }
 
 /// Largeur maximale servie par le qmv-T (instances `r3` à `r16` de
@@ -262,8 +262,8 @@ pub(super) fn can_use_qmvt_buffers(
         && (fast_affine_qmv_enabled(out_dim) || prefer_fast_affine)
         && bits == FAST_QMV_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
-        && out_dim % 32 == 0
+        && in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(32)
         && (super::verify_strict_active()
             || (qmvt_small_enabled() && batch < qmm_skinny_min_batch()))
 }
@@ -523,10 +523,10 @@ pub(super) fn can_use_qmm_na_fused_tiled_u8_buffers(
 ) -> bool {
     qmm_na_fused_tiled_enabled()
         && batch >= qmm_na_min_batch()
-        && out_dim % 64 == 0
+        && out_dim.is_multiple_of(64)
         && bits == 8
         && matches!(group_size, FAST_QMV_GROUP_SIZE | QMM_NA_GS128_GROUP_SIZE)
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
 }
 
 pub(super) fn can_use_qmm_na_fused_tiled_u8(
@@ -571,12 +571,12 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4_buffers(
     qmm_na_fused_tiled_enabled()
         && qmm_na_fused_tiled_u4_enabled()
         && batch >= qmm_na_min_batch()
-        && out_dim % 64 == 0
+        && out_dim.is_multiple_of(64)
         && out_dim >= min_dim
         && in_dim >= min_dim
         && bits == 4
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
 }
 
 /// GEMM NA tuilé u3/u5/u6 gs64 (`gemm_nax_coop_qb_tiled_u{3,5,6}`) : mêmes
@@ -592,7 +592,7 @@ pub(super) fn can_use_qmm_na_fused_tiled_ub_buffers(
 ) -> bool {
     qmm_na_fused_tiled_enabled()
         && batch >= qmm_na_min_batch()
-        && out_dim % 64 == 0
+        && out_dim.is_multiple_of(64)
         && in_dim.min(out_dim) >= QMM_NA_U4_DEFAULT_MIN_DIM
         // NOTE: u5/u6 gardent les contrôles de `QmmNaDequant` (docs/perf/qmv-u56.md) :
         // portée bf16 du prefill (TTS : qmv par défaut), `SARAGOSSA_RUST_QMM_NA=0`
@@ -603,7 +603,7 @@ pub(super) fn can_use_qmm_na_fused_tiled_ub_buffers(
                 && qmm_na_enabled()
                 && !(bits == 6 && qmm_u6_enabled())))
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
 }
 
 pub(super) fn can_use_qmm_na_fused_tiled_ub(
@@ -653,13 +653,13 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4_align64_buffers(
     qmm_na_fused_tiled_enabled()
         && qmm_na_fused_tiled_u4_enabled()
         && batch >= qmm_na_min_batch()
-        && out_dim % 64 == 0
+        && out_dim.is_multiple_of(64)
         && out_dim >= 2048
         && in_dim >= 2048
         && bits == 4
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 64 == 0
-        && in_dim % 512 != 0
+        && in_dim.is_multiple_of(64)
+        && !in_dim.is_multiple_of(512)
 }
 
 /// Vérifie l'éligibilité owned du GEMM NA u4 aligné sur 64.
@@ -703,7 +703,7 @@ pub(super) fn can_use_qmm_na_dequant(
         && matches!(weight.bits(), 5 | 6 | 8)
         && !(weight.bits() == 6 && qmm_u6_enabled())
         && weight.group_size() == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
@@ -718,10 +718,10 @@ pub(super) fn can_use_qmm_na_u8_gs128_buffers(
 ) -> bool {
     qmm_na_gs128_enabled()
         && batch >= qmm_na_min_batch()
-        && out_dim % 32 == 0
+        && out_dim.is_multiple_of(32)
         && bits == 8
         && group_size == QMM_NA_GS128_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
 }
 
 pub(super) fn can_use_qmm_na_u8_gs128(
@@ -776,8 +776,8 @@ pub(super) fn can_use_fast_affine_qmm2_buffers(
         && batch == 2
         && bits == FAST_QMV_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(8)
 }
 
 /// Prédicat du qmm2 u3 gs64 : même layout MLX LSB-first que le qmv u3.
@@ -805,7 +805,7 @@ pub(super) fn can_use_fast_affine_qmv_u5_buffers(
         && in_dim > 0
         && bits == FAST_QMV_U5_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % FAST_QMV_GROUP_SIZE == 0
+        && in_dim.is_multiple_of(FAST_QMV_GROUP_SIZE)
 }
 
 /// Prédicat du qmv 6-bit gs64 pour le talker TTS : même contrat de buffers que
@@ -822,7 +822,7 @@ pub(super) fn can_use_fast_affine_qmv_u6_buffers(
         && batch > 0
         && bits == FAST_QMV_U6_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % FAST_QMV_GROUP_SIZE == 0
+        && in_dim.is_multiple_of(FAST_QMV_GROUP_SIZE)
 }
 
 /// Vérifie l'éligibilité du qmv u2 gs64 au packing MLX de 16 valeurs par `u32`.
@@ -837,8 +837,8 @@ pub(super) fn can_use_fast_affine_qmv_u2_buffers(
         && batch > 0
         && bits == FAST_QMV_U2_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 256 == 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(256)
+        && out_dim.is_multiple_of(8)
 }
 
 /// Vérifie l'éligibilité du qmv u3 gs64 au layout MLX de 8 valeurs sur 3 octets.
@@ -853,8 +853,8 @@ pub(super) fn can_use_fast_affine_qmv_u3_buffers(
         && batch > 0
         && bits == FAST_QMV_U3_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 256 == 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(256)
+        && out_dim.is_multiple_of(8)
 }
 
 /// Prédicat du qmv 8-bit aligné : même géométrie que le qmv 4-bit rapide,
@@ -870,8 +870,8 @@ pub(super) fn can_use_fast_affine_qmv_u8_buffers(
         && batch > 0
         && bits == 8
         && matches!(group_size, FAST_QMV_GROUP_SIZE | 128)
-        && in_dim % 512 == 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(8)
 }
 
 /// Vérifie le qmv u8 gs64 réservé aux entrées alignées 64, mais pas 512.
@@ -886,9 +886,9 @@ pub(super) fn can_use_fast_affine_qmv_u8_align64_buffers(
         && batch > 0
         && bits == 8
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % FAST_QMV_GROUP_SIZE == 0
-        && in_dim % 512 != 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(FAST_QMV_GROUP_SIZE)
+        && !in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(8)
 }
 
 /// Vérifie le qmv u4 gs64 réservé aux entrées alignées 64, mais pas 512.
@@ -903,9 +903,9 @@ pub(super) fn can_use_fast_affine_qmv_u4_align64_buffers(
         && batch > 0
         && bits == FAST_QMV_BITS
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % FAST_QMV_GROUP_SIZE == 0
-        && in_dim % 512 != 0
-        && out_dim % 8 == 0
+        && in_dim.is_multiple_of(FAST_QMV_GROUP_SIZE)
+        && !in_dim.is_multiple_of(512)
+        && out_dim.is_multiple_of(8)
 }
 
 /// Prédicat du qmv scalaire 8-bit gs64 : cible `shared_expert_gate` oQ
@@ -922,7 +922,7 @@ pub(super) fn can_use_fast_affine_qmv_one_u8_buffers(
         && out_dim == 1
         && bits == 8
         && group_size == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
 }
 
 /// Prédicat du qmm2 8-bit (duo light-batch sur poids DWQ) : mêmes gates que le
@@ -946,7 +946,7 @@ pub(super) fn can_use_fast_affine_argmax_qmv(
         && batch == 1
         && weight.bits() == FAST_QMV_BITS
         && weight.group_size() == FAST_QMV_GROUP_SIZE
-        && in_dim % 512 == 0
+        && in_dim.is_multiple_of(512)
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
@@ -958,7 +958,7 @@ pub(super) fn fast_affine_qmv_out_dim(weight: &AffineQuantizedTensor) -> Option<
 }
 
 pub(super) fn can_use_dense_qmv_fast(batch: usize, in_dim: usize, out_dim: usize) -> bool {
-    dense_qmv_fast_enabled() && batch > 0 && in_dim % 512 == 0 && out_dim % 8 == 0
+    dense_qmv_fast_enabled() && batch > 0 && in_dim.is_multiple_of(512) && out_dim.is_multiple_of(8)
 }
 
 pub(super) fn can_use_fast_gather_qmv(lhs_rows: usize, weight: &StackedAffineBuffers) -> bool {
@@ -969,18 +969,18 @@ pub(super) fn can_use_fast_gather_qmv(lhs_rows: usize, weight: &StackedAffineBuf
         // → %256 garantit reliquat ∈ {0, 256}, aucune géométrie orpheline.
         && ((weight.bits == FAST_QMV_U3_BITS
             && weight.group_size == FAST_QMV_GROUP_SIZE
-            && weight.in_dim % 256 == 0)
+            && weight.in_dim.is_multiple_of(256))
             || (weight.bits == FAST_QMV_BITS
                 && weight.group_size == FAST_QMV_GROUP_SIZE
-                && weight.in_dim % weight.group_size == 0)
+                && weight.in_dim.is_multiple_of(weight.group_size))
             || (weight.bits == 8
                 && matches!(weight.group_size, FAST_QMV_GROUP_SIZE | 128)
-                && weight.in_dim % 512 == 0
-                && weight.out_dim % 8 == 0))
+                && weight.in_dim.is_multiple_of(512)
+                && weight.out_dim.is_multiple_of(8)))
 }
 
 pub(super) fn valid_gather_lhs_rows(lhs_rows: usize, topk: usize) -> bool {
-    lhs_rows > 0 && (lhs_rows == 1 || lhs_rows == topk || topk % lhs_rows == 0)
+    lhs_rows > 0 && (lhs_rows == 1 || lhs_rows == topk || topk.is_multiple_of(lhs_rows))
 }
 
 impl MetalExecutor {

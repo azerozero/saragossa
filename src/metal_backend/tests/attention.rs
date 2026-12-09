@@ -173,7 +173,7 @@ fn cpu_causal_attention_gqa(
     let (seq, dim) = q.as_matrix()?;
     let (k_seq, kv_dim) = k.as_matrix()?;
     let (v_seq, v_dim) = v.as_matrix()?;
-    if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+    if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
             "cpu causal attention heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
         )));
@@ -244,7 +244,7 @@ fn cpu_causal_attention_selected_rows_gqa(
     let (seq, dim) = q.as_matrix()?;
     let (k_seq, kv_dim) = k.as_matrix()?;
     let (v_seq, v_dim) = v.as_matrix()?;
-    if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+    if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
             "cpu causal selected heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
         )));
@@ -434,7 +434,7 @@ fn causal_attention_prefill_with_pipeline_grid_rows(
     let (seq, q_dim) = q.as_matrix()?;
     let (k_seq, k_dim) = k.as_matrix()?;
     let (v_seq, v_dim) = v.as_matrix()?;
-    if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+    if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
             "test causal attention heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
         )));
@@ -510,7 +510,7 @@ fn causal_attention_prefill_with_steel_d256_pipeline(
     let (seq, q_dim) = q.as_matrix()?;
     let (k_seq, k_dim) = k.as_matrix()?;
     let (v_seq, v_dim) = v.as_matrix()?;
-    if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+    if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
             "test steel causal attention heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
         )));

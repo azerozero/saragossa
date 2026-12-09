@@ -412,7 +412,7 @@ impl CausalDecoder {
             round = round.wrapping_add(1);
             // Priorité du principal (E2.5) : les flux de fond (index > 0) ne
             // décodent qu'un tour sur `stride` — sauf si le principal est fini.
-            let background_turn = stride <= 1 || round % stride == 0 || streams[0].done;
+            let background_turn = stride <= 1 || round.is_multiple_of(stride) || streams[0].done;
             #[cfg(gpu_metal)]
             if multi_ok {
                 // Ligne compacte = rang parmi les flux vivants de ce pas ;

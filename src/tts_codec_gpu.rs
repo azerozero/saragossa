@@ -1265,8 +1265,8 @@ impl CodecGpu {
     fn tiled_eligible(&self, conv: &GpuConv) -> bool {
         self.conv_tiled
             && conv.groups == 1
-            && conv.out_dim % TILE_N == 0
-            && conv.inner % TILE_K == 0
+            && conv.out_dim.is_multiple_of(TILE_N)
+            && conv.inner.is_multiple_of(TILE_K)
     }
 
     /// Moins de 2 threadgroups par cœur en tuiles de 64 lignes : tuiles de 16
@@ -1388,8 +1388,8 @@ impl CodecGpu {
         let out = pool.acquire(out_time, conv.out_dim)?;
         if self.tiled_eligible(conv)
             && conv.kernel % stride == 0
-            && out_start % stride == 0
-            && out_time % stride == 0
+            && out_start.is_multiple_of(stride)
+            && out_time.is_multiple_of(stride)
         {
             let params = [
                 u32_of(out_time)?,

@@ -949,7 +949,7 @@ impl FullAttentionMetalState {
         self.len() == self.stored_len()
             && flash_sdpa_enabled()
             && self.head_dim() <= 256
-            && self.head_dim() % 32 == 0
+            && self.head_dim().is_multiple_of(32)
     }
 
     /// Exception réservée au drafter : la translation conserve pour chaque
@@ -960,7 +960,7 @@ impl FullAttentionMetalState {
             && self.dflash_dense_unadopted()
             && flash_sdpa_enabled()
             && self.head_dim() <= 256
-            && self.head_dim() % 32 == 0
+            && self.head_dim().is_multiple_of(32)
     }
 
     /// Append des `rows` K puis V (lignes contiguës à partir de `len`) en deux

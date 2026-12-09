@@ -192,7 +192,7 @@ fn unpacked_cols(packed_cols: usize, group_size: usize, bits: usize) -> Result<u
         )));
     }
     let cols = cols_times_bits / bits;
-    if cols % group_size != 0 {
+    if !cols.is_multiple_of(group_size) {
         return Err(InferError::Shape(format!(
             "cols={cols} non divisible par group_size={group_size}"
         )));

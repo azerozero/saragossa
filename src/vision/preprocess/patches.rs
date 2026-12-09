@@ -20,7 +20,7 @@ impl TemporalImage {
         let len = temporal_len(self.height, self.width, profile)?;
         let height = self.height as usize;
         let width = self.width as usize;
-        if height % 32 != 0 || width % 32 != 0 {
+        if !height.is_multiple_of(32) || !width.is_multiple_of(32) {
             return Err(invalid("les patchs exigent des dimensions multiples de 32"));
         }
         let plane = height * width;

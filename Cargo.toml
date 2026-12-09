@@ -10,7 +10,7 @@ license = "Apache-2.0"
 # coupée par `publish = false` dans release-plz.toml.
 publish = true
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 build = "build.rs"
 # `tools/` regroupe des utilitaires Python annexes (quantification, mesure de
 # qualité) : utiles dans le dépôt, inutiles à qui compile le crate. Les exclure
@@ -98,13 +98,13 @@ http = { version = "1", optional = true }
 sha1_smol = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 
-# Last llguidance line compatible with Rust 1.85; keep toktrie aligned.
+# llguidance and toktrie are pinned together; keep them aligned.
 [dependencies.llguidance]
-version = "=1.2.0"
+version = "=1.9.1"
 default-features = false
 
 [dependencies.toktrie]
-version = "=1.2.0"
+version = "=1.9.1"
 
 [target.'cfg(unix)'.dependencies]
 # SIGHUP de `serve` (rechargement du profil).

@@ -114,13 +114,13 @@ impl Blob {
     }
 }
 pub(super) fn f32_values(bytes: &[u8]) -> Result<Vec<f32>> {
-    if bytes.len() % BlobDtype::F32.width() != 0 {
+    if !bytes.len().is_multiple_of(BlobDtype::F32.width()) {
         return Err(invalid("taille f32 invalide"));
     }
     Ok(bytemuck::pod_collect_to_vec(bytes))
 }
 pub(super) fn bf16_values(bytes: &[u8]) -> Result<Vec<u16>> {
-    if bytes.len() % BlobDtype::Bf16.width() != 0 {
+    if !bytes.len().is_multiple_of(BlobDtype::Bf16.width()) {
         return Err(invalid("taille bf16 invalide"));
     }
     Ok(bytemuck::pod_collect_to_vec(bytes))

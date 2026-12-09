@@ -148,7 +148,7 @@ pub(crate) fn supports(device: &DeviceRef) -> Option<u64> {
     }
     .ok()?;
     // Le heap doit contenir un nombre entier de tuiles.
-    (tile > 0 && HEAP_BYTES % tile == 0).then_some(tile)
+    (tile > 0 && HEAP_BYTES.is_multiple_of(tile)).then_some(tile)
 }
 
 /// Attend au plus `timeout_ms` que `event` atteigne `value`.

@@ -685,7 +685,7 @@ pub(super) fn attention_layout(
             "attention heads invalides: q_heads={num_attention_heads}, kv_heads={num_key_value_heads}"
         )));
     }
-    if num_attention_heads % num_key_value_heads != 0 {
+    if !num_attention_heads.is_multiple_of(num_key_value_heads) {
         return Err(InferError::Dimension(format!(
             "q_heads {num_attention_heads} non divisible par kv_heads {num_key_value_heads}"
         )));
@@ -712,7 +712,7 @@ pub(super) fn attention_layout(
         )));
     }
     let rope_dims = attention.rope_dims.or(config.rope_dims).unwrap_or(head_dim);
-    if rope_dims == 0 || rope_dims > head_dim || rope_dims % 2 != 0 {
+    if rope_dims == 0 || rope_dims > head_dim || !rope_dims.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
             "rope_dims {rope_dims} invalide pour head_dim {head_dim}"
         )));
@@ -858,7 +858,7 @@ fn rms_norm_rope_heads_with(x: &Tensor, spec: RmsHeadSpec<'_>) -> Result<Tensor>
             spec.head_dim
         )));
     }
-    if spec.rope_dims == 0 || spec.rope_dims > spec.head_dim || spec.rope_dims % 2 != 0 {
+    if spec.rope_dims == 0 || spec.rope_dims > spec.head_dim || !spec.rope_dims.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
             "RMSNorm/RoPE rope_dims {} invalide pour head_dim {}",
             spec.rope_dims, spec.head_dim
@@ -994,7 +994,7 @@ pub(super) fn rope_rotations(
     rope_dims: usize,
     rope: RopeParams,
 ) -> Result<RopeRotations> {
-    if rope.frequency_dim < rope_dims || rope.frequency_dim % 2 != 0 {
+    if rope.frequency_dim < rope_dims || !rope.frequency_dim.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
             "RoPE frequency_dim {} invalide pour rope_dims {rope_dims}",
             rope.frequency_dim

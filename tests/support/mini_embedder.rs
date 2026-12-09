@@ -13,7 +13,13 @@ pub fn write_model(path: &Path) {
     };
     let direction = |kind: usize| -> Vec<f32> {
         (0..H)
-            .map(|d| if (d >> kind) % 2 == 0 { 1.0 } else { -1.0 })
+            .map(|d| {
+                if (d >> kind).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                }
+            })
             .collect()
     };
     let a = direction(0);

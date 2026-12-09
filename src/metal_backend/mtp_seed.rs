@@ -375,7 +375,10 @@ impl MetalExecutor {
             }
             ensure_biasless(linear, "semis MTP")?;
         }
-        if spec.rope_dims == 0 || spec.rope_dims > spec.head_dim || spec.rope_dims % 2 != 0 {
+        if spec.rope_dims == 0
+            || spec.rope_dims > spec.head_dim
+            || !spec.rope_dims.is_multiple_of(2)
+        {
             return Err(InferError::Dimension(format!(
                 "semis MTP : rope_dims {} pour head_dim {}",
                 spec.rope_dims, spec.head_dim

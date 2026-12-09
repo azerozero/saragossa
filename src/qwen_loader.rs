@@ -970,7 +970,7 @@ pub(crate) struct ShardTensorEntry {
 impl ShardTensorEntry {
     /// Vérifie la taille sérialisée avant toute allocation ou lecture du payload.
     pub(crate) fn payload_len(&self, name: &str) -> Result<usize> {
-        if self.dtype.bitsize() % 8 != 0 {
+        if !self.dtype.bitsize().is_multiple_of(8) {
             return Err(InferError::UnsupportedDtype {
                 name: name.to_string(),
                 dtype: self.dtype,

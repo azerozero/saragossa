@@ -1933,7 +1933,7 @@ impl LoadedModel {
             .llm
             .decoder
             .prefix_resume_align()
-            .filter(|(align, _)| cheap_extend && block_tokens % align == 0)
+            .filter(|(align, _)| cheap_extend && block_tokens.is_multiple_of(*align))
             .map_or(0, |(_, tail)| tail);
         let full_block_tokens = tokens.len().saturating_sub(tail) / block_tokens * block_tokens;
         let root = BlockHash::for_session(session_key);

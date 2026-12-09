@@ -358,7 +358,7 @@ pub(crate) struct MtpD1Kernels {
 }
 
 fn ensure_room(buffer: &BufferRef, offset: u64, bytes: usize, label: &'static str) -> Result<()> {
-    if offset % 4 != 0 {
+    if !offset.is_multiple_of(4) {
         return Err(InferError::Metal(format!(
             "MTP D1 {label}: offset {offset} non aligné sur 4 octets"
         )));
@@ -504,7 +504,7 @@ impl MtpD1Kernels {
                 "MTP select copy: sélection {select} invalide"
             )));
         }
-        if bytes == 0 || bytes % 2 != 0 {
+        if bytes == 0 || !bytes.is_multiple_of(2) {
             return Err(InferError::Metal(format!(
                 "MTP select copy: {bytes} octets non multiples de 2"
             )));
@@ -512,7 +512,7 @@ impl MtpD1Kernels {
         ensure_room(ctrl, 0, byte_len_usize::<u32>(MTP_CTRL_LEN)?, "ctrl")?;
         ensure_room(src, 0, bytes, "select copy src")?;
         ensure_room(dst, 0, bytes, "select copy dst")?;
-        let (pipeline, units) = if bytes % 4 == 0 {
+        let (pipeline, units) = if bytes.is_multiple_of(4) {
             (&self.select_copy_u32, bytes / 4)
         } else {
             (&self.select_copy_u16, bytes / 2)

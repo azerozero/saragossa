@@ -86,9 +86,9 @@ fn coop_threads(tiled: bool) -> MTLSize {
 /// de [`MOE_COOP_TILED_BM`], N et K multiples de 64.
 fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Result<()> {
     if bits != FAST_QMV_BITS
-        || max_m % MOE_COOP_TILED_BM != 0
-        || n % COOP_TILED_BN != 0
-        || k % COOP_TILED_BN != 0
+        || !max_m.is_multiple_of(MOE_COOP_TILED_BM)
+        || !n.is_multiple_of(COOP_TILED_BN)
+        || !k.is_multiple_of(COOP_TILED_BN)
     {
         return Err(InferError::Dimension(format!(
             "coop tuilé exige u4, M%{MOE_COOP_TILED_BM}, N%64 et K%64 : u{bits} M={max_m} N={n} K={k}"
@@ -453,7 +453,7 @@ impl MetalExecutor {
     /// pas de K des kernels, sans masque).
     fn routed_coop_tiled_ready(&self, stacked: &StackedMoeBuffers) -> bool {
         let aligned = |b: &StackedAffineBuffers| {
-            b.out_dim % COOP_TILED_BN == 0 && b.in_dim % COOP_TILED_BN == 0
+            b.out_dim.is_multiple_of(COOP_TILED_BN) && b.in_dim.is_multiple_of(COOP_TILED_BN)
         };
         stacked.gate.bits == FAST_QMV_BITS
             && moe_coop_fused_swiglu_enabled()

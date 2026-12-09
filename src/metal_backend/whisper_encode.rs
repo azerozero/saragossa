@@ -518,7 +518,7 @@ impl MetalExecutor {
                 enc.d_model
             )));
         }
-        if enc.heads == 0 || dim % enc.heads != 0 {
+        if enc.heads == 0 || !dim.is_multiple_of(enc.heads) {
             return Err(InferError::Dimension(format!(
                 "encodeur résident: d_model={dim} non divisible par heads={}",
                 enc.heads
@@ -799,7 +799,7 @@ impl MetalExecutor {
         head_dim: usize,
         theta: f32,
     ) -> Result<()> {
-        if head_dim % 2 != 0 {
+        if !head_dim.is_multiple_of(2) {
             return Err(InferError::Dimension(format!(
                 "RoPE encodeur: head_dim={head_dim} impair"
             )));

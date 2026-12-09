@@ -104,7 +104,7 @@ fn check_layout<T: SharedElement>(
             "vue partagée sur un buffer sans pointeur CPU".to_string(),
         ));
     }
-    if address % std::mem::align_of::<T>() != 0 || address.checked_add(end).is_none() {
+    if !address.is_multiple_of(std::mem::align_of::<T>()) || address.checked_add(end).is_none() {
         return Err(InferError::Dimension(
             "vue partagée désalignée ou adresse débordante".to_string(),
         ));

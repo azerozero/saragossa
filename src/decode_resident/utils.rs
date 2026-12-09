@@ -318,7 +318,7 @@ pub(super) fn kv_quant_refusal(
 ) -> Option<&'static str> {
     if !matches!(head_dim, 128 | 256) {
         Some("head_dim hors 128/256")
-    } else if kv_heads == 0 || q_heads % kv_heads != 0 || q_heads / kv_heads < 2 {
+    } else if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) || q_heads / kv_heads < 2 {
         Some("GQA 1 ou invalide")
     } else if q_heads / kv_heads > 32 {
         // Le 2-passes lance 32 threads par tête Q du groupe : au-delà de 32

@@ -74,7 +74,7 @@ impl ModelConfig {
     /// Indique si une couche utilise la full-attention.
     pub fn is_full_attention_layer(&self, layer_index: usize) -> bool {
         match self.full_attention_interval {
-            Some(interval) if interval > 0 => (layer_index + 1) % interval == 0,
+            Some(interval) if interval > 0 => (layer_index + 1).is_multiple_of(interval),
             _ => true,
         }
     }

@@ -282,12 +282,12 @@ impl OlalaConfig {
 
     fn validate(&self) -> Result<()> {
         let noise = self.heads.saturating_sub(self.signal_heads);
-        if noise == 0 || self.signal_heads % noise != 0 {
+        if noise == 0 || !self.signal_heads.is_multiple_of(noise) {
             return Err(cfg_err(
                 "têtes signal multiple non nul des têtes bruit attendu",
             ));
         }
-        if self.d_inner() % self.mamba_headdim != 0 || self.mamba_angles() == 0 {
+        if !self.d_inner().is_multiple_of(self.mamba_headdim) || self.mamba_angles() == 0 {
             return Err(cfg_err("dimensions Mamba incohérentes"));
         }
         if self.top_k > self.experts || self.softcap <= 0.0 || self.norm_eps <= 0.0 {

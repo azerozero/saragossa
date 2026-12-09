@@ -268,7 +268,7 @@ impl Qwen4ExpConfig {
         if indexer_kv_heads != 1 {
             return fail("indexer_kv_heads = 1");
         }
-        if self.indexer_budget % self.indexer_compress != 0 {
+        if !self.indexer_budget.is_multiple_of(self.indexer_compress) {
             return fail("indexer_budget multiple de indexer_compress_ratio");
         }
         if self.layer_kinds[self.ple_layer] != Qwen4ExpLayerKind::Linear {
@@ -277,10 +277,13 @@ impl Qwen4ExpConfig {
         if self.rotary_dim > self.indexer_head_dim || self.rotary_dim > self.head_dim {
             return fail("rotary_dim ≤ indexer_head_dim et head_dim");
         }
-        if self.heads % self.kv_heads != 0 {
+        if !self.heads.is_multiple_of(self.kv_heads) {
             return fail("têtes GQA");
         }
-        if self.linear_value_heads % self.linear_key_heads != 0 {
+        if !self
+            .linear_value_heads
+            .is_multiple_of(self.linear_key_heads)
+        {
             return fail("têtes DeltaNet");
         }
         if self.top_k == 0 || self.top_k > self.experts {
@@ -292,7 +295,7 @@ impl Qwen4ExpConfig {
         let heads = (self.ngram_size - 1)
             .checked_mul(self.heads_per_ngram)
             .filter(|h| *h <= MAX_DIM);
-        if heads.is_none_or(|h| self.ple_dim % h != 0) {
+        if heads.is_none_or(|h| !self.ple_dim.is_multiple_of(h)) {
             return fail("ple_embed_dim divisible par le nombre de têtes n-gram");
         }
         if self.mtp_layers > 1 {
@@ -1357,7 +1360,7 @@ mod tests {
             }
         }
         let mut json = serde_json::to_vec(&header).expect("invariant: json");
-        while json.len() % 8 != 0 {
+        while !json.len().is_multiple_of(8) {
             json.push(b' ');
         }
         let mut out = (json.len() as u64).to_le_bytes().to_vec();

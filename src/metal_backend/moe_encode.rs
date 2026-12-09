@@ -288,7 +288,7 @@ impl MetalExecutor {
                     && matches!(gate_group_size, FAST_QMV_GROUP_SIZE | 128)
                     && *gate_out % 8 == 0));
         let eligible = eligible_quant
-            && in_dim % 512 == 0
+            && in_dim.is_multiple_of(512)
             && *gate_in == in_dim
             && *up_in == in_dim
             && gate_out == up_out
@@ -438,7 +438,7 @@ impl MetalExecutor {
                     && matches!(*gate_group_size, FAST_QMV_GROUP_SIZE | 128)
                     && *gate_out % 8 == 0));
         let eligible = eligible_quant
-            && in_dim % 512 == 0
+            && in_dim.is_multiple_of(512)
             && *gate_in == in_dim
             && *up_in == in_dim
             && gate_out == up_out
@@ -543,7 +543,7 @@ impl MetalExecutor {
             && *shared_gate_bits == 8
             && *group_size == FAST_QMV_GROUP_SIZE
             && *shared_gate_group_size == FAST_QMV_GROUP_SIZE
-            && in_dim % 512 == 0
+            && in_dim.is_multiple_of(512)
             && *weight_in == in_dim
             && *shared_gate_in == in_dim
             && *shared_gate_out == 1
@@ -660,7 +660,7 @@ impl MetalExecutor {
             && matches!(*gate_group_size, FAST_QMV_GROUP_SIZE | 128)
             && *up_group_size == *gate_group_size
             && *shared_gate_group_size == *gate_group_size
-            && in_dim % 512 == 0
+            && in_dim.is_multiple_of(512)
             && *gate_in == in_dim
             && *up_in == in_dim
             && *shared_gate_in == in_dim
@@ -994,8 +994,8 @@ impl MetalExecutor {
         }
         let eligible = weight.bits == 8
             && weight.group_size == FAST_QMV_GROUP_SIZE
-            && weight.in_dim % 512 == 0
-            && weight.out_dim % 8 == 0
+            && weight.in_dim.is_multiple_of(512)
+            && weight.out_dim.is_multiple_of(8)
             && topk > 0;
         if !eligible {
             return Ok(false);
