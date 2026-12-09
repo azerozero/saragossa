@@ -1,66 +1,65 @@
-# Embeddings vision fournis au LLM
+# Vision embeddings supplied to the LLM
 
-Le transport média reste fermé tant que le ViT Rust n’est pas disponible.
-`decoder::vision::prefill_supplied_vision` est une entrée interne de
-qualification : elle prend les ids et les embeddings Python après merger.
-Elle ne lit aucun fichier média et ne charge aucun encodeur.
+Media transport stays closed until the Rust ViT is available.
+`decoder::vision::prefill_supplied_vision` is an internal qualification entry
+point: it takes the ids and the Python embeddings after the merger. It reads
+no media file and loads no encoder.
 
-Chaque image fournit son premier placeholder, sa grille T=1/H/W, ses lignes
-f32, le SHA256 du contenu et les paramètres canoniques du producteur
-(prétraitement, identité des poids vision et timestamps éventuels). Les
-placeholders sont comptés strictement, les spans sont ordonnés et les
-embeddings non finis sont refusés. Le hash inclut aussi les octets des
-embeddings effectivement injectés.
+Each image supplies its first placeholder, its T=1/H/W grid, its f32 rows,
+the SHA256 of its content and the producer's canonical parameters
+(preprocessing, vision weights identity and any timestamps). Placeholders are
+counted strictly, spans are ordered and non-finite embeddings are rejected.
+The hash also covers the bytes of the embeddings actually injected.
 
-Le prefill transporte une position `(t,h,w)` par ligne. Seules les couches
-full-attention appliquent M-RoPE : axes entrelacés [11,11,10], θ=10⁷,
-64 dimensions rotées dans une tête de 256, partenaires rotate-half.
-Les positions du texte sont identiques sur les trois axes. Le chemin Metal
-charge le tableau une fois et lie la tranche correspondant à chaque morceau.
-Le prefill vision conserve Q/K/V en f32, utilise Steel f32 pour les morceaux
-et la récurrence linéaire séquentielle. Ces choix gardent la précision du
-chemin per-op sous les seuils figés ; les sélecteurs NAX du texte restent
-inchangés. Le miroir et le stockage KV BF16 du prefill sont exclus pour cette
-entrée interne.
+Prefill carries one `(t,h,w)` position per row. Only the full-attention
+layers apply M-RoPE: interleaved axes [11,11,10], θ=10⁷, 64 rotated
+dimensions in a head of 256, rotate-half partners. Text positions are
+identical on the three axes. The Metal path loads the array once and binds
+the slice matching each chunk.
+Vision prefill keeps Q/K/V in f32, uses f32 Steel for the chunks and the
+sequential linear recurrence. These choices keep the precision of the per-op
+path under the frozen thresholds; the text NAX selectors are unchanged. The
+BF16 prefill mirror and KV storage are excluded for this internal entry
+point.
 
-Le cache conserve un compteur de tokens KV et un delta RoPE signé séparés.
-`current_pos()` vérifie `tokens + delta` ; le decode utilise cette position
-sur les trois axes. Le clone, le rollback et le reset conservent ou effacent
-explicitement ce contexte. Les paramètres GPU de SDPA et les adresses KV
-restent fondés sur les tokens, même avec un delta négatif.
+The cache keeps a KV token counter and a signed RoPE delta, kept separate.
+`current_pos()` checks `tokens + delta`; decode uses this position on the
+three axes. Clone, rollback and reset explicitly keep or clear this context.
+The SDPA GPU parameters and the KV addresses stay based on tokens, even with a
+negative delta.
 
-Le manifeste SSD v5 conserve le delta et les positions. Sa clé authentifie
-les positions et les identités média du préfixe couvert. Une frontière
-interne à une image est refusée. Le format v4 est incompatible. La primitive
-`BlockHash::chain` reçoit les identités média au bloc de leur premier
-placeholder ; sans médias, les octets hachés du chemin texte sont inchangés.
-Le serveur continue de refuser les médias avant tout lookup multimodal.
+The SSD v5 manifest keeps the delta and the positions. Its key authenticates
+the positions and the media identities of the covered prefix. A boundary
+inside an image is rejected. The v4 format is incompatible. The
+`BlockHash::chain` primitive receives media identities at the block of their
+first placeholder; without media, the hashed bytes of the text path are
+unchanged. The server still refuses media before any multimodal lookup.
 
 ## Qualification
 
-- Les 24 prompts exportés contrôlent les positions et l’insertion exacte.
-- Le modèle synthétique contrôle prefill entier/fractionné, 16 pas de decode,
-  conservation du delta et A/B AR/MTP/DFlash, avec acceptation et rollback.
-- Le contrôle Metal synthétique compare le prefill et le decode au CPU.
-- `golden::vision::vision_llm_logits_against_frozen_transformers` exige la
-  calibration locale et compare tout le vocabulaire, pour six prompts et
-  16 tokens imposés, en prefill per-op et résident entier/fractionné.
+- The 24 exported prompts check the positions and the exact insertion.
+- The synthetic model checks whole/split prefill, 16 decode steps, delta
+  preservation and A/B AR/MTP/DFlash, with acceptance and rollback.
+- The synthetic Metal check compares prefill and decode against the CPU.
+- `golden::vision::vision_llm_logits_against_frozen_transformers` requires the
+  local calibration and compares the full vocabulary, for six prompts and 16
+  forced tokens, in per-op prefill and in resident whole/split prefill.
 
-`tools/goldens/vision_llm.py` capture le Qwen dense BF16 local, couche par
-couche, avec les classes Transformers installées et leur cache. Il refuse
-un modèle quantifié : sa référence doit être déquantifiée séparément. Il
-exécute les mêmes préfixes en f32 puis BF16, enregistre RMS, maximum absolu
-et maximum d’erreur de probabilité par pas, puis fige chaque seuil à
-**exactement deux fois** le bruit. Les payloads, sources exécutées et poids
-sont authentifiés par SHA256. Un manifeste existant interdit le recalibrage.
-Les poids restent en lecture seule et le réseau est désactivé.
+`tools/goldens/vision_llm.py` captures the local dense BF16 Qwen, layer by
+layer, with the installed Transformers classes and their cache. It refuses a
+quantized model: its reference must be dequantized separately. It runs the
+same prefixes in f32 then BF16, records RMS, absolute maximum and maximum
+probability error per step, then freezes each threshold at **exactly twice**
+the noise. Payloads, executed sources and weights are authenticated by
+SHA256. An existing manifest forbids recalibration. Weights stay read-only and
+the network is disabled.
 
-La capture Qwen dense contient six prompts et 16 pas imposés, avec 851
-tenseurs LLM et 146 sources Transformers empreintés. Les bornes RMS figées
-vont de 0,04493645 à 0,21593164 selon le prompt et le pas ; chaque état
-conserve ses trois seuils propres dans le manifeste.
+The dense Qwen capture contains six prompts and 16 forced steps, with 851 LLM
+tensors and 146 Transformers sources fingerprinted. The frozen RMS bounds
+range from 0.04493645 to 0.21593164 depending on the prompt and the step; each
+state keeps its own three thresholds in the manifest.
 
-Exemple, à exécuter sous le verrou GPU du projet avec un ticket de 30 minutes :
+Example, to run under the project's GPU lock with a 30-minute ticket:
 
 ```sh
 "$REF_PYTHON" -I -B tools/goldens/vision_llm.py \
@@ -70,16 +69,16 @@ cargo test --release --all-features vision_llm_logits_against_frozen_transformer
   -- --ignored --nocapture
 ```
 
-L’A/B réel Qwen3.6 compare 16 tokens AR, MTP et DFlash sur les cas 0 et 3
-(une image puis plusieurs images). Les propositions naturelles et imposées
-couvrent acceptation complète, rejet initial et rejet après acceptation
-partielle ; les suites de tokens sont identiques. Cette qualification porte
-sur les draft/verifiers ordinaires de l’entrée interne. Le prototype MTP à
-contrôle GPU refuse toujours explicitement les caches vision ; son chemin
-fusionné exige une qualification séparée. Le transport média reste fermé.
-Le test `vision_decode_ab_real_sidecars` utilise `SARAGOSSA_QWEN36_MOE_DIR`,
-`SARAGOSSA_RUST_DFLASH_DRAFT_DIR` et, si la détection standard ne trouve pas
-la tête, `SARAGOSSA_RUST_MTP_SIDECAR`.
+The real Qwen3.6 A/B compares 16 AR, MTP and DFlash tokens on cases 0 and 3
+(one image, then several images). Natural and forced proposals cover full
+acceptance, initial rejection and rejection after partial acceptance; the
+token sequences are identical. This qualification covers the ordinary
+draft/verifiers of the internal entry point. The GPU-controlled MTP prototype
+still explicitly refuses vision caches; its fused path needs a separate
+qualification. Media transport stays closed.
+The `vision_decode_ab_real_sidecars` test uses `SARAGOSSA_QWEN36_MOE_DIR`,
+`SARAGOSSA_RUST_DFLASH_DRAFT_DIR` and, if standard detection does not find the
+head, `SARAGOSSA_RUST_MTP_SIDECAR`.
 
-Les résultats et la réserve sur l'oracle texte f32 préexistant sont consignés
-dans le [rapport de qualification de l'étape 3](vision-stage3.md).
+The results and the caveat on the pre-existing f32 text oracle are recorded in
+the [stage 3 qualification report](vision-stage3.md).

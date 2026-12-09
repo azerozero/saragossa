@@ -1,265 +1,262 @@
-# Qwen3.8-Flash-Next : QSA creuse au-delà de 2051 tokens (étape 5)
+# Qwen3.8-Flash-Next: sparse QSA beyond 2051 tokens (step 5)
 
-Suite du decode résident de l'étape 4 ([flashnext-resident.md](flashnext-resident.md)).
-Au-delà de `budget + compress − 1` tokens visibles (2051), l'indexeur de
-chaque couche QSA écarte des blocs. La session accepte désormais jusqu'à
-262 144 tokens. Le KV reste en f32 jusqu'à 256k ; le KV bf16 viendra plus
-tard, en option mesurée.
+Follows the resident decode of step 4 ([flashnext-resident.md](flashnext-resident.md)).
+Beyond `budget + compress − 1` visible tokens (2051), the indexer of each QSA
+layer discards blocks. The session now accepts up to 262 144 tokens. The KV
+stays in f32 up to 256k; the bf16 KV will come later, as a measured option.
 
-## Chemin résident
+## Resident path
 
-Par couche QSA et par token, dans le même command buffer que le reste du
-pas :
+Per QSA layer and per token, in the same command buffer as the rest of the
+step:
 
-1. `index_qk_proj` (u8) donne 4 requêtes de 128 et une clé brute. La clé
-   brute est rangée à la ligne `position mod 4` du bloc en cours.
-2. Quand le token complète un bloc, `flash_next_index_pool_f32` calcule :
-   - la moyenne des 4 clés brutes ;
-   - `k_layernorm` (gains `1 + w`) ;
-   - la RoPE à la position du premier token du bloc.
+1. `index_qk_proj` (u8) gives 4 queries of 128 and one raw key. The raw key is
+   stored at row `position mod 4` of the current block.
+2. When the token completes a block, `flash_next_index_pool_f32` computes:
+   - the mean of the 4 raw keys;
+   - `k_layernorm` (`1 + w` gains);
+   - RoPE at the position of the first token of the block.
 
-   Le résultat va dans le cache des clés poolées `[blocs, 128]`.
-3. En régime creux (plus de 512 blocs complets) :
-   - `q_layernorm` puis RoPE des requêtes, à la position du token ;
-   - scores `s_b = Σ_h ReLU(q_h·k̄_b)/√128 + 0` sur les blocs complets
-     (`+ 0` normalise les zéros signés) ;
-   - top-512 exact (`flash_next_index_topk_f32`).
-4. **Gather.** Les lignes K/V des blocs retenus, puis la queue
-   `[4·complets, V)`, sont copiées dans un KV compact f32 d'au plus 2051
-   lignes. Le kernel d'attention existant s'exécute sur ce KV.
-   - Ce choix réutilise un kernel déjà validé, au lieu d'une attention
-     indexée nouvelle.
-   - Coût : au plus 2051 × 512 × 2 floats copiés par couche et par token.
+   The result goes into the pooled key cache `[blocks, 128]`.
+3. In sparse mode (more than 512 complete blocks):
+   - `q_layernorm` then RoPE of the queries, at the token position;
+   - scores `s_b = Σ_h ReLU(q_h·k̄_b)/√128 + 0` over the complete blocks
+     (`+ 0` normalizes signed zeros);
+   - exact top-512 (`flash_next_index_topk_f32`).
+4. **Gather.** The K/V rows of the selected blocks, then the tail
+   `[4·complete, V)`, are copied into a compact f32 KV of at most 2051 rows.
+   The existing attention kernel runs on this KV.
+   - This choice reuses an already validated kernel, instead of a new indexed
+     attention.
+   - Cost: at most 2051 × 512 × 2 floats copied per layer and per token.
 
-### Top-512 exact
+### Exact top-512
 
-Le radix select travaille en 4 passes de 8 bits, depuis l'octet de poids fort
-des scores f32 (positifs ou nuls).
+The radix select works in 4 passes of 8 bits, starting from the most
+significant byte of the f32 scores (positive or zero).
 
-- À égalité au seuil, le plus petit indice de bloc l'emporte.
-- La compaction suit l'ordre des indices.
-- Contrat : mêmes scores, même sélection que `select_for_query` du CPU,
-  égalités massives comprises (scores tous nuls, 511/512/513 blocs, 65 536
-  blocs).
+- On a tie at the threshold, the smallest block index wins.
+- Compaction follows the index order.
+- Contract: same scores, same selection as the CPU `select_for_query`,
+  massive ties included (all-zero scores, 511/512/513 blocks, 65 536 blocks).
 
-### RoPE précise
+### Precise RoPE
 
-Les q/k de l'attention QSA et les requêtes de l'indexeur passent par
+The q/k of the QSA attention and the indexer queries go through
 `flash_next_rms_norm_rope_f32`.
 
-- L'angle vaut `position·inv_freq` en f32, avec sin et cos précis, comme
-  `rope_in_place` du CPU et transformers.
-- Écart au CPU : porte à 1e-5, mesuré ≤ 1,2e-7 à toutes les positions
-  jusqu'à 262 143, en d128 comme en d256.
+- The angle is `position·inv_freq` in f32, with precise sin and cos, like the
+  CPU `rope_in_place` and transformers.
+- Gap to the CPU: gate at 1e-5, measured ≤ 1.2e-7 at all positions up to
+  262 143, in d128 as in d256.
 
-Le kernel générique de l'arène (`rms_norm_rope_heads_decode_f32`) calcule
-`position / pow(θ, e)` en fast-math. Son erreur croît avec la position :
+The generic arena kernel (`rms_norm_rope_heads_decode_f32`) computes
+`position / pow(θ, e)` in fast-math. Its error grows with the position:
 
-| position | écart relatif (d128) |
+| position | relative gap (d128) |
 |---|---|
 | 2051 | 9e-6 |
-| 32 767 | 1,4e-4 |
-| 131 071 | 5,7e-4 |
-| 262 143 | 1,1e-3 |
+| 32 767 | 1.4e-4 |
+| 131 071 | 5.7e-4 |
+| 262 143 | 1.1e-3 |
 
-Ce kernel sert aussi aux chemins Qwen résidents. Cette branche n'y touche
-pas ; un chantier séparé mesurera leur effet au-delà de 32k.
-`flash_next_rope_decode_matches_cpu_at_long_positions` garde l'ancien kernel
-comme témoin.
+This kernel also serves the resident Qwen paths. This branch does not touch
+it; a separate effort will measure its effect beyond 32k.
+`flash_next_rope_decode_matches_cpu_at_long_positions` keeps the old kernel
+as a witness.
 
 ## Session
 
-- **Validation à l'ouverture.** Elle refuse :
-  - une tête d'attention ou d'indexeur au-delà de 256 dimensions ou non
-    multiple de 32 ;
-  - une RoPE plus large que la tête ;
-  - un budget non multiple de la compression.
-- **Mémoire.** `session_state_bytes` compte, par couche QSA, les clés poolées
-  et brutes, plus le KV compact du gather, le scratch de l'indexeur et les
-  scores.
-- **Points de reprise.** `checkpoint` et `restore` couvrent :
-  - les états DeltaNet ;
-  - les longueurs KV ;
-  - les clés brutes du bloc en cours ;
-  - l'anneau et le contexte PLE.
+- **Validation on open.** It rejects:
+  - an attention or indexer head beyond 256 dimensions or not a multiple of
+    32;
+  - a RoPE wider than the head;
+  - a budget that is not a multiple of the compression.
+- **Memory.** `session_state_bytes` counts, per QSA layer, the pooled and raw
+  keys, plus the compact gather KV, the indexer scratch and the scores.
+- **Checkpoints.** `checkpoint` and `restore` cover:
+  - the DeltaNet states;
+  - the KV lengths;
+  - the raw keys of the current block;
+  - the PLE ring and context.
 
-  Chaque point de reprise porte un identifiant et une époque. La restauration
-  n'est admise que sur la même branche, ou depuis la base de la branche
-  courante. La session est invalidée pendant la restauration.
-- **Rejeu sans tête** (`replay`). Il remplit le contexte sans lm_head.
-- **Pas de rollback multi-tokens.** Il relève de l'étape MTP/DFlash.
+  Each checkpoint carries an identifier and an epoch. Restoration is allowed
+  only on the same branch, or from the base of the current branch. The
+  session is invalidated during restoration.
+- **Headless replay** (`replay`). It fills the context without lm_head.
+- **No multi-token rollback.** That belongs to the MTP/DFlash step.
 
 ## Oracles
 
-### Briques (tests ordinaires)
+### Building blocks (ordinary tests)
 
-| brique | oracle | écart |
+| block | oracle | gap |
 |---|---|---|
-| top-512 radix, cas d'égalités massives | `select_for_query` | identique |
-| couche QSA creuse, budget 64, 200 tokens (133 pas creux) | `qsa` CPU | ≤ 1e-5 ; un pas à sélection justifiée par quasi-égalité saute la comparaison de sortie (aucun sur ce test) |
-| RoPE à 5, 2051, 32k, 131k, 262k, d128 et d256 | `rms_norm_1p` + `rope_in_place` | porte 1e-5, mesuré ≤ 1,2e-7 ; le kernel de l'arène, témoin, dépasse 1e-4 |
+| radix top-512, massive-tie cases | `select_for_query` | identical |
+| sparse QSA layer, budget 64, 200 tokens (133 sparse steps) | CPU `qsa` | ≤ 1e-5; a step whose selection is justified by a near-tie skips the output comparison (none in this test) |
+| RoPE at 5, 2051, 32k, 131k, 262k, d128 and d256 | `rms_norm_1p` + `rope_in_place` | gate 1e-5, measured ≤ 1.2e-7; the arena kernel, as witness, exceeds 1e-4 |
 
-### Règle des quasi-égalités QSA
+### QSA near-tie rule
 
-Un échange de blocs entre deux sélections est justifié si chaque bloc échangé
-a un score à τ du seuil du top-512, relativement à `max(|seuil|, 1)`. La même
-unité sert à la marge `(s₅₁₂ − s₅₁₃) / max(|s₅₁₂|, 1)` et à l'écart des
-scores.
+A block swap between two selections is justified if each swapped block has a
+score within τ of the top-512 threshold, relative to `max(|threshold|, 1)`.
+The same unit serves for the margin `(s₅₁₂ − s₅₁₃) / max(|s₅₁₂|, 1)` and for
+the score gap.
 
-### Torch ré-ancré (CPU, tests ignorés)
+### Re-anchored torch (CPU, ignored tests)
 
-`oracle_dump.py --long` exécute transformers 5.20.2 en f32 sur CPU, sur les
-4096 premiers tokens de `docs/perf/mtp-pairwise.md` (sha256 `cbbafb0f…`). Il
-exporte :
+`oracle_dump.py --long` runs transformers 5.20.2 in f32 on CPU, on the first
+4096 tokens of `docs/perf/mtp-pairwise.md` (sha256 `cbbafb0f…`). It exports:
 
-- les routages et logits du routeur de chaque couche ;
-- les masques et scores de l'indexeur des 12 couches QSA ;
-- leurs résiduels d'entrée complets (`qsa_input`) et leurs sorties aux
-  positions figées (`qsa_output`) ;
-- les logits à ces positions (une sur 16, plus les 64 dernières).
+- the routings and router logits of each layer;
+- the indexer masks and scores of the 12 QSA layers;
+- their full input residuals (`qsa_input`) and their outputs at the frozen
+  positions (`qsa_output`);
+- the logits at those positions (one in 16, plus the last 64).
 
-Le golden fait 3,05 Go ; sa génération prend 21 min et culmine à 64,5 Go.
+The golden is 3.05 GB; generating it takes 21 min and peaks at 64.5 GB.
 
-`n2_long_qsa_layers_anchored_on_transformers` repart, pour chaque couche QSA,
-de l'entrée torch. Il n'y a donc aucune dérive accumulée. Experts torch
-imposés aux quasi-égalités torch, sélection torch imposée pour la sortie.
+`n2_long_qsa_layers_anchored_on_transformers` restarts, for each QSA layer,
+from the torch input. There is therefore no accumulated drift. Torch experts
+are imposed on the torch near-ties, and the torch selection is imposed for
+the output.
 
-| porte | tolérance | résultat (12 couches) |
+| gate | tolerance | result (12 layers) |
 |---|---|---|
-| routage propre | égal, ou experts échangés à 1e-5 du seuil torch (règle de l'étape 1) | 1 échange justifié |
-| scores de l'indexeur | 1e-4 relatif à `1 + \|torch\|` (tolérance de l'étape 1, maintenue par l'arbitrage) | vert |
-| sélection propre | égale, ou justifiée à 1e-5 | 4 ex æquo justifiés |
-| sortie de couche | 1e-4 | 4e-7 à 3,2e-6 |
+| own routing | equal, or experts swapped within 1e-5 of the torch threshold (step 1 rule) | 1 justified swap |
+| indexer scores | 1e-4 relative to `1 + \|torch\|` (step 1 tolerance, kept by the arbitration) | green |
+| own selection | equal, or justified at 1e-5 | 4 justified ties |
+| layer output | 1e-4 | 4e-7 to 3.2e-6 |
 
-Côté torch, les seuils restent ceux de l'étape 1. Les seuils GPU plus fins
-(scores à 1e-5, échanges à 2e-5) valent pour l'oracle GPU ré-ancré, où les
-deux côtés partagent les mêmes entrées.
+On the torch side, the thresholds remain those of step 1. The finer GPU
+thresholds (scores at 1e-5, swaps at 2e-5) apply to the re-anchored GPU
+oracle, where both sides share the same inputs.
 
-`n2_long_cpu_chain_matches_transformers_on_4k_tokens` reste en contrôle de
-dérive : la chaîne Rust des 48 couches n'est jamais ré-ancrée. La sélection
-torch y est imposée pour suivre la même trajectoire (ablation de l'étape 1).
+`n2_long_cpu_chain_matches_transformers_on_4k_tokens` remains a drift check:
+the Rust chain of the 48 layers is never re-anchored. The torch selection is
+imposed there to follow the same trajectory (step 1 ablation).
 
-- Portes : KL ≤ 1e-3 et top-1 identique. Mesuré : KL moyen 2,8e-10, max
-  3,4e-8, aucun top-1 différent sur 316 positions.
-- Les scores QSA y dérivent jusqu'à 2,9e-3 (couche 47), et sont relevés sans
-  porte. Exemple : à la couche 27, requête 2873, 8,87899 en Rust contre
-  8,87795 en torch.
+- Gates: KL ≤ 1e-3 and identical top-1. Measured: mean KL 2.8e-10, max
+  3.4e-8, no differing top-1 over 316 positions.
+- The QSA scores drift there up to 2.9e-3 (layer 47), and are reported
+  without a gate. Example: at layer 27, query 2873, 8.87899 in Rust against
+  8.87795 in torch.
 
-### N2 résident (GPU contre CPU, 4096 tokens)
+### Resident N2 (GPU against CPU, 4096 tokens)
 
-1. **Passe native, contrôlée jusqu'à la première bascule.** Elle est verte
-   jusqu'au token 313, encore en régime dense, où le routage de la couche 2
-   bascule sur une marge de 3,4e-8 (paire au seuil).
-2. **Oracle ré-ancré, porte stricte.** Chaque couche QSA CPU repart, sur toute
-   la séquence, des entrées GPU de la passe native. La sélection et le
-   routage GPU lui sont imposés, et ses choix naturels doivent les justifier.
+1. **Native pass, checked up to the first flip.** It is green up to token 313,
+   still in dense mode, where the routing of layer 2 flips on a margin of
+   3.4e-8 (pair at the threshold).
+2. **Re-anchored oracle, strict gate.** Each CPU QSA layer restarts, over the
+   whole sequence, from the GPU inputs of the native pass. The GPU selection
+   and routing are imposed on it, and its natural choices must justify them.
 
-   | porte | seuil | mesuré (12 couches) |
+   | gate | threshold | measured (12 layers) |
    |---|---|---|
-   | scores de l'indexeur | 1e-5 | 3,0e-6 à 8,1e-6 |
-   | échanges de sélection | justifiés à 2e-5 | 6, tous justifiés |
-   | échanges de routage | paire au seuil, marge ≤ 1e-5 | 1, justifié |
-   | sortie de couche | 1e-4 | 3,0e-6 à 8,6e-6 |
+   | indexer scores | 1e-5 | 3.0e-6 to 8.1e-6 |
+   | selection swaps | justified at 2e-5 | 6, all justified |
+   | routing swaps | pair at the threshold, margin ≤ 1e-5 | 1, justified |
+   | layer output | 1e-4 | 3.0e-6 to 8.6e-6 |
 
-   - Les scores GPU et CPU, calculés aux mêmes entrées, ne diffèrent que par
-     l'ordre d'accumulation f32 (qmv u8 sur 2560, puis 4 têtes × d128) :
-     8,1e-6 au plus.
-   - Une erreur ε par score peut échanger des blocs à 2ε du seuil, d'où la
-     justification à 2e-5.
-   - **Rapport bruit/seuil de la sortie.** À entrées identiques, la couche 0
-     s'écarte déjà de 1,1e-5 : un seuil de 1e-5 serait sous le bruit des
-     kernels. Les couches QSA ré-ancrées mesurent au plus 8,6e-6, soit au
-     moins 11 fois sous le seuil de 1e-4, lui-même dix fois sous la porte de
-     bout en bout (1e-3).
-   - **Puissance.** Une mauvaise sélection imposée au GPU en passe native doit
-     faire rougir la seule porte de sélection. Autotest du seuil de sortie :
-     la sortie capturée dans le rapport, mise à l'échelle de 1 + 2e-4, doit
-     faire rougir la seule porte de sortie.
-3. **Bout en bout, contrôle de dérive.** Les experts du CPU sont imposés aux
-   quasi-égalités ; la sélection QSA reste celle du GPU.
-   - Portes :
-     - régime dense vert, comme à l'étape 4 ;
-     - aucun argmax différent au seuil de routage 1e-6, sur toute la séquence.
-   - Au-delà de 2051 tokens, KL, argmax, part imposée et dérive des scores
-     sont publiés sans porte de sélection.
-   - Pourquoi : la dérive des scores atteint 1e-3 sur les tokens 2051 à 3072,
-     comme entre le CPU et torch. Un seuil QSA calibré à 4 fois cette dérive
-     (4,3e-3) dépasserait le plafond de 1e-4, et imposerait 91 % des points
-     creux.
+   - The GPU and CPU scores, computed on the same inputs, differ only by the
+     f32 accumulation order (qmv u8 over 2560, then 4 heads × d128): 8.1e-6
+     at most.
+   - An error ε per score can swap blocks at 2ε from the threshold, hence the
+     justification at 2e-5.
+   - **Output noise/threshold ratio.** On identical inputs, layer 0 already
+     deviates by 1.1e-5: a threshold of 1e-5 would be below the kernel noise.
+     The re-anchored QSA layers measure at most 8.6e-6, at least 11 times
+     below the 1e-4 threshold, itself ten times below the end-to-end gate
+     (1e-3).
+   - **Power.** A wrong selection imposed on the GPU in the native pass must
+     turn only the selection gate red. Self-test of the output threshold: the
+     output captured in the report, scaled by 1 + 2e-4, must turn only the
+     output gate red.
+3. **End to end, drift check.** The CPU experts are imposed on the near-ties;
+   the QSA selection remains the GPU's.
+   - Gates:
+     - dense mode green, as in step 4;
+     - no differing argmax at the routing threshold 1e-6, over the whole
+       sequence.
+   - Beyond 2051 tokens, KL, argmax, imposed share and score drift are
+     published without a selection gate.
+   - Why: the score drift reaches 1e-3 on tokens 2051 to 3072, as between the
+     CPU and torch. A QSA threshold calibrated at 4 times this drift (4.3e-3)
+     would exceed the 1e-4 ceiling, and would impose 91 % of the sparse
+     points.
 
-### Résultats du N2 résident (4096 tokens, 196 608 points token × couche)
+### Resident N2 results (4096 tokens, 196 608 token × layer points)
 
-Le test est vert en 2438 s, avec un pic mémoire de 93,5 Go.
+The test is green in 2438 s, with a memory peak of 93.5 GB.
 
-- **Passe native.** Première bascule au token 313, couche 2, sur une marge de
-  3,4e-8, avec un échange limité à la paire au seuil. Avant cette bascule,
-  l'écart reste ≤ 6,8e-5 et le KL de 7,6e-9.
-- **Oracle ré-ancré** : vert sur les 12 couches (tableau ci-dessus).
-- **Mutations de l'oracle ré-ancré**, toutes deux rouges comme attendu :
-  - sélection mutée (couche 3, dernier token) : 1 échange non justifié, et
-    les autres portes restent vertes ;
-  - autotest de sortie : écart 2,0e-4, au-dessus de 1e-4, sélections
-    intactes.
-- **Bout en bout**, sélection QSA propre du GPU :
+- **Native pass.** First flip at token 313, layer 2, on a margin of 3.4e-8,
+  with a swap limited to the pair at the threshold. Before this flip, the gap
+  stays ≤ 6.8e-5 and the KL 7.6e-9.
+- **Re-anchored oracle**: green on all 12 layers (table above).
+- **Mutations of the re-anchored oracle**, both red as expected:
+  - mutated selection (layer 3, last token): 1 unjustified swap, and the
+    other gates stay green;
+  - output self-test: gap 2.0e-4, above 1e-4, selections intact.
+- **End to end**, GPU's own QSA selection:
 
-  | routage imposé ≤ | régime dense | argmax ≠ (4096) | KL max | écart max | routage imposé | sélections QSA ≠ | dérive des scores |
+  | imposed routing ≤ | dense mode | argmax ≠ (4096) | max KL | max gap | imposed routing | QSA selections ≠ | score drift |
   |---|---|---|---|---|---|---|---|
-  | 1e-7 | rouge | 1 | 4,0e-3 | 1,6e-1 | 0,03 % | 1040 | 8,8e-2 |
-  | 1e-6 | **vert** | **0** | 1,3e-3 | 9,7e-2 | 0,29 % | 178 | 6,0e-2 |
-  | 1e-5 | vert | 0 | 4,0e-6 | 4,4e-3 | 3,0 % | 75 | 3,7e-3 |
+  | 1e-7 | red | 1 | 4.0e-3 | 1.6e-1 | 0.03 % | 1040 | 8.8e-2 |
+  | 1e-6 | **green** | **0** | 1.3e-3 | 9.7e-2 | 0.29 % | 178 | 6.0e-2 |
+  | 1e-5 | green | 0 | 4.0e-6 | 4.4e-3 | 3.0 % | 75 | 3.7e-3 |
 
-  - Seuil retenu pour le régime dense : 1e-6, comme à l'étape 4.
-  - Les sélections QSA différentes tombent toutes après 2051, avec des marges
-    CPU de 6e-7 à 8e-4. Elles sont publiées, sans porte.
-- **Mutations de routage** (tokens 38 et 316, en régime dense) : rouges,
-  comme attendu.
+  - Threshold kept for dense mode: 1e-6, as in step 4.
+  - The differing QSA selections all fall after 2051, with CPU margins from
+    6e-7 to 8e-4. They are published, with no gate.
+- **Routing mutations** (tokens 38 and 316, in dense mode): red, as expected.
 
-## Mémoire jusqu'à 256k
+## Memory up to 256k
 
-`resident_session_allocates_max_capacity` ouvre une session de 262 144
-tokens. Elle alloue 13,54 Go hors poids (dont 1,4 Mo au premier pas), égal au
-budget calculé. Pic du processus : 89,1 Go, sous le working set de 115 Go.
+`resident_session_allocates_max_capacity` opens a session of 262 144 tokens.
+It allocates 13.54 GB excluding weights (of which 1.4 MB at the first step),
+equal to the computed budget. Process peak: 89.1 GB, under the 115 GB working
+set.
 
-| poste | à 256k |
+| item | at 256k |
 |---|---|
-| KV f32, 12 couches | 12,9 Go |
-| clés poolées et brutes | 0,4 Go |
-| KV compact, scores, sélection | < 0,1 Go |
-| états DeltaNet et instantanés | 0,24 Go |
+| f32 KV, 12 layers | 12.9 GB |
+| pooled and raw keys | 0.4 GB |
+| compact KV, scores, selection | < 0.1 GB |
+| DeltaNet states and snapshots | 0.24 GB |
 
-Un remplissage complet à 256k reste hors de portée sans prefill résident :
-256k × 20 ms ≈ 85 min de rejeu.
+A full fill at 256k remains out of reach without a resident prefill:
+256k × 20 ms ≈ 85 min of replay.
 
-## Débit à 32k
+## Throughput at 32k
 
-Porte : au moins 40 tok/s en AR après un contexte de 32 768 tokens, mesurés
-sur la plus lente de 3 répétitions (256 pas gloutons, débit = 256 / durée
-totale, `bench_resident_decode_after_32k_context`, M5 Max). Le test échoue
-sous ce seuil.
+Gate: at least 40 tok/s in AR after a context of 32 768 tokens, measured on
+the slowest of 3 repetitions (256 greedy steps, throughput = 256 / total
+duration, `bench_resident_decode_after_32k_context`, M5 Max). The test fails
+below this threshold.
 
-- **Corpus figé.** wikitext-2-raw-v1, `wiki.test.raw` :
-  - zip sha256 `ef7edb56…5a11`, texte `173c87a5…dd08` ;
-  - tokenizer `0997f410…` ;
+- **Frozen corpus.** wikitext-2-raw-v1, `wiki.test.raw`:
+  - zip sha256 `ef7edb56…5a11`, text `173c87a5…dd08`;
+  - tokenizer `0997f410…`;
   - ids `1add1dbe…` (33 024 tokens).
 
-  Il est passé par `SARAGOSSA_FLASH_NEXT_CORPUS`, avec `ids.u32` et
+  It is passed through `SARAGOSSA_FLASH_NEXT_CORPUS`, with `ids.u32` and
   `provenance.json`.
-- **Rejeu sans lm_head.** Le contexte est rejoué une seule fois : 658 s, soit
-  20 ms par token. Un point de reprise est pris ensuite, et chaque répétition
-  repart de ce point.
-- **Sondes, tous les 4096 tokens, sur la dernière couche QSA** :
-  - requêtes recalculées sur CPU (norme et RoPE) : écart max 1,5e-7 ;
-  - scores à 1e-5 ;
-  - sélection identique à `select_for_query` ;
-  - clé poolée du dernier bloc à 1e-5.
+- **Replay without lm_head.** The context is replayed only once: 658 s, or
+  20 ms per token. A checkpoint is taken afterwards, and each repetition
+  restarts from it.
+- **Probes, every 4096 tokens, on the last QSA layer**:
+  - queries recomputed on CPU (norm and RoPE): max gap 1.5e-7;
+  - scores at 1e-5;
+  - selection identical to `select_for_query`;
+  - pooled key of the last block at 1e-5.
 
-| répétition | débit | médiane par pas | p10 / p90 | max |
+| repetition | throughput | median per step | p10 / p90 | max |
 |---|---|---|---|---|
-| 0 | 43,4 tok/s | 22,94 ms | 22,71 / 23,21 ms | 27,7 ms |
-| 1 | 43,5 tok/s | 22,78 ms | 22,56 / 22,99 ms | 30,4 ms |
-| 2 | 43,5 tok/s | 22,77 ms | 22,56 / 22,99 ms | 30,3 ms |
+| 0 | 43.4 tok/s | 22.94 ms | 22.71 / 23.21 ms | 27.7 ms |
+| 1 | 43.5 tok/s | 22.78 ms | 22.56 / 22.99 ms | 30.4 ms |
+| 2 | 43.5 tok/s | 22.77 ms | 22.56 / 22.99 ms | 30.3 ms |
 
-**Porte verte : 43,4 tok/s** pour la plus lente. Le pas médian passe de
-21,4 ms à 1k (étape 4) à 22,8 ms à 32k. Le régime creux des 12 couches coûte
-donc environ 1,4 ms par token : scores sur 8192 blocs, top-512 et gather.
-Pic mémoire du bench : 78,1 Go.
+**Gate green: 43.4 tok/s** for the slowest. The median step goes from 21.4 ms
+at 1k (step 4) to 22.8 ms at 32k. The sparse mode of the 12 layers therefore
+costs about 1.4 ms per token: scores over 8192 blocks, top-512 and gather.
+Bench memory peak: 78.1 GB.

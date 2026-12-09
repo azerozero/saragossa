@@ -1,55 +1,54 @@
-# Qualification image → LLM — étape 3
+# Image to LLM qualification: stage 3
 
-Base : `2752d0f`, branche `feat/vision-mrope`. Embeddings Python fournis,
-sans ViT Rust. Les transports média restent refusés.
+Base: `2752d0f`, branch `feat/vision-mrope`. Python embeddings are provided,
+with no Rust ViT. Media transports remain rejected.
 
-La calibration Transformers 5.8.1 / torch 2.12.0 du Qwen dense BF16 a été
-figée dans `12f9626` avant la première comparaison des logits Rust.
-Elle couvre six prompts, dont trois multi-images, puis 16 tokens imposés :
-17 états × 248 320 logits par prompt. Chaque seuil RMS, max-abs et erreur
-maximale de probabilité vaut exactement deux fois le bruit BF16 observé.
-SHA256 du manifeste :
+The Transformers 5.8.1 / torch 2.12.0 calibration of the dense BF16 Qwen was
+frozen in `12f9626` before the first comparison of the Rust logits. It covers
+six prompts, three of them multi-image, then 16 forced tokens: 17 states ×
+248 320 logits per prompt. Each RMS, max-abs and maximum probability error
+threshold is exactly twice the observed BF16 noise.
+SHA256 of the manifest:
 `aeb004947b672651f35d1510fa2794cd6376e67d54234cf65beddfaebec59b41`.
-Les 851 tenseurs LLM, les embeddings et les 146 sources exécutées sont
-empreintés ; les douze payloads sont des logits synthétiques, pas des poids.
+The 851 LLM tensors, the embeddings and the 146 executed sources are
+fingerprinted; the twelve payloads are synthetic logits, not weights.
 
-| Contrôle | Périmètre | Résultat |
+| Check | Scope | Result |
 |---|---|---|
-| Insertion et positions | 24 prompts Python, quatre checkpoints | Exactes |
-| Cache SSD v5 | Delta, reprise avant/après image, falsifications | 3 tests réussis |
-| Cache RAM | Contenu, paramètres et frontières des médias | Hit/miss conformes |
-| A/B réel Qwen3.6 | Une et plusieurs images, 16 tokens AR/MTP/DFlash | Identiques, acceptation et rollback couverts |
-| Texte Qwen3.8 u4ls | Oracle strict, 96 états | 0 désaccord, 0 dépassement |
-| Texte Qwen3.6 BF16 | Oracle historique, 96 états | Réussi, 2 désaccords autorisés par sa porte existante |
-| Logits vision f32 | Per-op, résident entier et fractionné | 306/306 états, trois portes respectées |
+| Insertion and positions | 24 Python prompts, four checkpoints | Exact |
+| SSD cache v5 | Delta, resume before/after an image, tampering | 3 tests passed |
+| RAM cache | Content, parameters and media boundaries | Hit/miss as expected |
+| Real Qwen3.6 A/B | One and several images, 16 tokens AR/MTP/DFlash | Identical, acceptance and rollback covered |
+| Qwen3.8 u4ls text | Strict oracle, 96 states | 0 disagreements, 0 overruns |
+| Qwen3.6 BF16 text | Historical oracle, 96 states | Passed, 2 disagreements allowed by its existing gate |
+| Vision logits f32 | Per-op, full and split resident | 306/306 states, three gates met |
 
-Les pires rapports erreur/seuil sont **0,242916** (RMS), **0,245259**
-(max-abs) et **0,922630** (probabilité), tous inférieurs à 1. Les maxima
-observés sont respectivement 0,021756, 0,165569 et 0,011912 ; chaque état
-est comparé à ses propres seuils, sans recalibrage.
+The worst error/threshold ratios are **0.242916** (RMS), **0.245259**
+(max-abs) and **0.922630** (probability), all below 1. The observed maxima
+are 0.021756, 0.165569 and 0.011912 respectively; each state is compared to
+its own thresholds, with no recalibration.
 
-`cargo fmt --all -- --check`, Clippy toutes cibles/features avec
-`-D warnings`, `cargo build` et `cargo test --release --all-features`
-terminent avec le code 0 : **1 301 tests réussis, 268 ignorés**. Les trois
-oracles GPU ignorés sont exécutés explicitement et passent ; les six tests
-Python des fixtures passent aussi. Les exécutions GPU utilisent le verrou
-du projet, priorité 5, avec des tickets de moins de 30 minutes.
+`cargo fmt --all -- --check`, Clippy on all targets/features with
+`-D warnings`, `cargo build` and `cargo test --release --all-features`
+finish with exit code 0: **1 301 tests passed, 268 ignored**. The three
+ignored GPU oracles are run explicitly and pass; the six Python fixture tests
+pass too. GPU runs use the project lock, priority 5, with tickets under 30
+minutes.
 
-Le prefill vision conserve Q/K/V en f32 et utilise la récurrence linéaire
-séquentielle. Les chemins NAX texte restent inchangés. M-RoPE ne s'applique
-qu'aux couches full-attention ; les adresses KV suivent les tokens et la
-position RoPE suit `tokens + rope_delta`.
+Vision prefill keeps Q/K/V in f32 and uses the sequential linear recurrence.
+The NAX text paths are unchanged. M-RoPE applies only to full-attention
+layers; KV addresses follow the tokens and the RoPE position follows
+`tokens + rope_delta`.
 
-L'oracle texte Qwen3.6 **f32 reste rouge sur la base et le candidat** :
-1 désaccord greedy et 1 dépassement métrique sur 96 états, KL maximale
-0,026721 pour une porte à 0,02. Les 96 tokens et métriques affichées sont
-identiques entre les deux binaires. Ni cette capture ni sa porte ne sont
-modifiées. Pour Qwen3.8, les poids u4ls et le tokenizer local correspondant
-au SHA attendu ont été réunis par des liens temporaires en lecture seule ;
-une autre copie 4 bits locale contient des poids différents.
+The Qwen3.6 **f32 text oracle stays red on both the base and the candidate**:
+1 greedy disagreement and 1 metric overrun out of 96 states, maximum KL
+0.026721 for a gate at 0.02. The 96 tokens and the printed metrics are
+identical between the two binaries. Neither this capture nor its gate is
+modified. For Qwen3.8, the u4ls weights and the local tokenizer matching the
+expected SHA were brought together with temporary read-only links; another
+local 4-bit copy holds different weights.
 
-L'A/B qualifie les draft/verifiers ordinaires de l'entrée interne. Le
-prototype MTP à contrôle GPU, les lots vision et les transports média
-restent hors qualification. Les performances et le pic mémoire ne font
-pas l'objet d'une mesure dans cette étape. Aucun téléchargement ni écriture
-dans les dossiers de poids.
+The A/B qualifies the ordinary draft/verifiers of the internal entry. The
+GPU-controlled MTP prototype, the vision batches and the media transports
+remain outside the qualification. Performance and peak memory are not
+measured in this stage. No download and no write into the weight folders.

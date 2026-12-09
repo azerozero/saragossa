@@ -1,163 +1,161 @@
-# Routage spéculatif par classe de prompt
+# Speculative routing by prompt class
 
-Actif par défaut dès qu'un drafter DFlash est chargé
-(`SARAGOSSA_RUST_DFLASH_DRAFT_DIR`), coupé par `SARAGOSSA_RUST_SPEC_ROUTE=0`.
-Sur `serve`, `run` et la CLI, le greedy non contraint ne passe par la tête MTP
-que si la requête est nettement de la prose (`spec_route::prefers_dflash`) ;
-tout le reste, et tout l'échantillonné, garde DFlash.
+Active by default as soon as a DFlash drafter is loaded
+(`SARAGOSSA_RUST_DFLASH_DRAFT_DIR`), disabled by `SARAGOSSA_RUST_SPEC_ROUTE=0`.
+On `serve`, `run` and the CLI, unconstrained greedy decoding goes through the
+MTP head only if the request is clearly prose (`spec_route::prefers_dflash`);
+everything else, and all sampled decoding, stays on DFlash.
 
-Règle prudente, retenue après relecture : en cas de doute, DFlash. MTP exige
-à la fois
+Cautious rule, kept after review: when in doubt, DFlash. MTP requires
+all of the following:
 
-- aucun outil déclaré dans la requête ;
-- aucune clôture ```` ``` ```` dans toute la conversation, messages assistant
-  compris ;
-- un dernier message utilisateur non vide, en écriture latine, sans syntaxe de
-  code (accolades, `==`, `=>`, `def`, `fn`, `ident(`, indentation,
-  `SELECT … FROM`…), sans nom de langage ou de format (ASCII, bornes non
-  alphanumériques, donc aussi au milieu d'un texte CJK) et sans radical de mot
-  de code (`cod`, `fonction`, `program`, `compil`…), lu en entier. La négation
-  proche (« sans code ») et « uniquement de la prose » n'annulent que les
-  radicaux.
+- no tool declared in the request;
+- no ```` ``` ```` fence anywhere in the conversation, assistant messages
+  included;
+- a non-empty last user message, in Latin script, with no code syntax
+  (braces, `==`, `=>`, `def`, `fn`, `ident(`, indentation,
+  `SELECT … FROM`…), no language or format name (ASCII, non-alphanumeric
+  bounds, so also in the middle of CJK text) and no code word stem
+  (`cod`, `fonction`, `program`, `compil`…), read in full. A nearby negation
+  ("sans code") and "uniquement de la prose" cancel only the stems.
 
-Le prix de cette prudence est payé en prose : un « vue » ou un « go » suffit à
-garder DFlash, et toute prose non latine reste en DFlash.
+The price of this caution is paid on prose: a "vue" or a "go" is enough to
+keep DFlash, and all non-Latin prose stays on DFlash.
 
-Alternance dans une conversation : quand MTP (ou l'AR) prolonge une entrée du
-cache de préfixe qui porte des captures DFlash, il prolonge aussi ces captures,
-et le prefill DFlash sème l'historique MTP committed sur GPU pendant le prefill
-résident, comme MTP. Coût mesuré dans le moteur (ligne `dflash_prefill ms=`,
-ABBA, charge sous 2) : C1 150,5 contre 147,5 ms (+2,0 %), C3 153,5 contre
-149 ms (+3,0 %), 32k 45,6 contre 44,5 s (+2,5 %), contre +5,7 % à 32k avec
-l'ancien semis CPU. Un semis paresseux est impossible (l'entrée ne garde pas les
-états de toutes les positions) et la reprise en historique frais coûte 26 % de
-decode MTP (P1 41,5 contre 30,4 tok/s). Le comparatif TTFT à deux workers est
-inutilisable : son A/A montre déjà +27 % sur C1. Le tour MTP reprend donc
-l'entrée du tour DFlash, et le tour DFlash suivant reprend l'entrée MTP, sans
-prefill complet (oracle
-`spec_route_alternation_reuses_prefix_real_model`, sous et au-delà de 16k).
+Alternation within a conversation: when MTP (or AR) extends a prefix cache
+entry that carries DFlash captures, it also extends those captures, and the
+DFlash prefill seeds the committed MTP history on the GPU during the resident
+prefill, as MTP does. Cost measured in the engine (`dflash_prefill ms=` line,
+ABBA, load under 2): C1 150.5 against 147.5 ms (+2.0 %), C3 153.5 against
+149 ms (+3.0 %), 32k 45.6 against 44.5 s (+2.5 %), against +5.7 % at 32k with
+the old CPU seeding. A lazy seeding is impossible (the entry does not keep the
+states of all positions) and resuming from a fresh history costs 26 % of MTP
+decode (P1 41.5 against 30.4 tok/s). The two-worker TTFT comparison is
+unusable: its A/A already shows +27 % on C1. The MTP turn therefore reuses the
+entry of the DFlash turn, and the next DFlash turn reuses the MTP entry,
+without a full prefill (oracle
+`spec_route_alternation_reuses_prefix_real_model`, below and above 16k).
 
-Classifieur sur embeddings (opt-in, `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR=<snapshot
-local de multilingual-e5-small>`, jamais téléchargé) : il remplace la règle
-« écriture latine » une fois les indices de code écartés, pour envoyer aussi la
-prose non latine vers MTP. 160 exemples de référence (10 par classe et par
-langue : fr, en, es, de, zh, ja, ko, ru, `src/spec_route/refs.json`), moyenne
-des 5 meilleurs cosinus code moins prose, MTP seulement sous −0,01. Jeu tenu à
-part de 64 consignes (`tools/fixtures/spec_route_embed_test.json`) : 61 justes,
-3 proses gardées en DFlash, aucun code envoyé vers MTP. Latence médiane
-35 ms, p95 44 ms sur CPU (charge 1 min 4,7) : loin de la cible de 2 ms, d'où
-l'opt-in. Test : `embed_router_accuracy_and_latency` (ignoré sans poids).
+Embedding classifier (opt-in, `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR=<local
+snapshot of multilingual-e5-small>`, never downloaded): it replaces the "Latin
+script" rule once code indicators are ruled out, so that non-Latin prose is
+also sent to MTP. 160 reference examples (10 per class and per
+language: fr, en, es, de, zh, ja, ko, ru, `src/spec_route/refs.json`), mean of
+the 5 best cosines code minus prose, MTP only below −0.01. Held-out set of 64
+instructions (`tools/fixtures/spec_route_embed_test.json`): 61 correct,
+3 prose prompts kept on DFlash, no code sent to MTP. Median latency
+35 ms, p95 44 ms on CPU (1-min load 4.7): far from the 2 ms target, hence
+the opt-in. Test: `embed_router_accuracy_and_latency` (ignored without weights).
 
-## Pourquoi DFlash perd en prose
+## Why DFlash loses on prose
 
-Les données de la campagne du 15 novembre (`mtp-dflash-fusion-results.json`
-sur `perf/mtp-dflash-fusion`) suffisent. Un tour DFlash, soit l'arbre B = 8 et
-la vérification du tronc en lignes, coûte 87 à 126 ms quelle que soit
-l'acceptance. Le point mort contre MTP vaut donc ce coût divisé par le temps
-par token de MTP :
+The data from the November 15 campaign (`mtp-dflash-fusion-results.json`
+on `perf/mtp-dflash-fusion`) is enough. A DFlash turn, that is tree B = 8 and
+the row-wise verification of the trunk, costs 87 to 126 ms whatever the
+acceptance. The break-even against MTP is therefore this cost divided by the
+time per MTP token:
 
-| Cas | Tokens par tour DFlash | ms par tour | ms par token MTP | Point mort | Gagnant |
+| Case | Tokens per DFlash turn | ms per turn | ms per MTP token | Break-even | Winner |
 |---|---|---|---|---|---|
-| C1 | 7,76 | 116 | 18,2 | 6,4 | DFlash |
-| C2 | 5,12 | 96 | 22,1 | 4,3 | DFlash |
-| C3 | 7,11 | 106 | 18,5 | 5,7 | DFlash |
-| C32 | 7,76 | 126 | 22,1 | 5,7 | DFlash |
-| P1 | 3,05 | 93 | 23,9 | 3,9 | MTP |
-| P2 | 3,05 | 87 | 23,5 | 3,7 | MTP |
-| P3 | 3,94 | 95 | 23,2 | 4,1 | MTP |
-| P32 | 2,72 | 91 | 28,7 | 3,2 | MTP |
+| C1 | 7.76 | 116 | 18.2 | 6.4 | DFlash |
+| C2 | 5.12 | 96 | 22.1 | 4.3 | DFlash |
+| C3 | 7.11 | 106 | 18.5 | 5.7 | DFlash |
+| C32 | 7.76 | 126 | 22.1 | 5.7 | DFlash |
+| P1 | 3.05 | 93 | 23.9 | 3.9 | MTP |
+| P2 | 3.05 | 87 | 23.5 | 3.7 | MTP |
+| P3 | 3.94 | 95 | 23.2 | 4.1 | MTP |
+| P32 | 2.72 | 91 | 28.7 | 3.2 | MTP |
 
-Les tours sont estimés par `proposed − accepted`, puisque le chemin parcouru
-compte un échec par tour. Le calcul se rejoue avec
+Turns are estimated by `proposed − accepted`, since the path walked
+counts one failure per turn. The computation can be replayed with
 `python3 -I -B tools/spec_route_diag.py mtp-dflash-fusion-results.json`.
-Le taux `accepted / proposed` sépare mal les deux
-classes : 61-73 % en prose contre 79-86 % en code. Ce qui les sépare, c'est la
-longueur du préfixe accepté. Le drafter, une diffusion par blocs, prolonge bien
-du code mais rarement plus de 2 ou 3 tokens d'une phrase libre. La prose passe
-alors sous le point mort d'environ 4 tokens par tour, et MTP, à 23-29 ms par
-token, l'emporte.
+The `accepted / proposed` rate separates the two classes poorly: 61-73 % on
+prose against 79-86 % on code. What separates them is the length of the
+accepted prefix. The drafter, a block diffusion model, extends code well
+but rarely more than 2 or 3 tokens of free-form text. Prose then falls below
+the break-even of about 4 tokens per turn, and MTP, at 23-29 ms per
+token, wins.
 
-## Signaux examinés
+## Signals examined
 
-- **Acceptance des N premiers tours DFlash.** Ce signal a déjà été mesuré le
-  19 octobre et le 20 octobre en version intégrée, sans re-prefill. Il se
-  déclenche au premier tour éligible sur la prose (tokens 21-35) et jamais sur
-  le code (10 runs sur 10). Il sépare bien, mais il paie toujours le départ
-  DFlash lent, et il se trompe sur les consignes « code + explication » (T0,
-  T2), dont l'introduction en prose fait basculer vers MTP alors que DFlash
-  gagne sur le corps de la réponse (+22 % sur T0 à 500 tokens). La bascule
-  intégrée n'a rejoint MTP sur aucune prose (verdict A). Ce signal reste donc
-  écarté et nous ne l'avons pas refait.
-- **Acceptance MTP du début.** 61-67 % en prose contre 76-88 % en code : les
-  classes se recouvrent presque avec C2 (76 %). En plus, passer de MTP à DFlash
-  demanderait les captures des couches cibles sur tout le texte généré. Signal
-  écarté.
-- **Classe de la consigne (retenu).** Elle est connue avant le prefill et ne
-  coûte rien. Seul le dernier paragraphe compte, limité à ses 400 derniers
-  caractères : un dossier technique à résumer (T7) contient du code sans en
-  demander. Le test est une liste fixe de mots de code (langages, `code`,
-  `fonction`, `implement*`, `program*`, `script`, une clôture ```` ``` ````),
-  annulée par une négation dans les deux mots qui précèdent (« sans code »)
-  ou par « uniquement de la prose ». Sur le corpus, la séparation est de
-  11 sur 11 en classe de sortie : C1-C3, C32, T1, T6 et T0 sont classés code,
-  P1-P3, P32 et T7 sont classés prose (test `spec_route::tests::corpus_classes`).
-  Les cas mixtes partent tous en DFlash : M1 (= T0, code + explication),
-  M2 (explication avec un court exemple Python) et M3 (code fourni, explication
-  demandée). Ils sont mesurés ci-dessous.
+- **Acceptance of the first N DFlash turns.** This signal was already measured
+  on October 19 and October 20 in the integrated version, without re-prefill. It
+  triggers on the first eligible turn on prose (tokens 21-35) and never on
+  code (10 runs out of 10). It separates well, but it always pays for the slow
+  DFlash start, and it errs on "code + explanation" instructions (T0,
+  T2), whose prose introduction tips it to MTP although DFlash wins on the
+  body of the answer (+22 % on T0 at 500 tokens). The integrated switch never
+  caught up with MTP on any prose (verdict A). This signal therefore stays
+  discarded and we did not redo it.
+- **Early MTP acceptance.** 61-67 % on prose against 76-88 % on code: the
+  classes almost overlap with C2 (76 %). Also, going from MTP to DFlash
+  would require the target-layer captures over all the generated text. Signal
+  discarded.
+- **Instruction class (kept).** It is known before prefill and costs
+  nothing. Only the last paragraph counts, limited to its last 400
+  characters: a technical file to summarize (T7) contains code without asking
+  for any. The test is a fixed list of code words (languages, `code`,
+  `fonction`, `implement*`, `program*`, `script`, a ```` ``` ```` fence),
+  cancelled by a negation within the two preceding words ("sans code")
+  or by "uniquement de la prose". On the corpus, the separation is
+  11 out of 11 in output class: C1-C3, C32, T1, T6 and T0 are classed as code,
+  P1-P3, P32 and T7 are classed as prose (test `spec_route::tests::corpus_classes`).
+  The mixed cases all go to DFlash: M1 (= T0, code + explanation),
+  M2 (explanation with a short Python example) and M3 (code provided, explanation
+  requested). They are measured below.
 
-## Mesure ABBA du 16 novembre 2026
+## ABBA measurement of November 16, 2026
 
-Le protocole reprend celui du 15 novembre : 27B u4ls, sidecar MTP, drafter
-DFlash 2 en u4, 256 tokens greedy sans EOS, préfixe froid, MTP sans lookup, une
-chauffe par mode exclue, puis l'ordre AR, MTP, DFlash, routage suivi de l'ordre
-inverse. Il y a six passages par cas courts et quatre par cas à 32k.
-Tout passe par les API publiques de production : `generate_greedy_mtp_routed`
-avec `allow_dflash` à faux (MTP), à vrai (DFlash) ou fixé par le classifieur
-(routage). Le Mac était libre (nuit). La charge 1 min est relevée avant chaque
-série et chaque passage, et les résultats la conservent.
+The protocol follows the one from November 15: 27B u4ls, MTP sidecar, DFlash 2
+drafter in u4, 256 greedy tokens without EOS, cold prefix, MTP without lookup,
+one warm-up per mode excluded, then the order AR, MTP, DFlash, routing followed
+by the reverse order. There are six passes per short case and four per 32k case.
+Everything goes through the public production APIs: `generate_greedy_mtp_routed`
+with `allow_dflash` false (MTP), true (DFlash) or set by the classifier
+(routing). The Mac was idle (night). The 1-min load is recorded before each
+series and each pass, and the results keep it.
 
-Débit de decode en tok/s, médianes. « Routage / meilleur » est le gain apparié
-du routage sur le meilleur des deux modes, médiane et IC 95 % bootstrap.
+Decode throughput in tok/s, medians. "Routing / best" is the paired gain
+of routing over the best of the two modes, median and 95 % bootstrap CI.
 
-| Cas | Classe | AR | MTP | DFlash | Routage | Choix | Routage / meilleur |
+| Case | Class | AR | MTP | DFlash | Routing | Choice | Routing / best |
 |---|---|---|---|---|---|---|---|
-| C1 | code | 30,9 | 54,7 | 68,1 | 68,0 | DFlash | −0,98 % [−2,12 ; 0,65] |
-| C2 | code | 31,4 | 47,3 | 56,7 | 56,6 | DFlash | +0,14 % [−0,21 ; 0,47] |
-| C3 | code | 31,4 | 54,6 | 69,1 | 69,4 | DFlash | +0,35 % [0,16 ; 0,42] |
-| P1 | prose | 31,2 | 41,6 | 32,2 | 41,5 | MTP | −0,32 % [−0,70 ; 0,54] |
-| P2 | prose | 31,4 | 41,9 | 35,5 | 41,7 | MTP | −0,32 % [−0,77 ; −0,13] |
-| P3 | prose | 31,4 | 43,2 | 41,0 | 43,1 | MTP | −0,42 % [−0,90 ; −0,12] |
-| M1 | mixte | 29,9 | 47,3 | 65,1 | 66,8 | DFlash | +1,60 % [0,44 ; 3,14] |
-| M2 | mixte | 30,5 | 44,2 | 45,4 | 46,4 | DFlash | +1,75 % [0,27 ; 2,35] |
-| M3 | mixte | 30,7 | 43,7 | 45,1 | 45,6 | DFlash | +0,96 % [0,38 ; 3,27] |
-| C32 | code | 27,0 | 45,5 | 62,2 | 62,4 | DFlash | −0,35 % [−1,19 ; 0,41] |
-| P32 | prose | 26,9 | 35,0 | 30,1 | 35,2 | MTP | +0,81 % [−1,74 ; 1,58] |
+| C1 | code | 30.9 | 54.7 | 68.1 | 68.0 | DFlash | −0.98 % [−2.12; 0.65] |
+| C2 | code | 31.4 | 47.3 | 56.7 | 56.6 | DFlash | +0.14 % [−0.21; 0.47] |
+| C3 | code | 31.4 | 54.6 | 69.1 | 69.4 | DFlash | +0.35 % [0.16; 0.42] |
+| P1 | prose | 31.2 | 41.6 | 32.2 | 41.5 | MTP | −0.32 % [−0.70; 0.54] |
+| P2 | prose | 31.4 | 41.9 | 35.5 | 41.7 | MTP | −0.32 % [−0.77; −0.13] |
+| P3 | prose | 31.4 | 43.2 | 41.0 | 43.1 | MTP | −0.42 % [−0.90; −0.12] |
+| M1 | mixed | 29.9 | 47.3 | 65.1 | 66.8 | DFlash | +1.60 % [0.44; 3.14] |
+| M2 | mixed | 30.5 | 44.2 | 45.4 | 46.4 | DFlash | +1.75 % [0.27; 2.35] |
+| M3 | mixed | 30.7 | 43.7 | 45.1 | 45.6 | DFlash | +0.96 % [0.38; 3.27] |
+| C32 | code | 27.0 | 45.5 | 62.2 | 62.4 | DFlash | −0.35 % [−1.19; 0.41] |
+| P32 | prose | 26.9 | 35.0 | 30.1 | 35.2 | MTP | +0.81 % [−1.74; 1.58] |
 
-Charge pendant les séries courtes : charge 1 min au plus de 2,1 (code) et de
-2,3 (prose), sans compilateur. La série mixte a croisé un pic à 20,7, avec au
-plus un compilateur relevé. Les ratios restent appariés. Une première série à
-32k a croisé jusqu'à 15 compilateurs (C32 routage −12,9 %, IC [−29,8 ; 0,5]).
-Elle est écartée et rejouée avec `--calm-wait 90`, qui attend avant chaque
-passage une charge sous 2 sans compilateur : charge 1 min de 1,1 à 2,0 sur les
-passages mesurés, aucun compilateur.
+Load during the short series: 1-min load at most 2.1 (code) and 2.3 (prose),
+with no compiler. The mixed series crossed a peak of 20.7, with at most one
+compiler seen. The ratios stay paired. A first 32k series crossed up to 15
+compilers (C32 routing −12.9 %, CI [−29.8; 0.5]). It is discarded and replayed
+with `--calm-wait 90`, which waits before each pass for a load under 2 with no
+compiler: 1-min load from 1.1 to 2.0 on the measured passes, no compiler.
 
-Lecture :
+Reading:
 
-- Par classe, le routage égale le meilleur des deux modes à ±1 %, à l'intérieur
-  du critère de ±2 %. Il ne régresse sur aucun cas de code.
-- Sur les cas mixtes de 256 tokens, DFlash reste devant MTP (+3 % à +38 %),
-  même quand la réponse est surtout de la prose (M2, M3). Envoyer ces consignes
-  vers DFlash est donc correct à ce budget.
-- Gain du routage sur le défaut actuel quand le drafter est chargé (DFlash
-  partout) : +29 % (P1), +18 % (P2) et +5 % (P3) sur la prose courte, +17 %
-  sur la prose à 32k. Le code ne change pas.
+- Per class, routing matches the best of the two modes within ±1 %, inside the
+  ±2 % criterion. It does not regress on any code case.
+- On the mixed 256-token cases, DFlash stays ahead of MTP (+3 % to +38 %),
+  even when the answer is mostly prose (M2, M3). Sending these instructions
+  to DFlash is therefore correct at this budget.
+- Gain of routing over the current default when the drafter is loaded (DFlash
+  everywhere): +29 % (P1), +18 % (P2) and +5 % (P3) on short prose, +17 %
+  on 32k prose. Code does not change.
 
-## Identité greedy
+## Greedy identity
 
-Aucune divergence : chaque génération mesurée, chauffes comprises, produit
-exactement les 256 IDs de l'AR du même cas. Les oracles réels
-`dflash_resident_matches_cpu_loop_real_model` (complété par le routage vers
-MTP) et `dflash_tree_resident_matches_chain_and_ar_real_model` passent.
+No divergence: every measured generation, warm-ups included, produces
+exactly the 256 AR IDs of the same case. The real-model oracles
+`dflash_resident_matches_cpu_loop_real_model` (completed by the routing to
+MTP) and `dflash_tree_resident_matches_chain_and_ar_real_model` pass.
 
 ## Reproduction
 
@@ -170,23 +168,23 @@ python3 -I -B "$GPU_LOCK_TOOL" run --owner spec-route --prio 5 -- \
     --repeats 6 --calm-wait 90 --ids C1 C2 C3
 ```
 
-Le corpus se trouve dans `tools/fixtures/spec_route_prompts.json`. Sans `--ids`,
-le script mesure les onze cas. Il refuse de tourner hors du verrou GPU, retire
-les flags `SARAGOSSA_*` hérités et écrit le manifeste, `results.jsonl` (IDs,
-choix du routage, charge) et `summary.json`. Les tests CPU du protocole se
-lancent avec `python3 -I -B tools/test_bench_spec_route_pairwise.py`.
+The corpus is in `tools/fixtures/spec_route_prompts.json`. Without `--ids`,
+the script measures all eleven cases. It refuses to run outside the GPU lock,
+removes inherited `SARAGOSSA_*` flags and writes the manifest, `results.jsonl`
+(IDs, routing choice, load) and `summary.json`. The protocol's CPU tests are
+run with `python3 -I -B tools/test_bench_spec_route_pairwise.py`.
 
-Les résumés, la charge relevée et les empreintes de chaque série sont dans
-[spec-route-results.json](spec-route-results.json), sans les IDs ni les chemins locaux.
+The summaries, the recorded load and the fingerprints of each series are in
+[spec-route-results.json](spec-route-results.json), without the IDs or local paths.
 
-## Décision de défaut
+## Default decision
 
-Le critère (±2 % du meilleur sur chaque classe, aucune régression sur le code)
-est rempli sur les onze cas, courts et à 32k. Le mainteneur a validé
-l'activation par défaut après relecture ; kill-switch
+The criterion (within ±2 % of the best on each class, no regression on code)
+is met on all eleven cases, short and 32k. The maintainer approved enabling it
+by default after review; kill-switch
 `SARAGOSSA_RUST_SPEC_ROUTE=0`.
 
-Limites de l'heuristique : sa liste de mots est fixe et le budget mesuré est de
-256 tokens. Sur une prose longue (500 tokens et plus), DFlash a parfois
-rattrapé MTP (T0, T2 en phase 7). Ces deux prompts sont pourtant des demandes
-de code, que le routage envoie déjà vers DFlash.
+Limits of the heuristic: its word list is fixed and the measured budget is 256
+tokens. On long prose (500 tokens and more), DFlash sometimes caught up with
+MTP (T0, T2 in phase 7). These two prompts are nonetheless code requests,
+which routing already sends to DFlash.

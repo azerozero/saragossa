@@ -1,233 +1,232 @@
-# Qwen3.8-Flash-Next : decode résident ≤ 2051 tokens (étape 4)
+# Qwen3.8-Flash-Next: resident decode ≤ 2051 tokens (stage 4)
 
-Chemin Metal « un token = un command buffer » de `qwen4_exp`
-(`src/decode_resident/flash_next/`), en régime QSA dense. Tant que la
-visibilité reste sous `budget + compress − 1` (2051 tokens, valeur calculée
-depuis la config), l'indexeur retient tous les blocs. Le régime creux, au-delà,
-est décrit dans [flashnext-qsa-sparse.md](flashnext-qsa-sparse.md) (étape 5).
-Les primitives existantes sont réutilisées sans l'orchestrateur des couches
-Qwen.
+Metal "one token = one command buffer" path of `qwen4_exp`
+(`src/decode_resident/flash_next/`), in the dense QSA regime. As long as
+visibility stays below `budget + compress − 1` (2051 tokens, a value computed
+from the config), the indexer keeps all blocks. The sparse regime, beyond
+that, is described in [flashnext-qsa-sparse.md](flashnext-qsa-sparse.md)
+(stage 5). The existing primitives are reused without the Qwen layer
+orchestrator.
 
-## Contrat de la session
+## Session contract
 
-- **Validation à l'ouverture**, avant toute allocation. La session refuse :
-  - `norm_topk_prob = false` ;
-  - la gate DeltaNet SiLU ;
-  - un top-k au-delà de 16 ;
-  - un DeltaNet autre que d128 / noyau 4 ;
-  - une attention ou un budget QSA incohérents.
-- **KV f32 épinglé**, indépendant de `SARAGOSSA_RUST_KV_BF16` et du KV
-  quantifié.
-- **PLE**. Le hachage se fait sur un clone du contexte n-gram. Les lectures
-  `pread` parallèles sont terminées avant le commit. Le contexte n'est engagé
-  qu'une fois le pas abouti.
-- **Échec d'encodage.** Les longueurs KV et le pas PLE sont restaurés. Rien
-  n'est soumis, donc les états GPU restent intacts.
-- **Erreur d'exécution GPU.** La session est invalidée jusqu'au prochain
+- **Validation at open time**, before any allocation. The session refuses:
+  - `norm_topk_prob = false`;
+  - the SiLU DeltaNet gate;
+  - a top-k above 16;
+  - a DeltaNet other than d128 / kernel 4;
+  - an inconsistent attention or QSA budget.
+- **Pinned f32 KV**, independent of `SARAGOSSA_RUST_KV_BF16` and of the
+  quantized KV.
+- **PLE.** Hashing runs on a clone of the n-gram context. The parallel
+  `pread` reads finish before the commit. The context is committed only once
+  the step has succeeded.
+- **Encoding failure.** The KV lengths and the PLE step are restored. Nothing
+  is submitted, so the GPU states stay intact.
+- **GPU execution error.** The session is invalidated until the next
   `reset`.
-- **`reset`.** La session est invalidée pendant la restauration et ne
-  redevient utilisable qu'après un succès complet. Un échec en cours de route
-  (testé) laisse la session refuser le pas suivant.
-- **Encodeur.** `EncoderEndGuard` ferme l'encodeur sur tous les chemins.
-- **Contenu du `reset`.** Restaure les états DeltaNet initiaux (instantanés
-  pris à l'ouverture), vide le KV et remet le PLE à zéro.
-- **Garde mémoire au pic de chaque étape.** Les étapes sont, dans l'ordre :
-  mixer, lm_head, PLE, chaque couche, puis états et scratch. Chaque budget
-  compte :
-  - le résident : buffers GPU, plus les sources CPU gardées en vie ;
-  - le transitoire : copies CPU des triplets affines, avec échelles et biais
-    élargis en f32, et tampon d'empilement des experts.
+- **`reset`.** The session is invalidated during the restore and becomes
+  usable again only after a fully successful one. A failure midway (tested)
+  leaves the session refusing the next step.
+- **Encoder.** `EncoderEndGuard` closes the encoder on every path.
+- **Contents of `reset`.** Restores the initial DeltaNet states (snapshots
+  taken at open time), empties the KV and zeroes the PLE.
+- **Memory guard at the peak of each stage.** The stages are, in order:
+  mixer, lm_head, PLE, each layer, then states and scratch. Each budget
+  counts:
+  - the resident part: GPU buffers, plus the CPU sources kept alive;
+  - the transient part: CPU copies of the affine triplets, with scales and
+    biases widened to f32, and the expert stacking buffer.
 
-  Le budget des états et du scratch compte les états DeltaNet deux fois
-  (états vivants et instantanés du `reset`), ainsi que le scratch interne de
-  l'exécuteur alloué au premier pas.
+  The states and scratch budget counts the DeltaNet states twice (live states
+  and `reset` snapshots), as well as the executor's internal scratch
+  allocated at the first step.
 
-  Un test sur la fixture N1 vérifie qu'un plafond égal au résident final est
-  refusé, et qu'un plafond égal au pic est accepté. Le test de reprise, sur
-  les vrais poids, compare les allocations réelles de la session au budget :
-  buffers propres, états, instantanés et KV, plus la croissance du device au
-  premier pas. Mesure : 241,6 Mo alloués, dont 1,5 Mo au premier pas, pour un
-  budget de 241,7 Mo à 16 tokens de capacité.
+  A test on the N1 fixture checks that a cap equal to the final resident size
+  is refused, and that a cap equal to the peak is accepted. The recovery test,
+  on the real weights, compares the session's real allocations to the budget:
+  own buffers, states, snapshots and KV, plus the device growth at the first
+  step. Measured: 241.6 MB allocated, of which 1.5 MB at the first step, for a
+  budget of 241.7 MB at a capacity of 16 tokens.
 
-## Briques et oracles CPU (tests ordinaires)
+## Building blocks and CPU oracles (ordinary tests)
 
-« Têtes réelles » désigne les géométries de Flash-Next : DeltaNet 16 K / 48 V
-en d128, attention 24/2 en d256, hc 4 × 2560 de rang 320, 512 experts.
-Certaines projections sont réduites pour garder les tests rapides : hidden 64
-pour le DeltaNet, 1024 pour le MoE.
+"Real heads" means the Flash-Next geometries: DeltaNet 16 K / 48 V in d128,
+24/2 attention in d256, hc 4 × 2560 of rank 320, 512 experts. Some
+projections are reduced to keep the tests fast: hidden 64 for DeltaNet, 1024
+for the MoE.
 
-| brique | oracle | écart |
+| block | oracle | gap |
 |---|---|---|
-| DeltaNet Flash-Next (l2 de q/k, ε non mis à l'échelle, gate σ), têtes réelles, hidden 64 | `naive_flash_next` : sorties et état récurrent | ≤ 1e-5 ; la variante Qwen s'écarte de plus de 1e-2 |
-| qmv hc Down `[320, 10240]` u8, Up `[10240, 320]` u8 align64, down partagé 640, lm_head u6 `[248320, 2560]` | CPU déquantifié | ≤ 1e-5, route vérifiée |
-| MoE 512 experts / top-10, intermédiaire 640, expert partagé, hidden 1024 | CPU (softmax f32, top-10 renormalisé) | ≤ 1e-5 |
-| routage imposé (oracles) | même MoE | top-10 naturel imposé : sortie identique au bit près ; ensemble top-9 + un expert extérieur : CPU à 1e-5 |
-| hyper-connections (mix, injection, combinaison, mixer final), dimensions réelles | `GatedResidual` | ≤ 1e-5 |
-| PLE : hachage incrémental, octets E4M3 décodés sur GPU, anneau de 9 colonnes | `ple` sans cache sur 14 pas, puis reset | ≤ 1e-5 |
-| attention QSA dense (q_proj entrelacé, RoPE 64, θ = 1e7, KV f32), dimensions réelles | `qsa` sans cache sur 40 pas | ≤ 1e-5 ; position hors régime dense refusée |
+| Flash-Next DeltaNet (l2 of q/k, unscaled ε, σ gate), real heads, hidden 64 | `naive_flash_next`: outputs and recurrent state | ≤ 1e-5; the Qwen variant deviates by more than 1e-2 |
+| hc qmv Down `[320, 10240]` u8, Up `[10240, 320]` u8 align64, shared down 640, lm_head u6 `[248320, 2560]` | dequantized CPU | ≤ 1e-5, route checked |
+| MoE 512 experts / top-10, intermediate 640, shared expert, hidden 1024 | CPU (f32 softmax, renormalized top-10) | ≤ 1e-5 |
+| forced routing (oracles) | same MoE | natural top-10 forced: bit-identical output; top-9 set + one outside expert: CPU at 1e-5 |
+| hyper-connections (mix, injection, combination, final mixer), real dimensions | `GatedResidual` | ≤ 1e-5 |
+| PLE: incremental hashing, E4M3 bytes decoded on GPU, ring of 9 columns | `ple` without cache over 14 steps, then reset | ≤ 1e-5 |
+| dense QSA attention (interleaved q_proj, RoPE 64, θ = 1e7, f32 KV), real dimensions | `qsa` without cache over 40 steps | ≤ 1e-5; position outside the dense regime refused |
 
-Les oracles DeltaNet et QSA acceptent `SARAGOSSA_FLASH_NEXT_STEPS=2051` :
-sur 2051 positions à entrée commune, ils restent ≤ 1e-5.
+The DeltaNet and QSA oracles accept `SARAGOSSA_FLASH_NEXT_STEPS=2051`: over
+2051 positions with a shared input, they stay ≤ 1e-5.
 
-## N2 résident sur les vrais poids (tests ignorés)
+## Resident N2 on the real weights (ignored tests)
 
-`n2_resident_decode_matches_cpu_reference` fait avancer le GPU token par
-token, en teacher forcing sur les 2051 premiers tokens du texte du golden N2,
-contre la référence CPU f32 sans cache. Il mesure :
+`n2_resident_decode_matches_cpu_reference` advances the GPU token by token,
+with teacher forcing on the first 2051 tokens of the N2 golden text, against
+the cache-free f32 CPU reference. It measures:
 
-- l'écart relatif par couche et par token ;
-- la KL et l'argmax par token ;
-- les experts routés par le GPU à chaque couche (relus en test seulement).
+- the relative gap per layer and per token;
+- the KL and the argmax per token;
+- the experts routed by the GPU at each layer (read back in test only).
 
-Les préfixes de 64, 256 et 2051 tokens viennent d'un même passage : tout est
-causal. Toute valeur non finie fait échouer la porte. Un test unitaire le
-vérifie avec un NaN sur un token tardif.
+The prefixes of 64, 256 and 2051 tokens come from a single pass: everything is
+causal. Any non-finite value fails the gate. A unit test checks this with a
+NaN on a late token.
 
-### Porte
+### Gate
 
-Une seule quasi-égalité du routeur suffit à faire diverger la suite de la
-séquence en chaîne native. La porte est donc double.
+A single near-tie in the router is enough to make the rest of the sequence
+diverge in the native chain. The gate is therefore twofold.
 
-1. **Passe native, contrôlée jusqu'à la première bascule de routage.**
-   - Pourquoi la porte s'arrête à cette bascule : sur un MoE, une
-     quasi-égalité du routeur fait choisir un autre expert. L'écart passe
-     ensuite par l'état récurrent et le KV à tous les tokens suivants. Au-delà
-     de la première bascule, la chaîne native compare donc deux trajectoires
-     différentes, et une porte sur toute la séquence y serait physiquement
-     intenable. L'exactitude du reste de la séquence est portée par la passe
-     imposée, gatée de bout en bout.
-   - Sur toute la séquence native : sorties et métriques finies (NaN et
-     infinis refusés).
-   - Avant la bascule : écart ≤ 1e-3 et argmax identique.
-   - La bascule tombe sur un point dont la **marge de probabilité** du
-     routeur CPU, au seuil du top-10, vaut au plus 1e-6.
-   - Le GPU n'y échange que la paire au seuil (k-ième ↔ (k+1)-ième expert du
-     CPU).
-   - Au-delà, la passe native est un témoin publié.
-2. **Passe à routage imposé.** Aux points de marge de probabilité ≤ seuil, le
-   MoE GPU reçoit les experts du CPU. Cela passe par `force_next_topk`,
-   compilé et activé seulement en `cfg(test)`.
-   - Le seuil retenu est le plus strict de {1e-7, 1e-6, 1e-5} qui garde la
-     porte verte.
-   - Conditions à 64, 256 et 2051 tokens :
-     - écart ≤ 1e-3 par couche et par token ;
-     - KL ≤ 1e-3 ;
-     - argmax identique, sauf quasi-égalité (écart de probabilité ≤ 1e-5) ;
-     - routage GPU identique au CPU sur tous les points non imposés.
+1. **Native pass, checked up to the first routing flip.**
+   - Why the gate stops at that flip: on a MoE, a router near-tie makes it
+     pick another expert. The gap then goes through the recurrent state and
+     the KV at every following token. Beyond the first flip, the native chain
+     therefore compares two different trajectories, and a gate over the whole
+     sequence would be physically untenable there. The correctness of the rest
+     of the sequence is carried by the forced pass, gated end to end.
+   - Over the whole native sequence: finite outputs and metrics (NaN and
+     infinities refused).
+   - Before the flip: gap ≤ 1e-3 and identical argmax.
+   - The flip falls on a point whose CPU router **probability margin**, at the
+     top-10 threshold, is at most 1e-6.
+   - The GPU only swaps the pair at the threshold there (k-th ↔ (k+1)-th CPU
+     expert).
+   - Beyond it, the native pass is a published witness.
+2. **Forced-routing pass.** At points with a probability margin ≤ threshold,
+   the GPU MoE receives the CPU's experts. This goes through
+   `force_next_topk`, compiled and enabled only under `cfg(test)`.
+   - The chosen threshold is the strictest of {1e-7, 1e-6, 1e-5} that keeps
+     the gate green.
+   - Conditions at 64, 256 and 2051 tokens:
+     - gap ≤ 1e-3 per layer and per token;
+     - KL ≤ 1e-3;
+     - identical argmax, except near-ties (probability gap ≤ 1e-5);
+     - GPU routing identical to the CPU on all non-forced points.
 
-Deux **mutations** imposent un mauvais expert, au point de plus grande marge
-CPU, dans la passe imposée au seuil retenu. L'une tombe tôt (tokens 8 à 63),
-l'autre tard (dans les 64 tokens qui suivent la première bascule native).
-Chacune doit faire passer la porte au rouge.
+Two **mutations** force a wrong expert, at the point of largest CPU margin, in
+the forced pass at the chosen threshold. One falls early (tokens 8 to 63), the
+other late (within the 64 tokens after the first native flip). Each must turn
+the gate red.
 
-### Résultats (2051 tokens, 98 448 points token × couche)
+### Results (2051 tokens, 98,448 token × layer points)
 
-Points de marge de probabilité :
+Probability margin points:
 
-- ≤ 1e-7 : **26** ;
-- ≤ 1e-6 : **293** ;
-- ≤ 1e-5 : **2871**.
+- ≤ 1e-7: **26**;
+- ≤ 1e-6: **293**;
+- ≤ 1e-5: **2871**.
 
-| passe | préfixe | écart max | KL max | argmax ≠ | tokens > 1e-3 | routage ≠ hors imposition |
+| pass | prefix | max gap | max KL | argmax ≠ | tokens > 1e-3 | routing ≠ outside forced points |
 |---|---|---|---|---|---|---|
-| imposée ≤ 1e-7 | 64 | 1,4e-5 | 1,0e-8 | 0 | 0 | 0 |
-| imposée ≤ 1e-7 | 256 | 2,1e-1 | 1,35e-1 | 1 | 167 | 650 : **rouge** |
-| imposée ≤ 1e-6 | 64 | 1,4e-5 | 1,0e-8 | 0 | 0 | 0 |
-| imposée ≤ 1e-6 | 256 | 7,0e-5 | 1,0e-8 | 0 | 0 | 0 |
-| imposée ≤ 1e-6 | 2051 | 9,1e-4 | 1,0e-8 | 0 | 0 | 0 : **verte** |
-| native (témoin) | 64 | 1,4e-5 | 1,0e-8 | 0 | 0 | — |
-| native (témoin) | 256 | 2,1e-1 | 1,35e-1 | 1 | 167 | — |
-| native (témoin) | 2051 | 1,25 | 1,35e-1 | 26 | 1962 | — |
-| mutation précoce (token 38, couche 18, marge 8,6e-3) | 46 | 9,4e-2 | 4,2e-3 | — | — | rouge, comme attendu |
-| mutation tardive (token 132, couche 22, marge 8,9e-3) | 140 | 1,48e-1 | 1,22e-1 | — | — | rouge, comme attendu |
+| forced ≤ 1e-7 | 64 | 1.4e-5 | 1.0e-8 | 0 | 0 | 0 |
+| forced ≤ 1e-7 | 256 | 2.1e-1 | 1.35e-1 | 1 | 167 | 650: **red** |
+| forced ≤ 1e-6 | 64 | 1.4e-5 | 1.0e-8 | 0 | 0 | 0 |
+| forced ≤ 1e-6 | 256 | 7.0e-5 | 1.0e-8 | 0 | 0 | 0 |
+| forced ≤ 1e-6 | 2051 | 9.1e-4 | 1.0e-8 | 0 | 0 | 0: **green** |
+| native (witness) | 64 | 1.4e-5 | 1.0e-8 | 0 | 0 | — |
+| native (witness) | 256 | 2.1e-1 | 1.35e-1 | 1 | 167 | — |
+| native (witness) | 2051 | 1.25 | 1.35e-1 | 26 | 1962 | — |
+| early mutation (token 38, layer 18, margin 8.6e-3) | 46 | 9.4e-2 | 4.2e-3 | — | — | red, as expected |
+| late mutation (token 132, layer 22, margin 8.9e-3) | 140 | 1.48e-1 | 1.22e-1 | — | — | red, as expected |
 
-- **Seuil retenu : 1e-6.** À 1e-7, le point du token 89 (marge 2,1e-7) n'est
-  pas imposé. Il bascule, et la chaîne diverge comme en natif.
-- **Passe native : contrôle vert.** Elle reste sous 1e-3, argmax identique,
-  jusqu'à la première bascule, au **token 89, couche 15**. La marge y vaut
-  **2,1e-7**, et l'échange est exactement la paire au seuil.
-- **Au-delà de cette bascule, le témoin seulement.** On compte
-  12 480 points de routage différents, dont 5998 limités à la paire au seuil.
-  Leurs entrées sont déjà contaminées : l'écart passe par l'état récurrent
-  DeltaNet et le KV des couches suivantes, puis s'amplifie en profondeur. Ce
-  témoin ne prouve rien au-delà du contrôle ci-dessus. L'exactitude de cette
-  zone repose sur la passe imposée.
-- **Passe imposée ≤ 1e-6, écart par couche sur 2051 tokens.** Il reste vers
-  1e-5 jusqu'à la couche 13. Il monte ensuite, avec des sauts aux couches QSA
-  27 et 31, jusqu'à 9,1e-4 (couche 32), puis redescend à 3,5e-4 en sortie.
-  Les oracles de brique à entrée commune restent ≤ 1e-5 sur 2051 positions,
-  et le MoE et les hyper-connections ne dépendent pas de la position. La
-  montée vient donc de l'amplification, le long de la chaîne, d'écarts
-  d'arrondi de 1e-5. La KL reste de 1e-8 et l'argmax identique.
+- **Chosen threshold: 1e-6.** At 1e-7, the point at token 89 (margin 2.1e-7)
+  is not forced. It flips, and the chain diverges as in native.
+- **Native pass: green check.** It stays under 1e-3, with identical argmax,
+  up to the first flip, at **token 89, layer 15**. The margin there is
+  **2.1e-7**, and the swap is exactly the pair at the threshold.
+- **Beyond that flip, witness only.** There are 12,480 differing routing
+  points, 5998 of them limited to the pair at the threshold. Their inputs are
+  already contaminated: the gap goes through the DeltaNet recurrent state and
+  the KV of the following layers, then grows with depth. This witness proves
+  nothing beyond the check above. The correctness of that zone rests on the
+  forced pass.
+- **Forced pass ≤ 1e-6, gap per layer over 2051 tokens.** It stays around 1e-5
+  up to layer 13. It then rises, with jumps at QSA layers 27 and 31, up to
+  9.1e-4 (layer 32), then drops back to 3.5e-4 at the output. The block
+  oracles with a shared input stay ≤ 1e-5 over 2051 positions, and the MoE and
+  the hyper-connections do not depend on the position. The rise therefore
+  comes from the amplification, along the chain, of 1e-5 rounding gaps. The KL
+  stays at 1e-8 and the argmax identical.
 
-`resident_session_recovers_after_ple_and_encode_failures` injecte, au
-token 6, une lecture n-gram en échec, puis un encodage en échec après la
-couche 20. La session garde sa position. Elle redonne ensuite, au bit près,
-les logits d'une session sans échec, puis rejoue le début de la séquence à
-l'identique après `reset`. Une mutation qui supprime la restauration du KV
-fait échouer ce test.
+`resident_session_recovers_after_ple_and_encode_failures` injects, at
+token 6, a failing n-gram read, then a failing encoding after layer 20. The
+session keeps its position. It then gives back, bit for bit, the logits of a
+session without failure, then replays the start of the sequence identically
+after `reset`. A mutation that removes the KV restoration makes this test
+fail.
 
-## Mémoire
+## Memory
 
-Pic `peak memory footprint` du binaire de test N2 sur 2051 tokens :
-**84,5 Go**, sur les passes native et imposées, les deux mutations et les
-essais de seuil. Il
-comprend :
+`peak memory footprint` peak of the N2 test binary over 2051 tokens:
+**84.5 GB**, across the native and forced passes, the two mutations and the
+threshold trials. It includes:
 
-- les poids GPU (~73 Go) ;
-- la référence CPU, une couche déquantifiée à la fois ;
-- les résiduels CPU conservés (48 × 2051 × 10240 f32, soit 4 Go).
+- the GPU weights (~73 GB);
+- the CPU reference, one dequantized layer at a time;
+- the CPU residuals kept (48 × 2051 × 10240 f32, i.e. 4 GB).
 
-Chargement GPU : 33 à 43 s.
+GPU load: 33 to 43 s.
 
-## Débit
+## Throughput
 
-Porte : au moins 45 tok/s en AR après un contexte de 1024 tokens, mesurés sur
-la plus lente de 3 répétitions (256 pas gloutons, débit = 256 / durée totale,
-`bench_resident_decode_after_1k_context`, M5 Max). Le test échoue sous ce
-seuil. Mesures sur la machine seule, une mesure GPU à la fois, en ABBA.
+Gate: at least 45 tok/s in AR after a 1024-token context, measured on the
+slowest of 3 repetitions (256 greedy steps, throughput = 256 / total
+duration, `bench_resident_decode_after_1k_context`, M5 Max). The test fails
+below this threshold. Measurements on the machine alone, one GPU measurement
+at a time, in ABBA.
 
-| état | médiane par pas | débit (plus lente) |
+| state | median per step | throughput (slowest) |
 |---|---|---|
-| première version (f984c7a) | 33,7 ms | 29,2 tok/s (porte rouge) |
-| hyper-connections : norme large, injection en tranches (6921e21) | 25,1 ms | 39,3 tok/s |
-| top-k softmax large, bit à bit (3df6dd6) | 24,7 ms | ≈ 40,5 tok/s |
-| Down des hyper-connections en split-K (501e922) | 21,4 ms | **46,3 tok/s (porte verte)** |
+| first version (f984c7a) | 33.7 ms | 29.2 tok/s (gate red) |
+| hyper-connections: wide norm, sliced injection (6921e21) | 25.1 ms | 39.3 tok/s |
+| wide softmax top-k, bit-exact (3df6dd6) | 24.7 ms | ≈ 40.5 tok/s |
+| hyper-connections Down in split-K (501e922) | 21.4 ms | **46.3 tok/s (gate green)** |
 
-Porte officielle sur 501e922 : 46,3 / 46,8 / 46,8 tok/s, soit 21,6 ms par token
-pour la plus lente. Préparation CPU (embedding, PLE) 0,2–0,3 ms et encodage
-0,46 ms par pas. Pic mémoire du bench : 76,2 Go.
+Official gate on 501e922: 46.3 / 46.8 / 46.8 tok/s, i.e. 21.6 ms per token for
+the slowest. CPU preparation (embedding, PLE) 0.2–0.3 ms and encoding 0.46 ms
+per step. Bench memory peak: 76.2 GB.
 
-### Profil par brique
+### Profile per block
 
-`profile_resident_decode_after_1k_context` (devtools) :
+`profile_resident_decode_after_1k_context` (devtools):
 
-- `SARAGOSSA_FLASH_NEXT_PROFILE=1` donne un encodeur par brique, avec des
-  timestamps aux frontières d'étape (seul mode du M5 Max) ;
-- `SARAGOSSA_RUST_DECODE_PROFILE=1` compte les dispatches (1600 par pas).
+- `SARAGOSSA_FLASH_NEXT_PROFILE=1` gives one encoder per block, with
+  timestamps at the stage boundaries (the only mode on the M5 Max);
+- `SARAGOSSA_RUST_DECODE_PROFILE=1` counts the dispatches (1600 per step).
 
-Les frontières d'encodeur gonflent les petites briques : la répartition sert
-à prioriser, le temps mural se lit sur la porte.
+The encoder boundaries inflate the small blocks: the breakdown is for
+prioritizing, wall time is read from the gate.
 
-| brique (pas profilés) | f984c7a | 501e922 |
+| block (profiled steps) | f984c7a | 501e922 |
 |---|---|---|
-| hyper-connections | 13,80 ms | 3,45 ms |
-| MoE (routeur compris) | 9,34 ms | 7,22 ms |
-| DeltaNet | 4,98 ms | 5,05 ms |
-| lm_head | 2,72 ms | 2,75 ms |
-| QSA | 1,93 ms | 1,95 ms |
-| total GPU | 32,9 ms | 20,6 ms |
+| hyper-connections | 13.80 ms | 3.45 ms |
+| MoE (router included) | 9.34 ms | 7.22 ms |
+| DeltaNet | 4.98 ms | 5.05 ms |
+| lm_head | 2.72 ms | 2.75 ms |
+| QSA | 1.93 ms | 1.95 ms |
+| GPU total | 32.9 ms | 20.6 ms |
 
-### Effet sur la numérique
+### Effect on the numerics
 
-Le split-K de Down rapproche le GPU du CPU. La bascule native du token 89
-disparaît, et la première bascule tombe au token 313, couche 2, sur une marge
-de 3,4e-8.
+The split-K of Down brings the GPU closer to the CPU. The native flip at
+token 89 disappears, and the first flip falls at token 313, layer 2, on a
+margin of 3.4e-8.
 
-N2 complet sur 2051 tokens après ces optimisations :
+Full N2 over 2051 tokens after these optimizations:
 
-- seuil 1e-6 retenu ; 1e-7 est rouge à cause d'un point au token 1722, de marge
-  comprise entre 1e-7 et 1e-6 ;
-- passe imposée : écart max 9,4e-4, KL 7,6e-9, argmax identique, routage
-  identique hors imposition ;
-- mutations précoce et tardive détectées.
+- threshold 1e-6 kept; 1e-7 is red because of a point at token 1722, with a
+  margin between 1e-7 and 1e-6;
+- forced pass: max gap 9.4e-4, KL 7.6e-9, identical argmax, identical routing
+  outside forced points;
+- early and late mutations detected.

@@ -1,69 +1,70 @@
-# Prétraitement image Qwen sur CPU
+# Qwen image preprocessing on CPU
 
-Le contrat numérique est décrit dans [vision-spec.md](vision-spec.md).
-Cette étape couvre le prétraitement, pas l'encodeur ViT.
+The numerical contract is described in [vision-spec.md](vision-spec.md).
+This step covers preprocessing, not the ViT encoder.
 
-## Entrée RGB et décodage
+## RGB input and decoding
 
-`Cargo.lock` ne contient aucun décodeur PNG ou JPEG (`image`, `png`,
-`jpeg-decoder` et `zune-jpeg` sont absents). Aucune dépendance n'est ajoutée.
-L'appelant doit donc fournir des pixels RGB uint8 déjà décodés, dans l'ordre
-HWC, sans padding. Les fichiers PNG/JPEG ne sont pas acceptés directement.
-Le décodage reste à intégrer lorsque des crates adaptées seront autorisées.
+`Cargo.lock` contains no PNG or JPEG decoder (`image`, `png`,
+`jpeg-decoder` and `zune-jpeg` are absent). No dependency is added.
+The caller must therefore provide already decoded uint8 RGB pixels, in HWC
+order, without padding. PNG/JPEG files are not accepted directly.
+Decoding remains to be integrated once suitable crates are allowed.
 
-## Référence du redimensionnement
+## Resize reference
 
-Les captures Pillow, `Image.Resampling.BICUBIC` sur RGB uint8, sont conservées.
-Une seconde référence utilise torchvision 0.27.0 avec PyTorch 2.12.0 sur CPU :
-tenseur uint8 NCHW contigu, batch de taille 1, `transforms.v2.functional.resize`,
-`BICUBIC`, `antialias=True`, avant conversion f32 et normalisation fusionnée.
-C'est le pipeline du [backend HF 5.8.1](https://github.com/huggingface/transformers/blob/v5.8.1/src/transformers/image_processing_backends.py)
-appelé par le [processeur Qwen2VL](https://github.com/huggingface/transformers/blob/v5.8.1/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py).
-Les tailles proviennent du `smart_resize` déjà capturé ; aucun processeur ni
-poids téléchargé depuis un checkpoint n'est exécuté.
+The Pillow captures, `Image.Resampling.BICUBIC` on uint8 RGB, are kept.
+A second reference uses torchvision 0.27.0 with PyTorch 2.12.0 on CPU:
+contiguous uint8 NCHW tensor, batch size 1, `transforms.v2.functional.resize`,
+`BICUBIC`, `antialias=True`, before f32 conversion and fused normalization.
+This is the pipeline of the [HF 5.8.1 backend](https://github.com/huggingface/transformers/blob/v5.8.1/src/transformers/image_processing_backends.py)
+called by the [Qwen2VL processor](https://github.com/huggingface/transformers/blob/v5.8.1/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py).
+The sizes come from the `smart_resize` already captured; no processor or
+weights downloaded from a checkpoint are run.
 
-La porte spécifiée est d'un niveau uint8 (1/255 dans [0,1]). Le bicubique Rust
-reproduit torchvision **exactement** (0 niveau sur les quatre images et les six
-sondes) : poids normalisés, quantifiés sur int16 avec la plus grande précision
-commune à l'axe qui tienne sous 32 768, arrondis symétriques, passe horizontale
-puis verticale, chaque passe arrondie et saturée en uint8. PIL fixe 22 bits ;
-l'écart PIL/torchvision atteint 2 niveaux (`ties`, `tiny`). Les captures PIL ne
-sont plus qu'informatives : leurs tests n'assertent plus sur le resize.
+The specified gate is one uint8 level (1/255 in [0,1]). The Rust bicubic
+reproduces torchvision **exactly** (0 levels on the four images and the six
+probes): normalized weights, quantized to int16 with the highest precision
+common to the axis that fits under 32,768, symmetric rounding, horizontal pass
+then vertical pass, each pass rounded and saturated to uint8. PIL fixes 22
+bits; the PIL/torchvision gap reaches 2 levels (`ties`, `tiny`). The PIL
+captures are now informative only: their tests no longer assert on the resize.
 
-## Interface et reproduction
+## Interface and reproduction
 
-Avec la feature Cargo `vision` (activée par défaut),
-`saragossa::vision::preprocess` expose `RgbImage::from_rgb8(height, width,
-pixels)` et `preprocess(&image, ImageProfile)`. Les profils `Qwen38`, `Qwen36`,
-`Thx02` et `D3Flash` fixent les bornes du contrat. La sortie contient
-`grid_thw = [1,H/16,W/16]` et `pixel_values`, matrice aplatie
-`[H/16 × W/16,1536]` : lignes `[bloc_h,bloc_w,intra_h,intra_w]`, colonnes
-`[C,T,patch_h,patch_w]`. La normalisation précède la répétition temporelle ×2.
-Les étapes intermédiaires `resized(profile)`, `normalize_and_repeat(profile)`
-et `into_patches(profile)` permettent de comparer les captures. Les deux
-dernières exigent explicitement un profil et vérifient son plafond de pixels
-avant toute allocation de sortie. Un dépassement renvoie
-`InferError::VisionPixelBudget { pixels, max_pixels }`, sans allouer de message.
-La normalisation alloue 24 octets par pixel ; la permutation fait coexister
-deux tampons f32, soit au plus 48 octets par pixel (768 Mio pour Qwen,
-75 Mio pour THX/d3), hors entrée RGB déjà fournie par l'appelant.
-Le minimum de `smart_resize` ne s'applique pas aux étapes intermédiaires.
-Les dimensions nulles, les tampons RGB mal dimensionnés et les patchs non
-alignés sont refusés. Une image 8192×8192 est refusée avant allocation f32.
+With the Cargo feature `vision` (enabled by default),
+`saragossa::vision::preprocess` exposes `RgbImage::from_rgb8(height, width,
+pixels)` and `preprocess(&image, ImageProfile)`. The profiles `Qwen38`, `Qwen36`,
+`Thx02` and `D3Flash` set the bounds of the contract. The output contains
+`grid_thw = [1,H/16,W/16]` and `pixel_values`, a flattened matrix
+`[H/16 × W/16,1536]`: rows `[block_h,block_w,intra_h,intra_w]`, columns
+`[C,T,patch_h,patch_w]`. Normalization comes before the ×2 temporal repetition.
+The intermediate steps `resized(profile)`, `normalize_and_repeat(profile)`
+and `into_patches(profile)` allow comparing the captures. The last two
+explicitly require a profile and check its pixel cap before any output
+allocation. An overflow returns
+`InferError::VisionPixelBudget { pixels, max_pixels }`, without allocating a
+message. Normalization allocates 24 bytes per pixel; the permutation makes two
+f32 buffers coexist, so at most 48 bytes per pixel (768 MiB for Qwen, 75 MiB
+for THX/d3), not counting the RGB input already provided by the caller.
+The `smart_resize` minimum does not apply to the intermediate steps.
+Zero dimensions, wrongly sized RGB buffers and misaligned patches are
+rejected. An 8192×8192 image is rejected before the f32 allocation.
 
-Les [fixtures](../tests/fixtures/vision/preprocess/manifest.json) contiennent
-12 images synthétiques, 6 sondes de filtre (forte réduction, axe d'un pixel,
-redimensionnement d'un seul axe), 60 dimensions calculées par la fonction
-`smart_resize` installée et les 256 niveaux de normalisation f32. Le manifeste
-conserve versions et empreintes SHA256 du générateur, de la source Python,
-des pixels et des patchs. La section `torchvision_reference` ajoute quatre
-images (dont une sans resize) et les six sondes, moins de 1 Mio de RGB au total,
-avec versions, paramètres, empreintes et écart PIL/torchvision par capture.
-Aucun poids ni appareil GPU n'est nécessaire.
+The [fixtures](../tests/fixtures/vision/preprocess/manifest.json) contain
+12 synthetic images, 6 filter probes (strong downscale, one-pixel axis,
+single-axis resize), 60 dimensions computed by the installed `smart_resize`
+function and the 256 f32 normalization levels. The manifest keeps the versions
+and SHA256 fingerprints of the generator, the Python source, the pixels and
+the patches. The `torchvision_reference` section adds four images (one without
+resize) and the six probes, under 1 MiB of RGB in total, with versions,
+parameters, fingerprints and the PIL/torchvision gap per capture.
+No weights or GPU device are needed.
 
-Définir `REF_PYTHON` vers un environnement contenant torch 2.12.0,
-torchvision 0.27.0, Pillow 12.2.0 et NumPy (version enregistrée au manifeste).
-Le générateur additionnel vérifie les captures PIL existantes sans les modifier :
+Set `REF_PYTHON` to an environment containing torch 2.12.0,
+torchvision 0.27.0, Pillow 12.2.0 and NumPy (version recorded in the manifest).
+The additional generator checks the existing PIL captures without modifying
+them:
 
 ```sh
 taskpolicy -b "$REF_PYTHON" -I -B tests/fixtures/vision/preprocess/generate_torchvision.py
@@ -72,13 +73,13 @@ CARGO_BUILD_JOBS=4 taskpolicy -b cargo clippy --all-targets --all-features -- -D
 CARGO_BUILD_JOBS=4 taskpolicy -b cargo test --release --no-default-features --features vision --lib vision::preprocess
 ```
 
-Les tests CPU sont non ignorés. Ils vérifient chaque pixel et chaque valeur
-de patch, et valident l'ordre contre les empreintes de la permutation PyTorch.
-Ils distinguent la porte f32 sans resize de la porte uint8 avec resize.
+The CPU tests are not ignored. They check every pixel and every patch value,
+and validate the order against the fingerprints of the PyTorch permutation.
+They distinguish the f32 gate without resize from the uint8 gate with resize.
 
-Mesure locale avec Pillow 12.2.0, PyTorch 2.12.0 et Transformers 5.8.1 :
-écart maximal **0 en f32** sur les 256 niveaux et sur les pixels/patchs des
-5 fixtures sans resize. Les 60 dimensions et les grilles/ordres des 12 images
-correspondent exactement à la référence Python. Contre torchvision 0.27.0, le maximum est **0 niveau uint8** ; contre PIL, il
-atteint 2 niveaux sur le resize (informatif). Les captures sans resize gardent
-la porte f32 à 1e-6.
+Local measurement with Pillow 12.2.0, PyTorch 2.12.0 and Transformers 5.8.1:
+maximum gap **0 in f32** on the 256 levels and on the pixels/patches of the
+5 fixtures without resize. The 60 dimensions and the grids/orders of the 12
+images match the Python reference exactly. Against torchvision 0.27.0, the
+maximum is **0 uint8 levels**; against PIL, it reaches 2 levels on the resize
+(informative). The captures without resize keep the f32 gate at 1e-6.

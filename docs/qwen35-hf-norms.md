@@ -1,54 +1,53 @@
-# Chargement des RMSNorm Qwen3.5 HF
+# Loading Qwen3.5 HF RMSNorms
 
-Les checkpoints Hugging Face Qwen3.5 bruts stockent les RMSNorm du décodeur
-avec la convention `rms_norm(x) * (1 + weight)`. Le chargeur utilisait
-directement `weight`, ce qui déformait les activations sur CPU comme sur Metal
-et produisait du texte incohérent.
+Raw Hugging Face Qwen3.5 checkpoints store the decoder RMSNorms with the
+convention `rms_norm(x) * (1 + weight)`. The loader used `weight` directly,
+which distorted the activations on both CPU and Metal and produced incoherent
+text.
 
-`mlx_lm/models/qwen3_5.py`, dans `TextModel.sanitize()`, ajoute déjà cet offset
-aux normes d'entrée, post-attention, Q/K et finale. Il détecte le format brut
-par les convolutions `[canaux, 1, noyau]`, qu'il transpose ensuite en
-`[canaux, noyau, 1]`. La norme gated `linear_attn.norm.weight` n'a pas d'offset.
-La distinction est également explicite dans les classes Transformers
-`Qwen3_5RMSNorm` et `Qwen3_5RMSNormGated`.
+`mlx_lm/models/qwen3_5.py`, in `TextModel.sanitize()`, already adds this offset
+to the input, post-attention, Q/K and final norms. It detects the raw format
+from the `[channels, 1, kernel]` convolutions, which it then transposes to
+`[channels, kernel, 1]`. The gated norm `linear_attn.norm.weight` has no offset.
+The distinction is also explicit in the Transformers classes
+`Qwen3_5RMSNorm` and `Qwen3_5RMSNormGated`.
 
-Le chargeur applique désormais l'offset en f32 après décodage des poids,
-uniquement pour les familles `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe` et
-`qwen3_5_moe_text` avec une convolution HF dans le tronc texte chargé. La
-détection ne dépend ni du dtype ni du préfixe. Les exports MLX, y compris
-non quantifiés, conservent leurs normes déjà converties. Le calcul en f32
-évite l'arrondi intermédiaire BF16 effectué lors de certains exports MLX.
+The loader now applies the offset in f32 after decoding the weights, only for
+the families `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe` and `qwen3_5_moe_text`
+with an HF convolution in the loaded text trunk. Detection depends on neither
+the dtype nor the prefix. MLX exports, including unquantized ones, keep their
+already converted norms. Computing in f32 avoids the intermediate BF16 rounding
+done by some MLX exports.
 
-Les préfixes HF `model.language_model.*` et `lm_head.weight` étaient déjà
-correctement reconnus, de même que `model.*` pour les checkpoints texte.
-Les sections vision/MTP ne sont pas chargées dans le décodeur texte. Les deux
-layouts conv1d ont le même ordre de valeurs et sont déjà acceptés par les
-kernels. `A_log`, `dt_bias` et les projections séparées QKV/Z restent inchangés.
+The HF prefixes `model.language_model.*` and `lm_head.weight` were already
+recognized correctly, as was `model.*` for text checkpoints. The vision/MTP
+sections are not loaded into the text decoder. The two conv1d layouts have the
+same value order and are already accepted by the kernels. `A_log`, `dt_bias`
+and the separate QKV/Z projections are unchanged.
 
-Le défaut concerne notamment Qwen3.8-27B-BF16 et Arete-27B-BF16, tous deux
-déclarés `qwen3_5`, ainsi que les autres checkpoints HF de ces familles qui
-utilisent cette convention. Ce n'est pas un défaut général du décodage BF16 :
-Qwen3 classique et Llama ne doivent pas recevoir cet offset. Qwen3-Next a
-également des normes à offset dans Transformers, mais son format HF nécessite
-d'autres conversions (projections fusionnées et experts) et n'est pas rendu
-compatible par ce correctif.
+The defect affects in particular Qwen3.8-27B-BF16 and Arete-27B-BF16, both
+declared `qwen3_5`, as well as the other HF checkpoints of these families that
+use this convention. It is not a general BF16 decoding defect: classic Qwen3
+and Llama must not receive this offset. Qwen3-Next also has offset norms in
+Transformers, but its HF format needs other conversions (fused projections and
+experts) and this fix does not make it compatible.
 
-## Régression synthétique
+## Synthetic regression
 
 ```sh
 cargo test --no-default-features --lib qwen35_sanitize_tests
 ```
 
-Le test de chargement compare les tenseurs et les logits CPU d'un petit
-checkpoint BF16 HF et de son équivalent MLX, avec plusieurs préfixes, embeddings
-liés ou séparés, et sections vision/MTP parasites. Sans l'appel au correctif,
-les logits HF de cette fixture s'annulent et le test échoue. Un second test
-vérifie les catégories de normes, les familles et la préservation des poids MLX.
+The loading test compares the tensors and the CPU logits of a small HF BF16
+checkpoint and of its MLX equivalent, with several prefixes, tied or separate
+embeddings, and stray vision/MTP sections. Without the call to the fix, the HF
+logits of this fixture cancel out and the test fails. A second test checks the
+norm categories, the families and the preservation of MLX weights.
 
-## Vérification avec poids réels
+## Check with real weights
 
-Définir `MODEL_DIR` vers un checkpoint HF local, puis lancer une génération
-greedy courte, sans chauffe ni benchmark :
+Set `MODEL_DIR` to a local HF checkpoint, then run a short greedy generation,
+with no warmup or benchmark:
 
 ```sh
 cargo build --release
@@ -57,15 +56,15 @@ SARAGOSSA_RUST_WARMUP=0 SARAGOSSA_RUST_MTP_DECODE=0 target/release/saragossa \
   --max-tokens 12 --temperature 0 --backend metal
 ```
 
-Le backend `cpu` emprunte le même traitement des normes ; ses matrices BF16
-sont développées en f32 et demandent davantage de mémoire.
+The `cpu` backend goes through the same norm handling; its BF16 matrices are
+expanded to f32 and need more memory.
 
-Validation du 14 novembre 2026 sur Qwen3.8-27B-BF16, backend Metal, plafond de
-12 tokens, température zéro, chauffe et MTP désactivés :
+Validation of 14 November 2026 on Qwen3.8-27B-BF16, Metal backend, cap of 12
+tokens, temperature zero, warmup and MTP disabled:
 
 ```text
 The capital of France is **Paris**.
 ```
 
-Les en-têtes et un échantillon des normes d'Arete-27B-BF16 présentent la même
-convention HF ; aucune seconde génération réelle n'a été exécutée.
+The headers and a sample of the Arete-27B-BF16 norms show the same HF
+convention; no second real generation was run.

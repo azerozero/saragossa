@@ -1,23 +1,24 @@
-# Drafter DFlash : découverte automatique
+# DFlash drafter: automatic discovery
 
-`saragossa serve` et `saragossa run` chargent le drafter DFlash 2 sans variable
-d'environnement. Ordre de recherche, le premier qui convient gagne :
+`saragossa serve` and `saragossa run` load the DFlash 2 drafter without an
+environment variable. Search order, the first match wins:
 
-1. `SARAGOSSA_RUST_DFLASH_DRAFT_DIR=<dossier>` : toujours prioritaire, sans
-   contrôle de compatibilité ; une valeur vide ou `0` désactive le drafter
-   (aucune recherche ensuite) ;
-2. le sous-dossier `dflash/` du dossier du modèle (`<modèle>/dflash/config.json`
-   et `model.safetensors`) ;
-3. le cache Hugging Face (`HF_HUB_CACHE`, `HF_HOME` ou `~/.cache/huggingface/hub`) :
-   un snapshot dont le `README.md` déclare `base_model` (`Qwen/Qwen3.8-27B`)
-   et dont ce nom préfixe celui du modèle (`Qwen3.8-27B-4bit`).
+1. `SARAGOSSA_RUST_DFLASH_DRAFT_DIR=<folder>`: always takes priority, with no
+   compatibility check; an empty value or `0` disables the drafter (no further
+   search);
+2. the `dflash/` subfolder of the model folder (`<model>/dflash/config.json`
+   and `model.safetensors`);
+3. the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME` or `~/.cache/huggingface/hub`):
+   a snapshot whose `README.md` declares a `base_model` (`Qwen/Qwen3.8-27B`)
+   and whose name is a prefix of the model name (`Qwen3.8-27B-4bit`).
 
-Un drafter découvert (2 et 3) doit valider `hidden_size`, `num_target_layers`
-et, s'il le déclare, `vocab_size` du modèle ; sinon il est ignoré et le log le
-dit. Le drafter n'est joignable que par le chemin MTP : il faut une tête MTP
-active (`mtp.safetensors`, ou `SARAGOSSA_RUST_MTP_SIDECAR` pour un tronc MoE).
+A discovered drafter (cases 2 and 3) must match the model's `hidden_size`,
+`num_target_layers` and, if it declares one, `vocab_size`; otherwise it is
+ignored and the log says so. The drafter is only reachable through the MTP
+path: an active MTP head is required (`mtp.safetensors`, or
+`SARAGOSSA_RUST_MTP_SIDECAR` for a MoE trunk).
 
-Au démarrage, une ligne explique le décodage choisi : `MTP : tête embarquée`,
-`DFlash : drafter <chemin> (sous-dossier du modèle)`, ou `aucun drafter DFlash :
-décodage MTP/AR, gain possible avec …`. `saragossa doctor` (section CONSEILS)
-signale un modèle non quantifié et un drafter manquant, avec la commande.
+At startup, one line explains the chosen decoding: `MTP : tête embarquée`,
+`DFlash : drafter <chemin> (sous-dossier du modèle)`, or `aucun drafter DFlash :
+décodage MTP/AR, gain possible avec …`. `saragossa doctor` (`CONSEILS` section)
+reports an unquantized model and a missing drafter, with the command to run.

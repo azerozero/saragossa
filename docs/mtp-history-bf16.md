@@ -1,40 +1,40 @@
-# Historique MTP bf16 partagé
+# Shared bf16 MTP history
 
-Le semis committed conserve ses blocs de 1024 lignes, ses normes, projections
-et RoPE f32. Seule sa sortie change : chaque bloc est converti avec le même
-`bfloat(input[i])` que le semis du KV résident. Le buffer final bf16 réserve
-`prompt + max_new_tokens + draft_headroom` lignes ; les scratch f32 restent
-bornés au bloc. À 261 000 tokens et `kv_dim=1024`, l'ancien historique f32
-occupait 2 138 103 808 octets (K et V, `prompt - 1` lignes).
+The committed seeding keeps its 1024-row blocks, its norms, projections and
+f32 RoPE. Only its output changes: each block is converted with the same
+`bfloat(input[i])` as the resident KV seeding. The final bf16 buffer reserves
+`prompt + max_new_tokens + draft_headroom` rows; the f32 scratch buffers stay
+bounded to the block. At 261,000 tokens and `kv_dim=1024`, the old f32
+history took 2,138,103,808 bytes (K and V, `prompt - 1` rows).
 
-Le cache de préfixe partage les segments immuables. Le setup MTP adopte leurs
-buffers avec le même claim exclusif que le tronc, sans réécrire le préfixe.
-Capacité insuffisante, vue tronquée, autre écrivain ou stockage non adoptable
-(notamment un instantané disque possédé) entraînent une copie. Les extensions
-ajoutent des segments bf16 ; l'arène peut adopter le premier segment et semer
-uniquement la queue lorsque sa réserve suffit.
+The prefix cache shares the immutable segments. The MTP setup adopts their
+buffers with the same exclusive claim as the trunk, without rewriting the
+prefix. Insufficient capacity, a truncated view, another writer or storage
+that cannot be adopted (notably an owned disk snapshot) lead to a copy.
+Extensions add bf16 segments; the arena can adopt the first segment and seed
+only the tail when its reserve is enough.
 
-Le contrat f32 reste le défaut : CPU, résident désactivé, tête non supportée,
-échantillonnage sans résident ou `SARAGOSSA_RUST_KV_BF16=0`. Une entrée bf16
-n'est pas réutilisée par un draft exigeant f32. Si le setup refuse le résident
-après le semis bf16, le prefill est rejoué en f32 sans réémettre le premier
-token. Le refus de copie sous claim occupé suit le même repli que le tronc.
-Les états déjà installés, l'historique local et les entrées bf16 du cache de
-préfixe sont libérés avant reconstruction ; l'état final reconstruit accompagne
-le nouvel historique f32. Ce repli peut coûter un second prefill. Il ne récupère
-pas les bits perdus par élargissement. La clé des instantanés inclut la version du contrat
-de stockage ; les formats de blobs f32/bf16 restent inchangés.
+The f32 contract stays the default: CPU, resident disabled, unsupported head,
+sampling without resident, or `SARAGOSSA_RUST_KV_BF16=0`. A bf16 entry is not
+reused by a draft that requires f32. If the setup refuses resident after the
+bf16 seeding, prefill is replayed in f32 without re-emitting the first token.
+Refusing to copy under a busy claim follows the same fallback as the trunk.
+The states already installed, the local history and the bf16 entries of the
+prefix cache are released before rebuilding; the rebuilt final state goes with
+the new f32 history. This fallback can cost a second prefill. It does not
+recover the bits lost by widening. The snapshot key includes the storage
+contract version; the f32/bf16 blob formats are unchanged.
 
-Une ancienne entrée f32 reste utilisable en résident bf16 par copie. Le gain
-maximal concerne le semis intégré bf16 avec adoption ; il ne s'applique pas
-aux copies de repli, ni aux lecteurs qui retiennent encore une ancienne
-allocation. L'oracle d'append garde son allocation distincte lorsqu'activé.
+An old f32 entry stays usable in resident bf16 by copy. The maximum gain
+applies to the integrated bf16 seeding with adoption; it does not apply to
+fallback copies, nor to readers that still hold an old allocation. The append
+oracle keeps its separate allocation when enabled.
 
-## Vérifications sans GPU
+## Checks without GPU
 
-Toutes les commandes restent hors ligne. La suite complète contient des tests
-Metal non ignorés : `--no-run` compile tout, la commande avec `--exact`
-n'exécute que les tests CPU identifiés.
+All commands stay offline. The full suite contains Metal tests that are not
+ignored: `--no-run` compiles everything, and the command with `--exact` runs
+only the identified CPU tests.
 
 ```sh
 rtk proxy taskpolicy -b env CARGO_NET_OFFLINE=true cargo fmt --all -- --check
@@ -54,13 +54,13 @@ rtk proxy taskpolicy -b env CARGO_NET_OFFLINE=true cargo test --all-features --l
   decoder::tests::prefix_cache_extends_append_suffix_with_batched_prefill
 ```
 
-## Validations Metal à lancer explicitement
+## Metal validations to run explicitly
 
-Ces tests sont ignorés par défaut. Les deux premiers n'ouvrent aucun poids :
-ils comparent les octets bf16 du nouveau semis à l'ancien historique f32 semé
-dans une arène bf16, contrôlent l'identité des allocations et le repli par
-copie sous contention. Ils couvrent les morceaux non alignés, la queue de
-903 lignes et les scratch privés.
+These tests are ignored by default. The first two open no weights: they
+compare the bf16 bytes of the new seeding against the old f32 history seeded
+into a bf16 arena, and check allocation identity and the copy fallback under
+contention. They cover unaligned chunks, the 903-row tail and the private
+scratch buffers.
 
 ```sh
 rtk proxy taskpolicy -b env CARGO_NET_OFFLINE=true cargo test --all-features --lib \
@@ -78,15 +78,15 @@ rtk proxy taskpolicy -b env CARGO_NET_OFFLINE=true \
   -- --ignored --exact --nocapture
 ```
 
-Le troisième test utilise un modèle synthétique : ids AR/MTP D1/D2 à froid,
-préfixe exact et extension, buffers partagés avec le cache, écriture exclusive,
-copie concurrente et refus d'un préfixe bf16 lors du retour au f32 forcé.
+The third test uses a synthetic model: cold AR/MTP D1/D2 ids, exact prefix
+and extension, buffers shared with the cache, exclusive write, concurrent copy
+and refusal of a bf16 prefix when returning to forced f32.
 
-Les deux tests suivants couvrent le refus après semis bf16 : claim MTP
-occupé avec budget de copie épuisé et nettoyage du tronc ; reconstruction f32
-à froid et après extension, état final/historique cohérents, ids AR/MTP D1/D2
-et émission unique du premier token. Ils utilisent uniquement des données
-synthétiques et restent ignorés par défaut.
+The next two tests cover the refusal after bf16 seeding: busy MTP claim with
+an exhausted copy budget and trunk cleanup; f32 rebuild cold and after an
+extension, consistent final state/history, AR/MTP D1/D2 ids and a single
+emission of the first token. They use synthetic data only and stay ignored by
+default.
 
 ```sh
 rtk proxy env CARGO_NET_OFFLINE=true \
@@ -101,14 +101,14 @@ rtk proxy env CARGO_NET_OFFLINE=true \
   decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once
 ```
 
-## Modèle local, ids greedy et mémoire
+## Local model, greedy ids and memory
 
-Fournir les deux chemins locaux via `MODEL_DIR` et `MTP_SIDECAR`. Aucun
-téléchargement n'est effectué. Compiler avant de mesurer pour exclure le
-compilateur du pic de mémoire. Le test imprime les ids et les octets réservés
-par l'historique, puis exige AR = MTP à froid et à chaud. Par défaut, il répète
-un texte technique jusqu'au nombre exact de tokens ;
-`SARAGOSSA_MTP_VALIDATION_PROMPT` permet de fournir un fichier texte local.
+Provide the two local paths through `MODEL_DIR` and `MTP_SIDECAR`. Nothing
+is downloaded. Build before measuring, to keep the compiler out of the memory
+peak. The test prints the ids and the bytes reserved by the history, then
+requires AR = MTP cold and warm. By default, it repeats a technical text up
+to the exact token count; `SARAGOSSA_MTP_VALIDATION_PROMPT` lets you supply a
+local text file.
 
 ```sh
 rtk proxy taskpolicy -b env CARGO_NET_OFFLINE=true cargo test --release --all-features --lib --no-run
@@ -134,12 +134,12 @@ for tokens in 4096 32768 262144; do
 done
 ```
 
-Relancer avec `SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=1` pour l'adaptatif et,
-séparément, `SARAGOSSA_RUST_MTP_APPEND_KV_ORACLE=1` pour l'oracle d'append.
-Limiter la taille à la fenêtre réellement supportée par le modèle.
+Run again with `SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=1` for the adaptive mode
+and, separately, `SARAGOSSA_RUST_MTP_APPEND_KV_ORACLE=1` for the append
+oracle. Limit the size to the window the model actually supports.
 
-Le pic RSS de `time -l` couvre le processus entier (poids, tronc, scratch,
-AR puis MTP) : ce n'est pas la taille du seul historique. Les octets réservés
-et les pointeurs sont vérifiés par les tests ; le gain physique et les temps
-doivent être mesurés sur le matériel cible. Aucune identité numérique GPU ni
-économie de RSS n'est déduite des seuls tests CPU.
+The RSS peak from `time -l` covers the whole process (weights, trunk,
+scratch, AR then MTP): it is not the size of the history alone. The reserved
+bytes and the pointers are checked by the tests; the physical gain and the
+timings must be measured on the target hardware. No GPU numerical identity or
+RSS saving is inferred from the CPU tests alone.

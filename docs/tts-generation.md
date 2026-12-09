@@ -1,59 +1,61 @@
-# Génération Qwen3-TTS
+# Qwen3-TTS generation
 
-Sur `/v1/audio/speech`, `voice` sélectionne une clé de `talker_config.spk_id`
-pour CustomVoice (insensible à la casse). Sans ce champ, le locuteur est
-`serena`. Une voix inconnue (y compris `alloy`, `nova` et les autres noms
-OpenAI) se replie sur Serena, avec HTTP 200 et l’en-tête
-`X-Saragossa-TTS-Voice-Fallback: <voix demandée>` en WAV comme en streaming.
-La cause d’origine est conservée dans le diagnostic stderr. Les octets de
-contrôle, non ASCII et `%` du nom sont encodés `%HH` dans cet en-tête. Une
-requête valide n’a pas cet en-tête. Chaque requête sans voix rétablit le défaut ;
-une voix précédente ne persiste pas.
-VoiceDesign et Base ignorent ce champ, car ils n'ont pas de locuteur nommé.
+On `/v1/audio/speech`, `voice` selects a key of `talker_config.spk_id` for
+CustomVoice (case-insensitive). Without this field, the speaker is `serena`.
+An unknown voice (including `alloy`, `nova` and the other OpenAI names) falls
+back to Serena, with HTTP 200 and the header
+`X-Saragossa-TTS-Voice-Fallback: <requested voice>` in both WAV and streaming
+modes. The original cause is kept in the stderr diagnostic. Control bytes,
+non-ASCII bytes and `%` in the name are encoded as `%HH` in this header. A
+valid request does not carry this header. Every request without a voice
+restores the default; a previous voice does not persist.
+VoiceDesign and Base ignore this field, because they have no named speaker.
 
-Le préfixe CustomVoice français est : `think, think_bos, langue, think_eos,
-locuteur, pad, bos`. Le locuteur est un embedding codec du `spk_id`, pas un
-embedding texte. `DEFAULT_INSTRUCT` conditionne uniquement VoiceDesign.
-CustomVoice ne reçoit aucun préfixe d’instruction par défaut ; une instruction
-explicitement fournie à `with_voice_design_instruction` reste utilisable. Une
-instruction vide n’ajoute aucun message utilisateur, conformément à `mlx_audio`.
-Source vérifiée localement : `mlx_audio 0.4.3`,
-`tts/models/qwen3_tts/qwen3_tts.py`, `_prepare_inputs` (lignes 348–436) et
-`_sample_token` (lignes 750–780). Le locuteur utilise les embeddings codec et
-précède le suffixe pad/bos. La pénalité porte une fois sur chaque identifiant
-présent dans l’historique : multiplication si négatif, division sinon.
-SHA-256 de cette source :
+The French CustomVoice prefix is: `think, think_bos, language, think_eos,
+speaker, pad, bos`. The speaker is a codec embedding of the `spk_id`, not a
+text embedding. `DEFAULT_INSTRUCT` conditions VoiceDesign only.
+CustomVoice receives no default instruction prefix; an instruction explicitly
+passed to `with_voice_design_instruction` remains usable. An empty instruction
+adds no user message, as in `mlx_audio`.
+Source checked locally: `mlx_audio 0.4.3`,
+`tts/models/qwen3_tts/qwen3_tts.py`, `_prepare_inputs` (lines 348–436) and
+`_sample_token` (lines 750–780). The speaker uses the codec embeddings and
+comes before the pad/bos suffix. The penalty applies once to each identifier
+present in the history: multiplication if negative, division otherwise.
+SHA-256 of this source:
 `fcb37415039f5f0b67377c6fe5cb19010f3d91b7c8a3f1bdc623fccf688e13d2`.
-Les identifiants viennent exclusivement du `config.json` du snapshot chargé.
+The identifiers come exclusively from the `config.json` of the loaded
+snapshot.
 
-VoiceDesign et CustomVoice chargent `generation_config.json` : `do_sample`,
-`temperature`, `top_k`, `top_p`, `repetition_penalty`, les quatre réglages
-`subtalker_*` et `max_new_tokens`. En l’absence du fichier, le moteur reprend
-la génération gloutonne historique et avertit une seule fois sur stderr. Un
-fichier présent mais illisible ou invalide reste une erreur explicite. Les
-[budgets serveur](tts-budget.md) restent prioritaires s'ils sont plus courts.
-La pénalité du talker porte sur les cb0 déjà générés, une fois par identifiant :
-logit négatif multiplié, logit positif divisé, avant température et top-k/top-p.
-EOS reste exempt ; le code predictor n'a pas de pénalité inter-codebooks.
+VoiceDesign and CustomVoice load `generation_config.json`: `do_sample`,
+`temperature`, `top_k`, `top_p`, `repetition_penalty`, the four `subtalker_*`
+settings and `max_new_tokens`. If the file is missing, the engine falls back
+to the historical greedy generation and warns once on stderr. A file that is
+present but unreadable or invalid remains an explicit error. The
+[server budgets](tts-budget.md) take priority when they are shorter.
+The talker penalty applies to the cb0 tokens already generated, once per
+identifier: negative logit multiplied, positive logit divided, before
+temperature and top-k/top-p. EOS stays exempt; the code predictor has no
+inter-codebook penalty.
 
-La graine hors clonage vaut 0 par défaut ; l'extension JSON `seed` accepte un
-entier non signé et est réinitialisée pour chaque requête. Batch et streaming
-partagent la même politique. `SARAGOSSA_TTS_GREEDY=1` force l'oracle historique
-sur les deux niveaux, sans sampling ni pénalité. Les méthodes explicitement
-nommées `synthesize_greedy*` restent également des oracles.
+Outside cloning, the seed is 0 by default; the `seed` JSON extension accepts
+an unsigned integer and is reset for each request. Batch and streaming share
+the same policy. `SARAGOSSA_TTS_GREEDY=1` forces the historical oracle on
+both levels, with no sampling and no penalty. The methods explicitly named
+`synthesize_greedy*` also remain oracles.
 
-En mode échantillonné, les 15 pas du code predictor et leur tirage tiennent
-dans un seul command buffer (`SARAGOSSA_TTS_CP_FUSED=0` rétablit le pas à pas
-avec tirage CPU), et le codec streaming tourne sur un thread dédié en
-recouvrement des trames (`SARAGOSSA_TTS_CODEC_OVERLAP=0` le rend synchrone).
-Le chemin glouton n'emprunte ni l'un ni l'autre.
+In sampled mode, the 15 steps of the code predictor and their sampling fit in
+a single command buffer (`SARAGOSSA_TTS_CP_FUSED=0` restores step-by-step
+execution with CPU sampling), and the streaming codec runs on a dedicated
+thread, overlapping with frame generation (`SARAGOSSA_TTS_CODEC_OVERLAP=0`
+makes it synchronous). The greedy path uses neither.
 
-Les goldens audio VoiceDesign et clone appellent explicitement le chemin par
-défaut sous le flag glouton (override local au thread de test). Aucune tolérance
-ni fixture golden n’est modifiée.
+The VoiceDesign and clone audio goldens explicitly call the default path under
+the greedy flag (a local override on the test thread). No tolerance or golden
+fixture is modified.
 
-La réponse WAV porte `X-Saragossa-TTS-Stop-Reason: eos|repeat|cap`. En streaming,
-ce champ est annoncé dans `Trailer` puis envoyé après le chunk terminal, lorsque
-la cause est connue. L'arrêt `repeat` est toujours journalisé, même sans trace.
-`X-Saragossa-TTS-Frame-Limit-Reached` reste compatible et vaut vrai seulement
-pour `cap` ; un arrêt `repeat` sur la dernière trame reste identifié comme tel.
+The WAV response carries `X-Saragossa-TTS-Stop-Reason: eos|repeat|cap`. When
+streaming, this field is announced in `Trailer` and sent after the final
+chunk, once the cause is known. A `repeat` stop is always logged, even without
+tracing. `X-Saragossa-TTS-Frame-Limit-Reached` stays compatible and is true
+only for `cap`; a `repeat` stop on the last frame is still identified as such.
