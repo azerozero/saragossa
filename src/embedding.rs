@@ -1,25 +1,25 @@
-//! Couches d'embedding et extraction de lignes de tokens.
+//! Embedding layers and token row extraction.
 
 use crate::{AffineQuantizedTensor, InferError, Result, Tensor};
 use rayon::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
-/// Décrit le stockage des poids d'embedding.
+/// Describes how the embedding weights are stored.
 pub enum EmbeddingWeight {
-    /// Stocke une table dense f32.
+    /// Stores a dense f32 table.
     Dense(Tensor),
-    /// Stocke une table MLX à micro-échelles.
+    /// Stores an MLX micro-scaled table.
     MicroScaled(crate::MicroQuantizedTensor),
-    /// Stocke une table bf16 native en mémoire unifiée.
+    /// Stores a native bf16 table in unified memory.
     #[cfg(gpu_metal)]
     DenseBf16(crate::DenseBf16Tensor),
-    /// Stocke une table affine quantifiée.
+    /// Stores a quantized affine table.
     AffineQuantized(AffineQuantizedTensor),
 }
 
 impl EmbeddingWeight {
     #[must_use]
-    /// Renvoie la forme de la table d'embedding.
+    /// Returns the shape of the embedding table.
     pub fn shape(&self) -> &[usize] {
         match self {
             Self::Dense(tensor) => tensor.shape(),
@@ -69,21 +69,21 @@ impl EmbeddingWeight {
     }
 }
 
-/// Extrait les lignes d'embedding d'une table dense.
+/// Extracts the embedding rows of a dense table.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la table ou un token est invalide.
+/// Returns an error if the table or a token is invalid.
 pub fn embed_tokens(table: &Tensor, token_ids: &[usize]) -> Result<Tensor> {
     let (vocab, dim) = table.as_matrix()?;
     if token_ids.is_empty() {
-        return Err(InferError::Dimension("séquence de tokens vide".to_string()));
+        return Err(InferError::Dimension("empty token sequence".to_string()));
     }
     let mut out = Vec::with_capacity(token_ids.len() * dim);
     for token_id in token_ids {
         if *token_id >= vocab {
             return Err(InferError::Dimension(format!(
-                "token id {token_id} hors vocab {vocab}"
+                "token id {token_id} outside vocab {vocab}"
             )));
         }
         out.extend_from_slice(table.row_slice(*token_id)?);
@@ -91,17 +91,17 @@ pub fn embed_tokens(table: &Tensor, token_ids: &[usize]) -> Result<Tensor> {
     Tensor::from_vec(vec![token_ids.len(), dim], out)
 }
 
-/// Extrait les lignes d'embedding depuis un stockage quelconque.
+/// Extracts the embedding rows from any storage.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la table ou un token est invalide.
+/// Returns an error if the table or a token is invalid.
 pub fn embed_weight_tokens(table: &EmbeddingWeight, token_ids: &[usize]) -> Result<Tensor> {
     match table {
         EmbeddingWeight::Dense(table) => embed_tokens(table, token_ids),
         EmbeddingWeight::MicroScaled(table) => {
             if token_ids.is_empty() {
-                return Err(InferError::Dimension("séquence de tokens vide".into()));
+                return Err(InferError::Dimension("empty token sequence".into()));
             }
             let mut out = Vec::new();
             for &token in token_ids {
@@ -112,7 +112,7 @@ pub fn embed_weight_tokens(table: &EmbeddingWeight, token_ids: &[usize]) -> Resu
         #[cfg(gpu_metal)]
         EmbeddingWeight::DenseBf16(table) => {
             if token_ids.is_empty() {
-                return Err(InferError::Dimension("séquence de tokens vide".to_string()));
+                return Err(InferError::Dimension("empty token sequence".to_string()));
             }
             let mut out = Vec::new();
             for &token in token_ids {
@@ -127,21 +127,21 @@ pub fn embed_weight_tokens(table: &EmbeddingWeight, token_ids: &[usize]) -> Resu
 fn embed_quantized_tokens(table: &AffineQuantizedTensor, token_ids: &[usize]) -> Result<Tensor> {
     let [vocab, dim] = table.shape() else {
         return Err(InferError::Dimension(format!(
-            "embedding quantifié attendu rang 2, reçu {:?}",
+            "quantized embedding expected rank 2, got {:?}",
             table.shape()
         )));
     };
     if token_ids.is_empty() {
-        return Err(InferError::Dimension("séquence de tokens vide".to_string()));
+        return Err(InferError::Dimension("empty token sequence".to_string()));
     }
     if let Some(token_id) = token_ids.iter().find(|&&id| id >= *vocab) {
         return Err(InferError::Dimension(format!(
-            "token id {token_id} hors vocab {vocab}"
+            "token id {token_id} outside vocab {vocab}"
         )));
     }
-    // Déquantification parallèle par ligne (chaque ligne est indépendante,
-    // byte-identique) : en série elle coûtait ~55 µs par token, soit ~1,8 s
-    // sur le chemin du prefill d'un prompt de 32k.
+    // Per-row parallel dequantization (each row is independent and the result
+    // is byte-identical): done serially it cost ~55 µs per token, about 1.8 s
+    // on the prefill path of a 32k prompt.
     let mut out = vec![0.0_f32; token_ids.len() * dim];
     out.par_chunks_mut((*dim).max(1))
         .zip(token_ids.par_iter())
@@ -159,8 +159,8 @@ mod tests {
     #[test]
     fn gathers_embedding_rows() {
         let table = Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, 2.0, 2.0])
-            .expect("invariant: table valide");
-        let out = embed_tokens(&table, &[2, 0]).expect("invariant: ids valides");
+            .expect("invariant: valid table");
+        let out = embed_tokens(&table, &[2, 0]).expect("invariant: valid ids");
         assert_eq!(out.shape(), &[2, 2]);
         assert_eq!(out.data(), &[2.0, 2.0, 1.0, 0.0]);
     }
@@ -169,14 +169,14 @@ mod tests {
     fn gathers_quantized_embedding_rows() {
         let packed = vec![0x0000_00ff, 0x0000_ff00, 0xffff_ffff];
         let scales =
-            Tensor::from_vec(vec![3, 1], vec![1.0 / 255.0; 3]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![3, 1], vec![0.0; 3]).expect("invariant: biases valides");
+            Tensor::from_vec(vec![3, 1], vec![1.0 / 255.0; 3]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![3, 1], vec![0.0; 3]).expect("invariant: valid biases");
         let table = EmbeddingWeight::AffineQuantized(
             AffineQuantizedTensor::new(&[3, 1], packed, scales, biases, 4, 8)
-                .expect("invariant: embedding compact valide"),
+                .expect("invariant: valid compact embedding"),
         );
 
-        let out = embed_weight_tokens(&table, &[2, 0]).expect("invariant: ids valides");
+        let out = embed_weight_tokens(&table, &[2, 0]).expect("invariant: valid ids");
 
         assert_eq!(out.shape(), &[2, 4]);
         assert_eq!(out.data(), &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);

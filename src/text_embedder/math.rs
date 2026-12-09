@@ -1,18 +1,18 @@
-//! Briques numériques f32 CPU du forward BERT : produit scalaire, linéaire
-//! PyTorch (`x @ Wᵀ + b`), LayerNorm, gelu exact (erf) et softmax.
+//! f32 CPU numeric building blocks of the BERT forward pass: dot product,
+//! PyTorch linear (`x @ Wᵀ + b`), LayerNorm, exact gelu (erf) and softmax.
 //!
-//! Tout est **déterministe** : l'ordre des réductions est fixe (accumulateurs
-//! en éventail pour le dot, somme séquentielle ailleurs) et le parallélisme
-//! rayon ne découpe que par **ligne de tokens** (chaque ligne est calculée
-//! entièrement par un seul thread) → même sortie quel que soit le nombre de
-//! threads. La parité vs MLX/Metal est numérique (~1e-6 relatif, ordre des
-//! réductions différent côté GPU), pas bit-à-bit — c'est le test de parité
-//! cosinus ≥ 0,999 côté reti qui fait foi.
+//! Everything is **deterministic**: the reduction order is fixed (fan-out
+//! accumulators for the dot, sequential sum elsewhere) and rayon parallelism
+//! only splits by **token row** (each row is computed entirely by one thread),
+//! so the output is the same whatever the thread count. Parity with MLX/Metal
+//! is numeric (~1e-6 relative, the GPU reduction order differs), not
+//! bit-exact; the cosine parity test (>= 0.999) on the reti side is the
+//! reference.
 
 use rayon::prelude::*;
 
-/// Poids d'une couche linéaire PyTorch dense : `W` row-major `[out, in]`
-/// (layout HF inchangé → `y = x @ Wᵀ + b` se lit ligne à ligne), biais `[out]`.
+/// Weights of a dense PyTorch linear layer: `W` row-major `[out, in]`
+/// (HF layout unchanged, so `y = x @ Wᵀ + b` reads row by row), bias `[out]`.
 pub(super) struct Linear {
     pub w: Vec<f32>,
     pub b: Vec<f32>,
@@ -20,17 +20,17 @@ pub(super) struct Linear {
     pub in_dim: usize,
 }
 
-/// Paire γ/β d'un LayerNorm (`weight`/`bias` HF), chacun `[hidden]`.
+/// γ/β pair of a LayerNorm (HF `weight`/`bias`), each `[hidden]`.
 pub(super) struct LayerNormW {
     pub gamma: Vec<f32>,
     pub beta: Vec<f32>,
 }
 
-/// Produit scalaire f32 en 8 accumulateurs (autovectorisé NEON, ordre de
-/// réduction fixe → déterministe).
+/// f32 dot product with 8 accumulators (auto-vectorized on NEON, fixed
+/// reduction order, hence deterministic).
 #[inline]
 pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len(), "dot: longueurs différentes");
+    debug_assert_eq!(a.len(), b.len(), "dot: lengths differ");
     let mut acc = [0.0f32; 8];
     let mut ca = a.chunks_exact(8);
     let mut cb = b.chunks_exact(8);
@@ -48,14 +48,14 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     (p0 + p1) + tail
 }
 
-/// Linéaire PyTorch : `y[i,j] = dot(x[i,·], W[j,·]) + b[j]`, `x` row-major
-/// `[rows, in]` → alloue et renvoie `[rows, out]`. Parallélisé par ligne `i`
-/// (chaque token indépendant ; déterministe, cf. doc module).
+/// PyTorch linear: `y[i,j] = dot(x[i,·], W[j,·]) + b[j]`, `x` row-major
+/// `[rows, in]`; allocates and returns `[rows, out]`. Parallelized per row `i`
+/// (each token is independent; deterministic, see the module doc).
 ///
 /// # Panics
 ///
-/// `debug_assert!` seulement : les shapes sont validées une fois au chargement
-/// des poids (`weights.rs`), le forward s'exécute sur des dims cohérentes.
+/// `debug_assert!` only: shapes are validated once when the weights load
+/// (`weights.rs`), so the forward pass runs on consistent dims.
 pub(super) fn linear(x: &[f32], rows: usize, lin: &Linear) -> Vec<f32> {
     debug_assert_eq!(x.len(), rows * lin.in_dim, "linear: shape x");
     let mut y = vec![0.0f32; rows * lin.out_dim];
@@ -70,9 +70,9 @@ pub(super) fn linear(x: &[f32], rows: usize, lin: &Linear) -> Vec<f32> {
     y
 }
 
-/// LayerNorm in-place sur chaque ligne `[hidden]` : `y = (x-µ)/√(σ²+eps)·γ+β`.
-/// µ/σ² accumulés en f64 (h=384 : coût nul, stabilité supérieure ; la parité
-/// vs MLX f32 est largement sous la tolérance cosinus).
+/// In-place LayerNorm on each `[hidden]` row: `y = (x-µ)/√(σ²+eps)·γ+β`.
+/// µ/σ² are accumulated in f64 (h=384: negligible cost, better stability; the
+/// parity with MLX f32 is well within the cosine tolerance).
 pub(super) fn layer_norm_inplace(x: &mut [f32], hidden: usize, ln: &LayerNormW, eps: f32) {
     debug_assert_eq!(x.len() % hidden, 0, "layer_norm: shape x");
     for row in x.chunks_exact_mut(hidden) {
@@ -93,9 +93,10 @@ pub(super) fn layer_norm_inplace(x: &mut [f32], hidden: usize, ln: &LayerNormW, 
     }
 }
 
-/// Fonction d'erreur de Gauss, approximation d'Abramowitz & Stegun 7.1.26
-/// évaluée en f64 (erreur absolue max ~1,5e-7 — bien sous le bruit f32 du
-/// forward). Rust std n'expose pas `erf` ; on évite une dépendance libm.
+/// Gauss error function, Abramowitz & Stegun 7.1.26 approximation evaluated
+/// in f64 (max absolute error ~1.5e-7, well below the f32 noise of the
+/// forward pass). Rust std does not expose `erf`; this avoids a libm
+/// dependency.
 pub(super) fn erf(x: f64) -> f64 {
     const A1: f64 = 0.254_829_592;
     const A2: f64 = -0.284_496_736;
@@ -110,8 +111,8 @@ pub(super) fn erf(x: f64) -> f64 {
     sign * (1.0 - poly * (-x * x).exp())
 }
 
-/// gelu **exact** (variante erf, PAS l'approximation tanh — celle du
-/// `"hidden_act": "gelu"` de BERT) appliqué in-place :
+/// **Exact** gelu (erf variant, NOT the tanh approximation; this is BERT's
+/// `"hidden_act": "gelu"`) applied in place:
 /// `gelu(x) = x · (1 + erf(x/√2)) / 2`.
 pub(super) fn gelu_inplace(x: &mut [f32]) {
     for v in x.iter_mut() {
@@ -120,8 +121,8 @@ pub(super) fn gelu_inplace(x: &mut [f32]) {
     }
 }
 
-/// Softmax in-place numériquement stable (max soustrait). Une ligne de scores
-/// d'attention. Entrée vide : no-op.
+/// Numerically stable in-place softmax (max subtracted), over one row of
+/// attention scores. Empty input: no-op.
 pub(super) fn softmax_inplace(x: &mut [f32]) {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max.is_finite() {
@@ -132,7 +133,7 @@ pub(super) fn softmax_inplace(x: &mut [f32]) {
         *v = (*v - max).exp();
         sum += *v;
     }
-    // sum ≥ 1 (le max contribue exp(0)=1) → division toujours sûre.
+    // sum >= 1 (the max contributes exp(0)=1), so the division is always safe.
     for v in x.iter_mut() {
         *v /= sum;
     }
@@ -151,18 +152,18 @@ mod tests {
 
     #[test]
     fn dot_matches_naive_on_odd_length() {
-        // 387 = non multiple de 8 → exerce le remainder.
+        // 387 is not a multiple of 8, which exercises the remainder.
         let a: Vec<f32> = (0..387).map(|i| (i as f32 * 0.37).sin()).collect();
         let b: Vec<f32> = (0..387).map(|i| (i as f32 * 0.11).cos()).collect();
         let got = f64::from(dot(&a, &b));
         let want = naive_dot(&a, &b);
-        assert!((got - want).abs() < 1e-3, "dot {got} vs naïf {want}");
+        assert!((got - want).abs() < 1e-3, "dot {got} vs naive {want}");
     }
 
     #[test]
     fn linear_matches_naive() {
         let lin = Linear {
-            // W [2, 3] row-major : lignes (1,2,3) et (4,5,6).
+            // W [2, 3] row-major: rows (1,2,3) and (4,5,6).
             w: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
             b: vec![0.5, -0.5],
             out_dim: 2,
@@ -170,8 +171,8 @@ mod tests {
         };
         let x = vec![1.0, 0.0, -1.0, 2.0, 2.0, 2.0];
         let y = linear(&x, 2, &lin);
-        // ligne 0 : (1-3)+0.5 = -1.5 ; (4-6)-0.5 = -2.5
-        // ligne 1 : (2+4+6)+0.5 = 12.5 ; (8+10+12)-0.5 = 29.5
+        // row 0: (1-3)+0.5 = -1.5 ; (4-6)-0.5 = -2.5
+        // row 1: (2+4+6)+0.5 = 12.5 ; (8+10+12)-0.5 = 29.5
         assert_eq!(y, vec![-1.5, -2.5, 12.5, 29.5]);
     }
 
@@ -185,13 +186,13 @@ mod tests {
         layer_norm_inplace(&mut x, 4, &ln, 1e-12);
         let mean: f32 = x.iter().sum::<f32>() / 4.0;
         let var: f32 = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / 4.0;
-        assert!(mean.abs() < 1e-6, "moyenne {mean}");
+        assert!(mean.abs() < 1e-6, "mean {mean}");
         assert!((var - 1.0).abs() < 1e-4, "variance {var}");
     }
 
     #[test]
     fn erf_reference_values() {
-        // Valeurs de référence (tables) ; tolérance = erreur max documentée A&S.
+        // Reference values (tables); tolerance = documented A&S max error.
         for (x, want) in [
             (0.0, 0.0),
             (0.5, 0.520_499_877_8),
@@ -202,14 +203,14 @@ mod tests {
             let got = erf(x);
             assert!(
                 (got - want).abs() < 2e-7,
-                "erf({x}) = {got}, attendu {want}"
+                "erf({x}) = {got}, expected {want}"
             );
         }
     }
 
     #[test]
     fn gelu_reference_values() {
-        // gelu(0)=0 ; gelu(1)=0.841345 ; gelu(-1)=-0.158655 (variante erf).
+        // gelu(0)=0; gelu(1)=0.841345; gelu(-1)=-0.158655 (erf variant).
         let mut x = vec![0.0f32, 1.0, -1.0];
         gelu_inplace(&mut x);
         assert!(x[0].abs() < 1e-7);
@@ -235,8 +236,8 @@ mod proptests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        /// INVARIANT : `dot` ne panique jamais et colle au naïf f64 (tolérance
-        /// proportionnelle à la magnitude — entrées bornées).
+        /// INVARIANT: `dot` never panics and matches the naive f64 version
+        /// (tolerance proportional to the magnitude; bounded inputs).
         #[test]
         fn dot_never_panics_matches_naive(
             v in prop::collection::vec((-10.0f32..10.0, -10.0f32..10.0), 0..512)
@@ -246,20 +247,20 @@ mod proptests {
             let got = f64::from(dot(&a, &b));
             let want: f64 = a.iter().zip(&b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
             prop_assert!((got - want).abs() <= 1e-2 + want.abs() * 1e-4,
-                "dot {got} vs naïf {want}");
+                "dot {got} vs naive {want}");
         }
 
-        /// INVARIANT : softmax produit une distribution (somme 1, valeurs dans
-        /// [0,1]) pour toute entrée finie non vide.
+        /// INVARIANT: softmax yields a distribution (sum 1, values in
+        /// [0,1]) for any finite non-empty input.
         #[test]
         fn softmax_is_distribution(mut x in prop::collection::vec(-50.0f32..50.0, 1..128)) {
             softmax_inplace(&mut x);
             let sum: f32 = x.iter().sum();
-            prop_assert!((sum - 1.0).abs() < 1e-4, "somme {sum}");
+            prop_assert!((sum - 1.0).abs() < 1e-4, "sum {sum}");
             prop_assert!(x.iter().all(|&v| (0.0..=1.0 + 1e-6).contains(&v)));
         }
 
-        /// INVARIANT : erf est impaire, bornée à ]-1, 1[ et croissante.
+        /// INVARIANT: erf is odd, bounded within ]-1, 1[ and increasing.
         #[test]
         fn erf_odd_bounded_monotonic(x in -6.0f64..6.0, dx in 1e-3f64..1.0) {
             prop_assert!((erf(x) + erf(-x)).abs() < 3e-7);
@@ -267,8 +268,8 @@ mod proptests {
             prop_assert!(erf(x + dx) >= erf(x) - 3e-7);
         }
 
-        /// INVARIANT : layer_norm ne panique pas et produit des valeurs finies
-        /// pour toute entrée finie (γ=1, β=0).
+        /// INVARIANT: layer_norm never panics and yields finite values
+        /// for any finite input (γ=1, β=0).
         #[test]
         fn layer_norm_finite(mut x in prop::collection::vec(-100.0f32..100.0, 8..64)) {
             let h = x.len();

@@ -1,20 +1,20 @@
-//! Embedder sémantique **texte** multilingue (`intfloat/multilingual-e5-small`,
-//! BERT 384-dim, **MIT**) en **Rust pur f32 CPU**, pour la mémoire de reti.
+//! Multilingual **text** semantic embedder (`intfloat/multilingual-e5-small`,
+//! BERT 384-dim, **MIT**) in **pure Rust f32 CPU**, for reti's memory.
 //!
-//! Distinct de [`crate::embedding`] (embeddings de tokens du LLM) : ici on
-//! produit un vecteur sémantique par **phrase** (mean-pooling masqué +
-//! L2-normalize), surface [`TextEmbedder::embed_query`] /
-//! [`TextEmbedder::embed_passage`] → `[f32; TEXT_EMBED_DIM]`. Le forward tourne
-//! sur le **CPU** (rayon par ligne de tokens) : aucune queue Metal, aucune
-//! dépendance C/C++. La résolution du snapshot HF est laissée à l'appelant
-//! (même idiome que [`crate::WhisperModel::from_model_dir`] /
-//! [`crate::TtsModel::load_local`]) — d'où [`TextEmbedder::load_local`].
+//! Distinct from [`crate::embedding`] (the LLM's token embeddings): here we
+//! produce one semantic vector per **sentence** (masked mean-pooling +
+//! L2-normalize), through [`TextEmbedder::embed_query`] /
+//! [`TextEmbedder::embed_passage`] → `[f32; TEXT_EMBED_DIM]`. The forward pass
+//! runs on the **CPU** (rayon per token row): no Metal queue, no C/C++
+//! dependency. Resolving the HF snapshot is left to the caller (same idiom as
+//! [`crate::WhisperModel::from_model_dir`] /
+//! [`crate::TtsModel::load_local`]), hence [`TextEmbedder::load_local`].
 //!
-//! ## Concurrence
+//! ## Concurrency
 //!
-//! Tout est CPU et `&self` : [`TextEmbedder`] est `Send + Sync`, aucun verrou à
-//! prendre par l'appelant. Le parallélisme interne passe par le pool rayon
-//! global, partagé avec le reste de `saragossa`.
+//! Everything is CPU and `&self`: [`TextEmbedder`] is `Send + Sync`, so the
+//! caller takes no lock. Internal parallelism goes through the global rayon
+//! pool, shared with the rest of `saragossa`.
 
 mod config;
 mod error;
@@ -29,8 +29,8 @@ pub use model::{TextEmbedder, DEFAULT_TEXT_EMBED_REPO, TEXT_EMBED_DIM};
 mod tests {
     use super::*;
 
-    /// [`TextEmbedder`] doit rester partageable entre tâches sans verrou (contrat
-    /// de frontière du port CPU).
+    /// [`TextEmbedder`] must stay shareable across tasks without a lock (boundary
+    /// contract of the CPU port).
     #[test]
     fn embedder_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
