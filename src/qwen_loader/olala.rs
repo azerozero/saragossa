@@ -661,6 +661,25 @@ fn stored_affine(
         };
         out.insert(weight, (logical.clone(), bits));
     }
+    // One width, both expert stacks of a layer together: every fused
+    // projection and expert pair then runs affine, which is what
+    // `resident_bytes_with` counts.
+    let first = out.values().map(|(_, b)| *b).next();
+    if out.values().any(|(_, b)| Some(*b) != first) {
+        return Err(cfg_err("converted checkpoint: mixed widths not supported"));
+    }
+    for name in out.keys() {
+        let pair = name
+            .strip_suffix(".mlp.experts.experts.weight")
+            .map(|p| format!("{p}.mlp.experts.output_experts.weight"))
+            .or_else(|| {
+                name.strip_suffix(".mlp.experts.output_experts.weight")
+                    .map(|p| format!("{p}.mlp.experts.experts.weight"))
+            });
+        if let Some(pair) = pair.filter(|pair| !out.contains_key(pair)) {
+            return Err(cfg_err(format!("{name} quantized without {pair}")));
+        }
+    }
     Ok(out)
 }
 
