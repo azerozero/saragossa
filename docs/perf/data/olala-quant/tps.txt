@@ -1,0 +1,84 @@
+== tps-b1-0-1.log
+         16304685056  maximum resident set size
+         18004848640  peak memory footprint
+contexte 4096 : prefill 306.7 tok/s (13.35 s), decode 39.07 tok/s (25.60 ms/token, 128 tokens)
+contexte 512 : prefill 338.0 tok/s (1.51 s), decode 61.33 tok/s (16.30 ms/token, 128 tokens)
+metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+== tps-b1-0-6.log
+         16304603136  maximum resident set size
+         18004766720  peak memory footprint
+contexte 4096 : prefill 301.2 tok/s (13.60 s), decode 38.52 tok/s (25.96 ms/token, 128 tokens)
+contexte 512 : prefill 336.2 tok/s (1.52 s), decode 60.32 tok/s (16.58 ms/token, 128 tokens)
+metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+== tps-b1-4-2.log
+         10413760816  peak memory footprint
+         10426925056  maximum resident set size
+contexte 4096 : prefill 345.6 tok/s (11.85 s), decode 40.96 tok/s (24.42 ms/token, 128 tokens)
+contexte 512 : prefill 404.3 tok/s (1.27 s), decode 66.08 tok/s (15.13 ms/token, 128 tokens)
+metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+== tps-b1-4-5.log
+         10413809968  peak memory footprint
+         10426974208  maximum resident set size
+contexte 4096 : prefill 323.5 tok/s (12.66 s), decode 40.49 tok/s (24.70 ms/token, 128 tokens)
+contexte 512 : prefill 406.0 tok/s (1.26 s), decode 65.92 tok/s (15.17 ms/token, 128 tokens)
+metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+== tps-b1-8-3.log
+         16835801952  peak memory footprint
+         16845783040  maximum resident set size
+contexte 4096 : prefill 267.7 tok/s (15.30 s), decode 38.28 tok/s (26.12 ms/token, 128 tokens)
+contexte 512 : prefill 297.7 tok/s (1.72 s), decode 59.61 tok/s (16.78 ms/token, 128 tokens)
+metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+== tps-b1-8-4.log
+         16836178760  peak memory footprint
+         16846176256  maximum resident set size
+contexte 4096 : prefill 268.9 tok/s (15.23 s), decode 38.36 tok/s (26.07 ms/token, 128 tokens)
+contexte 512 : prefill 295.9 tok/s (1.73 s), decode 59.70 tok/s (16.75 ms/token, 128 tokens)
+metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+== tps-b2-0-12.log
+         16304766976  maximum resident set size
+         18004930560  peak memory footprint
+contexte 4096 : prefill 306.7 tok/s (13.35 s), decode 38.91 tok/s (25.70 ms/token, 128 tokens)
+contexte 512 : prefill 334.6 tok/s (1.53 s), decode 60.94 tok/s (16.41 ms/token, 128 tokens)
+metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+== tps-b2-0-7.log
+         16304635904  maximum resident set size
+         18004815896  peak memory footprint
+contexte 4096 : prefill 301.5 tok/s (13.58 s), decode 38.46 tok/s (26.00 ms/token, 128 tokens)
+contexte 512 : prefill 334.5 tok/s (1.53 s), decode 60.14 tok/s (16.63 ms/token, 128 tokens)
+metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 15245508608 bytes, resident estimate 18189784096 bytes
+== tps-b2-4-11.log
+         10414006552  peak memory footprint
+         10427187200  maximum resident set size
+contexte 4096 : prefill 345.9 tok/s (11.84 s), decode 40.89 tok/s (24.46 ms/token, 128 tokens)
+contexte 512 : prefill 404.7 tok/s (1.26 s), decode 65.84 tok/s (15.19 ms/token, 128 tokens)
+metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+== tps-b2-4-8.log
+         10413990192  peak memory footprint
+         10427154432  maximum resident set size
+contexte 4096 : prefill 338.9 tok/s (12.08 s), decode 40.53 tok/s (24.68 ms/token, 128 tokens)
+contexte 512 : prefill 401.5 tok/s (1.28 s), decode 64.91 tok/s (15.41 ms/token, 128 tokens)
+metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 6208323584 bytes, resident estimate 10978518304 bytes
+== tps-b2-8-10.log
+         16836162400  peak memory footprint
+         16846143488  maximum resident set size
+contexte 4096 : prefill 268.9 tok/s (15.23 s), decode 38.41 tok/s (26.04 ms/token, 128 tokens)
+contexte 512 : prefill 296.2 tok/s (1.73 s), decode 59.71 tok/s (16.75 ms/token, 128 tokens)
+metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+== tps-b2-8-9.log
+         16834917216  peak memory footprint
+         16844898304  maximum resident set size
+contexte 4096 : prefill 268.6 tok/s (15.25 s), decode 38.27 tok/s (26.13 ms/token, 128 tokens)
+contexte 512 : prefill 295.7 tok/s (1.73 s), decode 58.99 tok/s (16.95 ms/token, 128 tokens)
+metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
+test decode_resident::olala::session_tests::olala_session_decode_throughput_real ... metal allocated 9357754368 bytes, resident estimate 17268223264 bytes
