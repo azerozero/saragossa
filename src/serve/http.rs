@@ -1124,7 +1124,7 @@ impl HttpRequest {
     }
 }
 
-/// Reads headers then body from a trait object (path of the tests without threads).
+/// Reads headers then body in one go (path of the tests without threads).
 #[cfg(test)]
 pub(super) fn read_request<S: Read>(
     stream: &mut S,

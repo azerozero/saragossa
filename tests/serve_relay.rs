@@ -236,7 +236,7 @@ fn undeclared_inherited_socket_is_closed() {
 fn failed_child_keeps_parent_serving() {
     let (mut server, port, rx) = serve(&["--upgrade-binary", "/usr/bin/false"]);
     signal("-USR2", server.id());
-    wait_line(&rx, "service maintenu");
+    wait_line(&rx, "service kept");
     let still_running = server.try_wait().expect("try_wait").is_none();
     let alive = health(port);
     let _ = server.kill();

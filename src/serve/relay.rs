@@ -26,7 +26,7 @@
 //! drain; `sequential` starts the child without preloading, its engine waits
 //! for the parent to exit (requests queue, capped by `serve.queue`) and then
 //! preloads; `auto` (default) picks `sequential` only if the `serve` memory
-//! guard refuses the current footprint twice.
+//! guard refuses twice the current footprint.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

@@ -1197,7 +1197,7 @@ mod tests {
 
         let decoded = audio_to_mono_16k(&cursor.into_inner()).expect("invariant: WAV decoded");
 
-        // 800 frames @ 8 kHz -> 1600 samples @ 16 kHz, L/R mean = 0.
+        // 800 frames @ 8 kHz -> 1600 samples @ 16 kHz, L/R mean ≈ 0.
         assert_eq!(decoded.len(), 1600);
         assert!(decoded.iter().all(|sample| sample.abs() < 1e-3));
     }
