@@ -5440,3 +5440,124 @@ fn qwen4_routing_proof() -> DiagResult {
     )?;
     Ok(())
 }
+
+/// Row prefill identity on real weights: for each chunk size in
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS_LIST` (default 2,4,8,16), the state after
+/// `prefill_with_rows` on the sequence minus its last id is compared bit for
+/// bit with the token-by-token replay, then the logits of a step on the last
+/// id. Prints the result per chunk size and fails on any difference.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS"]
+fn qwen4_prefill_rows_match_replay() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let sizes: Vec<usize> = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS_LIST")
+        .unwrap_or_else(|| "2,4,8,16".into())
+        .split(',')
+        .map(|s| s.trim().parse())
+        .collect::<std::result::Result<_, _>>()?;
+    let (&last, prefix) = ids.split_last().ok_or("empty sequence")?;
+    let open = || -> std::result::Result<FlashNextSession, Box<dyn std::error::Error>> {
+        let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+        ckpt.config.mtp_layers = 0;
+        Ok(FlashNextSession::open(
+            ckpt,
+            ids.len(),
+            Some(&crate::MemoryGuard::process()),
+        )?)
+    };
+    let mut reference = open()?;
+    let started = std::time::Instant::now();
+    reference.prefill_with_rows(prefix, 1)?;
+    let replay_s = started.elapsed().as_secs_f64();
+    let expected = reference.state_digest()?;
+    let expected_logits = reference
+        .step(last, true, false)?
+        .logits
+        .ok_or("missing logits")?;
+    drop(reference);
+    let mut failures = Vec::new();
+    for rows in sizes {
+        let mut session = open()?;
+        let started = std::time::Instant::now();
+        session.prefill_with_rows(prefix, rows)?;
+        let prefill_s = started.elapsed().as_secs_f64();
+        let digest = session.state_digest()?;
+        let differing = digest
+            .bits
+            .iter()
+            .zip(&expected.bits)
+            .filter(|(a, b)| a != b)
+            .count()
+            + digest.bits.len().abs_diff(expected.bits.len());
+        let logits = session
+            .step(last, true, false)?
+            .logits
+            .ok_or("missing logits")?;
+        let max_abs = logits
+            .iter()
+            .zip(&expected_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!(
+            "rows {rows}: prefill {prefill_s:.2} s (replay {replay_s:.2} s, x{:.2}), state words differing {differing}/{}, logits max |diff| {max_abs:e}",
+            replay_s / prefill_s,
+            expected.bits.len()
+        );
+        if differing != 0 || max_abs != 0.0 {
+            failures.push(rows);
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("row prefill differs from replay for rows {failures:?}").into())
+    }
+}
+
+/// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`),
+/// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, chunks of
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16); times are per chunk.
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "profile: real weights, idle machine"]
+fn profile_qwen4_row_prefill() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    ckpt.config.mtp_layers = 0;
+    let mut session =
+        FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    session
+        .profiler_mut()
+        .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 required")?
+        .clear();
+    let started = std::time::Instant::now();
+    session.prefill_with_rows(&ids, rows)?;
+    let wall = started.elapsed().as_secs_f64();
+    let (report, _) = session.profiler_mut().ok_or("profile")?.report();
+    let chunks = ids.len().div_ceil(rows) as f64;
+    let gpu: f64 = report.iter().map(|r| r.ms_per_step).sum();
+    println!(
+        "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token",
+        ids.len(),
+        gpu * chunks / ids.len() as f64
+    );
+    for row in report {
+        println!(
+            "  {:<24} {:.3} ms/token",
+            row.brick.label(),
+            row.ms_per_step * chunks / ids.len() as f64
+        );
+    }
+    Ok(())
+}

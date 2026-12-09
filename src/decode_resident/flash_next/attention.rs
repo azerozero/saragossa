@@ -157,6 +157,83 @@ pub(crate) fn encode_qsa(
     x: &BufferRef,
     out: &BufferRef,
 ) -> Result<()> {
+    let qk = sparse
+        .as_ref()
+        .map(|s| (&s.weights.qk_proj, &*s.scratch.qk));
+    encode_qsa_projections(
+        executor,
+        encoder,
+        weights,
+        dims,
+        x,
+        1,
+        [&scratch.q_gate, &scratch.k_raw, &scratch.v],
+        qk,
+    )?;
+    encode_qsa_core(
+        arena, kernels, executor, encoder, kv, weights, scratch, dims, sparse, position,
+    )?;
+    encode_qsa_output(executor, encoder, weights, dims, &scratch.gated, 1, out)
+}
+
+/// Projections q (entrelacée avec la gate), k, v et, en régime creux, qk de
+/// l'indexeur, sur `rows` lignes `x [rows, hidden]` : les poids sont lus une
+/// fois pour toutes les lignes. Termine par une barrière.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodage Metal : exécuteur, poids et buffers explicites"
+)]
+pub(crate) fn encode_qsa_projections(
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    weights: &QsaLayerWeights,
+    dims: QsaDecodeDims,
+    x: &BufferRef,
+    rows: usize,
+    [q_gate, k, v]: [&BufferRef; 3],
+    qk: Option<(&MetalLinearWeightBuffers, &BufferRef)>,
+) -> Result<()> {
+    for (weight, target) in [
+        (&weights.q_proj, q_gate),
+        (&weights.k_proj, k),
+        (&weights.v_proj, v),
+    ]
+    .into_iter()
+    .chain(qk)
+    {
+        executor.encode_matmul_weight_buffers(
+            encoder,
+            x,
+            rows,
+            dims.hidden,
+            weight,
+            target,
+            true,
+        )?;
+    }
+    post_dispatch_barrier(encoder);
+    Ok(())
+}
+
+/// Cœur de l'attention du token à `position`, projections déjà dans
+/// `scratch` (et `sparse.scratch.qk`) : normes, RoPE, ajout K/V, indexeur,
+/// attention et gate. Le résultat gaté reste dans `scratch.gated`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodage Metal : arène, exécuteur, cache, poids et scratch explicites"
+)]
+pub(crate) fn encode_qsa_core(
+    arena: &DecodeResidentState,
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    kv: &mut FullAttentionMetalState,
+    weights: &QsaLayerWeights,
+    scratch: &QsaScratch,
+    dims: QsaDecodeDims,
+    sparse: Option<QsaSparse<'_>>,
+    position: usize,
+) -> Result<()> {
     if sparse.is_none() && position >= dims.dense_max {
         return Err(InferError::Config(format!(
             "Flash-Next résident : position {position}, sélection QSA creuse au-delà de \
@@ -164,25 +241,6 @@ pub(crate) fn encode_qsa(
             dims.dense_max
         )));
     }
-    for (weight, target) in [
-        (&weights.q_proj, &scratch.q_gate),
-        (&weights.k_proj, &scratch.k_raw),
-        (&weights.v_proj, &scratch.v),
-    ] {
-        executor.encode_matmul_weight_buffers(encoder, x, 1, dims.hidden, weight, target, true)?;
-    }
-    if let Some(sparse) = &sparse {
-        executor.encode_matmul_weight_buffers(
-            encoder,
-            x,
-            1,
-            dims.hidden,
-            &sparse.weights.qk_proj,
-            &sparse.scratch.qk,
-            true,
-        )?;
-    }
-    post_dispatch_barrier(encoder);
     arena.encode_split_q_gate(
         encoder,
         &scratch.q_gate,
@@ -262,10 +320,24 @@ pub(crate) fn encode_qsa(
         &scratch.gated,
         dims.q_dim(),
     )?;
+    Ok(())
+}
+
+/// `o_proj` sur `rows` lignes gatées `[rows, heads·head_dim]` → `out
+/// [rows, hidden]`. Termine par une barrière.
+pub(crate) fn encode_qsa_output(
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    weights: &QsaLayerWeights,
+    dims: QsaDecodeDims,
+    gated: &BufferRef,
+    rows: usize,
+    out: &BufferRef,
+) -> Result<()> {
     executor.encode_matmul_weight_buffers(
         encoder,
-        &scratch.gated,
-        1,
+        gated,
+        rows,
         dims.q_dim(),
         &weights.o_proj,
         out,
