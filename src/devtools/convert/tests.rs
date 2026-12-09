@@ -828,7 +828,7 @@ fn rejects_inconsistent_source_layouts() {
             let len = o_end - o_start;
             h[&other]["data_offsets"] = vec![start, start + len].into();
         }),
-        ("outside file", |h| {
+        ("hors fichier", |h| {
             let max = h
                 .values()
                 .filter_map(|v| v["data_offsets"][1].as_u64())
@@ -845,7 +845,7 @@ fn rejects_inconsistent_source_layouts() {
         write_source(src.path(), |_| {});
         let shard = src.path().join("model-00001-of-00002.safetensors");
         rewrite_header(&shard, edit);
-        if needle == "outside file" {
+        if needle == "hors fichier" {
             // The new header must appear in the index to reach validation.
             let index_path = src.path().join("model.safetensors.index.json");
             let mut index: serde_json::Value =
