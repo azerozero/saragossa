@@ -53,6 +53,26 @@
 //! plancher (états bf16 amont : 5,38e-4 / 6,84e-3) et le franchissent par
 //! les mêmes bascules rares (KL max 0,73 à 1,08, médiane ≤ 1,7e-5). Les
 //! réorganisations, identiques au bit, tiennent v3 trivialement : défaut.
+//!
+//! Correctifs du 1er déc. 2026, v3 inchangée, rejugés sur le même corpus :
+//!
+//! - poids bf16 : cause localisée au seul prefill (au decode le qmv bf16 est
+//!   identique au bit à l'exact) : le GEMM NAX hi + lo tronque l'activation à
+//!   ~16 bits et change l'ordre des sommes. Correctif : qmv bf16 (lignes de
+//!   16) au prefill aussi. Empreinte identique à l'exact, KL 0 sur les 14 434
+//!   tokens, accord 76/46 comme l'exact : **tenu** ;
+//! - réorganisations, avec experts regroupés exacts au prefill : KL 0,
+//!   **tenu** ;
+//! - attention en ligne : KL moy 4,69e-4, p99 6,31e-3, mais 3 écarts au
+//!   fork hors quasi-égalité (`bash_loop`, `chat_pt`, `multi_quiz`) :
+//!   **non tenu** ;
+//! - sommes en arbre : KL moy 7,03e-4, p99 8,24e-3, 1 écart : **non tenu** ;
+//! - tous : KL moy 6,46e-4, p99 7,52e-3, 3 écarts : **non tenu**.
+//!
+//! Ni le softmax en ligne (renormalisation `exp(m − m')`) ni les sommes en
+//! arbre n'ont de variante identique au bit à l'ordre séquentiel de l'exact ;
+//! leurs écarts restent ceux du plancher (bascules d'experts), mais v3, fixée
+//! à ce plancher, les refuse. Défaut : poids bf16 (qmv) + réorganisations.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::env_dir;
