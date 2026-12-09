@@ -845,6 +845,22 @@ impl OlalaCheckpoint {
             bits,
             cache: Mutex::new(HashMap::new()),
         });
+        // Same rule as converted checkpoints: a fused projection whose
+        // members differ in dtype would be quantized only in part.
+        let quantized: HashMap<String, ()> = self
+            .header
+            .tensors
+            .keys()
+            .filter(|n| self.is_quantized(n))
+            .map(|n| (n.clone(), ()))
+            .collect();
+        let shapes: HashMap<String, Vec<usize>> = self
+            .header
+            .tensors
+            .iter()
+            .map(|(n, e)| (n.clone(), e.shape.clone()))
+            .collect();
+        check_fused_groups(&quantized, &shapes)?;
         Ok(self)
     }
 
