@@ -1,13 +1,13 @@
-//! Classes de priorité entre moteurs (`--background-model`, opt-in).
+//! Priority classes between engines (`--background-model`, opt-in).
 //!
-//! Une requête chat vers un modèle marqué « fond » marque son thread moteur ;
-//! toute autre requête GPU (routes audio, chat vers un autre modèle) est
-//! « temps réel » et comptée pendant son exécution. Tant que ce compte est
-//! non nul, le fond dort après chaque command buffer comme sous
-//! `--gpu-share` à `--background-share` (le minimum avec la part globale,
-//! cédage automatique compris), et reprend sa part dès le retour à zéro.
-//! Sans modèle de fond, aucune garde n'est prise : comportement d'avant.
-//! Seul le rapport cyclique change, jamais les tokens.
+//! A chat request to a model marked "background" marks its engine thread;
+//! any other GPU request (audio routes, chat to another model) is
+//! "realtime" and counted while it runs. As long as that count is
+//! non-zero, the background class sleeps after each command buffer, as under
+//! `--gpu-share`, at `--background-share` (the minimum with the global share,
+//! automatic yielding included), and takes its share back as soon as the count
+//! returns to zero. Without a background model, no guard is taken: behavior
+//! as before. Only the duty cycle changes, never the tokens.
 
 use std::sync::OnceLock;
 
@@ -17,20 +17,20 @@ use super::http::{HttpRequest, Route};
 
 static BACKGROUND_MODELS: OnceLock<Vec<String>> = OnceLock::new();
 
-/// Publie les modèles de fond et leur part ; une fois, au lancement.
+/// Publishes the background models and their share; once, at launch.
 pub(super) fn configure(models: Vec<String>, share: u8) {
     if models.is_empty() {
         return;
     }
     saragossa::runtime_flags::set_background_share(share);
     eprintln!(
-        "saragossa serve priorités: fond={} part {share} % pendant le temps réel",
+        "saragossa serve priorities: background={} share {share} % during realtime",
         models.join(",")
     );
     let _ = BACKGROUND_MODELS.set(models);
 }
 
-/// Garde de classe tenue pendant l'exécution d'une requête.
+/// Class guard held while a request runs.
 #[derive(Debug)]
 pub(super) enum Hold {
     Realtime(#[allow(dead_code, reason = "garde RAII")] RealtimeGuard),
@@ -44,7 +44,7 @@ enum Class {
 }
 
 impl Route {
-    /// Classe de la route (`None` : hors GPU ou sans classe, rien n'est tenu).
+    /// Class of the route (`None`: off GPU or without a class, nothing is held).
     fn class(self, body: &[u8], background: &[String]) -> Option<Class> {
         if background.is_empty() {
             return None;
@@ -59,8 +59,8 @@ impl Route {
         struct Model {
             model: Option<String>,
         }
-        // NOTE: corps illisible ou sans modèle : temps réel, la requête échouera
-        // ou ira au modèle par défaut sans jamais être bridée à tort.
+        // NOTE: an unreadable body or one without a model counts as realtime; the request will fail
+        // or go to the default model without ever being throttled wrongly.
         let model = serde_json::from_slice::<Model>(body)
             .ok()
             .and_then(|m| m.model);
@@ -71,13 +71,13 @@ impl Route {
     }
 }
 
-/// Prend la garde de la classe de `request`, rendue à sa libération.
+/// Takes the class guard of `request`, released when it is dropped.
 pub(super) fn hold(request: &HttpRequest) -> Option<Hold> {
     take(request.endpoint().class(&request.body, background())?)
 }
 
-/// Garde temps réel d'un job interne (session `/v1/realtime`), sans requête
-/// HTTP ; `None` sans modèle de fond, comme pour une requête.
+/// Realtime guard of an internal job (`/v1/realtime` session), with no
+/// HTTP request; `None` without a background model, as for a request.
 pub(super) fn hold_realtime() -> Option<Hold> {
     realtime_class(background()).and_then(take)
 }
@@ -103,19 +103,19 @@ mod tests {
 
     #[test]
     fn internal_jobs_are_realtime_only_with_a_background_model() {
-        assert_eq!(realtime_class(&[]), None, "défaut inchangé");
+        assert_eq!(realtime_class(&[]), None, "default unchanged");
         assert_eq!(
             realtime_class(&["qwen-27b".to_string()]),
             Some(Class::Realtime)
         );
-        // Garde prise puis rendue : le thread n'est jamais marqué fond.
+        // Guard taken then released: the thread is never marked background.
         let hold = take(Class::Realtime);
         assert!(matches!(hold, Some(Hold::Realtime(_))));
     }
 
     #[test]
     fn a_batch_takes_its_leader_class() {
-        // Lot greedy streamé d'un seul modèle : le leader classe le lot entier.
+        // Streamed greedy batch of a single model: the leader classes the whole batch.
         let bg = ["qwen-27b".to_string()];
         let leader = br#"{"model":"qwen-27b","stream":true,"messages":[]}"#;
         assert_eq!(Route::Chat.class(leader, &bg), Some(Class::Background));
@@ -130,7 +130,7 @@ mod tests {
         let bg = ["qwen-27b".to_string()];
         let chat = br#"{"model":"qwen-27b","messages":[]}"#;
         let voice = br#"{"model":"qwen-35b","messages":[]}"#;
-        assert_eq!(Route::Chat.class(chat, &[]), None, "défaut inchangé");
+        assert_eq!(Route::Chat.class(chat, &[]), None, "default unchanged");
         let decide = br#"{"model":"thx"}"#;
         assert_eq!(Route::Decide.class(decide, &bg), Some(Class::Realtime));
         assert_eq!(Route::SystemOne.class(chat, &bg), Some(Class::Background));
@@ -144,9 +144,9 @@ mod tests {
         );
         assert_eq!(Route::Embeddings.class(chat, &bg), None, "CPU");
         assert_eq!(
-            Route::Chat.class(b"pas du json", &bg),
+            Route::Chat.class(b"not json", &bg),
             Some(Class::Realtime),
-            "jamais bridé à tort"
+            "never throttled wrongly"
         );
     }
 }

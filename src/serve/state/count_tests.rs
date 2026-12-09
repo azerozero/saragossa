@@ -1,4 +1,4 @@
-//! Prétraitement CPU avec tokenizer synthétique et aucun fichier de poids valide.
+//! CPU preprocessing with a synthetic tokenizer and no valid weights file.
 use super::*;
 use serde_json::{json, Value};
 
@@ -7,13 +7,13 @@ fn fixture(family: &str) -> (tempfile::TempDir, ServeState) {
     std::fs::write(dir.path().join("config.json"), json!({
         "model_type":family,"hidden_size":2,"num_hidden_layers":1,"num_attention_heads":1,
         "num_key_value_heads":1,"rms_norm_eps":1e-6,"rope_theta":10000.0,"vocab_size":3,"eos_token_id":2
-    }).to_string()).expect("invariant: config synthétique");
+    }).to_string()).expect("invariant: synthetic config");
     let mut tokenizer: tokenizers::Tokenizer = serde_json::from_value(json!({
         "version":"1.0","truncation":null,"padding":null,"added_tokens":[],
         "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"Bonjour":1,"Paris":2},"unk_token":"<unk>"}
-    })).expect("invariant: tokenizer synthétique");
-    // Le BOS synthétique rend observable le chemin spécial Gemma 3.
+    })).expect("invariant: synthetic tokenizer");
+    // The synthetic BOS makes the special Gemma 3 path observable.
     tokenizer.with_post_processor(Some(
         tokenizers::processors::template::TemplateProcessing::builder()
             .try_single("<unk> $A")
@@ -33,8 +33,8 @@ fn fixture(family: &str) -> (tempfile::TempDir, ServeState) {
             "<|im_start|> enable_thinking last_query_index"
         },
     )
-    .expect("invariant: profil synthétique");
-    // Un chargement ModelAssets ou décodeur échouerait sur ce fichier.
+    .expect("invariant: synthetic profile");
+    // A ModelAssets or decoder load would fail on this file.
     std::fs::write(dir.path().join("model.safetensors"), b"poison").expect("invariant: sentinelle");
     let args = ServeArgs::parse([
         "--model".to_owned(),
@@ -55,7 +55,7 @@ fn post(state: &mut ServeState, route: &str, body: &Value) -> (String, Value) {
         Instant::now() + Duration::from_secs(5),
     )
     .expect("invariant: lecture HTTP")
-    .expect("invariant: requête HTTP");
+    .expect("invariant: HTTP request");
     let mut response = Vec::new();
     if let Err(error) = crate::serve::http::handle_job(&mut response, state, &request) {
         assert!(matches!(error, ServeError::Http(_)), "{error}");
@@ -92,18 +92,18 @@ fn count_equals_messages_and_chat_usage_for_every_family_with_and_without_tools(
             let mut loaded = super::json_tests::tiny_loaded_model();
             loaded.llm_mut().assets.config =
                 saragossa::ModelConfig::from_file(dir.path().join("config.json"))
-                    .expect("invariant: config synthétique");
+                    .expect("invariant: synthetic config");
             loaded.llm_mut().assets.tokenizer =
                 saragossa::RustTokenizer::from_file(dir.path().join("tokenizer.json"))
-                    .expect("invariant: tokenizer synthétique");
+                    .expect("invariant: synthetic tokenizer");
             let request: ChatCompletionRequest =
-                serde_json::from_value(chat_body.clone()).expect("invariant: requête Chat");
+                serde_json::from_value(chat_body.clone()).expect("invariant: Chat request");
             if family != "gemma3" || !tools {
                 assert!(
                     count_status.starts_with("HTTP/1.1 200"),
                     "{family}: {count}"
                 );
-                // Oracle indépendant du helper partagé, avec profil attendu et BOS.
+                // Oracle independent of the shared helper, with the expected profile and BOS.
                 let messages = request.template_messages();
                 let declarations: Vec<String> = request
                     .active_tools()
@@ -190,9 +190,7 @@ fn count_equals_messages_and_chat_usage_for_every_family_with_and_without_tools(
                 );
                 assert_eq!(
                     count["input_tokens"],
-                    state
-                        .count_tokens(&request)
-                        .expect("invariant: comptage à chaud")
+                    state.count_tokens(&request).expect("invariant: warm count")
                 );
             }
         }

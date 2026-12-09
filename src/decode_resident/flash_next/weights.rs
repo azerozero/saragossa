@@ -105,7 +105,7 @@ impl LoadStage {
     /// - les buffers GPU (packed, échelles et biais bf16) et les flottants
     ///   copiés convertis en f32, dont les sources CPU restent vivantes.
     fn from_checkpoint(ckpt: &Qwen4ExpCheckpoint, prefix: &str) -> Self {
-        let (packed, affine_meta, floats) = ckpt.tensor_bytes_by_kind(prefix);
+        let (packed, affine_meta, floats) = ckpt.resident_bytes_by_kind(prefix);
         let cpu_affine = packed + 2 * affine_meta;
         Self {
             // GPU (packed + méta bf16 + flottants en f32) + sources CPU en f32.
@@ -292,7 +292,7 @@ impl FlashNextWeights {
             norm_query: floats("norm_query.weight")?,
             norm_conv: floats("norm_conv.weight")?,
             conv: floats("conv1d.weight")?,
-            lut: f32_buffer(executor, &ckpt.ngram_lut()),
+            lut: (!ckpt.has_affine_ngrams()).then(|| f32_buffer(executor, &ckpt.ngram_lut())),
             kernel: c.ple_conv_kernel,
             dilation: c.ngram_size,
             ple_dim: c.ple_dim,

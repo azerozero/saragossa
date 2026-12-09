@@ -1,4 +1,4 @@
-//! Campagne locale : mêmes poids/processus, contrôle D1 committed, aucun env muté.
+//! Local campaign: same weights/process, committed D1 control, no env var mutated.
 use crate::devtools::DFlashDraft;
 use crate::runtime_flags::{
     self as flags,
@@ -35,7 +35,7 @@ struct Run {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "harnais : entrées, variante et instrumentation explicites"
+    reason = "harness: inputs, variant and instrumentation are explicit"
 )]
 fn one(
     decoder: &CausalDecoder,
@@ -79,16 +79,16 @@ fn one(
             loop_duration: ar.timings.decode,
         }
     } else if case.mode == Mode::Dflash {
-        // Phase 7 : la boucle DFlash résidente n'a ni callback ni annulation ; seule
-        // l'action bench (byte-identité avec l'oracle AR incluse) la mesure.
+        // Phase 7: the resident DFlash loop has neither callback nor cancellation; only
+        // the bench action (including byte-identity with the AR oracle) measures it.
         if trace || cancel.is_some() {
             return Err(InferError::Config(
-                "mode dflash : action bench seulement (pas de streaming ni d'annulation)".into(),
+                "dflash mode: bench action only (no streaming or cancellation)".into(),
             ));
         }
         let draft = draft.ok_or_else(|| {
             InferError::Config(
-                "mode dflash : drafter non chargé (SARAGOSSA_RUST_DFLASH_DRAFT_DIR)".into(),
+                "dflash mode: drafter not loaded (SARAGOSSA_RUST_DFLASH_DRAFT_DIR)".into(),
             )
         })?;
         decoder.generate_greedy_dflash_resident_with_options(
@@ -127,7 +127,7 @@ fn one(
 fn exact(run: &Run, expected: &[usize], id: &str) -> Result<()> {
     if run.output.tokens != expected {
         return Err(InferError::Config(format!(
-            "pairwise {id}: oracle divergent, got={:?} expected={expected:?}",
+            "pairwise {id}: oracle diverged, got={:?} expected={expected:?}",
             run.output.tokens
         )));
     }
@@ -145,7 +145,7 @@ fn routes(run: &Run, case: Case, id: &str) -> Result<()> {
     ];
     for (index, enabled) in expected.into_iter().enumerate() {
         if enabled != (run.hits[index] > 0) {
-            return Err(InferError::Config(format!("pairwise {id}: chemin{index} enabled={enabled} hits={} (aucun fallback compté comme activation)", run.hits[index])));
+            return Err(InferError::Config(format!("pairwise {id}: path{index} enabled={enabled} hits={} (no fallback counts as activation)", run.hits[index])));
         }
     }
     Ok(())
@@ -157,19 +157,18 @@ fn benchmark_control(name: &str, rows: &[&Row], matrix: &[Row]) -> Result<Case> 
             mode: Mode::Ar,
             ..Case::default()
         }),
-        // V5 : une ligne de matrice comme contrôle, pour isoler un facteur entre deux
-        // configurations complètes (EX14 contre PW02) au lieu de tout référencer à D1.
+        // V5: a matrix row as control, to isolate one factor between two
+        // full configurations (EX14 against PW02) instead of referencing everything to D1.
         _ if name.starts_with("row:") => {
             let row = matrix
                 .iter()
                 .find(|r| r.id == name["row:".len()..])
-                .ok_or_else(|| InferError::Config(format!("contrôle inconnu {name}")))?;
+                .ok_or_else(|| InferError::Config(format!("unknown control {name}")))?;
             row.case.validate()?;
             Ok(row.case)
         }
         _ => Err(InferError::Config(
-            "contrôle pairwise : d1 obligatoire, ar pour un A/B secondaire exclusivement AR, ou row:ID"
-                .into(),
+            "pairwise control: d1 required, ar for a secondary AR-only A/B, or row:ID".into(),
         )),
     }
 }
@@ -213,61 +212,61 @@ pub(super) fn run(
         || flags::env_flag("SARAGOSSA_RUST_MTP_STEP_PROFILE", false)
         || flags::env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false)
     {
-        return Err(InferError::Config("pairwise exige greedy, budget>=9, committed, prefix-cache et instrumentation externes OFF".into()));
+        return Err(InferError::Config("pairwise requires greedy, budget>=9, committed, prefix-cache and external instrumentation OFF".into()));
     }
     let path = flags::env_var("SARAGOSSA_RUST_PAIRWISE_MATRIX")
-        .ok_or_else(|| InferError::Config("PAIRWISE_MATRIX requis".into()))?;
+        .ok_or_else(|| InferError::Config("PAIRWISE_MATRIX required".into()))?;
     let text = std::fs::read_to_string(path)
-        .map_err(|error| InferError::Config(format!("lecture matrice : {error}")))?;
+        .map_err(|error| InferError::Config(format!("matrix read: {error}")))?;
     let matrix: Matrix = serde_json::from_str(&text)
-        .map_err(|error| InferError::Config(format!("matrice JSON : {error}")))?;
+        .map_err(|error| InferError::Config(format!("matrix JSON: {error}")))?;
     let ids = flags::env_var("SARAGOSSA_RUST_PAIRWISE_IDS")
-        .ok_or_else(|| InferError::Config("PAIRWISE_IDS requis pour borner le lot".into()))?;
+        .ok_or_else(|| InferError::Config("PAIRWISE_IDS required to bound the batch".into()))?;
     let mut selected = Vec::new();
     for id in ids.split(',') {
         let row = matrix
             .rows
             .iter()
             .find(|r| r.id == id)
-            .ok_or_else(|| InferError::Config(format!("cas inconnu {id}")))?;
+            .ok_or_else(|| InferError::Config(format!("unknown case {id}")))?;
         if selected.iter().any(|r: &&Row| r.id == id) {
-            return Err(InferError::Config("cas dupliqué".into()));
+            return Err(InferError::Config("duplicate case".into()));
         }
         row.case.validate()?;
         selected.push(row);
     }
     let action = flags::env_var("SARAGOSSA_RUST_PAIRWISE_ACTION").unwrap_or_else(|| "smoke".into());
     if !matches!(action.as_str(), "smoke" | "bench" | "metrics" | "edges") {
-        return Err(InferError::Config("action pairwise inconnue".into()));
+        return Err(InferError::Config("unknown pairwise action".into()));
     }
     let pairs: usize = flags::env_var("SARAGOSSA_RUST_PAIRWISE_PAIRS")
         .unwrap_or_else(|| "6".into())
         .parse()
-        .map_err(|_| InferError::Config("PAIRWISE_PAIRS invalide".into()))?;
+        .map_err(|_| InferError::Config("PAIRWISE_PAIRS invalid".into()))?;
     if !(1..=6).contains(&pairs) || selected.len() > 4 {
         return Err(InferError::Config(
-            "lot limité à4cas et6paires ; borner aussi la durée à60s".into(),
+            "batch limited to 4 cases and 6 pairs; also bound the duration to 60s".into(),
         ));
     }
     let control_mode =
         flags::env_var("SARAGOSSA_RUST_PAIRWISE_CONTROL").unwrap_or_else(|| "d1".into());
     let control = benchmark_control(&control_mode, &selected, &matrix.rows)?;
-    // Les longs prefills imposent parfois un lot d'une paire ; inverser le lot suivant.
+    // Long prefills sometimes force a one-pair batch; reverse the next batch.
     let reverse_order = flags::env_flag("SARAGOSSA_RUST_PAIRWISE_REVERSE_ORDER", false);
     if control.mode == Mode::Ar && action != "bench" {
         return Err(InferError::Config(
-            "contrôle AR réservé au benchmark secondaire AR".into(),
+            "AR control reserved for the secondary AR benchmark".into(),
         ));
     }
     if (control.mode == Mode::Dflash || selected.iter().any(|r| r.case.mode == Mode::Dflash))
         && (action != "bench" || draft.is_none())
     {
         return Err(InferError::Config(
-            "mode dflash : action bench et SARAGOSSA_RUST_DFLASH_DRAFT_DIR requis".into(),
+            "dflash mode: bench action and SARAGOSSA_RUST_DFLASH_DRAFT_DIR required".into(),
         ));
     }
     let device = metal::Device::system_default()
-        .ok_or_else(|| InferError::Metal("aucun device pour le harnais".into()))?;
+        .ok_or_else(|| InferError::Metal("no device for the harness".into()))?;
     let counter_sets: Vec<String> = device
         .counter_sets()
         .iter()
@@ -294,7 +293,7 @@ pub(super) fn run(
     )?;
     if oracle.output.tokens.len() != budget {
         return Err(InferError::Config(
-            "oracle AR arrêté avant le budget de mesure".into(),
+            "AR oracle stopped before the measurement budget".into(),
         ));
     }
     report(&oracle, "AR", "oracle", 0, "reference");
@@ -323,7 +322,7 @@ pub(super) fn run(
                     };
                     if let Some(previous) = stats {
                         if *previous != run.output.stats {
-                            return Err(InferError::Config(format!("stats instables {}", row.id)));
+                            return Err(InferError::Config(format!("unstable stats {}", row.id)));
                         }
                     }
                     *stats = Some(run.output.stats.clone());
@@ -353,7 +352,7 @@ pub(super) fn run(
                     .tokens
                     .iter()
                     .position(|t| *t == eos)
-                    .ok_or_else(|| InferError::Config("EOS oracle absent".into()))?;
+                    .ok_or_else(|| InferError::Config("EOS missing from oracle".into()))?;
                 let run = one(
                     decoder, prompt, &stopped, row.case, 9, false, None, &device, draft,
                 )?;
@@ -376,7 +375,7 @@ pub(super) fn run(
                     || !oracle.output.tokens.starts_with(&run.output.tokens)
                 {
                     return Err(InferError::Config(format!(
-                        "callback après annulation ou tokens divergents {}",
+                        "callback after cancellation or diverging tokens {}",
                         row.id
                     )));
                 }
@@ -389,7 +388,7 @@ pub(super) fn run(
             exact(&run, &oracle.output.tokens, &row.id)?;
             if run.seen != run.output.tokens {
                 return Err(InferError::Config(
-                    "stream différent des tokens retournés".into(),
+                    "stream differs from the returned tokens".into(),
                 ));
             }
             report(&run, &row.id, &action, 0, "candidate");
@@ -409,7 +408,7 @@ pub(super) fn run(
     }
     if !inactive.is_empty() {
         return Err(InferError::Config(format!(
-            "pairwise chemins non activés : {inactive:?}"
+            "pairwise paths not activated: {inactive:?}"
         )));
     }
     eprintln!(
@@ -513,7 +512,7 @@ mod tests {
         assert!(benchmark_control("ar", &[&mtp], &matrix).is_err());
         assert!(benchmark_control("ar", &[], &matrix).is_err());
         assert!(benchmark_control("fresh", &[&mtp], &matrix).is_err());
-        // V5 : un contrôle ligne de matrice reprend exactement la configuration nommée.
+        // V5: a matrix-row control reuses exactly the named configuration.
         assert_eq!(
             benchmark_control("row:AR", &[&mtp], &matrix)
                 .expect("invariant: row control")
@@ -549,8 +548,8 @@ mod tests {
         }
         .validate()
         .is_ok());
-        assert!(serde_json::from_str::<Row>(r#"{"id":"PW00","mode":"inconnu"}"#).is_err());
-        // Phase 7 : le drafter DFlash est un mode sans variante MTP, comme le contrôle AR.
+        assert!(serde_json::from_str::<Row>(r#"{"id":"PW00","mode":"unknown"}"#).is_err());
+        // Phase 7: the DFlash drafter is a mode with no MTP variant, like the AR control.
         let dflash: Row = serde_json::from_str(r#"{"id":"PW23","mode":"dflash","hidden":false,"embedding":false,"overlap":false,"p1":true,"p2":false,"p3":false}"#)
             .expect("invariant: fixture JSON");
         assert_eq!(dflash.case.mode, Mode::Dflash);

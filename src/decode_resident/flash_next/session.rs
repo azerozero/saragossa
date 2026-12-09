@@ -2,7 +2,7 @@
 //!
 //! Par token : embedding (CPU, une ligne u8 déquantifiée, recopiée sur les
 //! `hc` flux), hachage n-gram et lecture parallèle des lignes PLE avant le
-//! commit, puis sur GPU les 48 couches (hc d'attention, DeltaNet ou QSA dense,
+//! commit, puis sur GPU les couches du tronc (hc d'attention, DeltaNet ou QSA dense,
 //! hc du MLP, MoE), le mixer final et le lm_head. Le decode attend chaque
 //! token : les buffers partagés (embedding, octets PLE) ne sont réécrits
 //! qu'après la fin du command buffer précédent.
@@ -16,7 +16,7 @@ use super::attention::{
 use super::encoders::{Brick, Encoders};
 use super::hc::{encode_hc_combine, encode_hc_mix, HcDims, HcScratch};
 use super::kernels::FlashNextKernels;
-use super::ple::{encode_ple, encode_rms_norm_1p, PleScratch, PleState};
+use super::ple::{encode_ple, encode_rms_norm_1p, stage_rows, PleScratch, PleState};
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
@@ -468,6 +468,15 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
     Ok(dense_max_visible(c.indexer_budget, c.indexer_compress))
 }
 
+fn ple_input_bytes(ckpt: &Qwen4ExpCheckpoint) -> u64 {
+    let element = if ckpt.has_affine_ngrams() {
+        std::mem::size_of::<f32>()
+    } else {
+        1
+    };
+    (ckpt.config.ple_dim * element) as u64
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -477,12 +486,12 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
 )]
 impl FlashNextSession {
     /// Ouvre le checkpoint, charge le tronc sur GPU et alloue les états pour
-    /// `capacity` tokens (au plus 2051, régime QSA dense).
+    /// `capacity` tokens (dans la limite de [`MAX_CAPACITY`]).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de lecture, de chargement, de garde mémoire, ou si
-    /// `capacity` dépasse le régime dense.
+    /// `capacity` dépasse la limite de la session.
     pub(crate) fn open(
         ckpt: Qwen4ExpCheckpoint,
         capacity: usize,
@@ -494,13 +503,20 @@ impl FlashNextSession {
                 "Flash-Next résident : capacité {capacity} hors ]0, {MAX_CAPACITY}]"
             )));
         }
+        let ple_bytes = ple_input_bytes(&ckpt);
         let executor = MetalExecutor::new()?;
         let arena = DecodeResidentState::new(executor.device().clone())?;
         let kernels = FlashNextKernels::new(executor.device())?;
         let weights = FlashNextWeights::load(&executor, &ckpt, guard)?;
         let c = &ckpt.config;
         LoadStage {
-            resident: session_state_bytes(c, capacity),
+            resident: session_state_bytes(c, capacity)
+                + (ple_bytes - c.ple_dim as u64)
+                    * (1 + if c.mtp_layers == 1 {
+                        VERIFY_ROWS as u64
+                    } else {
+                        0
+                    }),
             transient: 0,
         }
         .check(guard)?;
@@ -573,7 +589,7 @@ impl FlashNextSession {
             ple_state: PleState {
                 bytes: executor
                     .device()
-                    .new_buffer(c.ple_dim as u64, MTLResourceOptions::StorageModeShared),
+                    .new_buffer(ple_bytes, MTLResourceOptions::StorageModeShared),
                 ring: zeros(&executor, (c.ple_conv_kernel - 1) * c.ngram_size * width),
                 context: NgramContext::new(c.ngram_size, c.eos),
                 step: 0,
@@ -757,7 +773,12 @@ impl FlashNextSession {
         Ok(VerifyBuffers {
             embed: rows(width),
             ple_bytes: (0..VERIFY_ROWS)
-                .map(|_| device.new_buffer(c.ple_dim as u64, MTLResourceOptions::StorageModeShared))
+                .map(|_| {
+                    device.new_buffer(
+                        ple_input_bytes(&self.ckpt),
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                })
                 .collect(),
             index: (0..VERIFY_ROWS)
                 .map(|_| device.new_buffer(4, MTLResourceOptions::StorageModeShared))
@@ -887,9 +908,7 @@ impl FlashNextSession {
                 &p.vocab_sizes,
                 &p.offsets,
             );
-            let mut bytes = vec![0_u8; c.ple_dim];
-            self.ckpt.ngram_rows_raw(&ids, &mut bytes)?;
-            crate::metal_backend::write_u8_buffer(&buffers.ple_bytes[r], &bytes)?;
+            stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[r])?;
             contexts.push(context.clone());
         }
         let base = (self.position, self.ple_state.step);
@@ -1720,15 +1739,13 @@ impl FlashNextSession {
             &p.vocab_sizes,
             &p.offsets,
         );
-        let mut bytes = vec![0_u8; c.ple_dim];
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_ngram_read) {
             return Err(InferError::Config(
                 "lecture n-gram en échec (injectée)".to_string(),
             ));
         }
-        self.ckpt.ngram_rows_raw(&ids, &mut bytes)?;
-        self.ple_state.stage_bytes(&bytes)?;
+        stage_rows(&self.ckpt, &ids, &self.ple_state.bytes)?;
         let host = host_started.elapsed();
 
         // Métadonnées avancées pendant l'encodage, restaurées si celui-ci échoue :

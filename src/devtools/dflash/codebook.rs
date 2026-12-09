@@ -1,4 +1,4 @@
-//! Codebooks du sélecteur : stockage compact, arithmétique f32 inchangée.
+//! Selector codebooks: compact storage, unchanged f32 arithmetic.
 
 use crate::{InferError, Result, Tensor};
 use std::borrow::Cow;
@@ -40,24 +40,24 @@ impl DFlashCodebook {
         matches!(self.values, CodebookValues::Bf16(_))
     }
 
-    /// Restitue uniquement la ligne consultée, sans arrondi supplémentaire.
+    /// Returns only the requested row, with no extra rounding.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le codebook n'est pas une matrice ou si le token
-    /// sort du vocabulaire.
+    /// Returns an error if the codebook is not a matrix or if the token
+    /// falls outside the vocabulary.
     pub fn row_slice(&self, token: usize) -> Result<Cow<'_, [f32]>> {
         match &self.values {
             CodebookValues::F32(tensor) => tensor.row_slice(token).map(Cow::Borrowed),
             CodebookValues::Bf16(values) => {
                 let [rows, cols] = self.shape.as_slice() else {
                     return Err(InferError::Dimension(
-                        "codebook DFlash attendu rang 2".to_string(),
+                        "DFlash codebook expected rank 2".to_string(),
                     ));
                 };
                 if token >= *rows {
                     return Err(InferError::Dimension(format!(
-                        "codebook DFlash token {token} hors vocabulaire {rows}"
+                        "DFlash codebook token {token} outside vocabulary {rows}"
                     )));
                 }
                 Ok(Cow::Owned(

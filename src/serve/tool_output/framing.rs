@@ -1,4 +1,4 @@
-//! Curseurs persistants : aucun préfixe déjà lu n'est rescanné entre deltas.
+//! Persistent cursors: no prefix already read is rescanned between deltas.
 use super::ToolFamily;
 
 #[derive(Default)]
@@ -62,9 +62,9 @@ impl FrameScan {
     }
 }
 
-/// Contexte littéral Markdown conservé même si les délimiteurs sont fractionnés.
-/// Les préfixes espaces/tabulations/listes/citations n'empêchent jamais l'ouverture.
-/// Toute indentation et toute clôture ambiguë restent littérales.
+/// Markdown literal context kept even if the delimiters are split.
+/// Space/tab/list/quote prefixes never prevent the opening.
+/// Any indentation and any ambiguous closing fence stay literal.
 #[derive(Default)]
 pub(super) struct LiteralContext {
     code: Option<(char, usize, bool)>,
@@ -85,7 +85,7 @@ pub(super) struct LiteralContext {
     fence_quote_depth: usize,
 }
 
-// Préfixes conservateurs, sans calcul des colonnes ni des conteneurs CommonMark.
+// Conservative prefixes, without computing columns or CommonMark containers.
 #[derive(Default)]
 enum ListPrefix {
     #[default]
@@ -110,8 +110,8 @@ impl LiteralContext {
                         && self.quote_depth == self.fence_quote_depth
                         && matches!(next, ' ' | '\n') =>
                 {
-                    // Un marqueur de liste ou une autre profondeur de citation
-                    // peut être le contenu du bloc, pas sa clôture.
+                    // A list marker or another quote depth
+                    // may be the content of the block, not its closing fence.
                     if next == '\n' {
                         self.code = None;
                     } else {
@@ -201,9 +201,9 @@ impl LiteralContext {
             }
         }
         if !self.line_content {
-            // Compter les espaces bruts avant tout conteneur, sans retirer
-            // son indentation. Une tabulation du préfixe interdit la clôture,
-            // mais ces contraintes ne doivent jamais empêcher l'ouverture.
+            // Count raw spaces before any container, without removing
+            // its indentation. A tab in the prefix forbids the closing fence,
+            // but these constraints must never prevent the opening.
             match ch {
                 ' ' if !self.container_prefix => {
                     self.raw_indent = self.raw_indent.saturating_add(1);
@@ -214,7 +214,7 @@ impl LiteralContext {
             }
             self.list_prefix = match (&self.list_prefix, ch) {
                 (ListPrefix::None, ' ' | '\t') => {
-                    // Toute indentation est ambiguë : ne jamais promouvoir son contenu.
+                    // Any indentation is ambiguous: never promote its content.
                     self.indented = true;
                     ListPrefix::None
                 }

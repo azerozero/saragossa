@@ -5,7 +5,7 @@ use base64::Engine;
 use std::io::BufReader;
 use std::time::{Duration, Instant};
 
-/// Clé d'exemple RFC 6455, encodée à l'exécution pour ne pas figer de littéral.
+/// RFC 6455 sample key, encoded at run time to avoid pinning a literal.
 pub(crate) fn key() -> String {
     base64::engine::general_purpose::STANDARD.encode(b"the sample nonce")
 }
@@ -88,7 +88,7 @@ fn duplex_is_bit_exact_with_batch_and_ping_pong() {
             &format!("{rate}&format={}", if float { "f32" } else { "s16" }),
         );
         client.write_all(req.as_bytes()).unwrap();
-        // Pipeline une trame avec le handshake : le préfixe HTTP doit être conservé.
+        // Pipeline a frame with the handshake: the HTTP prefix must be preserved.
         masked(&mut client, 9, b"ping");
         let mut reader = BufReader::new(client.try_clone().unwrap());
         let head = headers(&mut reader);
@@ -283,7 +283,7 @@ fn byte_per_read_client_is_evicted_by_frame_deadline() {
     let model = model();
     let mut pcm = pcm_config(&model);
     let start = Instant::now();
-    // Chaque read() arrive avant 100 ms : seule l'échéance de trame peut expulser.
+    // Each read() arrives within 100 ms: only the frame deadline can evict.
     let result = session(&mut Drip(wire), &mut pcm, Duration::from_millis(100));
     assert!(result.is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -322,7 +322,7 @@ fn upgrade(service: &EnhanceService, raw: String) -> String {
     let (mut req, _) = read_head(&mut server, Instant::now() + Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    // Le client ferme proprement pour que la session se termine.
+    // The client closes cleanly so the session ends.
     let worker = std::thread::scope(|scope| {
         let handle = scope.spawn(|| service.handle_ws(&mut server, &mut req));
         let mut reader = BufReader::new(client.try_clone().unwrap());

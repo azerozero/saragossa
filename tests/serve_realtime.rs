@@ -1,8 +1,8 @@
-//! `/v1/realtime` sur poids réels : un tour audio rend la même transcription,
-//! la même réponse et le même PCM (SHA-256) que la chaîne HTTP
-//! transcriptions → chat → speech (une requête par clause), à température 0.
+//! `/v1/realtime` on real weights: an audio turn returns the same transcription,
+//! the same response and the same PCM (SHA-256) as the HTTP chain
+//! transcriptions -> chat -> speech (one request per clause), at temperature 0.
 //!
-//! Ignoré par défaut. Le WAV est mono 16 ou 24 kHz, 16 bits.
+//! Ignored by default. The WAV is mono 16 or 24 kHz, 16-bit.
 //!
 //! ```text
 //! SARAGOSSA_REALTIME_LLM=<llm> SARAGOSSA_WHISPER_DIR=<whisper> \
@@ -66,13 +66,13 @@ fn serve() -> Serve {
     });
     let deadline = Instant::now() + Duration::from_secs(120);
     while http(port, "GET", "/health", "", &[]).is_none() {
-        assert!(Instant::now() < deadline, "serve ne répond pas");
+        assert!(Instant::now() < deadline, "serve is not answering");
         thread::sleep(Duration::from_millis(200));
     }
     Serve(child, port)
 }
 
-/// Requête HTTP/1.1 fermée après réponse : (en-têtes, corps brut).
+/// HTTP/1.1 request closed after the response: (headers, raw body).
 fn http(port: u16, method: &str, path: &str, kind: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
@@ -109,7 +109,7 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Client WebSocket minimal (trames masquées, texte).
+/// Minimal WebSocket client (masked frames, text).
 struct Ws(TcpStream);
 
 impl Ws {
@@ -126,7 +126,7 @@ impl Ws {
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
-            stream.read_exact(&mut byte).expect("réponse handshake");
+            stream.read_exact(&mut byte).expect("handshake response");
             head.push(byte[0]);
         }
         let head = String::from_utf8_lossy(&head);
@@ -152,30 +152,30 @@ impl Ws {
         let mask = [1, 2, 3, 4];
         frame.extend(mask);
         frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        self.0.write_all(&frame).expect("écriture WS");
+        self.0.write_all(&frame).expect("WS write");
     }
 
     fn next(&mut self) -> Value {
         loop {
             let mut head = [0; 2];
-            self.0.read_exact(&mut head).expect("trame");
+            self.0.read_exact(&mut head).expect("frame");
             let len = match head[1] & 127 {
                 126 => {
                     let mut b = [0; 2];
-                    self.0.read_exact(&mut b).expect("longueur");
+                    self.0.read_exact(&mut b).expect("length");
                     u64::from(u16::from_be_bytes(b))
                 }
                 127 => {
                     let mut b = [0; 8];
-                    self.0.read_exact(&mut b).expect("longueur");
+                    self.0.read_exact(&mut b).expect("length");
                     u64::from_be_bytes(b)
                 }
                 n => u64::from(n),
             };
-            // Borne la trame avant d'allouer, comme le serveur (4 MiB).
+            // Bounds the frame before allocating, like the server (4 MiB).
             assert!(len <= 4 << 20, "trame de {len} octets");
             let mut payload = vec![0; len as usize];
-            self.0.read_exact(&mut payload).expect("charge");
+            self.0.read_exact(&mut payload).expect("payload");
             if head[0] & 15 == 1 {
                 let text = std::str::from_utf8(&payload).expect("texte UTF-8");
                 return serde_json::from_str::<Value>(text).expect("JSON");
@@ -197,12 +197,12 @@ fn realtime_turn_matches_http_chain_at_temperature_zero() {
     );
     let pcm: Vec<u8> = reader
         .into_samples::<i16>()
-        .flat_map(|s| s.expect("échantillon").to_le_bytes())
+        .flat_map(|s| s.expect("sample").to_le_bytes())
         .collect();
     let serve = serve();
     let port = serve.1;
 
-    // Temps réel : tour manuel (VAD coupée), comme un client push-to-talk.
+    // Realtime: manual turn (VAD off), like a push-to-talk client.
     let mut ws = Ws::connect(port);
     assert_eq!(ws.next()["type"], "session.created");
     ws.send(
@@ -252,7 +252,7 @@ fn realtime_turn_matches_http_chain_at_temperature_zero() {
         audio.len()
     );
 
-    // Chaîne HTTP sur le même serveur.
+    // HTTP chain on the same server.
     let boundary = "saragossa-realtime";
     let mut form = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"

@@ -1,4 +1,4 @@
-//! Lecture à la demande : seuls le header et un bloc de lignes sont temporaires.
+//! On-demand reading: only the header and one block of rows are temporary.
 
 use super::{expect_shape, DFlashQuant};
 use crate::{
@@ -29,16 +29,16 @@ impl<'a> DraftWeights<'a> {
         };
         let mut file = File::open(path).map_err(io)?;
         let len = usize::try_from(file.metadata().map_err(io)?.len())
-            .map_err(|_| InferError::Shape("fichier DFlash trop grand".to_string()))?;
+            .map_err(|_| InferError::Shape("DFlash file too large".to_string()))?;
         let mut len_bytes = [0; 8];
         file.read_exact(&mut len_bytes).map_err(io)?;
         let data_start = usize::try_from(u64::from_le_bytes(len_bytes))
             .ok()
             .and_then(|header| header.checked_add(8))
             .filter(|&start| start <= len)
-            .ok_or_else(|| InferError::Config("header DFlash invalide".to_string()))?;
-        // Comme LazySidecar MTP : SafeTensors exige la taille du fichier pour
-        // valider les offsets. Les pages zéro des poids ne sont jamais touchées.
+            .ok_or_else(|| InferError::Config("invalid DFlash header".to_string()))?;
+        // Same as the MTP LazySidecar: SafeTensors needs the file size to
+        // validate the offsets. The zero pages of the weights are never touched.
         let mut bytes = vec![0_u8; len];
         bytes[..8].copy_from_slice(&len_bytes);
         file.read_exact(&mut bytes[8..data_start]).map_err(io)?;
@@ -103,19 +103,19 @@ impl<'a> DraftWeights<'a> {
         let info = self.info(key)?;
         let [rows, cols] = info.shape.as_slice() else {
             return Err(InferError::Dimension(format!(
-                "codebook DFlash {key} attendu rang 2"
+                "DFlash codebook {key} expected rank 2"
             )));
         };
         let (start, end) = info.data_offsets;
         let mut values = Vec::with_capacity(rows * cols);
-        // Blocs alignés sur tous les dtypes denses : aucun codebook f32 complet
-        // n'est matérialisé si les valeurs sont exactement représentables.
+        // Blocks aligned on all dense dtypes: no full f32 codebook
+        // is materialized if the values are exactly representable.
         for offset in (start..end).step_by(16 * 1024) {
             let bytes = self.read(self.data_start + offset, (end - offset).min(16 * 1024))?;
             for value in bytes_to_dense_f32(&bytes, info.dtype, key)? {
                 if value.to_bits() & 0xffff != 0 {
-                    // Même un bit perdu (y compris NaN et zéro signé) interdit
-                    // la conversion : les scores du sélecteur doivent rester exacts.
+                    // Even a single lost bit (including NaN and signed zero) rules out
+                    // the conversion: the selector scores must stay exact.
                     drop(values);
                     return self.tensor(key).map(Into::into);
                 }
@@ -180,8 +180,8 @@ impl<'a> DraftWeights<'a> {
         }
     }
 
-    /// Même cœur affine que le chargeur CPU, par blocs de lignes : les codes
-    /// sont calculés AVANT l'arrondi bf16, comme dans l'ancien upload Metal.
+    /// Same affine core as the CPU loader, by row blocks: the codes
+    /// are computed BEFORE the bf16 rounding, as in the old Metal upload.
     #[cfg(any(test, gpu_metal))]
     fn quantize_into(
         &self,
@@ -194,7 +194,7 @@ impl<'a> DraftWeights<'a> {
         let info = self.info(key)?;
         let [rows, cols] = info.shape.as_slice() else {
             return Err(InferError::Dimension(format!(
-                "DFlash {key} attendu rang 2"
+                "DFlash {key} expected rank 2"
             )));
         };
         let (packed_cols, groups) =
@@ -206,7 +206,7 @@ impl<'a> DraftWeights<'a> {
             || biases.len() != scales.len()
         {
             return Err(InferError::Dimension(format!(
-                "DFlash {key} buffers affines invalides"
+                "DFlash {key} invalid affine buffers"
             )));
         }
         let row_bytes = cols * (info.dtype.bitsize() / 8);
@@ -255,8 +255,8 @@ mod tests {
     const COLS: usize = 128;
 
     fn fixture(dtype: Dtype) -> tempfile::NamedTempFile {
-        // Trois blocs dont un incomplet, deux groupes par ligne, groupes constants
-        // et valeurs négatives : détecte les erreurs d'offset et d'arrondi des codes.
+        // Three blocks of which one is incomplete, two groups per row, constant groups
+        // and negative values: catches offset and code rounding errors.
         let bytes: Vec<u8> = (0..ROWS * COLS)
             .flat_map(|i| {
                 let value = if i / 64 % 3 == 0 {
@@ -270,24 +270,24 @@ mod tests {
                     Dtype::F16 => [0x0000_u16, 0x8000, 0x3c00, 0xbc00, 0x0400, 0x3555][i % 6]
                         .to_le_bytes()
                         .to_vec(),
-                    _ => unreachable!("invariant: dtype de fixture"),
+                    _ => unreachable!("invariant: fixture dtype"),
                 }
             })
             .collect();
         let view =
-            TensorView::new(dtype, vec![ROWS, COLS], &bytes).expect("invariant: fixture valide");
-        // Un autre tenseur force un offset non nul pour la projection.
+            TensorView::new(dtype, vec![ROWS, COLS], &bytes).expect("invariant: valid fixture");
+        // Another tensor forces a non-zero offset for the projection.
         let prefix =
-            TensorView::new(Dtype::F32, vec![1], &[0; 4]).expect("invariant: préfixe valide");
+            TensorView::new(Dtype::F32, vec![1], &[0; 4]).expect("invariant: valid prefix");
         let serialized = serialize([("a", prefix), ("fc.weight", view)], None)
-            .expect("invariant: sérialisation");
-        let mut file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
-        std::io::Write::write_all(&mut file, &serialized).expect("invariant: écriture fixture");
+            .expect("invariant: serialization");
+        let mut file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
+        std::io::Write::write_all(&mut file, &serialized).expect("invariant: fixture write");
         file
     }
 
     fn legacy(path: &Path, bits: usize) -> Result<AffineQuantizedTensor> {
-        // Oracle de l'ancien chargeur : lecture complète puis conversion f32.
+        // Oracle of the old loader: full read, then f32 conversion.
         let tensor = crate::safetensor::load_float_tensor(path, "fc.weight")?;
         AffineQuantizedTensor::quantize(&tensor, 64, bits)
     }
@@ -351,7 +351,7 @@ mod tests {
             (Dtype::F32, false),
             (Dtype::F32, true),
         ] {
-            // Tous les motifs bf16, y compris ±0, subnormaux, infinis et NaN.
+            // All bf16 patterns, including ±0, subnormals, infinities and NaN.
             let bytes: Vec<u8> = (0..=u16::MAX)
                 .flat_map(|bits| {
                     if dtype == Dtype::BF16 {
@@ -363,10 +363,10 @@ mod tests {
                 })
                 .collect();
             let view =
-                TensorView::new(dtype, vec![256, 256], &bytes).expect("invariant: codebook valide");
-            let serialized = serialize([("book", view)], None).expect("invariant: sérialisation");
-            let mut file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
-            std::io::Write::write_all(&mut file, &serialized).expect("invariant: écriture fixture");
+                TensorView::new(dtype, vec![256, 256], &bytes).expect("invariant: valid codebook");
+            let serialized = serialize([("book", view)], None).expect("invariant: serialization");
+            let mut file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
+            std::io::Write::write_all(&mut file, &serialized).expect("invariant: fixture write");
             let source = DraftWeights::open(file.path(), ForwardRuntime::cpu())?;
             let legacy = crate::safetensor::load_float_tensor(file.path(), "book")?;
             for compact in [false, true] {
@@ -450,7 +450,7 @@ mod tests {
             .is_err());
         file.as_file()
             .set_len(12)
-            .expect("invariant: troncature fixture");
+            .expect("invariant: fixture truncation");
         assert!(DraftWeights::open(file.path(), ForwardRuntime::cpu()).is_err());
         assert!(source.tensor("fc.weight").is_err());
         Ok(())
@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     #[cfg(gpu_metal)]
-    #[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+    #[ignore = "requires a Metal device; synthetic weights only"]
     fn streamed_metal_weights_match_legacy_upload() -> Result<()> {
         let metal = crate::MetalExecutor::new()?;
         let file = fixture(Dtype::BF16);

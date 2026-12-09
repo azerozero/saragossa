@@ -1,4 +1,4 @@
-//! Warmup du décodeur lors du chargement d'un modèle servi.
+//! Decoder warmup when a served model is loaded.
 
 use std::time::{Duration, Instant};
 
@@ -25,11 +25,11 @@ struct WarmupReport {
     prompt_tokens: usize,
 }
 
-/// Réchauffe un décodeur Metal avec un prompt court.
+/// Warms up a Metal decoder with a short prompt.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si l'encodage ou un prefill de warmup échoue.
+/// Returns an error if encoding or a warmup prefill fails.
 pub(super) fn decoder(
     decoder: &mut CausalDecoder,
     assets: &ModelAssets,
@@ -45,17 +45,15 @@ pub(super) fn decoder(
         .into_iter()
         .map(|id| {
             usize::try_from(id).map_err(|_| {
-                ServeError::args(format!(
-                    "token warmup hors plage pour cette plateforme: {id}"
-                ))
+                ServeError::args(format!("warmup token out of range for this platform: {id}"))
             })
         })
         .collect::<ServeResult<Vec<_>>>()?;
 
     #[cfg(gpu_metal)]
     let warmup_prompt = &prompt[..prompt.len().min(config.prompt_tokens)];
-    // Construit et libère les poids couche par couche avant le premier prefill,
-    // qui matérialiserait sinon tous les buffers Metal avec la copie CPU intacte.
+    // Builds and frees the weights layer by layer before the first prefill,
+    // which would otherwise materialize all the Metal buffers with the CPU copy intact.
     #[cfg(gpu_metal)]
     let _ = decoder.warmup_and_release_cpu_weights(warmup_prompt)?;
     let report = run(config, &prompt, |tokens| {
@@ -71,11 +69,11 @@ pub(super) fn decoder(
     Ok(())
 }
 
-/// Réchauffe la voie MTP Metal avec quatre tokens.
+/// Warms up the Metal MTP lane with four tokens.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si l'encodage ou la génération MTP échoue.
+/// Returns an error if encoding or MTP generation fails.
 pub(super) fn mtp_decoder(
     decoder: &CausalDecoder,
     assets: &ModelAssets,
@@ -92,13 +90,13 @@ pub(super) fn mtp_decoder(
         .map(|id| {
             usize::try_from(id).map_err(|_| {
                 ServeError::args(format!(
-                    "token warmup MTP hors plage pour cette plateforme: {id}"
+                    "MTP warmup token out of range for this platform: {id}"
                 ))
             })
         })
         .collect::<ServeResult<Vec<_>>>()?;
     if prompt.is_empty() {
-        return Err(ServeError::args("prompt token vide pour le warmup MTP"));
+        return Err(ServeError::args("empty token prompt for the MTP warmup"));
     }
     let options = saragossa::GenerationOptions {
         stop_token_ids: assets.stop_token_ids(),
@@ -164,7 +162,7 @@ fn run(
     mut prefill: impl FnMut(&[usize]) -> ServeResult<()>,
 ) -> ServeResult<WarmupReport> {
     if prompt.is_empty() {
-        return Err(ServeError::args("prompt token vide pour le warmup serve"));
+        return Err(ServeError::args("empty token prompt for the serve warmup"));
     }
     let started = Instant::now();
     let prompt = &prompt[..prompt.len().min(config.prompt_tokens)];
@@ -187,13 +185,13 @@ mod tests {
         assert_eq!(
             warmup_config(RuntimeKind::Cpu, None, 2, 32),
             None,
-            "le CPU ne doit jamais exécuter le warmup"
+            "the CPU must never run the warmup"
         );
         for disabled in ["0", "false", "FALSE", "off", "OFF"] {
             assert_eq!(
                 warmup_config(RuntimeKind::Metal, Some(disabled), 2, 32),
                 None,
-                "le kill-switch {disabled} doit désactiver le warmup"
+                "kill-switch {disabled} must disable the warmup"
             );
         }
         assert!(warmup_config(RuntimeKind::Metal, None, 2, 32).is_some());
@@ -212,7 +210,7 @@ mod tests {
             seen.push(tokens.to_vec());
             Ok(())
         })
-        .expect("invariant: préfill factice infaillible");
+        .expect("invariant: dummy prefill cannot fail");
 
         assert_eq!(seen, vec![vec![10, 11], vec![10, 11], vec![10, 11]]);
         assert_eq!(report.passes, 3);

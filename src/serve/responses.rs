@@ -1,5 +1,5 @@
-//! Profil Responses texte/fonctions. L'historique vient du client ou d'une
-//! réponse stockée en mémoire (`store`, `previous_response_id`, voir [`store`]).
+//! Responses profile for text/functions. The history comes from the client or from a
+//! response stored in memory (`store`, `previous_response_id`, voir [`store`]).
 
 use std::io::Write;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ pub(super) fn handle<S: Write>(
 ) -> ServeResult<()> {
     let store = state.responses();
     let mut request = Request::parse(body, state.max_tokens_cap(), Some(store.as_ref()))?;
-    // Magasin désactivé (`--responses-store-mib 0`) : la réponse dit `store: false`.
+    // Store disabled (`--responses-store-mib 0`): the response says `store: false`.
     request.store &= store.enabled();
     let parser = state.response_output_parser(&request.chat)?;
     let mut response = Response::new(&request);
@@ -41,7 +41,7 @@ pub(super) fn handle<S: Write>(
     } else {
         let completion = state.complete(request.chat, None)?;
         response.value["output"] = output(&completion.content, parser, completion.finish_reason);
-        // NOTE: tous les logprobs vont au premier texte, appels d'outils compris.
+        // NOTE: all logprobs go to the first text, tool calls included.
         if let Some(logprobs) = &completion.logprobs {
             if let Some(item) = response.value["output"]
                 .as_array_mut()
@@ -58,9 +58,9 @@ pub(super) fn handle<S: Write>(
     }
 }
 
-/// Routes de lecture du magasin, servies hors thread moteur :
-/// `GET|DELETE /v1/responses/{id}` et `GET /v1/responses/{id}/input_items`.
-/// `None` : chemin ou méthode étrangers au magasin.
+/// Store read routes, served outside the engine thread:
+/// `GET|DELETE /v1/responses/{id}` and `GET /v1/responses/{id}/input_items`.
+/// `None`: path or method unrelated to the store.
 pub(super) fn route_stored<S: Write>(
     stream: &mut S,
     store: &ResponseStore,
@@ -106,8 +106,8 @@ pub(super) fn route_stored<S: Write>(
     })
 }
 
-/// Pagination de `input_items` : `limit` (1 à 100, défaut 20), `order`
-/// (`desc` par défaut, comme OpenAI) et curseur `after`.
+/// Pagination of `input_items`: `limit` (1 to 100, default 20), `order`
+/// (`desc` by default, as in OpenAI) and `after` cursor.
 struct ItemsPage {
     limit: usize,
     ascending: bool,
@@ -131,7 +131,7 @@ impl ItemsPage {
                         .filter(|limit| (1..=100).contains(limit))
                         .ok_or(ServeError::InvalidParameter {
                             param: "limit",
-                            message: "entier de 1 à 100",
+                            message: "integer from 1 to 100",
                         })?;
                 }
                 "order" => {
@@ -141,13 +141,13 @@ impl ItemsPage {
                         _ => {
                             return Err(ServeError::InvalidParameter {
                                 param: "order",
-                                message: "asc ou desc",
+                                message: "asc or desc",
                             })
                         }
                     };
                 }
                 "after" => page.after = Some(value.to_owned()),
-                // `include[]` et autres options d'affichage : sans effet ici.
+                // `include[]` and other display options: no effect here.
                 _ => {}
             }
         }
@@ -174,8 +174,8 @@ impl ItemsPage {
     }
 }
 
-/// Identifiant unique (compteur du processus) et imprévisible : l'id d'une
-/// réponse stockée suffit à la lire ou la supprimer, il ne doit pas se deviner.
+/// Unique (process counter) and unpredictable identifier: the id of a stored
+/// response is enough to read or delete it, so it must not be guessable.
 fn identity(prefix: &str) -> String {
     format!(
         "{prefix}_{}_{:016x}{:016x}",
@@ -185,8 +185,8 @@ fn identity(prefix: &str) -> String {
     )
 }
 
-/// 64 bits imprévisibles sans dépendance : SipHash à clés aléatoires du
-/// processus (`RandomState`), dont chaque instance dérive une clé distincte.
+/// 64 unpredictable bits without a dependency: SipHash with the process's random
+/// keys (`RandomState`), each instance deriving a distinct key.
 fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     std::collections::hash_map::RandomState::new()
@@ -264,8 +264,8 @@ impl Response {
         }
     }
 
-    /// Stocke la réponse terminée ; refusée par le magasin (plus grosse que
-    /// son plafond), elle annonce `store: false`.
+    /// Stores the finished response; rejected by the store (larger than
+    /// its cap), it announces `store: false`.
     fn keep(&mut self, store: &ResponseStore, items: Vec<Value>) {
         if !store.insert(self.value.clone(), items) {
             self.value["store"] = json!(false);
@@ -294,8 +294,8 @@ impl Response {
     }
 }
 
-/// Les appels sont publiés après validation complète par le parseur commun : les
-/// arguments arrivent en un delta JSON, sans exposer de fragment invalide.
+/// Calls are published after full validation by the shared parser: the
+/// arguments arrive in a single JSON delta, without exposing an invalid fragment.
 struct ResponsesSse<'a, S> {
     stream: &'a mut S,
     response: Response,
@@ -305,10 +305,10 @@ struct ResponsesSse<'a, S> {
     sequence: u64,
     items: Vec<Value>,
     text_index: Option<usize>,
-    /// Logprobs reçus dont le texte n'est pas encore émis.
+    /// Logprobs received whose text has not been emitted yet.
     logprobs: Vec<LogprobEntry>,
-    /// Magasin et contexte d'entrée si `store` : la réponse terminée y entre
-    /// avant l'événement final, qui porte alors le `store` effectif.
+    /// Store and input context if `store`: the finished response enters it
+    /// before the final event, which then carries the effective `store`.
     keep: Option<(Arc<ResponseStore>, Vec<Value>)>,
 }
 
@@ -332,8 +332,8 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
         event["type"] = json!(kind);
         event["sequence_number"] = json!(self.sequence);
         self.sequence += 1;
-        let data = serde_json::to_string(&event)
-            .map_err(|e| ServeError::json("événement Responses", e))?;
+        let data =
+            serde_json::to_string(&event).map_err(|e| ServeError::json("Responses event", e))?;
         write!(self.stream, "event: {kind}\ndata: {data}\n\n")
             .map_err(|e| ServeError::io("SSE Responses", e))?;
         self.stream
@@ -406,7 +406,7 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
     fn tool_events(&mut self, events: Vec<FlintEvent>) -> ServeResult<()> {
         for event in events {
             match event {
-                // Le profil ne fournit pas de sortie reasoning ni de reprise de celle-ci.
+                // The profile provides neither reasoning output nor a way to resume it.
                 FlintEvent::Reasoning(_) => {}
                 FlintEvent::Content(delta) => self.text(&delta)?,
                 FlintEvent::ToolCall(call) => {
@@ -506,7 +506,7 @@ impl<S: Write> CompletionSink for ResponsesSse<'_, S> {
         } else if self.items.is_empty() {
             self.text("")?;
         }
-        // Tokens sans texte visible (stop, fin de flux) : rattachés au texte.
+        // Tokens without visible text (stop, end of stream): attached to the text.
         let pending = std::mem::take(&mut self.logprobs);
         if let Some(index) = self.text_index {
             if let Value::Array(all) = &mut self.items[index]["content"][0]["logprobs"] {

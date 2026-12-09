@@ -82,7 +82,7 @@ fn unsupported_tools_fail_and_none_removes_declarations() {
         let error = output_parser_for_config(&config(family), &request)
             .err()
             .expect("unsupported");
-        assert!(error.to_string().contains("outils non pris en charge"));
+        assert!(error.to_string().contains("tools not supported"));
     }
     request.tool_choice = Some(serde_json::json!("none"));
     assert!(output_parser_for_config(&config("gemma3"), &request)

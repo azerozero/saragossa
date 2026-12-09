@@ -1,19 +1,19 @@
-//! Concurrence d'E/S de `saragossa serve`.
+//! I/O concurrency of `saragossa serve`.
 //!
-//! Un thread d'accept confie chaque connexion à un thread de connexion qui lit
-//! la requête et sert les routes statiques (`/health`, `/v1/models`). Le reste
-//! part dans une file bornée vers le thread moteur, seul propriétaire de
-//! [`ServeState`] : l'inférence reste sérielle, seules les E/S sont parallèles,
-//! sauf les lots opt-in (`SARAGOSSA_SERVE_BATCH=1`, voir [`run_engine`]) qui
-//! décodent ensemble plusieurs requêtes chat streamées greedy, et les moteurs
-//! opt-in (`--engines N`) qui prennent chacun le job suivant de la même file.
+//! One accept thread hands each connection to a connection thread that reads
+//! the request and serves the static routes (`/health`, `/v1/models`). The rest
+//! goes through a bounded queue to the engine thread, sole owner of
+//! [`ServeState`]: inference stays serial, only the I/O is parallel,
+//! except for the opt-in batches (`SARAGOSSA_SERVE_BATCH=1`, see [`run_engine`]) that
+//! decode several streamed greedy chat requests together, and the engines
+//! opt-in (`--engines N`) that each take the next job of the same queue.
 //!
-//! Voies audio : avec `--stt-model`/`--diar-model` ou `--tts-model`, STT
-//! (transcriptions, diarisation) et TTS ont chacune leur thread moteur et leur
-//! file ; une synthèse longue ne retarde ni une transcription ni le chat.
-//! Chaque voie reste sérielle pour sa modalité (FIFO), seule à toucher ses
-//! poids : les caches portés par les poids restent sûrs.
-//! `SARAGOSSA_SERVE_AUDIO_LANES=0` rétablit le moteur sériel unique.
+//! Audio lanes: with `--stt-model`/`--diar-model` or `--tts-model`, STT
+//! (transcriptions, diarization) and TTS each get their own engine thread and their own
+//! queue; a long synthesis delays neither a transcription nor chat.
+//! Each lane stays serial for its modality (FIFO) and is the only one to touch its
+//! weights: the caches carried by the weights stay safe.
+//! `SARAGOSSA_SERVE_AUDIO_LANES=0` restores the single serial engine.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -42,12 +42,12 @@ use super::http::{
 use super::shared::{SttOrder, SttTicket};
 use super::state::ServeState;
 
-/// Contexte figé au démarrage, lu par les threads de connexion sans toucher à
-/// l'état moteur.
+/// Context frozen at startup, read by the connection threads without touching
+/// the engine state.
 pub(super) struct Front {
     pub(super) api_key: Option<String>,
     pub(super) model_ids: Vec<String>,
-    /// Magasin `/v1/responses`, commun avec les moteurs.
+    /// `/v1/responses` store, shared with the engines.
     pub(super) responses: Arc<super::responses::store::ResponseStore>,
     #[cfg(feature = "denoise")]
     pub(super) enhance: super::enhance::EnhanceService,
@@ -65,18 +65,18 @@ impl Front {
     }
 }
 
-/// Socket servie : TCP ou Unix.
+/// Served socket: TCP or Unix.
 pub(super) trait ServeStream: Read + Write + Send + 'static {
-    /// Applique les timeouts de lecture et d'écriture.
+    /// Applies the read and write timeouts.
     fn configure(&self, read_timeout: Duration) -> ServeResult<()>;
 
-    /// Second descripteur de la même socket, pour le lecteur d'une session
-    /// longue (`/v1/realtime`).
+    /// Second handle on the same socket, for the reader of a
+    /// long session (`/v1/realtime`).
     fn try_clone_stream(&self) -> io::Result<Self>
     where
         Self: Sized;
 
-    /// Ferme la socket dans les deux sens, ce qui réveille un lecteur bloqué.
+    /// Closes the socket in both directions, which wakes a blocked reader.
     fn shutdown_stream(&self);
 }
 
@@ -109,28 +109,28 @@ impl ServeStream for UnixStream {
     }
 }
 
-/// Travail en attente du thread moteur : une requête HTTP avec sa socket, ou
-/// un job interne d'une session longue (WebSocket realtime), sans socket.
+/// Work waiting for the engine thread: an HTTP request with its socket, or
+/// an internal job of a long session (realtime WebSocket), without a socket.
 enum Job<S> {
     Http(HttpJob<S>),
     Internal(InternalJob),
 }
 
-/// Requête lue, en attente du thread moteur avec la socket de sa réponse. La
-/// réservation d'octets suit le corps jusqu'à la fin du traitement ; la place
-/// d'attente est rendue quand le moteur prend le job.
+/// Request that has been read, waiting for the engine thread with the socket of its reply. The
+/// byte reservation follows the body until processing ends; the waiting slot
+/// is released when the engine takes the job.
 struct HttpJob<S> {
     request: HttpRequest,
     stream: S,
     _bytes: Reservation,
     waiting: Reservation,
-    /// Tour d'un morceau STT streamé, émis à la prise dans une file commune.
+    /// Turn of a streamed STT chunk, issued on pickup into a shared queue.
     turn: Option<SttTicket>,
 }
 
 impl<S> HttpJob<S> {
-    /// Prise par le moteur : rend la place d'attente ; la réservation
-    /// d'octets et le tour STT suivent le traitement.
+    /// Taken by the engine: releases the waiting slot; the byte reservation
+    /// and the next STT turn follow the processing.
     fn into_parts(self) -> (HttpRequest, S, Reservation, Option<SttTicket>) {
         let Self {
             request,
@@ -144,27 +144,27 @@ impl<S> HttpJob<S> {
     }
 }
 
-/// Travail confié au moteur par une session : il reçoit `ServeState` et rend
-/// ses résultats par ses propres canaux.
+/// Work handed to the engine by a session: it receives `ServeState` and returns
+/// its results through its own channels.
 pub(super) type EngineWork = Box<dyn FnOnce(&mut ServeState) + Send>;
 
-/// Job interne : ignoré à la prise si son tour est périmé.
+/// Internal job: skipped on pickup if its turn is stale.
 pub(super) struct InternalJob {
     token: TurnToken,
     work: EngineWork,
     waiting: Reservation,
 }
 
-/// Plafonds de la façade d'E/S.
+/// Caps of the I/O front.
 struct Limits {
     max_connections: usize,
     max_inflight_bytes: usize,
-    /// Jobs en attente du moteur, canal et file locale des lots confondus.
+    /// Jobs waiting for the engine, channel and local batch queue combined.
     queue_depth: usize,
     read_timeout: Duration,
 }
 
-/// Distribue les connexions acceptées vers des threads de connexion plafonnés.
+/// Distributes accepted connections to capped connection threads.
 pub(super) struct Dispatcher<S> {
     front: Arc<Front>,
     jobs: SyncSender<Job<S>>,
@@ -176,7 +176,7 @@ pub(super) struct Dispatcher<S> {
 }
 
 impl<S: ServeStream> Dispatcher<S> {
-    /// Accepte jusqu'à l'erreur du listener, fatale comme avant.
+    /// Accepts until the listener fails, fatal as before.
     pub(super) fn accept_all(
         self,
         incoming: impl Iterator<Item = io::Result<S>>,
@@ -188,7 +188,7 @@ impl<S: ServeStream> Dispatcher<S> {
         Ok(())
     }
 
-    /// Ne bloque jamais l'accept : au-delà du plafond, 503 immédiat.
+    /// Never blocks the accept: beyond the cap, an immediate 503.
     fn dispatch(&self, mut stream: S) {
         if let Err(error) = stream.configure(super::reload::read_timeout(self.limits.read_timeout))
         {
@@ -197,10 +197,10 @@ impl<S: ServeStream> Dispatcher<S> {
         }
         let Some(slot) = Reservation::acquire(&self.connections, 1, self.limits.max_connections)
         else {
-            // NOTE: la requête n'est pas lue, sa route est inconnue : erreur au
-            // format OpenAI. Un client TCP qui a déjà écrit peut recevoir un
-            // RST au lieu du 503, acceptable en surcharge.
-            let _ = send_error(&mut stream, 503, "trop de connexions simultanées");
+            // NOTE: the request is not read, its route is unknown: error in the
+            // OpenAI format. A TCP client that has already written may receive an
+            // RST instead of the 503, acceptable under overload.
+            let _ = send_error(&mut stream, 503, "too many simultaneous connections");
             return;
         };
         let connection = Connection {
@@ -214,22 +214,22 @@ impl<S: ServeStream> Dispatcher<S> {
         let spawned = thread::Builder::new()
             .name("saragossa-serve-conn".to_string())
             .spawn(move || {
-                // NOTE: rendu au drop, y compris si ce thread panique ; la
-                // panique ne coûte que cette connexion.
+                // NOTE: released on drop, including if this thread panics; the
+                // panic costs only this connection.
                 let _slot = slot;
                 if let Err(error) = connection.handle(stream) {
                     eprintln!("saragossa serve request error: {error}");
                 }
             });
-        // NOTE: un échec de spawn rend la fermeture, donc le slot et la socket.
+        // NOTE: a spawn failure drops the closure, hence the slot and the socket.
         if let Err(error) = spawned {
-            eprintln!("saragossa serve request error: thread de connexion: {error}");
+            eprintln!("saragossa serve request error: connection thread: {error}");
         }
     }
 }
 
-/// Sert les connexions : accept dans un thread dédié, inférence sur le thread
-/// appelant, qui doit être celui qui a construit `state`.
+/// Serves connections: accept in a dedicated thread, inference on the calling
+/// thread, which must be the one that built `state`.
 pub(super) fn serve<S, A>(
     state: &mut ServeState,
     front: Front,
@@ -273,18 +273,18 @@ where
     )?;
     #[cfg(feature = "denoise")]
     let _reaper = spawn_enhance_reaper(Arc::downgrade(&dispatcher.front))?;
-    // NOTE: thread détaché plutôt que scope : une panique moteur doit tuer le
-    // process comme avant, pas attendre un accept qui ne finit jamais.
+    // NOTE: detached thread rather than scope: an engine panic must kill the
+    // process as before, not wait for an accept that never ends.
     let acceptor = thread::Builder::new()
         .name("saragossa-serve-accept".to_string())
         .spawn(move || accept(dispatcher))
-        .map_err(|e| ServeError::io("thread d'accept", e))?;
-    // La boucle s'arrête quand l'accept et toutes les connexions ont lâché
-    // leur émetteur.
+        .map_err(|e| ServeError::io("accept thread", e))?;
+    // The loop stops when the accept and all connections have dropped
+    // their sender.
     let engines = state.engines();
-    // ponytail: lots coupés à plusieurs moteurs (`drain_queue` d'un moteur
-    // viderait la file commune dans sa file locale) ; drainer au plus sa part
-    // si lots et moteurs doivent se combiner.
+    // ponytail: batches are cut when there are several engines (an engine's `drain_queue`
+    // would empty the common queue into its local queue); drain at most its share
+    // if batches and engines are to be combined.
     let max_streams = if serve_batch_enabled() && engines == 1 {
         serve_max_streams()
     } else {
@@ -293,9 +293,9 @@ where
     #[cfg(unix)]
     if super::relay::await_predecessor() {
         if let Err(error) = state.preload() {
-            // NOTE: le parent est parti ; refuser de servir couperait le
-            // service, les requêtes rechargent alors à la demande.
-            eprintln!("saragossa serve relais: préchargement différé échoué: {error}");
+            // NOTE: the parent is gone; refusing to serve would cut the
+            // service, requests then reload on demand.
+            eprintln!("saragossa serve relay: deferred preload failed: {error}");
         }
     }
     if engines == 1 {
@@ -311,23 +311,23 @@ where
                 )
             })
             .collect::<ServeResult<Vec<_>>>()?;
-        eprintln!("saragossa serve engines={engines} (poids partagés)");
+        eprintln!("saragossa serve engines={engines} (shared weights)");
         run_engine(&*queue, state, max_streams);
-        // File fermée : les autres moteurs finissent leur job en cours.
+        // Queue closed: the other engines finish their current job.
         for worker in workers {
             let _ = worker.join();
         }
     }
-    // Les voies audio finissent leur file, fermée avec celle du moteur.
+    // The audio lanes finish their queue, closed along with the engine's.
     for worker in lane_workers {
         let _ = worker.join();
     }
     acceptor
         .join()
-        .map_err(|_| ServeError::io("thread d'accept", io::Error::other("panique")))?
+        .map_err(|_| ServeError::io("accept thread", io::Error::other("panique")))?
 }
 
-/// Voie d'un job : moteur principal (LLM, embeddings…) ou voie audio dédiée.
+/// Lane of a job: main engine (LLM, embeddings...) or dedicated audio lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lane {
     Main,
@@ -336,7 +336,7 @@ pub(super) enum Lane {
 }
 
 impl Route {
-    /// Voie de la route.
+    /// Lane of the route.
     fn lane(self) -> Lane {
         match self {
             Self::Transcriptions
@@ -349,7 +349,7 @@ impl Route {
     }
 }
 
-/// Files des voies audio ; `None` : la modalité part au moteur principal.
+/// Audio lane queues; `None`: the modality goes to the main engine.
 struct Lanes<S> {
     stt: Option<SyncSender<Job<S>>>,
     tts: Option<SyncSender<Job<S>>>,
@@ -373,7 +373,7 @@ impl<S> Lanes<S> {
         }
     }
 
-    /// File de `request` : sa voie audio si elle existe, sinon `main`.
+    /// Queue of `request`: its audio lane if it exists, otherwise `main`.
     fn pick<'a>(
         &'a self,
         request: &HttpRequest,
@@ -382,7 +382,7 @@ impl<S> Lanes<S> {
         self.pick_lane(request.endpoint().lane(), main)
     }
 
-    /// File de `lane` si elle existe (kill-switch : aucune), sinon `main`.
+    /// Queue of `lane` if it exists (kill-switch: none), otherwise `main`.
     fn pick_lane<'a>(&'a self, lane: Lane, main: &'a SyncSender<Job<S>>) -> &'a SyncSender<Job<S>> {
         let lane = match lane {
             Lane::Stt => self.stt.as_ref(),
@@ -393,8 +393,8 @@ impl<S> Lanes<S> {
     }
 }
 
-/// Lance une voie STT et une voie TTS pour les modalités configurées, chacune
-/// avec sa file bornée et son `ServeState` (scratch Metal distinct).
+/// Starts an STT lane and a TTS lane for the configured modalities, each
+/// with its bounded queue and its `ServeState` (distinct Metal scratch).
 fn spawn_lanes<S: ServeStream>(
     state: &ServeState,
     queue_depth: usize,
@@ -406,7 +406,7 @@ fn spawn_lanes<S: ServeStream>(
     )
 }
 
-/// `enabled = false` (kill-switch) : aucune voie, tout part au moteur principal.
+/// `enabled = false` (kill-switch): no lane, everything goes to the main engine.
 fn spawn_lanes_with<S: ServeStream>(
     state: &ServeState,
     queue_depth: usize,
@@ -431,14 +431,14 @@ fn spawn_lanes_with<S: ServeStream>(
         )?);
         *slot = Some(tx);
         engine += 1;
-        eprintln!("saragossa serve voie {name} dédiée");
+        eprintln!("saragossa serve dedicated {name} lane");
     }
     Ok((lanes, workers))
 }
 
-/// Lance un moteur secondaire (ou une voie audio) sur son thread : son
-/// `ServeState` y est construit (arènes et pools scratch sont par thread), ses
-/// poids viennent du registre commun.
+/// Starts a secondary engine (or an audio lane) on its thread: its
+/// `ServeState` is built there (arenas and scratch pools are per thread), its
+/// weights come from the common registry.
 fn spawn_engine<S: ServeStream>(
     name: String,
     seed: super::state::EngineSeed,
@@ -447,22 +447,22 @@ fn spawn_engine<S: ServeStream>(
     thread::Builder::new()
         .name(name.clone())
         .spawn(move || {
-            // Une panique hors `guarded` (boucle, construction) abat le process,
-            // comme sur le moteur principal.
+            // A panic outside `guarded` (loop, construction) brings down the process,
+            // like on the main engine.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut state = seed.build();
                 run_engine(&queue, &mut state, 1);
             }));
             if outcome.is_err() {
-                eprintln!("saragossa serve panique de {name} hors requête, arrêt");
+                eprintln!("saragossa serve {name} panic outside a request, stopping");
                 std::process::exit(101);
             }
         })
-        .map_err(|e| ServeError::io("thread moteur", e))
+        .map_err(|e| ServeError::io("engine thread", e))
 }
 
-/// File de jobs vue d'un moteur : le récepteur seul (un moteur) ou partagé
-/// sous verrou (plusieurs moteurs, chacun prend le job suivant).
+/// Job queue as seen by an engine: the receiver alone (one engine) or shared
+/// behind a lock (several engines, each takes the next job).
 trait JobQueue<J> {
     fn recv_timeout(&self, timeout: Duration) -> Result<J, RecvTimeoutError>;
     fn try_recv(&self) -> Option<J>;
@@ -488,12 +488,12 @@ impl<J> JobQueue<J> for Receiver<J> {
     }
 }
 
-/// File commune à plusieurs moteurs : chacun prend le job suivant sous verrou ;
-/// un morceau STT streamé y reçoit son tour dans l'ordre d'arrivée.
+/// Queue shared by several engines: each takes the next job under a lock;
+/// a streamed STT chunk gets its turn there in arrival order.
 ///
-/// ponytail: un seul moteur attend sur le canal, les autres sur le verrou,
-/// leur maintenance (SIGHUP, inactivité) étant retardée d'autant ; un canal
-/// MPMC si cette attente se voit en latence.
+/// ponytail: only one engine waits on the channel, the others on the lock,
+/// their maintenance (SIGHUP, idle) being delayed accordingly; an
+/// MPMC channel if this wait shows up in latency.
 struct SharedJobs<S> {
     rx: Mutex<Receiver<Job<S>>>,
     stt_order: Arc<SttOrder>,
@@ -538,9 +538,9 @@ impl<S> JobQueue<Job<S>> for SharedJobs<S> {
     }
 }
 
-/// Décharge DFN3 après `serve.idle_unload_secs` sans flux enhance. Il est
-/// servi hors du thread moteur (h2, webtransport) : `next_job` ne le voit pas.
-/// Le thread s'arrête quand `Front` est libéré.
+/// Unloads DFN3 after `serve.idle_unload_secs` without an enhance stream. It is
+/// served off the engine thread (h2, webtransport): `next_job` does not see it.
+/// The thread stops when `Front` is released.
 #[cfg(feature = "denoise")]
 fn spawn_enhance_reaper(front: std::sync::Weak<Front>) -> ServeResult<thread::JoinHandle<()>> {
     thread::Builder::new()
@@ -555,17 +555,17 @@ fn spawn_enhance_reaper(front: std::sync::Weak<Front>) -> ServeResult<thread::Jo
                 thread::sleep(Duration::from_millis(250));
             }
         })
-        .map_err(|e| ServeError::io("thread d'inactivité enhance", e))
+        .map_err(|e| ServeError::io("enhance idle thread", e))
 }
 
-/// Job en attente du moteur, avec le modèle visé s'il est admissible à un
-/// lot (`None` : chemin solo).
+/// Job waiting for the engine, with its target model if it is eligible for a
+/// batch (`None`: solo path).
 ///
-/// NOTE: seul l'identifiant du modèle est gardé, pas la requête décodée : la
-/// file locale ne retient que le corps brut déjà compté dans le budget
-/// d'octets. Le lot ré-analyse le corps au moment de servir.
+/// NOTE: only the model identifier is kept, not the decoded request: the
+/// local queue holds only the raw body, already counted in the byte
+/// budget. The batch re-parses the body when it serves.
 enum Queued<S> {
-    /// Requête admissible à un lot de `model`.
+    /// Request eligible for a batch of `model`.
     Batch {
         job: HttpJob<S>,
         model: String,
@@ -599,27 +599,27 @@ impl<S> Queued<S> {
     }
 }
 
-/// Boucle du thread moteur. Avec `max_streams > 1` (B2), un job chat éligible
-/// réunit les jobs éligibles du même modèle déjà en file, sans attendre ; les
-/// autres restent dans `pending`, dans leur ordre, pour les tours suivants.
+/// Engine thread loop. With `max_streams > 1` (B2), an eligible chat job
+/// gathers the eligible jobs of the same model already queued, without waiting; the
+/// others stay in `pending`, in their order, for the next turns.
 ///
-/// NOTE: l'admission n'a lieu qu'entre deux générations ; un job arrivé
-/// pendant un lot attend la fin de tout le lot.
+/// NOTE: admission only happens between two generations; a job that arrives
+/// during a batch waits for the end of the whole batch.
 #[allow(
     clippy::result_large_err,
-    reason = "l'Err de take_batch rend le job déplacé à la file locale, rien n'est copié en plus"
+    reason = "the Err of take_batch gives back the job moved to the local queue, nothing extra is copied"
 )]
 fn run_engine<S: ServeStream>(
     queue: &impl JobQueue<Job<S>>,
     state: &mut ServeState,
     max_streams: usize,
 ) {
-    // Plafond `max_tokens` pour la validation d'admission, `None` sans lots.
-    // NOTE: relu à chaque admission : un rechargement SIGHUP du plafond joue
-    // aussi sur l'éligibilité ; un job déjà en file est validé au plafond courant.
+    // `max_tokens` cap for admission validation, `None` without batches.
+    // NOTE: re-read at each admission: a SIGHUP reload of the cap also affects
+    // eligibility; a job already queued is validated against the current cap.
     let batching = |state: &ServeState| (max_streams > 1).then(|| state.max_tokens_cap());
-    // NOTE: les jobs de `pending` gardent leur place d'attente : canal et
-    // file locale restent ensemble sous `SARAGOSSA_SERVE_QUEUE`.
+    // NOTE: the jobs in `pending` keep their waiting slot: channel and
+    // local queue stay together under `SARAGOSSA_SERVE_QUEUE`.
     let pending_cap = serve_queue_depth();
     let mut pending: VecDeque<Queued<S>> = VecDeque::new();
     loop {
@@ -628,8 +628,8 @@ fn run_engine<S: ServeStream>(
             Some(queued) => queued,
             None => match next_job(queue, state) {
                 Some(job) => {
-                    // Un SIGHUP appliqué par un autre moteur pendant l'attente
-                    // vaut avant le routage de ce job.
+                    // A SIGHUP applied by another engine during the wait
+                    // applies before the routing of this job.
                     apply_pending_models(state);
                     Queued::new(job, batching(state), state)
                 }
@@ -664,10 +664,10 @@ fn run_engine<S: ServeStream>(
     }
 }
 
-/// Applique la liste de modèles d'un SIGHUP ; entre deux jobs seulement.
+/// Applies the SIGHUP model list; between two jobs only.
 ///
-/// Le premier moteur libre prend la liste en attente ; les autres appliquent
-/// la liste qu'il a publiée, au plus tard avant de router leur job suivant.
+/// The first free engine takes the pending list; the others apply
+/// the list it published, at the latest before routing their next job.
 fn apply_pending_models(state: &mut ServeState) {
     let mut seen = state.models_generation();
     if let Some(models) = super::reload::sync_models(&mut seen) {
@@ -676,12 +676,12 @@ fn apply_pending_models(state: &mut ServeState) {
     state.set_models_generation(seen);
 }
 
-/// Attend le prochain job en regardant toutes les 250 ms si un SIGHUP a changé
-/// les modèles ; `None` quand tous les émetteurs ont lâché.
+/// Waits for the next job, checking every 250 ms whether a SIGHUP changed
+/// the models; `None` when all senders have dropped.
 ///
-/// Appelé seulement file vide et moteur libre : au bout de
-/// `serve.idle_unload_secs` sans job, les modèles sont déchargés (une fois), et
-/// le job suivant attend leur rechargement sur ce même thread.
+/// Called only with an empty queue and a free engine: after
+/// `serve.idle_unload_secs` without a job, the models are unloaded (once), and
+/// the next job waits for their reload on this same thread.
 fn next_job<T>(queue: &impl JobQueue<T>, state: &mut ServeState) -> Option<T> {
     let idle_since = Instant::now();
     let mut unloaded = false;
@@ -693,7 +693,7 @@ fn next_job<T>(queue: &impl JobQueue<T>, state: &mut ServeState) -> Option<T> {
                 state.serve_evictions();
                 let secs = super::reload::idle_unload_secs();
                 if !unloaded && idle_expired(idle_since, Instant::now(), secs) {
-                    // Un job arrivé depuis le timeout passe avant tout déchargement.
+                    // A job that arrived since the timeout goes before any unloading.
                     if let Some(job) = queue.try_recv() {
                         return Some(job);
                     }
@@ -706,12 +706,12 @@ fn next_job<T>(queue: &impl JobQueue<T>, state: &mut ServeState) -> Option<T> {
     }
 }
 
-/// Le délai d'inactivité `secs` (0 : désactivé) est-il écoulé entre `since` et `now` ?
+/// Has the idle delay `secs` (0: disabled) elapsed between `since` and `now`?
 pub(super) fn idle_expired(since: Instant, now: Instant, secs: u64) -> bool {
     secs > 0 && now.saturating_duration_since(since) >= Duration::from_secs(secs)
 }
 
-/// Déplace sans bloquer les jobs déjà en file vers `pending`, jusqu'à `cap`.
+/// Moves jobs already queued to `pending` without blocking, up to `cap`.
 fn drain_queue<J, T>(
     queue: &impl JobQueue<J>,
     pending: &mut VecDeque<T>,
@@ -726,8 +726,8 @@ fn drain_queue<J, T>(
     }
 }
 
-/// Retire de `pending` au plus `max` éléments que `take` accepte (`Ok`),
-/// dans l'ordre ; les autres (`Err`) y restent dans leur ordre.
+/// Removes from `pending` at most `max` items that `take` accepts (`Ok`),
+/// in order; the others (`Err`) stay there in their order.
 fn take_batch<T, U>(
     pending: &mut VecDeque<T>,
     max: usize,
@@ -749,7 +749,7 @@ fn take_batch<T, U>(
     taken
 }
 
-/// Exécute un lot de jobs éligibles du même modèle.
+/// Runs a batch of eligible jobs of the same model.
 fn run_batch<S: ServeStream>(batch: Vec<HttpJob<S>>, state: &mut ServeState) {
     let mut jobs: Vec<(S, HttpRequest, Reservation)> = batch
         .into_iter()
@@ -758,7 +758,7 @@ fn run_batch<S: ServeStream>(batch: Vec<HttpJob<S>>, state: &mut ServeState) {
             (stream, request, bytes)
         })
         .collect();
-    // Un lot ne réunit qu'un modèle : la classe du premier vaut pour tous.
+    // A batch gathers only one model: the class of the first one applies to all.
     let _class = jobs
         .first()
         .and_then(|(_, request, _)| super::priority::hold(request));
@@ -778,8 +778,8 @@ fn run_batch<S: ServeStream>(batch: Vec<HttpJob<S>>, state: &mut ServeState) {
     }
 }
 
-/// Socket qui note si des octets de réponse sont déjà partis : après une
-/// panique, un 500 ne peut plus s'ajouter à une réponse commencée (SSE comprise).
+/// Socket that records whether response bytes have already gone out: after a
+/// panic, a 500 can no longer be appended to a response already started (SSE included).
 struct Sent<'a, S> {
     inner: &'a mut S,
     started: bool,
@@ -793,8 +793,8 @@ impl<'a, S: Write> Sent<'a, S> {
         }
     }
 
-    /// Répond 500 si rien n'est parti ; sinon laisse la connexion se fermer au
-    /// drop de la socket, le client voyant un flux interrompu.
+    /// Replies 500 if nothing has gone out; otherwise lets the connection close when
+    /// the socket is dropped, the client seeing an interrupted stream.
     fn reply_500(&mut self) {
         if !self.started {
             let _ = send_error(self.inner, 500, PANIC_MESSAGE);
@@ -813,38 +813,38 @@ impl<S: Write> Write for Sent<'_, S> {
     }
 }
 
-const PANIC_MESSAGE: &str = "erreur interne du moteur, modèles rechargés à la prochaine requête";
+const PANIC_MESSAGE: &str = "internal engine error, models reloaded on the next request";
 
-/// Exécute `work` sur le thread moteur en contenant une panique : `false` si
-/// elle a eu lieu. Les poids chargés sont alors abandonnés (rechargement
-/// paresseux) car l'état GPU et décodeur est incertain ; le serveur reste vivant.
+/// Runs `work` on the engine thread, containing a panic: `false` if
+/// it happened. The loaded weights are then dropped (lazy reload)
+/// because the GPU and decoder state is uncertain; the server stays alive.
 fn guarded(state: &mut ServeState, work: impl FnOnce(&mut ServeState)) -> bool {
-    // NOTE: AssertUnwindSafe est sûr ici car l'état possiblement
-    // incohérent est invalidé avant toute réutilisation.
+    // NOTE: AssertUnwindSafe is sound here because the possibly
+    // inconsistent state is invalidated before any reuse.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut *state)));
     if outcome.is_ok() {
         return true;
     }
-    // Plusieurs moteurs : poids, executors et caches partagés restent vivants
-    // chez les autres, verrous possiblement empoisonnés ; on ne les réutilise
-    // pas, le process s'arrête (le superviseur relance).
+    // With several engines, shared weights, executors and caches stay alive
+    // on the others, with locks possibly poisoned; we do not reuse them,
+    // the process stops (the supervisor restarts it).
     if state.engines() > 1 {
-        eprintln!("saragossa serve panique d'un moteur à poids partagés, arrêt");
+        eprintln!("saragossa serve panic of a shared-weights engine, stopping");
         std::process::exit(101);
     }
-    eprintln!("saragossa serve panique du moteur contenue, modèles invalidés");
-    // Un Drop qui paniquerait à son tour ne doit pas tuer le moteur.
+    eprintln!("saragossa serve engine panic contained, models invalidated");
+    // A Drop that itself panics must not kill the engine.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.invalidate_models()));
     false
 }
 
-/// Exécute un job sur le thread moteur.
+/// Runs a job on the engine thread.
 ///
-/// NOTE: un client parti pendant l'attente en file n'est pas détecté avant
-/// l'exécution : une sonde de lecture confond fermeture complète et
-/// demi-fermeture (`shutdown(Write)` après la requête, client toujours à
-/// l'écoute), toutes deux vues comme EOF. En streaming, les premières
-/// écritures SSE échouent vite (EPIPE) et coupent la génération.
+/// NOTE: a client that left while waiting in the queue is not detected before
+/// execution: a read probe confuses a full close and a
+/// half-close (`shutdown(Write)` after the request, client still
+/// listening), both seen as EOF. When streaming, the first
+/// SSE writes fail fast (EPIPE) and cut the generation.
 fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     let job = match job {
         Job::Http(job) => job,
@@ -853,7 +853,7 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     let (request, mut stream, _bytes, turn) = job.into_parts();
     let _busy = state.lane_busy();
     state.set_stt_turn(turn);
-    // Classe tenue jusqu'à la fin du job, panique contenue comprise.
+    // Class held until the end of the job, contained panic included.
     let _class = super::priority::hold(&request);
     let mut sent = Sent::new(&mut stream);
     let ok = guarded(state, |state| {
@@ -861,16 +861,16 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
             eprintln!("saragossa serve request error: {error}");
         }
     });
-    // Le tour STT passe au morceau suivant, servi ou non.
+    // The STT turn moves on to the next chunk, served or not.
     state.set_stt_turn(None);
     if !ok {
         sent.reply_500();
     }
 }
 
-/// Exécute un job interne, sauf si son tour est périmé à la prise. Une
-/// panique est contenue comme pour une requête ; le job rend lui-même son
-/// échec à sa session (garde au drop).
+/// Runs an internal job, unless its turn is stale on pickup. A
+/// panic is contained as for a request; the job itself reports its
+/// failure to its session (guard on drop).
 fn run_internal(job: InternalJob, state: &mut ServeState) {
     let InternalJob {
         token,
@@ -881,12 +881,12 @@ fn run_internal(job: InternalJob, state: &mut ServeState) {
     if token.is_stale() {
         return;
     }
-    // Session temps réel : le fond est bridé pendant le job, panique comprise.
+    // Realtime session: background work is throttled during the job, panic included.
     let _class = super::priority::hold_realtime();
     let _ = guarded(state, work);
 }
 
-/// Contexte d'un thread de connexion.
+/// Context of a connection thread.
 struct Connection<S> {
     front: Arc<Front>,
     jobs: SyncSender<Job<S>>,
@@ -897,8 +897,8 @@ struct Connection<S> {
 }
 
 impl<S: ServeStream> Connection<S> {
-    /// Lit les headers, sert les routes statiques et le refus bearer avant de
-    /// lire le corps, puis met en file sans bloquer.
+    /// Reads the headers, serves the static routes and the bearer refusal before
+    /// reading the body, then queues without blocking.
     fn handle(&self, mut stream: S) -> ServeResult<()> {
         let deadline = Instant::now() + super::reload::read_timeout(self.limits.read_timeout);
         let Some((mut request, content_length)) =
@@ -925,7 +925,7 @@ impl<S: ServeStream> Connection<S> {
             return send_error(
                 &mut stream,
                 501,
-                "modalité débruitage absente : recompiler avec --features denoise",
+                "denoise modality missing: rebuild with --features denoise",
             );
             #[cfg(feature = "denoise")]
             return self
@@ -942,19 +942,14 @@ impl<S: ServeStream> Connection<S> {
                 &mut stream,
                 &request,
                 503,
-                "budget mémoire des requêtes en cours épuisé, réessayer",
+                "in-flight request memory budget exhausted, retry",
             );
         };
         read_or_reject(&mut stream, |s| {
             read_body(s, &mut request, content_length, deadline)
         })?;
         let Some(waiting) = Reservation::acquire(&self.waiting, 1, self.limits.queue_depth) else {
-            return send_route_error(
-                &mut stream,
-                &request,
-                503,
-                "file d'inférence pleine, réessayer",
-            );
+            return send_route_error(&mut stream, &request, 503, "inference queue full, retry");
         };
         let job = HttpJob {
             request,
@@ -966,8 +961,8 @@ impl<S: ServeStream> Connection<S> {
         let lane = self.lanes.pick(&job.request, &self.jobs);
         let (mut job, message) = match lane.try_send(Job::Http(job)) {
             Ok(()) => return Ok(()),
-            Err(TrySendError::Full(job)) => (job, "file d'inférence pleine, réessayer"),
-            Err(TrySendError::Disconnected(job)) => (job, "moteur d'inférence arrêté"),
+            Err(TrySendError::Full(job)) => (job, "inference queue full, retry"),
+            Err(TrySendError::Disconnected(job)) => (job, "inference engine stopped"),
         };
         match &mut job {
             Job::Http(job) => send_route_error(&mut job.stream, &job.request, 503, message),
@@ -975,7 +970,7 @@ impl<S: ServeStream> Connection<S> {
         }
     }
 
-    /// Met en file un job interne, compté dans `SARAGOSSA_SERVE_QUEUE`.
+    /// Queues an internal job, counted in `SARAGOSSA_SERVE_QUEUE`.
     #[cfg_attr(
         not(all(feature = "ws", feature = "stt", feature = "tts")),
         allow(dead_code)
@@ -996,18 +991,18 @@ impl<S: ServeStream> Connection<S> {
     }
 }
 
-/// Part réservée d'un compteur plafonné (connexions, octets), rendue au drop.
+/// Reserved share of a capped counter (connections, bytes), released on drop.
 pub(super) struct Reservation {
     counter: Arc<AtomicUsize>,
     amount: usize,
-    // Horodatage repoussé à la libération, avant de rendre la part.
+    // Timestamp pushed back on release, before returning the share.
     released_at: Option<Arc<std::sync::Mutex<Instant>>>,
 }
 
 impl Reservation {
     pub(super) fn acquire(counter: &Arc<AtomicUsize>, amount: usize, max: usize) -> Option<Self> {
-        // NOTE: boucle compare-exchange plutôt que `fetch_update`, déprécié au
-        // profit de `try_update` absent de la MSRV 1.85.
+        // NOTE: compare-exchange loop rather than `fetch_update`, deprecated in
+        // favor of `try_update`, which is absent from MSRV 1.85.
         let mut count = counter.load(Ordering::Acquire);
         loop {
             let total = count.checked_add(amount).filter(|total| *total <= max)?;
@@ -1026,7 +1021,7 @@ impl Reservation {
 }
 
 impl Reservation {
-    /// Date la libération dans `at` (au plus tard des dates vues).
+    /// Dates the release in `at` (latest of the dates seen).
     #[cfg(feature = "denoise")]
     pub(super) fn stamped(mut self, at: &Arc<std::sync::Mutex<Instant>>) -> Self {
         self.released_at = Some(Arc::clone(at));
@@ -1055,7 +1050,7 @@ mod tests {
     const CHAT: &[u8] = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
     const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\n\r\n";
 
-    /// Route d'un job HTTP (vide pour un job interne).
+    /// Route of an HTTP job (empty for an internal job).
     fn http_route<S>(job: Job<S>) -> String {
         match job {
             Job::Http(job) => job.request.route().to_string(),
@@ -1063,26 +1058,26 @@ mod tests {
         }
     }
 
-    /// Boucle locale synthétique : mêmes scénarios TCP sur chaque plateforme.
+    /// Synthetic local loopback: same TCP scenarios on every platform.
     fn tcp_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("invariant: listener TCP local");
-        let client = TcpStream::connect(listener.local_addr().expect("invariant: adresse locale"))
-            .expect("invariant: connexion TCP locale");
-        let (server, _) = listener.accept().expect("invariant: connexion acceptée");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("invariant: local TCP listener");
+        let client = TcpStream::connect(listener.local_addr().expect("invariant: local address"))
+            .expect("invariant: local TCP connection");
+        let (server, _) = listener.accept().expect("invariant: connection accepted");
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("invariant: timeout client");
+            .expect("invariant: client timeout");
         client
             .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("invariant: timeout client");
+            .expect("invariant: client timeout");
         server
             .configure(Duration::from_secs(5))
-            .expect("invariant: timeout serveur");
+            .expect("invariant: server timeout");
         (client, server)
     }
 
-    /// Dispatcher de test ; la file n'est jamais vidée, comme un moteur
-    /// occupé par une génération longue.
+    /// Test dispatcher; the queue is never drained, like an engine
+    /// busy with a long generation.
     fn dispatcher(
         max_connections: usize,
         queue: usize,
@@ -1117,11 +1112,11 @@ mod tests {
         (dispatcher, rx)
     }
 
-    /// Attend que tous les threads de connexion aient rendu la main.
+    /// Waits until all connection threads have returned.
     fn settle(dispatcher: &Dispatcher<TcpStream>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while dispatcher.connections.load(Ordering::Acquire) > 0 {
-            assert!(Instant::now() < deadline, "threads de connexion bloqués");
+            assert!(Instant::now() < deadline, "connection threads blocked");
             thread::yield_now();
         }
     }
@@ -1129,17 +1124,17 @@ mod tests {
     fn json_body(response: &str) -> serde_json::Value {
         let (_, body) = response
             .split_once("\r\n\r\n")
-            .expect("invariant: body HTTP présent");
-        serde_json::from_str(body).expect("invariant: body JSON")
+            .expect("invariant: HTTP body present");
+        serde_json::from_str(body).expect("invariant: JSON body")
     }
 
-    /// Ouvre une connexion servie par `dispatcher`, envoie `raw` s'il y en a.
+    /// Opens a connection served by `dispatcher`, sends `raw` if there is any.
     fn connect(dispatcher: &Dispatcher<TcpStream>, raw: &[u8]) -> TcpStream {
         let (mut client, server) = tcp_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("invariant: timeout client");
-        client.write_all(raw).expect("invariant: écriture client");
+            .expect("invariant: client timeout");
+        client.write_all(raw).expect("invariant: client write");
         dispatcher.dispatch(server);
         client
     }
@@ -1148,12 +1143,12 @@ mod tests {
         let mut response = String::new();
         client
             .read_to_string(&mut response)
-            .expect("invariant: réponse lisible avant le timeout");
+            .expect("invariant: reply readable before the timeout");
         response
     }
 
-    /// Une voie TTS occupée (file jamais vidée) ne retient ni le chat ni la
-    /// transcription : chaque job part dans la file de sa modalité.
+    /// A busy TTS lane (queue never drained) holds back neither chat nor
+    /// transcription: each job goes into the queue of its modality.
     #[test]
     fn audio_lanes_route_each_modality_to_its_own_queue() {
         let (mut dispatcher, main) = dispatcher(8, 4);
@@ -1183,19 +1178,19 @@ mod tests {
                 Some(route)
             );
         }
-        // Sans voie, la modalité retombe sur le moteur principal.
+        // Without a lane, the modality falls back on the main engine.
         dispatcher.lanes.tts = None;
         let _fallback = connect(&dispatcher, post("/v1/audio/speech").as_bytes());
         assert!(main.recv_timeout(wait).is_ok());
         assert!(tts.try_recv().is_err() && stt.try_recv().is_err());
     }
 
-    /// Un job de voie en cours suspend la purge d'inactivité du moteur
-    /// principal ; la fin du job (ou sa panique) la rend.
+    /// A running lane job suspends the idle purge of the main
+    /// engine; the end of the job (or its panic) restores it.
     #[test]
     fn open_lane_job_blocks_main_idle_purge() {
         let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         let main = ServeState::new(&args);
         assert!(main.lane_busy().is_none() && main.lanes_idle());
         let lane = main.lane_seed(1).build();
@@ -1218,11 +1213,11 @@ mod tests {
                 ]
                 .map(String::from),
             )
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
             let state = ServeState::new(&args);
             assert_eq!(state.audio_lanes_with(false), (false, false));
             let (lanes, workers) = spawn_lanes_with::<TcpStream>(&state, 1, false)
-                .expect("invariant: aucune voie à lancer");
+                .expect("invariant: no lane to start");
             assert!(lanes.stt.is_none() && lanes.tts.is_none() && workers.is_empty());
         }
     }
@@ -1230,7 +1225,7 @@ mod tests {
     #[test]
     fn audio_lanes_follow_configured_modalities() {
         let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         assert_eq!(
             ServeState::new(&args).audio_lanes_with(true),
             (false, false)
@@ -1246,7 +1241,7 @@ mod tests {
                 ]
                 .map(String::from),
             )
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
             assert_eq!(ServeState::new(&args).audio_lanes_with(true), (true, true));
         }
     }
@@ -1259,13 +1254,13 @@ mod tests {
         drop(front);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !reaper.is_finished() {
-            assert!(Instant::now() < deadline, "le thread survit à Front");
+            assert!(Instant::now() < deadline, "the thread survives Front");
             thread::sleep(Duration::from_millis(20));
         }
     }
 
-    // Boucle réelle : un job arrivé après le délai d'inactivité est servi, la
-    // boucle ne reste pas bloquée par le déchargement.
+    // Real loop: a job that arrives after the idle delay is served, the
+    // loop is not left blocked by the unloading.
     #[test]
     fn next_job_serves_a_job_sent_after_the_idle_delay() {
         let _serial = super::super::reload::TEST_LOCK
@@ -1280,29 +1275,29 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<u8>();
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1500));
-            tx.send(7).expect("invariant: récepteur vivant");
+            tx.send(7).expect("invariant: receiver alive");
         });
         assert_eq!(next_job(&rx, &mut state), Some(7));
         super::super::reload::set_idle_unload_secs(0);
-        sender.join().expect("invariant: émetteur");
+        sender.join().expect("invariant: sender");
     }
 
     #[test]
     fn idle_expiry_follows_the_injected_clock() {
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
-        assert!(!idle_expired(t0, at(1000), 0), "0 = désactivé");
+        assert!(!idle_expired(t0, at(1000), 0), "0 = disabled");
         assert!(!idle_expired(t0, at(59), 60));
         assert!(idle_expired(t0, at(60), 60));
-        assert!(!idle_expired(at(10), t0, 5), "horloge à rebours");
+        assert!(!idle_expired(at(10), t0, 5), "clock going backwards");
     }
 
     #[test]
     fn engine_panic_is_contained_and_engine_stays_usable() {
         let args = ServeArgs::parse(["--model", "a=/x/a", "--backend", "cpu"].map(String::from))
-            .expect("invariant: arguments valides");
+            .expect("invariant: valid arguments");
         let mut state = ServeState::new(&args);
-        assert!(!guarded(&mut state, |_| panic!("panique injectée")));
+        assert!(!guarded(&mut state, |_| panic!("injected panic")));
         assert!(guarded(&mut state, |_| {}));
     }
 
@@ -1341,8 +1336,8 @@ mod tests {
         }
     }
 
-    /// Le lot prend les éléments du même modèle dans l'ordre, sous le
-    /// plafond ; les autres restent en file locale dans leur ordre.
+    /// The batch takes the items of the same model in order, under the
+    /// cap; the others stay in the local queue in their order.
     #[test]
     fn take_batch_keeps_set_aside_jobs_in_order() {
         let mut pending: VecDeque<(u32, Option<&str>)> = [
@@ -1378,24 +1373,24 @@ mod tests {
     fn drain_queue_stops_at_cap_without_blocking() {
         let (tx, rx) = sync_channel(8);
         for job in 0..5 {
-            tx.send(job).expect("invariant: file ouverte");
+            tx.send(job).expect("invariant: queue open");
         }
         let mut pending = VecDeque::from([100]);
 
         drain_queue(&rx, &mut pending, 3, |job| job);
 
         assert_eq!(pending, [100, 0, 1]);
-        // File vide mais ouverte : rend la main au lieu d'attendre.
+        // Queue empty but open: yields instead of waiting.
         drain_queue(&rx, &mut pending, 10, |job| job);
         assert_eq!(pending, [100, 0, 1, 2, 3, 4]);
     }
 
-    /// Lots actifs sur un modèle non chargeable : chaque job éligible retombe
-    /// sur le chemin solo et reçoit sa réponse, aucun n'est perdu.
+    /// Batches enabled on a model that cannot be loaded: each eligible job falls
+    /// back to the solo path and gets its reply, none is lost.
     #[test]
     fn batching_engine_answers_every_job_when_model_not_batchable() {
         let args = ServeArgs::parse(["--model".to_string(), "alpha=/nonexistent/a".to_string()])
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let (tx, rx) = sync_channel(4);
         let body = br#"{"model":"alpha","messages":[],"stream":true}"#;
@@ -1416,17 +1411,18 @@ mod tests {
                 &mut cursor,
                 Instant::now() + Duration::from_secs(5),
             )
-            .expect("invariant: requête lisible")
-            .expect("invariant: requête présente");
+            .expect("invariant: request readable")
+            .expect("invariant: request present");
             let counter = Arc::new(AtomicUsize::new(0));
             tx.send(Job::Http(HttpJob {
                 request,
                 stream: server,
-                _bytes: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
-                waiting: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
+                _bytes: Reservation::acquire(&counter, 0, 1).expect("invariant: empty reservation"),
+                waiting: Reservation::acquire(&counter, 0, 1)
+                    .expect("invariant: empty reservation"),
                 turn: None,
             }))
-            .expect("invariant: file ouverte");
+            .expect("invariant: queue open");
             clients.push(client);
         }
         drop(tx);
@@ -1435,19 +1431,19 @@ mod tests {
 
         for client in clients {
             let answer = response(client);
-            assert!(answer.starts_with("HTTP/1.1 "), "réponse absente: {answer}");
+            assert!(answer.starts_with("HTTP/1.1 "), "reply missing: {answer}");
             assert!(!answer.starts_with("HTTP/1.1 200"));
         }
     }
 
-    /// `--engines 3` : les moteurs secondaires et le principal vident la même
-    /// file, chaque job reçoit sa réponse.
+    /// `--engines 3`: the secondary engines and the main one drain the same
+    /// queue, each job gets its reply.
     #[test]
     fn engines_share_the_queue_and_answer_every_job() {
         let args = ServeArgs::parse(
             ["--model", "alpha=/nonexistent/a", "--engines", "3"].map(String::from),
         )
-        .expect("invariant: args valides");
+        .expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         assert_eq!(state.engines(), 3);
         let (tx, rx) = sync_channel(8);
@@ -1469,17 +1465,18 @@ mod tests {
                 &mut cursor,
                 Instant::now() + Duration::from_secs(5),
             )
-            .expect("invariant: requête lisible")
-            .expect("invariant: requête présente");
+            .expect("invariant: request readable")
+            .expect("invariant: request present");
             let counter = Arc::new(AtomicUsize::new(0));
             tx.send(Job::Http(HttpJob {
                 request,
                 stream: server,
-                _bytes: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
-                waiting: Reservation::acquire(&counter, 0, 1).expect("invariant: réservation vide"),
+                _bytes: Reservation::acquire(&counter, 0, 1).expect("invariant: empty reservation"),
+                waiting: Reservation::acquire(&counter, 0, 1)
+                    .expect("invariant: empty reservation"),
                 turn: None,
             }))
-            .expect("invariant: file ouverte");
+            .expect("invariant: queue open");
             clients.push(client);
         }
         drop(tx);
@@ -1490,13 +1487,13 @@ mod tests {
                 state.engine_seed(engine),
                 Arc::clone(&queue),
             )
-            .expect("invariant: thread moteur lancé");
+            .expect("invariant: engine thread started");
         }
         run_engine(&*queue, &mut state, 1);
 
         for client in clients {
             let answer = response(client);
-            assert!(answer.starts_with("HTTP/1.1 "), "réponse absente: {answer}");
+            assert!(answer.starts_with("HTTP/1.1 "), "reply missing: {answer}");
             assert!(!answer.starts_with("HTTP/1.1 200"));
         }
     }
@@ -1512,7 +1509,7 @@ mod tests {
         assert!(health.starts_with("HTTP/1.1 200 OK"));
         assert!(health.contains(r#""status":"ok""#));
         let Ok(Job::Http(job)) = rx.recv_timeout(Duration::from_secs(5)) else {
-            panic!("invariant: chat en file moteur");
+            panic!("invariant: chat in engine queue");
         };
         assert_eq!(job.request.route(), "/v1/chat/completions");
     }
@@ -1533,7 +1530,7 @@ mod tests {
             assert_eq!(body["error"]["type"], "invalid_request_error");
             assert!(body["error"]["message"]
                 .as_str()
-                .is_some_and(|s| s.contains("body trop grand")));
+                .is_some_and(|s| s.contains("body too large")));
             assert_eq!(
                 body.get("type").is_some(),
                 route.starts_with("/v1/messages")
@@ -1569,8 +1566,8 @@ mod tests {
             };
             let raw = format!("GET {path} HTTP/1.1\r\n{auth}\r\n");
             let reply = response(connect(&dispatcher, raw.as_bytes()));
-            // La socket se ferme avant que le thread rende son slot : sans
-            // attente, la requête suivante peut dépasser max_connections.
+            // The socket closes before the thread releases its slot: without
+            // waiting, the next request can exceed max_connections.
             settle(&dispatcher);
             assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
             let body = json_body(&reply);
@@ -1604,13 +1601,13 @@ mod tests {
     fn full_queue_returns_503() {
         let (dispatcher, _rx) = dispatcher(4, 1);
         let first = connect(&dispatcher, CHAT);
-        // La file est pleine une fois le premier job déposé.
+        // The queue is full once the first job is queued.
         settle(&dispatcher);
 
         let second = response(connect(&dispatcher, CHAT));
 
         assert!(second.starts_with("HTTP/1.1 503 Service Unavailable"));
-        assert!(second.contains("file d'inférence pleine"));
+        assert!(second.contains("inference queue full"));
         drop(first);
     }
 
@@ -1629,14 +1626,14 @@ mod tests {
         assert_eq!(value["error"]["type"], "api_error");
         assert!(value["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("file d'inférence pleine")));
+            .is_some_and(|message| message.contains("inference queue full")));
     }
 
     #[test]
     fn bearer_rejected_before_reading_body() {
         let (dispatcher, rx) = dispatcher_with(Some("secret"), 4, usize::MAX, 1);
-        // Corps annoncé mais jamais envoyé : lire avant l'auth attendrait la
-        // deadline (5 s) au lieu de répondre 401.
+        // Body announced but never sent: reading before auth would wait for the
+        // deadline (5 s) instead of answering 401.
         let head = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 16000000\r\n\r\n";
         let started = Instant::now();
 
@@ -1648,7 +1645,7 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(openai.starts_with("HTTP/1.1 401 Unauthorized"));
-        assert!(openai.contains("authentification bearer requise"));
+        assert!(openai.contains("bearer authentication required"));
         assert_eq!(json_body(&anthropic)["type"], "error");
         assert_eq!(
             json_body(&anthropic)["error"]["type"],
@@ -1663,11 +1660,11 @@ mod tests {
         let (dispatcher, rx) = dispatcher_with(Some("secret"), 4, usize::MAX, 1);
         let client = connect(&dispatcher, b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: 2\r\n\r\n{}");
         let Ok(Job::Http(mut job)) = rx.recv_timeout(Duration::from_secs(5)) else {
-            panic!("invariant: requête authentifiée en file");
+            panic!("invariant: authenticated request queued");
         };
         assert_eq!(job.request.route(), "/v1/chat/completions");
-        send_error(&mut job.stream, 503, "moteur synthétique occupé")
-            .expect("invariant: réponse synthétique");
+        send_error(&mut job.stream, 503, "synthetic engine busy")
+            .expect("invariant: synthetic reply");
         drop(job);
         assert!(response(client).starts_with("HTTP/1.1 503"));
     }
@@ -1686,16 +1683,16 @@ mod tests {
             waiting: template.waiting,
             limits: template.limits,
         };
-        let (mut client, server) = UnixStream::pair().expect("invariant: paire Unix locale");
+        let (mut client, server) = UnixStream::pair().expect("invariant: local Unix pair");
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("invariant: timeout client");
-        client.write_all(HEALTH).expect("invariant: requête santé");
+            .expect("invariant: client timeout");
+        client.write_all(HEALTH).expect("invariant: health request");
         dispatcher.dispatch(server);
         let mut answer = String::new();
         client
             .read_to_string(&mut answer)
-            .expect("invariant: réponse Unix");
+            .expect("invariant: Unix reply");
         assert!(answer.starts_with("HTTP/1.1 200 OK"));
     }
 
@@ -1710,18 +1707,18 @@ mod tests {
         assert!(second.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(second.contains("budget"));
         assert_eq!(dispatcher.inflight_bytes.load(Ordering::Acquire), 2);
-        drop(rx.recv().expect("invariant: premier job en file"));
+        drop(rx.recv().expect("invariant: first job queued"));
         assert_eq!(dispatcher.inflight_bytes.load(Ordering::Acquire), 0);
     }
 
-    /// Un job interne passe par la file commune ; périmé à la prise, il est
-    /// ignoré ; la file pleine refuse sans bloquer ; la place d'attente est rendue.
+    /// An internal job goes through the common queue; stale on pickup, it is
+    /// ignored; the full queue refuses without blocking; the waiting slot is released.
     #[test]
     fn internal_jobs_skip_stale_turns_and_respect_the_queue() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let (dispatcher, rx) = dispatcher(4, 2);
-        // Voie TTS seule : un job TTS y va, un job STT retombe sur le moteur.
+        // TTS lane only: a TTS job goes there, an STT job falls back on the engine.
         let (tts, tts_rx) = sync_channel(2);
         let connection = Connection {
             front: Arc::clone(&dispatcher.front),
@@ -1743,33 +1740,33 @@ mod tests {
             })
         };
         assert!(connection.submit(turns.token(), Lane::Tts, work(1000)));
-        drop(tts_rx.try_recv().expect("invariant: job TTS sur sa voie"));
+        drop(tts_rx.try_recv().expect("invariant: TTS job on its lane"));
         assert!(connection.submit(turns.token(), Lane::Stt, work(1)));
         turns.cancel();
         assert!(connection.submit(turns.token(), Lane::Main, work(10)));
         assert!(
             !connection.submit(turns.token(), Lane::Main, work(100)),
-            "file pleine"
+            "queue full"
         );
-        run_job(rx.recv().expect("invariant: job périmé"), &mut state);
-        run_job(rx.recv().expect("invariant: job courant"), &mut state);
+        run_job(rx.recv().expect("invariant: stale job"), &mut state);
+        run_job(rx.recv().expect("invariant: current job"), &mut state);
         assert_eq!(ran.load(Ordering::Acquire), 10);
         assert_eq!(dispatcher.waiting.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn engine_serves_half_closed_client() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let (dispatcher, rx) = dispatcher(4, 2);
         let client = connect(&dispatcher, CHAT);
         settle(&dispatcher);
-        // Demi-fermeture : la requête est envoyée, le client écoute encore.
+        // Half-close: the request is sent, the client is still listening.
         client
             .shutdown(std::net::Shutdown::Write)
-            .expect("invariant: demi-fermeture locale");
+            .expect("invariant: local half-close");
 
-        run_job(rx.recv().expect("invariant: job en file"), &mut state);
+        run_job(rx.recv().expect("invariant: job queued"), &mut state);
 
         assert!(response(client).starts_with("HTTP/1.1 400"));
     }
@@ -1782,16 +1779,16 @@ mod tests {
         let rejected = response(connect(&dispatcher, b""));
 
         assert!(rejected.starts_with("HTTP/1.1 503 Service Unavailable"));
-        assert!(rejected.contains("trop de connexions"));
+        assert!(rejected.contains("too many simultaneous connections"));
     }
 
     #[test]
     fn engine_runs_jobs_on_calling_thread() {
         let args = ServeArgs::parse(["--model".to_string(), "alpha=/nonexistent/a".to_string()])
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let (mut client, server) = tcp_pair();
-        // Le chargement du modèle échoue, mais passe d'abord par la garde.
+        // Model loading fails, but goes through the guard first.
         let body = br#"{"model":"alpha","messages":[]}"#;
         let raw = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
@@ -1799,34 +1796,34 @@ mod tests {
         );
         client
             .write_all(&[raw.as_bytes(), body].concat())
-            .expect("invariant: écriture client");
+            .expect("invariant: client write");
         let front = Front::new(None, state.model_ids());
 
-        // L'accept rend la main après une connexion : la boucle moteur traite
-        // le job sur ce thread (la garde debug de ServeState le vérifie) puis
-        // s'arrête quand plus aucun émetteur ne vit.
+        // The accept returns after one connection: the engine loop handles
+        // the job on this thread (the debug guard of ServeState checks it) then
+        // stops when no sender is alive anymore.
         serve(
             &mut state,
             front,
             Duration::from_secs(5),
             move |dispatcher| dispatcher.accept_all(std::iter::once(Ok(server)), "test"),
         )
-        .expect("invariant: arrêt propre quand l'accept se termine");
+        .expect("invariant: clean stop when the accept ends");
 
         let mut response = String::new();
         client
             .read_to_string(&mut response)
-            .expect("invariant: réponse moteur");
+            .expect("invariant: engine reply");
         assert!(response.starts_with("HTTP/1.1 "));
         assert!(!response.starts_with("HTTP/1.1 200"));
     }
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "thread moteur")]
+    #[should_panic(expected = "engine thread")]
     fn decoder_call_off_engine_thread_is_caught() {
         let args = ServeArgs::parse(["--model".to_string(), "alpha=/nonexistent/a".to_string()])
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         let state = ServeState::new(&args);
 
         let outcome = thread::spawn(move || {

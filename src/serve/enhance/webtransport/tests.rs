@@ -25,8 +25,8 @@ async fn setup() -> Fixture {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(identity.der).unwrap();
     let endpoint = quinn::Endpoint::server(identity.config, addr).unwrap();
-    // NOTE: rustls 0.23.48 déprécie le fournisseur ring (pas d'algorithmes post-quantiques).
-    // On le garde : aws-lc-rs ajouterait une chaîne C/CMake au build ; à migrer si le PQ devient requis.
+    // NOTE: rustls 0.23.48 deprecates the ring provider (no post-quantum algorithms).
+    // We keep it: aws-lc-rs would add a C/CMake toolchain to the build; migrate if PQ becomes required.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -225,10 +225,10 @@ async fn idle_client_releases_slot() {
     let fixture = setup().await;
     let session = fixture.client.connect(fixture.url.clone()).await.unwrap();
     let (mut send, mut recv) = session.open_bi().await.unwrap();
-    // Rend le stream visible côté serveur, puis abandonne le corps annoncé.
+    // Make the stream visible on the server side, then abandon the announced body.
     send.write_all(&4_u32.to_le_bytes()).await.unwrap();
     let result = tokio::time::timeout(
-        // Marge proportionnelle : indépendante de la charge de la machine.
+        // Proportional margin: independent of machine load.
         enhance_idle_timeout() * 4,
         recv.read(&mut [0; 4]),
     )
@@ -285,7 +285,7 @@ async fn certificate_metadata_is_exposed_by_authenticated_http_route() {
         .as_str()
         .unwrap()
         .contains(&endpoint.local_addr().unwrap().port().to_string()));
-    endpoint.close(0_u32.into(), b"fin");
+    endpoint.close(0_u32.into(), b"end");
 }
 #[cfg(feature = "ws")]
 #[test]
@@ -345,10 +345,10 @@ async fn unread_output_applies_backpressure_and_releases_slot() {
                 return;
             }
         }
-        panic!("le flux a consommé plus que les fenêtres sans lecteur");
+        panic!("the stream consumed more than the windows without a reader");
     });
     tokio::time::timeout(
-        // Marge proportionnelle : indépendante de la charge de la machine.
+        // Proportional margin: independent of machine load.
         enhance_idle_timeout() * 4,
         session.closed(),
     )
@@ -367,5 +367,5 @@ async fn unread_output_applies_backpressure_and_releases_slot() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    panic!("réservation retenue après contre-pression");
+    panic!("reservation retained after backpressure");
 }

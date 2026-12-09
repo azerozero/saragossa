@@ -1,5 +1,5 @@
-//! Parcours serve CPU avec le vrai tokenizer Gemma 3 et des poids synthétiques.
-//! Aucun poids de modèle, téléchargement ni executor Metal.
+//! CPU serve path with the real Gemma 3 tokenizer and synthetic weights.
+//! No model weights, download or Metal executor.
 
 use super::json_tests::tiny_loaded_model;
 use super::*;
@@ -27,7 +27,7 @@ fn local_tokenizer() -> Option<PathBuf> {
 #[test]
 fn gemma3_local_json_schema_required_content_and_streaming() {
     let Some(path) = local_tokenizer() else {
-        eprintln!("SKIP: tokenizer Gemma 3 absent ; définir SARAGOSSA_TOKENIZER_GEMMA3");
+        eprintln!("SKIP: Gemma 3 tokenizer missing; set SARAGOSSA_TOKENIZER_GEMMA3");
         return;
     };
     let pieces = [
@@ -85,7 +85,7 @@ fn gemma3_local_json_schema_required_content_and_streaming() {
 #[test]
 fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
     let Some(path) = local_tokenizer() else {
-        eprintln!("SKIP: tokenizer Gemma 3 absent ; définir SARAGOSSA_TOKENIZER_GEMMA3");
+        eprintln!("SKIP: Gemma 3 tokenizer missing; set SARAGOSSA_TOKENIZER_GEMMA3");
         return;
     };
     let tokenizer = RustTokenizer::from_file(&path).expect("invariant: tokenizer local");
@@ -102,14 +102,14 @@ fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
     for (id, logit) in logits.iter().enumerate() {
         let id = id as u32;
         let surface = reference.id_to_token(id).expect("token du vocabulaire");
-        // Oracle indépendant du catalogue : décodage HF et octets fallback
-        // bruts (un octet UTF-8 isolé ne doit pas devenir U+FFFD).
+        // Oracle independent of the catalog: HF decoding and raw fallback
+        // bytes (an isolated UTF-8 byte must not become U+FFFD).
         let bytes = if surface.starts_with("<0x") && surface.len() == 6 {
             vec![u8::from_str_radix(&surface[3..5], 16).expect("octet fallback")]
         } else {
             reference
                 .decode(&[id], true)
-                .expect("décodage HF")
+                .expect("HF decoding")
                 .into_bytes()
         };
         assert_eq!(
@@ -137,7 +137,7 @@ fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
         }
     }
     eprintln!(
-        "Gemma premier pas : {} tokens autorisés (oracle HF + serde_json)",
+        "Gemma first step: {} tokens allowed (oracle HF + serde_json)",
         allowed.len()
     );
     for (id, surface) in &allowed {
@@ -151,17 +151,15 @@ fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
             "{piece:?}"
         );
     }
-    // Certains tokenizers fusionnent l'accolade et le saut de ligne ; Gemma
-    // peut les encoder séparément. Chaque morceau doit rester admissible.
+    // Some tokenizers merge the brace and the newline; Gemma
+    // may encode them separately. Each piece must remain admissible.
     for text in ["{\"", "{\n", " {\"", "{\n  \"greeting\":"] {
         let constraint = JsonTokenConstraint::new(Arc::clone(&catalog), &stops, false);
-        for id in tokenizer.encode(text).expect("encodage préfixe") {
+        for id in tokenizer.encode(text).expect("prefix encoding") {
             let mut logits = vec![0.0; tokenizer.vocab_size()];
-            constraint.mask_logits(&mut logits).expect("masque préfixe");
+            constraint.mask_logits(&mut logits).expect("prefix mask");
             assert!(logits[id as usize].is_finite(), "{text:?}: token {id}");
-            constraint
-                .accept_token(id as usize)
-                .expect("préfixe valide");
+            constraint.accept_token(id as usize).expect("valid prefix");
         }
     }
     constraint
@@ -182,9 +180,9 @@ fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
     assert_eq!(remaining, stops, "seuls EOS et EOT restent admissibles");
 }
 
-/// L'embedding identifie le dernier token ; la tête propose son successeur.
-/// BOS et EOT ont des logits supérieurs : seule la vraie contrainte JSON
-/// permet d'atteindre l'objet complet. Aucun remplacement du sampler/masque.
+/// The embedding identifies the last token; the head proposes its successor.
+/// BOS and EOT have higher logits: only the real JSON constraint
+/// reaches the complete object. No replacement of the sampler/mask.
 fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
     let tokenizer =
         RustTokenizer::from_file(path).expect("invariant: tokenizer Gemma local lisible");
@@ -193,7 +191,7 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
         .map(|piece| {
             tokenizer
                 .token_to_id(piece)
-                .expect("invariant: token Gemma présent") as usize
+                .expect("invariant: Gemma token present") as usize
         })
         .collect();
     assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
@@ -224,11 +222,11 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
     for (piece, logit) in [("<bos>", 20.0), ("<end_of_turn>", 10.0), ("<eos>", 9.0)] {
         let id = tokenizer
             .token_to_id(piece)
-            .expect("invariant: token spécial Gemma") as usize;
+            .expect("invariant: Gemma special token") as usize;
         head[id * hidden..(id + 1) * hidden].fill(logit);
     }
-    // Après le dernier morceau, les espaces dominent même EOT et bouclent
-    // sur eux-mêmes. Le masque doit les interdire dès la fermeture racine.
+    // After the last piece, spaces dominate even EOT and loop
+    // on themselves. The mask must forbid them from the root closure.
     for piece in ["\n\n", "▁"] {
         let id = tokenizer.token_to_id(piece).expect("espace Gemma") as usize;
         assert!(!ids.contains(&id));
@@ -236,8 +234,8 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
         embedding[id * hidden + ids.len()] = 1.0;
         head[id * hidden + ids.len()] = 30.0;
     }
-    // L'objet vide est un concurrent valide au premier pas, mais ne doit
-    // pas gagner face à un préfixe non vide dont le logit est supérieur.
+    // The empty object is a valid contender at the first step, but must
+    // not win against a non-empty prefix whose logit is higher.
     let empty = tokenizer.token_to_id("{}").expect("objet vide Gemma") as usize;
     if !ids.contains(&empty) {
         head[empty * hidden] = 4.0;
@@ -245,17 +243,16 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
     let mut weights = HashMap::new();
     weights.insert(
         "embed_tokens.weight".into(),
-        Tensor::from_vec(vec![vocab, hidden], embedding).expect("invariant: embedding synthétique"),
+        Tensor::from_vec(vec![vocab, hidden], embedding).expect("invariant: synthetic embedding"),
     );
     weights.insert(
         "lm_head.weight".into(),
-        Tensor::from_vec(vec![vocab, hidden], head).expect("invariant: tête synthétique"),
+        Tensor::from_vec(vec![vocab, hidden], head).expect("invariant: synthetic head"),
     );
     for name in ["norm.weight", "layers.0.input_layernorm.weight"] {
         weights.insert(
             name.into(),
-            Tensor::from_vec(vec![hidden], vec![1.0; hidden])
-                .expect("invariant: norme synthétique"),
+            Tensor::from_vec(vec![hidden], vec![1.0; hidden]).expect("invariant: synthetic norm"),
         );
     }
     for projection in ["q_proj", "k_proj", "v_proj", "o_proj"] {
@@ -266,7 +263,7 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
         );
     }
     let decoder = CausalDecoder::from_tensors(weights, CausalDecoderConfig::from(&config))
-        .expect("invariant: décodeur Gemma CPU synthétique");
+        .expect("invariant: synthetic CPU Gemma decoder");
     let mut loaded = tiny_loaded_model();
     loaded.llm_mut().assets.config = config;
     loaded.llm_mut().assets.tokenizer = tokenizer;
@@ -277,7 +274,7 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
 #[test]
 fn gemma3_local_json_object_generation_and_streaming() {
     let Some(path) = local_tokenizer() else {
-        eprintln!("SKIP: tokenizer Gemma 3 absent ; définir SARAGOSSA_TOKENIZER_GEMMA3");
+        eprintln!("SKIP: Gemma 3 tokenizer missing; set SARAGOSSA_TOKENIZER_GEMMA3");
         return;
     };
     for (pieces, expected) in [
@@ -287,9 +284,9 @@ fn gemma3_local_json_object_generation_and_streaming() {
             serde_json::json!({"greeting": "Bonjour"}),
         ),
         (
-            // Le prompt se termine déjà par le token "\n" : son embedding
-            // doit garder l'état initial. L'octet fallback produit le même
-            // préfixe "{\n" sans aliaser un état du script avec le prompt.
+            // The prompt already ends with the token "\n": its embedding
+            // must keep the initial state. The fallback byte produces the same
+            // prefix "{\n" without aliasing a script state with the prompt.
             vec![
                 "{", "<0x0A>", "\"", "greeting", "\":", "▁\"", "Bonjour", "\"}",
             ],
@@ -308,7 +305,7 @@ fn gemma3_local_json_object_generation_and_streaming() {
         ),
     ] {
         let (mut loaded, length) = scripted_gemma(&path, &pieces);
-        // Réutilise le même modèle/catalogue, mais exige un automate neuf par requête.
+        // Reuses the same model/catalog, but requires a fresh automaton per request.
         for streaming in [false, true] {
             let mut budgets = vec![256, length];
             if length > 1 {
@@ -321,7 +318,7 @@ fn gemma3_local_json_object_generation_and_streaming() {
                         "max_tokens": budget, "response_format": {"type":"json_object"},
                         "messages": [{"role":"user", "content":"Return a JSON object with a greeting: \"Bonjour\"."}]
                     }).to_string().as_bytes()
-                ).expect("invariant: requête test valide");
+                ).expect("invariant: valid test request");
                 let mut deltas = String::new();
                 let mut terminal = false;
                 let result = if streaming {
@@ -353,7 +350,7 @@ fn gemma3_local_json_object_generation_and_streaming() {
                     );
                     assert_eq!(terminal, streaming);
                 } else {
-                    let completion = result.expect("invariant: objet fermé avant EOT");
+                    let completion = result.expect("invariant: object closed before EOT");
                     let value: serde_json::Value = serde_json::from_str(&completion.content)
                         .expect("invariant: contenu JSON valide");
                     assert_eq!(value, expected);

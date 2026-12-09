@@ -1,5 +1,5 @@
-//! Session realtime sur une paire de sockets locale, avec un moteur simulé :
-//! ordre des événements, VAD, interruption et file pleine, sans poids.
+//! Realtime session over a local socket pair, with a simulated engine:
+//! event order, VAD, interruption and full queue, without weights.
 
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicUsize;
@@ -7,18 +7,18 @@ use std::sync::mpsc;
 
 use super::*;
 
-/// Moteur simulé : transcription fixe, LLM en deltas, 3 lots audio par clause.
+/// Simulated engine: fixed transcription, LLM in deltas, 3 audio batches per clause.
 struct Fake {
-    /// Délai entre deltas LLM, pour interrompre une génération en cours.
+    /// Delay between LLM deltas, to interrupt a generation in progress.
     delay: Duration,
     deltas: Vec<&'static str>,
-    /// Deltas émis par le dernier `complete`.
+    /// Deltas emitted by the last `complete`.
     emitted: Arc<AtomicUsize>,
-    /// Nombre de messages de chaque requête chat.
+    /// Number of messages of each chat request.
     prompts: Arc<Mutex<Vec<usize>>>,
-    /// Lots audio de la première synthèse seulement (3 ensuite).
+    /// Audio batches of the first synthesis only (3 afterwards).
     first_lots: Option<usize>,
-    /// Synthèses terminées, en succès ou en erreur.
+    /// Finished syntheses, successful or failed.
     calls: Arc<AtomicUsize>,
 }
 
@@ -36,7 +36,7 @@ impl Engine for Fake {
     ) -> ServeResult<()> {
         self.prompts
             .lock()
-            .expect("invariant: verrou test")
+            .expect("invariant: test lock")
             .push(chat.messages.len());
         self.emitted.store(0, Ordering::Release);
         for delta in &self.deltas {
@@ -71,18 +71,18 @@ fn start(deltas: Vec<&'static str>, delay: Duration, accept: bool) -> Harness {
     start_with(None, deltas, delay, accept)
 }
 
-/// Lance une session servie par `fake` sur son thread moteur ; `accept` :
-/// la file accepte-t-elle les jobs ?
+/// Starts a session served by `fake` on its engine thread; `accept`:
+/// does the queue accept jobs?
 fn start_with(
     first_lots: Option<usize>,
     deltas: Vec<&'static str>,
     delay: Duration,
     accept: bool,
 ) -> Harness {
-    let (client, server) = UnixStream::pair().expect("invariant: paire Unix");
+    let (client, server) = UnixStream::pair().expect("invariant: Unix pair");
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("invariant: timeout client");
+        .expect("invariant: client timeout");
     let emitted = Arc::new(AtomicUsize::new(0));
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -98,7 +98,7 @@ fn start_with(
         let (jobs, queue) = mpsc::channel::<(TurnToken, Work)>();
         let engine = thread::spawn(move || {
             for (token, work) in queue {
-                // Comme `dispatch::run_internal`.
+                // Same as `dispatch::run_internal`.
                 if !token.is_stale() {
                     work(&mut fake as &mut dyn Engine);
                 }
@@ -141,40 +141,40 @@ impl Harness {
         frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         self.client
             .write_all(&frame)
-            .expect("invariant: écriture client");
+            .expect("invariant: client write");
     }
 
-    /// Prochain événement texte du serveur.
+    /// Next text event from the server.
     fn next(&mut self) -> Value {
         loop {
             let mut head = [0; 2];
             self.client
                 .read_exact(&mut head)
-                .expect("invariant: trame serveur");
+                .expect("invariant: server frame");
             let len = match head[1] & 127 {
                 126 => {
                     let mut b = [0; 2];
-                    self.client.read_exact(&mut b).expect("longueur");
+                    self.client.read_exact(&mut b).expect("length");
                     u64::from(u16::from_be_bytes(b))
                 }
                 127 => {
                     let mut b = [0; 8];
-                    self.client.read_exact(&mut b).expect("longueur");
+                    self.client.read_exact(&mut b).expect("length");
                     u64::from_be_bytes(b)
                 }
                 n => u64::from(n),
             };
             let mut payload = vec![0; len as usize];
-            self.client.read_exact(&mut payload).expect("charge");
+            self.client.read_exact(&mut payload).expect("payload");
             match head[0] & 15 {
-                1 => return serde_json::from_slice(&payload).expect("invariant: JSON serveur"),
-                8 => panic!("fermeture inattendue"),
+                1 => return serde_json::from_slice(&payload).expect("invariant: server JSON"),
+                8 => panic!("unexpected close"),
                 _ => continue,
             }
         }
     }
 
-    /// Événements jusqu'au premier de type `last` inclus.
+    /// Events up to and including the first one of type `last`.
     fn until(&mut self, last: &str) -> Vec<Value> {
         let mut events = Vec::new();
         loop {
@@ -235,7 +235,7 @@ fn text_turn_streams_clauses_in_order_and_remembers_the_reply() {
             "response.content_part.added"
         ]
     );
-    // Clause k : son transcript, puis ses 3 lots audio, avant la clause k+1.
+    // Clause k: its transcript, then its 3 audio batches, before clause k+1.
     let body: Vec<&str> = kinds[5..kinds.len() - 5].to_vec();
     let clause = [
         "response.output_audio_transcript.delta",
@@ -287,10 +287,10 @@ fn text_turn_streams_clauses_in_order_and_remembers_the_reply() {
         .iter()
         .all(|e| e.get("response_id").is_none_or(|id| *id == response_id)));
 
-    // Le tour suivant voit question et réponse.
+    // The next turn sees the question and the answer.
     h.send(json!({"type": "response.create"}));
     h.until("response.done");
-    assert_eq!(*h.prompts.lock().expect("verrou"), [1, 2]);
+    assert_eq!(*h.prompts.lock().expect("lock"), [1, 2]);
 }
 
 #[test]
@@ -331,8 +331,8 @@ fn server_vad_turn_transcribes_then_answers() {
     assert_eq!(events[0]["item_id"], events[2]["item_id"]);
     assert_eq!(events[3]["transcript"], "Quelle heure est-il ?");
     assert_eq!(events[events.len() - 1]["response"]["status"], "completed");
-    // Instructions système + question transcrite.
-    assert_eq!(*h.prompts.lock().expect("verrou"), [2]);
+    // System instructions + transcribed question.
+    assert_eq!(*h.prompts.lock().expect("lock"), [2]);
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn speech_during_a_response_cancels_it_and_stops_the_decode() {
     assert_eq!(done["id"], id);
     assert_eq!(done["status"], "cancelled");
     assert_eq!(done["status_details"]["reason"], "turn_detected");
-    // Le decode simulé s'arrête au delta suivant l'annulation.
+    // The simulated decode stops at the delta following the cancellation.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut emitted = h.emitted.load(Ordering::Acquire);
     loop {
@@ -371,9 +371,9 @@ fn speech_during_a_response_cancels_it_and_stops_the_decode() {
         assert!(std::time::Instant::now() < deadline);
         emitted = now;
     }
-    assert!(emitted < 200, "decode allé au bout: {emitted}");
+    assert!(emitted < 200, "decode ran to the end: {emitted}");
 
-    // Une annulation client sans réponse en cours ne fait rien ; la session vit.
+    // A client cancel with no response in progress does nothing; the session lives.
     h.send(json!({"type": "response.cancel"}));
     h.send(json!({"type": "input_audio_buffer.clear"}));
     assert_eq!(h.until("input_audio_buffer.cleared").len(), 1);
@@ -402,27 +402,27 @@ fn full_queue_answers_error_and_failed_response_at_once() {
     assert_eq!(events[6]["response"]["status"], "failed");
 }
 
-/// Un client qui ne lit plus sature les lots audio : la réponse est coupée,
-/// mais la fin de job arrive quand même et la session répond au tour suivant.
+/// A client that stops reading saturates the audio batches: the response is
+/// cut, but the job completion still arrives and the session answers the next turn.
 #[test]
 fn saturated_audio_fails_the_response_but_not_the_session() {
     let mut h = start_with(Some(100_000), REPLY.to_vec(), Duration::ZERO, true);
     h.next();
     h.send(json!({"type": "response.create"}));
-    // Le client ne lit pas tant que la première synthèse n'est pas finie.
+    // The client does not read until the first synthesis has finished.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while h.calls.load(Ordering::Acquire) == 0 {
-        assert!(std::time::Instant::now() < deadline, "synthèse bloquée");
+        assert!(std::time::Instant::now() < deadline, "synthesis stuck");
         thread::sleep(Duration::from_millis(10));
     }
     let events = h.until("response.done");
     let error = events
         .iter()
         .find(|e| e["type"] == "error")
-        .expect("invariant: erreur client lent");
+        .expect("invariant: slow client error");
     assert!(error["error"]["message"]
         .as_str()
-        .is_some_and(|m| m.contains("trop lent")));
+        .is_some_and(|m| m.contains("too slow")));
     assert_eq!(events[events.len() - 1]["response"]["status"], "failed");
     h.send(json!({"type": "response.create"}));
     let events = h.until("response.done");
@@ -487,8 +487,8 @@ fn realtime_auth_accepts_header_or_subprotocols_and_picks_realtime() {
             &mut Cursor::new(raw),
             std::time::Instant::now() + Duration::from_secs(5),
         )
-        .expect("invariant: requête lisible")
-        .expect("invariant: requête présente")
+        .expect("invariant: readable request")
+        .expect("invariant: request present")
     };
     let is_authorized = super::super::http::is_authorized;
     assert!(is_authorized(
@@ -504,7 +504,7 @@ fn realtime_auth_accepts_header_or_subprotocols_and_picks_realtime() {
         chosen_protocol(Some("realtime, openai-insecure-api-key.k")),
         Some("realtime")
     );
-    // Une clé n'est jamais renvoyée au client.
+    // A key is never sent back to the client.
     assert_eq!(chosen_protocol(Some("bearer.k")), None);
     assert_eq!(chosen_protocol(Some("openai-insecure-api-key.k")), None);
     assert_eq!(query_model("model=gpt&x=1").as_deref(), Some("gpt"));
@@ -519,8 +519,8 @@ fn outbox() -> (Outbox, Receiver<(bool, Msg)>) {
     (outbox, rx)
 }
 
-/// Un job dont la session est partie s'arrête (`BrokenPipe`) sans compter de
-/// message ; une session en retard le coupe (`WouldBlock`).
+/// A job whose session is gone stops (`BrokenPipe`) without counting a
+/// message; a session that is behind cuts it (`WouldBlock`).
 #[test]
 fn try_stream_stops_on_dead_or_lagging_session() {
     let (tx, rx) = outbox();
@@ -540,8 +540,8 @@ fn try_stream_stops_on_dead_or_lagging_session() {
     assert_eq!(tx.pending.load(Ordering::Acquire), 0);
 }
 
-/// Plusieurs écrivains en attente ne dépassent jamais [`CHANNEL`] messages
-/// comptés : la place est prise atomiquement.
+/// Several waiting writers never exceed [`CHANNEL`] counted messages: the
+/// slot is taken atomically.
 #[test]
 fn send_waiting_never_overfills_the_channel() {
     let (tx, rx) = outbox();
@@ -556,22 +556,22 @@ fn send_waiting_never_overfills_the_channel() {
         .collect();
     let start = std::time::Instant::now();
     while tx.pending.load(Ordering::Acquire) < CHANNEL {
-        assert!(start.elapsed() < Duration::from_secs(10), "aucun écrivain");
+        assert!(start.elapsed() < Duration::from_secs(10), "no writer");
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(tx.pending.load(Ordering::Acquire), CHANNEL);
     for _ in 0..CHANNEL + 7 {
-        let (counted, _) = rx.recv().expect("invariant: écrivains vivants");
+        let (counted, _) = rx.recv().expect("invariant: writers alive");
         assert!(counted);
         assert!(tx.pending.fetch_sub(1, Ordering::AcqRel) <= CHANNEL);
     }
     for writer in writers {
-        assert!(writer.join().expect("invariant: écrivain fini"));
+        assert!(writer.join().expect("invariant: writer finished"));
     }
     assert_eq!(tx.pending.load(Ordering::Acquire), 0);
 }
 
-/// Trame cliente masquée (`fin`, `opcode`, charge).
+/// Masked client frame (`fin`, `opcode`, payload).
 fn client_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mask = [0x12, 0x34, 0x56, 0x78];
     let mut frame = vec![u8::from(fin) << 7 | opcode];
@@ -591,7 +591,7 @@ fn client_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Messages rendus par le lecteur pour les trames `frames`, fermeture comprise.
+/// Messages returned by the reader for the `frames` frames, close included.
 fn read_frames(frames: &[Vec<u8>]) -> Vec<Msg> {
     let (tx, rx) = outbox();
     let config = Mutex::new(SessionConfig::new(None));
@@ -620,7 +620,7 @@ fn read_loop_reassembles_fragmented_text_and_answers_pings() {
     assert!(
         matches!(msgs.as_slice(), [Msg::Pong(p), Msg::Cleared, Msg::Closed(1000)] if p == b"p")
     );
-    // Fin de flux sans fermeture : 1001.
+    // End of stream without a close: 1001.
     assert_eq!(closed_with(&read_frames(&[])), Some(1001));
 }
 
@@ -650,8 +650,8 @@ fn read_loop_closes_1002_on_invalid_close_or_fragmentation() {
     assert_eq!(closed_with(&custom), Some(4000));
 }
 
-/// Un job interne qui panique rend quand même sa fin de job (repli du drop),
-/// non comptée ; un job fini ne la rend qu'une fois.
+/// An internal job that panics still delivers its job completion (drop
+/// fallback), uncounted; a finished job delivers it only once.
 #[test]
 fn reply_falls_back_when_the_internal_job_panics() {
     let (tx, rx) = outbox();
@@ -660,13 +660,13 @@ fn reply_falls_back_when_the_internal_job_panics() {
             tx.clone(),
             Msg::Completed {
                 seq: 7,
-                result: Err("génération interrompue".to_string()),
+                result: Err("generation interrupted".to_string()),
             },
         );
-        panic!("job interne");
+        panic!("internal job");
     }));
     assert!(caught.is_err());
-    let (counted, msg) = rx.try_recv().expect("invariant: repli envoyé");
+    let (counted, msg) = rx.try_recv().expect("invariant: fallback sent");
     assert!(!counted);
     assert!(matches!(
         msg,

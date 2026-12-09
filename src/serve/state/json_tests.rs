@@ -118,34 +118,34 @@ fn missing_qwen_profile_fails_before_prompt_encoding() {
 fn custom_stop_routes_to_mtp_when_active() {
     for streaming in [false, true] {
         let mut loaded = tiny_loaded_model();
-        // Pas de tête chargée : le routage MTP se voit à son erreur.
+        // No head loaded: the MTP routing shows in its error.
         loaded.llm_mut().mtp_active = true;
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "tiny", "messages": [{"role": "user", "content": "JSON"}],
             "temperature": 0, "stop": "{}", "stream": streaming
         }))
-        .expect("invariant: requête test valide");
+        .expect("invariant: valid test request");
         let error = if streaming {
             loaded.complete_streaming(request, 4, None, &MemoryGuard::serve(), &mut |_| Ok(()))
         } else {
             loaded.complete(request, 4, None, &MemoryGuard::serve())
         }
-        .expect_err("invariant: arrêt personnalisé routé vers MTP sans tête");
+        .expect_err("invariant: custom stop routed to MTP without a head");
         assert!(error.to_string().contains("MTP"), "{error}");
     }
 }
 
 #[test]
 fn text_stop_ends_decode_when_token_ids_differ() {
-    // `}` seul se tokenise en `<pad>` : la séquence d'ids ne se termine jamais,
-    // seul le stop texte vu dans `{}` peut arrêter le decode, streamé ou non.
+    // `}` alone tokenizes to `<pad>`: the id sequence never ends,
+    // only the text stop seen in `{}` can stop the decode, streamed or not.
     for streaming in [false, true] {
         let mut loaded = tiny_loaded_model_with_vocab(r#"{"{}":0,"<pad>":1,"<eos>":2}"#, "<pad>");
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "tiny", "messages": [{"role": "user", "content": "JSON"}],
             "temperature": 0, "stop": "}", "stream": streaming
         }))
-        .expect("invariant: requête test valide");
+        .expect("invariant: valid test request");
         let mut deltas = String::new();
         let completion = if streaming {
             loaded.complete_streaming(request, 8, None, &MemoryGuard::serve(), &mut |event| {
@@ -163,17 +163,17 @@ fn text_stop_ends_decode_when_token_ids_differ() {
             assert_eq!(deltas, "{");
         }
         assert_eq!(completion.finish_reason, "stop");
-        let usage = serde_json::to_value(completion.usage).expect("invariant: usage sérialisable");
+        let usage = serde_json::to_value(completion.usage).expect("invariant: serializable usage");
         assert_eq!(usage["completion_tokens"], 1, "streaming={streaming}");
         assert_eq!(
             completion.timings.decode_tokens, 0,
-            "decode poursuivi après le stop (streaming={streaming})"
+            "decode continued after the stop (streaming={streaming})"
         );
     }
 }
 
-/// Un sink dont le tour est annulé rend une erreur au delta suivant : le
-/// decode s'arrête là au lieu d'aller au bout du budget.
+/// A sink whose turn is cancelled returns an error at the next delta: the
+/// decode stops there instead of running to the end of the budget.
 #[test]
 fn cancelled_sink_stops_decode() {
     let run = |cancel: bool| {
@@ -182,7 +182,7 @@ fn cancelled_sink_stops_decode() {
             "model": "tiny", "messages": [{"role": "user", "content": "JSON"}],
             "temperature": 0, "stream": true
         }))
-        .expect("invariant: requête test valide");
+        .expect("invariant: valid test request");
         let turns = super::super::cancel::Turns::default();
         let token = turns.token();
         let mut deltas = 0;
@@ -202,7 +202,7 @@ fn cancelled_sink_stops_decode() {
     let (complete, full) = run(false);
     assert!(
         complete && full > 1,
-        "le decode témoin doit émettre plusieurs deltas: {full}"
+        "the control decode must emit several deltas: {full}"
     );
     assert_eq!(run(true), (false, 1));
 }
@@ -216,11 +216,11 @@ fn json_object_completion_is_parseable_with_tiny_model() {
         "max_tokens": 1,
         "response_format": {"type": "json_object"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
 
     let completion = loaded
         .complete(request, 1, None, &MemoryGuard::serve())
-        .expect("invariant: complétion guidée valide");
+        .expect("invariant: valid guided completion");
 
     serde_json::from_str::<serde_json::Value>(&completion.content)
         .expect("invariant: sortie JSON parseable");
@@ -232,15 +232,15 @@ fn json_object_completion_is_parseable_with_tiny_model() {
 fn json_object_stops_before_whitespace_with_or_without_remaining_budget() {
     for streaming in [false, true] {
         for budget in [1, 256] {
-            // Logits égaux : sans masque terminal, l'espace (id 1) gagne
-            // systématiquement face à EOS (id 2) après l'objet vide (id 0).
+            // Equal logits: without a terminal mask, the space (id 1) always beats
+            // EOS (id 2) after the empty object (id 0).
             let mut loaded = tiny_loaded_model_with_vocab(r#"{"{}":0," ":1,"<eos>":2}"#, "{}");
             let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "model": "tiny", "messages": [{"role": "user", "content": "JSON"}],
                 "temperature": 0, "max_tokens": budget, "stream": streaming,
                 "response_format": {"type": "json_object"}
             }))
-            .expect("requête JSON");
+            .expect("JSON request");
             let mut deltas = String::new();
             let completion = if streaming {
                 loaded.complete_streaming(
@@ -258,7 +258,7 @@ fn json_object_stops_before_whitespace_with_or_without_remaining_budget() {
             } else {
                 loaded.complete(request, budget, None, &MemoryGuard::serve())
             }
-            .expect("objet fermé");
+            .expect("closed object");
             assert_eq!(completion.content, "{}");
             assert_eq!(completion.finish_reason, "stop");
             assert_eq!(
@@ -282,7 +282,7 @@ fn json_object_streaming_too_short_emits_terminal_error() {
         "stream": true,
         "response_format": {"type": "json_object"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
     let mut deltas = String::new();
     let mut terminal = None;
 
@@ -297,7 +297,7 @@ fn json_object_streaming_too_short_emits_terminal_error() {
             }
             Ok(())
         })
-        .expect_err("invariant: JSON racine non fermé refusé");
+        .expect_err("invariant: unclosed root JSON rejected");
 
     assert!(matches!(error, ServeError::IncompleteJson(_)));
     assert_eq!(deltas, "{");
@@ -305,7 +305,7 @@ fn json_object_streaming_too_short_emits_terminal_error() {
         terminal,
         Some((
             "incomplete_json",
-            "structured output JSON incomplet avant la fin du budget max_tokens".to_string()
+            "structured JSON output incomplete before the end of the max_tokens budget".to_string()
         ))
     );
 }
@@ -320,7 +320,7 @@ fn json_object_streaming_closed_object_finishes_without_terminal_error() {
         "stream": true,
         "response_format": {"type": "json_object"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
     let mut saw_terminal_error = false;
 
     let completion = loaded
@@ -330,7 +330,7 @@ fn json_object_streaming_closed_object_finishes_without_terminal_error() {
             }
             Ok(())
         })
-        .expect("invariant: objet JSON fermé accepté");
+        .expect("invariant: closed JSON object accepted");
 
     assert_eq!(completion.content, "{}");
     assert!(!saw_terminal_error);
@@ -346,7 +346,7 @@ fn json_lines_streaming_multiple_objects_finishes_normally() {
         "stream": true,
         "response_format": {"type": "json_lines"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
     let mut deltas = String::new();
     let mut saw_terminal_error = false;
 
@@ -359,7 +359,7 @@ fn json_lines_streaming_multiple_objects_finishes_normally() {
             }
             Ok(())
         })
-        .expect("invariant: NDJSON terminé sur une frontière d'objet");
+        .expect("invariant: NDJSON finished on an object boundary");
 
     assert_eq!(deltas, completion.content);
     assert!(!saw_terminal_error);
@@ -381,11 +381,11 @@ fn json_lines_completion_returns_full_ndjson_content() {
         "max_tokens": 5,
         "response_format": {"type": "json_lines"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
 
     let completion = loaded
         .complete(request, 5, None, &MemoryGuard::serve())
-        .expect("invariant: NDJSON non-stream terminé sur une frontière");
+        .expect("invariant: non-stream NDJSON finished on a boundary");
 
     assert_eq!(completion.content.matches('\n').count(), 2);
     assert_eq!(completion.finish_reason, "length");
@@ -406,7 +406,7 @@ fn json_lines_streaming_too_short_emits_terminal_error() {
         "stream": true,
         "response_format": {"type": "json_lines"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
     let mut deltas = String::new();
     let mut terminal = None;
 
@@ -421,7 +421,7 @@ fn json_lines_streaming_too_short_emits_terminal_error() {
             }
             Ok(())
         })
-        .expect_err("invariant: objet NDJSON non fermé refusé");
+        .expect_err("invariant: unclosed NDJSON object rejected");
 
     assert!(matches!(error, ServeError::IncompleteJson(_)));
     assert_eq!(deltas, "{");
@@ -429,7 +429,7 @@ fn json_lines_streaming_too_short_emits_terminal_error() {
         terminal,
         Some((
             "incomplete_json",
-            "structured output JSON incomplet avant la fin du budget max_tokens".to_string()
+            "structured JSON output incomplete before the end of the max_tokens budget".to_string()
         ))
     );
 }
@@ -442,10 +442,10 @@ fn json_lines_rejects_user_stop_sequences() {
         "stop": "\n",
         "response_format": {"type": "json_lines"}
     }))
-    .expect("invariant: requête test valide");
+    .expect("invariant: valid test request");
 
     let error = stop_texts_for_response_format(&request, ResponseFormatMode::JsonLines)
-        .expect_err("invariant: stop utilisateur refusé en json_lines");
+        .expect_err("invariant: user stop rejected in json_lines");
 
     assert!(error.to_string().contains("json_lines"));
 }
@@ -472,13 +472,13 @@ pub(super) fn tiny_loaded_model_with_vocab(vocab_json: &str, unk_token: &str) ->
           "eos_token_id":2
         }"#,
     )
-    .expect("invariant: config test écrite");
+    .expect("invariant: test config written");
     let tokenizer_path = tmp.path().join("tokenizer.json");
     fs::write(
         tmp.path().join("chat_template.jinja"),
         "<|im_start|> enable_thinking last_query_index",
     )
-    .expect("invariant: profil Qwen36 de la fixture synthétique");
+    .expect("invariant: Qwen36 profile of the synthetic fixture");
     save_json_tokenizer(&tokenizer_path, vocab_json, unk_token);
     let catalog_path = tmp.path().join("empty.safetensors");
     write_empty_safetensors_header(&catalog_path);
@@ -496,7 +496,7 @@ pub(super) fn tiny_loaded_model_with_vocab(vocab_json: &str, unk_token: &str) ->
         llm: std::sync::Arc::new(SharedLlm {
             assets,
             decoder: CausalDecoder::from_tensors(tiny_weights(), CausalDecoderConfig::default())
-                .expect("invariant: modèle tiny valide"),
+                .expect("invariant: valid tiny model"),
             preset: None,
             mtp_active: false,
         }),
@@ -512,25 +512,25 @@ fn save_json_tokenizer(path: &Path, vocab_json: &str, unk_token: &str) {
     use tokenizers::Tokenizer;
 
     let vocab_path = path.with_file_name("json-vocab.json");
-    fs::write(&vocab_path, vocab_json).expect("invariant: vocab test écrit");
+    fs::write(&vocab_path, vocab_json).expect("invariant: test vocab written");
     let vocab = vocab_path
         .to_str()
         .expect("invariant: chemin vocab UTF-8")
         .to_string();
     let model = WordLevel::from_file(&vocab, unk_token.to_string())
-        .expect("invariant: modèle WordLevel test");
+        .expect("invariant: test WordLevel model");
     let mut tokenizer = Tokenizer::new(model);
     tokenizer.with_pre_tokenizer(Some(Whitespace));
     tokenizer
         .save(path, true)
-        .expect("invariant: tokenizer test écrit");
+        .expect("invariant: test tokenizer written");
 }
 
 fn write_empty_safetensors_header(path: &Path) {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&2_u64.to_le_bytes());
     bytes.extend_from_slice(b"{}");
-    fs::write(path, bytes).expect("invariant: safetensors test écrit");
+    fs::write(path, bytes).expect("invariant: test safetensors written");
 }
 
 pub(super) fn tiny_weights() -> HashMap<String, Tensor> {
@@ -557,7 +557,7 @@ pub(super) fn tiny_weights() -> HashMap<String, Tensor> {
         tensors.insert(
             format!("{prefix}.weight"),
             Tensor::from_vec(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0])
-                .expect("invariant: identité tiny"),
+                .expect("invariant: tiny identity"),
         );
     }
     tensors.insert(

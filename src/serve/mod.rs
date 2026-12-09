@@ -1,62 +1,60 @@
-//! Sous-commande `saragossa serve`.
-//! Les modules error, mtp et streaming sont aussi partagés avec le REPL LLM.
+//! The `saragossa serve` subcommand.
+//! The error, mtp and streaming modules are also shared with the LLM REPL.
 //!
-//! Concurrence d'E/S seulement (voir `dispatch`) : un thread d'accept et un
-//! thread par connexion lisent les requêtes, refusent un bearer invalide avant
-//! de lire le corps et servent `/health` et `/v1/models` même pendant une
-//! génération. L'inférence reste sérielle sur le thread moteur, le thread
-//! principal qui possède `ServeState`, sauf STT et TTS configurés qui ont
-//! chacun leur voie (thread moteur et file) ; un client parti pendant l'attente en
-//! file n'est détecté qu'à l'écriture de la réponse. Une panique dans un thread de
-//! connexion ne coûte que cette connexion et n'abat plus le process ; une
-//! panique moteur l'abat toujours.
+//! I/O concurrency only (see `dispatch`): one accept thread and one thread per
+//! connection read requests, reject an invalid bearer before reading the body,
+//! and serve `/health` and `/v1/models` even during a generation. Inference
+//! stays serial on the engine thread, the main thread that owns `ServeState`,
+//! except for configured STT and TTS, which each have their own lane (engine
+//! thread and queue). A client that leaves while waiting in the queue is only
+//! detected when the response is written. A panic in a connection thread costs
+//! only that connection and no longer takes the process down; an engine panic
+//! still does.
 //!
-//! Moteurs parallèles opt-in (`--engines N`, `SARAGOSSA_SERVE_ENGINES`) : N
-//! threads moteur vident la même file, chacun avec son `ServeState` (KV,
-//! scratch Metal cloisonné, cache de préfixe par blocs), sur une seule copie
-//! des poids LLM, Whisper, TTS, diarisation et embeddings (voir `shared`) ; la
-//! garde mémoire est commune. Dès N > 1 : le cache de préfixe interne du
-//! décodeur (MTP, DFlash) et le mémo de prefill TTS, portés par les poids
-//! partagés, sont coupés, le cache SSD (singleton du process) est refusé ; les
-//! lots aussi ; une panique de requête arrête le
-//! process, l'état partagé n'étant plus sûr. Limites connues : la file de
-//! commandes Metal d'un modèle (prefill, Whisper, diarisation, codec TTS) est
-//! partagée, le premier son croît donc à peu près linéairement avec N ; les
-//! morceaux STT streamés sont sérialisés entre moteurs, dans leur ordre
-//! d'arrivée ; un chargement tient le verrou du registre ; un dérivé de poids
-//! peut être construit deux fois au premier appel concurrent. Mesures :
-//! `docs/perf/serve-multi-moteur.md`.
+//! Opt-in parallel engines (`--engines N`, `SARAGOSSA_SERVE_ENGINES`): N engine
+//! threads drain the same queue, each with its own `ServeState` (KV, isolated
+//! Metal scratch, block prefix cache), on a single copy of the LLM, Whisper,
+//! TTS, diarization and embedding weights (see `shared`); the memory guard is
+//! common. From N > 1: the decoder's internal prefix cache (MTP, DFlash) and
+//! the TTS prefill memo, both carried by the shared weights, are disabled, the
+//! SSD cache (a process singleton) is refused, and so are batches; a request
+//! panic stops the process, since the shared state is no longer safe. Known
+//! limits: the Metal command queue of a model (prefill, Whisper, diarization,
+//! TTS codec) is shared, so the first-audio latency grows roughly linearly with
+//! N; streamed STT chunks are serialized across engines, in arrival order; a
+//! load holds the registry lock; a weight derivative may be built twice on the
+//! first concurrent call. Measurements: `docs/perf/serve-multi-moteur.md`.
 //!
-//! Lots opt-in (`SARAGOSSA_SERVE_BATCH=1` avec
-//! `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`) : quand le moteur prend une requête
-//! chat streamée greedy pour un modèle dense éligible, il y joint les requêtes
-//! éligibles du même modèle déjà en file (`SARAGOSSA_SERVE_MAX_STREAMS`, 8) et
-//! les décode ensemble par le pas multi-flux dense. Un lot d'une requête garde
-//! le chemin solo (MTP, cache de préfixe par blocs).
+//! Opt-in batches (`SARAGOSSA_SERVE_BATCH=1` with
+//! `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`): when the engine picks up a streamed
+//! greedy chat request for an eligible dense model, it joins the eligible
+//! requests for the same model already queued (`SARAGOSSA_SERVE_MAX_STREAMS`,
+//! 8) and decodes them together with the dense multi-stream step. A batch of
+//! one request keeps the solo path (MTP, block prefix cache).
 //!
-//! Plafonds, chacun répondant 503 immédiatement une fois atteint :
-//! - `SARAGOSSA_SERVE_MAX_CONNECTIONS` (64) : connexions en cours de lecture ;
-//! - `SARAGOSSA_SERVE_QUEUE` (32) : requêtes en attente du moteur, file du
-//!   canal et file locale des lots confondues ;
-//! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 Mio) : octets de corps lus ou
-//!   en file.
+//! Caps, each answering 503 immediately once reached:
+//! - `SARAGOSSA_SERVE_MAX_CONNECTIONS` (64): connections being read;
+//! - `SARAGOSSA_SERVE_QUEUE` (32): requests waiting for the engine, channel
+//!   queue and local batch queue combined;
+//! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
+//!   queued.
 //!
-//! SIGHUP relit le profil (`--profile`/`--config`, `--set` compris) et n'applique
-//! que `serve.read_timeout_secs`, `serve.max_tokens_cap`, `serve.max_tok_s`,
-//! `serve.gpu_share`, `serve.idle_unload_secs` et la liste `[[models]]` ;
-//! tout autre changement ou chemin de modèle illisible est refusé en bloc (voir
-//! `reload`). `--auto-yield` (opt-in, macOS) baisse `gpu_share` tant que
-//! l'utilisateur se sert du Mac (voir `auto_yield`). `--background-model ID`
-//! (opt-in) bride les requêtes de ce modèle pendant le temps réel (voir
+//! SIGHUP re-reads the profile (`--profile`/`--config`, `--set` included) and
+//! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
+//! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
+//! `[[models]]` list; any other change or an unreadable model path is rejected
+//! as a whole (see `reload`). `--auto-yield` (opt-in, macOS) lowers `gpu_share`
+//! while the user is working on the Mac (see `auto_yield`). `--background-model
+//! ID` (opt-in) throttles that model's requests during real-time work (see
 //! `priority`).
 //!
-//! SIGUSR2 relaie sans coupure vers le binaire du même chemin (ou
-//! `--upgrade-binary PATH`) : l'enfant hérite de la socket d'écoute, puis
-//! l'ancien processus vide ses connexions et sort (voir `relay`).
+//! SIGUSR2 relays without downtime to the binary at the same path (or
+//! `--upgrade-binary PATH`): the child inherits the listening socket, then the
+//! old process drains its connections and exits (see `relay`).
 //!
-//! Hors débruitage duplex (`enhance`), le parseur accepte les corps à `Content-Length`.
-//! `Transfer-Encoding` seul répond 501 ; avec `Content-Length`, ou un
-//! `Content-Length` répété ou non numérique, le cadrage ambigu répond 400.
+//! Outside duplex denoising (`enhance`), the parser accepts `Content-Length`
+//! bodies. `Transfer-Encoding` alone answers 501; with `Content-Length`, or a
+//! repeated or non-numeric `Content-Length`, the ambiguous framing answers 400.
 
 #[cfg(feature = "serve")]
 mod anthropic;
@@ -132,7 +130,7 @@ use args::ServeArgs;
 use super::CliResult;
 
 #[cfg(feature = "serve")]
-/// Extrait `--profile`/`--config` (sinon `SARAGOSSA_CONFIG`) et les `--set` répétables.
+/// Extracts `--profile`/`--config` (otherwise `SARAGOSSA_CONFIG`) and the repeatable `--set`.
 fn take_config_args(
     args: Vec<String>,
 ) -> error::ServeResult<(Option<String>, Vec<String>, Vec<String>)> {
@@ -143,19 +141,19 @@ fn take_config_args(
     let mut rest = Vec::with_capacity(args.len());
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        let missing = || error::ServeError::args(format!("{arg} attend une valeur"));
+        let missing = || error::ServeError::args(format!("{arg} expects a value"));
         match arg.as_str() {
             "--config" | "--profile" => path = Some(iter.next().ok_or_else(missing)?),
             "--set" => sets.push(iter.next().ok_or_else(missing)?),
-            // NOTE: une valeur en argv est visible par `ps` ; elle passe donc par
-            // l'environnement, que le relais SIGUSR2 transmet à l'enfant.
+            // NOTE: a value in argv is visible to `ps`; it therefore goes through
+            // the environment, which the SIGUSR2 relay passes on to the child.
             "--api-key" | "--bearer-token" => {
                 let key = iter.next().ok_or_else(missing)?;
                 eprintln!(
-                    "saragossa serve: --api-key est déprécié (visible dans `ps`), utiliser SARAGOSSA_API_KEY"
+                    "saragossa serve: --api-key is deprecated (visible in `ps`), use SARAGOSSA_API_KEY"
                 );
-                // NOTE: `set_var` n'est sûr que parce que ce code s'exécute au démarrage,
-                // avant tout thread ; la clé passe ensuite à tous les sous-processus.
+                // NOTE: `set_var` is only sound because this code runs at startup,
+                // before any thread; the key then flows to all child processes.
                 std::env::set_var("SARAGOSSA_API_KEY", key);
             }
             _ => rest.push(arg),
@@ -164,7 +162,7 @@ fn take_config_args(
     Ok((path, sets, rest))
 }
 
-/// Lance le serveur OpenAI-compatible local.
+/// Runs the local OpenAI-compatible server.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw_args = args.into_iter().collect::<Vec<_>>();
@@ -182,7 +180,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     #[cfg(unix)]
     relay::configure(&mut raw_args, &profile.serve).map_err(boxed_error)?;
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
-    // Sans profil, SIGHUP garde son effet par défaut (arrêt du processus).
+    // Without a profile, SIGHUP keeps its default effect (process exit).
     if config_path.is_some() {
         reload::watch(config_path, sets, raw_args, profile);
     }
@@ -210,7 +208,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         .find(|id| !args.models.iter().any(|model| &model.id == *id))
     {
         return Err(boxed_error(error::ServeError::args(format!(
-            "--background-model {id}: modèle non enregistré"
+            "--background-model {id}: model not registered"
         ))));
     }
     priority::configure(args.background_models.clone(), args.background_share);
@@ -221,7 +219,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     if args.engines > 1 {
         saragossa::runtime_flags::disable_shared_model_caches();
         eprintln!(
-            "saragossa serve engines={}: cache de préfixe du décodeur et mémo de prefill TTS coupés (partagés entre moteurs)",
+            "saragossa serve engines={}: decoder prefix cache and TTS prefill memo disabled (shared across engines)",
             args.engines
         );
     }
@@ -232,7 +230,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         ..Default::default()
     };
     let mut state = state::ServeState::with_shared(&args, shared.clone());
-    // NOTE: en relais séquentiel, le moteur précharge après la sortie du parent.
+    // NOTE: in sequential relay, the engine preloads after the parent exits.
     #[cfg(unix)]
     let deferred = relay::defer_preload(args.preload);
     #[cfg(not(unix))]
@@ -243,14 +241,14 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     if let Some(addr) = args.tcp_addr() {
         if args.tcp_exposed() {
             eprintln!(
-                "saragossa serve: écoute réseau sur {addr} en HTTP clair (bearer requis) ; \
-                 exposer via un proxy HTTPS (tailscale serve, Caddy)"
+                "saragossa serve: listening on the network at {addr} over plain HTTP (bearer required); \
+                 expose it through an HTTPS proxy (tailscale serve, Caddy)"
             );
         }
         let api_key = args
             .api_key
             .as_deref()
-            .ok_or_else(|| error::ServeError::args("TCP requiert un bearer token"))
+            .ok_or_else(|| error::ServeError::args("TCP requires a bearer token"))
             .map_err(boxed_error)?;
         http::serve_tcp(&addr, api_key, &mut state, args.read_timeout).map_err(boxed_error)
     } else {

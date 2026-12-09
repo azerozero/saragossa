@@ -1,11 +1,11 @@
-//! Endpoints de décision de `saragossa serve`.
+//! Decision endpoints of `saragossa serve`.
 //!
-//! - `POST /v1/decide` : corps `Decider.decide` (`{state, questions}`, plus
-//!   `tta` et `joint`), modèle `--decide-model` (pplx-decider, THX-02, d3).
-//! - `POST /v1/systemone` : corps Jev/SystemOne (`{model, state, questions}`),
-//!   modèle Clef `--systemone-model`.
+//! - `POST /v1/decide` : `Decider.decide` body (`{state, questions}`, plus
+//!   `tta` and `joint`), model `--decide-model` (pplx-decider, THX-02, d3).
+//! - `POST /v1/systemone` : Jev/SystemOne body (`{model, state, questions}`),
+//!   Clef model `--systemone-model`.
 //!
-//! Modèles chargés au premier appel, comme les embeddings.
+//! Models are loaded on the first call, like embeddings.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -38,7 +38,7 @@ fn load<T: Send + Sync + 'static>(
 ) -> ServeResult<Arc<T>> {
     let path = path.ok_or_else(|| {
         ServeError::args(format!(
-            "endpoint {kind} non configuré: relancez saragossa serve avec {flag} <dir>"
+            "endpoint {kind} not configured: restart saragossa serve with {flag} <dir>"
         ))
     })?;
     shared.get_or_load(kind, path, || {
@@ -81,9 +81,9 @@ pub(super) fn handle_decide<S: Write>(
     body: &[u8],
 ) -> ServeResult<()> {
     let mut request: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| ServeError::json("désérialisation decide", e))?;
-    // `model` (convention des endpoints du serveur) n'entre pas dans le prompt ;
-    // il est renvoyé tel quel.
+        serde_json::from_slice(body).map_err(|e| ServeError::json("deserializing decide", e))?;
+    // `model` (a convention of the server endpoints) does not go into the prompt;
+    // it is returned as is.
     let name = request.as_object_mut().and_then(|o| o.remove("model"));
     if state.decide.is_none() {
         let metal = state.metal;
@@ -98,7 +98,7 @@ pub(super) fn handle_decide<S: Write>(
     let model = state
         .decide
         .as_ref()
-        .ok_or_else(|| ServeError::args("modèle decide absent après chargement"))?;
+        .ok_or_else(|| ServeError::args("decide model missing after loading"))?;
     let mut response = model
         .decide(&request)
         .map_err(|e| decision_error("decide", e))?;
@@ -108,7 +108,7 @@ pub(super) fn handle_decide<S: Write>(
     send_json(stream, 200, &response, Vec::new())
 }
 
-/// Requête invalide (`Config`) → 400 ; garde mémoire → 503 ; le reste → 500.
+/// Invalid request (`Config`) -> 400; memory guard -> 503; anything else -> 500.
 fn decision_error(context: &str, error: saragossa::InferError) -> ServeError {
     match error {
         saragossa::InferError::Config(message) => ServeError::Http(format!("{context}: {message}")),
@@ -125,8 +125,8 @@ pub(super) fn handle_systemone<S: Write>(
     state: &mut DecisionState,
     body: &[u8],
 ) -> ServeResult<()> {
-    let request: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|e| ServeError::json("désérialisation systemone", e))?;
+    let request: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| ServeError::json("deserializing systemone", e))?;
     if state.systemone.is_none() {
         let metal = state.metal;
         state.systemone = Some(load(
@@ -140,7 +140,7 @@ pub(super) fn handle_systemone<S: Write>(
     let model = state
         .systemone
         .as_ref()
-        .ok_or_else(|| ServeError::args("modèle systemone absent après chargement"))?;
+        .ok_or_else(|| ServeError::args("systemone model missing after loading"))?;
     let response = model
         .systemone(&request)
         .map_err(|e| decision_error("systemone", e))?;

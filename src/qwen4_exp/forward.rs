@@ -25,6 +25,9 @@ pub struct LayerOutput {
     pub routing: Vec<Vec<usize>>,
     /// Écart de probabilité au seuil du top-k du routeur, par token.
     pub routing_margins: Vec<f32>,
+    /// Logit gap at the router top-k threshold, per token (the space the
+    /// Metal top-k ranks).
+    pub routing_logit_margins: Vec<f32>,
     /// `(k-ième, (k+1)-ième)` experts au seuil du top-k, par token.
     pub routing_boundary: Vec<(usize, usize)>,
     /// Trace QSA (couches d'attention seulement).
@@ -381,6 +384,7 @@ impl Qwen4ExpReference {
             hidden: combine(&h, &moe_out.output, &inject, c.hc_count)?,
             routing: moe_out.routing,
             routing_margins: moe_out.margins,
+            routing_logit_margins: moe_out.logit_margins,
             routing_boundary: moe_out.boundary,
             qsa: selected,
         })
@@ -414,6 +418,24 @@ impl Qwen4ExpReference {
         }
         let final_hidden = self.final_mixer(&h)?;
         self.logits(&final_hidden)
+    }
+
+    /// Génération gloutonne de référence sur identifiants déjà tokenisés.
+    /// La longueur est fixe, y compris si EOS est émis, pour comparer deux moteurs.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si le prompt est vide, ou si le forward échoue.
+    pub fn greedy_ids(&self, prompt: &[usize], count: usize) -> Result<Vec<usize>> {
+        if prompt.is_empty() {
+            return Err(crate::InferError::Config("prompt Qwen4 vide".into()));
+        }
+        let mut sequence = prompt.to_vec();
+        for _ in 0..count {
+            let logits = self.forward_logits(&sequence)?;
+            sequence.push(crate::argmax(logits.last_row()?)?);
+        }
+        Ok(sequence.split_off(prompt.len()))
     }
 
     /// Logits `[T, vocab]`, lm_head déquantifié par blocs de lignes.

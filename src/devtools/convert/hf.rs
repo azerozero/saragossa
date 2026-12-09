@@ -1,28 +1,28 @@
-//! `saragossa convert` : checkpoint HF BF16 officiel → affine u4/u8 gs64, en flux.
+//! `saragossa convert`: official BF16 HF checkpoint → affine u4/u8 gs64, streamed.
 //!
-//! Contrat des conversions MLX (`mlx_lm.convert -q`) : toute matrice BF16
-//! `.weight` de rang 2 dont la largeur est un multiple de 64 est quantifiée
-//! (embeddings et `lm_head` compris), hors tour vision ; normes, `A_log`,
-//! `dt_bias` et `conv1d` restent bf16. Le routeur MoE et `shared_expert_gate`
-//! passent en 8 bits comme le `quant_predicate` de mlx-lm. Contrairement aux
-//! conversions mlx-community, la tête `mtp.*` est conservée et quantifiée.
+//! Contract of MLX conversions (`mlx_lm.convert -q`): every rank-2 BF16
+//! `.weight` matrix whose width is a multiple of 64 is quantized
+//! (embeddings and `lm_head` included), except the vision tower; norms, `A_log`,
+//! `dt_bias` and `conv1d` stay bf16. The MoE router and `shared_expert_gate`
+//! go to 8 bits like the `quant_predicate` of mlx-lm. Unlike
+//! mlx-community conversions, the `mtp.*` head is kept and quantized.
 //!
-//! Les noms et layouts HF bruts sont conservés (le loader applique lui-même
-//! l'offset `1 + w` des normes et accepte le conv1d `[C, 1, K]`) : un shard de
-//! sortie par shard source, mêmes noms de fichiers, donc la tête MTP reste dans
-//! un seul shard et le loader la trouve sans sidecar.
+//! Raw HF names and layouts are kept (the loader itself applies the
+//! `1 + w` offset of the norms and accepts conv1d `[C, 1, K]`): one output shard
+//! per source shard, same file names, so the MTP head stays in a
+//! single shard and the loader finds it without a sidecar.
 //!
-//! MoE (Qwen3.5/3.6-A3B) : les experts fusionnés `experts.gate_up_proj`
-//! `[E, 2I, H]` et `experts.down_proj` `[E, H, I]` deviennent les piles
-//! `switch_mlp.{gate,up,down}_proj` du loader (gate = lignes `0..I` de chaque
-//! expert, up = `I..2I`), comme le `sanitize` de mlx-lm. Une tête MTP MoE est
-//! recopiée en bf16 : le loader la quantifie lui-même à la charge (fc et
-//! attention u8, experts u4), seul format qu'il accepte pour elle. Avec
-//! `--keep-bf16`, les piles d'experts restent en bf16 : `--keep-bf16 .` donne
-//! ainsi une référence BF16 que le loader charge (KL). Un tenseur est lu par
-//! blocs bornés (~64 Mo), quantifié en parallèle par lignes et écrit à son
-//! offset : la mémoire ne dépend pas de la taille du modèle. Sortie
-//! déterministe, reprise par shard (journal), `--verify` rehache les shards.
+//! MoE (Qwen3.5/3.6-A3B): the fused experts `experts.gate_up_proj`
+//! `[E, 2I, H]` and `experts.down_proj` `[E, H, I]` become the loader's
+//! `switch_mlp.{gate,up,down}_proj` stacks (gate = rows `0..I` of each
+//! expert, up = `I..2I`), like the `sanitize` of mlx-lm. An MoE MTP head is
+//! copied as bf16: the loader quantizes it itself at load time (fc and
+//! attention u8, experts u4), the only format it accepts for it. With
+//! `--keep-bf16`, the expert stacks stay bf16: `--keep-bf16 .` thus gives
+//! a BF16 reference that the loader can load (KL). A tensor is read in
+//! bounded blocks (~64 MB), quantized in parallel by rows and written at its
+//! offset: memory does not depend on the model size. Deterministic output,
+//! per-shard resume (journal), `--verify` rehashes the shards.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -52,8 +52,8 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 const MANIFEST: &str = "convert_manifest.json";
-/// Fichiers annexes recopiés à l'octet ; seul `tokenizer.json` est obligatoire
-/// (jamais régénéré : voir `tools/quant/tokenizer_sidecar.py`).
+/// Side files copied byte for byte; only `tokenizer.json` is mandatory
+/// (never regenerated: see `tools/quant/tokenizer_sidecar.py`).
 const SIDE_FILES: &[(&str, bool)] = &[
     ("tokenizer.json", true),
     ("tokenizer_config.json", false),
@@ -70,44 +70,44 @@ const SIDE_FILES: &[(&str, bool)] = &[
     ("LICENSE", false),
 ];
 
-/// Options de `saragossa convert`.
+/// Options of `saragossa convert`.
 #[derive(Clone, Debug)]
 pub struct HfConvertOptions {
-    /// Checkpoint HF BF16 (`config.json`, index, shards).
+    /// BF16 HF checkpoint (`config.json`, index, shards).
     pub src: PathBuf,
-    /// Dossier de sortie (reprise si un journal compatible existe).
+    /// Output directory (resumed if a compatible journal exists).
     pub dst: PathBuf,
-    /// Largeur par défaut : 4 ou 8.
+    /// Default width: 4 or 8.
     pub bits: usize,
-    /// Min-max bf16 seul au lieu des moindres carrés.
+    /// bf16 min-max only instead of least squares.
     pub minmax: bool,
-    /// Sous-chaînes de noms de tenseurs gardés en 8 bits.
+    /// Substrings of tensor names kept at 8 bits.
     pub keep_8bit: Vec<String>,
-    /// Sous-chaînes de noms de tenseurs recopiés en bf16.
+    /// Substrings of tensor names copied as bf16.
     pub keep_bf16: Vec<String>,
-    /// Rehache les shards déjà terminés au lieu de contrôler leur taille.
+    /// Rehash the already finished shards instead of checking their size.
     pub verify: bool,
-    /// Imatrix (`tools/quant/imatrix.py`) : moindres carrés pondérés par `E[x²]`.
+    /// Imatrix (`tools/quant/imatrix.py`): least squares weighted by `E[x²]`.
     pub imatrix: Option<PathBuf>,
-    /// `(sous-chaîne, largeur)` : première correspondance, avant `keep_8bit`
-    /// (2, 3, 4, 5, 6 ou 8 bits ; la tête MTP reste u4).
+    /// `(substring, width)`: first match, before `keep_8bit`
+    /// (2, 3, 4, 5, 6 or 8 bits; the MTP head stays u4).
     pub bits_for: Vec<(String, usize)>,
-    /// Rapport JSON des colonnes d'entrée qui concentrent l'erreur (voir
-    /// `audit`), pour les shards écrits par cette exécution.
+    /// JSON report of the input columns that concentrate the error (see
+    /// `audit`), for the shards written by this run.
     pub audit_report: Option<PathBuf>,
 }
 
-/// Bilan de la conversion.
+/// Conversion summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct HfConvertReport {
-    /// Tenseurs quantifiés par largeur.
+    /// Tensors quantized, by width.
     pub quantized: BTreeMap<usize, usize>,
-    /// Tenseurs recopiés tels quels.
+    /// Tensors copied as is.
     pub copied: usize,
     pub units_written: Vec<String>,
     pub units_resumed: Vec<String>,
     pub elapsed_s: f64,
-    /// Pic d'empreinte physique échantillonné (`phys_footprint`).
+    /// Peak physical footprint, sampled (`phys_footprint`).
     pub peak_footprint_bytes: u64,
     pub output_bytes: u64,
     pub files: Vec<OutputFile>,
@@ -122,21 +122,21 @@ struct Identity {
     fit: AffineFit,
     keep_8bit: Vec<String>,
     keep_bf16: Vec<String>,
-    // Absents des journaux antérieurs et omis quand ils sont vides : une
-    // conversion sans ces options garde un manifeste identique à l'octet.
+    // Absent from earlier journals and omitted when empty: a
+    // conversion without these options keeps a byte-identical manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imatrix_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bits_for: Vec<(String, usize)>,
-    // Révision des moindres carrés (1 : grille à zéro, importance fictive des
-    // petites colonnes réservée aux conversions sans imatrix) : un journal
-    // d'une autre révision (champ absent = 0) n'est pas repris.
+    // Least-squares revision (1: zero grid, proxy importance of the
+    // small columns reserved for conversions without an imatrix): a journal
+    // of another revision (missing field = 0) is not resumed.
     #[serde(default, skip_serializing_if = "is_zero")]
     ls_revision: u32,
 }
 
-/// Empreinte complète d'un shard source : une reprise sur d'autres poids de
-/// mêmes noms et formes est refusée, même à date de modification conservée.
+/// Full fingerprint of a source shard: a resume on other weights with the
+/// same names and shapes is rejected, even if the modification date is preserved.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct SourceShard {
     file: String,
@@ -151,8 +151,8 @@ struct Journal {
     shards: BTreeMap<String, ShardRecord>,
 }
 
-/// sha256 de chaque shard source, à chaque lancement : une lecture séquentielle
-/// de plus (le shard est lu par blocs pendant la conversion de toute façon).
+/// sha256 of every source shard, at every launch: one more sequential read
+/// (the shard is read in blocks during the conversion anyway).
 fn source_shards(source: &Source) -> Result<Vec<SourceShard>> {
     source
         .headers
@@ -182,14 +182,14 @@ fn is_router(name: &str) -> bool {
     name.ends_with(".mlp.gate.weight") || name.ends_with(".shared_expert_gate.weight")
 }
 
-/// Largeur de quantification d'un tenseur source, `None` pour une copie.
+/// Quantization width of a source tensor, `None` for a copy.
 fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>> {
     let name = tensor.name.as_str();
-    // Experts fusionnés traités par `fused_experts` ; experts un par un
-    // (format Qwen3-MoE) non pris en charge.
+    // Fused experts are handled by `fused_experts`; one-by-one experts
+    // (Qwen3-MoE format) are not supported.
     if name.contains(".mlp.experts.") {
         return Err(InferError::Config(format!(
-            "experts MoE hors format fusionné `gate_up_proj`/`down_proj` : {name}"
+            "MoE experts outside the fused `gate_up_proj`/`down_proj` format: {name}"
         )));
     }
     let matches = |list: &[String]| list.iter().any(|pattern| name.contains(pattern.as_str()));
@@ -200,12 +200,12 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>
     if !quantizable || matches(&options.keep_bf16) {
         return Ok(None);
     }
-    // Le loader MTP (`decoder/mtp.rs`, `load_mtp_linear`) n'accepte que u4 ou
-    // bf16 : la tête reste en u4 quelle que soit `--bits`.
+    // The MTP loader (`decoder/mtp.rs`, `load_mtp_linear`) only accepts u4 or
+    // bf16: the head stays u4 whatever `--bits` is.
     if is_mtp_key(name) {
         if matches(&options.keep_8bit) {
             return Err(InferError::Config(format!(
-                "tête MTP : u4 ou bf16 seulement (--keep-bf16), pas 8 bits : {name}"
+                "MTP head: u4 or bf16 only (--keep-bf16), not 8 bits: {name}"
             )));
         }
         return Ok(Some(4));
@@ -224,7 +224,7 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>
     }))
 }
 
-/// Experts fusionnés du tronc → segments `(base switch_mlp, lignes)`.
+/// Fused experts of the trunk → segments `(switch_mlp base, rows)`.
 fn fused_experts(tensor: &TensorRef) -> Result<Option<Vec<(String, usize)>>> {
     let name = tensor.name.as_str();
     // Olala stacks `[E, R, C]` keep their name and layout: one segment.
@@ -259,8 +259,8 @@ fn fused_experts(tensor: &TensorRef) -> Result<Option<Vec<(String, usize)>>> {
     };
     if !valid {
         return Err(InferError::Config(format!(
-            "experts fusionnés {name}: BF16 [E, R, C] avec C multiple de {GROUP_SIZE} attendu, \
-             reçu {:?} {:?}",
+            "fused experts {name}: BF16 [E, R, C] expected with C a multiple of {GROUP_SIZE}, \
+             got {:?} {:?}",
             tensor.dtype, tensor.shape
         )));
     }
@@ -272,9 +272,9 @@ fn fused_experts(tensor: &TensorRef) -> Result<Option<Vec<(String, usize)>>> {
     }))
 }
 
-/// Shard de sortie qui reçoit toute la tête `mtp.*` : celui de `mtp.fc.weight`,
-/// sinon le premier qui en porte. Le loader ne lit une tête embarquée que dans
-/// un seul shard (`assets::embedded_mtp_weights`).
+/// Output shard that receives the whole `mtp.*` head: the one holding `mtp.fc.weight`,
+/// otherwise the first one that has any. The loader only reads an embedded head from
+/// a single shard (`assets::embedded_mtp_weights`).
 fn mtp_shard(refs: &[TensorRef]) -> Option<usize> {
     let mtp = || refs.iter().filter(|t| is_mtp_key(&t.name));
     mtp()
@@ -283,8 +283,8 @@ fn mtp_shard(refs: &[TensorRef]) -> Option<usize> {
         .map(|t| t.shard)
 }
 
-/// Un shard de sortie par shard source (tête MTP regroupée), tenseurs triés
-/// par nom.
+/// One output shard per source shard (MTP head regrouped), tensors sorted
+/// by name.
 fn plan(
     source: &Source,
     refs: &[TensorRef],
@@ -304,7 +304,9 @@ fn plan(
                 .path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| InferError::Config(format!("shard sans nom: {:?}", header.path)))?;
+                .ok_or_else(|| {
+                    InferError::Config(format!("shard without a name: {:?}", header.path))
+                })?;
             Ok(ShardPlan {
                 file: file.to_string(),
                 jobs: Vec::new(),
@@ -332,7 +334,7 @@ fn plan(
                 list.iter()
                     .any(|pattern| tensor.name.contains(pattern.as_str()))
             };
-            // 16 : piles recopiées en bf16 (référence BF16 chargeable).
+            // 16: stacks copied as bf16 (loadable BF16 reference).
             let bits = if keep(&options.keep_bf16) {
                 16
             } else if keep(&options.keep_8bit) {
@@ -404,9 +406,9 @@ fn plan(
     Ok(plans)
 }
 
-/// Config source + `quantization` (et son alias) avec les exceptions par
-/// tenseur : `{bits: 8}` pour les largeurs hautes, `false` pour les bf16
-/// gardés (convention MLX).
+/// Source config + `quantization` (and its alias) with the per-tensor
+/// exceptions: `{bits: 8}` for high widths, `false` for the kept
+/// bf16 tensors (MLX convention).
 fn output_config(
     src_config: &serde_json::Value,
     plans: &[ShardPlan],
@@ -451,27 +453,27 @@ fn output_config(
     let mut config = src_config.clone();
     let map = config
         .as_object_mut()
-        .ok_or_else(|| InferError::Config("config.json n'est pas un objet".to_string()))?;
+        .ok_or_else(|| InferError::Config("config.json is not an object".to_string()))?;
     map.insert("quantization".into(), quant.clone().into());
     map.insert("quantization_config".into(), quant.into());
     Ok(config)
 }
 
-/// Lance (ou reprend) la conversion.
+/// Starts (or resumes) the conversion.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la source est incohérente ou contient des experts MoE
-/// hors format fusionné,
-/// si la largeur n'est ni 4 ni 8, si l'identité diffère d'une reprise, si la
-/// destination est verrouillée, ou sur toute erreur de lecture, de
-/// quantification ou d'écriture.
+/// Returns an error if the source is inconsistent or contains MoE experts
+/// outside the fused format,
+/// if the width is neither 4 nor 8, if the identity differs from a resume, if the
+/// destination is locked, or on any read, quantization
+/// or write error.
 pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     let started = Instant::now();
     let peak = PeakTracker::default();
     if !matches!(options.bits, 4 | 8) {
         return Err(InferError::Config(format!(
-            "--bits {} : 4 ou 8 attendu",
+            "--bits {}: 4 or 8 expected",
             options.bits
         )));
     }
@@ -481,21 +483,21 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
         .find(|(_, bits)| !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8))
     {
         return Err(InferError::Config(format!(
-            "--bits-for {pattern}={bits} : 2, 3, 4, 5, 6 ou 8 attendu"
+            "--bits-for {pattern}={bits}: 2, 3, 4, 5, 6 or 8 expected"
         )));
     }
     if options.minmax && options.imatrix.is_some() {
         return Err(InferError::Config(
-            "--imatrix pondère les moindres carrés : incompatible avec --minmax".to_string(),
+            "--imatrix weights the least squares: incompatible with --minmax".to_string(),
         ));
     }
     refuse_in_place(&options.src, &options.dst)?;
     if let Some(report) = &options.audit_report {
-        // Le rapport et son temporaire `*.tmp-write` remplacent leur cible :
-        // dans la source ou la sortie, ils écraseraient un shard, l'index, le
-        // tokenizer ou le journal. Refusé avant toute conversion. Chaque chemin
-        // est testé résolu (cible d'un lien, que `File::create` suit) et comme
-        // entrée de son dossier résolu (que `rename` remplace).
+        // The report and its `*.tmp-write` temporary replace their target:
+        // inside the source or the output, they would overwrite a shard, the index, the
+        // tokenizer or the journal. Rejected before any conversion. Each path
+        // is tested resolved (target of a link, which `File::create` follows) and as
+        // an entry of its resolved folder (which `rename` replaces).
         let roots = [resolved(&options.src)?, resolved(&options.dst)?];
         let mut spots = Vec::new();
         for path in [report.clone(), report.with_extension("tmp-write")] {
@@ -514,7 +516,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
             .any(|spot| roots.iter().any(|root| spot.starts_with(root)))
         {
             return Err(InferError::Config(format!(
-                "--audit-report {} : hors des dossiers source et destination attendu",
+                "--audit-report {}: expected outside the source and destination directories",
                 report.display()
             )));
         }
@@ -553,13 +555,13 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
             .map_err(|e| json_err(&journal_path, e))?;
         if journal.identity != identity {
             return Err(InferError::Config(format!(
-                "reprise refusée: identité différente (journal {:?}, travail {:?})",
+                "resume refused: different identity (journal {:?}, work {:?})",
                 journal.identity, identity
             )));
         }
         if journal.sources != sources {
             return Err(InferError::Config(
-                "reprise refusée: shards source modifiés (taille ou sha256) depuis le journal"
+                "resume refused: source shards modified (size or sha256) since the journal"
                     .to_string(),
             ));
         }
@@ -619,7 +621,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
         let done = journal
             .shards
             .get(&plan.file)
-            .ok_or_else(|| InferError::Config(format!("shard {} non terminé", plan.file)))?;
+            .ok_or_else(|| InferError::Config(format!("shard {} not finished", plan.file)))?;
         let path = dst.join(&plan.file);
         let sha256 = match check_shard(&path, plan, &done.sha256) {
             Ok(sha256) => sha256,
@@ -627,7 +629,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
                 journal.shards.remove(&plan.file);
                 write_json(&journal_path, &journal)?;
                 return Err(InferError::Config(format!(
-                    "{}: {error} ; shard invalidé, relancer la conversion",
+                    "{}: {error}; shard invalidated, restart the conversion",
                     plan.file
                 )));
             }
@@ -652,7 +654,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
             if *required {
                 return Err(InferError::MissingArtifact {
                     path: from,
-                    what: "fichier annexe",
+                    what: "side file",
                 });
             }
             continue;
@@ -688,7 +690,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
             }),
         )?;
     }
-    // La config en dernier : sans elle, la sortie n'est pas chargeable.
+    // The config last: without it, the output cannot be loaded.
     write_json(
         &dst.join("config.json"),
         &output_config(&src_config, &plans, options)?,

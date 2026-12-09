@@ -1,13 +1,13 @@
-//! Endpoint embeddings OpenAI-compatible de `saragossa serve`.
+//! OpenAI-compatible embeddings endpoint of `saragossa serve`.
 //!
-//! `POST /v1/embeddings` : embedder sémantique e5-small (BERT 384-dim, Rust pur
-//! f32 CPU). Requête JSON `{"model", "input"}` où `input` est une chaîne OU un
-//! tableau de chaînes. Réponse :
+//! `POST /v1/embeddings` : semantic embedder e5-small (BERT 384-dim, pure Rust
+//! f32 CPU). JSON request `{"model", "input"}` where `input` is a string OR an
+//! array of strings. Response:
 //! `{"object":"list","data":[{"object":"embedding","index":i,"embedding":[…]}],"model":…}`.
 //!
-//! Le modèle est opt-in (`--embed-model <dir>`) et chargé paresseusement au
-//! premier appel — même patron que les endpoints audio ; sans configuration, la
-//! route renvoie une erreur 400 JSON claire.
+//! The model is opt-in (`--embed-model <dir>`) and loaded lazily on the
+//! first call, the same pattern as the audio endpoints; without configuration,
+//! the route returns a clear JSON 400 error.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -23,9 +23,9 @@ use super::http::send_json;
 use super::shared::SharedWeights;
 
 const EMBED_NOT_CONFIGURED: &str =
-    "endpoint embeddings non configuré: relancez saragossa serve avec --embed-model <dir>";
+    "endpoint embeddings not configured: restart saragossa serve with --embed-model <dir>";
 
-/// Etat embeddings du serveur : modèle e5-small chargé à la demande.
+/// Server embeddings state: e5-small model loaded on demand.
 pub(super) struct EmbeddingsState {
     shared: SharedWeights,
     path: Option<PathBuf>,
@@ -33,17 +33,17 @@ pub(super) struct EmbeddingsState {
 }
 
 impl EmbeddingsState {
-    /// Abandonne le modèle chargé (après une panique du moteur).
+    /// Drops the loaded model (after an engine panic).
     pub(super) fn invalidate(&mut self) {
         self.model = None;
     }
 
-    /// Libère le modèle ; vrai s'il était chargé.
+    /// Frees the model; true if it was loaded.
     pub(super) fn unload(&mut self) -> bool {
         self.model.take().is_some()
     }
 
-    /// Construit l'état embeddings depuis le chemin CLI, sans charger les poids.
+    /// Builds the embeddings state from the CLI path, without loading the weights.
     pub(super) fn new(args: &ServeArgs, shared: SharedWeights) -> Self {
         Self {
             shared,
@@ -52,17 +52,17 @@ impl EmbeddingsState {
         }
     }
 
-    /// Embede un passage et renvoie le vecteur L2-normalisé.
+    /// Embeds a passage and returns the L2-normalized vector.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le modèle n'est pas configuré ou si l'encodage échoue.
+    /// Returns an error if the model is not configured or if encoding fails.
     pub(super) fn embed(&mut self, text: &str) -> ServeResult<Vec<f32>> {
         self.ensure_loaded()?;
         let model = self
             .model
             .as_ref()
-            .ok_or_else(|| ServeError::args("modèle embeddings absent après chargement"))?;
+            .ok_or_else(|| ServeError::args("embeddings model missing after loading"))?;
         let vector = model.embed_passage(text).map_err(embed_error)?;
         Ok(vector.to_vec())
     }
@@ -77,7 +77,7 @@ impl EmbeddingsState {
             .ok_or_else(|| ServeError::args(EMBED_NOT_CONFIGURED))?;
         if !path.is_dir() {
             return Err(ServeError::args(format!(
-                "dossier modèle embeddings introuvable: {}",
+                "embeddings model directory not found: {}",
                 path.display()
             )));
         }
@@ -93,7 +93,7 @@ impl EmbeddingsState {
     }
 }
 
-/// Mappe une [`TextEmbedError`] en [`ServeError`] (misconfiguration serveur → 400).
+/// Maps a [`TextEmbedError`] to a [`ServeError`] (server misconfiguration → 400).
 fn embed_error(error: TextEmbedError) -> ServeError {
     ServeError::args(format!("embeddings: {error}"))
 }
@@ -105,7 +105,7 @@ pub(super) fn handle_embeddings<S: Write>(
     body: &[u8],
 ) -> ServeResult<()> {
     let request: EmbeddingsRequest = serde_json::from_slice(body)
-        .map_err(|e| ServeError::json("désérialisation embeddings", e))?;
+        .map_err(|e| ServeError::json("embeddings deserialization", e))?;
     let model = request
         .model
         .clone()
@@ -113,7 +113,7 @@ pub(super) fn handle_embeddings<S: Write>(
     let texts = request.input.into_texts();
     if texts.is_empty() {
         return Err(ServeError::Http(
-            "champ 'input' vide pour embeddings".to_string(),
+            "empty 'input' field for embeddings".to_string(),
         ));
     }
     let mut data = Vec::with_capacity(texts.len());
@@ -133,23 +133,23 @@ pub(super) fn handle_embeddings<S: Write>(
     send_json(stream, 200, &response, Vec::new())
 }
 
-/// Requête `/v1/embeddings`.
+/// `/v1/embeddings` request.
 #[derive(Debug, Deserialize)]
 struct EmbeddingsRequest {
-    /// Identifiant de modèle renvoyé tel quel (le serveur en expose un seul).
+    /// Model identifier returned as is (the server exposes only one).
     #[serde(default)]
     model: Option<String>,
-    /// Texte(s) à embeder : une chaîne ou un tableau de chaînes.
+    /// Text(s) to embed: a string or an array of strings.
     input: EmbeddingInput,
 }
 
-/// Champ `input` OpenAI : chaîne unique ou tableau de chaînes.
+/// OpenAI `input` field: a single string or an array of strings.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum EmbeddingInput {
-    /// Une seule chaîne.
+    /// A single string.
     One(String),
-    /// Plusieurs chaînes.
+    /// Several strings.
     Many(Vec<String>),
 }
 
@@ -162,7 +162,7 @@ impl EmbeddingInput {
     }
 }
 
-/// Réponse `/v1/embeddings`.
+/// `/v1/embeddings` response.
 #[derive(Debug, Serialize)]
 struct EmbeddingsResponse {
     object: &'static str,
@@ -170,7 +170,7 @@ struct EmbeddingsResponse {
     model: String,
 }
 
-/// Un vecteur d'embedding dans la réponse.
+/// One embedding vector in the response.
 #[derive(Debug, Serialize)]
 struct EmbeddingData {
     object: &'static str,
@@ -211,40 +211,40 @@ mod tests {
             model: "e5".to_string(),
         };
         let value: serde_json::Value =
-            serde_json::to_value(&response).expect("invariant: sérialisable");
+            serde_json::to_value(&response).expect("invariant: serializable");
         assert_eq!(value["object"], "list");
         assert_eq!(value["data"][0]["object"], "embedding");
         assert_eq!(value["data"][0]["index"], 0);
         let second = value["data"][0]["embedding"][1]
             .as_f64()
-            .expect("invariant: composante numérique");
+            .expect("invariant: numeric component");
         assert!((second - 0.2).abs() < 1e-6, "composante {second}");
         assert_eq!(value["model"], "e5");
     }
 
     #[test]
     fn embeddings_without_model_returns_clear_error() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = EmbeddingsState::new(&args, SharedWeights::default());
         let mut stream = Cursor::new(Vec::new());
         let body = br#"{"model":"e5","input":"bonjour"}"#;
 
         let error = handle_embeddings(&mut stream, &mut state, body)
-            .expect_err("invariant: embeddings non configuré refusé");
+            .expect_err("invariant: unconfigured embeddings are rejected");
 
-        assert!(error.to_string().contains("embeddings non configuré"));
+        assert!(error.to_string().contains("embeddings not configured"));
     }
 
     #[test]
     fn embeddings_rejects_empty_array() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = EmbeddingsState::new(&args, SharedWeights::default());
         let mut stream = Cursor::new(Vec::new());
         let body = br#"{"input":[]}"#;
 
         let error = handle_embeddings(&mut stream, &mut state, body)
-            .expect_err("invariant: input vide refusé");
+            .expect_err("invariant: empty input is rejected");
 
-        assert!(error.to_string().contains("'input' vide"));
+        assert!(error.to_string().contains("empty 'input' field"));
     }
 }

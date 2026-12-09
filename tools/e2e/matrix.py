@@ -319,7 +319,7 @@ class Matrix:
         body = self.chat_body()
         body["model"] = "e2e-unknown-model"
         resource = self.clients.anthropic.messages if anthropic else self.clients.openai.chat.completions
-        rejected(lambda: resource.create(**sdk_body(body, anthropic)), 404, anthropic, "modèle inconnu")
+        rejected(lambda: resource.create(**sdk_body(body, anthropic)), 404, anthropic, "unknown")
 
     def unloaded(self, endpoint):
         if endpoint == EMBED:
@@ -333,7 +333,7 @@ class Matrix:
                 wav.writeframes(b"\x00\x00" * 160)
             call = lambda: self.clients.openai.audio.transcriptions.create(
                 model="absent", file=("silence.wav", audio.getvalue(), "audio/wav"))
-        rejected(call, 400, contains="configur")
+        rejected(call, 400, contains="not configured")
 
     def build(self):
         from endpoints import add_cases

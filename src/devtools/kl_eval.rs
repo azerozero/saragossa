@@ -1,11 +1,11 @@
-//! KL(référence ‖ candidat) et accord top-1 en teacher forcing, portage de
+//! KL(reference || candidate) and top-1 agreement under teacher forcing, port of
 //! `tools/quant/kl_eval.py`.
 //!
-//! Même formule que le Python, `Σ p · (ln(p + 1e-9) − ln(q + 1e-9))` moyennée
-//! sur les positions, mais calculée en f64 au lieu du f32 MLX. Sur logits
-//! identiques, l'écart au Python se réduit donc à l'arrondi f32 de MLX ; les
-//! logits viennent ici du moteur et non de mlx-lm, l'écart de bout en bout
-//! reste à mesurer sur un vrai modèle.
+//! Same formula as the Python, `Σ p · (ln(p + 1e-9) − ln(q + 1e-9))` averaged
+//! over positions, but computed in f64 instead of MLX's f32. On identical
+//! logits, the gap to the Python is therefore reduced to MLX's f32 rounding; the
+//! logits come from this engine rather than mlx-lm, so the end-to-end gap
+//! remains to be measured on a real model.
 
 use std::fs;
 use std::path::Path;
@@ -13,7 +13,7 @@ use std::path::Path;
 use super::kl_ref::{normalize, top1};
 use crate::{InferError, Result, Tensor};
 
-/// Jeu figé de `kl_eval.py` : changer les prompts change les valeurs de KL.
+/// Frozen set from `kl_eval.py`: changing the prompts changes the KL values. The prompts stay in French on purpose.
 pub const DEFAULT_PROMPTS: [&str; 5] = [
     "Explique en détail pourquoi le ciel est bleu et comment fonctionne la diffusion de Rayleigh.",
     "Résume les causes principales de la Révolution française de 1789.",
@@ -28,12 +28,12 @@ fn invalid(message: impl Into<String>) -> InferError {
     InferError::Config(format!("kl-eval: {}", message.into()))
 }
 
-/// Un prompt par ligne non blanche, coupures de `str.splitlines()` ; jeu figé
-/// sans fichier.
+/// One prompt per non-blank line, split like `str.splitlines()`; frozen set
+/// without a file.
 ///
 /// # Errors
 ///
-/// Refuse un fichier illisible ou sans prompt exploitable.
+/// Rejects an unreadable file or one with no usable prompt.
 pub fn load_prompts(path: Option<&Path>) -> Result<Vec<String>> {
     let Some(path) = path else {
         return Ok(DEFAULT_PROMPTS.map(str::to_string).to_vec());
@@ -50,10 +50,7 @@ pub fn load_prompts(path: Option<&Path>) -> Result<Vec<String>> {
         .map(str::to_string)
         .collect();
     if prompts.is_empty() {
-        return Err(invalid(format!(
-            "aucun prompt exploitable dans {}",
-            path.display()
-        )));
+        return Err(invalid(format!("no usable prompt in {}", path.display())));
     }
     Ok(prompts)
 }
@@ -62,16 +59,16 @@ fn probabilities(logits: &[f32]) -> Result<Vec<f64>> {
     Ok(normalize(logits)?.into_iter().map(f64::exp).collect())
 }
 
-/// KL(référence ‖ candidat) moyenne et accord top-1 sur les positions d'un
-/// prompt, à partir des logits bruts `[T, V]` des deux modèles.
+/// Mean KL(reference || candidate) and top-1 agreement over the positions of a
+/// prompt, from the raw `[T, V]` logits of both models.
 ///
 /// # Errors
 ///
-/// Refuse des formes différentes ou vides et des logits non finis.
+/// Rejects different or empty shapes and non-finite logits.
 pub fn kl_and_agreement(reference: &Tensor, candidate: &Tensor) -> Result<(f64, f64)> {
     let (positions, _) = reference.as_matrix()?;
     if positions == 0 || reference.shape() != candidate.shape() {
-        return Err(invalid("formes [T, V] différentes ou vides"));
+        return Err(invalid("shapes [T, V] differ or are empty"));
     }
     let (mut divergence, mut agreement) = (0.0, 0.0);
     for row in 0..positions {
@@ -97,18 +94,17 @@ mod tests {
         Tensor::from_vec([rows.len(), rows[0].len()], data).expect("invariant: matrice")
     }
 
-    /// Valeurs de `kl_and_agreement` de `kl_eval.py` réécrit en Python pur
-    /// (f64, `math.exp`/`math.log`), sur deux positions et quatre classes.
+    /// Values of `kl_and_agreement` from `kl_eval.py` rewritten in pure Python
+    /// (f64, `math.exp`/`math.log`), on two positions and four classes.
     #[test]
     fn parity_with_kl_eval_formula() {
         let reference = matrix(&[&[1.0, 2.0, 0.5, -1.0], &[0.0, 0.0, 3.0, 1.0]]);
         let candidate = matrix(&[&[1.2, 1.8, 0.4, -0.5], &[0.1, 0.0, 2.5, 1.5]]);
-        let (kl, agreement) =
-            kl_and_agreement(&reference, &candidate).expect("invariant: métriques");
+        let (kl, agreement) = kl_and_agreement(&reference, &candidate).expect("invariant: metrics");
         assert!((kl - 0.043_577_677_686_705_035).abs() < 1e-15, "{kl}");
         assert_eq!(agreement, 1.0);
         let (same, agreement) =
-            kl_and_agreement(&reference, &reference).expect("invariant: identité");
+            kl_and_agreement(&reference, &reference).expect("invariant: identity");
         assert_eq!((same, agreement), (0.0, 1.0));
         let swapped = matrix(&[&[2.0, 1.0, 0.5, -1.0], &[0.0, 0.0, 3.0, 1.0]]);
         let (_, agreement) = kl_and_agreement(&reference, &swapped).expect("invariant: accord");
@@ -125,8 +121,8 @@ mod tests {
 
     #[test]
     fn prompts_follow_splitlines_and_skip_blank_lines() {
-        assert_eq!(load_prompts(None).expect("invariant: jeu figé").len(), 5);
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        assert_eq!(load_prompts(None).expect("invariant: frozen set").len(), 5);
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let path = dir.path().join("prompts.txt");
         fs::write(&path, "un\r\n  \ndeux\u{2028} trois \n").expect("invariant: fixture");
         assert_eq!(

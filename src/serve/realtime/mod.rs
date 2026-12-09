@@ -1,29 +1,29 @@
-//! `GET /v1/realtime` : boucle vocale en WebSocket, sous-ensemble de l'API
-//! Realtime OpenAI GA (texte et `audio/pcm`).
+//! `GET /v1/realtime`: WebSocket voice loop, a subset of the OpenAI GA
+//! Realtime API (text and `audio/pcm`).
 //!
-//! saragossa est le serveur de la boucle : le client envoie le PCM du micro,
-//! le serveur détecte les tours (VAD), transcrit, génère et synthétise.
+//! saragossa is the server side of the loop: the client sends the microphone
+//! PCM, the server detects turns (VAD), transcribes, generates and synthesizes.
 //!
-//! Threads : la connexion WebSocket garde son thread de connexion, qui est
-//! le seul écrivain de la socket (boucle de session). Un lecteur (second
-//! descripteur de la socket) décode les trames, lit les événements, tient le
-//! tampon d'entrée et la VAD, et pousse ses messages dans le canal de la
-//! session. Les inférences sont des jobs internes, chacun sur sa voie : la
-//! transcription d'un tour sur la voie STT, le LLM en flux sur le moteur
-//! principal, puis une clause à la fois, dans l'ordre, sur la voie TTS. La
-//! synthèse de la clause k recouvre donc la suite du LLM. Sous
-//! `SARAGOSSA_SERVE_AUDIO_LANES=0`, tout passe par le moteur principal : le LLM
-//! finit avant la première clause, sauf avec `--engines N > 1`.
+//! Threads: the WebSocket connection keeps its connection thread, which is the
+//! only writer of the socket (session loop). A reader (second descriptor of the
+//! socket) decodes frames, reads events, holds the input buffer and the VAD,
+//! and pushes its messages into the session channel. Inferences are internal
+//! jobs, each on its own lane: the transcription of a turn on the STT lane,
+//! the streamed LLM on the main engine, then one clause at a time, in order, on
+//! the TTS lane. Synthesis of clause k therefore overlaps the rest of the LLM.
+//! Under `SARAGOSSA_SERVE_AUDIO_LANES=0` everything goes through the main
+//! engine: the LLM finishes before the first clause, except with
+//! `--engines N > 1`.
 //!
-//! Interruption : un `speech_started` pendant une réponse (si
-//! `interrupt_response`) ou `response.cancel` périment le tour ; le decode ou
-//! la synthèse en cours s'arrêtent au token ou au lot suivant, et
-//! `response.done` part tout de suite avec `status: cancelled`.
+//! Interruption: a `speech_started` during a response (if
+//! `interrupt_response`) or `response.cancel` makes the turn stale; the decode
+//! or synthesis in progress stops at the next token or batch, and
+//! `response.done` is sent right away with `status: cancelled`.
 //!
-//! Limites : un modèle LLM par session (`?model=` ou le premier servi),
-//! mémoire de conversation bornée à [`MEMORY_TOKENS`] tokens estimés, pas
-//! d'outils, pas de sortie texte seule, `conversation.item.truncate` coupé à la
-//! clause entendue.
+//! Limits: one LLM model per session (`?model=` or the first served), a
+//! conversation memory bounded to [`MEMORY_TOKENS`] estimated tokens, no
+//! tools, no text-only output, `conversation.item.truncate` cut at the
+//! clause that was heard.
 
 mod clauses;
 mod events;
@@ -53,21 +53,21 @@ use super::protocol::ChatCompletionRequest;
 use super::state::ServeState;
 use super::streaming::CompletionStreamEvent;
 
-/// Délai d'inactivité de la socket (lecture comme écriture).
+/// Socket idle timeout (for reads and writes).
 const IDLE: Duration = Duration::from_secs(300);
-/// Message client maximal (base64) : environ 65 s de PCM 24 kHz.
+/// Maximum client message (base64): about 65 s of 24 kHz PCM.
 const MAX_MESSAGE: usize = 4 << 20;
-/// Messages comptés en attente de la boucle de session ; au-delà, un job qui
-/// produit des deltas coupe sa réponse (client trop lent) et le lecteur attend.
+/// Counted messages waiting for the session loop; beyond that, a job that
+/// produces deltas cuts its response (client too slow) and the reader waits.
 const CHANNEL: usize = 256;
-/// Mémoire de conversation, en tokens estimés.
+/// Conversation memory, in estimated tokens.
 const MEMORY_TOKENS: usize = 4096;
-/// Audio minimal d'un `input_audio_buffer.commit` (comme OpenAI).
+/// Minimum audio of an `input_audio_buffer.commit` (as in OpenAI).
 const MIN_COMMIT_MS: u64 = 100;
 const WHISPER_RATE: u32 = 16_000;
 
-/// Ce que la session demande au moteur : `ServeState` en production, un
-/// moteur simulé en test.
+/// What the session asks of the engine: `ServeState` in production, a
+/// simulated engine in tests.
 trait Engine {
     fn transcribe(&mut self, audio: &[f32], language: &str) -> ServeResult<String>;
     fn complete(
@@ -110,8 +110,8 @@ impl Engine for ServeState {
     ) -> ServeResult<()> {
         use super::audio::SpeechSynthesis;
         let audio = self.audio_mut();
-        // Même résolution de voix (repli compris) et même budget que
-        // `/v1/audio/speech`, d'où le même PCM.
+        // Same voice resolution (fallback included) and same budget as
+        // `/v1/audio/speech`, hence the same PCM.
         audio.configure_voice(voice, None)?;
         audio
             .synthesize_streaming(text, super::audio::speech_max_frames(text), on_audio)
@@ -120,22 +120,22 @@ impl Engine for ServeState {
 }
 
 type Work = Box<dyn FnOnce(&mut dyn Engine) + Send>;
-/// Met un job en file moteur ; `false` si la file est pleine.
+/// Queues a job on the engine; `false` if the queue is full.
 type Run<'a> = &'a dyn Fn(TurnToken, Lane, Work) -> bool;
 
-/// Sert une connexion `GET /v1/realtime` déjà authentifiée.
+/// Serves an already authenticated `GET /v1/realtime` connection.
 pub(super) fn handle<S: ServeStream>(
     mut socket: S,
     request: &mut HttpRequest,
     models: &[String],
     submit: &dyn Fn(TurnToken, Lane, EngineWork) -> bool,
 ) -> ServeResult<()> {
-    // Une page tierce ne doit pas piloter le micro et le LLM locaux.
+    // A third-party page must not drive the local microphone and LLM.
     if request
         .header("origin")
         .is_some_and(|origin| !loopback_origin(origin))
     {
-        return send_error(&mut socket, 403, "origine WebSocket non loopback refusée");
+        return send_error(&mut socket, 403, "non-loopback WebSocket origin refused");
     }
     let accept = match handshake(request) {
         Ok(accept) => accept,
@@ -147,7 +147,7 @@ pub(super) fn handle<S: ServeStream>(
     socket.configure(IDLE)?;
     let reader = socket
         .try_clone_stream()
-        .map_err(|e| ServeError::io("lecteur realtime", e))?;
+        .map_err(|e| ServeError::io("realtime reader", e))?;
     let mut head = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
     );
@@ -168,12 +168,12 @@ pub(super) fn handle<S: ServeStream>(
         )
     };
     let outcome = serve_session(reader, &mut socket, model, &run);
-    // Réveille le lecteur bloqué ; il sort aussi quand le canal se ferme.
+    // Wakes the blocked reader; it also exits when the channel closes.
     socket.shutdown_stream();
     outcome
 }
 
-/// `?model=` de l'URL OpenAI (`/v1/realtime?model=…`).
+/// `?model=` of the OpenAI URL (`/v1/realtime?model=...`).
 fn query_model(query: &str) -> Option<String> {
     query
         .split('&')
@@ -182,10 +182,9 @@ fn query_model(query: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Sous-protocole renvoyé : `realtime` s'il est proposé. Un sous-protocole
-/// porteur de clé (`bearer.`, `openai-insecure-api-key.`) n'est jamais
-/// renvoyé ; un navigateur doit donc proposer aussi `realtime`, comme le
-/// client OpenAI.
+/// Subprotocol sent back: `realtime` if offered. A key-carrying subprotocol
+/// (`bearer.`, `openai-insecure-api-key.`) is never sent back; a browser must
+/// therefore also offer `realtime`, like the OpenAI client.
 fn chosen_protocol(offered: Option<&str>) -> Option<&'static str> {
     offered
         .unwrap_or("")
@@ -194,7 +193,7 @@ fn chosen_protocol(offered: Option<&str>) -> Option<&'static str> {
         .then_some("realtime")
 }
 
-/// Message vers la boucle de session, du lecteur ou d'un job moteur.
+/// Message to the session loop, from the reader or from an engine job.
 enum Msg {
     Client(ClientEvent),
     SessionUpdated,
@@ -206,7 +205,7 @@ enum Msg {
         item_id: String,
         audio_end_ms: u64,
     },
-    /// Audio validé, à 16 kHz ; `respond` : réponse automatique (VAD).
+    /// Committed audio at 16 kHz; `respond`: automatic response (VAD).
     Committed {
         item_id: String,
         audio: Vec<f32>,
@@ -219,7 +218,7 @@ enum Msg {
         event_id: Option<String>,
     },
     Pong(Vec<u8>),
-    /// Fin de lecture, avec le code de fermeture à renvoyer.
+    /// End of reading, with the close code to send back.
     Closed(u16),
     Transcribed {
         item_id: String,
@@ -243,9 +242,9 @@ enum Msg {
     },
 }
 
-/// Canal vers la session. Non borné, mais les messages comptés (lecteur,
-/// deltas LLM, audio) sont plafonnés à [`CHANNEL`] en attente ; les fins de
-/// job, rares et petites, ne sont jamais refusées ni perdues.
+/// Channel to the session. Unbounded, but counted messages (reader, LLM
+/// deltas, audio) are capped at [`CHANNEL`] pending; job completions, which are
+/// rare and small, are never refused or lost.
 #[derive(Clone)]
 struct Outbox {
     tx: Sender<(bool, Msg)>,
@@ -253,9 +252,9 @@ struct Outbox {
 }
 
 impl Outbox {
-    /// Prend une place parmi [`CHANNEL`], atomiquement ; `false` si plein.
+    /// Takes a slot among [`CHANNEL`], atomically; `false` if full.
     fn reserve(&self) -> bool {
-        // NOTE: compare-exchange plutôt que `fetch_update`, comme
+        // NOTE: compare-exchange rather than `fetch_update`, like
         // `Reservation::acquire` (MSRV 1.85).
         let mut pending = self.pending.load(Ordering::Acquire);
         while pending < CHANNEL {
@@ -272,8 +271,8 @@ impl Outbox {
         false
     }
 
-    /// Rend une place, sans passer sous zéro : la session peut avoir remis
-    /// le compteur à 0 entre `reserve` et un `send` refusé.
+    /// Gives a slot back without going below zero: the session may have reset
+    /// the counter to 0 between `reserve` and a refused `send`.
     fn release(&self) {
         let mut pending = self.pending.load(Ordering::Acquire);
         while pending > 0 {
@@ -289,30 +288,30 @@ impl Outbox {
         }
     }
 
-    /// Delta ou audio d'un job : refusé si la session est en retard
-    /// (`WouldBlock`) ou partie (`BrokenPipe`) ; le job s'arrête alors.
+    /// Delta or audio from a job: refused if the session is behind
+    /// (`WouldBlock`) or gone (`BrokenPipe`); the job then stops.
     fn try_stream(&self, msg: Msg) -> io::Result<()> {
         if !self.reserve() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "client realtime trop lent, réponse coupée",
+                "realtime client too slow, response cut",
             ));
         }
         if self.tx.send((true, msg)).is_err() {
             self.release();
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "session realtime fermée",
+                "realtime session closed",
             ));
         }
         Ok(())
     }
 
-    /// Message du lecteur : attend de la place (contre-pression sur le
-    /// client) ; `false` si la session est partie.
+    /// Message from the reader: waits for a slot (backpressure on the
+    /// client); `false` if the session is gone.
     ///
-    /// ponytail: sondage toutes les 5 ms, un `Condvar` si la latence du
-    /// lecteur sous contre-pression compte.
+    /// ponytail: polls every 5 ms; use a `Condvar` if the reader latency under
+    /// backpressure matters.
     fn send_waiting(&self, msg: Msg) -> bool {
         while !self.reserve() {
             thread::sleep(Duration::from_millis(5));
@@ -324,14 +323,14 @@ impl Outbox {
         true
     }
 
-    /// Fin de job : toujours remise tant que la session vit.
+    /// Job completion: always delivered while the session lives.
     fn send_final(&self, msg: Msg) {
         let _ = self.tx.send((false, msg));
     }
 }
 
-/// Résultat d'un job moteur : envoyé une fois, ou `fallback` si le job
-/// panique en cours de route (créé au début du job, sur le thread moteur).
+/// Result of an engine job: sent once, or `fallback` if the job panics midway
+/// (created at the start of the job, on the engine thread).
 struct Reply {
     tx: Outbox,
     fallback: Option<Msg>,
@@ -359,7 +358,7 @@ impl Drop for Reply {
     }
 }
 
-/// Identifiants `prefix_n` uniques par session.
+/// `prefix_n` identifiers, unique per session.
 #[derive(Default)]
 struct Ids(AtomicU64);
 
@@ -373,7 +372,7 @@ fn lock(config: &Mutex<SessionConfig>) -> MutexGuard<'_, SessionConfig> {
     config.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Lance le lecteur, puis tient la boucle de session jusqu'à la fermeture.
+/// Starts the reader, then runs the session loop until close.
 fn serve_session<R, W>(
     reader: R,
     out: &mut W,
@@ -396,7 +395,7 @@ where
         thread::Builder::new()
             .name("saragossa-realtime-read".to_string())
             .spawn(move || read_loop(reader, &tx, &config, &ids))
-            .map_err(|e| ServeError::io("thread lecteur realtime", e))?;
+            .map_err(|e| ServeError::io("realtime reader thread", e))?;
     }
     let turns = Turns::default();
     let mut session = Session {
@@ -417,13 +416,13 @@ where
     };
     let outcome = session.run(&rx);
     turns.close();
-    // Débloque un lecteur en attente de place : son envoi suivant échoue.
+    // Unblocks a reader waiting for a slot: its next send fails.
     session.tx.pending.store(0, Ordering::Release);
     drop(rx);
     outcome
 }
 
-/// Lit les trames du client jusqu'à la fermeture ou une erreur.
+/// Reads client frames until close or an error.
 fn read_loop(mut reader: impl Read, tx: &Outbox, config: &Mutex<SessionConfig>, ids: &Ids) {
     let mut input = InputBuffer::default();
     let mut speech_item = None;
@@ -458,7 +457,7 @@ fn read_loop(mut reader: impl Read, tx: &Outbox, config: &Mutex<SessionConfig>, 
             10 => continue,
             1 if !fragmented => message = bytes,
             0 if fragmented => message.extend(bytes),
-            // Binaire ou fragmentation invalide.
+            // Binary or invalid fragmentation.
             _ => break 1002,
         }
         fragmented = !fin;
@@ -478,8 +477,8 @@ fn read_loop(mut reader: impl Read, tx: &Outbox, config: &Mutex<SessionConfig>, 
     tx.send_final(Msg::Closed(code));
 }
 
-/// Traite un événement client côté lecteur : audio et configuration ici,
-/// le reste part à la session.
+/// Handles a client event on the reader side: audio and configuration here,
+/// the rest goes to the session.
 fn on_text(
     text: &[u8],
     input: &mut InputBuffer,
@@ -551,7 +550,7 @@ fn on_text(
             if input.buffered_ms() < MIN_COMMIT_MS {
                 return vec![Msg::Error {
                     code: "input_audio_buffer_commit_empty",
-                    message: format!("tampon audio d'entrée sous {MIN_COMMIT_MS} ms"),
+                    message: format!("input audio buffer below {MIN_COMMIT_MS} ms"),
                     event_id: None,
                 }];
             }
@@ -568,7 +567,7 @@ fn on_text(
     }
 }
 
-/// Audio validé, ramené à 16 kHz pour Whisper.
+/// Committed audio, resampled to 16 kHz for Whisper.
 fn committed(item_id: String, audio: &[f32], rate: u32, respond: bool) -> Msg {
     match saragossa::wire_audio::downsample(audio, rate, WHISPER_RATE) {
         Ok(audio) => Msg::Committed {
@@ -584,14 +583,14 @@ fn committed(item_id: String, audio: &[f32], rate: u32, respond: bool) -> Msg {
     }
 }
 
-/// PCM s16le mono en base64 → f32, à l'échelle du décodeur WAV de
-/// `/v1/audio/transcriptions` (même PCM, même transcription).
+/// Base64 mono s16le PCM to f32, scaled like the WAV decoder of
+/// `/v1/audio/transcriptions` (same PCM, same transcription).
 fn decode_pcm16(audio: &str) -> Result<Vec<f32>, String> {
     let bytes = STANDARD
         .decode(audio)
-        .map_err(|e| format!("audio base64 invalide: {e}"))?;
+        .map_err(|e| format!("invalid base64 audio: {e}"))?;
     if bytes.len() % 2 != 0 {
-        return Err("PCM16 attendu : nombre d'octets impair".to_string());
+        return Err("PCM16 expected: odd number of bytes".to_string());
     }
     Ok(bytes
         .chunks_exact(2)
@@ -599,16 +598,16 @@ fn decode_pcm16(audio: &str) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-/// Item de conversation gardé pour les tours suivants.
+/// Conversation item kept for the following turns.
 struct Entry {
     id: String,
     role: String,
     text: String,
-    /// Fin audio (ms) et longueur de texte de chaque clause synthétisée.
+    /// Audio end (ms) and text length of each synthesized clause.
     cuts: Vec<(u64, usize)>,
 }
 
-/// Historique borné : les plus anciens items partent d'abord.
+/// Bounded history: the oldest items go first.
 #[derive(Default)]
 struct Memory {
     items: VecDeque<Entry>,
@@ -627,13 +626,13 @@ impl Memory {
         }
     }
 
-    // ponytail: estimation à 3 octets par token, sans tokenizer sur ce
-    // thread ; compter avec le tokenizer du modèle si la borne doit être exacte.
+    // ponytail: estimate of 3 bytes per token, no tokenizer on this thread;
+    // count with the model tokenizer if the bound must be exact.
     fn tokens(&self) -> usize {
         self.items.iter().map(|e| e.text.len().div_ceil(3)).sum()
     }
 
-    /// Coupe un item assistant à la dernière clause finie avant `audio_end_ms`.
+    /// Cuts an assistant item at the last finished clause before `audio_end_ms`.
     fn truncate(&mut self, id: &str, audio_end_ms: u64) -> bool {
         let Some(entry) = self
             .items
@@ -673,28 +672,28 @@ impl Memory {
         if let Some(max_tokens) = config.max_output_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
-        serde_json::from_value(body).map_err(|e| ServeError::json("requête chat realtime", e))
+        serde_json::from_value(body).map_err(|e| ServeError::json("realtime chat request", e))
     }
 }
 
-/// Réponse en cours.
+/// Response in progress.
 struct Response {
     seq: u64,
     id: String,
     item_id: String,
     clauses: Clauses,
     queue: VecDeque<String>,
-    /// LLM terminé.
+    /// LLM finished.
     completed: bool,
-    /// Une clause est en synthèse.
+    /// A clause is being synthesized.
     speaking: bool,
-    /// Texte des clauses parties en `output_audio_transcript.delta`.
+    /// Text of the clauses sent as `output_audio_transcript.delta`.
     transcript: String,
     cuts: Vec<(u64, usize)>,
     samples: u64,
 }
 
-/// Boucle de session, seule écrivaine de la socket.
+/// Session loop, the only writer of the socket.
 struct Session<'a, W> {
     id: String,
     out: &'a mut W,
@@ -706,7 +705,7 @@ struct Session<'a, W> {
     memory: Memory,
     response: Option<Response>,
     seq: u64,
-    /// Transcriptions en cours : une réponse demandée les attend.
+    /// Transcriptions in progress: a requested response waits for them.
     transcribing: usize,
     auto_respond: bool,
     manual_respond: bool,
@@ -739,8 +738,7 @@ impl<W: Write> Session<'_, W> {
         if let Some(fields) = event.as_object_mut() {
             fields.insert("event_id".to_string(), json!(self.ids.next("event")));
         }
-        let text =
-            serde_json::to_vec(&event).map_err(|e| ServeError::json("événement realtime", e))?;
+        let text = serde_json::to_vec(&event).map_err(|e| ServeError::json("realtime event", e))?;
         write_frame(self.out, 1, &text)
     }
 
@@ -804,7 +802,7 @@ impl<W: Write> Session<'_, W> {
                             "item_id": item_id, "content_index": 0, "transcript": text}),
                         )?;
                         if text.trim().is_empty() {
-                            // Bruit pris pour de la parole : pas de réponse automatique.
+                            // Noise mistaken for speech: no automatic response.
                             self.auto_respond = false;
                         } else {
                             self.memory.push(item_id, "user", text, Vec::new());
@@ -865,7 +863,7 @@ impl<W: Write> Session<'_, W> {
                 }
                 Err(message) => self.fail(&message),
             },
-            // Message d'un tour périmé (interrompu ou fini).
+            // Message from a stale turn (interrupted or finished).
             Msg::Delta { .. } | Msg::Completed { .. } | Msg::Audio { .. } | Msg::Spoken { .. } => {
                 Ok(())
             }
@@ -910,14 +908,14 @@ impl<W: Write> Session<'_, W> {
                 audio_end_ms,
             } => {
                 if !self.memory.truncate(&item_id, audio_end_ms) {
-                    return self.error("item_not_found", "item assistant inconnu");
+                    return self.error("item_not_found", "unknown assistant item");
                 }
                 self.send(
                     json!({"type": "conversation.item.truncated", "item_id": item_id,
                     "content_index": content_index, "audio_end_ms": audio_end_ms}),
                 )
             }
-            // Traités par le lecteur.
+            // Handled by the reader.
             ClientEvent::SessionUpdate { .. }
             | ClientEvent::Append { .. }
             | ClientEvent::Commit {}
@@ -934,7 +932,7 @@ impl<W: Write> Session<'_, W> {
                 tx,
                 Msg::Transcribed {
                     item_id: job_item.clone(),
-                    result: Err("transcription interrompue".to_string()),
+                    result: Err("transcription interrupted".to_string()),
                 },
             );
             let result = engine
@@ -946,7 +944,7 @@ impl<W: Write> Session<'_, W> {
             });
         });
         if !(self.run)(self.turns.session_token(), Lane::Stt, work) {
-            return self.error("queue_full", "file d'inférence pleine, tour ignoré");
+            return self.error("queue_full", "inference queue full, turn ignored");
         }
         self.transcribing += 1;
         Ok(())
@@ -956,12 +954,12 @@ impl<W: Write> Session<'_, W> {
         if self.response.is_some() {
             return self.error(
                 "conversation_already_has_active_response",
-                "une réponse est déjà en cours",
+                "a response is already in progress",
             );
         }
         let config = lock(&self.config).clone();
         let Some(model) = config.model.clone() else {
-            return self.error("model_not_found", "aucun modèle LLM servi");
+            return self.error("model_not_found", "no LLM model served");
         };
         let chat = match self.memory.chat(&config, model) {
             Ok(chat) => chat,
@@ -1006,7 +1004,7 @@ impl<W: Write> Session<'_, W> {
                 tx.clone(),
                 Msg::Completed {
                     seq,
-                    result: Err("génération interrompue".to_string()),
+                    result: Err("generation interrupted".to_string()),
                 },
             );
             let result = engine.complete(chat, &mut |delta| {
@@ -1028,8 +1026,8 @@ impl<W: Write> Session<'_, W> {
         Ok(())
     }
 
-    /// Lance la clause suivante si aucune n'est en synthèse ; finit la
-    /// réponse quand LLM et clauses sont épuisés.
+    /// Starts the next clause if none is being synthesized; finishes the
+    /// response when the LLM and the clauses are exhausted.
     fn pump(&mut self) -> ServeResult<()> {
         let Some(mut r) = self.response.take() else {
             return Ok(());
@@ -1069,7 +1067,7 @@ impl<W: Write> Session<'_, W> {
                 tx.clone(),
                 Msg::Spoken {
                     seq,
-                    result: Err("synthèse interrompue".to_string()),
+                    result: Err("synthesis interrupted".to_string()),
                 },
             );
             let result = engine.speak(&text, voice.as_deref(), &mut |samples| {
@@ -1093,7 +1091,7 @@ impl<W: Write> Session<'_, W> {
     }
 
     fn queue_full(&mut self) -> ServeResult<()> {
-        self.error("queue_full", "file d'inférence pleine, réponse abandonnée")?;
+        self.error("queue_full", "inference queue full, response dropped")?;
         self.abort("failed", None)
     }
 
@@ -1106,12 +1104,12 @@ impl<W: Write> Session<'_, W> {
         self.abort("cancelled", Some(reason))
     }
 
-    /// Termine la réponse en cours avant la fin du LLM ou des clauses.
+    /// Ends the response in progress before the LLM or the clauses finish.
     fn abort(&mut self, status: &str, reason: Option<&str>) -> ServeResult<()> {
         let Some(r) = self.response.take() else {
             return Ok(());
         };
-        // Les jobs encore en file ou en cours voient leur tour périmé.
+        // Jobs still queued or running see their turn become stale.
         self.turns.cancel();
         self.finish(r, status, reason)
     }
@@ -1126,7 +1124,7 @@ impl<W: Write> Session<'_, W> {
                 "response_id": r.id, "item_id": r.item_id, "output_index": 0,
                 "content_index": 0, "transcript": r.transcript}))?;
         }
-        // Interrompue : la mémoire garde les clauses entièrement synthétisées.
+        // Interrupted: the memory keeps the fully synthesized clauses.
         let heard = if status == "completed" {
             r.transcript.len()
         } else {

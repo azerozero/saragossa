@@ -1,4 +1,4 @@
-//! Mesures locales ABBA, exclues des gates fonctionnelles.
+//! Local ABBA measurements, excluded from the functional gates.
 use super::test_support::{headers, pair, service};
 use super::*;
 use std::io::{BufRead, BufReader};
@@ -20,7 +20,7 @@ pub(super) fn low_load() {
         .trim()
         .parse()
         .unwrap();
-    assert!(load < 2.0, "mesure annulée: load1={load} >= 2");
+    assert!(load < 2.0, "measurement cancelled: load1={load} >= 2");
 }
 fn chunk(reader: &mut impl BufRead) -> Vec<u8> {
     let mut line = String::new();
@@ -110,7 +110,7 @@ pub(super) fn tcp_trial(ws: bool) -> Timing {
     }
 }
 pub(super) fn abba(name: &str, mut candidate: impl FnMut() -> Timing) {
-    // Warm-up hors mesure, mêmes poids et mêmes hops pour chaque transport.
+    // Warm-up outside the measurement, same weights and same hops for each transport.
     low_load();
     tcp_trial(false);
     candidate();
@@ -121,7 +121,7 @@ pub(super) fn abba(name: &str, mut candidate: impl FnMut() -> Timing) {
             .parse::<usize>()
             .ok()
             .filter(|n| *n > 0)
-            .unwrap_or_else(|| panic!("SARAGOSSA_ABBA_BLOCKS invalide ou nul: {v:?}")),
+            .unwrap_or_else(|| panic!("SARAGOSSA_ABBA_BLOCKS invalid or zero: {v:?}")),
         Err(_) => 6,
     };
     for _ in 0..blocks {

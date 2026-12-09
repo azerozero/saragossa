@@ -1,7 +1,7 @@
-//! Inventaire de la source FP8, plan des shards de sortie et écriture en flux.
+//! Inventory of the FP8 source, output shard plan and streaming write.
 //!
-//! La source est lue par `pread` borné (aucun mmap) : la mémoire résidente ne
-//! dépend que des blocs en cours, jamais des 186 Go de la source.
+//! The source is read with bounded `pread` (no mmap): resident memory depends
+//! only on the blocks in flight, never on the 186 GB of the source.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -28,17 +28,17 @@ use crate::safetensor::{pread_exact, pwrite_all};
 use crate::{InferError, Result};
 
 #[cfg(not(target_endian = "little"))]
-compile_error!("le convertisseur écrit les U32/BF16 safetensors en little-endian natif");
+compile_error!("the converter writes U32/BF16 safetensors in native little-endian");
 
-/// Experts quantifiés en parallèle avant écriture séquentielle (~300 Mo en vol).
+/// Experts quantized in parallel before the sequential write (~300 MB in flight).
 const EXPERT_CHUNK: usize = 32;
-/// Éléments f32 par bloc de lignes d'une matrice dense (~64 Mo).
+/// f32 elements per row block of a dense matrix (~64 MB).
 const DENSE_BLOCK_ELEMENTS: usize = 16 * 1024 * 1024;
-/// Lignes par tâche rayon dans un bloc dense.
+/// Rows per rayon task in a dense block.
 const ROWS_PER_TASK: usize = 64;
-/// Taille des morceaux de copie brute et de hachage.
+/// Size of the chunks used for raw copy and hashing.
 pub(crate) const IO_CHUNK: usize = 64 * 1024 * 1024;
-/// Nombre de shards du tronc : 16 de trois couches + 1 de tenseurs globaux.
+/// Number of trunk shards: 16 of three layers + 1 of global tensors.
 const LAYERS_PER_SHARD: usize = 3;
 
 pub(crate) fn io_err(path: &Path, source: std::io::Error) -> InferError {
@@ -58,7 +58,7 @@ fn element_count(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
-/// Tenseur source localisé.
+/// Located source tensor.
 #[derive(Clone, Debug)]
 pub(crate) struct TensorRef {
     pub(crate) name: String,
@@ -69,31 +69,31 @@ pub(crate) struct TensorRef {
     pub(crate) shape: Vec<usize>,
 }
 
-/// Checkpoint source : en-têtes et descripteurs ouverts une fois.
+/// Source checkpoint: headers and descriptors opened once.
 pub(crate) struct Source {
     pub(crate) dir: PathBuf,
     pub(crate) headers: Vec<ShardHeader>,
-    /// Octets de l'index lu, ou index canonique synthétisé pour une source
-    /// mono-fichier (`model.safetensors` seul, Llama 3.2 1B) : identité de reprise.
+    /// Bytes of the index read, or a canonical index synthesized for a
+    /// single-file source (`model.safetensors` alone, Llama 3.2 1B): resume identity.
     pub(crate) index: Vec<u8>,
     files: Vec<File>,
 }
 
 impl Source {
-    /// Ouvre la source et contrôle la cohérence index ↔ en-têtes.
+    /// Opens the source and checks index <-> header consistency.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'index, un en-tête ou un shard manque, ou si un
-    /// tenseur est absent, dupliqué ou affecté à un autre shard que l'index.
+    /// Returns an error if the index, a header or a shard is missing, or if a
+    /// tensor is absent, duplicated or assigned to a shard other than the index's.
     pub(crate) fn open(dir: &Path) -> Result<(Self, Vec<TensorRef>)> {
         let index_path = dir.join("model.safetensors.index.json");
         let single = dir.join("model.safetensors");
         let raw = match std::fs::read(&index_path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && single.is_file() => {
-                // Tri explicite (serde_json garde l'ordre d'insertion) : index
-                // déterministe pour un même en-tête.
+                // Explicit sort (serde_json keeps insertion order): deterministic
+                // index for a given header.
                 let mut names: Vec<String> =
                     read_shard_header(&single)?.tensors.into_keys().collect();
                 names.sort();
@@ -118,7 +118,7 @@ impl Source {
         let weight_map = index
             .get("weight_map")
             .and_then(|value| value.as_object())
-            .ok_or_else(|| InferError::Config("index sans weight_map".to_string()))?;
+            .ok_or_else(|| InferError::Config("index without weight_map".to_string()))?;
         let mut shard_names: Vec<String> = weight_map
             .values()
             .filter_map(|value| value.as_str().map(str::to_string))
@@ -144,7 +144,7 @@ impl Source {
                 let expected = weight_map.get(name).and_then(|value| value.as_str());
                 if expected != Some(shard_names[shard].as_str()) {
                     return Err(InferError::Config(format!(
-                        "index/en-tête incohérents pour {name}: index={expected:?}, shard={}",
+                        "index/header mismatch for {name}: index={expected:?}, shard={}",
                         shard_names[shard]
                     )));
                 }
@@ -162,7 +162,7 @@ impl Source {
         }
         if seen != weight_map.len() {
             return Err(InferError::Config(format!(
-                "index: {} entrées, en-têtes: {seen} tenseurs",
+                "index: {} entries, headers: {seen} tensors",
                 weight_map.len()
             )));
         }
@@ -178,11 +178,11 @@ impl Source {
         ))
     }
 
-    /// Lit `len` octets à partir de `start` dans les données du tenseur.
+    /// Reads `len` bytes from `start` in the tensor data.
     pub(crate) fn read(&self, tensor: &TensorRef, start: usize, len: usize) -> Result<Vec<u8>> {
         if start + len > tensor.len {
             return Err(InferError::Shape(format!(
-                "lecture hors tenseur {}: {start}+{len} > {}",
+                "read outside tensor {}: {start}+{len} > {}",
                 tensor.name, tensor.len
             )));
         }
@@ -197,13 +197,13 @@ impl Source {
     }
 }
 
-/// Poids et échelle d'un expert en cours d'inventaire.
+/// Weight and scale of an expert being inventoried.
 type ExpertSlot = (Option<TensorRef>, Option<TensorRef>);
 
-/// Plage `[début, fin)` de chaque tenseur dans les données d'un shard.
+/// `[start, end)` range of each tensor in the data of a shard.
 pub(crate) type Offsets = HashMap<String, (u64, u64)>;
 
-/// Taille en octets d'un élément safetensors.
+/// Size in bytes of a safetensors element.
 fn dtype_size(dtype: Dtype) -> Option<usize> {
     match dtype {
         Dtype::BOOL | Dtype::U8 | Dtype::I8 | Dtype::F8_E4M3 | Dtype::F8_E5M2 => Some(1),
@@ -214,9 +214,9 @@ fn dtype_size(dtype: Dtype) -> Option<usize> {
     }
 }
 
-/// Invariants physiques d'un shard source : longueur = produit(forme) ×
-/// taille(dtype), aucun chevauchement, toutes les plages dans le fichier
-/// (arithmétique vérifiée).
+/// Physical invariants of a source shard: length = product(shape) ×
+/// size(dtype), no overlap, all ranges inside the file
+/// (checked arithmetic).
 fn validate_layout(header: &ShardHeader, file_len: u64) -> Result<()> {
     let path = header.path.display();
     let mut ranges = Vec::with_capacity(header.tensors.len());
@@ -230,23 +230,23 @@ fn validate_layout(header: &ShardHeader, file_len: u64) -> Result<()> {
             .shape
             .iter()
             .try_fold(size, |acc, dim| acc.checked_mul(*dim))
-            .ok_or_else(|| InferError::Shape(format!("{path}: {name}: forme trop grande")))?;
+            .ok_or_else(|| InferError::Shape(format!("{path}: {name}: shape too large")))?;
         let len = end.checked_sub(start).ok_or_else(|| {
-            InferError::Shape(format!("{path}: {name}: plage inversée [{start}, {end})"))
+            InferError::Shape(format!("{path}: {name}: inverted range [{start}, {end})"))
         })?;
         if len != expected {
             return Err(InferError::Shape(format!(
-                "{path}: {name}: {len} octets pour {:?} {:?} ({expected} attendus)",
+                "{path}: {name}: {len} bytes for {:?} {:?} ({expected} expected)",
                 entry.dtype, entry.shape
             )));
         }
         let physical_end = header
             .data_start
             .checked_add(end as u64)
-            .ok_or_else(|| InferError::Shape(format!("{path}: {name}: offset trop grand")))?;
+            .ok_or_else(|| InferError::Shape(format!("{path}: {name}: offset too large")))?;
         if physical_end > file_len {
             return Err(InferError::Shape(format!(
-                "{path}: {name}: plage hors fichier ({physical_end} > {file_len})"
+                "{path}: {name}: range outside file ({physical_end} > {file_len})"
             )));
         }
         ranges.push((start, end, name));
@@ -255,22 +255,20 @@ fn validate_layout(header: &ShardHeader, file_len: u64) -> Result<()> {
     for pair in ranges.windows(2) {
         let ((_, end, a), (start, _, b)) = (pair[0], pair[1]);
         if start < end {
-            return Err(InferError::Shape(format!(
-                "{path}: {a} et {b} se chevauchent"
-            )));
+            return Err(InferError::Shape(format!("{path}: {a} and {b} overlap")));
         }
     }
     Ok(())
 }
 
-/// Source d'un expert : poids FP8 et échelle par blocs.
+/// Source of an expert: FP8 weight and block scale.
 #[derive(Clone, Debug)]
 pub(crate) struct ExpertSrc {
     pub(crate) weight: TensorRef,
     pub(crate) scale: TensorRef,
 }
 
-/// Compteurs de la partition, publiés dans le manifeste.
+/// Partition counters, published in the manifest.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Counts {
     pub experts: usize,
@@ -284,25 +282,25 @@ pub struct Counts {
     pub vision_excluded: usize,
 }
 
-/// Partition complète et validée de la source.
+/// Complete, validated partition of the source.
 pub(crate) struct Inventory {
     pub(crate) experts: BTreeMap<(ExpertGroup, Proj), Vec<ExpertSrc>>,
-    /// Tenseurs non experts conservés : rôle, source, nom et placement de sortie.
+    /// Kept non-expert tensors: role, source, output name and placement.
     pub(crate) others: Vec<(Role, TensorRef, String, Placement)>,
     pub(crate) ngram: Vec<TensorRef>,
     pub(crate) ngram_scale: TensorRef,
     pub(crate) vision: Vec<String>,
     pub(crate) counts: Counts,
-    /// Couche PLE (indice 0-based), lue dans la config.
+    /// PLE layer (0-based index), read from the config.
     pub(crate) ple_layer: usize,
 }
 
-/// Paramètres structurels attendus, lus dans la config source.
+/// Expected structural parameters, read from the source config.
 #[derive(Clone, Debug)]
 pub(crate) struct Expected {
     pub(crate) layer_types: Vec<LayerType>,
     pub(crate) mtp_type: Option<LayerType>,
-    /// Couche PLE, indice 0-based (`ple_layer_ids` est 1-indexé).
+    /// PLE layer, 0-based index (`ple_layer_ids` is 1-indexed).
     pub(crate) ple_layer: usize,
     pub(crate) layers: usize,
     pub(crate) experts: usize,
@@ -323,56 +321,56 @@ fn check_role_dtype(role: Role, tensor: &TensorRef) -> Result<()> {
     match role {
         Role::Affine { bits } => {
             require(tensor.dtype == Dtype::BF16, || {
-                format!("{name}: dense attendu BF16, reçu {:?}", tensor.dtype)
+                format!("{name}: dense expected BF16, got {:?}", tensor.dtype)
             })?;
             let [rows, cols] = tensor.shape[..] else {
                 return Err(InferError::Dimension(format!(
-                    "{name}: dense attendu rang 2, reçu {:?}",
+                    "{name}: dense expected rank 2, got {:?}",
                     tensor.shape
                 )));
             };
             require(rows > 0 && cols > 0, || {
-                format!("{name}: matrice vide {:?}", tensor.shape)
+                format!("{name}: empty matrix {:?}", tensor.shape)
             })?;
             require(cols % GROUP_SIZE == 0 && (cols * bits) % 32 == 0, || {
-                format!("{name}: {cols} colonnes incompatibles avec u{bits} gs{GROUP_SIZE}")
+                format!("{name}: {cols} columns incompatible with u{bits} gs{GROUP_SIZE}")
             })
         }
         Role::Copy => require(
             matches!(tensor.dtype, Dtype::BF16 | Dtype::F32 | Dtype::F16),
-            || format!("{name}: copie flottante attendue, reçu {:?}", tensor.dtype),
+            || format!("{name}: float copy expected, got {:?}", tensor.dtype),
         ),
         Role::CopyI64 => require(tensor.dtype == Dtype::I64, || {
-            format!("{name}: I64 attendu, reçu {:?}", tensor.dtype)
+            format!("{name}: I64 expected, got {:?}", tensor.dtype)
         }),
         Role::NgramScale => require(
             tensor.dtype == Dtype::BF16 && element_count(&tensor.shape) == 1,
-            || format!("{name}: échelle n-gram BF16 scalaire attendue"),
+            || format!("{name}: scalar BF16 n-gram scale expected"),
         ),
         Role::NgramShard(_) => require(
             tensor.dtype == Dtype::F8_E4M3 && tensor.shape.len() == 2,
-            || format!("{name}: shard n-gram F8_E4M3 rang 2 attendu"),
+            || format!("{name}: rank-2 F8_E4M3 n-gram shard expected"),
         ),
         Role::Expert { .. } => require(
             tensor.dtype == Dtype::F8_E4M3 && tensor.shape.len() == 2,
-            || format!("{name}: expert F8_E4M3 rang 2 attendu"),
+            || format!("{name}: rank-2 F8_E4M3 expert expected"),
         ),
         Role::ExpertScale { .. } => require(
             tensor.dtype == Dtype::BF16 && tensor.shape.len() == 2,
-            || format!("{name}: échelle d'expert BF16 rang 2 attendue"),
+            || format!("{name}: rank-2 BF16 expert scale expected"),
         ),
         Role::Vision => Ok(()),
     }
 }
 
 impl Inventory {
-    /// Classe chaque tenseur source et vérifie la partition.
+    /// Classifies each source tensor and checks the partition.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur tenseur inconnu, dtype inattendu, expert manquant
-    /// ou en double, échelle orpheline ou mal formée, shard n-gram manquant, ou
-    /// collision de noms de sortie.
+    /// Returns an error on an unknown tensor, unexpected dtype, missing
+    /// or duplicate expert, orphan or malformed scale, missing n-gram shard, or
+    /// output name collision.
     pub(crate) fn build(refs: &[TensorRef], expected: &Expected) -> Result<Self> {
         let mut experts: HashMap<(ExpertGroup, Proj), Vec<ExpertSlot>> = HashMap::new();
         let mut others = Vec::new();
@@ -399,7 +397,7 @@ impl Inventory {
                         ExpertGroup::Mtp => expected.mtp_layers == 1,
                     };
                     require(valid_group && expert < expected.experts, || {
-                        format!("{}: expert hors configuration", tensor.name)
+                        format!("{}: expert outside the configuration", tensor.name)
                     })?;
                     let slots = experts
                         .entry((group, proj))
@@ -466,7 +464,7 @@ impl Inventory {
                 for (expert, (weight, scale)) in slots.into_iter().enumerate() {
                     let (Some(weight), Some(scale)) = (weight, scale) else {
                         return Err(InferError::MissingWeight(format!(
-                            "expert {expert} {group:?} {}: poids ou échelle absent",
+                            "expert {expert} {group:?} {}: weight or scale missing",
                             proj.name()
                         )));
                     };
@@ -479,20 +477,20 @@ impl Inventory {
                     ];
                     require(scale.shape == scale_shape, || {
                         format!(
-                            "{}: échelle {:?}, attendu {scale_shape:?}",
+                            "{}: scale {:?}, expected {scale_shape:?}",
                             scale.name, scale.shape
                         )
                     })?;
                     require(rows > 0 && cols > 0 && cols % GROUP_SIZE == 0, || {
                         format!(
-                            "{}: {rows}×{cols} incompatible avec gs{GROUP_SIZE}",
+                            "{}: {rows}×{cols} incompatible with gs{GROUP_SIZE}",
                             weight.name
                         )
                     })?;
                     if let Some(first) = stack.first() {
                         let first: &ExpertSrc = first;
                         require(first.weight.shape == weight.shape, || {
-                            format!("{}: forme différente du premier expert", weight.name)
+                            format!("{}: shape differs from the first expert", weight.name)
                         })?;
                     }
                     stack.push(ExpertSrc { weight, scale });
@@ -501,7 +499,7 @@ impl Inventory {
             }
         }
         require(experts.is_empty(), || {
-            "groupes d'experts inattendus".to_string()
+            "unexpected expert groups".to_string()
         })?;
         let ngram_scale = ngram_scale
             .ok_or_else(|| InferError::MissingWeight("ngram_embedding.weight_scale".to_string()))?;
@@ -510,7 +508,7 @@ impl Inventory {
                 && ngram.keys().copied().eq(0..expected.ngram_parts),
             || {
                 format!(
-                    "shards n-gram: {} présents, 0..{} attendus",
+                    "n-gram shards: {} present, 0..{} expected",
                     ngram.len(),
                     expected.ngram_parts
                 )
@@ -519,13 +517,13 @@ impl Inventory {
         let ngram: Vec<TensorRef> = ngram.into_values().collect();
         require(
             ngram.iter().all(|t| t.shape[1] == ngram[0].shape[1]),
-            || "shards n-gram de largeurs différentes".to_string(),
+            || "n-gram shards of different widths".to_string(),
         )?;
         let mut names: HashMap<String, String> = HashMap::new();
         for (_, tensor, out, _) in &others {
             if let Some(previous) = names.insert(out.clone(), tensor.name.clone()) {
                 return Err(InferError::Config(format!(
-                    "collision de sortie {out}: {previous} et {}",
+                    "output collision {out}: {previous} and {}",
                     tensor.name
                 )));
             }
@@ -533,7 +531,7 @@ impl Inventory {
         for (group, proj) in stacks.keys() {
             let base = group.output_base(*proj);
             require(!names.contains_key(&format!("{base}.weight")), || {
-                format!("collision de sortie {base}")
+                format!("output collision {base}")
             })?;
         }
         let mut present: Vec<&str> = others.iter().map(|(_, t, _, _)| t.name.as_str()).collect();
@@ -551,7 +549,7 @@ impl Inventory {
             .find(|name| wanted.binary_search_by(|w| w.as_str().cmp(name)).is_err())
         {
             return Err(InferError::Config(format!(
-                "tenseur inattendu pour ce type de couche: {extra}"
+                "unexpected tensor for this layer type: {extra}"
             )));
         }
         others.sort_by(|a, b| a.2.cmp(&b.2));
@@ -568,17 +566,17 @@ impl Inventory {
     }
 }
 
-/// Ajustement des paramètres affines d'un groupe.
+/// Fit of the affine parameters of a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AffineFit {
-    /// Min-max bf16 de [`quantize_affine_bitstream_bf16`].
+    /// bf16 min-max from [`quantize_affine_bitstream_bf16`].
     MinMax,
-    /// Min-max puis moindres carrés, pondérés si une imatrix est fournie
+    /// Min-max then least squares, weighted if an imatrix is provided
     /// (`least_squares`, `imatrix`).
     LeastSquares,
 }
 
-/// Tâche d'écriture d'un shard.
+/// Write task of a shard.
 #[derive(Clone, Debug)]
 pub(crate) enum Job {
     Affine {
@@ -586,11 +584,11 @@ pub(crate) enum Job {
         out_base: String,
         bits: usize,
         fit: AffineFit,
-        /// Importance par colonne (imatrix) du fit aux moindres carrés.
+        /// Per-column importance (imatrix) of the least-squares fit.
         weight: Option<std::sync::Arc<[f64]>>,
-        /// Importance fictive des petites colonnes (`audit::proxy_importance`) :
-        /// seulement sans imatrix chargée. Avec `--imatrix`, un tenseur exempté
-        /// (`weight` vide : embedding, MTP) garde le fit uniforme.
+        /// Fictitious importance of small columns (`audit::proxy_importance`):
+        /// only without a loaded imatrix. With `--imatrix`, an exempted tensor
+        /// (empty `weight`: embedding, MTP) keeps the uniform fit.
         proxy: bool,
     },
     Experts {
@@ -598,10 +596,10 @@ pub(crate) enum Job {
         proj: Proj,
         out_base: String,
     },
-    /// Experts fusionnés bf16 `[E, R, C]` (transformers) : les `R` lignes de
-    /// chaque expert se découpent en segments consécutifs `(base, lignes)`,
-    /// chacun empilé dans sa pile affine `[E, lignes, C]` (`bits` = 16 : pile
-    /// bf16 recopiée).
+    /// Fused bf16 experts `[E, R, C]` (transformers): the `R` rows of
+    /// each expert are split into consecutive `(base, rows)` segments,
+    /// each stacked in its affine stack `[E, rows, C]` (`bits` = 16: bf16
+    /// stack copied as is).
     Stacked {
         src: TensorRef,
         outs: Vec<(String, usize)>,
@@ -614,7 +612,7 @@ pub(crate) enum Job {
     },
 }
 
-/// Tenseur de sortie planifié.
+/// Planned output tensor.
 #[derive(Clone, Debug)]
 pub(crate) struct OutTensor {
     pub(crate) name: String,
@@ -623,8 +621,8 @@ pub(crate) struct OutTensor {
     pub(crate) nbytes: u64,
 }
 
-/// Shard de sortie : tâches dans l'ordre d'écriture et tenseurs dans l'ordre
-/// des données.
+/// Output shard: tasks in write order and tensors in data
+/// order.
 #[derive(Clone, Debug)]
 pub(crate) struct ShardPlan {
     pub(crate) file: String,
@@ -671,14 +669,14 @@ pub(crate) fn affine_outputs(
 
 pub(crate) fn strip_weight(name: &str) -> Result<&str> {
     name.strip_suffix(".weight")
-        .ok_or_else(|| InferError::Config(format!("matrice affine sans suffixe .weight: {name}")))
+        .ok_or_else(|| InferError::Config(format!("affine matrix without .weight suffix: {name}")))
 }
 
-/// Répartit l'inventaire en shards de sortie déterministes.
+/// Splits the inventory into deterministic output shards.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si une matrice affine n'a pas de suffixe `.weight`.
+/// Returns an error if an affine matrix has no `.weight` suffix.
 pub(crate) fn plan_shards(inventory: &Inventory, layers: usize) -> Result<Vec<ShardPlan>> {
     let trunk_shards = layers.div_ceil(LAYERS_PER_SHARD);
     let total = trunk_shards + 1;
@@ -760,7 +758,7 @@ pub(crate) fn plan_shards(inventory: &Inventory, layers: usize) -> Result<Vec<Sh
     Ok(plans)
 }
 
-/// En-tête safetensors sérialisé (aligné sur 8 octets) et offsets des tenseurs.
+/// Serialized safetensors header (8-byte aligned) and tensor offsets.
 pub(crate) fn build_header(plan: &ShardPlan) -> Result<(Vec<u8>, Offsets)> {
     let mut map = serde_json::Map::new();
     let mut offsets = HashMap::new();
@@ -780,7 +778,7 @@ pub(crate) fn build_header(plan: &ShardPlan) -> Result<(Vec<u8>, Offsets)> {
         );
         if offsets.insert(tensor.name.clone(), (cursor, end)).is_some() {
             return Err(InferError::Config(format!(
-                "tenseur de sortie en double: {}",
+                "duplicate output tensor: {}",
                 tensor.name
             )));
         }
@@ -798,7 +796,7 @@ pub(crate) fn build_header(plan: &ShardPlan) -> Result<(Vec<u8>, Offsets)> {
     Ok((header, offsets))
 }
 
-/// Enregistrement d'un tenseur écrit, recopié dans le manifeste.
+/// Record of a written tensor, copied into the manifest.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct TensorRecord {
     pub(crate) name: String,
@@ -806,23 +804,23 @@ pub(crate) struct TensorRecord {
     pub(crate) shape: Vec<usize>,
     pub(crate) data_offsets: [u64; 2],
     pub(crate) sha256: String,
-    /// Sources (motif pour les experts empilés).
+    /// Sources (pattern for stacked experts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bits: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group_size: Option<usize>,
-    /// `‖W−dq(q(W))‖/‖W‖` avec les paramètres bf16 sérialisés.
+    /// `‖W−dq(q(W))‖/‖W‖` with the serialized bf16 parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rel_err: Option<f64>,
-    /// Erreur relative par expert, dans l'ordre 0..E.
+    /// Relative error per expert, in order 0..E.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) expert_rel_err: Option<Vec<f32>>,
 }
 
-/// Flux d'écriture d'un tenseur : `pwrite` à l'offset courant et hachage dans
-/// l'ordre des octets.
+/// Write stream of a tensor: `pwrite` at the current offset and hashing in
+/// byte order.
 struct OutStream<'a> {
     file: &'a File,
     path: &'a Path,
@@ -848,7 +846,7 @@ impl<'a> OutStream<'a> {
         let len = bytes.len() as u64;
         if self.next + len > self.end {
             return Err(InferError::Shape(format!(
-                "débordement d'écriture pour {}",
+                "write overflow for {}",
                 self.name
             )));
         }
@@ -861,7 +859,7 @@ impl<'a> OutStream<'a> {
     fn finish(self) -> Result<String> {
         if self.next != self.end {
             return Err(InferError::Shape(format!(
-                "tenseur {} incomplet: {} octets manquants",
+                "tensor {} incomplete: {} bytes missing",
                 self.name,
                 self.end - self.next
             )));
@@ -870,7 +868,6 @@ impl<'a> OutStream<'a> {
     }
 }
 
-/// Résultat affine d'un bloc : codes, scales, biais (bits bf16) et erreur.
 /// Affine u4/u8 gs64 quantization of a `[rows, cols]` matrix exactly as
 /// `convert` writes it by default: least squares, dense matrices (`dense`)
 /// in the same row blocks with the same proxy importance, stacks without
@@ -902,6 +899,7 @@ pub(crate) fn quantize_as_convert(
     Ok((packed, scales, biases))
 }
 
+/// Affine result of a block: codes, scales, biases (bf16 bits) and error.
 struct AffineBlock {
     packed: Vec<u32>,
     scales: Vec<u16>,
@@ -934,8 +932,8 @@ fn quantize_block(
                 data, cols, GROUP_SIZE, bits, weight, packed, scales, biases,
             ),
         };
-    // Erreurs collectées dans l'ordre puis sommées en séquence : une réduction
-    // rayon dépendrait du découpage et rendrait le manifeste non déterministe.
+    // Errors collected in order then summed sequentially: a rayon
+    // reduction would depend on the split and make the manifest non-deterministic.
     let parts = data
         .par_chunks(ROWS_PER_TASK * cols)
         .zip(packed.par_chunks_mut(ROWS_PER_TASK * packed_cols))
@@ -955,15 +953,15 @@ fn quantize_block(
     })
 }
 
-/// Déquantifie un expert FP8 (poids × échelle par blocs 128×128) en f32.
+/// Dequantizes an FP8 expert (weight × block scale by 128×128 blocks) into f32.
 fn dequantize_expert(source: &Source, expert: &ExpertSrc) -> Result<Vec<f32>> {
     let bytes = source.read(&expert.weight, 0, expert.weight.len)?;
     let mut values = vec![0.0_f32; bytes.len()];
     decode_f8_e4m3_into(&bytes, &mut values, &expert.weight.name)?;
     let scale_bytes = source.read(&expert.scale, 0, expert.scale.len)?;
     let scales = bytes_to_dense_f32(&scale_bytes, expert.scale.dtype, &expert.scale.name)?;
-    // Forme exacte `[ceil(r/128), ceil(c/128)]` déjà vérifiée par l'inventaire :
-    // une matrice d'un seul bloc a une échelle `[1, 1]`, équivalente au scalaire.
+    // Exact shape `[ceil(r/128), ceil(c/128)]` already checked by the inventory:
+    // a single-block matrix has a `[1, 1]` scale, equivalent to the scalar.
     apply_fp8_block_scales_in_place(
         &mut values,
         &expert.weight.shape,
@@ -975,8 +973,8 @@ fn dequantize_expert(source: &Source, expert: &ExpertSrc) -> Result<Vec<f32>> {
     Ok(values)
 }
 
-/// Suivi du pic de mémoire (empreinte physique du processus), échantillonné
-/// aussi depuis les tâches rayon, blocs encore vivants.
+/// Peak memory tracking (physical footprint of the process), sampled
+/// also from rayon tasks, blocks still alive.
 #[derive(Default)]
 pub(crate) struct PeakTracker {
     peak_bytes: std::sync::atomic::AtomicU64,
@@ -995,14 +993,14 @@ impl PeakTracker {
     }
 }
 
-/// Écrit un shard complet dans `path` (déjà créé et dimensionné par l'appelant).
-/// Avec `audit`, chaque tenseur affine dense qui a une colonne signalée y
-/// ajoute son entrée (voir `audit`).
+/// Writes a complete shard to `path` (already created and sized by the caller).
+/// With `audit`, each dense affine tensor that has a flagged column adds
+/// its entry (see `audit`).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur de lecture, de décodage FP8, de quantification ou
-/// d'écriture.
+/// Returns an error on a read, FP8 decoding, quantization or
+/// write failure.
 pub(crate) fn write_shard(
     source: &Source,
     experts: &BTreeMap<(ExpertGroup, Proj), Vec<ExpertSrc>>,
@@ -1022,13 +1020,13 @@ pub(crate) fn write_shard(
         let range = offsets
             .get(name)
             .copied()
-            .ok_or_else(|| InferError::Config(format!("tenseur non planifié: {name}")))?;
+            .ok_or_else(|| InferError::Config(format!("unplanned tensor: {name}")))?;
         Ok(OutStream::new(file, path, name, data_start, range))
     };
     let record = |name: &str, sha: String| -> Result<TensorRecord> {
         let tensor = shapes
             .get(name)
-            .ok_or_else(|| InferError::Config(format!("tenseur non planifié: {name}")))?;
+            .ok_or_else(|| InferError::Config(format!("unplanned tensor: {name}")))?;
         let range = offsets[name];
         Ok(TensorRecord {
             name: name.to_string(),
@@ -1084,7 +1082,7 @@ pub(crate) fn write_shard(
                     let take = block_rows.min(rows - row);
                     let bytes = source.read(src, row * cols * 2, take * cols * 2)?;
                     let data = bytes_to_dense_f32(&bytes, src.dtype, &src.name)?;
-                    // Sans imatrix, importance fictive des colonnes à |w| quasi nul.
+                    // Without an imatrix, fictitious importance for columns with near-zero |w|.
                     let proxy = proxy.then(|| proxy_importance(&data, cols)).flatten();
                     let fit_weight = importance.as_deref().or(proxy.as_deref());
                     let block = quantize_block(&data, cols, *bits, *fit, fit_weight)?;
@@ -1097,7 +1095,7 @@ pub(crate) fn write_shard(
                             importance.as_deref(),
                         );
                     }
-                    // Source et sortie du bloc encore vivantes : pic réel du bloc.
+                    // Source and output of the block still alive: real peak of the block.
                     peak.sample();
                     weight.write(bytemuck::cast_slice(&block.packed))?;
                     scales.write(bytemuck::cast_slice(&block.scales))?;
@@ -1129,12 +1127,12 @@ pub(crate) fn write_shard(
                 };
                 if rows == 0 || outs.iter().map(|(_, seg)| seg).sum::<usize>() != rows {
                     return Err(InferError::Dimension(format!(
-                        "{}: segments {outs:?} pour {rows} lignes",
+                        "{}: segments {outs:?} for {rows} rows",
                         src.name
                     )));
                 }
                 if *bits == 16 {
-                    // Piles bf16 : segments recopiés à l'octet, expert par expert.
+                    // bf16 stacks: segments copied byte for byte, expert by expert.
                     let mut streams = Vec::with_capacity(outs.len());
                     for (base, _) in outs {
                         streams.push(stream(&format!("{base}.weight"))?);
@@ -1171,8 +1169,8 @@ pub(crate) fn write_shard(
                     let take = per_block.min(experts - expert);
                     let bytes = source.read(src, expert * expert_bytes, take * expert_bytes)?;
                     let data = bytes_to_dense_f32(&bytes, src.dtype, &src.name)?;
-                    // Lignes indépendantes : le bloc entier se quantifie d'un coup.
-                    // NOTE: pas d'imatrix par expert, les piles restent en fit uniforme.
+                    // Independent rows: the whole block is quantized at once.
+                    // NOTE: no per-expert imatrix, the stacks keep the uniform fit.
                     let block = quantize_block(&data, cols, *bits, *fit, None)?;
                     peak.sample();
                     for local in 0..take {
@@ -1199,7 +1197,7 @@ pub(crate) fn write_shard(
                     rec.source = Some(src.name.clone());
                     rec.bits = Some(*bits);
                     rec.group_size = Some(GROUP_SIZE);
-                    // Erreur du tenseur source entier, partagée par ses segments.
+                    // Error of the whole source tensor, shared by its segments.
                     rec.rel_err = Some(error.relative());
                     records.push(rec);
                     records.push(record(&format!("{base}.scales"), scales.finish()?)?);
@@ -1211,9 +1209,9 @@ pub(crate) fn write_shard(
                 proj,
                 out_base,
             } => {
-                let stack = experts.get(&(*group, *proj)).ok_or_else(|| {
-                    InferError::MissingWeight(format!("pile d'experts {out_base}"))
-                })?;
+                let stack = experts
+                    .get(&(*group, *proj))
+                    .ok_or_else(|| InferError::MissingWeight(format!("expert stack {out_base}")))?;
                 let cols = stack[0].weight.shape[1];
                 let names = [
                     format!("{out_base}.weight"),
@@ -1253,7 +1251,7 @@ pub(crate) fn write_shard(
                 let first = &stack[0];
                 let mut rec = record(&names[0], weight.finish()?)?;
                 rec.source = Some(format!(
-                    "{} (×{}, échelles {})",
+                    "{} (×{}, scales {})",
                     first
                         .weight
                         .name
@@ -1277,13 +1275,13 @@ pub(crate) fn write_shard(
     Ok(records)
 }
 
-/// Taille totale d'un shard planifié (en-tête compris).
+/// Total size of a planned shard (header included).
 pub(crate) fn shard_size(plan: &ShardPlan) -> Result<u64> {
     let (header, _) = build_header(plan)?;
     Ok(header.len() as u64 + plan.tensors.iter().map(|t| t.nbytes).sum::<u64>())
 }
 
-/// sha256 d'un fichier, lu séquentiellement par morceaux bornés.
+/// sha256 of a file, read sequentially in bounded chunks.
 pub(crate) fn file_sha256(path: &Path) -> Result<String> {
     let file = File::open(path).map_err(|source| io_err(path, source))?;
     let len = file

@@ -1,17 +1,17 @@
-//! Événements de l'API Realtime OpenAI (GA) : lecture des événements client,
-//! configuration de session et construction des événements serveur.
+//! OpenAI Realtime API (GA) events: parsing client events, session
+//! configuration and building server events.
 //!
-//! Les noms et champs suivent l'API GA (`session.audio.input.format`, …) ; les
-//! champs plats de la bêta (`voice`, `input_audio_format`, `turn_detection`)
-//! sont aussi lus, sans être renvoyés.
+//! Names and fields follow the GA API (`session.audio.input.format`, ...); the
+//! flat beta fields (`voice`, `input_audio_format`, `turn_detection`) are also
+//! read, but never sent back.
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
-/// Fréquence de sortie : PCM 16 bits mono du TTS Qwen3 (24 kHz).
+/// Output rate: 16-bit mono PCM from the Qwen3 TTS (24 kHz).
 pub(super) const OUTPUT_RATE: u32 = 24_000;
 
-/// Détection de tour `server_vad`.
+/// `server_vad` turn detection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct TurnDetection {
     pub(super) threshold: f32,
@@ -22,7 +22,7 @@ pub(super) struct TurnDetection {
 }
 
 impl Default for TurnDetection {
-    /// Défauts OpenAI.
+    /// OpenAI defaults.
     fn default() -> Self {
         Self {
             threshold: 0.5,
@@ -34,7 +34,7 @@ impl Default for TurnDetection {
     }
 }
 
-/// Configuration courante d'une session.
+/// Current configuration of a session.
 #[derive(Clone, Debug)]
 pub(super) struct SessionConfig {
     pub(super) model: Option<String>,
@@ -42,9 +42,9 @@ pub(super) struct SessionConfig {
     pub(super) voice: Option<String>,
     pub(super) input_rate: u32,
     pub(super) turn_detection: Option<TurnDetection>,
-    /// Langue Whisper (`auto` : détection).
+    /// Whisper language (`auto`: detect).
     pub(super) language: String,
-    /// Extension locale : température LLM (absente, défaut du modèle).
+    /// Local extension: LLM temperature (absent means the model default).
     pub(super) temperature: Option<f32>,
     pub(super) max_output_tokens: Option<usize>,
 }
@@ -63,7 +63,7 @@ impl SessionConfig {
         }
     }
 
-    /// Applique `session.update` en bloc : un champ refusé laisse tout intact.
+    /// Applies `session.update` as a whole: a rejected field leaves everything untouched.
     pub(super) fn apply(&mut self, patch: SessionPatch) -> Result<(), String> {
         let mut next = self.clone();
         let audio = patch.audio.unwrap_or_default();
@@ -82,13 +82,13 @@ impl SessionConfig {
             next.input_rate = format.input_rate()?;
         } else if let Some(format) = patch.input_audio_format {
             if format != "pcm16" {
-                return Err(format!("input_audio_format non pris en charge: {format}"));
+                return Err(format!("unsupported input_audio_format: {format}"));
             }
             next.input_rate = OUTPUT_RATE;
         }
         if let Some(format) = output.format {
             if format.input_rate()? != OUTPUT_RATE {
-                return Err(format!("sortie audio/pcm à {OUTPUT_RATE} Hz seulement"));
+                return Err(format!("output is audio/pcm at {OUTPUT_RATE} Hz only"));
             }
         }
         if let Some(detection) = input.turn_detection.or(patch.turn_detection) {
@@ -109,16 +109,20 @@ impl SessionConfig {
                     n.as_u64()
                         .filter(|n| *n > 0)
                         .and_then(|n| usize::try_from(n).ok())
-                        .ok_or("max_output_tokens entier positif ou \"inf\"")?,
+                        .ok_or("max_output_tokens must be a positive integer or \"inf\"")?,
                 ),
-                _ => return Err("max_output_tokens entier positif ou \"inf\"".to_string()),
+                _ => {
+                    return Err(
+                        "max_output_tokens must be a positive integer or \"inf\"".to_string()
+                    )
+                }
             };
         }
         *self = next;
         Ok(())
     }
 
-    /// Objet `session` de `session.created` et `session.updated`.
+    /// `session` object of `session.created` and `session.updated`.
     pub(super) fn to_json(&self, id: &str) -> Value {
         let detection = self.turn_detection.map(|d| {
             json!({
@@ -153,7 +157,7 @@ impl SessionConfig {
     }
 }
 
-/// Champ présent à `null` (désactivation) distinct d'un champ absent.
+/// Field present as `null` (disable), distinct from an absent field.
 fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -162,7 +166,7 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// Corps `session` de `session.update`.
+/// `session` body of `session.update`.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct SessionPatch {
     model: Option<String>,
@@ -170,7 +174,7 @@ pub(super) struct SessionPatch {
     audio: Option<AudioPatch>,
     temperature: Option<f32>,
     max_output_tokens: Option<Value>,
-    // Champs plats de la bêta.
+    // Flat beta fields.
     voice: Option<String>,
     input_audio_format: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -214,7 +218,7 @@ impl FormatPatch {
             ("audio/pcm", None) => Ok(OUTPUT_RATE),
             ("audio/pcm", Some(rate @ (16_000 | 24_000))) => Ok(rate),
             (kind, rate) => Err(format!(
-                "format audio non pris en charge: {kind} {rate:?} (audio/pcm 16000 ou 24000)"
+                "unsupported audio format: {kind} {rate:?} (audio/pcm 16000 or 24000)"
             )),
         }
     }
@@ -235,7 +239,7 @@ impl TurnDetectionPatch {
     fn resolve(self) -> Result<TurnDetection, String> {
         if self.kind != "server_vad" {
             return Err(format!(
-                "turn_detection.type non pris en charge: {} (server_vad)",
+                "unsupported turn_detection.type: {} (server_vad)",
                 self.kind
             ));
         }
@@ -251,7 +255,7 @@ impl TurnDetectionPatch {
             || detection.prefix_padding_ms > 10_000
             || !(100..=10_000).contains(&detection.silence_duration_ms)
         {
-            return Err("turn_detection hors bornes (threshold 0..1, silence 100..10000 ms, padding ≤ 10000 ms)".to_string());
+            return Err("turn_detection out of range (threshold 0..1, silence 100..10000 ms, padding <= 10000 ms)".to_string());
         }
         Ok(detection)
     }
@@ -262,7 +266,7 @@ struct TranscriptionPatch {
     language: Option<String>,
 }
 
-/// Événement client reconnu.
+/// Recognized client event.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub(super) enum ClientEvent {
@@ -289,7 +293,7 @@ pub(super) enum ClientEvent {
     ResponseCancel {},
 }
 
-/// Message texte de `conversation.item.create`.
+/// Text message of `conversation.item.create`.
 #[derive(Debug, Deserialize)]
 pub(super) struct Item {
     #[serde(default)]
@@ -310,32 +314,30 @@ struct ContentPart {
 }
 
 impl Item {
-    /// Texte du message, ou l'erreur à rendre au client.
+    /// Message text, or the error to return to the client.
     pub(super) fn text(&self) -> Result<String, String> {
         if self.kind != "message" || !matches!(self.role.as_str(), "user" | "assistant" | "system")
         {
-            return Err(
-                "seuls les items message user, assistant ou system sont pris en charge".into(),
-            );
+            return Err("only user, assistant or system message items are supported".into());
         }
         let mut text = String::new();
         for part in &self.content {
             match (part.kind.as_str(), &part.text) {
                 ("input_text" | "output_text" | "text", Some(part)) => text.push_str(part),
-                (kind, _) => return Err(format!("contenu d'item non pris en charge: {kind}")),
+                (kind, _) => return Err(format!("unsupported item content: {kind}")),
             }
         }
         Ok(text)
     }
 }
 
-/// Erreur de lecture d'un événement client, avec l'`event_id` fautif.
+/// Error while parsing a client event, with the offending `event_id`.
 pub(super) struct ClientError {
     pub(super) event_id: Option<String>,
     pub(super) message: String,
 }
 
-/// Lit un événement client depuis un message texte.
+/// Parses a client event from a text message.
 pub(super) fn parse_client(text: &[u8]) -> Result<ClientEvent, ClientError> {
     let value: Value = serde_json::from_slice(text).map_err(|e| ClientError {
         event_id: None,
@@ -347,11 +349,11 @@ pub(super) fn parse_client(text: &[u8]) -> Result<ClientEvent, ClientError> {
         .map(str::to_owned);
     serde_json::from_value(value).map_err(|e| ClientError {
         event_id,
-        message: format!("événement client invalide ou non pris en charge: {e}"),
+        message: format!("invalid or unsupported client event: {e}"),
     })
 }
 
-/// Événement `error` (sans `event_id` serveur, ajouté à l'envoi).
+/// `error` event (without the server `event_id`, which is added on send).
 pub(super) fn error(code: &str, message: &str, event_id: Option<&str>) -> Value {
     json!({
         "type": "error",
@@ -369,8 +371,8 @@ pub(super) fn error(code: &str, message: &str, event_id: Option<&str>) -> Value 
     })
 }
 
-/// Item assistant d'une réponse de statut `status` ; sans `transcript`, pas
-/// encore de contenu (`response.output_item.added`).
+/// Assistant item of a response with status `status`; without `transcript`,
+/// there is no content yet (`response.output_item.added`).
 pub(super) fn assistant_item(item_id: &str, status: &str, transcript: Option<&str>) -> Value {
     let content = match transcript {
         Some(transcript) => json!([{"type": "output_audio", "transcript": transcript}]),
@@ -390,8 +392,8 @@ pub(super) fn assistant_item(item_id: &str, status: &str, transcript: Option<&st
     })
 }
 
-/// Objet `response` de `response.created` et `response.done` ; `reason`
-/// précise une annulation (`turn_detected`, `client_cancelled`).
+/// `response` object of `response.created` and `response.done`; `reason`
+/// qualifies a cancellation (`turn_detected`, `client_cancelled`).
 pub(super) fn response(
     id: &str,
     status: &str,
@@ -424,7 +426,7 @@ mod tests {
     use super::*;
 
     fn patch(value: Value) -> SessionPatch {
-        serde_json::from_value(value).expect("invariant: patch test valide")
+        serde_json::from_value(value).expect("invariant: test patch is valid")
     }
 
     #[test]
@@ -444,7 +446,7 @@ mod tests {
                     "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "serena"}
                 }
             })))
-            .expect("invariant: patch GA accepté");
+            .expect("invariant: GA patch accepted");
         assert_eq!(config.input_rate, 16_000);
         assert_eq!(config.language, "fr");
         assert_eq!(config.voice.as_deref(), Some("serena"));
@@ -467,10 +469,10 @@ mod tests {
 
         config
             .apply(patch(json!({"audio": {"input": {"turn_detection": null}}})))
-            .expect("invariant: null accepté");
+            .expect("invariant: null accepted");
         assert!(config.turn_detection.is_none());
         assert!(config.to_json("s")["audio"]["input"]["turn_detection"].is_null());
-        // Absent : inchangé.
+        // Absent: unchanged.
         config
             .apply(patch(json!({"instructions": "x"})))
             .expect("patch");
@@ -485,7 +487,7 @@ mod tests {
                 json!({"voice": "alloy", "input_audio_format": "pcm16",
                 "turn_detection": {"type": "server_vad"}, "max_response_output_tokens": 64}),
             ))
-            .expect("invariant: champs bêta acceptés");
+            .expect("invariant: beta fields accepted");
         assert_eq!(config.voice.as_deref(), Some("alloy"));
         assert_eq!(config.max_output_tokens, Some(64));
         for bad in [
@@ -537,11 +539,11 @@ mod tests {
             "item": {"type": "message", "role": "user",
                 "content": [{"type": "input_text", "text": "Bonjour"}]}
         })) else {
-            panic!("invariant: item texte");
+            panic!("invariant: text item");
         };
         assert_eq!(item.text().as_deref(), Ok("Bonjour"));
         let unknown = parse(json!({"type": "foo.bar", "event_id": "e9"}))
-            .expect_err("invariant: type inconnu refusé");
+            .expect_err("invariant: unknown type rejected");
         assert_eq!(unknown.event_id.as_deref(), Some("e9"));
         assert!(parse_client(b"{").is_err());
     }

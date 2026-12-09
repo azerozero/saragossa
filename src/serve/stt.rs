@@ -1,23 +1,23 @@
-//! Routes STT de `saragossa serve`.
+//! STT routes of `saragossa serve`.
 //!
-//! - `POST /v1/audio/transcriptions` : `multipart/form-data` compatible OpenAI
+//! - `POST /v1/audio/transcriptions`: OpenAI-compatible `multipart/form-data`
 //!   (`file` WAV, `language`, `response_format`, `stream`,
-//!   `timestamp_granularities[]`). `json` et `text` décodent sans timestamps ;
-//!   `verbose_json` ajoute `language`, `duration` et `segments[]` issus des
-//!   tokens `<|t.tt|>`. `stream=true` répond en SSE : un
-//!   `transcript.text.delta` par morceau de texte décodé, puis
-//!   `transcript.text.done` avec le texte complet, identique à `json`.
-//! - `POST /v1/audio/translations` : même multipart et mêmes formats de
-//!   sortie (sans `stream`), tâche Whisper `<|translate|>` : texte anglais.
-//!   Comme OpenAI, pas de langue cible ; la langue source est détectée.
-//! - `POST /v1/audio/transcriptions/stream` : session à entrée incrémentale.
-//!   Le corps est du PCM s16le mono 16 kHz brut ; `X-Saragossa-STT-Session`
-//!   reprend une session (absent : nouvelle session), `X-Saragossa-STT-Language`
-//!   la configure à l'ouverture et `X-Saragossa-STT-Final: true` la termine. Chaque
-//!   réponse JSON porte `committed` (stabilisé par LocalAgreement-2) et
-//!   `partial` ; la réponse finale porte `text`, égal au batch du même PCM. Une
-//!   requête par morceau convient au serveur HTTP séquentiel (pas de corps
-//!   chunked) et à un client bloquant ; voir `docs/stt-streaming.md`.
+//!   `timestamp_granularities[]`). `json` and `text` decode without timestamps;
+//!   `verbose_json` adds `language`, `duration` and `segments[]` derived from the
+//!   `<|t.tt|>` tokens. `stream=true` answers with SSE: one
+//!   `transcript.text.delta` per decoded text chunk, then
+//!   `transcript.text.done` with the full text, identical to `json`.
+//! - `POST /v1/audio/translations`: same multipart and same output formats
+//!   (without `stream`), Whisper `<|translate|>` task: English text.
+//!   As in OpenAI, no target language; the source language is detected.
+//! - `POST /v1/audio/transcriptions/stream`: session with incremental input.
+//!   The body is raw s16le mono 16 kHz PCM; `X-Saragossa-STT-Session`
+//!   resumes a session (absent: new session), `X-Saragossa-STT-Language`
+//!   configures it on opening and `X-Saragossa-STT-Final: true` ends it. Each
+//!   JSON response carries `committed` (stabilized by LocalAgreement-2) and
+//!   `partial`; the final response carries `text`, equal to the batch of the
+//!   same PCM. One request per chunk suits the sequential HTTP server (no
+//!   chunked body) and a blocking client; see `docs/stt-streaming.md`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -38,15 +38,15 @@ use super::protocol::sse_event;
 pub(super) const STT_SESSION_HEADER: &str = "x-saragossa-stt-session";
 pub(super) const STT_FINAL_HEADER: &str = "x-saragossa-stt-final";
 pub(super) const STT_LANGUAGE_HEADER: &str = "x-saragossa-stt-language";
-/// Sessions simultanées ; chaque fenêtre garde au plus 60 s de PCM f32
-/// (3,8 Mo) et ses fenêtres closes au plus 30 min de texte.
+/// Concurrent sessions; each window keeps at most 60 s of f32 PCM
+/// (3.8 MB) and its closed windows at most 30 min of text.
 const MAX_STT_SESSIONS: usize = 8;
-/// Une session inactive plus longtemps est fermée, avec son texte retenu.
+/// A session idle for longer is closed, with its retained text.
 const STT_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 
-/// Sessions ouvertes ; la plus ancienne est évincée au-delà de la borne.
-// ponytail: identifiants séquentiels, protégés seulement par le bearer du
-// serveur ; passer à des identifiants aléatoires si le serveur sort du local.
+/// Open sessions; the oldest is evicted beyond the bound.
+// ponytail: sequential identifiers, protected only by the server's bearer;
+// switch to random identifiers if the server leaves the local machine.
 #[derive(Default)]
 pub(super) struct SttSessions {
     next_id: u64,
@@ -56,9 +56,9 @@ pub(super) struct SttSessions {
 struct SttSession {
     stream: WhisperStream,
     language: String,
-    /// Horloge logique : `Instant` peut égaliser deux accès rapprochés.
+    /// Logical clock: `Instant` can tie two close accesses.
     last_used: u64,
-    /// Dernier accès, pour l'expiration.
+    /// Last access, for expiry.
     touched: Instant,
 }
 
@@ -95,7 +95,7 @@ impl SttSessions {
     }
 }
 
-/// Événements SSE de transcription, au format OpenAI récent.
+/// SSE transcription events, in the recent OpenAI format.
 #[derive(Serialize)]
 #[serde(tag = "type")]
 enum TranscriptEvent<'a> {
@@ -105,7 +105,7 @@ enum TranscriptEvent<'a> {
     Done { text: &'a str },
 }
 
-/// Réponse d'un morceau de session incrémentale.
+/// Response for one chunk of an incremental session.
 #[derive(Debug, Serialize)]
 struct StreamChunkResponse {
     session: String,
@@ -118,7 +118,7 @@ struct StreamChunkResponse {
     audio_seconds: f32,
 }
 
-/// En-têtes de la session incrémentale.
+/// Headers of the incremental session.
 pub(super) struct StreamChunkHeaders<'a> {
     pub(super) session: Option<&'a str>,
     pub(super) is_final: bool,
@@ -135,7 +135,7 @@ pub(super) fn handle_transcription<S: Write>(
     handle_audio_text(stream, audio, content_type, body, false)
 }
 
-/// Sert `POST /v1/audio/translations` : vers l'anglais, langue source détectée.
+/// Serves `POST /v1/audio/translations`: into English, source language detected.
 pub(super) fn handle_translation<S: Write>(
     stream: &mut S,
     audio: &mut AudioState,
@@ -155,15 +155,15 @@ fn handle_audio_text<S: Write>(
     let content_type = content_type
         .ok_or_else(|| ServeError::Http("Content-Type multipart/form-data requis".to_string()))?;
     let boundary = extract_boundary(content_type).ok_or_else(|| {
-        ServeError::Http("boundary multipart absente du Content-Type".to_string())
+        ServeError::Http("multipart boundary missing from the Content-Type".to_string())
     })?;
     let fields = parse_multipart(body, &boundary)?;
     let file = fields
         .iter()
         .find(|field| field.name == "file")
         .ok_or_else(|| ServeError::Http("champ multipart 'file' requis".to_string()))?;
-    // La traduction n'a pas de langue cible (toujours l'anglais) : un champ
-    // `language` y est ignoré, comme chez OpenAI qui ne le définit pas.
+    // Translation has no target language (always English): a `language` field
+    // is ignored there, as at OpenAI, which does not define it.
     let language = match text_field(&fields, "language") {
         Some(language) if !translate => language,
         _ => "auto".to_string(),
@@ -177,10 +177,10 @@ fn handle_audio_text<S: Write>(
     ) {
         return Err(ServeError::InvalidParameter {
             param: "response_format",
-            message: "valeurs acceptées: json, text, srt, vtt, verbose_json",
+            message: "accepted values: json, text, srt, vtt, verbose_json",
         });
     }
-    // `srt` et `vtt` sont rendus depuis les segments horodatés.
+    // `srt` and `vtt` are rendered from the timestamped segments.
     let subtitles = matches!(format.as_str(), "srt" | "vtt");
     let verbose = format == "verbose_json";
     let streaming = text_field(&fields, "stream").is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -198,19 +198,19 @@ fn handle_audio_text<S: Write>(
     if streaming && subtitles {
         return Err(ServeError::InvalidParameter {
             param: "stream",
-            message: "incompatible avec response_format=srt|vtt",
+            message: "incompatible with response_format=srt|vtt",
         });
     }
     if streaming && translate {
         return Err(ServeError::InvalidParameter {
             param: "stream",
-            message: "non pris en charge par /v1/audio/translations",
+            message: "not supported by /v1/audio/translations",
         });
     }
     if streaming && verbose {
         return Err(ServeError::InvalidParameter {
             param: "stream",
-            message: "incompatible avec response_format=verbose_json",
+            message: "incompatible with response_format=verbose_json",
         });
     }
     let samples = audio_to_mono_16k(&file.data)?;
@@ -248,8 +248,8 @@ fn handle_audio_text<S: Write>(
     send_json(stream, 200, &json!({ "text": text }), Vec::new())
 }
 
-/// Un modèle anglais seul (`*.en`) n'a pas `<|translate|>` : erreur client
-/// (400), pas une panne d'inférence.
+/// An English-only model (`*.en`) has no `<|translate|>`: client error
+/// (400), not an inference failure.
 fn require_translation(model: &saragossa::WhisperModel) -> ServeResult<()> {
     if model.can_translate() {
         Ok(())
@@ -260,10 +260,10 @@ fn require_translation(model: &saragossa::WhisperModel) -> ServeResult<()> {
 
 const TRANSLATION_UNSUPPORTED: ServeError = ServeError::InvalidParameter {
     param: "model",
-    message: "modèle Whisper anglais seul (sans <|translate|>) : traduction indisponible, servir un modèle multilingue",
+    message: "English-only Whisper model (no <|translate|>): translation unavailable, serve a multilingual model",
 };
 
-/// Sous-titres SRT ou WebVTT, un bloc par segment horodaté.
+/// SRT or WebVTT subtitles, one block per timestamped segment.
 fn subtitles_text(segments: &[saragossa::whisper::WhisperSegment], vtt: bool) -> String {
     let stamp = |seconds: f32| {
         let millis = (f64::from(seconds.max(0.0)) * 1000.0).round() as u64;
@@ -302,7 +302,7 @@ fn check_granularities(values: impl Iterator<Item = String>, verbose: bool) -> S
                     message: "exige response_format=verbose_json",
                 })
             }
-            // Les mots exigeraient l'alignement DTW des têtes cross-attention.
+            // Words would require DTW alignment of the cross-attention heads.
             "word" => {
                 return Err(ServeError::NotImplementedParameter {
                     param: PARAM.to_string(),
@@ -312,7 +312,7 @@ fn check_granularities(values: impl Iterator<Item = String>, verbose: bool) -> S
             _ => {
                 return Err(ServeError::InvalidParameter {
                     param: PARAM,
-                    message: "valeurs acceptées: segment",
+                    message: "accepted values: segment",
                 })
             }
         }
@@ -324,8 +324,8 @@ fn sse_frame(event: &TranscriptEvent<'_>) -> ServeResult<Vec<u8>> {
     sse_event(event)
 }
 
-// Le modèle est chargé avant les en-têtes : une erreur de configuration reste
-// une réponse HTTP. Après les en-têtes, l'échec devient un événement `error`.
+// The model is loaded before the headers: a configuration error remains
+// an HTTP response. After the headers, a failure becomes an `error` event.
 fn send_transcription_sse<S: Write>(
     stream: &mut S,
     audio: &mut AudioState,
@@ -341,8 +341,8 @@ fn send_transcription_sse<S: Write>(
     })
 }
 
-/// Écrit la réponse SSE ; `transcribe` émet les deltas puis rend le texte.
-/// Un client parti fait échouer l'écriture d'un delta, ce qui arrête le décodage.
+/// Writes the SSE response; `transcribe` emits the deltas then returns the text.
+/// A client that left makes a delta write fail, which stops decoding.
 fn write_transcription_sse<S: Write>(
     stream: &mut S,
     transcribe: impl FnOnce(&mut dyn FnMut(&str) -> saragossa::Result<()>) -> saragossa::Result<String>,
@@ -385,7 +385,7 @@ pub(super) fn handle_transcription_stream<S: Write>(
     headers: &StreamChunkHeaders<'_>,
     body: &[u8],
 ) -> ServeResult<()> {
-    // Refus avant toute copie : un corps maximal (256 Mio) ferait 524 s d'audio.
+    // Refused before any copy: a maximal body (256 MiB) would make 524 s of audio.
     if body.len() > MAX_CHUNK_SAMPLES * 2 {
         return Err(limit_error(StreamLimit::ChunkTooLarge));
     }
@@ -413,11 +413,11 @@ fn limit_error(limit: StreamLimit) -> ServeError {
     }
 }
 
-/// Avance une session et écrit sa réponse, sans dépendre du modèle.
+/// Advances a session and writes its response, without depending on the model.
 ///
-/// L'admission précède toute modification : un refus laisse la session
-/// intacte. Une erreur d'inférence abandonne la session, dont l'état peut
-/// être partiel.
+/// Admission comes before any change: a refusal leaves the session
+/// intact. An inference error abandons the session, whose state may be
+/// partial.
 fn serve_stream_chunk<S: Write>(
     stream: &mut S,
     sessions: &mut SttSessions,
@@ -431,7 +431,7 @@ fn serve_stream_chunk<S: Write>(
         Some(id) => {
             let existing = sessions.open.get(id).ok_or(ServeError::InvalidParameter {
                 param: "X-Saragossa-STT-Session",
-                message: "session STT inconnue, close, expirée ou évincée",
+                message: "unknown, closed, expired or evicted STT session",
             })?;
             existing.stream.admit(chunk.len()).map_err(limit_error)?;
             let session = sessions
@@ -439,7 +439,7 @@ fn serve_stream_chunk<S: Write>(
                 .remove(id)
                 .ok_or(ServeError::InvalidParameter {
                     param: "X-Saragossa-STT-Session",
-                    message: "session STT inconnue, close, expirée ou évincée",
+                    message: "unknown, closed, expired or evicted STT session",
                 })?;
             (id.to_string(), session)
         }
@@ -502,8 +502,8 @@ mod tests {
     use super::super::args::ServeArgs;
     use super::*;
 
-    // Le déchargement d'inactivité libère les modèles mais garde les sessions :
-    // une pause plus longue que le délai ne doit pas rendre « session inconnue ».
+    // Idle unloading frees the models but keeps the sessions:
+    // a pause longer than the delay must not turn into an "unknown session".
     #[test]
     fn idle_unload_keeps_stt_sessions() {
         let args = ServeArgs::parse(["--model", "a=/x/a", "--backend", "cpu"].map(String::from))
@@ -520,7 +520,7 @@ mod tests {
             .expect("invariant: sessions saines")
             .open
             .insert(id.clone(), session);
-        assert!(!audio.unload_models(), "rien de chargé");
+        assert!(!audio.unload_models(), "nothing loaded");
         assert!(audio
             .stt_sessions
             .lock()
@@ -535,12 +535,12 @@ mod tests {
                 .expect("invariant: sessions saines")
                 .open
                 .is_empty(),
-            "panique : tout part"
+            "panic: everything goes"
         );
     }
 
-    // Une panique sous le verrou des sessions ne les condamne pas : la
-    // récupération du moteur les remet à neuf.
+    // A panic under the sessions lock does not condemn them: engine
+    // recovery resets them.
     #[test]
     fn invalidate_recovers_poisoned_sessions() {
         let args = ServeArgs::parse(["--model", "a=/x/a", "--backend", "cpu"].map(String::from))
@@ -549,7 +549,7 @@ mod tests {
         let sessions = std::sync::Arc::clone(&audio.stt_sessions);
         let _ = std::thread::spawn(move || {
             let _guard = sessions.lock();
-            panic!("panique sous le verrou des sessions");
+            panic!("panic under the sessions lock");
         })
         .join();
         assert!(audio.stt_sessions.is_poisoned());
@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn stream_session_without_model_fails_before_creating_state() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut audio = AudioState::new(&args);
         let mut response = Vec::new();
         let headers = StreamChunkHeaders {
@@ -610,15 +610,15 @@ mod tests {
             language: Some("fr"),
         };
         let error = handle_transcription_stream(&mut response, &mut audio, &headers, &[0; 320])
-            .expect_err("invariant: STT non configuré refusé");
-        assert!(error.to_string().contains("STT non configuré"));
+            .expect_err("invariant: unconfigured STT rejected");
+        assert!(error.to_string().contains("STT not configured"));
         assert!(audio
             .stt_sessions
             .lock()
             .expect("invariant: sessions saines")
             .open
             .is_empty());
-        // Un corps hors limite est refusé avant toute copie ou chargement.
+        // A body over the limit is refused before any copy or loading.
         let huge = vec![0; MAX_CHUNK_SAMPLES * 2 + 2];
         assert!(matches!(
             handle_transcription_stream(&mut response, &mut audio, &headers, &huge),
@@ -635,7 +635,7 @@ mod tests {
         }
     }
 
-    /// Transcription factice : un mot par tranche de 250 ms, compte les appels.
+    /// Fake transcription: one word per 250 ms slice, counts the calls.
     fn fake(
         calls: &std::cell::Cell<usize>,
     ) -> impl FnMut(&[f32], &str) -> saragossa::Result<String> + '_ {
@@ -650,7 +650,7 @@ mod tests {
         let text = String::from_utf8_lossy(response);
         let (head, body) = text
             .split_once("\r\n\r\n")
-            .expect("invariant: en-têtes HTTP");
+            .expect("invariant: HTTP headers");
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
         serde_json::from_str(body).expect("invariant: corps JSON")
     }
@@ -686,7 +686,7 @@ mod tests {
             &mut transcribe,
         )?;
         assert_eq!(json_body(&response)["committed"], "mot");
-        // Morceau vide : réponse identique, sans inférence.
+        // Empty chunk: identical response, without inference.
         let before = calls.get();
         let mut response = Vec::new();
         serve_stream_chunk(
@@ -717,7 +717,10 @@ mod tests {
             (done["final"].clone(), done["text"].clone()),
             (true.into(), "mot mot mot".into())
         );
-        assert!(sessions.open.is_empty(), "session close après le final");
+        assert!(
+            sessions.open.is_empty(),
+            "session closed after the final chunk"
+        );
         let error = serve_stream_chunk(
             &mut Vec::new(),
             &mut sessions,
@@ -765,7 +768,7 @@ mod tests {
         Ok(())
     }
 
-    /// Écrivain qui échoue après `budget` octets, comme un client parti.
+    /// Writer that fails after `budget` bytes, like a client that left.
     struct Disconnecting {
         written: Vec<u8>,
         budget: usize,
@@ -811,10 +814,7 @@ mod tests {
             }
             Ok(String::new())
         })?;
-        assert!(
-            deltas < 100,
-            "le décodage s'arrête à la première écriture refusée"
-        );
+        assert!(deltas < 100, "decoding stops at the first rejected write");
         Ok(())
     }
 
@@ -836,7 +836,7 @@ mod tests {
             &mut transcribe,
         );
         assert!(matches!(error, Err(ServeError::Io { .. })));
-        // L'état est avancé : le client peut reprendre avec l'identifiant suivant.
+        // State is advanced: the client can resume with the next identifier.
         assert_eq!(sessions.open["stt-1"].stream.received_samples(), 4_000);
         Ok(())
     }
@@ -857,7 +857,7 @@ mod tests {
                 &mut transcribe,
             )?;
         }
-        // stt-1 est le plus ancien ; un accès le rend le plus récent.
+        // stt-1 is the oldest; an access makes it the most recent.
         serve_stream_chunk(
             &mut Vec::new(),
             &mut sessions,
@@ -877,7 +877,7 @@ mod tests {
         assert!(sessions.open.contains_key("stt-1"));
         assert!(
             !sessions.open.contains_key("stt-2"),
-            "le moins récent est évincé"
+            "the least recent is evicted"
         );
         assert_eq!(sessions.open.len(), MAX_STT_SESSIONS);
         let later = now + STT_SESSION_IDLE_TTL;
@@ -890,12 +890,12 @@ mod tests {
             &mut transcribe,
         );
         assert!(matches!(error, Err(ServeError::InvalidParameter { .. })));
-        assert!(sessions.open.is_empty(), "sessions inactives expirées");
+        assert!(sessions.open.is_empty(), "idle sessions expired");
         Ok(())
     }
 
-    /// Requête complète sur le thread moteur, sans modèle : seules les
-    /// validations faites avant le chargement peuvent répondre.
+    /// Full request on the engine thread, without a model: only the
+    /// validations done before loading can answer.
     fn route(head: &str, body: &[u8]) -> (ServeResult<()>, String) {
         let mut raw = format!("{head}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
         raw.extend_from_slice(body);
@@ -903,9 +903,9 @@ mod tests {
             &mut std::io::Cursor::new(raw),
             Instant::now() + Duration::from_secs(30),
         )
-        .expect("invariant: requête HTTP valide")
-        .expect("invariant: requête présente");
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        .expect("invariant: valid HTTP request")
+        .expect("invariant: request present");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = super::super::state::ServeState::new(&args);
         let mut response = Vec::new();
         let result = super::super::http::handle_job(&mut response, &mut state, &request);
@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn translations_route_validates_like_transcriptions() {
-        // `stream=true` seul n'est refusé que par la route de traduction.
+        // `stream=true` alone is only refused by the translation route.
         let multipart = "POST /v1/audio/translations HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=B\r\n";
         for (fields, status, needle) in [
             (vec![("file", "x"), ("stream", "true")], "400", "stream"),

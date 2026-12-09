@@ -246,21 +246,21 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     };
     let expected = ple(
         &Tensor::from_vec(vec![tokens, width], h_all.clone())?,
-        &Tensor::from_vec(vec![tokens, ple_dim], emb)?,
+        &Tensor::from_vec(vec![tokens, ple_dim], emb.clone())?,
         &cpu_w,
         dims.hc,
         dims.hidden,
         dims.eps,
     )?;
 
-    let weights = PleWeights {
+    let mut weights = PleWeights {
         key_proj: key_gpu,
         value_proj: value_gpu,
         norm_key: buffer(&executor, &norm_key),
         norm_query: buffer(&executor, &norm_query),
         norm_conv: buffer(&executor, &norm_conv),
         conv: buffer(&executor, &conv),
-        lut: buffer(&executor, &lut),
+        lut: Some(buffer(&executor, &lut)),
         kernel: 4,
         dilation: 3,
         ple_dim,
@@ -283,23 +283,19 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
         step: 0,
     };
     let queue = executor.device().new_command_queue();
-    let run = |state: &mut PleState, t: usize| -> Result<Vec<f32>> {
-        state.stage_bytes(&bytes[t * ple_dim..(t + 1) * ple_dim])?;
+    let run = |weights: &PleWeights, state: &mut PleState, t: usize| -> Result<Vec<f32>> {
+        let input = if weights.lut.is_some() {
+            state.stage_bytes(&bytes[t * ple_dim..(t + 1) * ple_dim])?;
+            state.bytes.clone()
+        } else {
+            buffer(&executor, &emb[t * ple_dim..(t + 1) * ple_dim])
+        };
         let h = buffer(&executor, &h_all[t * width..(t + 1) * width]);
         let out = zeros(&executor, width);
         let command_buffer = queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         encode_ple(
-            &kernels,
-            &executor,
-            encoder,
-            &weights,
-            state,
-            &state.bytes.clone(),
-            &scratch,
-            dims,
-            &h,
-            &out,
+            &kernels, &executor, encoder, weights, state, &input, &scratch, dims, &h, &out,
         )?;
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
@@ -307,7 +303,7 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     };
     let mut first = Vec::new();
     for t in 0..tokens {
-        let got = run(&mut state, t)?;
+        let got = run(&weights, &mut state, t)?;
         let want = &expected.data()[t * width..(t + 1) * width];
         let reference: Vec<f32> = want
             .iter()
@@ -322,7 +318,21 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     }
     state.reset(3, 0);
     for (t, before) in first.iter().enumerate() {
-        assert_eq!(&run(&mut state, t)?, before, "pas {t} après reset");
+        assert_eq!(
+            &run(&weights, &mut state, t)?,
+            before,
+            "pas {t} après reset"
+        );
+    }
+    // La table affine de Qwen4-MoE fournit directement les mêmes lignes f32.
+    weights.lut = None;
+    state.reset(3, 0);
+    for (t, before) in first.iter().enumerate() {
+        assert_eq!(
+            &run(&weights, &mut state, t)?,
+            before,
+            "entrée affine au pas {t}"
+        );
     }
     Ok(())
 }
@@ -5112,4 +5122,321 @@ fn distinct_weights(
 /// Largeur hc d'une session (oracles).
 fn session_width(session: &FlashNextSession) -> usize {
     session.hc_width()
+}
+
+type DiagResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+/// Expert sets `[layer][position]` and the logits of the evaluated rows.
+type RoutedRun = (Vec<Vec<Vec<usize>>>, Vec<f32>);
+
+/// Writes raw little-endian f32 values and a `<file>.json` fingerprint (input
+/// sequence sha256, length, value count, f32 compute), so that a comparison
+/// can refuse stale or mismatched dumps of the same size.
+fn write_f32(path: &std::path::Path, values: &[f32], ids: &[usize]) -> DiagResult {
+    use sha2::{Digest, Sha256};
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(path, bytes)?;
+    let text = ids
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let digest = Sha256::digest(text.as_bytes());
+    let meta = serde_json::json!({
+        "ids_sha256": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "ids_len": ids.len(),
+        "values": values.len(),
+        "compute_dtype": "f32",
+        "source": "saragossa",
+    });
+    let mut meta_path = path.as_os_str().to_owned();
+    meta_path.push(".json");
+    std::fs::write(meta_path, serde_json::to_vec_pretty(&meta)?)?;
+    Ok(())
+}
+
+/// Reads the comma-separated token ids named by `SARAGOSSA_QWEN4_DIAG_IDS`.
+fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let path = std::env::var_os("SARAGOSSA_QWEN4_DIAG_IDS")
+        .ok_or("SARAGOSSA_QWEN4_DIAG_IDS is not set")?;
+    let mut ids = Vec::new();
+    for item in std::fs::read_to_string(path)?.split(',') {
+        if !item.trim().is_empty() {
+            ids.push(item.trim().parse()?);
+        }
+    }
+    if ids.is_empty() {
+        return Err("empty token sequence".into());
+    }
+    Ok(ids)
+}
+
+fn diag_out() -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    Ok(std::env::var_os("SARAGOSSA_QWEN4_DIAG_OUT")
+        .ok_or("SARAGOSSA_QWEN4_DIAG_OUT is not set")?
+        .into())
+}
+
+/// Diagnostic for the Qwen4-35B MLX divergence: dumps, at the last prompt
+/// position, the per-layer residual and the logits of the resident Metal path
+/// (prompt replayed token by token) and, with `SARAGOSSA_QWEN4_DIAG_CPU=1`, of
+/// the cache-free CPU reference.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_OUT"]
+fn qwen4_layer_dump_last_position() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let out = diag_out()?;
+    let (&last, prefix) = ids.split_last().ok_or("empty prompt")?;
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    ckpt.config.mtp_layers = 0;
+    let mut session =
+        FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    for &id in prefix {
+        session.replay(id)?;
+    }
+    let step = session.step(last, true, true)?;
+    write_f32(
+        &out.join("metal-logits.f32"),
+        &step.logits.ok_or("missing logits")?,
+        &ids,
+    )?;
+    let layers = step.layers.ok_or("missing layers")?;
+    write_f32(&out.join("metal-layers.f32"), &layers.concat(), &ids)?;
+    drop(session);
+    if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CPU").as_deref() != Some("1") {
+        return Ok(());
+    }
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let mut h = reference.embed(&ids)?;
+    let mut rows = Vec::new();
+    for index in 0..layers.len() {
+        h = reference.layer(index, &h, &ids)?.hidden;
+        rows.extend_from_slice(h.last_row()?);
+    }
+    write_f32(&out.join("cpu-layers.f32"), &rows, &ids)?;
+    let logits = reference.logits(&reference.final_mixer(&h)?)?;
+    write_f32(&out.join("cpu-logits.f32"), logits.last_row()?, &ids)?;
+    Ok(())
+}
+
+/// Teacher-forced logits for the Qwen4-35B MLX comparison: the sequence in
+/// `SARAGOSSA_QWEN4_DIAG_IDS` is fed as is, and the logits of its last
+/// `SARAGOSSA_QWEN4_DIAG_ROWS` input positions are written as `[rows, vocab]`
+/// for the resident Metal path and, with `SARAGOSSA_QWEN4_DIAG_CPU=1`, for the
+/// cache-free CPU reference.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_ROWS, SARAGOSSA_QWEN4_DIAG_OUT"]
+fn qwen4_teacher_forced_logits() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_ROWS")
+        .and_then(|v| v.parse().ok())
+        .ok_or("SARAGOSSA_QWEN4_DIAG_ROWS is not set")?;
+    assert!(
+        (1..=ids.len()).contains(&rows),
+        "invariant: 1 <= rows <= sequence"
+    );
+    let out = diag_out()?;
+    let first = ids.len() - rows;
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    ckpt.config.mtp_layers = 0;
+    let mut session =
+        FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    let mut logits = Vec::new();
+    for (position, &id) in ids.iter().enumerate() {
+        if position < first {
+            session.replay(id)?;
+        } else {
+            let step = session.step(id, true, false)?;
+            logits.extend(step.logits.ok_or("missing logits")?);
+        }
+    }
+    write_f32(&out.join("metal-tf-logits.f32"), &logits, &ids)?;
+    drop(session);
+    if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CPU").as_deref() != Some("1") {
+        return Ok(());
+    }
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let all = reference.forward_logits(&ids)?;
+    let vocab = all.data().len() / ids.len();
+    write_f32(
+        &out.join("cpu-tf-logits.f32"),
+        &all.data()[first * vocab..],
+        &ids,
+    )?;
+    Ok(())
+}
+
+/// Prints, for each position of the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`
+/// from `SARAGOSSA_QWEN4_DIAG_FROM` on, the smallest router top-k margin over
+/// all layers of the CPU reference and the layer where it occurs: a margin
+/// near zero marks a position where the expert set can flip between backends.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_FROM"]
+fn qwen4_router_margins() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let from: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_FROM")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let mut h = reference.embed(&ids)?;
+    let mut best = vec![(f32::INFINITY, 0usize); ids.len()];
+    for index in 0..reference.checkpoint().config.layer_kinds.len() {
+        let layer = reference.layer(index, &h, &ids)?;
+        for (slot, &margin) in best.iter_mut().zip(&layer.routing_margins) {
+            if margin < slot.0 {
+                *slot = (margin, index);
+            }
+        }
+        h = layer.hidden;
+    }
+    for (position, (margin, layer)) in best.iter().enumerate().skip(from) {
+        println!("position {position} min_margin {margin:.3e} layer {layer}");
+    }
+    Ok(())
+}
+
+/// Routing proof for the Qwen4-35B Metal/CPU divergence. Runs the CPU
+/// reference over the sequence (expert sets, router margins, logits of the
+/// last `SARAGOSSA_QWEN4_DIAG_ROWS` rows), then the resident Metal path twice:
+/// natively, capturing its expert sets, and with every expert set imposed from
+/// the CPU. Writes `routing-proof.json`, `cpu-tf-logits.f32`,
+/// `metal-tf-logits.f32` and `metal-forced-tf-logits.f32`.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_ROWS, SARAGOSSA_QWEN4_DIAG_OUT"]
+fn qwen4_routing_proof() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let out = diag_out()?;
+    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_ROWS")
+        .and_then(|v| v.parse().ok())
+        .ok_or("SARAGOSSA_QWEN4_DIAG_ROWS is not set")?;
+    if !(1..=ids.len()).contains(&rows) {
+        return Err("rows must be in 1..=sequence length".into());
+    }
+    let first = ids.len() - rows;
+
+    // CPU reference: sets[layer][position], margins[layer][position].
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let layer_count = reference.checkpoint().config.layer_kinds.len();
+    let mut cpu_sets = Vec::with_capacity(layer_count);
+    let mut margins = Vec::with_capacity(layer_count);
+    let mut logit_margins = Vec::with_capacity(layer_count);
+    let mut h = reference.embed(&ids)?;
+    for index in 0..layer_count {
+        let layer = reference.layer(index, &h, &ids)?;
+        cpu_sets.push(layer.routing);
+        margins.push(layer.routing_margins);
+        logit_margins.push(layer.routing_logit_margins);
+        h = layer.hidden;
+    }
+    let logits = reference.logits(&reference.final_mixer(&h)?)?;
+    let vocab = logits.data().len() / ids.len();
+    write_f32(
+        &out.join("cpu-tf-logits.f32"),
+        &logits.data()[first * vocab..],
+        &ids,
+    )?;
+    drop((reference, h, logits));
+
+    let run = |force: bool| -> std::result::Result<RoutedRun, Box<dyn std::error::Error>> {
+        let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+        ckpt.config.mtp_layers = 0;
+        let mut session =
+            FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+        let mut sets = vec![Vec::with_capacity(ids.len()); layer_count];
+        let mut out_logits = Vec::new();
+        for (position, &id) in ids.iter().enumerate() {
+            if force {
+                session.forced_routing = (0..layer_count)
+                    .map(|l| Some(cpu_sets[l][position].iter().map(|&e| e as u32).collect()))
+                    .collect();
+            }
+            let step = session.step(id, position >= first, true)?;
+            let routing = step.routing.ok_or("missing routing capture")?;
+            for (layer, experts) in routing.into_iter().enumerate() {
+                let mut experts: Vec<usize> = experts.into_iter().map(|e| e as usize).collect();
+                experts.sort_unstable();
+                sets[layer].push(experts);
+            }
+            if let Some(row) = step.logits {
+                out_logits.extend(row);
+            }
+        }
+        Ok((sets, out_logits))
+    };
+
+    let (metal_sets, metal_logits) = run(false)?;
+    write_f32(&out.join("metal-tf-logits.f32"), &metal_logits, &ids)?;
+    let mut divergence = None;
+    'scan: for position in 0..ids.len() {
+        for layer in 0..layer_count {
+            if metal_sets[layer][position] != cpu_sets[layer][position] {
+                divergence = Some((position, layer));
+                break 'scan;
+            }
+        }
+    }
+    let before = |position: usize, layer: usize, p: usize, l: usize| {
+        p < position || (p == position && l < layer)
+    };
+    let (near_ties_before, min_margin_before, min_logit_margin_before) = match divergence {
+        Some((p0, l0)) => {
+            let mut count = 0usize;
+            let mut min = f32::INFINITY;
+            let mut min_logit = f32::INFINITY;
+            for (layer, (row, logit_row)) in margins.iter().zip(&logit_margins).enumerate() {
+                for (position, (&margin, &logit)) in row.iter().zip(logit_row).enumerate() {
+                    if before(p0, l0, position, layer) {
+                        min = min.min(margin);
+                        min_logit = min_logit.min(logit);
+                        count += usize::from(margin <= 1e-6);
+                    }
+                }
+            }
+            (count, min, min_logit)
+        }
+        None => (0, f32::INFINITY, f32::INFINITY),
+    };
+
+    let (_, forced_logits) = run(true)?;
+    write_f32(
+        &out.join("metal-forced-tf-logits.f32"),
+        &forced_logits,
+        &ids,
+    )?;
+    let report = serde_json::json!({
+        "positions": ids.len(),
+        "layers": layer_count,
+        "first_divergence": divergence.map(|(p, l)| serde_json::json!({
+            "position": p,
+            "layer": l,
+            "cpu_margin": margins[l][p],
+            "cpu_logit_margin": logit_margins[l][p],
+            "cpu_set": cpu_sets[l][p],
+            "metal_set": metal_sets[l][p],
+        })),
+        "near_ties_before_without_flip": near_ties_before,
+        "min_margin_before": if min_margin_before.is_finite() { Some(min_margin_before) } else { None },
+        "min_logit_margin_before": if min_logit_margin_before.is_finite() { Some(min_logit_margin_before) } else { None },
+    });
+    std::fs::write(
+        out.join("routing-proof.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(())
 }

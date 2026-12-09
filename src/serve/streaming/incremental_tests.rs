@@ -1,4 +1,4 @@
-//! Oracles CPU : aucune construction de décodeur ni de poids.
+//! CPU oracles: no decoder or weight construction.
 use super::*;
 use proptest::prelude::*;
 use saragossa::{ModelConfig, MtpWeightsInfo, RustTokenizer, WeightCatalog};
@@ -23,13 +23,13 @@ fn assets(tokenizer: RustTokenizer, family: &str) -> ModelAssets {
         config: ModelConfig::from_file(config).expect("invariant: config"),
         tokenizer,
         shards: vec![],
-        catalog: WeightCatalog::from_shards(&[]).expect("invariant: catalogue vide"),
+        catalog: WeightCatalog::from_shards(&[]).expect("invariant: empty catalog"),
         mtp: MtpWeightsInfo::default(),
     }
 }
 
 pub(crate) fn synthetic() -> ModelAssets {
-    // Alphabet réversible GPT-2/ByteLevel, un token par octet.
+    // Reversible GPT-2/ByteLevel alphabet, one token per byte.
     let mut next = 256;
     let alphabet: Vec<char> = (0..=255)
         .map(|byte| {
@@ -55,7 +55,7 @@ pub(crate) fn synthetic() -> ModelAssets {
         [0xef, 0xbf, 0xbd].iter().map(|b| alphabet[*b]).collect(),
         json!(257),
     );
-    // Stop et octet UTF-8 incomplet dans le même token : arrêt immédiat requis.
+    // Stop and incomplete UTF-8 byte in the same token: immediate stop required.
     vocab.insert(format!("STOP{}", alphabet[0xc3]), json!(258));
     let tokenizer: tokenizers::Tokenizer = serde_json::from_value(json!({
         "version":"1.0", "added_tokens":[{"id":256,"content":"<special>",
@@ -69,7 +69,7 @@ pub(crate) fn synthetic() -> ModelAssets {
     })).expect("invariant: tokenizer");
     let temp = tempfile::tempdir().expect("invariant: tempdir");
     let path = temp.path().join("tokenizer.json");
-    tokenizer.save(&path, false).expect("invariant: sauvegarde");
+    tokenizer.save(&path, false).expect("invariant: save");
     assets(
         RustTokenizer::from_file(path).expect("invariant: tokenizer"),
         "qwen3",
@@ -84,7 +84,7 @@ fn raw_oracle(tokenizer: &RustTokenizer, ids: &[u32]) {
     for skip in [false, true] {
         let mut stream = tokenizer
             .byte_level_decode_stream(skip)
-            .expect("ByteLevel qualifié");
+            .expect("ByteLevel qualified");
         let mut stable = String::new();
         for (i, id) in ids.iter().enumerate() {
             if let Some(delta) = stream.step(*id).expect("invariant: step") {
@@ -93,9 +93,9 @@ fn raw_oracle(tokenizer: &RustTokenizer, ids: &[u32]) {
             let full = tokenizer
                 .decode(&ids[..=i], skip)
                 .expect("invariant: oracle");
-            // À TOUT point de coupe, même au milieu d'un caractère invalide.
+            // At EVERY cut point, even in the middle of an invalid character.
             assert_eq!(
-                format!("{stable}{}", stream.pending_text().expect("queue")),
+                format!("{stable}{}", stream.pending_text().expect("tail")),
                 full,
                 "skip={skip}, ids={:?}",
                 &ids[..=i]
@@ -133,7 +133,7 @@ fn serve_oracle(assets: &ModelAssets, ids: &[u32], stops: &[String]) -> usize {
         }
     }
     stop.finish().expect("invariant: TextStop");
-    // finish_completion ne retire qu'un bloc think COMPLET.
+    // finish_completion only removes a COMPLETE think block.
     let text = full
         .strip_prefix(saragossa::QWEN_EMPTY_THINK_BLOCK)
         .unwrap_or(&full);
@@ -180,22 +180,22 @@ fn degraded_stream_resumes_at_stable_utf8_boundaries() {
         assert!(stream.stream.is_none());
         assert!(stream.degraded);
         for id in [0xc3, 256] {
-            stream.push_token(id, &mut |_| Ok(())).expect("queue");
+            stream.push_token(id, &mut |_| Ok(())).expect("tail");
             assert!(stream.stream.is_none());
         }
         stream
             .push_token(0xa9, &mut |_| Ok(()))
-            .expect("frontière é");
+            .expect("boundary é");
         assert!(stream.stream.is_some());
         assert_eq!(stream.stable_len, stream.decoded.len());
         assert_eq!(stream.fallback_decodes, cycle * 19);
 
-        // Les tokens suivants utilisent uniquement le flux neuf, y compris
-        // un nouveau caractère multioctet, les added tokens et un id absent.
+        // The following tokens only use the fresh stream, including
+        // a new multibyte character, added tokens and an absent id.
         for id in bytes(" suite 🌍").into_iter().chain([259, 260, 261]) {
             stream
                 .push_token(id as usize, &mut |_| Ok(()))
-                .expect("suite");
+                .expect("next");
             assert_eq!(stream.fallback_decodes, cycle * 19);
             assert_eq!(
                 stream.decoded,
@@ -204,7 +204,7 @@ fn degraded_stream_resumes_at_stable_utf8_boundaries() {
         }
     }
     assert_eq!(serve_oracle(&assets, &stream.generated, &[]), 38);
-    // Le stop commence dans la queue dégradée et se ferme au pas de reprise.
+    // The stop starts in the degraded tail and closes at the resume step.
     serve_oracle(&assets, &stream.generated, &["��é".into()]);
     serve_oracle(&assets, &stream.generated, &["é suite 🌍".into()]);
 
@@ -254,7 +254,7 @@ fn bytelevel_utf8_specials_leading_spaces_and_all_finish_boundaries() {
             );
         }
     }
-    // Les suites invisibles ne font pas grossir la fenêtre.
+    // Invisible continuations do not grow the window.
     assert_eq!(serve_oracle(&assets, &vec![256; 512], &[]), 0);
     assert!(serve_oracle(&assets, &vec![257; 80], &[]) > 0);
 }
@@ -278,7 +278,7 @@ proptest! {
         ids.extend(std::iter::repeat_n(257, pending));
         ids.push(u32::from(b'A'));
         ids.extend(suffix);
-        // La queue aléatoire fait moins de 64 tokens : aucune rechute possible.
+        // The random tail is under 64 tokens: no relapse is possible.
         prop_assert_eq!(serve_oracle(&assets, &ids, &[]), pending - 64 + 1);
         serve_oracle(&assets, &ids, &["��A".into(), "STOP".into()]);
     }
@@ -315,7 +315,7 @@ fn local_fixture(family: &str) -> Option<(ModelAssets, Vec<Vec<u32>>)> {
     let mut rows = data
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("golden JSON"));
-    let header = rows.next().expect("en-tête");
+    let header = rows.next().expect("header");
     let variable = format!("SARAGOSSA_TOKENIZER_{}", family.to_uppercase());
     let explicit = std::env::var_os(&variable).map(PathBuf::from);
     let path = explicit.clone().or_else(|| {
@@ -355,11 +355,11 @@ fn local_fixture(family: &str) -> Option<(ModelAssets, Vec<Vec<u32>>)> {
         }
     });
     let Some(path) = path.filter(|p| explicit.is_some() || p.is_file()) else {
-        eprintln!("SKIP streaming tokenizer {family}: définir {variable}");
+        eprintln!("SKIP streaming tokenizer {family}: set {variable}");
         return None;
     };
     assert_eq!(
-        Sha256::digest(std::fs::read(&path).expect("fixture locale"))
+        Sha256::digest(std::fs::read(&path).expect("local fixture"))
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
@@ -372,7 +372,7 @@ fn local_fixture(family: &str) -> Option<(ModelAssets, Vec<Vec<u32>>)> {
         .collect();
     Some((
         assets(
-            RustTokenizer::from_file(path).expect("tokenizer local"),
+            RustTokenizer::from_file(path).expect("local tokenizer"),
             if family == "qwen3" { "qwen3" } else { family },
         ),
         ids,
@@ -392,7 +392,7 @@ fn local_qwen_and_gemma_goldens_all_cuts_and_random_ids() {
             qualified
         );
         if family == "gemma4" {
-            // Oracle indépendant : chaque marqueur ferme un segment Metaspace.
+            // Independent oracle: each marker closes a Metaspace segment.
             let segment = assets.tokenizer.encode(" suite é").expect("segment");
             let decoded = assets.tokenizer.decode(&segment, true).expect("segment");
             let mut ids = segment.clone();
@@ -408,14 +408,14 @@ fn local_qwen_and_gemma_goldens_all_cuts_and_random_ids() {
                     assets
                         .tokenizer
                         .token_to_id(marker)
-                        .expect("contrôle Gemma 4"),
+                        .expect("Gemma 4 control"),
                 );
                 ids.extend_from_slice(&segment);
                 expected.push_str(marker);
                 expected.push_str(&decoded);
             }
             assert_eq!(
-                decode_completion_tokens(&assets, &ids).expect("contrôles"),
+                decode_completion_tokens(&assets, &ids).expect("controls"),
                 expected
             );
             assert_eq!(serve_oracle(&assets, &ids, &[]), ids.len());
@@ -447,21 +447,21 @@ fn local_qwen_and_gemma_goldens_all_cuts_and_random_ids() {
                 serve_oracle(&assets, &ids, &["STOP".into()]);
                 Ok(())
             })
-            .expect("invariant: propriété locale");
+            .expect("invariant: local property");
         eprintln!(
-            "PASS streaming {family}: {} séquences, tous les points de coupe, 128 aléatoires",
+            "PASS streaming {family}: {} sequences, every cut point, 128 random",
             sequences.len()
         );
     }
 }
 
-/// Microbench manuel reproductible du chemin serve, avec tokenizer local SHA
-/// vérifié et sans GPU. Chaque paire alterne l'ordre ; préparation hors mesure.
+/// Reproducible manual microbench of the serve path, with a SHA-verified
+/// local tokenizer and no GPU. Each pair alternates the order; preparation is outside the measure.
 #[test]
 #[ignore = "microbench CPU release ; SARAGOSSA_TOKENIZER_QWEN3 requis"]
 fn detokenizer_cpu_bench() {
     use std::{hint::black_box, time::Instant};
-    let (assets, _) = local_fixture("qwen3").expect("fixture Qwen requise");
+    let (assets, _) = local_fixture("qwen3").expect("Qwen fixture required");
     let corpus = assets
         .tokenizer
         .encode("Bonjour, le moteur produit du texte en français. Hello world! 中文 👩‍💻\n")
@@ -475,16 +475,16 @@ fn detokenizer_cpu_bench() {
         let mut samples = [Vec::new(), Vec::new()];
         for repetition in 0..10 {
             for mode in if repetition % 2 == 0 { [0, 1] } else { [1, 0] } {
-                // À 200 tokens : réponse entière. Sinon fenêtre des 128 derniers
-                // pas après N tokens, soit le coût marginal de l'audit X1.
+                // At 200 tokens: the whole response. Otherwise the window of the last 128
+                // steps after N tokens, i.e. the marginal cost of audit X1.
                 let (warm, end) = if length == 200 {
                     (0, 200)
                 } else {
                     (length, length + 128)
                 };
                 let duration = if mode == 0 {
-                    // Copie du chemin parent : decode complet, contains, find,
-                    // suffixe, strip_prefix et copie du snapshot émis.
+                    // Copy of the parent path: full decode, contains, find,
+                    // suffix, strip_prefix and copy of the emitted snapshot.
                     let mut generated = ids[..warm].to_vec();
                     let mut emitted = streaming_visible_text(
                         &decode_completion_tokens(&assets, &generated).expect("oracle"),
@@ -498,7 +498,7 @@ fn detokenizer_cpu_bench() {
                             decode_completion_tokens(&assets, &generated).expect("oracle");
                         black_box(contains_stop(strip_empty_think_streaming(&decoded), &stops));
                         let visible = streaming_visible_text(&decoded, &stops);
-                        let delta = visible.strip_prefix(&emitted).expect("préfixe");
+                        let delta = visible.strip_prefix(&emitted).expect("prefix");
                         if !delta.is_empty() && !visible.ends_with('�') {
                             black_box(delta);
                             emitted = visible.to_owned();
@@ -540,7 +540,7 @@ fn detokenizer_cpu_bench() {
             sample.sort_by(f64::total_cmp);
         }
         eprintln!(
-            "CPU N={length} ms/token avant={:.6} après={:.6} après_min={:.6} après_max={:.6}",
+            "CPU N={length} ms/token before={:.6} after={:.6} after_min={:.6} after_max={:.6}",
             samples[0][4], samples[1][4], samples[1][0], samples[1][8]
         );
     }

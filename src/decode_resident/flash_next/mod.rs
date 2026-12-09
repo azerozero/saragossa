@@ -43,3 +43,49 @@ fn dispatch_groups(encoder: &ComputeCommandEncoderRef, groups: usize, width: u64
     crate::metal_backend::profile_dispatch();
     encoder.dispatch_thread_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(width, 1, 1));
 }
+
+/// Génère un nombre fixe d'identifiants par argmax sur le tronc Metal, sans
+/// charger les poids MTP. Le prompt est déjà tokenisé pour la comparaison MLX.
+///
+/// # Errors
+///
+/// Renvoie une erreur si la capacité, un identifiant ou les poids sont
+/// incompatibles, ou en cas d'échec de la garde mémoire ou de Metal.
+pub fn greedy_qwen4_ids(
+    mut checkpoint: crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
+    prompt: &[usize],
+    count: usize,
+) -> crate::Result<Vec<usize>> {
+    let (&last, prefix) = prompt
+        .split_last()
+        .ok_or_else(|| crate::InferError::Config("prompt Qwen4 vide".into()))?;
+    if prompt.iter().any(|&id| id >= checkpoint.config.vocab) {
+        return Err(crate::InferError::Config(
+            "token Qwen4 hors vocabulaire".into(),
+        ));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let capacity = prefix
+        .len()
+        .checked_add(count)
+        .ok_or_else(|| crate::InferError::Config("capacité Qwen4 trop grande".into()))?;
+    // L'inventaire du checkpoint est déjà validé. Ce parcours n'alloue que le tronc.
+    checkpoint.config.mtp_layers = 0;
+    let mut session = session::FlashNextSession::open(
+        checkpoint,
+        capacity,
+        Some(crate::memory_guard::process_memory_guard()),
+    )?;
+    for &id in prefix {
+        session.replay(id)?;
+    }
+    let mut input = last;
+    let mut output = Vec::with_capacity(count);
+    for _ in 0..count {
+        input = session.step(input, false, false)?.argmax as usize;
+        output.push(input);
+    }
+    Ok(output)
+}

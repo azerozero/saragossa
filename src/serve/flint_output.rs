@@ -1,29 +1,28 @@
-//! Sortie flint vers OpenAI : `<think>` en `reasoning_content`, appels XML
-//! `<tool_call>` en `tool_calls`.
+//! Flint output to OpenAI: `<think>` into `reasoning_content`, XML
+//! `<tool_call>` calls into `tool_calls`.
 //!
-//! Sémantique des parsers SGLang de flint (`FlintReasoningDetector`,
-//! `FlintDetector` dérivé de `Glm47MoeDetector`) : un tour ne raisonne que
-//! s'il ouvre `<think>` ; raisonnement et texte sont trimés, un raisonnement
-//! vide est absent ; un `<think>` jamais fermé est tout entier du
-//! raisonnement ; le texte s'arrête au premier `<tool_call>` et ce qui suit
-//! ou sépare les appels est ignoré. Une valeur d'argument reste une chaîne
-//! quand le schéma de l'outil déclare `"type": "string"`, sinon elle est lue
-//! en JSON et gardée en chaîne si elle n'en est pas. Un appel à un outil non
-//! déclaré est omis.
+//! Semantics of flint's SGLang parsers (`FlintReasoningDetector`,
+//! `FlintDetector` derived from `Glm47MoeDetector`): a turn only reasons if
+//! it opens `<think>`; reasoning and text are trimmed, empty reasoning is
+//! absent; a `<think>` that is never closed is entirely reasoning; the text
+//! stops at the first `<tool_call>` and whatever follows or separates the
+//! calls is ignored. An argument value stays a string when the tool schema
+//! declares `"type": "string"`, otherwise it is read as JSON and kept as a
+//! string if it is not JSON. A call to an undeclared tool is omitted.
 //!
-//! Plus strict que les regex de SGLang : un bloc n'est un appel que si toute
-//! sa structure est valide, `<tool_call>nom` puis des paires
-//! `<arg_key>k</arg_key><arg_value>v</arg_value>` (blancs tolérés entre les
-//! balises) et `</tool_call>`. Un bloc malformé ou coupé est omis, jamais
-//! converti en appel aux arguments partiels. Une balise n'est reconnue qu'à
-//! sa place : dans une valeur, tout jusqu'au premier `</arg_value>` est du
-//! texte, si bien qu'un `</tool_call><tool_call>…` écrit dans une valeur ne
-//! fabrique pas d'appel.
+//! Stricter than SGLang's regexes: a block is a call only if its whole
+//! structure is valid, `<tool_call>name` then pairs
+//! `<arg_key>k</arg_key><arg_value>v</arg_value>` (whitespace tolerated
+//! between the tags) and `</tool_call>`. A malformed or cut block is omitted,
+//! never converted into a call with partial arguments. A tag is only
+//! recognized in its place: inside a value, everything up to the first
+//! `</arg_value>` is text, so a `</tool_call><tool_call>…` written inside a
+//! value does not forge a call.
 //!
-//! Le parseur est un automate à curseur, linéaire en la taille de la sortie :
-//! le non-stream le nourrit du texte entier, le stream de chaque delta. Il
-//! n'émet que ce qu'aucune suite ne peut changer, donc les deltas concaténés
-//! égalent le résultat non-stream.
+//! The parser is a cursor automaton, linear in the size of the output:
+//! non-stream feeds it the whole text, stream feeds it each delta. It only
+//! emits what no continuation can change, so the concatenated deltas equal
+//! the non-stream result.
 
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,7 +40,7 @@ const ARG_KEY_CLOSE: &str = "</arg_key>";
 const ARG_VALUE_OPEN: &str = "<arg_value>";
 const ARG_VALUE_CLOSE: &str = "</arg_value>";
 
-/// Morceau de sortie flint prêt pour OpenAI.
+/// Flint output chunk ready for OpenAI.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum FlintEvent {
     /// Suite de `reasoning_content`.
@@ -52,10 +51,10 @@ pub(super) enum FlintEvent {
     ToolCall(ToolCall),
 }
 
-/// Sortie flint complète (non-stream).
+/// Complete flint output (non-stream).
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct FlintOutput {
-    /// Raisonnement, absent s'il est vide ou si le tour n'a pas ouvert `<think>`.
+    /// Reasoning, absent if empty or if the turn did not open `<think>`.
     pub(super) reasoning: Option<String>,
     /// Texte visible.
     pub(super) content: String,
@@ -63,10 +62,10 @@ pub(super) struct FlintOutput {
     pub(super) tool_calls: Vec<ToolCall>,
 }
 
-/// Étape de l'automate.
+/// Automaton step.
 #[derive(Clone, Copy)]
 enum Phase {
-    /// Début du tour : `<think>` ou texte.
+    /// Start of the turn: `<think>` or text.
     Start,
     Reasoning,
     Content,
@@ -76,34 +75,34 @@ enum Phase {
     Name {
         start: usize,
     },
-    /// Clé d'argument, depuis `start`.
+    /// Argument key, from `start`.
     Key {
         start: usize,
     },
-    /// Après `</arg_key>`, attend `<arg_value>`.
+    /// After `</arg_key>`, waits for `<arg_value>`.
     BeforeValue,
-    /// Valeur d'argument, depuis `start`.
+    /// Argument value, from `start`.
     Value {
         start: usize,
     },
-    /// Après `</arg_value>`, attend `<arg_key>` ou `</tool_call>`.
+    /// After `</arg_value>`, waits for `<arg_key>` or `</tool_call>`.
     AfterValue,
-    /// Plus rien à lire (plafond d'appels atteint).
+    /// Nothing left to read (call cap reached).
     Done,
 }
 
-/// Résultat d'une attente de balise après d'éventuels blancs.
+/// Result of waiting for a tag after possible whitespace.
 enum Expect {
-    /// Balise `markers[index]` trouvée ; `consumed` octets lus, blancs compris.
+    /// Tag `markers[index]` found; `consumed` bytes read, whitespace included.
     Matched { index: usize, consumed: usize },
-    /// Suite encore ambiguë ; `skipped` octets de blancs déjà lus.
+    /// Continuation still ambiguous; `skipped` bytes of whitespace already read.
     Wait { skipped: usize },
     /// Rien d'attendu ici.
     Mismatch,
 }
 
-/// Flux de texte trimé des deux côtés : les blancs de fin sont retenus tant
-/// qu'un texte non blanc ne les suit pas.
+/// Text stream trimmed on both sides: trailing whitespace is held back until
+/// non-blank text follows it.
 #[derive(Default)]
 struct TrimmedChannel {
     started: bool,
@@ -142,7 +141,7 @@ struct PendingCall {
 }
 
 impl PendingCall {
-    /// Comme un `dict` Python : la dernière valeur gagne, à la première place.
+    /// Like a Python `dict`: the last value wins, at the first position.
     fn insert(&mut self, key: String, value: Value) {
         match self.positions.get(&key) {
             Some(&slot) => self.arguments[slot].1 = value,
@@ -154,7 +153,7 @@ impl PendingCall {
     }
 }
 
-/// Parseur incrémental de la sortie flint.
+/// Incremental parser of the flint output.
 pub(super) struct FlintOutputParser {
     tools: Vec<Value>,
     max_calls: usize,
@@ -169,8 +168,8 @@ pub(super) struct FlintOutputParser {
 }
 
 impl FlintOutputParser {
-    /// `tools` : outils actifs de la requête ; sans outils, `<tool_call>`
-    /// reste du texte. `parallel_tool_calls` faux ne garde que le premier appel.
+    /// `tools`: active tools of the request; without tools, `<tool_call>`
+    /// stays text. `parallel_tool_calls` false keeps only the first call.
     pub(super) fn new(tools: Vec<Value>, parallel_tool_calls: bool) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -189,7 +188,7 @@ impl FlintOutputParser {
         }
     }
 
-    /// Parse une sortie complète.
+    /// Parses a complete output.
     #[cfg(test)]
     pub(super) fn parse(mut self, text: &str) -> FlintOutput {
         let mut events = self.push(text);
@@ -211,18 +210,18 @@ impl FlintOutputParser {
         output
     }
 
-    /// Ajoute un delta et renvoie ce qui est devenu définitif.
+    /// Adds a delta and returns what has become final.
     pub(super) fn push(&mut self, delta: &str) -> Vec<FlintEvent> {
         self.buffer.push_str(delta);
         self.drain(false)
     }
 
-    /// Termine la sortie et renvoie le reste.
+    /// Ends the output and returns the remainder.
     pub(super) fn finish(&mut self) -> Vec<FlintEvent> {
         self.drain(true)
     }
 
-    /// Au moins un appel d'outil a-t-il été émis ?
+    /// Has at least one tool call been emitted?
     pub(super) fn has_tool_calls(&self) -> bool {
         self.calls_sent > 0
     }
@@ -233,7 +232,7 @@ impl FlintOutputParser {
         events
     }
 
-    /// Avance l'automate d'une étape ; faux quand il faut plus de texte.
+    /// Advances the automaton by one step; false when more text is needed.
     fn step(&mut self, done: bool, events: &mut Vec<FlintEvent>) -> bool {
         let rest = &self.buffer[self.cursor..];
         match self.phase {
@@ -380,14 +379,14 @@ impl FlintOutputParser {
         }
     }
 
-    /// Abandonne le bloc en cours ; la recherche reprend au curseur.
+    /// Abandons the current block; the search resumes at the cursor.
     fn reject(&mut self) -> bool {
         self.call = PendingCall::default();
         self.phase = Phase::SeekCall;
         true
     }
 
-    /// Bloc coupé par la fin de la sortie : omis.
+    /// Block cut by the end of the output: omitted.
     fn reject_if(&mut self, done: bool) -> bool {
         if done {
             self.call = PendingCall::default();
@@ -399,7 +398,7 @@ impl FlintOutputParser {
     fn complete_call(&mut self, events: &mut Vec<FlintEvent>) {
         let call = std::mem::take(&mut self.call);
         self.phase = Phase::SeekCall;
-        // Comme SGLang, un outil absent de la requête n'est pas un appel.
+        // Like SGLang, a tool absent from the request is not a call.
         if tool_function(&self.tools, &call.name).is_none() {
             return;
         }
@@ -419,8 +418,8 @@ impl FlintOutputParser {
     }
 }
 
-/// Longueur de `text` sûre à consommer : tout en fin de sortie, sinon sans le
-/// plus long début strict de `marker` qui termine `text`.
+/// Length of `text` that is safe to consume: all of it at the end of the output, otherwise without the
+/// longest strict beginning of `marker` that ends `text`.
 fn safe_len(text: &str, marker: &str, done: bool) -> usize {
     if done {
         return text.len();
@@ -432,7 +431,7 @@ fn safe_len(text: &str, marker: &str, done: bool) -> usize {
     text.len() - partial
 }
 
-/// Attend l'une des `markers` après d'éventuels blancs.
+/// Waits for one of the `markers` after possible whitespace.
 fn expect(text: &str, done: bool, markers: &[&str]) -> Expect {
     let trimmed = text.trim_start();
     let skipped = text.len() - trimmed.len();
@@ -450,7 +449,7 @@ fn expect(text: &str, done: bool, markers: &[&str]) -> Expect {
     Expect::Mismatch
 }
 
-/// Objet JSON des arguments, dans l'ordre où le modèle les a écrits.
+/// JSON object of the arguments, in the order the model wrote them.
 fn arguments_json(arguments: &[(String, Value)]) -> String {
     let members: Vec<String> = arguments
         .iter()
@@ -465,7 +464,7 @@ fn arguments_json(arguments: &[(String, Value)]) -> String {
     format!("{{{}}}", members.join(","))
 }
 
-/// Fonction déclarée sous le nom `name`.
+/// Function declared under the name `name`.
 fn tool_function<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
     tools
         .iter()
@@ -473,7 +472,7 @@ fn tool_function<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
         .find(|function| function.get("name").and_then(Value::as_str) == Some(name))
 }
 
-/// Valeur typée d'après le schéma : chaîne si `"type": "string"`, JSON sinon.
+/// Value typed from the schema: string if `"type": "string"`, JSON otherwise.
 fn typed_argument(tools: &[Value], name: &str, key: &str, raw: &str) -> Value {
     let declared = tool_function(tools, name)
         .and_then(|function| function.get("parameters"))
@@ -484,8 +483,8 @@ fn typed_argument(tools: &[Value], name: &str, key: &str, raw: &str) -> Value {
     if declared == Some("string") {
         return Value::String(raw.to_string());
     }
-    // ponytail: pas de repli `ast.literal_eval` Python (`True`, `'x'`) ; une
-    // valeur non JSON reste une chaîne.
+    // ponytail: no Python `ast.literal_eval` fallback (`True`, `'x'`); a
+    // non-JSON value stays a string.
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
@@ -496,7 +495,7 @@ mod tests {
     #[test]
     fn replayed_arguments_keep_source_order_and_sort_nested_objects() {
         let nested: Value =
-            serde_json::from_str(r#"[{"z":2,"a":1}]"#).expect("invariant: JSON valide");
+            serde_json::from_str(r#"[{"z":2,"a":1}]"#).expect("invariant: valid JSON");
         assert_eq!(
             arguments_json(&[("z".into(), nested), ("a".into(), Value::Null)]),
             r#"{"z":[{"a":1,"z":2}],"a":null}"#
@@ -510,7 +509,7 @@ mod tests {
                 "code":{"type":"string"}}}}},
                {"type":"function","function":{"name":"heure"}}]"#,
         )
-        .expect("invariant: JSON valide")
+        .expect("invariant: valid JSON")
     }
 
     fn parse(text: &str) -> FlintOutput {
@@ -523,7 +522,7 @@ mod tests {
             .iter()
             .map(|call| {
                 let arguments = serde_json::from_str(&call.function.arguments)
-                    .expect("invariant: arguments JSON");
+                    .expect("invariant: JSON arguments");
                 (call.function.name.clone(), arguments)
             })
             .collect()
@@ -573,7 +572,7 @@ mod tests {
                 ("heure".to_string(), serde_json::json!({})),
             ]
         );
-        // Ordre du modèle ; une clé répétée garde sa place et sa dernière valeur.
+        // Model order; a repeated key keeps its place and its last value.
         assert!(output.tool_calls[0]
             .function
             .arguments
@@ -584,7 +583,7 @@ mod tests {
 
     #[test]
     fn malformed_or_cut_block_is_not_a_call() {
-        // `<arg_value>` jamais fermée : la valeur avale la suite, rien n'est émis.
+        // `<arg_value>` never closed: the value swallows the rest, nothing is emitted.
         let output = parse(MALFORMED);
         assert_eq!(output.content, "Texte");
         assert!(output.tool_calls.is_empty());
@@ -689,7 +688,7 @@ mod tests {
                 .map(|(index, _)| index)
                 .chain([text.len()])
                 .collect();
-            // Chaque coupure en deux, puis un caractère par delta.
+            // Every split in two, then one character per delta.
             let mut splits: Vec<Vec<&str>> = boundaries
                 .iter()
                 .map(|&at| vec![&text[..at], &text[at..]])

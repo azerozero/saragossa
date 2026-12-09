@@ -1,32 +1,32 @@
-//! Échelle et biais affines ajustés aux moindres carrés, format MLX gs64 inchangé.
+//! Affine scale and bias fitted by least squares, MLX gs64 format unchanged.
 //!
-//! Portage de `tools/quant/opt_quant.py`. Par groupe, trois candidats sont
-//! comparés sur l'erreur quadratique de la restitution `q·scale + bias` lue par
-//! le loader, et le meilleur est gardé (égalité : ordre ci-dessous) :
+//! Port of `tools/quant/opt_quant.py`. Per group, three candidates are
+//! compared on the squared error of the reconstruction `q·scale + bias` read by
+//! the loader, and the best is kept (tie: order below):
 //!
-//! 1. le min-max bf16 de [`quantize_affine_bitstream_bf16`] (sortie de `--minmax`) ;
-//! 2. la grille de `mx.quantize` (`affine_quantize`,
-//!    `mlx/backend/metal/kernels/quantized.h`), paramètres arrondis bf16 et codes
-//!    recalculés contre eux, comme le `e0` de `opt_quant.fit` ;
-//! 3. 8 alternances codes ↔ équations normales partant de (2), arrondies bf16 ;
-//! 4. la « grille à zéro » de [`zero_grid`] : biais −k·s, k entier, ajusté
-//!    depuis (2) et (3), retenu seulement s'il réduit l'erreur.
+//! 1. the bf16 min-max of [`quantize_affine_bitstream_bf16`] (output of `--minmax`);
+//! 2. the `mx.quantize` grid (`affine_quantize`,
+//!    `mlx/backend/metal/kernels/quantized.h`), parameters rounded to bf16 and codes
+//!    recomputed against them, like the `e0` of `opt_quant.fit`;
+//! 3. 8 alternations codes ↔ normal equations starting from (2), rounded to bf16;
+//! 4. the "zero grid" of [`zero_grid`]: bias −k·s, k an integer, fitted
+//!    from (2) and (3), kept only if it reduces the error.
 //!
-//! Le résultat n'est donc jamais pire que l'un ou l'autre min-max. Écarts
-//! connus avec `opt_quant.py` : équations normales en f64 (f32 chez MLX) et
-//! candidat (1) en plus. L'alternance est une descente locale : sur une grille
-//! dont des codes restent inutilisés, elle peut s'arrêter avant l'optimum
-//! exact. L'échelle peut être négative (MLX en produit) : seul zéro est
-//! dégénéré.
+//! The result is therefore never worse than either min-max. Known differences
+//! from `opt_quant.py`: normal equations in f64 (f32 in MLX) and
+//! candidate (1) in addition. The alternation is a local descent: on a grid
+//! where some codes stay unused, it can stop before the exact
+//! optimum. The scale can be negative (MLX produces such scales): only zero is
+//! degenerate.
 
 use crate::quantization::{bf16_bits, bf16_value, quantize_affine_bitstream_bf16, QuantError};
 use crate::{InferError, Result};
 
-/// Itérations codes ↔ paramètres, comme `opt_quant.fit`.
+/// Codes ↔ parameters iterations, as in `opt_quant.fit`.
 const ITERS: usize = 8;
 
-/// Codes `clip(round((w − b)/s), 0, levels)` d'un groupe, division en f64
-/// comme le min-max ; une échelle nulle donne des codes nuls.
+/// Codes `clip(round((w − b)/s), 0, levels)` of a group, division in f64
+/// like the min-max; a zero scale gives zero codes.
 pub(super) fn codes(values: &[f32], scale: f64, bias: f64, levels: f64, out: &mut [u32]) {
     for (code, &value) in out.iter_mut().zip(values) {
         *code = if scale == 0.0 {
@@ -39,7 +39,7 @@ pub(super) fn codes(values: &[f32], scale: f64, bias: f64, levels: f64, out: &mu
     }
 }
 
-/// `Σ(w − (q·s + b))²`, restitution en f32 comme le loader.
+/// `Σ(w − (q·s + b))²`, f32 reconstruction like the loader.
 fn group_error(values: &[f32], codes: &[u32], scale: f32, bias: f32) -> f64 {
     values
         .iter()
@@ -48,9 +48,9 @@ fn group_error(values: &[f32], codes: &[u32], scale: f32, bias: f32) -> f64 {
         .sum()
 }
 
-/// `(scale, bias)` f32 de `affine_quantize` (MLX, bits ≥ 2), à la lettre :
-/// `w_max` part de 0, l'échelle prend le signe du bord de plus grande valeur
-/// absolue et le biais est ce bord, sauf s'il tombe sur le code 0.
+/// `(scale, bias)` f32 of `affine_quantize` (MLX, bits ≥ 2), to the letter:
+/// `w_max` starts at 0, the scale takes the sign of the edge with the largest
+/// absolute value and the bias is that edge, unless it falls on code 0.
 pub(super) fn mlx_params(values: &[f32], levels: f32) -> (f32, f32) {
     let (w_min, w_max) = values
         .iter()
@@ -67,7 +67,7 @@ pub(super) fn mlx_params(values: &[f32], levels: f32) -> (f32, f32) {
     }
 }
 
-/// Arrondit `x` à `p` bits significatifs (1 ≤ p ≤ 24), au plus proche.
+/// Rounds `x` to `p` significant bits (1 ≤ p ≤ 24), to nearest.
 fn round_significand(x: f32, p: u32) -> f32 {
     let drop = 24 - p;
     if drop == 0 {
@@ -76,16 +76,16 @@ fn round_significand(x: f32, p: u32) -> f32 {
     f32::from_bits((x.to_bits() + (1 << (drop - 1))) & !((1 << drop) - 1))
 }
 
-/// Candidat « grille à zéro » : biais contraint à −k·s (k entier), pour que
-/// le code k restitue 0. Une colonne d'entrée à poids quasi nuls mais à
-/// super-activation (Mistral-7B v0.3, `layers.1.mlp.down_proj`, colonne 7310)
-/// paie sinon chaque décalage du biais à `E[x²]` ≈ 2290 fois son poids.
+/// "Zero grid" candidate: bias constrained to −k·s (k an integer), so that
+/// code k reconstructs 0. An input column with near-zero weights but a
+/// super-activation (Mistral-7B v0.3, `layers.1.mlp.down_proj`, column 7310)
+/// otherwise pays for every bias shift at `E[x²]` ≈ 2290 times its weight.
 ///
-/// Pour chaque k tiré des départs `starts` (`round(−b/s)`), l'échelle est
-/// ajustée aux moindres carrés (pondérés par `weight`) à k fixé, puis deux
-/// arrondis sont évalués par `eval` : échelle bf16 et biais −k·s arrondi bf16
-/// (zéro à un demi-ulp près), ou échelle tronquée pour que −k·s soit exact en
-/// bf16 (zéro exact). Renvoie le meilleur selon `eval`, codes dans `q`.
+/// For each k taken from the starts `starts` (`round(−b/s)`), the scale is
+/// fitted by least squares (weighted by `weight`) with k fixed, then two
+/// roundings are evaluated by `eval`: bf16 scale and bias −k·s rounded to bf16
+/// (zero within half an ulp), or a truncated scale so that −k·s is exact in
+/// bf16 (exact zero). Returns the best according to `eval`, codes in `q`.
 pub(super) fn zero_grid(
     values: &[f32],
     weight: Option<&[f64]>,
@@ -120,9 +120,9 @@ pub(super) fn zero_grid(
             }
         }
         let s = s as f32;
-        // Zéro exact : k = 2^t·impair ; échelle à 8 − bits(impair) bits
-        // significatifs (au moins 1 : une puissance de deux décale seulement
-        // l'impair, même à 8 bits), produit k·s exact sur les 8 bits du bf16.
+        // Exact zero: k = 2^t·odd; scale with 8 − bits(odd) significant
+        // bits (at least 1: a power of two only shifts
+        // the odd part, even at 8 bits), product k·s exact on the 8 bits of bf16.
         let odd = (k as u32) >> (k as u32).trailing_zeros().min(31);
         let p = 8_u32.saturating_sub(32 - odd.leading_zeros()).max(1);
         let exact = round_significand(s, p);
@@ -139,7 +139,7 @@ pub(super) fn zero_grid(
     eval(scale, bias, q)
 }
 
-/// Paramètres bf16 finis `(bits scale, bits biais, codes, erreur)` d'un groupe.
+/// Finite bf16 parameters `(scale bits, bias bits, codes, error)` of a group.
 fn candidate(
     values: &[f32],
     scale: f32,
@@ -156,14 +156,14 @@ fn candidate(
     Some((s_bits, b_bits, group_error(values, q, s, b)))
 }
 
-/// Quantifie `data` (`[rows, cols]`) en affine u4/u8 gs64 : meilleur des
-/// candidats décrits en tête de module, groupe par groupe. Mêmes sorties que
-/// [`quantize_affine_bitstream_bf16`] ; l'erreur rapportée est celle de la
-/// sortie retenue.
+/// Quantizes `data` (`[rows, cols]`) to affine u4/u8 gs64: best of the
+/// candidates described at the top of the module, group by group. Same outputs as
+/// [`quantize_affine_bitstream_bf16`]; the reported error is that of the
+/// retained output.
 ///
 /// # Errors
 ///
-/// Renvoie l'erreur du min-max, ou refuse une largeur autre que 4 ou 8 bits.
+/// Returns the min-max error, or rejects a width other than 4 or 8 bits.
 pub(crate) fn quantize_affine_ls_bf16(
     data: &[f32],
     cols: usize,
@@ -176,8 +176,8 @@ pub(crate) fn quantize_affine_ls_bf16(
     ls_impl(data, cols, group_size, bits, packed, scales, biases, true)
 }
 
-/// Corps de [`quantize_affine_ls_bf16`] ; `zero = false` retire le candidat
-/// (4), pour comparer au bit près dans les tests.
+/// Body of [`quantize_affine_ls_bf16`]; `zero = false` removes candidate
+/// (4), to compare bit for bit in tests.
 #[allow(clippy::too_many_arguments)]
 fn ls_impl(
     data: &[f32],
@@ -191,7 +191,7 @@ fn ls_impl(
 ) -> Result<QuantError> {
     if !matches!(bits, 4 | 8) {
         return Err(InferError::Config(format!(
-            "moindres carrés : largeur {bits} bits non prise en charge (4 ou 8)"
+            "least squares: unsupported width {bits} bits (4 or 8)"
         )));
     }
     quantize_affine_bitstream_bf16(data, cols, group_size, bits, packed, scales, biases)?;
@@ -230,7 +230,7 @@ fn ls_impl(
         };
         let (ms, mb) = mlx_params(values, levels as f32);
         keep(candidate(values, ms, mb, levels, &mut q), &q, &mut best_q);
-        // Départ de l'alternance : la grille MLX arrondie bf16, comme opt_quant.
+        // Start of the alternation: the MLX grid rounded to bf16, like opt_quant.
         let (mut s, mut b) = (
             f64::from(bf16_value(bf16_bits(ms))),
             f64::from(bf16_value(bf16_bits(mb))),
@@ -303,18 +303,18 @@ mod tests {
             vec![0; groups],
         );
         let error = quantize_affine_ls_bf16(data, data.len(), 64, bits, &mut p, &mut s, &mut b)
-            .expect("invariant: groupe valide");
+            .expect("invariant: valid group");
         (p, s, b, error)
     }
 
-    /// Grilles exactes couvrant les codes extrêmes, paramètres bf16 exacts : l'optimum
-    /// (erreur nulle) est unique à la symétrie `q ↔ L − q` près. Oracle
-    /// indépendant : régression des valeurs sur les codes construits.
+    /// Exact grids covering the extreme codes, exact bf16 parameters: the optimum
+    /// (zero error) is unique up to the symmetry `q ↔ L − q`. Independent
+    /// oracle: regression of the values on the constructed codes.
     #[test]
     fn recovers_exact_grids_like_regression_oracle() {
         for (scale, bias, bits) in [(-0.5_f32, 4.0_f32, 4), (0.375, -2.25, 4), (0.0625, -8.0, 8)] {
             let levels = (1_u32 << bits) - 1;
-            // u4 : les 16 codes (7 premier avec 16) ; u8 : 0, 4, …, 248 puis 255.
+            // u4: all 16 codes (7 coprime with 16); u8: 0, 4, …, 248 then 255.
             let q: Vec<f32> = (0..64_u32)
                 .map(|i| match bits {
                     4 => (i * 7) % 16,
@@ -341,11 +341,11 @@ mod tests {
         }
     }
 
-    /// Grilles creuses (codes extrêmes inutilisés) : ni le min-max bf16 ni la
-    /// grille MLX ne sont exacts, les moindres carrés retrouvent l'erreur nulle.
-    /// Oracle indépendant : la régression fermée sur les codes construits donne
-    /// l'échelle au signe près (la solution trouvée peut être la grille miroir
-    /// ou décalée, de même restitution).
+    /// Sparse grids (extreme codes unused): neither bf16 min-max nor the
+    /// MLX grid is exact, least squares finds the zero error again.
+    /// Independent oracle: the closed regression on the constructed codes gives
+    /// the scale up to sign (the solution found may be the mirrored grid
+    /// or a shifted one, with the same reconstruction).
     #[test]
     fn least_squares_reach_optimum_missed_by_both_minmax() {
         for (codes_used, scale, bias) in [
@@ -367,11 +367,11 @@ mod tests {
 
             let (mut p0, mut s0, mut b0) = (vec![0; 8], vec![0; 1], vec![0; 1]);
             let mm = quantize_affine_bitstream_bf16(&data, 64, 64, 4, &mut p0, &mut s0, &mut b0)
-                .expect("invariant: min-max valide");
-            assert!(mm.sum_sq_err > 0.0, "min-max déjà exact");
+                .expect("invariant: valid min-max");
+            assert!(mm.sum_sq_err > 0.0, "min-max already exact");
             let (ms, mb) = mlx_params(&data, 15.0);
             let mlx = candidate(&data, ms, mb, 15.0, &mut [0; 64]).map_or(f64::INFINITY, |c| c.2);
-            assert!(mlx > 0.0, "grille MLX déjà exacte");
+            assert!(mlx > 0.0, "MLX grid already exact");
 
             let (p, s, b, error) = quantize(&data, 4);
             assert_eq!(error.sum_sq_err, 0.0, "{codes_used:?}");
@@ -380,7 +380,7 @@ mod tests {
         }
     }
 
-    /// Groupe constant : restitué exactement (codes nuls ou biais seul).
+    /// Constant group: reconstructed exactly (zero codes or bias only).
     #[test]
     fn constant_group_is_exact() {
         let (p, s, b, error) = quantize(&[2.0; 64], 4);
@@ -388,21 +388,21 @@ mod tests {
         assert_eq!(dequant(&p, &s, &b, 4), vec![2.0; 64]);
     }
 
-    /// La grille MLX est celle de `affine_quantize` (bord de plus grande valeur
-    /// absolue, échelle négative), valeurs calculées à la main.
+    /// The MLX grid is that of `affine_quantize` (edge with the largest absolute
+    /// value, negative scale), values computed by hand.
     #[test]
     fn mlx_params_follow_metal_kernel() {
         let values: Vec<f32> = (0..64).map(|i| -3.0 + 0.5 * (i % 15) as f32).collect();
-        // w_min = −3, w_max = 4 : bord 4, échelle −7/15, q0 = round(4 / −7/15) = −9.
+        // w_min = −3, w_max = 4: edge 4, scale −7/15, q0 = round(4 / −7/15) = −9.
         assert_eq!(mlx_params(&values, 15.0), (4.0 / -9.0, 4.0));
-        // Tout positif : w_max part de 0 mais w_min reste le vrai minimum.
+        // All positive: w_max starts at 0 but w_min stays the true minimum.
         let positive: Vec<f32> = (0..64).map(|i| 1.0 + (i % 4) as f32).collect();
         let (scale, bias) = mlx_params(&positive, 15.0);
         assert_eq!(bias, 4.0);
         assert_eq!(scale, 4.0 / (4.0_f32 / (-3.0 / 15.0)).round());
     }
 
-    /// Jamais pire que les deux min-max, groupe par groupe, en u4 comme en u8.
+    /// Never worse than both min-max variants, group by group, in u4 as in u8.
     #[test]
     fn never_worse_than_either_minmax() {
         let data: Vec<f32> = (0..4 * 256)
@@ -415,7 +415,7 @@ mod tests {
             let (mut p0, mut s0, mut b0) = (vec![0; words], vec![0; groups], vec![0; groups]);
             let mm =
                 quantize_affine_bitstream_bf16(&data, 256, 64, bits, &mut p0, &mut s0, &mut b0)
-                    .expect("invariant: min-max valide");
+                    .expect("invariant: valid min-max");
             let (p1, s1, b1, ls) = quantize(&data, bits);
             assert!(ls.sum_sq_err < mm.sum_sq_err, "{bits} bits");
             let (d0, d1) = (dequant(&p0, &s0, &b0, bits), dequant(&p1, &s1, &b1, bits));
@@ -431,8 +431,8 @@ mod tests {
                 let (ms, mb) = mlx_params(values, levels as f32);
                 let mlx = candidate(values, ms, mb, f64::from(levels), &mut q)
                     .map_or(f64::INFINITY, |c| c.2);
-                assert!(err(&d1) <= err(&d0), "{bits} bits, groupe {g}");
-                assert!(err(&d1) <= mlx, "{bits} bits, groupe {g} contre MLX");
+                assert!(err(&d1) <= err(&d0), "{bits} bits, group {g}");
+                assert!(err(&d1) <= mlx, "{bits} bits, group {g} vs MLX");
             }
             let total: f64 = data
                 .iter()
@@ -443,10 +443,10 @@ mod tests {
         }
     }
 
-    /// Sans grille à zéro retenue, chaque groupe sort identique au bit près ;
-    /// quand elle l'est, l'erreur baisse strictement et un code restitue 0
-    /// (au demi-ulp bf16 du biais près, exactement sur la branche « zéro
-    /// exact », qui doit être retenue au moins une fois).
+    /// With no zero grid retained, each group comes out bit-identical;
+    /// when one is, the error strictly drops and a code reconstructs 0
+    /// (to within half a bf16 ulp of the bias, exactly on the "exact
+    /// zero" branch, which must be retained at least once).
     #[test]
     fn zero_grid_changes_only_groups_it_improves() {
         let data: Vec<f32> = (0..64 * 256)
@@ -461,7 +461,7 @@ mod tests {
                     vec![0; groups],
                 );
                 ls_impl(&data, 256, 64, bits, &mut p, &mut s, &mut b, zero)
-                    .expect("invariant: entrée valide");
+                    .expect("invariant: valid input");
                 (dequant(&p, &s, &b, bits), p, s, b)
             };
             let (d0, p0, s0, b0) = run(false);
@@ -486,22 +486,22 @@ mod tests {
                     continue;
                 }
                 changed += 1;
-                assert!(err(&d1) < err(&d0), "{bits} bits, groupe {g}");
+                assert!(err(&d1) < err(&d0), "{bits} bits, group {g}");
                 let (s, b) = (bf16_value(s1[g]), bf16_value(b1[g]));
                 let k = (-b / s).round();
                 assert!((0.0..=((1 << bits) - 1) as f32).contains(&k));
                 assert!(
                     (k * s + b).abs() <= b.abs() / 256.0,
-                    "{bits} bits, groupe {g}"
+                    "{bits} bits, group {g}"
                 );
-                // Branche « zéro exact » : le code k restitue 0 au bit près.
+                // "Exact zero" branch: code k reconstructs 0 bit for bit.
                 if k * s + b == 0.0 && d1[range.clone()].contains(&0.0) {
                     exact += 1;
                 }
             }
-            assert!(same > 0, "{bits} bits : {changed} groupes changés");
-            assert!(changed > 0, "{bits} bits : grille à zéro jamais retenue");
-            assert!(exact > 0, "{bits} bits : zéro exact jamais restitué");
+            assert!(same > 0, "{bits} bits: {changed} groups changed");
+            assert!(changed > 0, "{bits} bits: zero grid never retained");
+            assert!(exact > 0, "{bits} bits: exact zero never reconstructed");
         }
     }
 }

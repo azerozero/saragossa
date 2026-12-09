@@ -1,4 +1,4 @@
-//! Référence KL plein vocabulaire, indépendante du format llama.cpp.
+//! Full-vocabulary KL reference, independent of the llama.cpp format.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -23,33 +23,33 @@ struct Metadata {
     vocab: usize,
     n: usize,
     config_sha256: String,
-    /// Échantillon : embeddings exécutés 0/milieu/dernier et norme finale, f32 LE.
+    /// Sample: executed embeddings 0/middle/last and the final norm, f32 LE.
     weights_sample_sha256: String,
     transformations: String,
 }
 
-/// Mesures sur les n distributions, KL en nats et probabilités dans [0, 1].
+/// Measurements over the n distributions, KL in nats and probabilities in [0, 1].
 #[derive(Debug, Default, Serialize)]
 pub struct Metrics {
     pub n: usize,
     pub vocab: usize,
     pub kl_mean: f64,
     pub kl_max: f64,
-    /// 99e centile de la KL par pas (rang le plus proche).
+    /// 99th percentile of the per-step KL (nearest rank).
     pub kl_p99: f64,
     pub top1_agreement: f64,
-    /// Moyenne signée de p_cur(token imposé) - p_ref(token imposé).
+    /// Signed mean of p_cur(forced token) - p_ref(forced token).
     pub forced_delta_p_mean: f64,
-    /// Maximum absolu de l'écart du token imposé.
+    /// Absolute maximum of the forced-token difference.
     pub forced_delta_p_max: f64,
-    /// Moyenne de |p_cur - p_ref| pour le seul token imposé à chaque pas.
+    /// Mean of |p_cur - p_ref| for the single forced token at each step.
     pub forced_abs_delta_p_mean: f64,
-    /// Moyenne de |p_cur - p_ref| sur les n * vocab entrées.
+    /// Mean of |p_cur - p_ref| over the n * vocab entries.
     pub mean_abs_delta_p: f64,
 }
 
 fn invalid(message: impl Into<String>) -> InferError {
-    InferError::Config(format!("référence KL: {}", message.into()))
+    InferError::Config(format!("KL reference: {}", message.into()))
 }
 
 fn io<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
@@ -67,12 +67,12 @@ fn dimensions(prompt: &[usize], n: usize, vocab: usize) -> Result<usize> {
         || vocab == 0
         || prompt.iter().any(|&id| id >= vocab)
     {
-        return Err(invalid("prompt, nombre de pas ou vocabulaire invalide"));
+        return Err(invalid("invalid prompt, step count or vocabulary"));
     }
     n.checked_mul(vocab)
         .filter(|&values| values <= MAX_VALUES)
         .and_then(|values| values.checked_mul(4))
-        .ok_or_else(|| invalid("référence au-delà de 256 Mio"))
+        .ok_or_else(|| invalid("reference larger than 256 MiB"))
 }
 
 fn read_metadata(path: &Path, vocab: usize) -> Result<Metadata> {
@@ -81,16 +81,16 @@ fn read_metadata(path: &Path, vocab: usize) -> Result<Metadata> {
     let mut bytes = Vec::new();
     io(&json, file.take(MAX_JSON + 1).read_to_end(&mut bytes))?;
     if bytes.len() as u64 > MAX_JSON {
-        return Err(invalid("ref.json dépasse 1 Mio"));
+        return Err(invalid("ref.json exceeds 1 MiB"));
     }
     let meta: Metadata =
         serde_json::from_slice(&bytes).map_err(|source| InferError::Json { path: json, source })?;
     if meta.version != VERSION {
-        return Err(invalid(format!("version inconnue: {}", meta.version)));
+        return Err(invalid(format!("unknown version: {}", meta.version)));
     }
     if meta.vocab != vocab {
         return Err(invalid(format!(
-            "vocabulaire différent: {} != {vocab}",
+            "vocabulary mismatch: {} != {vocab}",
             meta.vocab
         )));
     }
@@ -102,19 +102,19 @@ fn read_metadata(path: &Path, vocab: usize) -> Result<Metadata> {
             .iter()
             .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
-        return Err(invalid("métadonnées incompatibles"));
+        return Err(invalid("incompatible metadata"));
     }
     let bin = path.join("ref.bin");
     if io(&bin, fs::metadata(&bin))?.len() != expected as u64 {
-        return Err(invalid("ref.bin tronqué ou taille incompatible"));
+        return Err(invalid("ref.bin truncated or incompatible size"));
     }
     Ok(meta)
 }
 
-/// Enregistre exactement n tokens greedy (EOS compris) dans PATH/ref.{bin,json}.
-/// Les distributions prédisent `forced_ids[i]` après `prompt + forced_ids[..i]`.
-/// Aucun sampling ni repli du prefill, de la projection ou du decode résident.
-/// Aucun logit de prefill conservé en dehors de sa dernière position.
+/// Records exactly n greedy tokens (EOS included) in PATH/ref.{bin,json}.
+/// The distributions predict `forced_ids[i]` after `prompt + forced_ids[..i]`.
+/// No sampling and no fallback of the prefill, the projection or the resident decode.
+/// No prefill logit is kept except for its last position.
 pub fn record(
     model: &CausalDecoder,
     prompt_ids: &[usize],
@@ -140,16 +140,16 @@ pub fn record(
         source,
     })?;
     if bytes.len() as u64 > MAX_JSON {
-        return Err(invalid("ref.json dépasse 1 Mio"));
+        return Err(invalid("ref.json exceeds 1 MiB"));
     }
-    // Un répertoire neuf évite de laisser un ancien JSON désigner un binaire
-    // partiellement réécrit. Le JSON est publié après la fermeture du binaire.
+    // A fresh directory avoids leaving an old JSON that points to a partially
+    // rewritten binary. The JSON is published after the binary is closed.
     io(path, fs::create_dir(path))?;
     let bin = path.join("ref.bin");
     let mut writer = BufWriter::new(io(&bin, File::create(&bin))?);
     for row in rows {
         if row.len() != vocab {
-            return Err(invalid("largeur des logits différente du vocabulaire"));
+            return Err(invalid("logits width differs from the vocabulary"));
         }
         for value in log_softmax(&row)? {
             io(&bin, writer.write_all(&value.to_le_bytes()))?;
@@ -160,12 +160,12 @@ pub fn record(
     io(&json, fs::write(&json, bytes))
 }
 
-/// Rejoue les tokens de référence et écrit une unique ligne JSON sur stdout.
-/// Les empreintes sont informatives : comparer des poids différents est attendu.
+/// Replays the reference tokens and writes a single JSON line to stdout.
+/// The fingerprints are informative: comparing different weights is expected.
 pub fn compare(model: &CausalDecoder, path: &Path) -> Result<Metrics> {
     let (vocab, _, _) = model.kl_reference_identity()?;
     let meta = read_metadata(path, vocab)?;
-    // Valider les valeurs avant le prefill et le decode.
+    // Validate the values before the prefill and the decode.
     let reference = read_rows(path, &meta)?;
     let current = compare_rows(model, &meta)?;
     let mut metrics = Metrics {
@@ -208,19 +208,19 @@ fn read_rows(path: &Path, meta: &Metadata) -> Result<Vec<Vec<f32>>> {
         }
         let sum = row.iter().map(|&x| f64::from(x).exp()).sum::<f64>();
         if row.iter().any(|x| !x.is_finite() || *x > 0.0) || (sum - 1.0).abs() > 1e-5 {
-            return Err(invalid("log-probabilités non finies ou non normalisées"));
+            return Err(invalid("log-probabilities not finite or not normalized"));
         }
         rows.push(row);
     }
     let mut tail = [0];
     if io(&bin, reader.read(&mut tail))? != 0 {
-        return Err(invalid("données superflues après ref.bin"));
+        return Err(invalid("extra data after ref.bin"));
     }
     Ok(rows)
 }
 
-// Même arrondi f32 pour la référence et le candidat ; les métriques sont ensuite
-// calculées en f64, avec renormalisation du léger arrondi du log-softmax stocké.
+// Same f32 rounding for the reference and the candidate; the metrics are then
+// computed in f64, renormalizing the slight rounding of the stored log-softmax.
 fn log_softmax(logits: &[f32]) -> Result<Vec<f32>> {
     let normalized = normalize(logits)?;
     normalized
@@ -230,7 +230,7 @@ fn log_softmax(logits: &[f32]) -> Result<Vec<f32>> {
             if x.is_finite() {
                 Ok(x)
             } else {
-                Err(invalid("log-softmax hors f32"))
+                Err(invalid("log-softmax out of f32 range"))
             }
         })
         .collect()
@@ -238,7 +238,7 @@ fn log_softmax(logits: &[f32]) -> Result<Vec<f32>> {
 
 pub(super) fn normalize(values: &[f32]) -> Result<Vec<f64>> {
     if values.is_empty() || values.iter().any(|x| !x.is_finite()) {
-        return Err(invalid("distribution vide ou non finie"));
+        return Err(invalid("empty or non-finite distribution"));
     }
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     let log_sum = values
@@ -253,7 +253,7 @@ pub(super) fn normalize(values: &[f32]) -> Result<Vec<f64>> {
 }
 
 pub(super) fn top1(values: &[f32]) -> usize {
-    // Premier indice en cas d'égalité, comme l'argmax greedy du moteur.
+    // First index on ties, like the engine's greedy argmax.
     values
         .iter()
         .enumerate()
@@ -263,11 +263,11 @@ pub(super) fn top1(values: &[f32]) -> usize {
 impl Metrics {
     fn add(&mut self, reference: &[f32], current: &[f32], token: usize) -> Result<f64> {
         if reference.len() != current.len() || token >= reference.len() {
-            return Err(invalid("distributions incompatibles"));
+            return Err(invalid("incompatible distributions"));
         }
         let p = normalize(reference)?;
-        // Le fichier conserve le token greedy de référence, avant tout arrondi.
-        // L'argmax candidat doit lui aussi précéder le log-softmax f32.
+        // The file keeps the reference greedy token, before any rounding.
+        // The candidate argmax must also precede the f32 log-softmax.
         let current_top1 = top1(current);
         let q = normalize(&log_softmax(current)?)?;
         let kl = p
@@ -292,8 +292,8 @@ impl Metrics {
     }
 }
 
-/// NOTE: `SARAGOSSA_KL_KV_BF16=1` fait passer l'arène de référence en bf16, seul
-/// dtype où `SARAGOSSA_RUST_KV_QUANT` s'applique ; sans lui l'arène reste f32.
+/// NOTE: `SARAGOSSA_KL_KV_BF16=1` switches the reference arena to bf16, the only
+/// dtype where `SARAGOSSA_RUST_KV_QUANT` applies; without it the arena stays f32.
 #[cfg(gpu_metal)]
 fn kv_bf16() -> bool {
     std::env::var_os("SARAGOSSA_KL_KV_BF16").is_some_and(|value| value == "1")
@@ -345,12 +345,12 @@ fn compare_rows(model: &CausalDecoder, meta: &Metadata) -> Result<Vec<Vec<f32>>>
 
 #[cfg(not(gpu_metal))]
 fn record_rows(_: &CausalDecoder, _: &[usize], _: usize) -> Result<(Vec<usize>, Vec<Vec<f32>>)> {
-    Err(invalid("Metal résident requis"))
+    Err(invalid("resident Metal required"))
 }
 
 #[cfg(not(gpu_metal))]
 fn compare_rows(_: &CausalDecoder, _: &Metadata) -> Result<Vec<Vec<f32>>> {
-    Err(invalid("Metal résident requis"))
+    Err(invalid("resident Metal required"))
 }
 
 #[cfg(test)]
@@ -362,19 +362,19 @@ mod tests {
         let p = log_softmax(&[0.75_f32.ln(), 0.25_f32.ln()]).expect("invariant: p");
         let q = log_softmax(&[0.25_f32.ln(), 0.75_f32.ln()]).expect("invariant: q");
         let mut same = Metrics::default();
-        same.add(&p, &p, 0).expect("invariant: identité");
+        same.add(&p, &p, 0).expect("invariant: identity");
         assert_eq!(same.kl_mean, 0.0);
         assert_eq!(same.top1_agreement, 1.0);
         assert_eq!(same.mean_abs_delta_p, 0.0);
         let mut diff = Metrics::default();
-        diff.add(&p, &q, 0).expect("invariant: métriques");
+        diff.add(&p, &q, 0).expect("invariant: metrics");
         assert!((diff.kl_mean - 0.5 * 3_f64.ln()).abs() < 1e-7);
         assert_eq!(diff.top1_agreement, 0.0);
         assert!((diff.forced_delta_p_mean + 0.5).abs() < 1e-7);
         assert!((diff.forced_delta_p_max - 0.5).abs() < 1e-7);
         assert!((diff.mean_abs_delta_p / 2.0 - 0.5).abs() < 1e-7);
         assert!((diff.forced_abs_delta_p_mean - 0.5).abs() < 1e-7);
-        diff.add(&p, &q, 1).expect("invariant: écart opposé");
+        diff.add(&p, &q, 1).expect("invariant: opposite difference");
         assert!(diff.forced_delta_p_mean.abs() < 1e-7);
         assert!((diff.forced_abs_delta_p_mean / 2.0 - 0.5).abs() < 1e-7);
     }
@@ -383,16 +383,16 @@ mod tests {
     fn metrics_top1_precedes_log_softmax_rounding() {
         let reference = [0.0, 1e-8];
         let current = [1e-8, 0.0];
-        let stored = log_softmax(&reference).expect("invariant: référence");
-        assert_eq!(stored, log_softmax(&current).expect("invariant: candidat"));
+        let stored = log_softmax(&reference).expect("invariant: reference");
+        assert_eq!(stored, log_softmax(&current).expect("invariant: candidate"));
         let mut different = Metrics::default();
         different
             .add(&stored, &current, top1(&reference))
-            .expect("invariant: métriques");
+            .expect("invariant: metrics");
         assert_eq!(different.top1_agreement, 0.0);
         let mut same = Metrics::default();
         same.add(&stored, &reference, top1(&reference))
-            .expect("invariant: métriques");
+            .expect("invariant: metrics");
         assert_eq!(same.top1_agreement, 1.0);
     }
 
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn reference_rejects_truncated_incompatible_and_unbounded_files() {
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let path = dir.path();
         let mut meta = Metadata {
             version: VERSION,
@@ -431,14 +431,14 @@ mod tests {
                 path.join("ref.json"),
                 serde_json::to_vec(meta).expect("invariant: JSON"),
             )
-            .expect("invariant: écriture JSON")
+            .expect("invariant: JSON write");
         };
         save(&meta);
         let row = log_softmax(&[0.0, 1.0]).expect("invariant: distribution");
         let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
-        fs::write(path.join("ref.bin"), &bytes).expect("invariant: binaire");
+        fs::write(path.join("ref.bin"), &bytes).expect("invariant: binary");
         assert!(read_metadata(path, 2).is_ok());
-        assert_eq!(read_rows(path, &meta).expect("invariant: lecture"), [row]);
+        assert_eq!(read_rows(path, &meta).expect("invariant: read"), [row]);
         assert!(read_metadata(path, 3).is_err());
         meta.version += 1;
         save(&meta);
@@ -453,13 +453,13 @@ mod tests {
         assert!(read_metadata(path, 2).is_err());
         meta.n = 1;
         save(&meta);
-        fs::write(path.join("ref.bin"), &bytes[..7]).expect("invariant: troncature");
+        fs::write(path.join("ref.bin"), &bytes[..7]).expect("invariant: truncation");
         assert!(read_metadata(path, 2).is_err());
         assert!(read_rows(path, &meta).is_err());
-        fs::write(path.join("ref.bin"), [0; 8]).expect("invariant: valeurs invalides");
+        fs::write(path.join("ref.bin"), [0; 8]).expect("invariant: invalid values");
         assert!(read_rows(path, &meta).is_err());
         fs::write(path.join("ref.json"), vec![b' '; MAX_JSON as usize + 1])
-            .expect("invariant: borne JSON");
+            .expect("invariant: JSON bound");
         assert!(read_metadata(path, 2).is_err());
     }
 }

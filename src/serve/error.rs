@@ -1,83 +1,83 @@
-//! Erreurs typées du serveur OpenAI local.
+//! Typed errors for the local OpenAI server.
 
-// Ces types sont aussi utilisés par le REPL sans transport HTTP.
+// These types are also used by the REPL without an HTTP transport.
 #![cfg_attr(not(feature = "serve"), allow(dead_code))]
 
 use std::io;
 use thiserror::Error;
 
-/// Décrit un échec de la sous-commande `serve`.
+/// Describes a failure of the `serve` subcommand.
 #[derive(Debug, Error)]
 pub(crate) enum ServeError {
-    /// Argument CLI invalide.
+    /// Invalid CLI argument.
     #[error("{0}")]
     Args(String),
-    /// Erreur d'entrée-sortie.
+    /// I/O error.
     #[error("I/O {context}: {source}")]
     Io {
-        /// Contexte de l'appel.
+        /// Call context.
         context: String,
-        /// Source bas niveau.
+        /// Low-level source.
         source: io::Error,
     },
-    /// Erreur JSON.
+    /// JSON error.
     #[error("JSON {context}: {source}")]
     Json {
-        /// Contexte de sérialisation ou désérialisation.
+        /// Serialization or deserialization context.
         context: String,
         /// Source serde.
         source: serde_json::Error,
     },
-    /// Requête HTTP invalide.
-    #[error("HTTP invalide: {0}")]
+    /// Invalid HTTP request.
+    #[error("invalid HTTP: {0}")]
     Http(String),
-    /// Corps refusé avant lecture, avec le protocole de la route connue.
-    #[error("HTTP invalide: body trop grand")]
+    /// Body rejected before reading, tagged with the protocol of the known route.
+    #[error("invalid HTTP: body too large")]
     BodyTooLarge { anthropic: bool },
-    /// Paramètre reconnu dont la valeur n'est pas prise en charge.
+    /// Recognized parameter whose value is not supported.
     #[error("{param}: {message}")]
     InvalidParameter {
         param: &'static str,
         message: &'static str,
     },
-    /// Génération JSON guidée terminée avant fermeture de l'objet racine.
+    /// Guided JSON generation ended before the root object was closed.
     #[error("{0}")]
     IncompleteJson(String),
-    /// Fonctionnalité connue mais non livrée.
-    #[error("non implémenté: {0}")]
+    /// Known feature that is not shipped.
+    #[error("not implemented: {0}")]
     NotImplemented(String),
-    /// Paramètre identifié dont la fonctionnalité n'est pas implémentée.
-    #[error("non implémenté: {param}: {message}")]
+    /// Identified parameter whose feature is not implemented.
+    #[error("not implemented: {param}: {message}")]
     NotImplementedParameter {
         param: String,
         message: &'static str,
     },
-    /// Modèle demandé absent.
-    #[error("modèle non chargé ou inconnu: {0}")]
+    /// Requested model is missing.
+    #[error("model not loaded or unknown: {0}")]
     UnknownModel(String),
-    /// Ressources mémoire insuffisantes.
-    #[error("ressource mémoire: {0}")]
+    /// Insufficient memory resources.
+    #[error("memory resource: {0}")]
     Memory(String),
-    /// Echec d'un lot multi-flux, rapporté à chacun de ses clients.
-    #[error("lot multi-flux: {0}")]
+    /// Failure of a multi-stream batch, reported to each of its clients.
+    #[error("multi-stream batch: {0}")]
     Batch(String),
-    /// Erreur d'inférence.
-    #[error("inférence: {0}")]
+    /// Inference error.
+    #[error("inference: {0}")]
     Inference(#[from] saragossa::InferError),
 }
 
 impl ServeError {
-    /// Construit une erreur d'arguments.
+    /// Builds an arguments error.
     pub(crate) fn args(message: impl Into<String>) -> Self {
         Self::Args(message.into())
     }
 
-    /// Construit une erreur de JSON guidé incomplet.
+    /// Builds an incomplete guided JSON error.
     pub(crate) fn incomplete_json(message: impl Into<String>) -> Self {
         Self::IncompleteJson(message.into())
     }
 
-    /// Renvoie le message si l'erreur signale un JSON guidé incomplet.
+    /// Returns the message if the error reports incomplete guided JSON.
     pub(crate) fn incomplete_json_message(&self) -> Option<&str> {
         match self {
             Self::IncompleteJson(message) => Some(message),
@@ -85,7 +85,7 @@ impl ServeError {
         }
     }
 
-    /// Construit une erreur I/O contextualisée.
+    /// Builds an I/O error with context.
     pub(crate) fn io(context: impl Into<String>, source: io::Error) -> Self {
         Self::Io {
             context: context.into(),
@@ -93,7 +93,7 @@ impl ServeError {
         }
     }
 
-    /// Construit une erreur JSON contextualisée.
+    /// Builds a JSON error with context.
     pub(super) fn json(context: impl Into<String>, source: serde_json::Error) -> Self {
         Self::Json {
             context: context.into(),
@@ -101,14 +101,14 @@ impl ServeError {
         }
     }
 
-    /// Construit une erreur de pression mémoire.
+    /// Builds a memory pressure error.
     pub(super) fn memory(message: impl Into<String>) -> Self {
         Self::Memory(message.into())
     }
 
-    /// Copie de l'erreur pour chaque client d'un lot : même statut HTTP que
-    /// le solo (503 mémoire, 404 modèle…) ; les sources non clonables
-    /// gardent leur message.
+    /// Copies the error for each client of a batch with the same HTTP status as
+    /// the solo path (503 memory, 404 model...); sources that cannot be cloned
+    /// keep their message.
     pub(super) fn replicate(&self) -> Self {
         match self {
             Self::Args(message) => Self::Args(message.clone()),
@@ -131,11 +131,11 @@ impl ServeError {
         }
     }
 
-    /// Construit une erreur 501.
+    /// Builds a 501 error.
     pub(super) fn not_implemented(message: impl Into<String>) -> Self {
         Self::NotImplemented(message.into())
     }
 }
 
-/// Résultat local du serveur.
+/// Local result type of the server.
 pub(crate) type ServeResult<T> = std::result::Result<T, ServeError>;

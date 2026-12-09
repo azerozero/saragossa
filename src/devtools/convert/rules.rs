@@ -1,33 +1,33 @@
-//! Règles de conversion `qwen4_exp` : une règle explicite par tenseur source.
+//! Conversion rules for `qwen4_exp`: one explicit rule per source tensor.
 //!
-//! Aucune règle par sous-chaîne : chaque suffixe de couche est listé, un nom
-//! inconnu fait échouer la conversion. Les compteurs attendus (75 264 experts,
-//! 525 denses, 570 copies…) sont vérifiés par l'inventaire.
+//! No substring rules: every layer suffix is listed, and an unknown name makes
+//! the conversion fail. The expected counts (75,264 experts, 525 dense, 570
+//! copies...) are checked by the inventory.
 
 use crate::{InferError, Result};
 
-/// Version des règles, incluse dans l'identité du travail : toute
-/// modification de cette table invalide une reprise.
+/// Rules version, included in the job identity: any change to this table
+/// invalidates a resume.
 pub(crate) const RULES_VERSION: &str = "qwen4_exp-q4e8-v2";
 
-/// Taille de groupe affine commune à toutes les sorties quantifiées.
+/// Affine group size shared by all quantized outputs.
 pub(crate) const GROUP_SIZE: usize = 64;
-/// Largeur des experts routés (tronc et MTP).
+/// Bit width of routed experts (trunk and MTP).
 pub(crate) const EXPERT_BITS: usize = 4;
-/// Largeur des matrices denses.
+/// Bit width of dense matrices.
 pub(crate) const DENSE_BITS: usize = 8;
-/// Largeur du lm_head.
+/// Bit width of the lm_head.
 pub(crate) const LM_HEAD_BITS: usize = 6;
 
 const TRUNK_PREFIX: &str = "model.language_model.";
 const MTP_PREFIX: &str = "mtp.";
 const VISION_PREFIX: &str = "model.visual.";
-/// Préfixe du tronc en sortie : celui que détecte `catalog::detect_weight_prefix`.
+/// Trunk prefix in the output: the one `catalog::detect_weight_prefix` detects.
 pub(crate) const OUT_TRUNK_PREFIX: &str = "language_model.model.";
-/// Nom du lm_head en sortie, apparié au préfixe `language_model.model.`.
+/// Output name of the lm_head, paired with the `language_model.model.` prefix.
 pub(crate) const OUT_LM_HEAD: &str = "language_model.lm_head.weight";
 
-/// Projection d'un expert routé.
+/// Projection of a routed expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Proj {
     Gate,
@@ -47,7 +47,7 @@ impl Proj {
     }
 }
 
-/// Groupe d'experts empilés dans un même tenseur de sortie.
+/// Group of experts stacked in a single output tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ExpertGroup {
     Trunk(usize),
@@ -55,7 +55,7 @@ pub(crate) enum ExpertGroup {
 }
 
 impl ExpertGroup {
-    /// Base du tenseur empilé en sortie, sans suffixe (`.weight`/`.scales`/`.biases`).
+    /// Base name of the stacked output tensor, without suffix (`.weight`/`.scales`/`.biases`).
     pub(crate) fn output_base(self, proj: Proj) -> String {
         match self {
             Self::Trunk(layer) => format!(
@@ -67,36 +67,36 @@ impl ExpertGroup {
     }
 }
 
-/// Traitement d'un tenseur source.
+/// How a source tensor is handled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// Poids FP8 d'un expert, empilé en affine u4.
+    /// FP8 weight of an expert, stacked as affine u4.
     Expert {
         group: ExpertGroup,
         expert: usize,
         proj: Proj,
     },
-    /// `weight_scale_inv` d'un expert, consommée par la déquantification.
+    /// `weight_scale_inv` of an expert, consumed by dequantization.
     ExpertScale {
         group: ExpertGroup,
         expert: usize,
         proj: Proj,
     },
-    /// Matrice dense bf16 quantifiée en affine `bits`, groupes de 64.
+    /// Dense bf16 matrix quantized as affine `bits`, groups of 64.
     Affine { bits: usize },
-    /// Copie octet pour octet (normes, routeurs, gates, conv, petits tenseurs).
+    /// Byte-for-byte copy (norms, routers, gates, conv, small tensors).
     Copy,
-    /// Métadonnée entière conservée en I64.
+    /// Integer metadata kept as I64.
     CopyI64,
-    /// Morceau `shard_P` de la table n-gram, recopié dans le fichier mmappable.
+    /// `shard_P` chunk of the n-gram table, copied into the mmappable file.
     NgramShard(usize),
-    /// Échelle per-tensor de la table n-gram (copiée, et reportée dans `meta.json`).
+    /// Per-tensor scale of the n-gram table (copied, and reported in `meta.json`).
     NgramScale,
-    /// Tour vision : exclue explicitement.
+    /// Vision tower: explicitly excluded.
     Vision,
 }
 
-/// Où vit un tenseur non expert en sortie.
+/// Where a non-expert tensor lives in the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Placement {
     TrunkLayer(usize),
@@ -104,7 +104,7 @@ pub(crate) enum Placement {
     Mtp,
 }
 
-/// Types de couche auxquels s'applique une règle de couche.
+/// Layer types a layer rule applies to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Applies {
     All,
@@ -119,7 +119,7 @@ enum Kind {
     I64,
 }
 
-/// Suffixes exacts de `layers.N.` hors experts et n-gram.
+/// Exact suffixes of `layers.N.`, excluding experts and n-gram.
 const LAYER_RULES: &[(&str, Kind, Applies)] = &[
     (
         "attn_hyper_connection.block_inject_weight.weight",
@@ -198,7 +198,7 @@ const LAYER_RULES: &[(&str, Kind, Applies)] = &[
     ("self_attn.v_proj.weight", Kind::U8, Applies::Full),
 ];
 
-/// Suffixes exacts du PLE (couche PLE du tronc uniquement, lue dans `ple_layer_ids`).
+/// Exact PLE suffixes (trunk PLE layer only, read from `ple_layer_ids`).
 const PLE_RULES: &[(&str, Kind)] = &[
     ("ple.conv1d.weight", Kind::Copy),
     ("ple.key_proj.weight", Kind::U8),
@@ -211,7 +211,7 @@ const PLE_RULES: &[(&str, Kind)] = &[
     ("ple.ple_embedding.ngram_heads_vocab_sizes", Kind::I64),
 ];
 
-/// Tenseurs globaux d'un mixer d'hyper-connections (tronc et MTP).
+/// Global tensors of a hyper-connection mixer (trunk and MTP).
 const MIXER_RULES: &[(&str, Kind)] = &[
     ("hyper_connection_mixer.hc_norm.weight", Kind::Copy),
     (
@@ -224,7 +224,7 @@ const MIXER_RULES: &[(&str, Kind)] = &[
     ),
 ];
 
-/// Tenseurs globaux propres au MTP.
+/// Global tensors specific to the MTP.
 const MTP_GLOBAL_RULES: &[(&str, Kind)] = &[
     ("fc_embedding.weight", Kind::U8),
     ("fc_hidden.weight", Kind::U8),
@@ -251,10 +251,12 @@ fn lookup(rules: &[(&str, Kind)], suffix: &str) -> Option<Role> {
 }
 
 fn unknown(name: &str) -> InferError {
-    InferError::Config(format!("conversion qwen4_exp: tenseur sans règle: {name}"))
+    InferError::Config(format!(
+        "qwen4_exp conversion: tensor without a rule: {name}"
+    ))
 }
 
-/// Indice décimal strict (pas de signe, pas de zéro de tête hors « 0 »).
+/// Strict decimal index (no sign, no leading zero except "0").
 fn parse_index(text: &str) -> Option<usize> {
     if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
         return None;
@@ -265,7 +267,7 @@ fn parse_index(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
-/// Sépare `layers.N.reste` en `(N, reste)`.
+/// Splits `layers.N.rest` into `(N, rest)`.
 fn split_layer(rest: &str) -> Option<(usize, &str)> {
     let rest = rest.strip_prefix("layers.")?;
     let (index, tail) = rest.split_once('.')?;
@@ -332,11 +334,11 @@ fn layer_role(
     Err(unknown(name))
 }
 
-/// Classe un tenseur source ; `ple_layer` est l'indice 0-based de la couche PLE.
+/// Classifies a source tensor; `ple_layer` is the 0-based index of the PLE layer.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur pour tout nom sans règle explicite.
+/// Returns an error for any name without an explicit rule.
 pub(crate) fn classify(name: &str, ple_layer: usize) -> Result<Role> {
     if name.starts_with(VISION_PREFIX) {
         return Ok(Role::Vision);
@@ -367,11 +369,11 @@ pub(crate) fn classify(name: &str, ple_layer: usize) -> Result<Role> {
     Err(unknown(name))
 }
 
-/// Nom de sortie et placement d'un tenseur non expert, non n-gram.
+/// Output name and placement of a non-expert, non-n-gram tensor.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le nom ne suit aucun préfixe connu.
+/// Returns an error if the name follows no known prefix.
 pub(crate) fn output_name(name: &str) -> Result<(String, Placement)> {
     if name == "lm_head.weight" {
         return Ok((OUT_LM_HEAD.to_string(), Placement::TrunkGlobal));
@@ -389,7 +391,7 @@ pub(crate) fn output_name(name: &str) -> Result<(String, Placement)> {
     Err(unknown(name))
 }
 
-/// Type d'une couche, lu dans `layer_types`.
+/// Layer type, read from `layer_types`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LayerType {
     Linear,
@@ -399,14 +401,12 @@ pub(crate) enum LayerType {
 impl LayerType {
     /// # Errors
     ///
-    /// Renvoie une erreur pour un type de couche inconnu.
+    /// Returns an error for an unknown layer type.
     pub(crate) fn parse(text: &str) -> Result<Self> {
         match text {
             "linear_attention" => Ok(Self::Linear),
             "full_attention" | "indexed_attention" => Ok(Self::Full),
-            other => Err(InferError::Config(format!(
-                "type de couche inconnu: {other}"
-            ))),
+            other => Err(InferError::Config(format!("unknown layer type: {other}"))),
         }
     }
 }
@@ -424,8 +424,8 @@ fn layer_names(prefix: &str, layer: usize, kind: LayerType, out: &mut Vec<String
     }
 }
 
-/// Noms source attendus hors experts, shards n-gram et vision : la partition
-/// doit les contenir tous, et rien d'autre.
+/// Expected source names excluding experts, n-gram shards and vision: the
+/// partition must contain all of them, and nothing else.
 pub(crate) fn expected_source_names(
     trunk: &[LayerType],
     mtp: Option<LayerType>,

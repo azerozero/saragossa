@@ -106,8 +106,8 @@ fn speech_route_selects_pcm_stream_or_complete_wav() -> ServeResult<()> {
             assert_eq!(self.flushes.get(), 2);
             on_audio(&[-0.25])?;
             assert_eq!(self.flushes.get(), 3);
-            // Des samples finaux distincts détectent leur réémission à la place
-            // des chunks déjà transmis pendant la synthèse.
+            // Distinct final samples detect their re-emission in place
+            // of the chunks already sent during synthesis.
             Ok(output(vec![1.0], true))
         }
     }
@@ -127,7 +127,7 @@ fn speech_route_selects_pcm_stream_or_complete_wav() -> ServeResult<()> {
             request["stream"] = json!(streaming);
         }
         handle_speech(&mut writer, &mut synthesis, request.to_string().as_bytes())?;
-        let split = find_sub(&writer.bytes, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+        let split = find_sub(&writer.bytes, b"\r\n\r\n").expect("invariant: headers written") + 4;
         let headers = String::from_utf8_lossy(&writer.bytes[..split]);
         let body = &writer.bytes[split..];
         assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -192,7 +192,7 @@ fn speech_stream_is_flushed_during_synthesis_and_matches_batch_wav() -> ServeRes
                 },
             )?;
             let split =
-                find_sub(&writer.bytes, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+                find_sub(&writer.bytes, b"\r\n\r\n").expect("invariant: headers written") + 4;
             let headers = String::from_utf8_lossy(&writer.bytes[..split]);
             assert!(headers.contains("Content-Type: audio/pcm\r\n"));
             assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
@@ -204,12 +204,12 @@ fn speech_stream_is_flushed_during_synthesis_and_matches_batch_wav() -> ServeRes
             let mut body = &writer.bytes[split..];
             let mut pcm = Vec::new();
             loop {
-                let end = find_sub(body, b"\r\n").expect("invariant: taille chunk terminée");
+                let end = find_sub(body, b"\r\n").expect("invariant: chunk size terminated");
                 let size = usize::from_str_radix(
                     std::str::from_utf8(&body[..end]).expect("invariant: taille ASCII"),
                     16,
                 )
-                .expect("invariant: taille hexadécimale");
+                .expect("invariant: hexadecimal size");
                 body = &body[end + 2..];
                 if size == 0 {
                     break;
@@ -225,10 +225,10 @@ fn speech_stream_is_flushed_during_synthesis_and_matches_batch_wav() -> ServeRes
             );
             let wav = mono_f32_to_wav(&samples, 24_000)?;
             let mut reader =
-                WavReader::new(Cursor::new(wav)).expect("invariant: WAV encodé valide");
+                WavReader::new(Cursor::new(wav)).expect("invariant: valid encoded WAV");
             let batch: Vec<u8> = reader
                 .samples::<i16>()
-                .flat_map(|s| s.expect("invariant: sample valide").to_le_bytes())
+                .flat_map(|s| s.expect("invariant: valid sample").to_le_bytes())
                 .collect();
             assert_eq!(pcm, batch);
         }
@@ -242,7 +242,7 @@ fn disconnect_and_timeout_stop_synthesis_without_second_response() -> ServeResul
     send_speech_stream(&mut reference, AudioContainer::Pcm, 24_000, None, |_| {
         Ok(output(Vec::new(), false))
     })?;
-    let header_len = find_sub(&reference, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+    let header_len = find_sub(&reference, b"\r\n\r\n").expect("invariant: headers written") + 4;
     for (fail_after, fail_flush, expected_callbacks) in [
         (Some(8), None, 0),
         (Some(header_len), None, 1),
@@ -268,7 +268,7 @@ fn disconnect_and_timeout_stop_synthesis_without_second_response() -> ServeResul
                 finished = true;
                 Ok(output(Vec::new(), false))
             });
-        // Même le gestionnaire externe ne doit pas ajouter de JSON au PCM.
+        // Even the external handler must not append JSON to the PCM.
         super::super::http::reply_on_error(&mut writer, result)?;
         assert_eq!(callbacks, expected_callbacks);
         assert_eq!(finished, fail_flush == Some(4));
@@ -305,7 +305,7 @@ fn invalid_stream_option_is_rejected_before_synthesis() {
         &mut bytes,
         br#"{"input":"Bonjour","stream":"true"}"#,
         None,
-        |_, _, _, _, _, _| unreachable!("invariant: requête invalide rejetée avant synthèse"),
+        |_, _, _, _, _, _| unreachable!("invariant: invalid request rejected before synthesis"),
     );
     assert!(result.is_err());
     assert!(bytes.is_empty());
@@ -318,7 +318,7 @@ fn closed_socket_does_not_start_synthesis() -> ServeResult<()> {
         std::os::unix::net::UnixStream::pair().map_err(|e| ServeError::io("socket de test", e))?;
     drop(client);
     send_speech_stream(&mut server, AudioContainer::Pcm, 24_000, None, |_| {
-        unreachable!("invariant: socket fermée détectée avant synthèse")
+        unreachable!("invariant: closed socket detected before synthesis")
     })
 }
 
@@ -425,7 +425,7 @@ fn response_format_and_stream_format_follow_openai_names() {
         match expected {
             Some(expected) => assert_eq!(seen, Some(expected), "{body}"),
             None => {
-                let error = result.expect_err("invariant: format refusé avant synthèse");
+                let error = result.expect_err("invariant: format rejected before synthesis");
                 assert_eq!(super::super::http::error_status(&error), 400, "{body}");
                 assert!(seen.is_none() && bytes.is_empty());
             }
@@ -442,7 +442,7 @@ fn pcm_response_is_raw_s16le_with_its_sample_rate() -> ServeResult<()> {
         &output(vec![0.25, -0.25], false),
         None,
     )?;
-    let split = find_sub(&bytes, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+    let split = find_sub(&bytes, b"\r\n\r\n").expect("invariant: headers written") + 4;
     let headers = String::from_utf8_lossy(&bytes[..split]);
     assert!(headers.contains("Content-Type: audio/pcm\r\n"));
     assert!(headers.contains("Content-Length: 4\r\n"));
@@ -458,12 +458,12 @@ fn wav_stream_starts_with_an_open_ended_wav_header() -> ServeResult<()> {
         on_audio(&[0.25])?;
         Ok(output(Vec::new(), false))
     })?;
-    let split = find_sub(&bytes, b"\r\n\r\n").expect("invariant: en-têtes écrits") + 4;
+    let split = find_sub(&bytes, b"\r\n\r\n").expect("invariant: headers written") + 4;
     assert!(String::from_utf8_lossy(&bytes[..split]).contains("Content-Type: audio/wav\r\n"));
     let body = &bytes[split..];
     assert!(body.starts_with(b"2c\r\n"));
     let header = &body[4..48];
-    // Même en-tête que le WAV complet, tailles RIFF et data mises à « inconnue ».
+    // Same header as the complete WAV, RIFF and data sizes set to "unknown".
     let mut complete = mono_f32_to_wav(&[], 24_000)?;
     complete[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
     complete[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -482,5 +482,5 @@ fn unknown_voice_lists_model_voices_but_openai_names_fall_back() {
     assert!(error.to_string().contains("\"bob\""));
     assert!(error
         .to_string()
-        .contains("voix disponibles: serena, vivian"));
+        .contains("available voices: serena, vivian"));
 }

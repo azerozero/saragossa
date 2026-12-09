@@ -1,14 +1,14 @@
-//! Moindres carrés pondérés par une imatrix (importance diagonale `E[x²]` par
-//! colonne d'entrée), toutes largeurs affines gs64 (2 à 8 bits).
+//! Least squares weighted by an imatrix (diagonal importance `E[x²]` per
+//! input column), for all gs64 affine widths (2 to 8 bits).
 //!
-//! Format : celui de `tools/quant/imatrix.py`, un safetensors de vecteurs f32
-//! nommés comme les modules mlx-lm (`language_model.model.layers.N.….q_proj`,
-//! `language_model.lm_head`). Par groupe, la procédure est celle de
-//! [`super::least_squares`] avec l'erreur `Σ_j E[x_j²]·(w_j − ŵ_j)²` : min-max
-//! bf16, grille MLX, 8 alternances codes ↔ équations normales pondérées, grille
-//! à zéro, et le meilleur des quatre en erreur pondérée est gardé. Avec des poids tous égaux
-//! à 1, chaque opération coïncide au bit près avec la version non pondérée
-//! (multiplications par 1, même ordre de sommation).
+//! Format: that of `tools/quant/imatrix.py`, a safetensors file of f32 vectors
+//! named like the mlx-lm modules (`language_model.model.layers.N.….q_proj`,
+//! `language_model.lm_head`). Per group, the procedure is that of
+//! [`super::least_squares`] with the error `Σ_j E[x_j²]·(w_j − ŵ_j)²`: bf16 min-max,
+//! MLX grid, 8 alternations codes ↔ weighted normal equations, zero-point grid,
+//! and the best of the four by weighted error is kept. With weights all equal
+//! to 1, every operation matches the unweighted version bit for bit
+//! (multiplications by 1, same summation order).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,22 +23,22 @@ use crate::assets::is_mtp_key;
 use crate::quantization::{bf16_bits, bf16_value, quantize_affine_bitstream_bf16, QuantError};
 use crate::{InferError, Result};
 
-/// Itérations codes ↔ paramètres, comme `least_squares`.
+/// Codes ↔ parameters iterations, as in `least_squares`.
 const ITERS: usize = 8;
 
-/// Vecteurs d'importance par module, en f64 (sommes du fit en f64).
+/// Importance vectors per module, in f64 (fit sums are in f64).
 pub(crate) struct Imatrix {
     vectors: HashMap<String, Arc<[f64]>>,
-    /// SHA-256 du fichier, consigné dans l'identité de la conversion.
+    /// SHA-256 of the file, recorded in the conversion identity.
     pub(crate) sha256: String,
 }
 
 impl Imatrix {
-    /// Lit et valide l'imatrix (vecteurs f32 finis, positifs, non tous nuls).
+    /// Reads and validates the imatrix (finite, positive f32 vectors, not all zero).
     ///
     /// # Errors
     ///
-    /// Fichier illisible, safetensors invalide ou vecteur invalide.
+    /// Unreadable file, invalid safetensors or invalid vector.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| io_err(path, e))?;
         let file = SafeTensors::deserialize(&bytes)
@@ -47,7 +47,7 @@ impl Imatrix {
         for (name, view) in file.tensors() {
             if view.dtype() != Dtype::F32 || view.shape().len() != 1 {
                 return Err(InferError::Config(format!(
-                    "imatrix {name}: vecteur f32 attendu, {:?} {:?}",
+                    "imatrix {name}: f32 vector expected, {:?} {:?}",
                     view.dtype(),
                     view.shape()
                 )));
@@ -60,26 +60,26 @@ impl Imatrix {
             if values.iter().any(|v| !v.is_finite() || *v < 0.0) || values.iter().all(|v| *v == 0.0)
             {
                 return Err(InferError::Config(format!(
-                    "imatrix {name}: importances finies, positives et non toutes nulles attendues"
+                    "imatrix {name}: finite, positive, not-all-zero importances expected"
                 )));
             }
             vectors.insert(name, values.into());
         }
-        // Empreinte des octets décodés : un remplacement du fichier après la
-        // lecture ne peut pas désaccorder vecteurs et manifeste de reprise.
+        // Fingerprint of the decoded bytes: replacing the file after the
+        // read cannot desynchronize the vectors from the resume manifest.
         Ok(Self {
             vectors,
             sha256: sha256_bytes(&bytes),
         })
     }
 
-    /// Importance du tenseur HF `name` (`[rows, cols]`). `None` pour
-    /// l'embedding (entrée one-hot, fit uniforme comme `imatrix.py`) et la
-    /// tête MTP (non capturée) ; tout autre linéaire sans vecteur est refusé.
+    /// Importance of HF tensor `name` (`[rows, cols]`). `None` for
+    /// the embedding (one-hot input, uniform fit as in `imatrix.py`) and the
+    /// MTP head (not captured); any other linear without a vector is rejected.
     ///
     /// # Errors
     ///
-    /// Vecteur absent ou de longueur différente de `cols`.
+    /// Missing vector or one whose length differs from `cols`.
     pub(crate) fn for_tensor(&self, name: &str, cols: usize) -> Result<Option<Arc<[f64]>>> {
         if name.contains("embed_tokens") || is_mtp_key(name) {
             return Ok(None);
@@ -95,10 +95,10 @@ impl Imatrix {
         let vector = [mlx.as_str(), base]
             .iter()
             .find_map(|key| self.vectors.get(*key))
-            .ok_or_else(|| InferError::Config(format!("imatrix absente : {name} ({mlx})")))?;
+            .ok_or_else(|| InferError::Config(format!("imatrix missing: {name} ({mlx})")))?;
         if vector.len() != cols {
             return Err(InferError::Dimension(format!(
-                "imatrix {mlx}: {} colonnes, {cols} attendues",
+                "imatrix {mlx}: {} columns, {cols} expected",
                 vector.len()
             )));
         }
@@ -106,7 +106,7 @@ impl Imatrix {
     }
 }
 
-/// Lit le code `lane` d'un groupe emballé en flux little-endian.
+/// Reads code `lane` of a group packed as a little-endian stream.
 pub(super) fn read_code(words: &[u32], lane: usize, bits: usize) -> u32 {
     let mask = (1_u32 << bits) - 1;
     let (word, shift) = ((lane * bits) / 32, (lane * bits) % 32);
@@ -128,7 +128,7 @@ fn write_codes(words: &mut [u32], codes: &[u32], bits: usize) {
     }
 }
 
-/// `Σ w·(v − (q·s + b))²`, restitution f32 comme le loader ; `w = 1` sans poids.
+/// `Σ w·(v − (q·s + b))²`, f32 reconstruction like the loader; `w = 1` without weights.
 fn weighted_error(values: &[f32], codes: &[u32], weight: Option<&[f64]>, s: f32, b: f32) -> f64 {
     values
         .iter()
@@ -141,7 +141,7 @@ fn weighted_error(values: &[f32], codes: &[u32], weight: Option<&[f64]>, s: f32,
         .sum()
 }
 
-/// Paramètres bf16 finis `(scale, biais, erreur pondérée)` et codes dans `q`.
+/// Finite bf16 parameters `(scale, bias, weighted error)` and codes in `q`.
 fn candidate(
     values: &[f32],
     weight: Option<&[f64]>,
@@ -159,14 +159,14 @@ fn candidate(
     Some((s_bits, b_bits, weighted_error(values, q, weight, s, b)))
 }
 
-/// Affine gs64 `bits` ∈ {2, 3, 4, 5, 6, 8} aux moindres carrés pondérés par
-/// `weight` (une importance par colonne de `data` `[rows, cols]`, `None` =
-/// uniforme). Sorties au format de [`quantize_affine_bitstream_bf16`] ;
-/// l'erreur rapportée est l'erreur **non pondérée** de la sortie retenue.
+/// gs64 affine `bits` ∈ {2, 3, 4, 5, 6, 8} at weighted least squares by
+/// `weight` (one importance per column of `data` `[rows, cols]`, `None` =
+/// uniform). Outputs in the format of [`quantize_affine_bitstream_bf16`];
+/// the reported error is the **unweighted** error of the retained output.
 ///
 /// # Errors
 ///
-/// Erreurs du min-max, ou vecteur d'importance de longueur différente de `cols`.
+/// Min-max errors, or an importance vector whose length differs from `cols`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_affine_wls_bf16(
     data: &[f32],
@@ -180,7 +180,7 @@ pub(crate) fn quantize_affine_wls_bf16(
 ) -> Result<QuantError> {
     if weight.is_some_and(|w| w.len() != cols) {
         return Err(InferError::Dimension(format!(
-            "imatrix : {} importances pour {cols} colonnes",
+            "imatrix: {} importances for {cols} columns",
             weight.map_or(0, <[f64]>::len)
         )));
     }
@@ -194,7 +194,7 @@ pub(crate) fn quantize_affine_wls_bf16(
     for (index, values) in data.chunks_exact(group_size).enumerate() {
         let group = index % groups;
         let w = weight.map(|w| &w[group * group_size..(group + 1) * group_size]);
-        // gs64 : 2·bits mots par groupe, chaque groupe commence sur un mot.
+        // gs64: 2·bits words per group, each group starts on a word.
         let words = &mut packed[index * words_per_group..(index + 1) * words_per_group];
         for (lane, code) in best_q.iter_mut().enumerate() {
             *code = read_code(words, lane, bits);
@@ -300,7 +300,7 @@ mod tests {
         } else {
             quantize_affine_wls_bf16(data, cols, 64, bits, weight, &mut p, &mut s, &mut b)
         }
-        .expect("invariant: entrée valide");
+        .expect("invariant: valid input");
         (p, s, b, error)
     }
 
@@ -315,8 +315,8 @@ mod tests {
             .collect()
     }
 
-    /// Poids uniformes (explicites ou absents) : sorties identiques au bit aux
-    /// moindres carrés non pondérés, erreur comprise.
+    /// Uniform weights (explicit or absent): outputs bit-identical to the
+    /// unweighted least squares, error included.
     #[test]
     fn uniform_weight_matches_unweighted_bit_for_bit() {
         let (rows, cols) = (4, 256);
@@ -329,8 +329,8 @@ mod tests {
         }
     }
 
-    /// En erreur pondérée, jamais pire que le min-max bf16, groupe par groupe,
-    /// et meilleur au total que le fit non pondéré ; importances nulles comprises.
+    /// In weighted error, never worse than bf16 min-max, group by group,
+    /// and better overall than the unweighted fit; zero importances included.
     #[test]
     fn weighted_never_worse_than_minmax() {
         let (rows, cols) = (4, 256);
@@ -352,7 +352,7 @@ mod tests {
                 vec![0; groups],
             );
             quantize_affine_bitstream_bf16(&values, cols, 64, bits, &mut p, &mut s, &mut b)
-                .expect("invariant: min-max valide");
+                .expect("invariant: valid min-max");
             let minmax = dequant(&(p, s, b, QuantError::default()), bits);
             let fitted = dequant(&run(&values, cols, bits, Some(&weight), false), bits);
             let uniform = dequant(&run(&values, cols, bits, None, false), bits);
@@ -365,7 +365,7 @@ mod tests {
                 let range = g * 64..(g + 1) * 64;
                 assert!(
                     err(&fitted, range.clone()) <= err(&minmax, range),
-                    "{bits} bits, groupe {g}"
+                    "{bits} bits, group {g}"
                 );
             }
             let all = 0..values.len();
@@ -376,7 +376,7 @@ mod tests {
         }
     }
 
-    /// L'emballage générique relit exactement ce qu'il écrit, mots chevauchants compris.
+    /// The generic packing reads back exactly what it writes, overlapping words included.
     #[test]
     fn bitstream_roundtrip() {
         for bits in [2, 3, 4, 5, 6, 8] {

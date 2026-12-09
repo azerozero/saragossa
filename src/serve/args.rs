@@ -15,87 +15,87 @@ const DEFAULT_SOCKET: &str = "/tmp/saragossa-serve.sock";
 const API_KEY_ENV: &str = "SARAGOSSA_API_KEY";
 const DEFAULT_READ_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_TOKENS_CAP: usize = 4096;
-/// Plafond de `--engines` : au-delà, la mémoire par moteur et le partage GPU
-/// rendent le gain illusoire sur une seule machine.
+/// Cap on `--engines`: beyond it, per-engine memory and GPU sharing
+/// make the gain illusory on a single machine.
 const MAX_ENGINES: usize = 16;
 
-/// Configuration de lancement du serveur.
+/// Launch configuration of the server.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ServeArgs {
     /// Adresse TCP locale.
     pub(super) host: String,
-    /// Port TCP local si activé.
+    /// Local TCP port if enabled.
     pub(super) port: Option<u16>,
     /// Socket Unix locale.
     pub(super) socket: PathBuf,
-    /// Jeton bearer optionnel pour le transport TCP.
+    /// Optional bearer token for the TCP transport.
     pub(super) api_key: Option<String>,
-    /// Registre des modèles exposés.
+    /// Registry of the exposed models.
     pub(super) models: Vec<ServeModelConfig>,
-    /// Répertoire du modèle STT Whisper exposé sur `/v1/audio/transcriptions`.
+    /// Directory of the Whisper STT model exposed on `/v1/audio/transcriptions`.
     pub(super) stt_model: Option<PathBuf>,
-    /// Répertoire du modèle de diarisation exposé sur `/v1/audio/diarization`.
+    /// Directory of the diarization model exposed on `/v1/audio/diarization`.
     pub(super) diar_model: Option<PathBuf>,
-    /// Répertoire du modèle TTS Qwen3 exposé sur `/v1/audio/speech`.
+    /// Directory of the Qwen3 TTS model exposed on `/v1/audio/speech`.
     pub(super) tts_model: Option<PathBuf>,
-    /// Répertoire du modèle d'embeddings e5-small exposé sur `/v1/embeddings`.
+    /// Directory of the e5-small embeddings model exposed on `/v1/embeddings`.
     pub(super) embed_model: Option<PathBuf>,
-    /// Modèle de décision (pplx-decider, THX-02, d3) exposé sur `/v1/decide`.
+    /// Decision model (pplx-decider, THX-02, d3) exposed on `/v1/decide`.
     pub(super) decide_model: Option<PathBuf>,
-    /// Modèle Clef exposé sur `/v1/systemone`.
+    /// Clef model exposed on `/v1/systemone`.
     pub(super) systemone_model: Option<PathBuf>,
-    /// Poids DeepFilterNet3 (`dfn3.safetensors`) exposés sur `/v1/audio/enhance`.
+    /// DeepFilterNet3 weights (`dfn3.safetensors`) exposed on `/v1/audio/enhance`.
     pub(super) enhance_model: Option<PathBuf>,
-    /// Backend d'inférence.
+    /// Inference backend.
     pub(super) backend: RuntimeKind,
-    /// Charge tous les modèles au démarrage.
+    /// Loads all models at startup.
     pub(super) preload: bool,
-    /// Timeout de lecture par connexion acceptée.
+    /// Read timeout per accepted connection.
     pub(super) read_timeout: Duration,
-    /// Plafond dur du budget de génération par requête.
+    /// Hard cap on the per-request generation budget.
     pub(super) max_tokens_cap: usize,
-    /// Plafond de decode en tokens par seconde, rechargeable à chaud.
+    /// Decode cap in tokens per second, hot-reloadable.
     pub(super) max_tok_s: Option<f64>,
-    /// Part de GPU et de CPU visée (1 à 100), rechargeable à chaud.
+    /// Target GPU and CPU share (1 to 100), hot-reloadable.
     pub(super) gpu_share: Option<u8>,
-    /// Délai sans requête avant déchargement des modèles (0 : jamais), rechargeable à chaud.
+    /// Idle time without requests before models are unloaded (0: never), hot-reloadable.
     pub(super) idle_unload_secs: u64,
-    /// Cédage automatique du GPU quand l'utilisateur se sert du Mac (`None` : off).
+    /// Automatic GPU yielding while the user is using the Mac (`None`: off).
     pub(super) auto_yield: Option<super::auto_yield::AutoYield>,
-    /// Mode silencieux (`--power`, `serve.power`).
+    /// Quiet mode (`--power`, `serve.power`).
     pub(super) power: crate::power_mode::PowerConfig,
-    /// Cache persistant opt-in.
+    /// Opt-in persistent cache.
     pub(super) prefix_ssd: saragossa::runtime_flags::ServePrefixSsdOptions,
-    /// Moteurs d'inférence parallèles partageant les poids (1 : moteur sériel).
+    /// Parallel inference engines sharing the weights (1: serial engine).
     pub(super) engines: usize,
-    /// Modèles de classe « fond » (vide : aucune classe, comportement d'avant).
+    /// "Background" class models (empty: no class, previous behavior).
     pub(super) background_models: Vec<String>,
-    /// Part de GPU du fond pendant une requête temps réel (10 à 100).
+    /// GPU share of the background class during a realtime request (10 to 100).
     pub(super) background_share: u8,
-    /// Plafond du magasin `/v1/responses` en Mio (0 : `store` ignoré).
+    /// Cap on the `/v1/responses` store in MiB (0: `store` ignored).
     pub(super) responses_store_mib: usize,
 }
 
-/// Modèle exposé par `saragossa serve`.
+/// Model exposed by `saragossa serve`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ServeModelConfig {
     /// Identifiant OpenAI servi.
     pub(super) id: String,
-    /// Répertoire local du modèle.
+    /// Local directory of the model.
     pub(super) path: PathBuf,
-    /// Identifiant HF nu à résoudre avant de lancer le serveur.
+    /// Bare HF identifier to resolve before starting the server.
     pub(super) hf_repo: Option<String>,
 }
 
-// `parse_with` lit l'environnement : chaque appel de test prend la lecture,
-// [`with_env`] l'écriture. Le fil qui tient l'écriture lit sans verrou.
+// `parse_with` reads the environment: each test call takes the read lock,
+// [`with_env`] the write lock. The thread holding the write lock reads without locking.
 #[cfg(test)]
 static ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 #[cfg(test)]
 thread_local!(static ENV_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
-/// Exécute `f` avec `name=value`, à l'abri des autres `parse_with` de test,
-/// puis restaure la valeur d'origine, même sur panique.
+/// Runs `f` with `name=value`, shielded from the other test `parse_with` calls,
+/// then restores the original value, even on panic.
 #[cfg(test)]
 pub(super) fn with_env<R>(name: &'static str, value: &str, f: impl FnOnce() -> R) -> R {
     struct Restore(&'static str, Option<std::ffi::OsString>);
@@ -116,13 +116,13 @@ pub(super) fn with_env<R>(name: &'static str, value: &str, f: impl FnOnce() -> R
 }
 
 impl ServeArgs {
-    /// Parse les options sans profil.
+    /// Parses the options without a profile.
     #[cfg(test)]
     pub(super) fn parse(args: impl IntoIterator<Item = String>) -> ServeResult<Self> {
         Self::parse_with(&Profile::default(), args)
     }
 
-    /// Parse les options ; `profile` fournit les défauts, la CLI gagne.
+    /// Parses the options; `profile` provides the defaults, the CLI wins.
     pub(super) fn parse_with(
         profile: &Profile,
         args: impl IntoIterator<Item = String>,
@@ -154,14 +154,14 @@ impl ServeArgs {
         );
         let mut max_tokens_cap = match profile.serve.max_tokens_cap {
             Some(cap) => usize::try_from(cap)
-                .map_err(|_| ServeError::args("serve.max_tokens_cap hors plage"))?,
+                .map_err(|_| ServeError::args("serve.max_tokens_cap out of range"))?,
             None => DEFAULT_MAX_TOKENS_CAP,
         };
-        // `env_var` applique la convention des autres clés : CLI > `--set` > env > profil.
+        // `env_var` applies the convention of the other keys: CLI > `--set` > env > profile.
         let mut max_tok_s = saragossa::runtime_flags::env_var("SARAGOSSA_RUST_MAX_TOK_S")
             .and_then(|v| saragossa::parse_max_tok_s(v.trim()).ok())
             .or(profile.serve.max_tok_s);
-        // invariant: `Profile::validate` borne `serve.gpu_share` à 10..=100.
+        // invariant: `Profile::validate` bounds `serve.gpu_share` to 10..=100.
         let mut gpu_share = profile.serve.gpu_share.map(|v| v as u8);
         let mut idle_unload_secs =
             saragossa::runtime_flags::env_var("SARAGOSSA_RUST_IDLE_UNLOAD_SECS")
@@ -172,7 +172,7 @@ impl ServeArgs {
             "SARAGOSSA_SERVE_AUTO_YIELD",
             profile.serve.auto_yield.unwrap_or(false),
         );
-        // invariant: `Profile::validate` n'admet que des modes et seuils valides.
+        // invariant: `Profile::validate` only admits valid modes and thresholds.
         let mut power = crate::power_mode::PowerConfig {
             mode: match profile.serve.power.as_deref() {
                 Some("quiet") => crate::power_mode::Power::Quiet,
@@ -189,11 +189,11 @@ impl ServeArgs {
                 .unwrap_or(crate::power_mode::DEFAULT_WATTS),
         };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
-        // invariant: `Profile::validate` borne `serve.engines` à 1..=16.
-        // Validé après la CLI : `--engines` l'emporte sur un environnement invalide.
+        // invariant: `Profile::validate` bounds `serve.engines` to 1..=16.
+        // Validated after the CLI: `--engines` wins over an invalid environment value.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
         let mut background_models = profile.serve.background_models.clone().unwrap_or_default();
-        // invariant: `Profile::validate` borne `serve.background_share` à 10..=100.
+        // invariant: `Profile::validate` bounds `serve.background_share` to 10..=100.
         let mut background_share = profile.serve.background_share.map_or(10, |v| v as u8);
         let mut engines_cli = None;
         let mut responses_store_mib = super::responses::store::DEFAULT_STORE_MIB;
@@ -206,7 +206,7 @@ impl ServeArgs {
                     port = Some(
                         next_value(&mut iter, "--port")?
                             .parse::<u16>()
-                            .map_err(|e| ServeError::args(format!("--port invalide: {e}")))?,
+                            .map_err(|e| ServeError::args(format!("--port invalid: {e}")))?,
                     )
                 }
                 "--socket" => socket = next_value(&mut iter, "--socket")?.into(),
@@ -280,7 +280,7 @@ impl ServeArgs {
                     prefix_ssd.priority_tokens =
                         next_value(&mut iter, "--prefix-cache-ssd-priority-tokens")?
                             .parse()
-                            .map_err(|_| ServeError::args("priorité SSD invalide"))?;
+                            .map_err(|_| ServeError::args("invalid SSD priority"))?;
                 }
                 "--preload" => preload = true,
                 "--read-timeout-secs" => {
@@ -288,13 +288,15 @@ impl ServeArgs {
                         Duration::from_secs(parse_positive_u64("--read-timeout-secs", &mut iter)?);
                 }
                 "--responses-store-mib" => {
-                    // Borne haute : la taille reste un plafond mémoire local.
+                    // Upper bound: the size stays a local memory cap.
                     responses_store_mib = next_value(&mut iter, "--responses-store-mib")?
                         .parse()
                         .ok()
                         .filter(|mib| *mib <= 1 << 16)
                         .ok_or_else(|| {
-                            ServeError::args("--responses-store-mib attend un entier de 0 à 65536")
+                            ServeError::args(
+                                "--responses-store-mib expects an integer from 0 to 65536",
+                            )
                         })?;
                 }
                 "--max-tokens-cap" => {
@@ -318,7 +320,7 @@ impl ServeArgs {
                 "--idle-unload-secs" => {
                     idle_unload_secs = next_value(&mut iter, "--idle-unload-secs")?
                         .parse()
-                        .map_err(|_| ServeError::args("--idle-unload-secs attend un entier"))?;
+                        .map_err(|_| ServeError::args("--idle-unload-secs expects an integer"))?;
                 }
                 "--auto-yield" => auto_yield = true,
                 "--power" => {
@@ -350,7 +352,7 @@ impl ServeArgs {
                         })?;
                 }
                 "--help" | "-h" => return Err(ServeError::args(help_text())),
-                other => return Err(ServeError::args(format!("argument serve inconnu: {other}"))),
+                other => return Err(ServeError::args(format!("unknown serve argument: {other}"))),
             }
         }
         let engines = match (engines_cli, engines_env) {
@@ -362,7 +364,7 @@ impl ServeArgs {
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(1),
         };
-        // La CLI gagne : une entrée TOML de même id est ignorée.
+        // The CLI wins: a TOML entry with the same id is ignored.
         for entry in &profile.models {
             if !models.iter().any(|model| model.id == entry.id) {
                 models.push(config_from_entry(entry)?);
@@ -370,9 +372,9 @@ impl ServeArgs {
         }
         prefix_ssd.bytes()?;
         if engines > 1 && prefix_ssd.directory.is_some() {
-            // Le cache SSD est un singleton du process, partagé par les moteurs.
+            // The SSD cache is a process singleton, shared by the engines.
             return Err(ServeError::args(
-                "--prefix-cache-ssd-dir est incompatible avec --engines > 1 (cache commun aux moteurs)",
+                "--prefix-cache-ssd-dir is incompatible with --engines > 1 (cache shared by the engines)",
             ));
         }
         validate_tcp_args(&host, port, api_key.as_deref())?;
@@ -396,7 +398,7 @@ impl ServeArgs {
             max_tok_s,
             gpu_share,
             idle_unload_secs,
-            // invariant: `Profile::validate` borne la part à 10..=100 et le délai à >= 5.
+            // invariant: `Profile::validate` bounds the share to 10..=100 and the delay to >= 5.
             auto_yield: auto_yield.then(|| super::auto_yield::AutoYield {
                 share: profile.serve.auto_yield_share.unwrap_or(25) as u8,
                 idle: Duration::from_secs(profile.serve.auto_yield_idle_secs.unwrap_or(60)),
@@ -414,7 +416,7 @@ impl ServeArgs {
         })
     }
 
-    /// Renvoie l'adresse TCP `host:port` si TCP est activé (IPv6 entre crochets).
+    /// Returns the TCP address `host:port` if TCP is enabled (IPv6 in brackets).
     pub(super) fn tcp_addr(&self) -> Option<String> {
         self.port.map(|port| match self.host.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
@@ -422,12 +424,12 @@ impl ServeArgs {
         })
     }
 
-    /// L'écoute TCP sort-elle de la machine (hôte non loopback) ?
+    /// Does the TCP listener leave the machine (non-loopback host)?
     pub(super) fn tcp_exposed(&self) -> bool {
         self.port.is_some() && !self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
-    /// Ajoute un modèle choisi après le parsing, notamment par le picker.
+    /// Adds a model chosen after parsing, notably by the picker.
     pub(super) fn add_model(&mut self, model: ServeModelConfig) -> ServeResult<()> {
         upsert_model(&mut self.models, model)
     }
@@ -439,7 +441,11 @@ fn parse_engines(value: &str) -> ServeResult<usize> {
         .parse::<usize>()
         .ok()
         .filter(|engines| (1..=MAX_ENGINES).contains(engines))
-        .ok_or_else(|| ServeError::args(format!("--engines attend un entier de 1 à {MAX_ENGINES}")))
+        .ok_or_else(|| {
+            ServeError::args(format!(
+                "--engines expects an integer from 1 to {MAX_ENGINES}"
+            ))
+        })
 }
 
 /// Renvoie l'aide concise de `serve`.
@@ -562,7 +568,7 @@ pub(super) fn help_text() -> String {
 fn require_feature(flag: &str, feature: &str, enabled: bool) -> ServeResult<()> {
     if !enabled {
         return Err(ServeError::args(format!(
-            "{flag} indisponible: compilé sans la feature {feature}"
+            "{flag} unavailable: built without the {feature} feature"
         )));
     }
     Ok(())
@@ -572,16 +578,16 @@ fn validate_tcp_args(host: &str, port: Option<u16>, api_key: Option<&str>) -> Se
     if port.is_none() {
         return Ok(());
     }
-    // NOTE: une IP seulement, pas de nom résolu : l'interface d'écoute reste
-    // explicite. Le bearer est exigé sur toute écoute TCP, loopback ou non.
+    // NOTE: an IP only, no resolved name: the listening interface stays
+    // explicit. The bearer is required on any TCP listener, loopback or not.
     if host.parse::<IpAddr>().is_err() {
         return Err(ServeError::args(format!(
-            "--host attend une adresse IP (127.0.0.1, 0.0.0.0, ::), reçu {host:?}"
+            "--host expects an IP address (127.0.0.1, 0.0.0.0, ::), got {host:?}"
         )));
     }
     if api_key.map(str::is_empty).unwrap_or(true) {
         return Err(ServeError::args(format!(
-            "--port requiert --api-key TOKEN ou {API_KEY_ENV}=TOKEN"
+            "--port requires --api-key TOKEN or {API_KEY_ENV}=TOKEN"
         )));
     }
     Ok(())
@@ -593,10 +599,10 @@ pub(super) fn parse_model_registration(value: &str) -> ServeResult<ServeModelCon
         let id = id.trim();
         let path = path.trim();
         if id.is_empty() {
-            return Err(ServeError::args("--model: id vide"));
+            return Err(ServeError::args("--model: empty id"));
         }
         if path.is_empty() {
-            return Err(ServeError::args(format!("--model {id}: chemin vide")));
+            return Err(ServeError::args(format!("--model {id}: empty path")));
         }
         return Ok(ServeModelConfig {
             id: id.to_string(),
@@ -605,7 +611,7 @@ pub(super) fn parse_model_registration(value: &str) -> ServeResult<ServeModelCon
         });
     }
     if value.is_empty() {
-        return Err(ServeError::args("--model: référence vide"));
+        return Err(ServeError::args("--model: empty reference"));
     }
     let id = model_alias(value)?;
     let hf_repo = (!Path::new(value).exists() && hf_resolve::is_hf_model_id(value))
@@ -617,10 +623,10 @@ pub(super) fn parse_model_registration(value: &str) -> ServeResult<ServeModelCon
     })
 }
 
-/// Convertit une entrée `[[models]]` ; une référence HF nue est résolue au lancement.
+/// Converts a `[[models]]` entry; a bare HF reference is resolved at launch.
 pub(super) fn config_from_entry(entry: &ModelEntry) -> ServeResult<ServeModelConfig> {
     if entry.id.trim().is_empty() || entry.path.trim().is_empty() {
-        return Err(ServeError::args("[[models]]: id et path requis"));
+        return Err(ServeError::args("[[models]]: id and path required"));
     }
     let hf_repo = (!Path::new(&entry.path).exists() && hf_resolve::is_hf_model_id(&entry.path))
         .then(|| entry.path.clone());
@@ -639,7 +645,7 @@ fn model_alias(value: &str) -> ServeResult<String> {
         .map(ToString::to_string)
         .ok_or_else(|| {
             ServeError::args(format!(
-                "--model {value}: impossible de déduire un alias depuis le dernier segment"
+                "--model {value}: cannot derive an alias from the last segment"
             ))
         })
 }
@@ -654,7 +660,7 @@ fn upsert_model(models: &mut Vec<ServeModelConfig>, model: ServeModelConfig) -> 
 
 fn next_value(iter: &mut impl Iterator<Item = String>, flag: &'static str) -> ServeResult<String> {
     iter.next()
-        .ok_or_else(|| ServeError::args(format!("valeur manquante pour {flag}")))
+        .ok_or_else(|| ServeError::args(format!("missing value for {flag}")))
 }
 
 fn parse_positive_u64(
@@ -664,9 +670,9 @@ fn parse_positive_u64(
     let value = next_value(iter, flag)?;
     let parsed = value
         .parse::<u64>()
-        .map_err(|e| ServeError::args(format!("{flag} invalide: {e}")))?;
+        .map_err(|e| ServeError::args(format!("{flag} invalid: {e}")))?;
     if parsed == 0 {
-        return Err(ServeError::args(format!("{flag} doit être > 0")));
+        return Err(ServeError::args(format!("{flag} must be > 0")));
     }
     Ok(parsed)
 }
@@ -678,9 +684,9 @@ fn parse_positive_usize(
     let value = next_value(iter, flag)?;
     let parsed = value
         .parse::<usize>()
-        .map_err(|e| ServeError::args(format!("{flag} invalide: {e}")))?;
+        .map_err(|e| ServeError::args(format!("{flag} invalid: {e}")))?;
     if parsed == 0 {
-        return Err(ServeError::args(format!("{flag} doit être > 0")));
+        return Err(ServeError::args(format!("{flag} must be > 0")));
     }
     Ok(parsed)
 }
@@ -716,7 +722,7 @@ mod tests {
         assert_eq!(args.background_share, 30);
         let cli = ServeArgs::parse_with(&profile, ["--background-share", "15"].map(String::from))
             .expect("args");
-        assert_eq!(cli.background_share, 15, "la CLI gagne");
+        assert_eq!(cli.background_share, 15, "the CLI wins");
         assert!(ServeArgs::parse(["--background-share", "5"].map(String::from)).is_err());
         assert!(
             saragossa::runtime_flags::Profile::parse("[serve]\nbackground_share = 5\n").is_err()
@@ -728,7 +734,7 @@ mod tests {
         use super::super::auto_yield::AutoYield;
         let base = ["--model", "a=/x/a"].map(String::from);
         let off = ServeArgs::parse(base.clone()).expect("args");
-        assert_eq!(off.auto_yield, None, "défaut inchangé");
+        assert_eq!(off.auto_yield, None, "default unchanged");
         let default = Some(AutoYield {
             share: 25,
             idle: Duration::from_secs(60),
@@ -758,7 +764,7 @@ mod tests {
             let parsed = ServeArgs::parse_with(&profile, base.to_vec()).expect("env 0");
             assert_eq!(
                 parsed.auto_yield, None,
-                "l'environnement prime sur le profil"
+                "the environment wins over the profile"
             );
         });
         for bad in ["auto_yield_share = 5", "auto_yield_idle_secs = 4"] {
@@ -780,7 +786,7 @@ mod tests {
         for refused in ["0", "17", "x"] {
             assert!(parse(refused).is_err(), "{refused}");
         }
-        // CLI > environnement, même invalide ; sans CLI, l'environnement compte.
+        // CLI > environment, even invalid; without a CLI value, the environment counts.
         with_env("SARAGOSSA_SERVE_ENGINES", "17", || {
             assert_eq!(parse("2").ok(), Some(2));
             assert!(ServeArgs::parse(["--model".into(), "a=/x/a".into()]).is_err());
@@ -839,7 +845,7 @@ mod tests {
             assert_eq!(help.contains(flag), enabled, "{flag}");
             let parsed = ServeArgs::parse([flag.to_string(), "/m/modality".to_string()]);
             if enabled {
-                let args = parsed.expect("invariant: modalité compilée acceptée");
+                let args = parsed.expect("invariant: compiled modality accepted");
                 let path = match feature {
                     "decision" if flag == "--decide-model" => args.decide_model,
                     "decision" => args.systemone_model,
@@ -851,8 +857,8 @@ mod tests {
                 };
                 assert_eq!(path, Some(PathBuf::from("/m/modality")));
             } else {
-                let expected = format!("compilé sans la feature {feature}");
-                let error = parsed.expect_err("invariant: modalité absente refusée");
+                let expected = format!("built without the {feature} feature");
+                let error = parsed.expect_err("invariant: missing modality rejected");
                 assert!(error.to_string().contains(&expected));
                 for values in [
                     vec![flag],
@@ -860,7 +866,7 @@ mod tests {
                     vec![flag, "/m/modality", "--model", "llm=/m/llm"],
                 ] {
                     let error = ServeArgs::parse(values.into_iter().map(str::to_string))
-                        .expect_err("invariant: option absente refusée avant la sélection LLM");
+                        .expect_err("invariant: missing option rejected before LLM selection");
                     assert!(error.to_string().contains(&expected));
                 }
             }
@@ -910,7 +916,7 @@ mod tests {
         assert_eq!(args.socket, PathBuf::from("/tmp/saragossa.sock"));
         assert_eq!(args.api_key, Some("secret".to_string()));
         assert_eq!(
-            args.tcp_addr().expect("invariant: tcp activé"),
+            args.tcp_addr().expect("invariant: tcp enabled"),
             "127.0.0.1:8090"
         );
         assert_eq!(
@@ -979,10 +985,10 @@ mod tests {
     fn parse_accepts_bare_path_with_automatic_alias() {
         let temp = tempfile::tempdir().expect("invariant: tempdir disponible");
         let model = temp.path().join("Qwen-local");
-        std::fs::create_dir(&model).expect("invariant: dossier modèle créé");
+        std::fs::create_dir(&model).expect("invariant: model directory created");
 
         let args = ServeArgs::parse(["--model".to_string(), model.to_string_lossy().into_owned()])
-            .expect("invariant: chemin nu accepté");
+            .expect("invariant: bare path accepted");
 
         assert_eq!(args.models[0].id, "Qwen-local");
         assert_eq!(args.models[0].path, model);
@@ -992,7 +998,7 @@ mod tests {
     #[test]
     fn parse_accepts_hf_id_with_repo_alias() {
         let args = ServeArgs::parse(["--model".to_string(), "mlx-community/Qwen3-4B".to_string()])
-            .expect("invariant: id HF accepté");
+            .expect("invariant: HF id accepted");
 
         assert_eq!(args.models[0].id, "Qwen3-4B");
         assert_eq!(
@@ -1004,7 +1010,7 @@ mod tests {
     #[test]
     fn parse_keeps_explicit_alias_path_lazy() {
         let args = ServeArgs::parse(["--model".to_string(), "custom=missing/local".to_string()])
-            .expect("invariant: alias historique accepté");
+            .expect("invariant: legacy alias accepted");
 
         assert_eq!(args.models[0].id, "custom");
         assert_eq!(args.models[0].path, PathBuf::from("missing/local"));
@@ -1016,7 +1022,7 @@ mod tests {
         let error = validate_tcp_args(DEFAULT_HOST, Some(8090), None)
             .expect_err("invariant: token requis en TCP");
 
-        assert!(error.to_string().contains("--port requiert --api-key"));
+        assert!(error.to_string().contains("--port requires --api-key"));
     }
 
     #[test]
@@ -1026,28 +1032,28 @@ mod tests {
             raw.extend(key.map(|key| ["--api-key", key]).into_iter().flatten());
             ServeArgs::parse(raw.into_iter().map(str::to_string))
         };
-        let lan = args("0.0.0.0", Some("secret")).expect("invariant: hôte réseau explicite");
+        let lan = args("0.0.0.0", Some("secret")).expect("invariant: explicit network host");
         assert_eq!(lan.tcp_addr().as_deref(), Some("0.0.0.0:8090"));
         assert!(lan.tcp_exposed());
-        let v6 = args("::", Some("secret")).expect("invariant: IPv6 accepté");
+        let v6 = args("::", Some("secret")).expect("invariant: IPv6 accepted");
         assert_eq!(v6.tcp_addr().as_deref(), Some("[::]:8090"));
         let local = args("127.0.0.1", Some("secret")).expect("invariant: loopback");
         assert!(!local.tcp_exposed());
 
         let error = args("0.0.0.0", None).expect_err("invariant: bearer requis hors loopback");
-        assert!(error.to_string().contains("--port requiert --api-key"));
-        let error = args("box.local", Some("secret")).expect_err("invariant: IP exigée");
-        assert!(error.to_string().contains("adresse IP"));
+        assert!(error.to_string().contains("--port requires --api-key"));
+        let error = args("box.local", Some("secret")).expect_err("invariant: IP required");
+        assert!(error.to_string().contains("IP address"));
     }
 
     #[test]
     fn parse_rejects_zero_limits() {
         let timeout = ServeArgs::parse(["--read-timeout-secs".to_string(), "0".to_string()])
-            .expect_err("invariant: timeout nul refusé");
+            .expect_err("invariant: zero timeout rejected");
         assert!(timeout.to_string().contains("> 0"));
 
         let cap = ServeArgs::parse(["--max-tokens-cap".to_string(), "0".to_string()])
-            .expect_err("invariant: cap nul refusé");
+            .expect_err("invariant: zero cap rejected");
         assert!(cap.to_string().contains("> 0"));
     }
 }
