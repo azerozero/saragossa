@@ -1,7 +1,7 @@
-"""CPU reference: transformers 5.22.2. Mistral v0.3 : message système sans dernier tour user.
+"""CPU reference: transformers 5.22.2. Mistral v0.3: system message without a final user turn.
 
-Le template officiel n'injecte le système que si `loop.last` : avec
-[system, user, assistant], il est donc absent du rendu. Run with python -I.
+The official template injects the system message only if `loop.last`, so with
+[system, user, assistant] it is absent from the rendering. Run with python -I.
 """
 import sys
 from pathlib import Path

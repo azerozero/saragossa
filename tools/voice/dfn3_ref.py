@@ -1,8 +1,8 @@
-"""Référence f32 DeepFilterNet3 : classes officielles (extraites par AST du dépôt
-Rikorose/DeepFilterNet) + features libDF réécrites en numpy depuis lib.rs.
+"""DeepFilterNet3 f32 reference: official classes (extracted by AST from the
+Rikorose/DeepFilterNet repository) + libDF features rewritten in numpy from lib.rs.
 
-Usage : dfn3_ref.py <src_dfn> <ckpt> <in.wav 48k> <out_dir>
-Ecrit : out_dir/golden.safetensors (entrée, features, sorties) et weights.safetensors.
+Usage: dfn3_ref.py <src_dfn> <ckpt> <in.wav 48k> <out_dir>
+Writes: out_dir/golden.safetensors (input, features, outputs) and weights.safetensors.
 """
 import ast
 import configparser
@@ -26,7 +26,7 @@ CFG.read(CKPT.rsplit("/checkpoints/", 1)[0] + "/config.ini")
 
 
 class ModelParams:
-    """Remplace df.config : mêmes champs que DfParams + deepfilternet3.ModelParams."""
+    """Replaces df.config: same fields as DfParams + deepfilternet3.ModelParams."""
 
     def __init__(self):
         d, n = CFG["df"], CFG["deepfilternet"]
@@ -127,7 +127,7 @@ N, H = p.fft_size, p.hop_size
 i = np.arange(N)
 window = np.sin(0.5 * np.pi * np.sin(0.5 * np.pi * (i + 0.5) / (N // 2)) ** 2).astype(np.float32)
 wnorm = np.float32(1.0 / (N * N / (2 * H)))
-alpha = np.float32(0.99)  # get_norm_alpha : round(exp(-hop/sr/tau), 3)
+alpha = np.float32(0.99)  # get_norm_alpha: round(exp(-hop/sr/tau), 3)
 assert round(math.exp(-H / p.sr / p.norm_tau), 3) == 0.99
 
 

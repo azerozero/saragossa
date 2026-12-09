@@ -1,5 +1,5 @@
-"""Superpose deux clips FLEURS 16 kHz à 0 dB (même RMS), tronqués au plus court.
-Usage : mix2.py a.wav b.wav out_prefix"""
+"""Overlay two 16 kHz FLEURS clips at 0 dB (same RMS), truncated to the shorter one.
+Usage: mix2.py a.wav b.wav out_prefix"""
 import sys, numpy as np, soundfile as sf
 a, _ = sf.read(sys.argv[1], dtype="float64"); b, _ = sf.read(sys.argv[2], dtype="float64")
 n = min(len(a), len(b)); a, b = a[:n], b[:n]

@@ -1,16 +1,16 @@
-"""Convertit un export ONNX DeepFilterNet3 (enc, erb_dec, df_dec) en safetensors.
+"""Converts a DeepFilterNet3 ONNX export (enc, erb_dec, df_dec) to safetensors.
 
-Usage : python3 -I -B tools/voice/convert_dfn3_onnx.py <export_dir> dfn3_ll.safetensors
+Usage: python3 -I -B tools/voice/convert_dfn3_onnx.py <export_dir> dfn3_ll.safetensors
 
-`export_dir` contient `enc.onnx`, `erb_dec.onnx`, `df_dec.onnx` et `config.ini`
-(archive officielle `DeepFilterNet3_ll_onnx.tar.gz`). Seuls les poids sont lus,
-le graphe n'est jamais exécuté. Les noms rendus suivent le state dict PyTorch
-attendu par `src/denoise/network.rs` :
-- BatchNorm déjà repliée par l'export : la convolution porte `{bloc}.{i}.bias`
-  sans `running_mean`, ce que `Conv::load` traite comme une échelle unité ;
-- GRU ONNX (portes z, r, h ; biais concaténés) remis dans l'ordre PyTorch r, z, n ;
-- les hyperparamètres de `config.ini` partent en métadonnées (`Config` côté Rust).
-Requiert `onnx`, `numpy` et `safetensors` (déjà présents dans un venv local).
+`export_dir` contains `enc.onnx`, `erb_dec.onnx`, `df_dec.onnx` and `config.ini`
+(official archive `DeepFilterNet3_ll_onnx.tar.gz`). Only the weights are read,
+the graph is never executed. The emitted names follow the PyTorch state dict
+expected by `src/denoise/network.rs`:
+- BatchNorm already folded by the export: the convolution carries `{block}.{i}.bias`
+  without `running_mean`, which `Conv::load` treats as a unit scale;
+- ONNX GRU (gates z, r, h; concatenated biases) reordered to the PyTorch order r, z, n;
+- the `config.ini` hyperparameters go into the metadata (`Config` on the Rust side).
+Requires `onnx`, `numpy` and `safetensors` (already present in a local venv).
 """
 import configparser
 import sys
@@ -32,7 +32,7 @@ META_KEYS = {
 
 
 def tensors(graph):
-    """Initialiseurs et sorties de nœuds `Constant` : l'export range les GRU dans les deux."""
+    """Initializers and outputs of `Constant` nodes: the export stores the GRUs in both."""
     out = {t.name: numpy_helper.to_array(t) for t in graph.initializer}
     for node in graph.node:
         if node.op_type == "Constant":
@@ -66,21 +66,21 @@ def convert(path, sub, out):
             name = node.input[1]
             out[f"{sub}.{name}"] = vals[name]
         elif node.op_type == "MatMul":
-            # `nn.Linear(n, 1)` exportée en MatMul `[n, 1]` + Add du biais.
+            # `nn.Linear(n, 1)` exported as MatMul `[n, 1]` + bias Add.
             mod = seg[1] if "." in seg[1] else ".".join(seg[:2])
             out[f"{sub}.{mod}.weight"] = vals[node.input[1]].T
             out[f"{sub}.{mod}.bias"] = vals[f"{mod}.bias"]
     for mod, nodes in convs.items():
         main = nodes[0]
         kt = vals[main.input[1]].shape[2]
-        idx = 1 if kt > 1 else 0  # un ConstantPad2d causal précède la conv si kt > 1
+        idx = 1 if kt > 1 else 0  # a causal ConstantPad2d precedes the conv if kt > 1
         out[f"{sub}.{mod}.{idx}.weight"] = vals[main.input[1]]
         last = nodes[-1]
         if len(nodes) == 2:
             idx += 1
             out[f"{sub}.{mod}.{idx}.weight"] = vals[last.input[1]]
         if len(last.input) < 3:
-            raise SystemExit(f"{sub}.{mod}: biais replié attendu")
+            raise SystemExit(f"{sub}.{mod}: folded bias expected")
         out[f"{sub}.{mod}.{idx + 1}.bias"] = vals[last.input[2]]
     for mod, nodes in grus.items():
         name = f"{sub}.{mod}.gru"
@@ -104,7 +104,7 @@ def main():
     meta["source"] = f"Rikorose/DeepFilterNet ONNX {src.name}"
     meta["license"] = "MIT OR Apache-2.0"
     save_file(out, dst, metadata=meta)
-    print(f"{len(out)} tenseurs, {sum(v.size for v in out.values())} paramètres -> {dst}")
+    print(f"{len(out)} tensors, {sum(v.size for v in out.values())} parameters -> {dst}")
 
 
 if __name__ == "__main__":

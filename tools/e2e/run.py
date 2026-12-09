@@ -21,7 +21,7 @@ from launcher import TARGETS, configuration, server, verify_mode
 from matrix import CHAT, MESSAGES, Matrix
 from transport import Clients, VERSIONS
 
-OK, FAIL, UNSUPPORTED = "OK", "ÉCHEC", "NON SUPPORTÉ attendu"
+OK, FAIL, UNSUPPORTED = "OK", "FAIL", "UNSUPPORTED (expected)"
 MODE_SUBSET = {"simple", "stream", "stream_usage", "max_tokens", "stop", "stop_sequences", "seed_temperature_zero"}
 
 
@@ -39,7 +39,7 @@ def execute_case(case, model, mode, secrets=()):
         if case.unsupported:
             row.update(status=UNSUPPORTED, detail=case.unsupported)
         if not case.unsupported or case.verify_rejection:
-            require(callable(case.action), "cas exécutable sans action")
+            require(callable(case.action), "executable case without an action")
             row["executed"] = True
             result = case.action()
             if isinstance(result, dict):
@@ -58,21 +58,21 @@ def execute_case(case, model, mode, secrets=()):
 
 
 def markdown(report):
-    lines = ["# Conformité saragossa serve", "", f"Révision : `{report['revision']}`. Suite : `{report['suite']}`.",
-             "", "| Endpoint | Option | Modèle | Mode | Résultat | Exécuté | Détail |",
+    lines = ["# saragossa serve conformance", "", f"Revision: `{report['revision']}`. Suite: `{report['suite']}`.",
+             "", "| Endpoint | Option | Model | Mode | Result | Executed | Detail |",
              "|---|---|---|---|---|---|---|"]
     for row in report["results"]:
         values = [row[k] for k in ("endpoint", "option", "model", "mode", "status")]
-        values += ["oui" if row["executed"] else "non", row["detail"]]
+        values += ["yes" if row["executed"] else "no", row["detail"]]
         lines.append("| " + " | ".join(str(value).replace("|", "\\|").replace("\n", " ") for value in values) + " |")
     lines += ["", ", ".join(f"{key}: {value}" for key, value in report["counts"].items()), ""]
     for diagnostic in report.get("server_diagnostics", []):
-        lines += [f"## Diagnostic serveur — {diagnostic['mode']}", "",
-                  f"Prêt : {diagnostic.get('ready', False)}. Code de sortie après arrêt : "
-                  f"{diagnostic.get('returncode')}. Commande (arguments JSON) :", "",
+        lines += [f"## Server diagnostics: {diagnostic['mode']}", "",
+                  f"Ready: {diagnostic.get('ready', False)}. Exit code after shutdown: "
+                  f"{diagnostic.get('returncode')}. Command (JSON arguments):", "",
                   "    " + json.dumps(diagnostic.get("command", []), ensure_ascii=False), "",
-                  "Dernières lignes stdout/stderr (40 lignes, 8 Kio maximum, chemins masqués) :", ""]
-        lines += ["    " + line for line in diagnostic.get("log_tail", "").splitlines()] or ["    (journal vide)"]
+                  "Last stdout/stderr lines (40 lines, 8 KiB maximum, paths masked):", ""]
+        lines += ["    " + line for line in diagnostic.get("log_tail", "").splitlines()] or ["    (empty log)"]
         lines.append("")
     return "\n".join(lines)
 
@@ -113,20 +113,20 @@ def main(argv=None):
     if not modes or len(set(modes)) != len(modes) or any(m not in {"ar", "mtp", "dflash"} for m in modes):
         parser.error("--modes attend une liste sans doublons parmi ar,mtp,dflash")
     if not 0 < args.word_similarity <= 1 or args.request_timeout <= 0 or args.startup_timeout <= 0:
-        parser.error("seuil dans ]0,1], délais strictement positifs")
+        parser.error("threshold in ]0,1], timeouts strictly positive")
     if args.list:
         matrix = Matrix(None, args.target, TARGETS[args.target][1])
         for mode in modes:
             if mode != "ar" and args.target not in {"qwen38", "qwen36_moe"}:
-                print(f"serve\tmode\t{args.target}\t{mode}\tprofil sans tête MTP qualifiée")
+                print(f"serve\tmode\t{args.target}\t{mode}\tprofile without a qualified MTP head")
                 continue
             for case in matrix.selected(args.suite):
                 if mode == "ar" or (case.endpoint in {CHAT, MESSAGES} and case.option in MODE_SUBSET):
-                    disposition = case.unsupported or "à exécuter"
+                    disposition = case.unsupported or "to run"
                     print(f"{case.endpoint}\t{case.option}\t{args.target}\t{mode}\t{disposition}")
         return 0
     if args.binary is None or not args.binary.is_file() or not os.access(args.binary, os.X_OK):
-        parser.error("--binary doit désigner un exécutable local")
+        parser.error("--binary must point to a local executable")
     report = {"schema_version": 1, "revision": revision(), "suite": args.suite,
               "sdk_versions_required": VERSIONS, "sdk_versions_verified": False,
               "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -142,13 +142,13 @@ def main(argv=None):
                    if k.startswith("E2E_") and (k.endswith("_MODEL") or k.endswith("_DFLASH_DIR")) and v]
     repo_models = Path(__file__).resolve().parents[2] / "models"
     require(not any(output == p or p in output.parents for p in [*model_roots, repo_models.resolve()]),
-            "rapport interdit dans un répertoire de modèle")
+            "report not allowed inside a model directory")
     try:
         for mode in modes:
             if mode != "ar" and args.target not in {"qwen38", "qwen36_moe"}:
                 report["results"].append({"endpoint": "serve", "option": "mode", "model": args.target,
                     "mode": mode, "status": UNSUPPORTED, "executed": False, "seconds": 0,
-                    "detail": "src/serve/mtp.rs: profil sans tête MTP qualifiée; DFlash dépend du chemin MTP."})
+                    "detail": "src/serve/mtp.rs: profile without a qualified MTP head; DFlash depends on the MTP path."})
                 continue
             try:
                 family, flint, server_args, env, paths = configuration(args.target, mode)
@@ -177,7 +177,7 @@ def main(argv=None):
                             row = execute_case(Case("serve", "mode_verified", lambda: verify_mode(mode, log, args.target)),
                                                args.target, mode, secrets)
                             report["results"].append(row)
-                        require(process.poll() is None, "serve arrêté pendant la matrice")
+                        require(process.poll() is None, "serve stopped during the matrix")
                     finally:
                         clients.close()
             except Exception as exc:
@@ -187,7 +187,7 @@ def main(argv=None):
             write_report(output, report)
     except KeyboardInterrupt:
         report["results"].append({"endpoint": "serve", "option": "interrupted", "model": args.target,
-            "mode": mode, "status": FAIL, "executed": False, "seconds": 0, "detail": "Exécution interrompue; serveur arrêté."})
+            "mode": mode, "status": FAIL, "executed": False, "seconds": 0, "detail": "Run interrupted; server stopped."})
     finally:
         report["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         write_report(output, report)

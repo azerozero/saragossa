@@ -1,4 +1,4 @@
-"""Vérifie les fixtures versionnées sans poids locaux, réseau ni GPU."""
+"""Checks the versioned fixtures with no local weights, network or GPU."""
 
 import hashlib
 import importlib.util
@@ -80,7 +80,7 @@ class VisionFixtures(unittest.TestCase):
         for path in FIXTURES.rglob("*.json"):
             with self.subTest(path=path.relative_to(FIXTURES)):
                 check(json.loads(path.read_bytes()))
-                # Le chemin, même nommé tokenization, ne partage pas la ligne du hash.
+                # The path, even when named tokenization, does not share the hash line.
                 for line in path.read_text().splitlines():
                     if '"path":' in line:
                         self.assertNotIn('"sha256":', line)
@@ -99,7 +99,7 @@ class VisionFixtures(unittest.TestCase):
             np.testing.assert_array_equal(rgb, generated[case["image"]])
             h, w, _ = rgb.shape
             self.assertEqual(case["grid_thw"], [[1, h // 16, w // 16]])
-            # Oracle par coordonnées : aucune reshape/permute partagée avec la capture.
+            # Coordinate-based oracle: no reshape/permute shared with the capture.
             for row in range(len(patches)):
                 block, inside = divmod(row, 4)
                 bh, bw = divmod(block, w // 32)

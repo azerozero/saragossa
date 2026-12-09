@@ -52,7 +52,7 @@ class Clients:
             response = exc
         with response:
             payload = response.read(MAX_RESPONSE + 1)
-            c.require(len(payload) <= MAX_RESPONSE, "réponse trop volumineuse")
+            c.require(len(payload) <= MAX_RESPONSE, "response too large")
             return response.status, dict(response.headers), payload
 
     def excessive(self, endpoint):
@@ -78,12 +78,12 @@ class Clients:
         frames = list(c.sse_frames(payload.splitlines(keepends=True)))
         if endpoint == "/v1/chat/completions":
             c.require(bool(frames) and frames[-1][1] == "[DONE]", "[DONE] absent ou non final")
-            c.require(sum(data == "[DONE]" for _, data in frames) == 1, "[DONE] dupliqué")
+            c.require(sum(data == "[DONE]" for _, data in frames) == 1, "duplicate [DONE]")
             return [json.loads(data) for _, data in frames[:-1]]
         events = []
         for name, data in frames:
             value = json.loads(data)
-            c.require(name == value.get("type"), "event SSE/type JSON incohérent")
+            c.require(name == value.get("type"), "inconsistent SSE event/JSON type")
             events.append(value)
         return events
 
@@ -91,7 +91,7 @@ class Clients:
 def decoded(raw):
     """Exercise official SDK decoding AND validate the uncoerced JSON separately."""
     parsed = raw.parse()
-    c.require(parsed is not None, "SDK: réponse absente")
+    c.require(parsed is not None, "SDK: response missing")
     return raw.http_response.json()
 
 
@@ -102,7 +102,7 @@ def rejected(call, status, anthropic=False, contains=None):
     try:
         call()
     except (openai.APIStatusError, sdk.APIStatusError) as exc:
-        c.require(exc.status_code == status, f"HTTP attendu {status}, reçu {exc.status_code}")
+        c.require(exc.status_code == status, f"expected HTTP {status}, got {exc.status_code}")
         c.error(exc.response.json(), anthropic, contains)
         expected_type = ({400: "invalid_request_error", 401: "authentication_error", 404: "not_found_error"}
                          .get(status, "api_error")) if anthropic else (
@@ -111,6 +111,6 @@ def rejected(call, status, anthropic=False, contains=None):
         if contains == "n":
             import re
             c.require(re.search(r"\bn\b", exc.response.json()["error"]["message"]),
-                      "erreur n=2 sans mention du paramètre n")
+                      "n=2 error without mention of parameter n")
         return
-    raise AssertionError(f"requête acceptée au lieu de HTTP {status}")
+    raise AssertionError(f"request accepted instead of HTTP {status}")

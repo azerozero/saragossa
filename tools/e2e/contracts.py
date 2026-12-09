@@ -10,22 +10,22 @@ def require(condition, message):
 
 
 def field(value, key, kind):
-    require(isinstance(value, dict), "objet JSON requis")
-    require(key in value, f"champ absent: {key}")
+    require(isinstance(value, dict), "JSON object required")
+    require(key in value, f"missing field: {key}")
     item = value[key]
-    require(type(item) is kind, f"type incorrect: {key}, attendu {kind.__name__}")
+    require(type(item) is kind, f"wrong type: {key}, expected {kind.__name__}")
     return item
 
 
 def text(value, key):
     item = field(value, key, str)
-    require(bool(item.strip()), f"champ vide: {key}")
+    require(bool(item.strip()), f"empty field: {key}")
     return item
 
 
 def number(value, key):
     item = field(value, key, int)
-    require(item >= 0, f"compteur négatif: {key}")
+    require(item >= 0, f"negative counter: {key}")
     return item
 
 
@@ -35,7 +35,7 @@ def usage(value, anthropic=False):
     )
     counts = [number(value, name) for name in names]
     if not anthropic:
-        require(counts[0] + counts[1] == counts[2], "usage.total_tokens incohérent")
+        require(counts[0] + counts[1] == counts[2], "inconsistent usage.total_tokens")
     return counts
 
 
@@ -47,21 +47,21 @@ def models(value, expected):
         require(text(model, "object") == "model", "model.object")
         number(model, "created")
         text(model, "owned_by")
-    require(len(ids) == len(set(ids)), "identifiants modèles dupliqués")
-    require(set(ids) == set(expected), "registre des modèles inattendu")
+    require(len(ids) == len(set(ids)), "duplicate model ids")
+    require(set(ids) == set(expected), "unexpected model registry")
 
 
 def tool_calls(calls):
-    require(type(calls) is list and bool(calls), "tool_calls absent ou vide")
+    require(type(calls) is list and bool(calls), "tool_calls missing or empty")
     ids = []
     for call in calls:
         ids.append(text(call, "id"))
         require(text(call, "type") == "function", "tool_call.type")
         function = field(call, "function", dict)
-        require(text(function, "name") == "get_weather", "nom outil inattendu")
+        require(text(function, "name") == "get_weather", "unexpected tool name")
         args = json.loads(text(function, "arguments"))
         require(type(args) is dict and args.get("city") == "Paris", "arguments outil")
-    require(len(ids) == len(set(ids)), "ids outils dupliqués")
+    require(len(ids) == len(set(ids)), "duplicate tool ids")
 
 
 def chat(value, model, budget, tools=False, allow_empty=False):
@@ -85,7 +85,7 @@ def chat(value, model, budget, tools=False, allow_empty=False):
         require(reason == "tool_calls", "finish_reason attendu: tool_calls")
         tool_calls(message.get("tool_calls"))
     else:
-        require(not message.get("tool_calls"), "outil non demandé")
+        require(not message.get("tool_calls"), "tool not requested")
         require(reason != "tool_calls", "finish_reason sans outil")
         if not allow_empty:
             text(message, "content")
@@ -120,9 +120,9 @@ def anthropic(value, model, budget, tools=False, allow_empty=False):
             calls.append(block)
         else:
             raise AssertionError("type de bloc Anthropic inattendu")
-    require(len(ids) == len(set(ids)), "tool_use.id dupliqué")
-    require(bool(calls) == tools, "présence tool_use inattendue")
-    require((reason == "tool_use") == tools, "stop_reason/tool_use incohérent")
+    require(len(ids) == len(set(ids)), "duplicate tool_use.id")
+    require(bool(calls) == tools, "unexpected tool_use presence")
+    require((reason == "tool_use") == tools, "inconsistent stop_reason/tool_use")
     if not tools and not allow_empty:
         require(bool("".join(texts).strip()), "texte Anthropic vide")
     return content
@@ -169,7 +169,7 @@ def sse_frames(lines):
             data.append(line[5:].lstrip(" "))
         elif not line.startswith((":", "id:", "retry:")):
             raise AssertionError("ligne SSE invalide")
-    require(not data, "trame SSE tronquée (séparateur final absent)")
+    require(not data, "truncated SSE frame (final separator missing)")
 
 
 def openai_stream(chunks, model, budget, include_usage=False, tools=False):
@@ -192,9 +192,9 @@ def openai_stream(chunks, model, budget, include_usage=False, tools=False):
             require(counts[0] > 0 and 0 < counts[1] <= budget, "usage stream/budget")
             usages.append(counts)
             continue
-        require(not finished and len(choices) == 1, "choice après fin ou cardinalité invalide")
+        require(not finished and len(choices) == 1, "choice after end or invalid cardinality")
         if include_usage:
-            require("usage" in chunk, "usage:null absent d'un chunk intermédiaire")
+            require("usage" in chunk, "usage:null missing from an intermediate chunk")
         require(chunk.get("usage") is None, "usage avant chunk final")
         choice = choices[0]
         require(number(choice, "index") == 0, "stream choice.index")
@@ -213,7 +213,7 @@ def openai_stream(chunks, model, budget, include_usage=False, tools=False):
             accumulated = calls[index]
             for key in ("id", "type"):
                 if key in call:
-                    require(call[key] == accumulated[key], "identité outil instable")
+                    require(call[key] == accumulated[key], "unstable tool identity")
             function = field(call, "function", dict)
             for key in ("name", "arguments"):
                 if function.get(key) is not None:
@@ -224,7 +224,7 @@ def openai_stream(chunks, model, budget, include_usage=False, tools=False):
             require(reason in ({"tool_calls"} if tools else {"stop", "length"}), "stream finish_reason")
             finished = True
     require(role_seen and finished, "flux sans role ou finish_reason final")
-    require(len(usages) == int(include_usage), "chunk usage manquant/dupliqué")
+    require(len(usages) == int(include_usage), "usage chunk missing or duplicated")
     if tools:
         tool_calls(list(calls.values()))
     else:
@@ -234,10 +234,10 @@ def openai_stream(chunks, model, budget, include_usage=False, tools=False):
 
 def anthropic_stream(events, model, budget, tools=False):
     require(len(events) >= 5, "flux Anthropic incomplet")
-    require(events[0].get("type") == "message_start", "message_start doit être premier")
+    require(events[0].get("type") == "message_start", "message_start must come first")
     initial = field(events[0], "message", dict)
     text(initial, "id")
-    require(initial.get("type") == "message" and initial.get("role") == "assistant", "message_start schéma")
+    require(initial.get("type") == "message" and initial.get("role") == "assistant", "message_start schema")
     require(text(initial, "model") == model, "stream model")
     require(field(initial, "content", list) == [], "content initial non vide")
     require("stop_reason" in initial and "stop_sequence" in initial, "champs stop initiaux absents")
@@ -247,11 +247,11 @@ def anthropic_stream(events, model, budget, tools=False):
     partial = ""
     for event in events[1:]:
         kind = text(event, "type")
-        require(not stopped, "événement après message_stop")
+        require(not stopped, "event after message_stop")
         if kind == "ping":
             continue
         if kind == "content_block_start":
-            require(open_index is None and final is None, "début bloc hors ordre")
+            require(open_index is None and final is None, "block start out of order")
             require(number(event, "index") == len(blocks), "index bloc non contigu")
             block = field(event, "content_block", dict).copy()
             require(block.get("type") in {"text", "tool_use"}, "type bloc initial")
@@ -285,10 +285,10 @@ def anthropic_stream(events, model, budget, tools=False):
             final_usage = field(event, "usage", dict)
             number(final_usage, "output_tokens")
         elif kind == "message_stop":
-            require(final is not None and open_index is None, "message_stop prématuré")
+            require(final is not None and open_index is None, "premature message_stop")
             stopped = True
         else:
-            raise AssertionError("événement Anthropic inattendu")
+            raise AssertionError("unexpected Anthropic event")
     require(stopped, "message_stop absent")
     result = dict(initial, content=blocks, **final)
     result["usage"] = dict(initial["usage"], **final_usage)

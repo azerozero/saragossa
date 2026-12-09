@@ -1,6 +1,6 @@
-"""Référence MossFormer2_SS_16K : code officiel ClearerVoice (copié dans shim_moss), poids
-chargés en weights_only, décodage en une passe + renormalisation RMS (decode.py).
-Usage : moss_ref.py <shim_dir> <ckpt> <device cpu|mps> <mix.wav> <out_prefix> [repeats]"""
+"""MossFormer2_SS_16K reference: official ClearerVoice code (copied into shim_moss), weights
+loaded with weights_only, single-pass decoding + RMS renormalization (decode.py).
+Usage: moss_ref.py <shim_dir> <ckpt> <device cpu|mps> <mix.wav> <out_prefix> [repeats]"""
 import sys, time, types
 import numpy as np, soundfile as sf, torch
 shim, ckpt, dev, wav, prefix = sys.argv[1:6]
@@ -27,4 +27,4 @@ for i, o in enumerate(outs):
     o = o / np.sqrt((o ** 2).mean()) * rms_in
     sf.write(f"{prefix}_s{i}.wav", o, 16000, subtype="FLOAT")
 dur = len(x) / 16000
-print(f"device {dev} audio {dur:.2f}s temps {min(times):.3f}s (médiane {np.median(times):.3f}) RTF {min(times)/dur:.4f}")
+print(f"device {dev} audio {dur:.2f}s time {min(times):.3f}s (median {np.median(times):.3f}) RTF {min(times)/dur:.4f}")

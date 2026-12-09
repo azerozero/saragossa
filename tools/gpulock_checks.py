@@ -1,4 +1,4 @@
-"""Auto-tests de gpulock : processus réels, alimentation factice, aucun GPU."""
+"""gpulock self-tests: real processes, fake power source, no GPU."""
 
 import fcntl
 import importlib.util
@@ -38,35 +38,35 @@ def check_local(root):
     with patch.object(gpu.sensors, "power_state", return_value=power), \
             patch.object(gpu, "boot_id", return_value="kern.bootsessionuuid:test-boot"):
         assert gpu.occupied(lock, dict(pid=str(os.getpid()), child_pid="", pgid="",
-                                       boot="kern.boottime:ancien"))
+                                       boot="kern.boottime:old"))
         for replace in (False, True):
             def fail(path, *a, **kw):
                 if path == lock / "owner":
                     if replace:
                         lock.rename(root / "abandoned")
                         lock.mkdir()
-                        write(lock / "owner", "autrui")
+                        write(lock / "owner", "other")
                         write(lock / "pid", str(os.getpid()))
-                    raise OSError("écriture injectée")
+                    raise OSError("injected write")
                 return write(path, *a, **kw)
             with patch.object(pathlib.Path, "write_text", fail):
                 try:
                     gpu.run(lock, args)
                 except OSError as error:
-                    assert str(error) == "écriture injectée"
+                    assert str(error) == "injected write"
                 else:
-                    raise AssertionError("injection non déclenchée")
+                    raise AssertionError("injection not triggered")
             assert lock.exists() == replace
             if replace:
-                assert (lock / "owner").read_text() == "autrui"
+                assert (lock / "owner").read_text() == "other"
                 (lock / "owner").unlink()
                 (lock / "pid").unlink()
                 lock.rmdir()
             assert gpu.run(lock, args) == 0 and not lock.exists()
-        # Le secteur peut disparaître entre le pré-contrôle et l'acquisition.
+        # Mains power can vanish between the pre-check and the acquisition.
         with patch.object(gpu.sensors, "power_state", side_effect=[power, dict(power, on_ac=False)]):
             assert gpu.run(lock, args) == 3 and not lock.exists()
-        # Disparition entre exists() et stat() dans le finally : garder le code enfant.
+        # Vanishing between exists() and stat() in the finally: keep the child's exit code.
         original_stat = pathlib.Path.stat
         def vanished(path, *a, **kw):
             if path == lock and (lock / "pgid").exists():
@@ -87,17 +87,17 @@ def check_local(root):
     assert "ne retire pas le ticket du tenant toujours vivant" in gpu.__doc__
     assert "priorité stricte sans vieillissement (famine possible)" in gpu.__doc__
     assert "night.sh sonde à 60 s et ne participe pas à l'ordre des tickets" in gpu.__doc__
-    print("gpulock: démarrage indisponible, écritures, inode étranger/disparu, secteur et docstring ok",
+    print("gpulock: boot unavailable, writes, foreign/vanished inode, mains power and docstring ok",
           flush=True)
 
 
 def check_night(root):
-    # Exécuter seulement le bloc de verrouillage, sans campagne ni moteur.
+    # Run only the locking block, with no campaign or engine.
     script = SCRIPT.parents[1] / "bench/competitors/night.sh"
     block = script.read_text().split("\nfi\n", 1)[1].split("\nphase_run()", 1)[0]
     assert "sleep 60" in block and ".queue" not in block
     for value in (None, "", str(root / "custom/lock")):
-        env = dict(os.environ, HOME=str(root / "home"), GPU_LOCK_HELD="autre")
+        env = dict(os.environ, HOME=str(root / "home"), GPU_LOCK_HELD="other")
         env.pop("GPU_LOCK", None)
         if value is not None:
             env["GPU_LOCK"] = value
@@ -118,7 +118,7 @@ def check_night(root):
                                 capture_output=True, timeout=3)
         assert result.returncode == 0, result.stderr
         assert (lock / "owner").read_text() == "tenant"
-    print("gpulock: night.sh défaut, vide, distinct ou hérité/résolu, trap et propriétaire ok", flush=True)
+    print("gpulock: night.sh default, empty, distinct or inherited/resolved, trap and owner ok", flush=True)
 
 
 def eventually(predicate, timeout=10):
@@ -127,7 +127,7 @@ def eventually(predicate, timeout=10):
         if predicate():
             return
         time.sleep(0.02)
-    raise AssertionError(f"condition non satisfaite après {timeout}s")
+    raise AssertionError(f"condition not met after {timeout}s")
 
 
 def dead(pid):
@@ -214,10 +214,10 @@ def check():
             return process
 
         def orphan():
-            # Un vrai lanceur, tué brutalement ; son enfant est encore protégé.
+            # A real launcher, killed abruptly; its child is still protected.
             process, pid = holder()
             process.kill()
-            # L'enfant vivant conserve stdout/stderr : communicate attendrait son EOF.
+            # The live child keeps stdout/stderr: communicate would wait for its EOF.
             assert process.wait(timeout=3) == -signal.SIGKILL
             return pid
 
@@ -229,12 +229,12 @@ def check():
                              extra=dict(GPU_LOCK=value, GPU_LOCK_HELD="incorrect", HOME=str(root / "home")),
                              cwd=root))
                 assert not expected.exists()
-            print("gpulock: GPU_LOCK vide et GPU_LOCK_HELD absolu exporté ok", flush=True)
-            for priorities, expected in (((50, 50), ["premier", "second"]),
-                                         ((80, 10), ["second", "premier"])):
+            print("gpulock: empty GPU_LOCK and absolute GPU_LOCK_HELD exported ok", flush=True)
+            for priorities, expected in (((50, 50), ["first", "second"]),
+                                         ((80, 10), ["second", "first"])):
                 (root / "order").unlink(missing_ok=True)
                 process, pid = holder()
-                first = attendant("premier", priorities[0])
+                first = attendant("first", priorities[0])
                 second = attendant("second", priorities[1])
                 head = first if priorities[0] == priorities[1] else second
                 suspend(head)
@@ -247,13 +247,13 @@ def check():
                 finish(process, 143)
                 eventually(lambda: dead(pid))
                 time.sleep(2.2)
-                assert not (root / "order").exists(), "la tête vivante suspendue doit garder son rang"
+                assert not (root / "order").exists(), "the suspended live head must keep its rank"
                 os.kill(head.pid, signal.SIGCONT)
                 finish(first)
                 finish(second)
                 assert (root / "order").read_text().splitlines() == expected
                 assert not lock.exists() and not list(queue.iterdir())
-            print("gpulock: FIFO, priorité, exclusion et SIGTERM ok", flush=True)
+            print("gpulock: FIFO, priority, exclusion and SIGTERM ok", flush=True)
 
             lock.mkdir()
             (lock / "owner").write_text("bench-competitors\n")
@@ -277,7 +277,7 @@ def check():
             directory.rmdir()
             fifo.unlink()
             link.unlink()
-            print("gpulock: tickets répertoire/FIFO/lien ignorés, verrou inconnu et timeout ok", flush=True)
+            print("gpulock: directory/FIFO/link tickets ignored, unknown lock and timeout ok", flush=True)
 
             with open(str(lock) + ".guard", "a") as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX)
@@ -288,11 +288,11 @@ def check():
             pid = orphan()
             before = len(rows("reclaim"))
             launcher = int((lock / "pid").read_text())
-            # Même un démarrage différent et des PID morts ne battent pas holder.
+            # Even a different boot and dead PIDs do not override holder.
             original = {key: (lock / key).read_text() for key in ("boot", "child_pid", "pgid")}
             for key in ("child_pid", "pgid"):
                 (lock / key).write_text(str(launcher))
-            (lock / "boot").write_text("kern.bootsessionuuid:ancien")
+            (lock / "boot").write_text("kern.bootsessionuuid:old")
             finish(spawn("run", "--timeout", "0.3", "--", "/usr/bin/true"), 124)
             finish(spawn("release"), 1)
             finish(spawn("release", inject=f"with patch('os.getpid', return_value={launcher}):\n"
@@ -302,7 +302,7 @@ def check():
                 (lock / key).write_text(value)
             os.killpg(pid, signal.SIGTERM)
             eventually(lambda: dead(pid))
-            # L'enfant est mort mais un autre groupe vivant interdit encore la reprise.
+            # The child is dead but another live group still forbids reclaiming.
             survivor = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
             processes.append(survivor)
             groups.add(survivor.pid)
@@ -313,7 +313,7 @@ def check():
             finish(spawn("run", "--", "/usr/bin/true"))
             assert len(rows("reclaim")) == before + 1
             assert list(root.glob("gpu.lock.stale-*")) and not lock.exists()
-            print("gpulock: holder hérité, release avec PID réutilisé, groupe survivant et reprise ok", flush=True)
+            print("gpulock: inherited holder, release with reused PID, surviving group and reclaim ok", flush=True)
 
             survivor = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
             processes.append(survivor)
@@ -321,30 +321,30 @@ def check():
             lock.mkdir()
             for key in ("pid", "child_pid", "pgid"):
                 (lock / key).write_text(str(survivor.pid))
-            (lock / "boot").write_text("kern.bootsessionuuid:ancien")
+            (lock / "boot").write_text("kern.bootsessionuuid:old")
             (lock / "holder").touch()
             finish(spawn("run", "--timeout", "0.3", "--", "/usr/bin/true"))
             assert not lock.exists()
             survivor.terminate()
             survivor.wait(timeout=3)
-            print("gpulock: redémarrage simulé et PID réutilisés, reprise ok", flush=True)
+            print("gpulock: simulated reboot and reused PIDs, reclaim ok", flush=True)
 
             pid = orphan()
-            # Deux lanceurs prêts en même temps devant le même verrou orphelin.
+            # Two launchers ready at the same time in front of the same orphan lock.
             (root / "order").unlink(missing_ok=True)
             before = len(rows("reclaim"))
-            first = attendant("premier", 50)
+            first = attendant("first", 50)
             second = attendant("second", 50)
             os.killpg(pid, signal.SIGTERM)
             eventually(lambda: dead(pid))
             finish(first)
             finish(second)
             assert len(rows("reclaim")) == before + 1
-            assert sorted((root / "order").read_text().splitlines()) == ["premier", "second"]
+            assert sorted((root / "order").read_text().splitlines()) == ["first", "second"]
             assert not (root / "exclusive").exists()
-            print("gpulock: deux réclamants, une seule reprise ok", flush=True)
+            print("gpulock: two claimants, a single reclaim ok", flush=True)
 
-            # Un processus meurt en laissant un ticket dont le PID désigne un vivant.
+            # A process dies leaving a ticket whose PID designates a live one.
             stale_ticket = queue / f"00-0-{os.getpid()}"
             maker = subprocess.Popen([*PYTHON, "-c", "import fcntl,pathlib,sys; "
                                       "f=pathlib.Path(sys.argv[1]).open('x'); "
@@ -356,7 +356,7 @@ def check():
             assert not stale_ticket.exists() and foreign.exists()
             foreign.unlink()
 
-            # Même groupe pour le petit-enfant ; son père attend son arrêt propre.
+            # Same group for the grandchild; its parent waits for its clean stop.
             ready, ended = root / "group-ready", root / "group-ended"
             for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 ready.unlink(missing_ok=True)
@@ -377,7 +377,7 @@ def check():
                 process.send_signal(signum)
                 finish(process)
                 assert ended.exists() and not lock.exists()
-            print("gpulock: ticket mort avec PID réutilisé, .DS_Store, SIGTERM/SIGINT/SIGHUP au groupe ok", flush=True)
+            print("gpulock: dead ticket with reused PID, .DS_Store, SIGTERM/SIGINT/SIGHUP to the group ok", flush=True)
 
             ready.unlink()
             ended.unlink()
@@ -394,10 +394,10 @@ def check():
             process.terminate()
             finish(process, 137)
             assert dead(pid) and not lock.exists()
-            print("gpulock: enfant résistant, deuxième signal converti en SIGKILL ok", flush=True)
+            print("gpulock: resisting child, second signal converted to SIGKILL ok", flush=True)
 
-            # Le père sort normalement ; seul son descendant reste dans le groupe.
-            for mode in ("naturel", "term", "kill"):
+            # The parent exits normally; only its descendant stays in the group.
+            for mode in ("natural", "term", "kill"):
                 ready.unlink(missing_ok=True)
                 ended.unlink(missing_ok=True)
                 before = len(rows("killed_survivors"))
@@ -409,7 +409,7 @@ def check():
                           "signal.signal(signal.SIGTERM,stop)\n"
                           f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n"
                           "os.write(w,b'1'); os.close(w)\n"
-                          f"time.sleep({0.2 if mode == 'naturel' else 60})\n")
+                          f"time.sleep({0.2 if mode == 'natural' else 60})\n")
                 process = spawn("run", "--", *PYTHON, "-c", parent,
                                 extra={"_GPU_LOCK_SURVIVOR_GRACE": "0.5",
                                        "_GPU_LOCK_SURVIVOR_TERM_GRACE": "0.5"})
@@ -422,24 +422,24 @@ def check():
                 finish(process, 37)
                 elapsed = time.monotonic() - started
                 events = rows("killed_survivors")[before:]
-                expected = [] if mode == "naturel" else [signal.SIGTERM]
+                expected = [] if mode == "natural" else [signal.SIGTERM]
                 if mode == "kill":
                     expected.append(signal.SIGKILL)
                 assert [r["signal"] for r in events] == expected
                 assert all(r["exit_code"] == 37 for r in events)
-                assert elapsed < 3 and (mode == "naturel" or elapsed >= .4 * len(expected))
-                assert ended.exists() == (mode != "naturel")
+                assert elapsed < 3 and (mode == "natural" or elapsed >= .4 * len(expected))
+                assert ended.exists() == (mode != "natural")
                 assert dead(int(ready.read_text())) and dead(-pid) and not lock.exists()
-            print("gpulock: descendants après sortie 37, grâce, SIGTERM/SIGKILL et journal ok", flush=True)
+            print("gpulock: descendants after exit 37, grace, SIGTERM/SIGKILL and journal ok", flush=True)
 
-            # La libération explicite d'un mort, et la confirmation sur un vrai PTY.
+            # Explicit release of a dead holder, and confirmation on a real PTY.
             pid = orphan()
             os.killpg(pid, signal.SIGTERM)
             eventually(lambda: dead(pid))
             finish(spawn("release"))
             assert not lock.exists() and rows("release")[-1]["force"] is False
             lock.mkdir()
-            (lock / "owner").write_text("ancien\n")
+            (lock / "owner").write_text("old\n")
             finish(spawn("release", "--force", stdin=subprocess.DEVNULL), 2)
             assert lock.exists()
             for answer, expected in ((b"NON\n", 1), (b"OUI\n", 0)):
@@ -453,12 +453,12 @@ def check():
                     os.close(master)
                     os.close(slave)
             assert rows("release")[-1]["force"] is True
-            print("gpulock: release prudent et confirmation terminal journalisée ok", flush=True)
+            print("gpulock: careful release and journaled terminal confirmation ok", flush=True)
 
             marker = root / "executed"
             command = [*PYTHON, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).touch()"]
             for extra in ({"POWER_TEST": "battery"}, {"LOW_TEST": "1"}):
-                # Une file bloquée ne doit pas retarder le refus d'alimentation.
+                # A blocked queue must not delay the power refusal.
                 lock.mkdir()
                 with open(str(lock) + ".guard", "a") as handle:
                     fcntl.flock(handle, fcntl.LOCK_EX)
@@ -476,14 +476,14 @@ def check():
             finish(spawn("run", "--", *PYTHON, "-c", "raise SystemExit(37)"), 37)
             assert rows("release")[-1]["exit_code"] == 37
             process = spawn("run", "--", *PYTHON, "-c",
-                            "import sys; print(sys.stdin.read().strip()); print('erreur',file=sys.stderr)",
+                            "import sys; print(sys.stdin.read().strip()); print('error',file=sys.stderr)",
                             stdin=subprocess.PIPE)
-            out, err = process.communicate(b"entree\n", timeout=5)
-            assert process.returncode == 0 and out == b"entree\n" and err == b"erreur\n"
+            out, err = process.communicate(b"input\n", timeout=5)
+            assert process.returncode == 0 and out == b"input\n" and err == b"error\n"
             assert not lock.exists()
             out, _ = finish(spawn("status"))
             assert json.loads(out)["state"] == "libre"
-            print("gpulock: batterie, mode éco, erreur pmset et code de sortie ok", flush=True)
+            print("gpulock: battery, low-power mode, pmset error and exit code ok", flush=True)
         finally:
             if (lock / "pgid").exists():
                 groups.add(int((lock / "pgid").read_text()))

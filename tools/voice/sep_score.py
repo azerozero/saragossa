@@ -1,5 +1,5 @@
-"""SI-SDR de séparation avec meilleure permutation, et SI-SDRi contre le mélange.
-Usage : sep_score.py a.wav b.wav mix.wav est0.wav est1.wav"""
+"""Separation SI-SDR with best permutation, and SI-SDRi against the mixture.
+Usage: sep_score.py a.wav b.wav mix.wav est0.wav est1.wav"""
 import sys, numpy as np, soundfile as sf
 def sisdr(s, e):
     n = min(len(s), len(e)); s, e = s[:n] - s[:n].mean(), e[:n] - e[:n].mean()
@@ -11,4 +11,4 @@ p0 = (sisdr(a, e0) + sisdr(b, e1)) / 2; p1 = (sisdr(a, e1) + sisdr(b, e0)) / 2
 perm = 0 if p0 >= p1 else 1
 sa, sb = (sisdr(a, e0), sisdr(b, e1)) if perm == 0 else (sisdr(a, e1), sisdr(b, e0))
 base = (sisdr(a, mix) + sisdr(b, mix)) / 2
-print(f"perm {perm} SI-SDR a {sa:.2f} b {sb:.2f} moyenne {(sa+sb)/2:.2f} mélange {base:.2f} SI-SDRi {(sa+sb)/2-base:.2f}")
+print(f"perm {perm} SI-SDR a {sa:.2f} b {sb:.2f} mean {(sa+sb)/2:.2f} mixture {base:.2f} SI-SDRi {(sa+sb)/2-base:.2f}")

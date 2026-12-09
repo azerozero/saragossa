@@ -1,7 +1,7 @@
-"""Compare trois processus indépendants à 32k/128k, sous tools/gpulock.py.
+"""Compare three independent processes at 32k/128k, under tools/gpulock.py.
 
-Ne télécharge aucun poids et ne prend pas le verrou lui-même. Compilez d'abord
-l'exemple prefix_ssd ; les JSON/logs restent dans un nouveau répertoire privé.
+Downloads no weights and does not take the lock itself. Build the prefix_ssd
+example first; the JSON/logs stay in a new private directory.
 """
 import argparse
 import json
@@ -21,8 +21,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    # Les mêmes réglages dans les trois processus ; aucune interaction avec le
-    # répertoire diagnostic et aucun drafter implicite dans l'oracle MTP.
+    # The same settings in all three processes; no interaction with the
+    # diagnostic directory and no implicit drafter in the MTP oracle.
     environment = os.environ.copy()
     for name in ("SARAGOSSA_RUST_STATE_SNAPSHOT", "RETI_RUST_STATE_SNAPSHOT",
                  "SARAGOSSA_RUST_DFLASH_DRAFT_DIR", "RETI_RUST_DFLASH_DRAFT_DIR"):
@@ -39,20 +39,20 @@ def main():
                                         str(length), phase, args.mode, str(output.resolve())],
                                        stdout=log, stderr=log, env=environment, check=True)
                 except subprocess.CalledProcessError:
-                    print(f"Échec à {length} tokens ({phase}) ; journal : {log_path}",
+                    print(f"Failure at {length} tokens ({phase}); log: {log_path}",
                           file=sys.stderr, flush=True)
-                    # Relire après fermeture pour inclure tout le stderr, sans
-                    # garder un journal potentiellement volumineux en mémoire.
+                    # Re-read after closing to include all of stderr, without
+                    # keeping a potentially large log in memory.
                     with log_path.open(encoding="utf-8", errors="replace") as log:
                         for line in log:
                             print(line, end="", file=sys.stderr)
                     raise
                 reports.append(json.loads(output.read_text()))
             if not reports[0]["generated_tokens"] == reports[1]["generated_tokens"] == reports[2]["generated_tokens"]:
-                raise RuntimeError(f"divergence greedy à {length} tokens ; voir les JSON")
+                raise RuntimeError(f"greedy divergence at {length} tokens; see the JSON files")
             baseline, cold, warm = (report["prefill_or_reload_ms"] for report in reports)
             print(f"tokens={length} prefill_ms={baseline:.3f} staging_ms={cold:.3f} "
-                  f"reload_ms={warm:.3f} ratio={baseline / warm:.3f} ids_identiques=true", flush=True)
+                  f"reload_ms={warm:.3f} ratio={baseline / warm:.3f} ids_identical=true", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,25 +1,25 @@
-"""Campagne de bench autonome : une commande, une nuit, des données brutes.
+"""Standalone bench campaign: one command, one night, raw data.
 
-  python3 -I -B bench/competitors/campaign.py run RUN_DIR [options]   # campagne (reprise)
-  python3 -I -B bench/competitors/campaign.py run RUN_DIR --dry-run   # tout vérifier sans mesurer
-  python3 -I -B campaign.py                                            # auto-test stdlib
+  python3 -I -B bench/competitors/campaign.py run RUN_DIR [options]   # campaign (resumable)
+  python3 -I -B bench/competitors/campaign.py run RUN_DIR --dry-run   # check everything without measuring
+  python3 -I -B campaign.py                                            # stdlib self-test
 
-`run` fige d'abord le plan dans RUN_DIR/freeze.json (commits, versions et
-sources des moteurs, binaires, SHA-256 des poids, matériel, macOS, prompts),
-puis exécute la file d'entrées dans un ordre entrelacé : par modèle, les
-configurations passent en round-robin, ordre inversé à chaque répétition
-(ABBA). Une entrée = un chargement de serveur, une chauffe non comptée, puis
-une requête mesurée par longueur de prompt, dans un ordre tourné par répétition.
+`run` first freezes the plan in RUN_DIR/freeze.json (engine commits, versions
+and sources, binaries, weight SHA-256, hardware, macOS, prompts), then runs
+the queue of entries in an interleaved order: per model, the configurations
+go round-robin, with the order reversed at each repetition (ABBA). One entry
+= one server load, one uncounted warm-up, then one measured request per
+prompt length, in an order rotated per repetition.
 
-Chaque entrée s'exécute sous `tools/gpulock.py` (verrou GPU), dans un
-sous-processus de ce script. Avant chaque requête mesurée : loadavg < 2 et
-aucun autre processus > 50 % CPU, sinon attente sans limite ; thermique et
-pression mémoire sont notées. Watchdog : délai de chargement, délai absolu
-par requête, SIGALRM de secours ; seuls les processus lancés ici sont arrêtés.
+Each entry runs under `tools/gpulock.py` (GPU lock), in a subprocess of this
+script. Before each measured request: loadavg < 2 and no other process above
+50 % CPU, otherwise wait without limit; thermal state and memory pressure
+are recorded. Watchdog: load timeout, absolute per-request timeout, fallback
+SIGALRM; only processes launched here are stopped.
 
-Reprise : `journal.jsonl` est append-only ; une entrée avec `entry_done` est
-sautée, une entrée interrompue est rejouée (nouvel `attempt`). À la fin :
-`summary.json` (comptes OK/échecs, aucune conclusion) et le fichier `DONE`.
+Resume: `journal.jsonl` is append-only; an entry with `entry_done` is
+skipped, an interrupted entry is replayed (new `attempt`). At the end:
+`summary.json` (OK/failure counts, no conclusion) and the `DONE` file.
 """
 
 import argparse
@@ -44,29 +44,29 @@ import sensors  # noqa: E402
 from run_matrix import port_free, wait_port_free  # noqa: E402
 
 PORT = 18090
-CTX = 20480                      # 16384 + sortie + marge
+CTX = 20480                      # 16384 + output + margin
 MAX_TOKENS = 256
 WARMUP_TOKENS = 32
 LENGTHS = (512, 4096, 16384)
-LOAD_TIMEOUT_S = 2400            # ISQ mistral.rs et BF16 compris
+LOAD_TIMEOUT_S = 2400            # includes mistral.rs ISQ and BF16
 REQUEST_DEADLINE_S = 1800
 LOAD_MAX, CPU_MAX = 2.0, 50.0
-# Statuts d'entrée rejoués à la reprise : interruption, port encore tenu.
+# Entry statuses replayed on resume: interruption, port still held.
 RETRY = {"interrupted", "port_busy"}
 COOLDOWN_MIN_S, COOLDOWN_MAX_S, COOLDOWN_GPU_C = 45, 300, 50
-NONCE_LINE = "Request id: {nonce}\n\n"   # 16 chiffres = 16 tokens (prompts.py)
+NONCE_LINE = "Request id: {nonce}\n\n"   # 16 digits = 16 tokens (prompts.py)
 INSTRUCTION = ("\n\nAbove is Rust source code. Write a detailed technical review of it: "
                "explain the purpose of each main type and function, how they interact, and "
                "the invariants they rely on. Write at least 600 words.")
 
 
-# --- Inventaire : modèles, moteurs, configurations ---------------------------
+# --- Inventory: models, engines, configurations ------------------------------
 
 def inventory(ext, models, ai):
-    """Poids par modèle et par moteur ; None = format absent localement."""
+    """Weights per model and per engine; None = format not available locally."""
     gguf = ai / "Qwen3.8-27B-GGUF-bench"
     ggml = ai / "Qwen3.8-27B-GGUF-ggml"
-    vlm = ext / "mlx-vlm/drafters"        # convertis par mlx-vlm 0.8.0 (SOURCES)
+    vlm = ext / "mlx-vlm/drafters"        # converted by mlx-vlm 0.8.0 (SOURCES)
     return {
         "27b-4bit": {
             "mlx": models / "Qwen3.8-27B-4bit", "bf16": ai / "Qwen3.8-27B-BF16",
@@ -96,18 +96,18 @@ def inventory(ext, models, ai):
 
 
 def engines(ext, sar_bin):
-    """Binaires et sources ; les versions sont relevées au gel."""
+    """Binaries and sources; versions are recorded at freeze time."""
     return {
         "saragossa": {"bin": sar_bin, "source": "origin/main, cargo build --release"},
         "llama": {"bin": ext / "llama.cpp/v1.0.0/llama-b12359/llama-server",
                   "source": "github.com/ggml-org/llama.cpp release b12359 (= v1.0.0, b1b770d), "
                             "llama-b12359-bin-macos-arm64.tar.gz, sha256 82b00abc…"},
         "mlx": {"bin": ext / "mlx-lm/venv/bin/python",
-                "source": "PyPI mlx-lm 0.32.2 (mlx 0.32.4), venv dédié"},
+                "source": "PyPI mlx-lm 0.32.2 (mlx 0.32.4), dedicated venv"},
         "mlx-vlm": {"bin": ext / "mlx-vlm/venv/bin/python",
-                    "source": "PyPI mlx-vlm 0.8.0 (mlx 0.32.4, transformers 5.23.0), venv dédié "
-                              "(uv) ; MTP natif et DFlash2 du serveur mlx_vlm (mlx-lm 0.32.2 jette "
-                              "mtp.* et n'a pas DFlash ; PR mlx-lm #990 encore ouverte)"},
+                    "source": "PyPI mlx-vlm 0.8.0 (mlx 0.32.4, transformers 5.23.0), dedicated venv "
+                              "(uv); native MTP and DFlash2 of the mlx_vlm server (mlx-lm 0.32.2 drops "
+                              "mtp.* and has no DFlash; mlx-lm PR #990 still open)"},
         "llmd": {"bin": ext / "llmd/llmd",
                  "source": "zml/homebrew-zml llmd 20261114.0, mirror.zml.ai tar.zst, sha256 9fd6d1c6…"},
         "ollama": {"bin": ext / "ollama/v0.40.16/ollama",
@@ -118,42 +118,42 @@ def engines(ext, sar_bin):
     }
 
 
-# Réglages et leur source (« meilleure config documentée » de chaque moteur).
+# Settings and their source (each engine's "best documented config").
 SOURCES = {
-    "saragossa": "défauts de serve ; caches de préfixe coupés ; MTP profondeur 2 gelée en night1 "
-                 "(matrix.frozen.json) ; DFlash arbre par défaut (PR #97-#104) ; tête MTP du 35B "
-                 "par SARAGOSSA_RUST_MTP_SIDECAR (docs/perf/mtp-pairwise.md)",
+    "saragossa": "serve defaults; prefix caches off; MTP depth 2 frozen in night1 "
+                 "(matrix.frozen.json); DFlash tree by default (PR #97-#104); 35B MTP head "
+                 "via SARAGOSSA_RUST_MTP_SIDECAR (docs/perf/mtp-pairwise.md)",
     "llama": "night1 matrix.frozen.json : -fa on, -ngl all, KV f16, -b 2048 -ub 512, MTP "
-             "--spec-draft-n-max 1, DFlash --spec-draft-n-max 3, cache de prompt coupé",
-    "mlx": "night1 matrix.frozen.json : --prefill-step-size 2048, cache de prompt 0, un flux",
-    "mlx-vlm": "README mlx-vlm 0.8.0 « Speculative Decoding » : drafter DFlash2 converti en "
-               "4 bits (`mlx_vlm.convert --quantize --q-bits 4 --q-group-size 64`) pour les cibles "
-               "4 bits, BF16 d'origine pour la cible BF16, vérification adaptative 3 à 5 lignes ; "
-               "MTP : tête native extraite par `mlx_vlm.split_mtp --q-bits 4 --q-group-size 64` "
-               "(27B depuis le BF16 local, 35B depuis Qwen/Qwen3.6-35B-A3B@345d467b, shards "
-               "25-26, sha LFS vérifiés), tête BF16 groupée pour la cible BF16 ; bloc MTP 3 "
-               "(profondeur 1 + 2, défaut du splitter) ; --prefill-step-size 2048, "
-               "--max-num-seqs 1, APC coupé ; greedy",
+             "--spec-draft-n-max 1, DFlash --spec-draft-n-max 3, prompt cache off",
+    "mlx": "night1 matrix.frozen.json : --prefill-step-size 2048, prompt cache 0, one stream",
+    "mlx-vlm": "mlx-vlm 0.8.0 README \"Speculative Decoding\": DFlash2 drafter converted to "
+               "4 bits (`mlx_vlm.convert --quantize --q-bits 4 --q-group-size 64`) for the "
+               "4-bit targets, original BF16 for the BF16 target, adaptive verification 3 to 5 rows; "
+               "MTP: native head extracted with `mlx_vlm.split_mtp --q-bits 4 --q-group-size 64` "
+               "(27B from the local BF16, 35B from Qwen/Qwen3.6-35B-A3B@345d467b, shards "
+               "25-26, LFS sha verified), grouped BF16 head for the BF16 target; MTP block 3 "
+               "(depth 1 + 2, splitter default); --prefill-step-size 2048, "
+               "--max-num-seqs 1, APC off; greedy",
     "llmd": "night1 matrix.frozen.json : --token-batch-size=2048 --prefill-chunk-size=2048 "
-            "--top-k=1 (--topk retiré en 20261114), fractions 0,5/0,5 (4 bits) ; BF16 : 0,85/0,3 pour loger 54 Go ; "
-            "drafter natif retenté (en échec avec 20261029)",
+            "--top-k=1 (--topk removed in 20261114), fractions 0.5/0.5 (4 bits); BF16: 0.85/0.3 to fit 54 GB; "
+            "native drafter retried (failed with 20261029)",
     "ollama": "envconfig v0.40.16 : OLLAMA_FLASH_ATTENTION=1, KV f16, NUM_PARALLEL=1, "
-              "KEEP_ALIVE=-1, num_gpu 999 ; GGUF locaux par Modelfile (pas de spéculatif GGUF)",
-    "mistralrs": "docs v0.9.5 guides/perf/speculative-decoding : `--quant 4` depuis le BF16 "
-                 "(ISQ), `--mtp` (tête intégrée), `--mtp-model` DFlash 2, paged attention auto "
-                 "sur Metal ; --max-seqs 1, --prefix-cache-n 0",
+              "KEEP_ALIVE=-1, num_gpu 999 ; local GGUFs via Modelfile (no GGUF speculative decoding)",
+    "mistralrs": "docs v0.9.5 guides/perf/speculative-decoding: `--quant 4` from the BF16 "
+                 "(ISQ), `--mtp` (built-in head), `--mtp-model` DFlash 2, paged attention auto "
+                 "on Metal; --max-seqs 1, --prefix-cache-n 0",
 }
 
 SAR_ENV = {"SARAGOSSA_SERVE_PREFIX_CACHE": "0", "SARAGOSSA_RUST_PREFIX_CACHE": "0",
            "SARAGOSSA_API_KEY": "bench"}
 
 
-# Profondeurs MTP 3 et 4 (vérifieur général) : seulement via --configs.
+# MTP depths 3 and 4 (general verifier): only via --configs.
 OPT_IN_CONFIGS = {"sar-mtp3", "sar-mtp4"}
 
 
 def configs(model, w, eng, port=PORT):
-    """Configurations d'un modèle : id -> spec, ou {"unsupported": raison}."""
+    """Configurations of a model: id -> spec, or {"unsupported": reason}."""
     out = {}
     p = str(port)
 
@@ -172,7 +172,7 @@ def configs(model, w, eng, port=PORT):
                 + ([w["mtp_sidecar"]] if mode != "ar" and w["mtp_sidecar"] else [])}
     for mode in ("ar", "mtp", "dflash"):
         out[f"sar-{mode}"] = sar(mode)
-    for depth in (3, 4):     # vérifieur général (hors D2 fusionné)
+    for depth in (3, 4):     # general verifier (outside the fused D2)
         out[f"sar-mtp{depth}"] = sar("mtp", depth)
 
     if w["gguf"]:
@@ -208,7 +208,7 @@ def configs(model, w, eng, port=PORT):
                                     "OLLAMA_LOAD_TIMEOUT": "30m"}}
     else:
         for c in ("llama-ar", "llama-mtp", "llama-dflash", "ollama-ar"):
-            out[c] = {"unsupported": "pas de GGUF local pour ce modèle (rien téléchargé)"}
+            out[c] = {"unsupported": "no local GGUF for this model (nothing downloaded)"}
 
     llmd_ckpt = w["nvfp4"] or w["bf16"]
     if llmd_ckpt:
@@ -224,7 +224,7 @@ def configs(model, w, eng, port=PORT):
                                    "argv": argv, "files": [llmd_ckpt]}
     else:
         out["llmd-ar"] = out["llmd-native"] = {
-            "unsupported": "pas de checkpoint NVFP4 ou BF16 local lisible par llmd"}
+            "unsupported": "no local NVFP4 or BF16 checkpoint readable by llmd"}
 
     for mode, kind in (("mtp", "mtp"), ("dflash", "dflash")):
         draft = w[f"vlm_{mode}"]
@@ -255,14 +255,14 @@ def configs(model, w, eng, port=PORT):
                                         "argv": base + ["-m", str(w["bf16"])] + quant + extra,
                                         "files": [w["bf16"]] + files}
     else:
-        out["mistralrs-ar"] = {"unsupported": "mistral.rs 0.9.5 refuse le MLX 4 bits MoE "
-                                              "(shape mismatch mlp.gate, essai du 19 nov.) ; pas de BF16 local"}
+        out["mistralrs-ar"] = {"unsupported": "mistral.rs 0.9.5 rejects the 4-bit MoE MLX "
+                                              "(shape mismatch mlp.gate, tried on 19 Nov.); no local BF16"}
         out["mistralrs-mtp"] = out["mistralrs-dflash"] = {
-            "unsupported": "pas de BF16 local ; MTP/DFlash mistral.rs documentés pour Qwen3.5/3.8 dense"}
-    out["mlc-ar"] = {"unsupported": "MLC-LLM : pas de release GitHub ni de brew officiel "
-                                    "(roues nightly mlc.ai seulement)"
-                                    + (" ; qwen3_5_moe absent de mlc_llm/model" if "a3b" in model
-                                       else " ; qwen3_5 présent, poids à recompiler (TVM)")}
+            "unsupported": "no local BF16; mistral.rs MTP/DFlash documented for dense Qwen3.5/3.8"}
+    out["mlc-ar"] = {"unsupported": "MLC-LLM: no GitHub release nor official brew "
+                                    "(mlc.ai nightly wheels only)"
+                                    + ("; qwen3_5_moe missing from mlc_llm/model" if "a3b" in model
+                                       else "; qwen3_5 present, weights to recompile (TVM)")}
     return out
 
 
@@ -272,7 +272,7 @@ DIALECT = {
     "llama": {"health": ["/health"], "extra": {"cache_prompt": False,
                                                "chat_template_kwargs": {"enable_thinking": False}}},
     "mlx": {"health": ["/v1/models"], "extra": {"chat_template_kwargs": {"enable_thinking": False}}},
-    # /health répond 200 pendant le préchargement : prêt seulement avec model_ready.
+    # /health returns 200 while preloading: ready only with model_ready.
     "mlx-vlm": {"health": ["/health"], "ready": lambda body: bool((body or {}).get("model_ready")),
                 "extra": {"chat_template_kwargs": {"enable_thinking": False}}},
     "llmd": {"health": ["/v1/models", "/health"],
@@ -287,13 +287,13 @@ DIALECT = {
 # --- Plan -------------------------------------------------------------------
 
 def build_plan(model_order, cfgs, reps, lengths, interleave=False):
-    """Entrées entrelacées : par modèle, round-robin des configurations, ordre
-    inversé à chaque répétition (A B C | C B A | A B C…), longueurs tournées.
+    """Interleaved entries: per model, round-robin over the configurations, order
+    reversed at each repetition (A B C | C B A | A B C...), lengths rotated.
 
-    Les concurrents passent d'abord ; saragossa ferme la campagne, compilé
-    depuis origin/main au début de son tour (décision du 19 nov.). Avec
-    `interleave` (binaire saragossa déjà compilé), saragossa entre dans le même
-    round-robin que les concurrents : l'ordre est contrebalancé entre moteurs."""
+    Competitors go first; saragossa closes the campaign, built from
+    origin/main at the start of its turn (decision of 19 Nov.). With
+    `interleave` (saragossa binary already built), saragossa joins the same
+    round-robin as the competitors: the order is counterbalanced across engines."""
     entries = []
     passes = [(m, None) for m in model_order] if interleave else \
         [(m, False) for m in model_order] + [(m, True) for m in model_order]
@@ -315,32 +315,32 @@ def nonce(*parts):
     return f"{int(digest, 16) % 10**16:016d}"
 
 
-# --- Prompts (venv : tokenizer du modèle) -----------------------------------
+# --- Prompts (venv: model tokenizer) ----------------------------------------
 
 def build_prompts(model_dir, source_dir, out_path, lengths):
-    """Prompt de longueur exacte (template, nonce compris) ; lancé avec le venv mlx-lm."""
+    """Prompt of exact length (template and nonce included); run with the mlx-lm venv."""
     from transformers import AutoTokenizer  # noqa: PLC0415 (venv seulement)
 
     tok = AutoTokenizer.from_pretrained(str(model_dir))
     files = sorted(pathlib.Path(source_dir).rglob("*.rs"))
     doc = "".join(f"// {f.relative_to(source_dir)}\n{f.read_text(errors='replace')}\n"
                   for f in files)
-    # Les sources citent des tokens spéciaux (<|im_end|>, <|image_pad|>…) : tokenisés
-    # comme tels, ils coupent le message ou passent pour de la vision (19 nov.).
+    # The sources quote special tokens (<|im_end|>, <|image_pad|>...): tokenized
+    # as such, they cut the message or pass for vision input (19 Nov.).
     doc = SPECIAL.sub("", doc)
 
     def count(chars):
         content = NONCE_LINE.format(nonce="0" * 16) + doc[:chars] + INSTRUCTION
         ids = tok.apply_chat_template([{"role": "user", "content": content}], tokenize=True,
                                       add_generation_prompt=True, enable_thinking=False)
-        if hasattr(ids, "keys"):          # BatchEncoding selon la version de transformers
+        if hasattr(ids, "keys"):          # BatchEncoding depending on the transformers version
             ids = ids["input_ids"]
         return len(ids), content
 
     prompts = {}
     for target in lengths:
         lo, hi = 0, min(len(doc), target * 8)
-        while lo < hi:                       # plus grand préfixe <= cible
+        while lo < hi:                       # largest prefix <= target
             mid = (lo + hi + 1) // 2
             if count(mid)[0] <= target:
                 lo = mid
@@ -360,14 +360,14 @@ def content_with_nonce(prompt, value):
     return NONCE_LINE.format(nonce=value) + prompt["content"][len(placeholder):]
 
 
-# --- Environnement et gel ---------------------------------------------------
+# --- Environment and freeze -------------------------------------------------
 
 def sh(*argv, timeout=30):
     try:
         out = subprocess.run(list(map(str, argv)), capture_output=True, text=True, timeout=timeout)
         return (out.stdout + out.stderr).strip()
     except (OSError, subprocess.SubprocessError) as error:
-        return f"erreur: {error}"
+        return f"error: {error}"
 
 
 def sha256_file(path):
@@ -387,7 +387,7 @@ def weight_files(path):
 
 
 def hash_weights(paths, cache_path):
-    """SHA-256 de chaque fichier, en parallèle (hashlib libère le GIL), cache (taille, mtime)."""
+    """SHA-256 of each file, in parallel (hashlib releases the GIL), cached by (size, mtime)."""
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     files = sorted({f for p in paths for f in weight_files(p)})
     todo = [f for f in files if cache.get(str(f), {}).get("key") != [f.stat().st_size,
@@ -419,7 +419,7 @@ def engine_version(name, spec):
                                                           if binary.exists() else "absent"),
                       flags=re.S)
     if name == "saragossa":
-        return "commit noté à la compilation (tour de saragossa)"
+        return "commit recorded at build time (saragossa turn)"
     if not binary.exists():
         return "absent"
     lines = sh(binary, "--version").splitlines()
@@ -434,7 +434,7 @@ def machine():
             "power": sensors.power_state()}
 
 
-# --- Portes de mesure -------------------------------------------------------
+# --- Measurement gates ------------------------------------------------------
 
 def descendants(pid):
     found, frontier = [], [pid]
@@ -447,7 +447,7 @@ def descendants(pid):
 
 
 def identity(pid):
-    """Heure de démarrage et commande du PID ; vide si le processus n'existe plus."""
+    """Start time and command of the PID; empty if the process no longer exists."""
     return sh("ps", "-o", "lstart=,command=", "-p", pid)
 
 
@@ -469,7 +469,7 @@ def memory_pressure():
 
 
 def gate(own, log):
-    """Attend loadavg < 2 et aucun processus étranger > 50 % CPU, sans limite."""
+    """Waits for loadavg < 2 and no foreign process above 50 % CPU, without limit."""
     start, last = time.monotonic(), 0
     while True:
         load = os.getloadavg()
@@ -478,13 +478,13 @@ def gate(own, log):
             return {"gate_wait_s": round(time.monotonic() - start, 1), "loadavg": load,
                     "thermal": sensors.thermal(), "memory_pressure": memory_pressure()}
         if time.monotonic() - last > 600:
-            log(f"attente machine calme : loadavg {load[0]:.2f}, occupés {busy[:3]}")
+            log(f"waiting for a quiet machine: loadavg {load[0]:.2f}, busy {busy[:3]}")
             last = time.monotonic()
         time.sleep(15)
 
 
 def cooldown(floor_s=COOLDOWN_MIN_S, max_s=COOLDOWN_MAX_S, gpu_c=COOLDOWN_GPU_C):
-    """Plancher fixe, puis GPU <= gpu_c °C (macmon) au plus max_s."""
+    """Fixed floor, then GPU <= gpu_c °C (macmon) for at most max_s."""
     start = time.monotonic()
     time.sleep(floor_s)
     while time.monotonic() - start < max_s:
@@ -495,10 +495,10 @@ def cooldown(floor_s=COOLDOWN_MIN_S, max_s=COOLDOWN_MAX_S, gpu_c=COOLDOWN_GPU_C)
     return {"waited_s": round(time.monotonic() - start, 1), **sensors.soc_sensors()}
 
 
-# --- Serveur ----------------------------------------------------------------
+# --- Server -----------------------------------------------------------------
 
 class Server:
-    """Moteur lancé ici, dans le groupe du verrou GPU (pas de setsid)."""
+    """Engine launched here, in the GPU lock's process group (no setsid)."""
 
     def __init__(self, spec, log_path):
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "USER") if k in os.environ}
@@ -534,7 +534,7 @@ class Server:
         return False
 
     def stop(self):
-        """SIGTERM puis SIGKILL au moteur et à ses descendants ; vrai si tout a disparu."""
+        """SIGTERM then SIGKILL to the engine and its descendants; true if everything is gone."""
         tree = {pid: identity(pid) for pid in descendants(self.proc.pid)}
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -544,7 +544,7 @@ class Server:
                 self.proc.kill()
                 self.proc.wait(timeout=30)
         for pid, ident in tree.items():
-            if ident and identity(pid) == ident:   # PID recyclé pendant l'attente : on ne tue pas
+            if ident and identity(pid) == ident:   # PID recycled while waiting: do not kill
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -555,7 +555,7 @@ class Server:
 
 
 def prepare_ollama(spec, port, log):
-    """Crée le modèle Ollama depuis le GGUF local (Modelfile, aucun téléchargement), une fois."""
+    """Creates the Ollama model from the local GGUF (Modelfile, no download), once."""
     status, body = client.http_json("127.0.0.1", port, "GET", "/api/tags", timeout=30)
     if status == 200 and any(m.get("name", "").startswith(spec["model_name"])
                              for m in (body or {}).get("models", [])):
@@ -580,16 +580,16 @@ def request_body(spec, model_name, content, max_tokens):
 
 
 def integrity(record, expected_prompt_tokens):
-    """Sortie exploitable : flux complet, tokens produits, aucune erreur."""
+    """Usable output: complete stream, tokens produced, no error."""
     usage = record.get("usage") or {}
     produced = usage.get("completion_tokens")
     reasons = []
     if record.get("status") != client.OK:
-        reasons.append(f"statut {record.get('status')}")
+        reasons.append(f"status {record.get('status')}")
     if record.get("stream_error") or record.get("error_body"):
-        reasons.append("erreur dans la réponse")
+        reasons.append("error in the response")
     if not (produced or record.get("content") or record.get("reasoning")):
-        reasons.append("aucun token produit")
+        reasons.append("no token produced")
     return {"ok": not reasons, "reasons": reasons, "completion_tokens": produced,
             "prompt_tokens_reported": usage.get("prompt_tokens"),
             "prompt_tokens_expected": expected_prompt_tokens,
@@ -601,7 +601,7 @@ class Watchdog(Exception):
 
 
 def run_entry(run_dir, entry_id):
-    """Une entrée, sous verrou GPU : chargement, chauffe, mesures, arrêt."""
+    """One entry, under the GPU lock: load, warm-up, measurements, shutdown."""
     freeze = json.loads((run_dir / "freeze.json").read_text())
     entry = next(e for e in freeze["plan"] if e["id"] == entry_id)
     spec = freeze["configs"][entry["model"]][entry["config"]]
@@ -620,7 +620,7 @@ def run_entry(run_dir, entry_id):
         print(f"[{time.strftime('%H:%M:%S')}] {entry_id}: {message}", flush=True)
 
     def on_alarm(*_):
-        raise Watchdog("délai dépassé")
+        raise Watchdog("timeout exceeded")
 
     def on_term(signum, _):
         raise SystemExit(f"signal {signum}")
@@ -684,7 +684,7 @@ def run_entry(run_dir, entry_id):
                                      "memory_pressure": memory_pressure(),
                                      "loadavg": os.getloadavg()},
                            "integrity": check, "record": record})
-            log(f"{length} tokens : {'OK' if check['ok'] else check['reasons']} "
+            log(f"{length} tokens: {'OK' if check['ok'] else check['reasons']} "
                 f"({record['t_end_ns'] / 1e9:.1f} s)")
             if server.proc.poll() is not None:
                 status = "crash"
@@ -694,7 +694,7 @@ def run_entry(run_dir, entry_id):
         status = "watchdog"
         return 1
     except BaseException:
-        status = "interrupted"         # rejouée à la reprise
+        status = "interrupted"         # replayed on resume
         raise
     finally:
         signal.alarm(0)
@@ -716,7 +716,7 @@ class Journal:
         for line in self.path.read_text().splitlines():
             try:
                 rows.append(json.loads(line))
-            except json.JSONDecodeError:   # dernière ligne tronquée par une coupure
+            except json.JSONDecodeError:   # last line truncated by a cut-off
                 pass
         return rows
 
@@ -732,20 +732,20 @@ class Journal:
             os.fsync(handle.fileno())
 
 
-# --- Campagne ---------------------------------------------------------------
+# --- Campaign ---------------------------------------------------------------
 
 def build_saragossa(src, lock_env, log):
-    """Worktree détaché sur origin/main, compilé sous build.lock ; rend (bin, commit)."""
+    """Detached worktree on origin/main, built under build.lock; returns (bin, commit)."""
     src = pathlib.Path(src)
     if not (src / ".git").exists():
         subprocess.run(["git", "-C", str(REPO), "worktree", "add", "--detach", str(src),
                         "origin/main"], check=True)
     if sh("git", "-C", src, "status", "--porcelain", "--untracked-files=no"):
-        raise SystemExit(f"{src} modifié : refus de compiler un binaire non reproductible")
+        raise SystemExit(f"{src} modified: refusing to build a non-reproducible binary")
     subprocess.run(["git", "-C", str(src), "fetch", "-q", "origin", "main"], check=True)
     subprocess.run(["git", "-C", str(src), "checkout", "-q", "--detach", "origin/main"], check=True)
     commit = sh("git", "-C", src, "rev-parse", "HEAD")
-    log(f"compilation saragossa {commit[:10]} sous build.lock")
+    log(f"building saragossa {commit[:10]} under build.lock")
     subprocess.run([sys.executable, "-I", "-B", str(REPO / "tools/gpulock.py"), "run", "--owner",
                     "campagne-build", "--prio", "2", "--", "taskpolicy", "-b", "cargo", "build",
                     "--release", "--bin", "saragossa", "--manifest-path", str(src / "Cargo.toml")],
@@ -755,9 +755,9 @@ def build_saragossa(src, lock_env, log):
 
 
 def estimate(plan, freeze):
-    """Durée prévue (minutes) : charge + chauffe + prefill + décodage + refroidissement.
+    """Expected duration (minutes): load + warm-up + prefill + decode + cooldown.
 
-    ponytail: débits forfaitaires par famille (night1, docs), à recaler sur budget réel.
+    ponytail: flat throughputs per family (night1, docs), to be recalibrated on a real budget.
     """
     total = 0.0
     for e in plan:
@@ -788,22 +788,22 @@ def main_run(args):
 
     if freeze_path.exists() and not args.dry_run:
         freeze = json.loads(freeze_path.read_text())
-        log(f"reprise : freeze.json existant, plan de {len(freeze['plan'])} entrées")
+        log(f"resuming: existing freeze.json, plan of {len(freeze['plan'])} entries")
     else:
-        # Binaire compilé au tour de saragossa (fin de campagne), sauf --saragossa-bin.
+        # Binary built at saragossa's turn (end of campaign), unless --saragossa-bin.
         sar_bin = pathlib.Path(args.saragossa_bin) if args.saragossa_bin else \
             pathlib.Path(args.saragossa_src) / "target/release/saragossa"
-        commit = (args.saragossa_commit or "inconnu") if args.saragossa_bin else \
-            "compilé depuis origin/main au tour de saragossa"
+        commit = (args.saragossa_commit or "unknown") if args.saragossa_bin else \
+            "built from origin/main at saragossa's turn"
         eng = engines(ext, sar_bin)
         cfgs = {m: configs(m, inv[m], eng) for m in models}
-        if args.configs:     # l'ordre de --configs fixe celui du round-robin
+        if args.configs:     # the order of --configs sets the round-robin order
             cfgs = {m: {c: v[c] for c in args.configs if c in v} for m, v in cfgs.items()}
         else:
             cfgs = {m: {c: x for c, x in v.items() if c not in OPT_IN_CONFIGS}
                     for m, v in cfgs.items()}
         if args.interleave and not args.saragossa_bin:
-            raise SystemExit("--interleave exige --saragossa-bin (binaire compilé avant la campagne)")
+            raise SystemExit("--interleave requires --saragossa-bin (binary built before the campaign)")
         problems = []
         for m in models:
             for c, spec in cfgs[m].items():
@@ -811,15 +811,15 @@ def main_run(args):
                     continue
                 missing = [str(f) for f in spec["files"] if not pathlib.Path(f).exists()]
                 if not missing and spec["engine"] == "saragossa" and not args.saragossa_bin:
-                    continue      # binaire compilé au lancement réel
+                    continue      # binary built at the real launch
                 if missing or not pathlib.Path(spec["argv"][0]).exists():
-                    spec["unsupported"] = f"introuvable : {missing or spec['argv'][0]}"
+                    spec["unsupported"] = f"not found: {missing or spec['argv'][0]}"
                     problems.append(f"{m}/{c}: {spec['unsupported']}")
         venv = eng["mlx"]["bin"]
         for m in models:
             target = run_dir / "prompts" / f"{m}.json"
             if not target.exists():
-                log(f"prompts {m} (tokenizer du checkpoint)")
+                log(f"prompts {m} (checkpoint tokenizer)")
                 subprocess.run([str(venv), "-I", "-B", str(HERE / "campaign.py"), "_prompts",
                                 str(inv[m]["mlx"]), str(args.prompt_source), str(target),
                                 *map(str, lengths)], check=True,
@@ -852,30 +852,30 @@ def main_run(args):
         if args.dry_run:
             for name, v in versions.items():
                 state = "ok" if v["sha256"] else (
-                    "compilé au lancement" if name == "saragossa" and not args.saragossa_bin
+                    "built at launch" if name == "saragossa" and not args.saragossa_bin
                     else "ABSENT")
-                log(f"moteur {name}: {v['version']!s:.80} ({state})")
+                log(f"engine {name}: {v['version']!s:.80} ({state})")
             for m in models:
                 for c, s in cfgs[m].items():
-                    log(f"{m:13} {c:16} {'non supporté : ' + s['unsupported'] if 'unsupported' in s else 'ok'}")
-            log(f"port {PORT} libre : {port_free(PORT)} ; gpulock : "
-                f"{(REPO / 'tools/gpulock.py').exists()} ; macmon : {bool(sh('which', 'macmon'))}")
-            log(f"plan : {len(plan)} entrées, {len(plan) * len(lengths)} mesures, "
-                f"durée estimée ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
+                    log(f"{m:13} {c:16} {'unsupported: ' + s['unsupported'] if 'unsupported' in s else 'ok'}")
+            log(f"port {PORT} free: {port_free(PORT)}; gpulock: "
+                f"{(REPO / 'tools/gpulock.py').exists()} ; macmon: {bool(sh('which', 'macmon'))}")
+            log(f"plan: {len(plan)} entries, {len(plan) * len(lengths)} measurements, "
+                f"estimated duration ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
             (run_dir / "freeze-dryrun.json").write_text(json.dumps(freeze, indent=1, default=str))
             return 0 if not problems else 2
         all_files = {f for m in models for s in cfgs[m].values() if "unsupported" not in s
                      for f in s["files"]}
-        log(f"SHA-256 des poids ({len(all_files)} chemins)")
+        log(f"SHA-256 of weights ({len(all_files)} paths)")
         freeze["weights_sha256"] = hash_weights(all_files, run_dir / ".sha-cache.json")
         freeze_path.write_text(json.dumps(freeze, indent=1, default=str))
-        log(f"gel écrit : {len(plan)} entrées, ~{freeze['estimate_min']} min estimées")
+        log(f"freeze written: {len(plan)} entries, ~{freeze['estimate_min']} min estimated")
 
-    # Un seul verrou GPU pour toute la file : rendu entre deux entrées, il laissait
-    # les autres travaux GPU s'intercaler (19 nov.). Ré-exécution sous gpulock.
+    # A single GPU lock for the whole queue: released between two entries, it let
+    # other GPU jobs slip in (19 Nov.). Re-executed under gpulock.
     lock = pathlib.Path(args.gpu_lock).resolve()
     if os.environ.get("GPU_LOCK_HELD") != str(lock):
-        log(f"attente du verrou GPU {lock} (priorité {args.prio})")
+        log(f"waiting for GPU lock {lock} (priority {args.prio})")
         sys.stdout.flush()
         os.execve(sys.executable, [sys.executable, "-I", "-B", str(REPO / "tools/gpulock.py"),
                                    "run", "--owner", "campagne", "--prio", str(args.prio), "--",
@@ -887,21 +887,21 @@ def main_run(args):
     flag = pathlib.Path(args.busy_flag)
 
     def stop_all(signum, _):
-        # Pas de wait() ici : un handler qui attend dans un Popen.wait interrompu
-        # se bloque (verrou de waitpid). On transmet, la boucle principale sort.
+        # No wait() here: a handler that waits inside an interrupted Popen.wait
+        # blocks (waitpid lock). Forward the signal; the main loop exits.
         child["stop"] = signum
         if child["proc"] is not None and child["proc"].returncode is None:
             try:
-                os.kill(child["proc"].pid, signal.SIGTERM)   # l’entrée arrête son serveur
+                os.kill(child["proc"].pid, signal.SIGTERM)   # the entry stops its server
             except ProcessLookupError:
                 pass
         if child["proc"] is None:
-            raise SystemExit(f"interrompu (signal {signum}) ; relancer la même commande reprend")
+            raise SystemExit(f"interrupted (signal {signum}); rerunning the same command resumes")
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
     signal.signal(signal.SIGHUP, stop_all)
 
-    flag.write_text(f"{os.getpid()} {run_dir}\n")   # les autres agents ne compilent pas
+    flag.write_text(f"{os.getpid()} {run_dir}\n")   # other agents do not build
     try:
         return loop(args, run_dir, freeze, journal, child, log)
     finally:
@@ -910,15 +910,15 @@ def main_run(args):
 
 
 def verify_freeze(run_dir, freeze, log):
-    """Revérifie poids, prompts et binaires des moteurs contre le gel avant de mesurer."""
+    """Rechecks weights, prompts and engine binaries against the freeze before measuring."""
     drift = []
     files = {f for m, cs in freeze["configs"].items() for s in cs.values()
              if "unsupported" not in s for f in s["files"]}
-    # Le cache (taille, mtime) évite de relire les poids inchangés.
+    # The (size, mtime) cache avoids rereading unchanged weights.
     now = hash_weights(files, run_dir / ".sha-cache.json")
     for f, ref in freeze["weights_sha256"].items():
         if f in files and now.get(f, {}).get("sha256") != ref["sha256"]:
-            drift.append(f"poids {f}")
+            drift.append(f"weights {f}")
     for m, ref in freeze["prompts"].items():
         path = run_dir / "prompts" / f"{m}.json"
         cur = {k: v["sha256"] for k, v in json.loads(path.read_text()).items()} \
@@ -928,19 +928,19 @@ def verify_freeze(run_dir, freeze, log):
     for name, e in freeze["engines"].items():
         if name != "saragossa" and e["sha256"] and (
                 not pathlib.Path(e["bin"]).is_file() or sha256_file(e["bin"]) != e["sha256"]):
-            drift.append(f"binaire {name} {e['bin']}")
+            drift.append(f"binary {name} {e['bin']}")
     if drift:
-        raise SystemExit("écart avec le gel, reprise refusée : " + " ; ".join(drift))
-    log("gel revérifié : poids, prompts et binaires identiques")
+        raise SystemExit("drift from the freeze, resume refused: " + " ; ".join(drift))
+    log("freeze rechecked: weights, prompts and binaries identical")
 
 
 def ensure_saragossa(args, run_dir, freeze, journal, log):
-    """Compile origin/main au premier tour de saragossa ; commit et SHA dans freeze.json."""
+    """Builds origin/main at saragossa's first turn; commit and SHA go into freeze.json."""
     sar = freeze["engines"]["saragossa"]
     built = [r for r in journal.rows() if r["kind"] == "saragossa_build"]
     if built:
         if sha256_file(sar["bin"]) != built[-1]["sha256"]:
-            raise SystemExit("binaire saragossa modifié depuis sa compilation : refus de reprendre")
+            raise SystemExit("saragossa binary modified since its build: refusing to resume")
         return
     if args.saragossa_bin:
         commit = sar["commit"]
@@ -972,19 +972,19 @@ def loop(args, run_dir, freeze, journal, child, log):
         if previous is not None:
             journal.write({"kind": "cooldown", "before": entry["id"],
                            **cooldown(*freeze["protocol"]["cooldown"])})
-        log(f"entrée {entry['id']}")
-        child["proc"] = subprocess.Popen(      # verrou GPU déjà tenu par la campagne
+        log(f"entry {entry['id']}")
+        child["proc"] = subprocess.Popen(      # GPU lock already held by the campaign
             [sys.executable, "-I", "-B", str(HERE / "campaign.py"), "_entry", str(run_dir),
              entry["id"]])
         child["proc"].wait()
         child["proc"] = None
         if child.get("stop"):
-            raise SystemExit(f"interrompu (signal {child['stop']}) ; relancer la même commande reprend")
+            raise SystemExit(f"interrupted (signal {child['stop']}); rerunning the same command resumes")
         previous = entry["id"]
         if not any(r["kind"] == "entry_done" and r.get("entry") == entry["id"]
                    for r in journal.rows()):
-            raise SystemExit(f"entrée {entry['id']} sans fin enregistrée (rc "
-                             "?) ; relancer reprend")
+            raise SystemExit(f"entry {entry['id']} has no recorded end (rc "
+                             "?); rerunning resumes")
 
     rows = journal.rows()
     done = {r["entry"]: r for r in rows if r["kind"] == "entry_done"
@@ -1003,10 +1003,10 @@ def loop(args, run_dir, freeze, journal, child, log):
                "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
     if missing:
-        log(f"incomplet, relancer reprend : {missing}")
+        log(f"incomplete, rerunning resumes: {missing}")
         return 1
     (run_dir / "DONE").write_text(summary["finished"] + "\n")
-    log(f"terminé : {summary}")
+    log(f"finished: {summary}")
     return 0
 
 
@@ -1036,7 +1036,7 @@ def _self_check():
         journal = Journal(tmp)
         journal.write({"kind": "a"})
         with open(journal.path, "ab") as handle:
-            handle.write(b'{"kind": "tronq')
+            handle.write(b'{"kind": "trunc')
         journal.write({"kind": "b"})
         assert [r["kind"] for r in journal.rows()] == ["a", "b"]
     ext, root = pathlib.Path("/e"), pathlib.Path("/m")
@@ -1056,7 +1056,7 @@ def _self_check():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         _self_check()
-        print("campaign: auto-test ok")
+        print("campaign: self-test ok")
         sys.exit(0)
     if sys.argv[1] == "_entry":
         sys.exit(run_entry(pathlib.Path(sys.argv[2]), sys.argv[3]))
@@ -1070,24 +1070,24 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--lengths", type=int, nargs="+", default=list(LENGTHS))
-    parser.add_argument("--models", nargs="+", help="sous-ensemble : 27b-4bit 35b-a3b-4bit 27b-bf16")
-    parser.add_argument("--configs", nargs="+", help="sous-ensemble de configurations")
+    parser.add_argument("--models", nargs="+", help="subset: 27b-4bit 35b-a3b-4bit 27b-bf16")
+    parser.add_argument("--configs", nargs="+", help="subset of configurations")
     parser.add_argument("--engines-dir", default=os.environ.get("EXT_ENGINES", f"{scratch}/ext-engines"))
     parser.add_argument("--saragossa-src", default=str(REPO / ".claude/worktrees/campagne-bin"),
-                        help="worktree détaché sur origin/main, compilé au lancement")
-    parser.add_argument("--saragossa-bin", help="binaire existant (sans compilation)")
+                        help="detached worktree on origin/main, built at launch")
+    parser.add_argument("--saragossa-bin", help="existing binary (no build)")
     parser.add_argument("--saragossa-commit",
-                        help="commit du binaire --saragossa-bin (sinon enregistré « inconnu »)")
+                        help="commit of the --saragossa-bin binary (otherwise recorded as \"unknown\")")
     parser.add_argument("--interleave", action="store_true",
-                        help="saragossa dans le round-robin des concurrents (exige --saragossa-bin)")
+                        help="saragossa in the competitors' round-robin (requires --saragossa-bin)")
     parser.add_argument("--cooldown", type=int, nargs=3, metavar=("MIN_S", "MAX_S", "GPU_C"),
                         default=[COOLDOWN_MIN_S, COOLDOWN_MAX_S, COOLDOWN_GPU_C],
-                        help="refroidissement entre entrées : plancher, plafond, GPU cible")
+                        help="cooldown between entries: floor, ceiling, target GPU")
     parser.add_argument("--prompt-source", default=str(REPO / "src"),
-                        help="sources .rs découpées en prompts (figées dans RUN_DIR/prompts)")
+                        help="sources .rs cut into prompts (frozen in RUN_DIR/prompts)")
     parser.add_argument("--gpu-lock", default=os.environ.get("GPU_LOCK", f"{scratch}/gpu.lock"))
-    parser.add_argument("--prio", type=int, default=2, help="priorité gpulock (0 = la plus haute)")
+    parser.add_argument("--prio", type=int, default=2, help="gpulock priority (0 = highest)")
     parser.add_argument("--busy-flag", default=f"{scratch}/bench-en-cours",
-                        help="présent pendant la campagne : les autres agents ne compilent pas")
+                        help="present during the campaign: other agents do not build")
     parser.add_argument("--build-lock", default=os.environ.get("BUILD_LOCK", f"{scratch}/build.lock"))
     sys.exit(main_run(parser.parse_args()))

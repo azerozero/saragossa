@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Coût du semis d'historique MTP dans le prefill DFlash, mesuré dans le moteur
-# (ligne dflash_prefill ms=) : semis forcé par la bascule armée mais jamais
-# déclenchée (SWITCH_MIN=1000, WARMUP énorme) contre sans semis. ABBA.
+# Cost of seeding the MTP history in the DFlash prefill, measured in the engine
+# (dflash_prefill ms= line): seeding forced by the switch armed but never
+# triggered (SWITCH_MIN=1000, huge WARMUP) versus no seeding. ABBA.
 
 B=${BIN:-target/release/saragossa}
 M=${MODEL:?MODEL requis}
 D=${DRAFTER:?DRAFTER requis}
-one() { # $1=label $2=seed(0/1) puis args prompt
+one() { # $1=label $2=seed(0/1) then prompt args
   local label=$1 seed=$2; shift 2
   local min=0; [[ $seed == 1 ]] && min=1000
   python3 -I -c "import os,sys; sys.exit(0 if os.getloadavg()[0] < 2 else 1)" || { while ! python3 -I -c "import os,sys; sys.exit(0 if os.getloadavg()[0] < 2 else 1)"; do sleep 10; done; }

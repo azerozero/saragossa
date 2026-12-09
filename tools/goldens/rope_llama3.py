@@ -1,7 +1,7 @@
-"""Bits f32 de la table RoPE llama3 de transformers, figés dans src/rope.rs.
+"""f32 bits of the transformers llama3 RoPE table, frozen in src/rope.rs.
 
-Référence CPU : transformers et torch aux PINS de common.py, sans poids ni
-réseau. Lancer avec python -I.
+CPU reference: transformers and torch at the PINS of common.py, without weights or
+network. Run with python -I.
 """
 import struct
 import sys
@@ -14,7 +14,7 @@ def main():
     require_versions(("transformers", "torch"))
     from transformers import LlamaConfig
     from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
-    # Llama 3.2 1B (d64, ×32) puis Llama 3.2 3B / 3.1 8B (d128, ×8).
+    # Llama 3.2 1B (d64, ×32) then Llama 3.2 3B / 3.1 8B (d128, ×8).
     for head_dim, factor in [(64, 32.0), (128, 8.0)]:
         config = LlamaConfig(hidden_size=head_dim * 32, num_attention_heads=32, head_dim=head_dim,
                              max_position_embeddings=131072,

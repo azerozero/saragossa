@@ -354,7 +354,7 @@ class Runner(unittest.TestCase):
             verify_mode("dflash", path, "test")
 
     @unittest.skipUnless(importlib.util.find_spec("openai") and importlib.util.find_spec("anthropic"),
-                         "SDK officiels non installés; tests de contrats stdlib restent disponibles")
+                         "official SDKs not installed; stdlib contract tests remain available")
     def test_pinned_sdk_clients_and_official_response_models_offline(self):
         clients = Clients("http://127.0.0.1:1", "local-test-key", 1)
         self.assertEqual(clients.anthropic.auth_headers, {"Authorization": "Bearer local-test-key"})

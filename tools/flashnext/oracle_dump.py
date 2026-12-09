@@ -1,32 +1,32 @@
-"""Goldens N2 : couches officielles transformers sur les poids q4e8 déquantifiés.
+"""N2 goldens: official transformers layers on the dequantized q4e8 weights.
 
-Chaque couche est le module officiel `Qwen4ExpTextDecoderLayer` (sdpa, f32,
-eval, sans autocast), experts déquantifiés en f32 dans `Qwen4ExpTextExperts` :
-le MoE n'est pas réimplémenté. Sont figés : sorties de couche, logits et
-indices du routeur, masque et scores de l'indexeur QSA. `provenance.json`
-contient une entrée par golden : son empreinte, celles des fichiers de poids
-recalculées sur disque, la config, les versions et le backend. Un même dossier
-refuse des goldens d'origines différentes. Les tests Rust recalculent les
-empreintes des fichiers ouverts avant l'inférence.
+Each layer is the official `Qwen4ExpTextDecoderLayer` module (sdpa, f32,
+eval, no autocast), with experts dequantized to f32 in `Qwen4ExpTextExperts`:
+the MoE is not reimplemented. Frozen outputs: layer outputs, router logits and
+indices, and the QSA indexer mask and scores. `provenance.json`
+holds one entry per golden: its fingerprint, the fingerprints of the weight files
+recomputed on disk, the config, the versions and the backend. A given directory
+rejects goldens from different origins. The Rust tests recompute the
+fingerprints of the opened files before inference.
 
-  --layers : une séquence de 8000 tokens (couches 0-3) ; ses préfixes couvrent
-             les longueurs 64, 2047-2052 et 3000 (tout est causal).
-  --full   : logits du modèle complet sur quatre prompts courts.
-  --long   : modèle complet sur 4096 tokens (QSA creuse au-delà de 2051) :
-             routages, scores et masques de l'indexeur, logits à une position sur 16
-             et aux 64 dernières.
-  --mtp    : couche MTP (absente de transformers) sur les paires (h_t, tok_{t+1})
-             du golden long : h_t recalculé par la couche 47 officielle depuis
-             `qsa_input.47`, entrée fc transcrite de `graph_mtp` (llama.cpp),
-             normes et couche QSA + MoE officielles (poids `mtp.*`), mixer de tête
-             officiel, logits aux positions de `long_positions`.
+  --layers: one 8000-token sequence (layers 0-3); its prefixes cover
+            lengths 64, 2047-2052 and 3000 (everything is causal).
+  --full  : full-model logits on four short prompts.
+  --long  : full model on 4096 tokens (sparse QSA beyond 2051):
+            routing, indexer scores and masks, logits at one position in 16
+            and at the last 64.
+  --mtp   : MTP layer (absent from transformers) on the (h_t, tok_{t+1}) pairs
+            of the long golden: h_t recomputed by the official layer 47 from
+            `qsa_input.47`, fc input transcribed from `graph_mtp` (llama.cpp),
+            norms and official QSA + MoE layer (`mtp.*` weights), official head mixer,
+            logits at the `long_positions` positions.
 
-Usage :
+Usage:
   python -I tools/flashnext/oracle_dump.py --selftest
-  python -I tools/flashnext/oracle_dump.py --layers <q4e8> <tokenizer.json> <texte> <sortie>
-  python -I tools/flashnext/oracle_dump.py --full   <q4e8> <tokenizer.json> <sortie>
-  python -I tools/flashnext/oracle_dump.py --long   <q4e8> <tokenizer.json> <texte> <sortie>
-  python -I tools/flashnext/oracle_dump.py --mtp    <q4e8> <sortie contenant long.safetensors>
+  python -I tools/flashnext/oracle_dump.py --layers <q4e8> <tokenizer.json> <text> <output>
+  python -I tools/flashnext/oracle_dump.py --full   <q4e8> <tokenizer.json> <output>
+  python -I tools/flashnext/oracle_dump.py --long   <q4e8> <tokenizer.json> <text> <output>
+  python -I tools/flashnext/oracle_dump.py --mtp    <q4e8> <output containing long.safetensors>
 """
 
 import hashlib
@@ -61,8 +61,8 @@ def sha256(path):
 
 
 def weight_files(qdir):
-    """Fichiers réellement lus par les oracles : shards indexés, MTP, `ngram/meta.json`
-    et la table qu'il désigne (pas un nom supposé)."""
+    """Files actually read by the oracles: indexed shards, MTP, `ngram/meta.json`
+    and the table it points to (not an assumed name)."""
     qdir = Path(qdir)
     index = json.loads((qdir / "model.safetensors.index.json").read_text())
     names = sorted(set(index["weight_map"].values()))
@@ -79,7 +79,7 @@ def environment():
         "torch": torch.__version__,
         "attn_implementation": "sdpa",
         "dtype": "float32",
-        "mode": "eval, no_grad, sans autocast",
+        "mode": "eval, no_grad, no autocast",
     }
 
 
@@ -87,14 +87,14 @@ COMPAT_KEYS = ("weights", "config_sha256", "transformers", "torch", "attn_implem
 
 
 def source_entry(qdir):
-    """Origine d'un golden : empreintes des fichiers de poids **recalculées sur
-    disque** (confrontées au manifeste), config et environnement."""
+    """Origin of a golden: fingerprints of the weight files **recomputed on
+    disk** (checked against the manifest), config and environment."""
     qdir = Path(qdir)
     manifest = {f["name"]: f["sha256"] for f in json.loads((qdir / "convert_manifest.json").read_text())["files"]}
     weights = {}
     for name in weight_files(qdir):
         weights[name] = sha256(qdir / name)
-        # `ngram/meta.json` est absent du manifeste du convertisseur ; tout autre poids y figure.
+        # `ngram/meta.json` is absent from the converter manifest; every other weight is listed there.
         if name == "ngram/meta.json":
             continue
         if manifest.get(name) != weights[name]:
@@ -106,25 +106,25 @@ def source_entry(qdir):
 def load_provenance(path):
     prov = json.loads(path.read_text()) if path.exists() else {"goldens": {}}
     if "goldens" not in prov:
-        raise SystemExit(f"{path}: format de provenance inconnu, dossier à recréer")
+        raise SystemExit(f"{path}: unknown provenance format, recreate the directory")
     return prov
 
 
 def check_compatible(out, golden_file, source):
-    """Refuse, **avant toute écriture**, un golden d'une autre origine que ceux du dossier."""
+    """Refuse, **before any write**, a golden from a different origin than those in the directory."""
     for other, existing in load_provenance(out / "provenance.json")["goldens"].items():
         if other == golden_file:
             continue
         for key in COMPAT_KEYS:
             if existing.get(key) != source.get(key):
-                raise SystemExit(f"{out}: {golden_file} et {other} diffèrent sur {key} ; dossier séparé requis")
+                raise SystemExit(f"{out}: {golden_file} and {other} differ on {key}; a separate directory is required")
 
 
 def publish(out, golden_file, tmp, source, run):
-    """Publie un golden écrit dans `tmp`. Golden et provenance sont préparés en
-    `.tmp` et vérifiés ; l'ancien golden est mis de côté puis le nouveau et la
-    provenance sont renommés, la provenance en dernier. Sur échec, l'ancien état
-    est restauré : un golden publié a toujours une provenance cohérente."""
+    """Publish a golden written in `tmp`. The golden and the provenance are prepared as
+    `.tmp` files and verified; the old golden is set aside, then the new one and the
+    provenance are renamed, provenance last. On failure the old state
+    is restored: a published golden always has a consistent provenance."""
     prov_path, golden = out / "provenance.json", out / golden_file
     prov_tmp, old = out / "provenance.json.tmp", out / (golden_file + ".old")
     try:
@@ -133,7 +133,7 @@ def publish(out, golden_file, tmp, source, run):
         prov["goldens"][golden_file] = {**source, "sha256": sha256(tmp), "run": run}
         prov_tmp.write_bytes(json.dumps(prov, indent=1, ensure_ascii=False).encode())
         if json.loads(prov_tmp.read_text())["goldens"][golden_file]["sha256"] != sha256(tmp):
-            raise SystemExit(f"{prov_tmp}: provenance relue incohérente")
+            raise SystemExit(f"{prov_tmp}: re-read provenance is inconsistent")
         if golden.exists():
             os.replace(golden, old)
         try:
@@ -152,8 +152,8 @@ def publish(out, golden_file, tmp, source, run):
 
 
 def selftest():
-    """Refus de mélange avant écriture, échec de publication sans golden orphelin,
-    chemins n-gram hors de `ngram/` refusés."""
+    """Refuses mixing before writing, publication failure leaves no orphan golden,
+    n-gram paths outside `ngram/` are refused."""
     import tempfile
     from unittest import mock
 
@@ -163,7 +163,7 @@ def selftest():
         except SystemExit:
             pass
         else:
-            raise AssertionError(f"chemin n-gram {bad!r} accepté")
+            raise AssertionError(f"n-gram path {bad!r} accepted")
     assert C.ngram_table({"file": "ngram_e4m3.bin"}) == "ngram/ngram_e4m3.bin"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -185,11 +185,11 @@ def selftest():
             except SystemExit:
                 pass
             else:
-                raise AssertionError(f"mélange accepté sur {key}")
+                raise AssertionError(f"mixing accepted on {key}")
             after = {p.name: p.read_bytes() for p in out.iterdir()}
-            assert after == before, f"fichiers modifiés malgré le refus ({key})"
+            assert after == before, f"files modified despite the refusal ({key})"
 
-        # Échec à chaque étape d'écriture : l'état publié reste l'ancien, sans résidu.
+        # Failure at each write step: the published state stays the old one, with no residue.
         real_replace = os.replace
         for fail_at in range(3):
             calls = []
@@ -197,7 +197,7 @@ def selftest():
             def flaky(src, dst, fail_at=fail_at, calls=calls):
                 calls.append(dst)
                 if len(calls) == fail_at + 1:
-                    raise OSError("échec simulé")
+                    raise OSError("simulated failure")
                 real_replace(src, dst)
 
             with mock.patch.object(os, "replace", flaky):
@@ -206,9 +206,9 @@ def selftest():
                 except OSError:
                     pass
                 else:
-                    raise AssertionError(f"échec simulé {fail_at} ignoré")
+                    raise AssertionError(f"simulated failure {fail_at} ignored")
             after = {p.name: p.read_bytes() for p in out.iterdir()}
-            assert after == before, f"état modifié après l'échec {fail_at}"
+            assert after == before, f"state modified after the failure {fail_at}"
         staged = stage("full.safetensors", b"A-full-y")
         with mock.patch.object(Path, "write_bytes", side_effect=OSError("disque plein")):
             try:
@@ -216,15 +216,15 @@ def selftest():
             except OSError:
                 pass
             else:
-                raise AssertionError("échec d'écriture de la provenance ignoré")
+                raise AssertionError("provenance write failure ignored")
         assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
-        publish(out, "full.safetensors", stage("full.safetensors", b"A-full-2"), a, {})  # même origine : admis
+        publish(out, "full.safetensors", stage("full.safetensors", b"A-full-2"), a, {})  # same origin: accepted
         assert (out / "full.safetensors").read_bytes() == b"A-full-2"
         prov = json.loads((out / "provenance.json").read_text())
         assert prov["goldens"]["full.safetensors"]["sha256"] == sha256(out / "full.safetensors")
         assert sorted(p.name for p in out.iterdir()) == ["full.safetensors", "layers.safetensors", "provenance.json"]
-    print("selftest provenance : ok")
+    print("selftest provenance: ok")
 
 
 def run_layers(qdir, tokenizer, text, out):
@@ -303,8 +303,8 @@ def run_full(qdir, tokenizer, out):
     publish(out, "full.safetensors", tmp, source, {"prompts": PROMPTS})
 
 
-# Positions dont `--long` fige les logits : une sur 16, plus les 64 dernières (les
-# logits complets pèseraient 4 Go à 4096 tokens).
+# Positions whose logits `--long` freezes: one in 16, plus the last 64 (full
+# logits would weigh 4 GB at 4096 tokens).
 LONG_TOKENS = 4096
 
 
@@ -313,12 +313,12 @@ def long_positions(n):
 
 
 def run_long(qdir, tokenizer, text, out):
-    """Modèle complet sur les 4096 premiers tokens du texte : routages et logits de
-    routeur de chaque couche, masque et scores de l'indexeur des couches QSA
-    (sélection creuse au-delà de 2051 tokens), logits finaux aux positions de
-    `long_positions`. Aux couches QSA, résiduel d'entrée complet et sortie aux
-    positions de `long_positions` : l'oracle Rust ré-ancre chaque couche QSA sur
-    l'entrée torch, sans dérive accumulée."""
+    """Full model on the first 4096 tokens of the text: routing and router logits of
+    each layer, indexer mask and scores of the QSA layers
+    (sparse selection beyond 2051 tokens), final logits at the
+    `long_positions` positions. On QSA layers, the full input residual and the output at the
+    `long_positions` positions: the Rust oracle re-anchors each QSA layer on
+    the torch input, with no accumulated drift."""
     source = source_entry(qdir)
     check_compatible(out, "long.safetensors", source)
     tc = C.text_config(qdir)
@@ -374,16 +374,16 @@ def run_long(qdir, tokenizer, text, out):
     tmp = out / "long.safetensors.tmp"
     C.write_safetensors(tmp, tensors, {"tokens": n})
     publish(out, "long.safetensors", tmp, source,
-            {"tokens": n, "text": str(text), "text_sha256": sha256(text), "logit_positions": "16k + 64 dernières",
+            {"tokens": n, "text": str(text), "text_sha256": sha256(text), "logit_positions": "16k + last 64",
              "qsa_anchors": "qsa_input complet, qsa_output aux logit_positions"})
 
 
 def run_mtp(qdir, out):
-    """Couche MTP sur les 4095 paires `(h_t, tok_{t+1})` du golden long. Ligne `t`
-    de l'historique MTP à la position RoPE `t` (RoPE relative : un décalage
-    constant ne change l'attention qu'à l'arrondi près). Sont figés : `h` et les
-    tokens d'entrée, l'entrée fc et la sortie hc aux positions, routages, masque
-    et scores de l'indexeur, logits de tête aux positions."""
+    """MTP layer on the 4095 `(h_t, tok_{t+1})` pairs of the long golden. Row `t`
+    of the MTP history at RoPE position `t` (relative RoPE: a constant
+    shift changes attention only up to rounding). Frozen: `h` and the input
+    tokens, the fc input and the hc output at the positions, routing, indexer mask
+    and scores, head logits at the positions."""
     from safetensors import safe_open
 
     source = source_entry(qdir)
@@ -391,13 +391,13 @@ def run_mtp(qdir, out):
     tc = C.text_config(qdir)
     weights = C.QWeights(qdir)
     last = tc.num_hidden_layers - 1
-    # La couche MTP est construite comme la couche `last` : QSA, sans PLE.
+    # The MTP layer is built like the `last` layer: QSA, no PLE.
     assert tc.layer_types[last] == "full_attention" and last + 1 not in tc.ple_layer_ids, \
-        "la couche de référence de la MTP doit être QSA et sans PLE"
+        "the MTP reference layer must be QSA and have no PLE"
     recorded = load_provenance(out / "provenance.json")["goldens"].get("long.safetensors", {})
     long_sha = sha256(out / "long.safetensors")
     if recorded.get("sha256") != long_sha:
-        raise SystemExit(f"{out}/long.safetensors : empreinte {long_sha} ≠ provenance")
+        raise SystemExit(f"{out}/long.safetensors: fingerprint {long_sha} ≠ provenance")
     with safe_open(out / "long.safetensors", framework="np") as golden:
         ids_list = golden.get_tensor("input_ids").tolist()
         x = torch.from_numpy(golden.get_tensor(f"qsa_input.{last}")).float()[None]
@@ -409,7 +409,7 @@ def run_mtp(qdir, out):
         h = layer(x, position_embeddings=C.rope(tc, n), attention_mask=C.causal_mask(n),
                   conv_mask=None, past_key_values=None, ple_input_ids=ids)[0]
     del layer
-    print(f"couche {last} recalculée : {time.time() - started:.0f} s", flush=True)
+    print(f"layer {last} recomputed: {time.time() - started:.0f} s", flush=True)
     m = n - 1
     h_in, next_ids = h[:m], ids[0, 1:]
     hidden, hc = tc.hidden_size, tc.hc_count
@@ -421,7 +421,7 @@ def run_mtp(qdir, out):
     e = e_norm(weights.rows("model.language_model.embed_tokens.weight", next_ids.numpy())) @ fc_e.T
     hs = h_norm(h_in).reshape(m, hc, hidden) @ fc_h.T
     res = (hs + e[:, None, :]).reshape(1, m, hc * hidden)
-    # Couche de type QSA sans PLE : l'indice `last` fixe le type, `prefix` les poids.
+    # QSA-type layer without PLE: the `last` index fixes the type, `prefix` the weights.
     layer = C.build_layer(tc, last, weights, prefix="mtp.layers.0.")
     cap = {}
     layer.mlp.gate.register_forward_hook(
@@ -431,7 +431,7 @@ def run_mtp(qdir, out):
         y = layer(res, position_embeddings=C.rope(tc, m), attention_mask=C.causal_mask(m),
                   conv_mask=None, past_key_values=None, ple_input_ids=None)
     del layer
-    print(f"couche MTP : {time.time() - started:.0f} s, pic RSS {C.footprint_gb():.1f} Go", flush=True)
+    print(f"MTP layer: {time.time() - started:.0f} s, peak RSS {C.footprint_gb():.1f} GB", flush=True)
     keep = torch.tensor(long_positions(m))
     tensors = {
         "mtp_h": ("F32", tuple(h_in.shape), h_in.contiguous().numpy().tobytes()),
@@ -461,7 +461,7 @@ def run_mtp(qdir, out):
     C.write_safetensors(tmp, tensors, {"pairs": m})
     publish(out, "mtp_golden.safetensors", tmp, source,
             {"pairs": m, "long_sha256": long_sha,
-             "positions": "ligne t à la position RoPE t ; logits 16k + 64 dernières"})
+             "positions": "row t at RoPE position t; logits 16k + last 64"})
 
 
 def main():

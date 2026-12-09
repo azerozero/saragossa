@@ -1,11 +1,11 @@
-"""Latences des transports `saragossa serve` : temps au premier octet et latence par trame.
+"""Latencies of the `saragossa serve` transports: time to first byte and per-frame latency.
 
-Sous-commandes (stdlib seule, serveur déjà lancé, rien n'est démarré ici) :
-  sse  POST /v1/chat/completions en flux : TTFB, premier événement, écart entre événements.
-  ws   /v1/audio/enhance/ws : TTFB (handshake 101), première trame PCM, aller-retour par trame.
-HTTP/2 et QUIC/WebTransport n'ont pas de client stdlib : ils se mesurent par les tests
-ignorés `h2_abba_latency` et `webtransport_abba_latency` (voir docs/voice-isolation.md).
-Résultat : une ligne JSON par métrique, en millisecondes (p50, p95, n).
+Subcommands (stdlib only, server already running, nothing is started here):
+  sse  streaming POST /v1/chat/completions: TTFB, first event, gap between events.
+  ws   /v1/audio/enhance/ws: TTFB (101 handshake), first PCM frame, round trip per frame.
+HTTP/2 and QUIC/WebTransport have no stdlib client: they are measured by the ignored
+tests `h2_abba_latency` and `webtransport_abba_latency` (see docs/voice-isolation.md).
+Result: one JSON line per metric, in milliseconds (p50, p95, n).
 """
 import argparse
 import base64
@@ -20,8 +20,8 @@ import sys
 import threading
 import time
 
-HOP = 480  # échantillons f32 par trame, comme le banc ABBA Rust
-HOP_SECONDS = 0.030  # 480 échantillons à 16 kHz : cadence temps réel
+HOP = 480  # f32 samples per frame, like the Rust ABBA bench
+HOP_SECONDS = 0.030  # 480 samples at 16 kHz: real-time cadence
 
 
 def load1():
@@ -44,9 +44,9 @@ def report(transport, metric, values):
 
 
 def gate(max_load):
-    # Une mesure sous charge n'est pas une mesure : échec franc, comme les bancs Rust.
+    # A measurement under load is not a measurement: fail outright, like the Rust benches.
     if load1() >= max_load:
-        sys.exit(f"mesure annulée: load1={load1():.2f} >= {max_load}")
+        sys.exit(f"measurement cancelled: load1={load1():.2f} >= {max_load}")
 
 
 def sse_trial(args):
@@ -86,7 +86,7 @@ def recv_exact(sock, n):
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
         if not chunk:
-            raise EOFError("connexion fermée")
+            raise EOFError("connection closed")
         buf += chunk
     return buf
 
@@ -101,7 +101,7 @@ def ws_send(sock, opcode, payload, lock):
 
 
 def ws_recv(sock, lock):
-    """Prochaine trame de données ou Close ; répond aux Ping."""
+    """Next data frame or Close; answers Pings."""
     while True:
         b0, b1 = recv_exact(sock, 2)
         n = b1 & 0x7F
@@ -131,10 +131,10 @@ def ws_trial(args):
         head += sock.recv(1)
     ttfb = time.perf_counter() - start
     if b" 101 " not in head.split(b"\r\n")[0]:
-        sys.exit(f"handshake refusé: {head[:120]!r}")
+        sys.exit(f"handshake refused: {head[:120]!r}")
     frame = b"".join(struct.pack("<f", 0.2 * math.sin(i * 0.03)) for i in range(HOP))
     lock = threading.Lock()
-    sent = collections.deque()  # instants d'envoi, appariés FIFO aux sorties reçues
+    sent = collections.deque()  # send times, matched FIFO to the outputs received
 
     def sender():
         t0 = time.perf_counter()
@@ -159,14 +159,14 @@ def ws_trial(args):
         now = time.perf_counter()
         if first_pcm is None:
             first_pcm = now - t0
-        # Le sorties arrivent avec le retard d'amorçage du débruiteur : le FIFO
-        # donne la latence réelle de chaque trame, amorçage compris.
+        # Outputs arrive with the denoiser's warm-up delay: the FIFO
+        # gives the real latency of each frame, warm-up included.
         if sent:
             hops.append(now - sent.popleft())
     thread.join()
     sock.close()
     if first_pcm is None:
-        sys.exit("aucune sortie PCM reçue")
+        sys.exit("no PCM output received")
     return ttfb, first_pcm, hops
 
 
@@ -176,11 +176,11 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--api-key")
-    ap.add_argument("-n", "--reps", type=int, default=20, help="répétitions (connexions)")
+    ap.add_argument("-n", "--reps", type=int, default=20, help="repetitions (connections)")
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--max-load", type=float, default=2.0)
-    ap.add_argument("--frames", type=int, default=64, help="ws : trames par répétition")
-    ap.add_argument("--model", help="sse : nom du modèle")
+    ap.add_argument("--frames", type=int, default=64, help="ws: frames per repetition")
+    ap.add_argument("--model", help="sse: model name")
     ap.add_argument("--max-tokens", type=int, default=64, help="sse")
     ap.add_argument("--prompt", default="Compte de un à vingt.", help="sse")
     args = ap.parse_args()

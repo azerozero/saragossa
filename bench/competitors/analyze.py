@@ -1,36 +1,35 @@
-"""Analyse du bench concurrents : admissibilité, métriques par requête, T1/T2/T3.
+"""Competitor bench analysis: admissibility, per-request metrics, T1/T2/T3.
 
   VENV_PY -I bench/competitors/analyze.py RUN_DIR [REFERENCE]
 
-Le tokenizer HF du checkpoint (`tokenizers`, venv MLX) compte les tokens de
-chaque événement ; sans lui, aucun débit n'est exact.
+The checkpoint's HF tokenizer (`tokenizers`, MLX venv) counts the tokens of
+each event; without it, no throughput is exact.
 
-Règles (protocole v5, décisions post-nuit 1) :
-- Comptage par événement : retokenisation des préfixes cumulés des fragments
-  bruts ; nᵢ = |tok(préfixe i)| − |tok(préfixe i−1)|. Le débit est **exact**
-  si et seulement si la convention EOS du moteur est fixée
-  (`usage_counts_eos` de matrix.json), que chaque nᵢ vaut au moins 1 (aucun
-  fragment fusionné au précédent) et que Σ nᵢ = |tok(texte entier)| =
-  N_texte = N_usage − [EOS compté et arrêt « stop »], sans tolérance. Un
-  événement de plusieurs tokens (rafale spéculative, caractère UTF-8 sur deux
-  tokens) est alors compté exactement : k = n₁, et ses tokens partagent son
-  heure. Sinon le débit est marqué « ≈ » et la requête est exclue de la
-  latence à L tokens.
-- Admissibilité : statut `ok` et toutes les preuves requises vraies ; une
-  preuve fausse donne `validation_failed`, une preuve absente `unverified`.
-  Seules les lignes `admissible` entrent dans les tableaux et le gel.
-- Unité statistique : le prompt. Les observations sont appariées par clé
-  (bloc, graine, répétition), donc par nonce ; IC 95 % par bootstrap
-  hiérarchique : blocs (chargements), puis prompts, puis clés du bloc.
-  En plan imbriqué, chaque prompt appartient à un seul bloc : les prompts
-  sont tirés dans chaque bloc tiré. Le plan (`prompt_sets` de la phase) choisit
-  le tirage ; le tirage croisé historique est inchangé. Un prompt présent dans
-  plusieurs blocs d'un plan imbriqué est une erreur explicite.
-- `ttft_only` : répétitions AR courtes des documents 4k, mêlées aux requêtes
-  normales, avec leurs propres nonces. Elles alimentent uniquement le TTFT ;
-  aucun débit, latence à L, identité greedy ou gel. Les preuves d'entrée,
-  d'absence de cache et de sortie non vide restent exigées ; le budget de
-  sortie est celui de la sonde, jamais les 400 tokens des requêtes normales.
+Rules (protocol v5, post-night-1 decisions):
+- Per-event counting: retokenization of the cumulative prefixes of the raw
+  fragments; nᵢ = |tok(prefix i)| − |tok(prefix i−1)|. Throughput is **exact**
+  if and only if the engine's EOS convention is set (`usage_counts_eos` in
+  matrix.json), each nᵢ is at least 1 (no fragment merged into the previous
+  one) and Σ nᵢ = |tok(whole text)| = N_text = N_usage − [EOS counted and
+  "stop" finish], with no tolerance. An event of several tokens (speculative
+  burst, UTF-8 character split over two tokens) is then counted exactly:
+  k = n₁, and its tokens share its timestamp. Otherwise throughput is marked
+  "≈" and the request is excluded from the latency at L tokens.
+- Admissibility: status `ok` and all required proofs true; a false proof
+  gives `validation_failed`, a missing proof `unverified`. Only `admissible`
+  rows enter the tables and the freeze.
+- Statistical unit: the prompt. Observations are paired by key (block, seed,
+  repeat), hence by nonce; 95% CI by hierarchical bootstrap: blocks (loads),
+  then prompts, then the block's keys. In a nested plan, each prompt belongs
+  to a single block: prompts are drawn within each drawn block. The plan
+  (the phase's `prompt_sets`) selects the draw; the historical crossed draw
+  is unchanged. A prompt present in several blocks of a nested plan is an
+  explicit error.
+- `ttft_only`: short AR repeats of the 4k documents, mixed with the normal
+  requests, with their own nonces. They feed the TTFT only; no throughput,
+  latency at L, greedy identity or freeze. The input, no-cache and non-empty
+  output proofs are still required; the output budget is the probe's own,
+  never the 400 tokens of normal requests.
 """
 
 import json
@@ -48,7 +47,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 BOOTSTRAP = 5000
 BOOTSTRAP_SEED = 20261104
 PRACTICAL = 0.05
-# Un second TTFT d'une requête identique sous 80 % du premier signale un cache.
+# A second TTFT of an identical request under 80% of the first signals a cache.
 CACHE_PROBE_RATIO = 0.8
 SPEC_PAIRS = {
     "sar-mtp": "sar-ar", "sar-dflash": "sar-ar",
@@ -56,7 +55,7 @@ SPEC_PAIRS = {
     "llkm-mtp": "llkm-ar", "llkm-dflash": "llkm-ar",
     "llmd-native": "llmd-ar", "llmd-native-s": "llmd-ar-s",
 }
-# Comparaisons de textes entre moteurs, à titre informatif (formats différents).
+# Text comparisons across engines, informative only (different formats).
 CROSS_PAIRS = {"mlx-ar": "sar-ar", "llq40-ar": "sar-ar", "llkm-ar": "sar-ar", "llmd-ar": "sar-ar"}
 REQUIRED = ("usage", "output", "prompt_tokens", "ids", "no_reuse")
 
@@ -83,7 +82,7 @@ def count_tokens(tok, text):
 
 
 def derive(line, tok, eos_counted):
-    """Métriques d'une requête `ok` ; `exact` dit si le comptage par événement est prouvé."""
+    """Metrics of an `ok` request; `exact` says whether per-event counting is proven."""
     out_events = [e for e in line["events"]
                   if e.get("content_chars", 0) + e.get("reasoning_chars", 0) > 0]
     usage = line.get("usage") or {}
@@ -95,8 +94,8 @@ def derive(line, tok, eos_counted):
     t_first, t_last = out_events[0]["t_ns"], out_events[-1]["t_ns"]
     m["ttft_s"] = t_first / 1e9
     if line.get("ttft_only"):
-        # Le comptage exact des événements sert au débit et à L, pas au TTFT.
-        # Les preuves de sortie et du budget court sont vérifiées séparément.
+        # Exact event counting serves throughput and L, not the TTFT.
+        # The output and short-budget proofs are checked separately.
         m.pop("exact")
         return m
     m["total_s"] = t_last / 1e9
@@ -118,11 +117,11 @@ def derive(line, tok, eos_counted):
     if eos_counted is not None and n_usage is not None:
         expected = n_usage - (1 if eos_counted and m["finish_reason"] == "stop" else 0)
     m["n_text_expected"] = expected
-    # Exact si chaque événement porte au moins un token entier (nᵢ ≥ 1 : aucun
-    # fragment fusionné avec le précédent) et si la somme des nᵢ égale
-    # exactement le compte du moteur. Un événement de plusieurs tokens (rafale
-    # spéculative, caractère UTF-8 sur deux tokens retenu) reste exact : ses
-    # tokens partagent son heure d'arrivée.
+    # Exact if each event carries at least one whole token (nᵢ ≥ 1: no
+    # fragment merged into the previous one) and the sum of the nᵢ equals the
+    # engine's count exactly. An event of several tokens (speculative burst,
+    # UTF-8 character split over two tokens and held back) stays exact: its
+    # tokens share its arrival time.
     exact = (counts is not None and expected is not None and all(c >= 1 for c in counts)
              and sum(counts) == n_retok == expected)
     m["exact"] = exact
@@ -136,7 +135,7 @@ def derive(line, tok, eos_counted):
     m["k"], m["n_text"] = k, n_text
     if len(out_events) > 1 and t_last > t_first and n_text > k:
         m["delivery_tok_s"] = (n_text - k) / ((t_last - t_first) / 1e9)
-    # Mémoire : maxima échantillonnés pendant le prefill puis le decode.
+    # Memory: maxima sampled during prefill, then decode.
     samples = (line.get("memory") or {}).get("samples") or []
     prefill = [v for t, v in samples if t <= t_first]
     decode = [v for t, v in samples if t_first < t <= t_last]
@@ -148,22 +147,22 @@ def derive(line, tok, eos_counted):
 
 
 def proofs(line, expected, cache_probe):
-    """Preuves d'entrée : True, False, ou None si absente (« non vérifiée »)."""
+    """Input proofs: True, False, or None if absent (\"unverified\")."""
     usage = line.get("usage") or {}
     ingest = line.get("ingest") or {}
     exp = expected.get(f"{line['prompt']}|{line['nonce']}")
     checks = {"usage": bool(usage.get("completion_tokens") is not None
                             and usage.get("prompt_tokens") is not None) or None}
-    # Réponse vide (aucun token annoncé ou aucun texte reçu) : échec, jamais
-    # admissible. La nuit 2 a compté un llmd-ar vide comme mesure valide.
+    # Empty response (no token reported or no text received): failure, never
+    # admissible. Night 2 counted an empty llmd-ar as a valid measurement.
     texts = any(e.get("content_chars", 0) + e.get("reasoning_chars", 0) > 0
                 for e in line.get("events") or [])
     checks["output"] = bool(texts and (usage.get("completion_tokens") or 0) > 0)
     if line.get("ttft_only"):
         budget = line.get("max_tokens")
         sent = (line.get("body_params") or {}).get("max_tokens")
-        # Une sonde à 8 tokens n'a pas à produire 400 tokens. Contrôler son
-        # propre budget ne change aucune preuve des requêtes normales.
+        # An 8-token probe need not produce 400 tokens. Checking its own
+        # budget changes no proof of the normal requests.
         checks["ttft_budget"] = (is_4k(line["prompt"]) and type(budget) is int
                                   and budget > 0 and sent == budget
                                   and 0 < (usage.get("completion_tokens") or 0) <= budget)
@@ -174,8 +173,8 @@ def proofs(line, expected, cache_probe):
     elif "prompt_fnv1a64" in ingest:
         checks["ids"] = ingest["prompt_fnv1a64"] == exp["fnv1a64"]
     elif ingest.get("kind") == "offline":
-        # Calcul hors moteur, déjà bloquant dans `expect` : vrai par construction.
-        # La seule preuve mesurée côté moteur est alors `prompt_tokens`.
+        # Computed outside the engine, already blocking in `expect`: true by
+        # construction. The only proof measured engine-side is then `prompt_tokens`.
         key = "llmd_offline_fnv1a64" if line["engine"] == "llmd" else "transformers_fnv1a64"
         checks["ids"] = exp[key] == exp["fnv1a64"]
     else:
@@ -191,19 +190,19 @@ def proofs(line, expected, cache_probe):
     elif engine == "mlx" and cached is not None:
         no_reuse = cached == 0
     elif engine == "llmd":
-        # llmd n'a pas de compteur : la sonde « même document, nonce différent »
-        # de son chargement prouve (None si absente). Repli réservé à llmd ;
-        # ailleurs, compteur absent = non vérifié.
+        # llmd has no counter: the "same document, different nonce" probe of
+        # its load is the proof (None if absent). Fallback reserved to llmd;
+        # elsewhere, a missing counter means unverified.
         no_reuse = cache_probe.get(load_key(line))
     checks["no_reuse"] = no_reuse
     return checks
 
 
-# Nature de la preuve `ids` par moteur, écrite dans le rapport (protocole §5.4).
-IDS_NATURE = {"saragossa": "lecture (journal de la requête)",
-              "llama": "reconstruction serveur (/apply-template + /tokenize)",
-              "mlx": "calcul hors moteur (transformers) ; mesure moteur = prompt_tokens seul",
-              "llmd": "calcul hors moteur (tokenizer NVFP4) ; mesure moteur = prompt_tokens seul"}
+# Nature of the `ids` proof per engine, written in the report (protocol section 5.4).
+IDS_NATURE = {"saragossa": "read (request log)",
+              "llama": "server-side reconstruction (/apply-template + /tokenize)",
+              "mlx": "computed outside the engine (transformers); engine measurement = prompt_tokens only",
+              "llmd": "computed outside the engine (NVFP4 tokenizer); engine measurement = prompt_tokens only"}
 
 
 def load_key(line):
@@ -211,10 +210,10 @@ def load_key(line):
 
 
 def cache_probes(rows):
-    """Diagnostic de validation : requêtes identiques consécutives d'un même chargement.
+    """Validation diagnostic: consecutive identical requests of the same load.
 
-    Vrai si chaque second TTFT reste ≥ 80 % du premier, faux sinon ; absent
-    si le moteur n'a pas de paire mesurée.
+    True if each second TTFT stays at or above 80% of the first, false otherwise;
+    absent if the engine has no measured pair.
     """
     groups = {}
     for row in rows:
@@ -235,12 +234,12 @@ def cache_probes(rows):
 
 
 def strip_injected_prefix(line, prefix):
-    """Retire un préfixe que le serveur ajoute au contenu sans que le modèle l'ait généré.
+    """Remove a prefix the server adds to the content without the model generating it.
 
-    llama-server (`--reasoning-format none`) recopie en tête de `content` le bloc
-    `<think>\\n\\n</think>\\n\\n` déjà présent dans le prompt : `usage` ne le compte
-    pas (« Paris » + EOS = 2 tokens). Il est retiré du premier événement et du
-    texte, et la ligne le signale (`injected_prefix_stripped`).
+    llama-server (`--reasoning-format none`) copies the `<think>\\n\\n</think>\\n\\n`
+    block already present in the prompt to the head of `content`: `usage` does not
+    count it ("Paris" + EOS = 2 tokens). It is removed from the first event and
+    from the text, and the row flags it (`injected_prefix_stripped`).
     """
     if not prefix or not line.get("content", "").startswith(prefix):
         return
@@ -261,7 +260,7 @@ def load_matrix(run_dir):
 
 
 def load(run_dir):
-    """Lignes de mesure non remplacées, avec métriques, preuves et admissibilité."""
+    """Measurement rows not superseded, with metrics, proofs and admissibility."""
     run_dir = pathlib.Path(run_dir)
     matrix = load_matrix(run_dir)
     expected_path = run_dir / "prompts" / "expected.json"
@@ -290,8 +289,8 @@ def load(run_dir):
         line["throttled"] = bool(line.get("thermal_before_load")) or (
             line.get("entry_key"), line.get("run_seq"), line.get("attempt")) in throttled
         rows.append(line)
-    # Diagnostic informatif de la validation (requêtes identiques), et sonde
-    # par chargement « nonce différent », seule preuve d'absence de cache de llmd.
+    # Informative validation diagnostic (identical requests), and the per-load
+    # "different nonce" probe, the only proof of no cache for llmd.
     probes, probe_ratios = cache_probes(rows)
     nonce_probes = {load_key(o): o.get("passed") for o in others if o.get("kind") == "nonce_probe"}
     for row in rows:
@@ -304,8 +303,8 @@ def load(run_dir):
             values.append(row["proofs"]["ttft_budget"])
         row["admissibility"] = ("validation_failed" if False in values
                                 else "unverified" if None in values else "admissible")
-    # Identité greedy obligatoire pour tout spéculatif, réglage compris : la
-    # référence est l'AR apparié (même requête), lui-même admissible.
+    # Greedy identity is mandatory for every speculative config, tuning
+    # included: the reference is the paired AR (same request), itself admissible.
     apply_identity(rows, pair_function(matrix))
     return rows, others, {"cache_probe_identical_requests": probes,
                           "cache_probe_ratios": probe_ratios,
@@ -326,11 +325,11 @@ def first_divergence(a, b):
 
 
 def pair_function(matrix):
-    """Référence AR de chaque configuration spéculative, réglage compris.
+    """AR reference of each speculative configuration, tuning included.
 
-    En réglage, un candidat d'une famille spéculative se compare à
-    `tune-ref:<config AR>` (clé `reference` de la famille), mesuré dans la même
-    phase avec les mêmes nonces.
+    In tuning, a candidate of a speculative family is compared with
+    `tune-ref:<AR config>` (the family's `reference` key), measured in the same
+    phase with the same nonces.
     """
     def pair_of(config):
         if config in SPEC_PAIRS:
@@ -348,9 +347,9 @@ def request_key(row):
 
 
 def identity_checks(rows, pair_of):
-    """(ligne, verdict) des spéculatifs greedy : vrai si texte identique à une
-    référence AR admissible, faux si différent, None si la référence manque ou
-    n'est pas admissible."""
+    """(row, verdict) of the greedy speculative rows: true if the text is identical
+    to an admissible AR reference, false if different, None if the reference is
+    missing or not admissible."""
     rows = [row for row in rows if not row.get("ttft_only")]
     refs = {(row["config"],) + request_key(row): row for row in rows
             if row.get("status") == "ok" and row["sampling"] == "greedy"}
@@ -366,7 +365,7 @@ def identity_checks(rows, pair_of):
 
 
 def apply_identity(rows, pair_of):
-    """Rend non admissible tout spéculatif greedy sans identité prouvée."""
+    """Make every greedy speculative row without proven identity inadmissible."""
     for row, value in list(identity_checks(rows, pair_of)):
         row.setdefault("proofs", {})["greedy_identity"] = value
         if row["admissibility"] == "admissible" and value is not True:
@@ -374,7 +373,7 @@ def apply_identity(rows, pair_of):
 
 
 def text_identity_report(rows, pair_of):
-    """Taux d'identité, paires manquantes et premiers écarts, par configuration."""
+    """Identity rate, missing pairs and first divergences, per configuration."""
     rows = [row for row in rows if not row.get("ttft_only")]
     refs = {(row["config"],) + request_key(row): row for row in rows
             if row.get("status") == "ok" and row["sampling"] == "greedy"}
@@ -399,7 +398,7 @@ def text_identity_report(rows, pair_of):
 
 
 def repeatability(rows):
-    """Greedy, validation : requêtes identiques (graines 1 et 2) → même texte."""
+    """Greedy, validation: identical requests (seeds 1 and 2) give the same text."""
     groups = {}
     for row in rows:
         if row.get("ttft_only"):
@@ -421,7 +420,7 @@ def repeatability(rows):
 
 
 def eos_table(rows):
-    """Par moteur, N_usage − |retok(texte)| des requêtes arrêtées et tronquées."""
+    """Per engine, N_usage − |retok(text)| of the stopped and truncated requests."""
     table = {}
     for row in rows:
         if row.get("ttft_only"):
@@ -441,7 +440,7 @@ def geomean_of_medians(per_prompt):
 
 
 def observations(rows, metric):
-    """{config: {prompt: {clé d'observation: valeur}}} des lignes admissibles."""
+    """{config: {prompt: {observation key: value}}} of the admissible rows."""
     table = {}
     for row in rows:
         if row.get("ttft_only") and (metric != "ttft_s" or not is_4k(row["prompt"])):
@@ -454,10 +453,10 @@ def observations(rows, metric):
 
 
 def paired_bootstrap(a, b, rng, nested=False, planned=None):
-    """Rapport apparié par prompt (médianes sur les clés communes), moyenne géométrique.
+    """Per-prompt paired ratio (medians over the common keys), geometric mean.
 
-    IC 95 % : tirage des blocs (chargements), puis des prompts, puis des clés de
-    chaque bloc tiré. Publie les paires disponibles et manquantes.
+    95% CI: draw of the blocks (loads), then the prompts, then the keys of each
+    drawn block. Publishes the available and missing pairs.
     """
     pairs = {p: {k: (a[p][k], b[p][k]) for k in set(a[p]) & set(b[p])}
              for p in set(a) & set(b)}
@@ -478,10 +477,10 @@ def paired_bootstrap(a, b, rng, nested=False, planned=None):
     result = {"ratio": point, "ci": None, "n_prompts": len(prompts),
               "n_pairs": sum(len(v) for v in pairs.values()), "n_missing": missing}
     prompt_blocks = {p: {k[0] for k in pairs[p]} for p in prompts}
-    # Le plan décide du tirage : dans un plan croisé, des paires perdues peuvent
-    # laisser un prompt dans un seul bloc sans le rendre imbriqué.
+    # The plan decides the draw: in a crossed plan, lost pairs can leave a
+    # prompt in a single block without making it nested.
     if nested and any(len(v) != 1 for v in prompt_blocks.values()):
-        raise ValueError("bootstrap : mélange de prompts imbriqués et croisés")
+        raise ValueError("bootstrap: mix of nested and crossed prompts")
     if nested:
         result["nested_blocks"] = len({k[0] for v in pairs.values() for k in v})
     if len(prompts) < 3:
@@ -502,7 +501,7 @@ def paired_bootstrap(a, b, rng, nested=False, planned=None):
             draws.append(math.exp(statistics.fmean(logs)))
         result["ci"] = (percentile(draws, 0.025), percentile(draws, 0.975))
         return result
-    # Chemin croisé historique : aucun tirage ajouté, même ordre et même graine.
+    # Historical crossed path: no draw added, same order and same seed.
     draws = []
     for _ in range(BOOTSTRAP):
         drawn_blocks = [rng.choice(blocks) for _ in blocks]
@@ -522,37 +521,37 @@ def paired_bootstrap(a, b, rng, nested=False, planned=None):
 
 def verdict(stat, higher_is_better=True):
     if stat is None:
-        return "n/d"
+        return "n/a"
     if stat["ci"] is None:
-        return "indicatif (moins de 3 prompts)"
+        return "indicative (fewer than 3 prompts)"
     low, high = stat["ci"]
     if low <= 1 <= high or (stat.get("nested_blocks") and abs(stat["ratio"] - 1) < PRACTICAL):
         return "indistinct"
     better = (low > 1) == higher_is_better
     notable = abs(stat["ratio"] - 1) >= PRACTICAL
-    return ("meilleur" if better else "moins bon") + (" (notable)" if notable else " (< 5 %)")
+    return ("better" if better else "worse") + (" (notable)" if notable else " (< 5 %)")
 
 
 def fmt(stat, approx=False):
     if stat is None:
-        return "n/d"
+        return "n/a"
     ci = stat["ci"]
     ci_text = f" [{ci[0]:.2f}–{ci[1]:.2f}]" if ci else ""
     if stat.get("nested_blocks") == 3 and ci:
-        ci_text += " IC approximatif (3 blocs)"
+        ci_text += " approximate CI (3 blocks)"
     mark = "≈" if approx else ""
-    return f"{mark}{stat['ratio']:.2f}×{ci_text} ({stat['n_pairs']} paires, {stat['n_missing']} manquantes)"
+    return f"{mark}{stat['ratio']:.2f}×{ci_text} ({stat['n_pairs']} pairs, {stat['n_missing']} missing)"
 
 
-# (métrique, plus grand = meilleur, libellé, comparée par rapport)
-METRICS = [("delivery_tok_s", True, "débit de livraison (tok/s)", True),
+# (metric, higher is better, label, compared as a ratio)
+METRICS = [("delivery_tok_s", True, "delivery throughput (tok/s)", True),
            ("ttft_s", False, "TTFT (s)", True),
-           ("latency_L_s", False, "latence jusqu'à L tokens communs (s)", True),
-           ("total_s", False, "latence totale, longueur naturelle (s) — descriptive", False)]
+           ("latency_L_s", False, "latency to L common tokens (s)", True),
+           ("total_s", False, "total latency, natural length (s), descriptive", False)]
 
 
 def add_common_length(rows):
-    """L = plus courte sortie exacte du prompt dans le groupe ; heure du L-ième token."""
+    """L = shortest exact output of the prompt in the group; time of the L-th token."""
     rows = [row for row in rows if not row.get("ttft_only")]
     lengths = {}
     for row in rows:
@@ -563,8 +562,8 @@ def add_common_length(rows):
     for row in rows:
         m = row.get("m") or {}
         common = lengths.get((row["phase"], row["prompt"]))
-        # Mêmes lignes que celles qui fixent L : une sortie rejetée (plus courte
-        # que L) n'en reçoit pas.
+        # Same rows as those that set L: a rejected output (shorter than L)
+        # does not get one.
         if (row.get("admissibility") == "admissible" and m.get("t_at_token_s") and common
                 and len(m["t_at_token_s"]) >= common):
             m["latency_L_s"] = m["t_at_token_s"][common - 1]
@@ -578,7 +577,7 @@ def approx_configs(rows):
 
 
 def planned_keys(run_dir):
-    """Clés prévues, sondes comprises ; seules les contreparties sont comparables."""
+    """Planned keys, probes included; only counterparts are comparable."""
     keys = {}
     for path in sorted(pathlib.Path(run_dir).glob("plan*.json")):
         for entry in json.loads(path.read_text())["entries"]:
@@ -594,7 +593,7 @@ def tables(rows, reference, nested_phases=frozenset(), planned=None):
     lines = []
     for group in sorted({(r["phase"], r["prompt_kind"]) for r in rows}):
         grows = [r for r in rows if (r["phase"], r["prompt_kind"]) == group]
-        # ≈ par groupe : une requête approximative d'une autre phase ne marque pas celui-ci.
+        # ≈ per group: an approximate request from another phase does not mark this one.
         approx = approx_configs(grows)
         configs = sorted({r["config"] for r in grows})
         label = f"{group[0]} / {group[1]}"
@@ -602,7 +601,7 @@ def tables(rows, reference, nested_phases=frozenset(), planned=None):
         def common_keys(a, b):
             if planned is not None:
                 return planned.get((group[0], a), set()) & planned.get((group[0], b), set())
-            # Les journaux seuls savent aussi distinguer les sondes unilatérales.
+            # The logs alone can also tell one-sided probes apart.
             if any(r.get("ttft_only") for r in grows):
                 return ({(r["prompt"], obs_key(r)) for r in grows if r["config"] == a}
                         & {(r["prompt"], obs_key(r)) for r in grows if r["config"] == b})
@@ -612,7 +611,7 @@ def tables(rows, reference, nested_phases=frozenset(), planned=None):
             table = observations(grows, metric)
             lines.append(f"\n### {label} — {title}\n")
             if not compared:
-                lines.append("| config | médiane | N médian | requêtes |")
+                lines.append("| config | median | median N | requests |")
                 lines.append("|---|---|---|---|")
                 n_table = observations(grows, "n_text")
                 for config in configs:
@@ -622,12 +621,12 @@ def tables(rows, reference, nested_phases=frozenset(), planned=None):
                         lines.append(f"| {config} | {statistics.median(values):.2f} | "
                                      f"{statistics.median(ns):.0f} | {len(values)} |")
                 continue
-            lines.append(f"| config | médiane | rapport à {reference} [IC 95 %] | verdict |")
+            lines.append(f"| config | median | ratio to {reference} [95% CI] | verdict |")
             lines.append("|---|---|---|---|")
             for config in configs:
                 values = [v for p in table.get(config, {}).values() for v in p.values()]
                 if not values:
-                    lines.append(f"| {config} | n/d | n/d | n/d |")
+                    lines.append(f"| {config} | n/a | n/a | n/a |")
                     continue
                 is_approx = metric == "delivery_tok_s" and (config in approx or reference in approx)
                 stat = None
@@ -642,8 +641,8 @@ def tables(rows, reference, nested_phases=frozenset(), planned=None):
         spec = [c for c in configs if SPEC_PAIRS.get(c) in configs]
         if spec:
             compared = [m for m in METRICS if m[3]]
-            lines.append(f"\n### {label} — T2, gain spéculatif contre l'AR du même moteur\n")
-            lines.append("| config | contre | " + " | ".join(m[2] for m in compared) + " |")
+            lines.append(f"\n### {label} — T2, speculative gain against the same engine's AR\n")
+            lines.append("| config | against | " + " | ".join(m[2] for m in compared) + " |")
             lines.append("|---|---|" + "---|" * len(compared))
             for config in spec:
                 cells = []
@@ -661,12 +660,12 @@ def tables(rows, reference, nested_phases=frozenset(), planned=None):
 
 
 def drift(rows, nested_phases=frozenset()):
-    """Dérive de log(débit) selon le rang dans le bloc et selon l'heure, par config.
+    """Drift of log(throughput) by rank in the block and by time, per config.
 
-    Seules des observations de même charge se comparent : chaque groupe (config,
-    phase, prompt, sampling) est centré sur sa moyenne, puis la pente commune
-    intra-groupe est estimée. Les effets de prompt, de contexte, de phase et de
-    sampling ne peuvent donc pas passer pour une dérive.
+    Only observations of the same workload are compared: each group (config,
+    phase, prompt, sampling) is centered on its mean, then the common
+    within-group slope is estimated. Prompt, context, phase and sampling
+    effects therefore cannot pass for drift.
     """
     groups = {}
     for r in rows:
@@ -679,8 +678,8 @@ def drift(rows, nested_phases=frozenset()):
     result = {}
     for config in sorted({key[0] for key in groups}):
         if not any(len(points) >= 2 for key, points in groups.items() if key[0] == config):
-            result[config] = {"status": "non calculable",
-                              "reason": "aucune répétition d'un même prompt à charge comparable"}
+            result[config] = {"status": "not computable",
+                              "reason": "no repeat of the same prompt at comparable load"}
             positions = {}
             for row in rows:
                 if (row["config"] != config or row["phase"] not in nested_phases
@@ -726,10 +725,10 @@ GAP_BINS_MS = (0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500)
 
 
 def gap_histogram(rows):
-    """Écarts inter-événements de sortie par moteur et par config (requêtes `ok`).
+    """Gaps between output events per engine and per config (`ok` requests).
 
-    Sert à juger le regroupement d'événements (TCP_NODELAY, rétention) : des
-    écarts quasi nuls après un long écart signalent des événements livrés ensemble.
+    Used to judge event batching (TCP_NODELAY, buffering): near-zero gaps after
+    a long gap signal events delivered together.
     """
     hist = {}
     for row in rows:
@@ -747,7 +746,7 @@ def gap_histogram(rows):
 
 
 def int_lists(value):
-    """Toutes les listes d'entiers d'un JSON (recherche des ids dans /slots)."""
+    """All integer lists of a JSON document (looking for ids in /slots)."""
     if isinstance(value, list):
         if value and all(isinstance(item, int) for item in value):
             yield value
@@ -759,7 +758,7 @@ def int_lists(value):
 
 
 def slots_qualification(rows, others, expected):
-    """llama.cpp : /slots porte-t-il les ids de la requête, et égalent-ils la reconstruction ?"""
+    """llama.cpp: does /slots carry the request ids, and do they equal the reconstruction?"""
     from prompts import fnv1a64
 
     result = []
@@ -820,7 +819,7 @@ LOG_PATTERNS = ("bench-launch", "bench-env", "MTP actif", "drafter DFlash", "n_c
 
 
 def log_flags(loads):
-    """Lignes utiles des journaux de chargement : réglages effectifs lus, pas demandés."""
+    """Useful lines of the load logs: settings actually read, not requested."""
     flags = {}
     for load_line in loads:
         path = pathlib.Path(load_line.get("log", "")).expanduser()
@@ -837,7 +836,7 @@ def log_flags(loads):
 
 def _self_check():
     class Tok:
-        """Un caractère = un token, sauf « ab » qui fusionne."""
+        """One character = one token, except "ab" which merges."""
 
         def encode(self, text, add_special_tokens=False):
             class Out:
@@ -858,19 +857,19 @@ def _self_check():
     assert derive(injected, tok, True)["exact"]
     m = derive(line(["x", "y", "z"], 4), tok, True)
     assert m["exact"] and m["k"] == 1 and m["delivery_tok_s"] == 1.0
-    # Rafale : deux événements pour trois tokens (« y », puis « zw ») ; comptés
-    # exactement, les deux tokens du second événement partagent son heure.
+    # Burst: two events for three tokens ("y", then "zw"); counted exactly,
+    # the two tokens of the second event share its timestamp.
     m = derive(line(["y", "zw"], 3), tok, False)
     assert m["exact"] and m["event_tokens_max"] == 2 and m["k"] == 1
     assert m["t_at_token_s"] == [1.0, 2.0, 2.0] and m["delivery_tok_s"] == 2.0
-    # Rafale en tête : k = 2, débit sur le seul token suivant.
+    # Burst at the head: k = 2, throughput over the single following token.
     m = derive(line(["yz", "w"], 3), tok, False)
     assert m["exact"] and m["k"] == 2 and m["delivery_tok_s"] == 1.0
-    # Somme différente du compte du moteur : jamais exact.
+    # Sum different from the engine's count: never exact.
     assert not derive(line(["y", "zw"], 4), tok, False)["exact"]
-    # Convention EOS inconnue : jamais exact.
+    # Unknown EOS convention: never exact.
     assert not derive(line(["x", "y"], 2), tok, None)["exact"]
-    # Fusion « a » + « b » en un token : le comptage cumulé le voit (0 au 2e).
+    # "a" + "b" merged into one token: cumulative counting sees it (0 at the 2nd).
     assert not derive(line(["a", "b", "c"], 2), tok, False)["exact"]
     a = {"p1": {(0, None, 0): 2.0, (1, None, 0): 2.0},
          "p2": {(0, None, 0): 4.0, (1, None, 0): 4.0},
@@ -880,7 +879,7 @@ def _self_check():
     stat = paired_bootstrap(a, b, random.Random(1))
     assert abs(stat["ratio"] - 2.0) < 1e-9 and stat["ci"] == (2.0, 2.0)
     assert stat["n_pairs"] == 6 and stat["n_missing"] == 1
-    assert verdict(stat) == "meilleur (notable)"
+    assert verdict(stat) == "better (notable)"
     assert first_divergence("abc", "abd") == 2 and first_divergence("ab", "ab") is None
     row = {"prompt": "p", "nonce": "n", "engine": "llama", "usage": {
         "completion_tokens": 3, "prompt_tokens": 10}, "timings": {"cache_n": 4},
@@ -888,7 +887,7 @@ def _self_check():
     checks = proofs(row, {"p|n": {"prompt_tokens": 10, "fnv1a64": "aa"}}, {})
     assert checks == {"usage": True, "output": True, "prompt_tokens": True, "ids": True,
                       "no_reuse": False}
-    # Réponse vide : échec, que le moteur annonce zéro token ou aucun texte.
+    # Empty response: failure, whether the engine reports zero tokens or no text.
     assert proofs(dict(row, events=[]), {}, {})["output"] is False
     assert proofs(dict(row, usage={"completion_tokens": 0, "prompt_tokens": 10}),
                   {}, {})["output"] is False
@@ -900,7 +899,7 @@ def _self_check():
     assert proofs(row, exp, {("k", 1, 0): True})["no_reuse"] is True
     assert proofs(row, exp, {("k", 1, 0): False})["no_reuse"] is False
     assert proofs(row, exp, {("k", 1, 1): True})["no_reuse"] is None
-    # Astra v4-2 : le diagnostic temporel ne remplace pas un compteur absent hors llmd.
+    # Astra v4-2: the timing diagnostic does not replace a missing counter outside llmd.
     for engine in ("saragossa", "llama", "mlx"):
         other = dict(row, engine=engine, ingest={"kind": "log", "prompt_fnv1a64": "aa"})
         assert proofs(other, exp, {("k", 1, 0): True})["no_reuse"] is None
@@ -911,28 +910,28 @@ def _self_check():
                 "nonce": "n", "block": 0, "seed": None, "repeat": 0, "proofs": {}}
 
     pair_of = pair_function({"tuning": {"sar-mtp": {"reference": "sar-ar"}}})
-    # Astra v4-1a : spéculatif sans référence AR -> non vérifié.
+    # Astra v4-1a: speculative without an AR reference -> unverified.
     alone = [greedy("sar-mtp", "abc")]
     apply_identity(alone, pair_of)
     assert alone[0]["admissibility"] == "unverified"
-    # Référence AR elle-même non vérifiée -> non vérifié.
+    # AR reference itself unverified -> unverified.
     weak = [greedy("sar-ar", "abc", "unverified"), greedy("sar-mtp", "abc")]
     apply_identity(weak, pair_of)
     assert weak[1]["admissibility"] == "unverified"
-    # Astra v4-1b : candidat de réglage divergent de sa référence -> validation_failed.
+    # Astra v4-1b: tuning candidate diverging from its reference -> validation_failed.
     tune = [greedy("tune-ref:sar-ar", "abc", phase="tune"),
             greedy("tune:sar-mtp:1", "abd", phase="tune"),
             greedy("tune:sar-mtp:0", "abc", phase="tune")]
     apply_identity(tune, pair_of)
     assert [r["admissibility"] for r in tune] == ["admissible", "validation_failed", "admissible"]
-    # Astra v4-3 : sortie rejetée plus courte que L -> pas d'IndexError, pas de L.
+    # Astra v4-3: rejected output shorter than L -> no IndexError, no L.
     short = greedy("sar-mtp", "a", "validation_failed")
     short["m"] = {"t_at_token_s": [1.0]}
     long = greedy("sar-ar", "abcd")
     long["m"] = {"t_at_token_s": [1.0, 2.0, 3.0, 4.0]}
     add_common_length([long, short])
     assert long["m"]["latency_L_s"] == 4.0 and "latency_L_s" not in short["m"]
-    # Astra v4-6 : débit constant par prompt (100 en court, 50 en long) -> pas de dérive.
+    # Astra v4-6: constant throughput per prompt (100 short, 50 long) -> no drift.
     drift_rows = []
     for position, (prompt, rate) in enumerate([("court", 100), ("court", 100),
                                                ("long", 50), ("long", 50)]):
@@ -941,17 +940,17 @@ def _self_check():
                            "t0_wall": position * 3600, "m": {"delivery_tok_s": rate}})
     assert all(not v["flag"] and abs(v["change_over_span"]) < 1e-9
                for v in drift(drift_rows)["c"].values())
-    # Plan imbriqué sans répétition : l'absence d'estimation n'est pas une pente nulle.
+    # Nested plan without repeats: the absence of an estimate is not a zero slope.
     nested = [dict(r, prompt=f"p{i}") for i, r in enumerate(drift_rows)]
     assert drift(nested)["c"] == {
-        "status": "non calculable",
-        "reason": "aucune répétition d'un même prompt à charge comparable"}
+        "status": "not computable",
+        "reason": "no repeat of the same prompt at comparable load"}
     _bootstrap_check()
     _ttft_check()
 
 
 def _bootstrap_check():
-    """Référence croisée avant modification, effet imbriqué et mélange refusé."""
+    """Crossed reference before modification, nested effect and mix rejected."""
     a = {f"p{p}": {(b, 11, r): (p + 1) * (b + 2) + r
                    for b in range(3) for r in range(2)} for p in range(4)}
     b = {p: {k: v / (1.2 + k[0] / 10 + int(p[1:]) / 20) for k, v in vals.items()}
@@ -961,23 +960,23 @@ def _bootstrap_check():
         "ratio": 1.3756205489812807, "ci": (1.236812780528175, 1.5119264488002242),
         "n_prompts": 4, "n_pairs": 24, "n_missing": 0}
     assert rng.random() == 0.015817104630740264
-    # Chaque bloc porte son propre effet : 1, 2, 4. Avec trois blocs tirés,
-    # les queues à 2,5 % sont les tirages trois fois 1 ou trois fois 4.
+    # Each block carries its own effect: 1, 2, 4. With three drawn blocks,
+    # the 2.5% tails are the draws of three times 1 or three times 4.
     b = {f"p{block}-{p}": {(block, 11, r): 3.0 + p + r for r in range(2)}
          for block in range(3) for p in range(3)}
     a = {p: {k: v * 2**k[0] for k, v in vals.items()} for p, vals in b.items()}
     stat = paired_bootstrap(a, b, random.Random(17), nested=True)
     assert abs(stat["ratio"] - 2.0) < 1e-9 and stat["ci"] == (1.0, 4.0)
     assert stat["n_prompts"] == 9 and stat["n_pairs"] == 18 and stat["n_missing"] == 0
-    assert stat["nested_blocks"] == 3 and "IC approximatif (3 blocs)" in fmt(stat)
+    assert stat["nested_blocks"] == 3 and "approximate CI (3 blocks)" in fmt(stat)
     small = dict(stat, ratio=1.02, ci=(1.01, 1.03))
     assert verdict(small) == "indistinct"
-    assert verdict(dict(small, nested_blocks=0)) == "meilleur (< 5 %)"
-    assert verdict(dict(small, ratio=1.08, ci=(1.06, 1.1))) == "meilleur (notable)"
-    assert verdict(dict(small, ratio=0.92, ci=(0.90, 0.94))) == "moins bon (notable)"
+    assert verdict(dict(small, nested_blocks=0)) == "better (< 5 %)"
+    assert verdict(dict(small, ratio=1.08, ci=(1.06, 1.1))) == "better (notable)"
+    assert verdict(dict(small, ratio=0.92, ci=(0.90, 0.94))) == "worse (notable)"
     assert verdict(dict(small, ratio=1.08, ci=(0.99, 1.1))) == "indistinct"
-    assert "IC approximatif" not in fmt(dict(small, nested_blocks=0))
-    # Refus même sous le seuil de trois prompts et avant tout tirage.
+    assert "approximate CI" not in fmt(dict(small, nested_blocks=0))
+    # Rejected even below the three-prompt threshold and before any draw.
     for count in (2, 3):
         mixed = {p: dict(a[p]) for p in list(a)[:count]}
         mixed[next(iter(mixed))][(1, 11, 0)] = 3.0
@@ -985,18 +984,18 @@ def _bootstrap_check():
         state = rng.getstate()
         try:
             paired_bootstrap(mixed, mixed, rng, nested=True)
-            raise AssertionError("bootstrap mixte accepté")
+            raise AssertionError("mixed bootstrap accepted")
         except ValueError as error:
-            assert "mélange" in str(error)
+            assert "mix" in str(error)
         assert rng.getstate() == state
-    # Plan croisé avec paires perdues (cas réel de la nuit 5) : accepté.
+    # Crossed plan with lost pairs (real case from night 5): accepted.
     lost = {"p0": {(0, 11, 0): 2.0}, "p1": {(0, 11, 0): 3.0, (1, 11, 0): 3.0},
             "p2": {(1, 11, 0): 4.0, (2, 11, 0): 4.0}}
     assert paired_bootstrap(lost, lost, random.Random(17))["ci"] == (1.0, 1.0)
 
 
 def _ttft_check():
-    """Sondes à 8 tokens : mêmes preuves, TTFT seul et aucun effet sur L."""
+    """8-token probes: same proofs, TTFT only and no effect on L."""
     import copy
     import tempfile
     from unittest.mock import patch
@@ -1032,7 +1031,7 @@ def _ttft_check():
     assert short["m"]["ttft_s"] == 1.0
     assert not {"delivery_tok_s", "t_at_token_s", "total_s", "latency_L_s"} & short["m"].keys()
     assert observations([short], "ttft_s") == {"sar-ar": {"code4k-1": {(0, None, 1): 1.0}}}
-    # Même une ancienne ligne enrichie de métriques ne peut contaminer les agrégats.
+    # Even an old row enriched with metrics cannot contaminate the aggregates.
     short["m"].update(delivery_tok_s=10000, total_s=8, t_at_token_s=list(range(1, 9)))
     for metric in ("delivery_tok_s", "latency_L_s", "total_s", "n_usage"):
         assert observations([short], metric) == {}
@@ -1041,7 +1040,7 @@ def _ttft_check():
     add_common_length([long, short])
     assert long["m"]["common_length"] == 400 and "latency_L_s" not in short["m"]
     assert approx_configs([long, short]) == set()
-    other = dict(short, config="mlx-ar", content="autre sortie")
+    other = dict(short, config="mlx-ar", content="other output")
     assert text_identity_report([long, short, other], CROSS_PAIRS.get) == {}
     speculative = dict(short, config="sar-mtp")
     assert list(identity_checks([short, speculative], SPEC_PAIRS.get)) == []
@@ -1097,7 +1096,7 @@ if __name__ == "__main__":
     }
     (run_dir / "analysis.json").write_text(json.dumps(report, indent=1, ensure_ascii=False,
                                                       default=str))
-    # Tableaux d'abord : ils calculent latency_L_s, publiée ensuite par requête.
+    # Tables first: they compute latency_L_s, published afterwards per request.
     (run_dir / "tables.md").write_text(tables(rows, reference, nested_phases, planned_keys(run_dir)))
     keep = ("phase", "block", "config", "prompt", "prompt_kind", "seed", "repeat", "status",
             "admissibility", "throttled", "proofs", "request_id")

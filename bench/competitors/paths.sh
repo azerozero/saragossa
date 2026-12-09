@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Chemins du bench concurrents, seule source pour les scripts et Python
-# (`config.py` lit ce fichier). Les valeurs locales viennent de `local.env`
-# (non versionné, voir `local.env.example`) ou de l'environnement.
+# Competitor bench paths, the single source for scripts and Python
+# (`config.py` reads this file). Local values come from `local.env`
+# (untracked, see `local.env.example`) or from the environment.
 _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${BENCH_ENV:-${_here}/local.env}" ]]; then
   # shellcheck source=/dev/null
@@ -9,10 +9,10 @@ if [[ -f "${BENCH_ENV:-${_here}/local.env}" ]]; then
 fi
 
 REPO="${REPO:-$(cd "${_here}/../.." && pwd)}"
-: "${MODELS:?MODELS non défini (local.env)}"
-: "${AI_MODEL:?AI_MODEL non défini (local.env)}"
-: "${RUST_SRC:?RUST_SRC non défini (local.env)}"
-: "${CORPUS_DIR:?CORPUS_DIR non défini (local.env)}"
+: "${MODELS:?MODELS not set (local.env)}"
+: "${AI_MODEL:?AI_MODEL not set (local.env)}"
+: "${RUST_SRC:?RUST_SRC not set (local.env)}"
+: "${CORPUS_DIR:?CORPUS_DIR not set (local.env)}"
 
 MLX_CKPT="${BENCH_MLX_CKPT:-${MLX_CKPT:-${MODELS}/Qwen3.8-27B-4bit}}"
 MLX_VENV="${MLX_VENV:-${MODELS}/mlxenv}"
@@ -35,14 +35,14 @@ SARAGOSSA_BIN="${SARAGOSSA_BIN:-${REPO}/target/release/saragossa}"
 
 BENCH_MLX_CKPT="${BENCH_MLX_CKPT:-}"
 
-# Clés exportées vers Python (config.py), lues par le script qui source ce fichier.
+# Keys exported to Python (config.py), read by the script that sources this file.
 # shellcheck disable=SC2034
 BENCH_PATH_KEYS=(BENCH_MLX_CKPT REPO MODELS AI_MODEL RUST_SRC CORPUS_DIR MLX_CKPT MLX_VENV NVFP4_CKPT
   DFLASH_DIR GGUF_SRC_DIR GGUF_DIR GGUF_BF16 GGUF_MTP_BF16 GGUF_Q4_0 GGUF_Q4_K_M GGUF_MTP
   GGUF_DFLASH WIKITEXT_TRAIN WIKITEXT_TEST SARAGOSSA_BIN)
 
-# Affiche la commande exacte sur stderr (journal du moteur), puis l'exécute :
-# le PID suivi par l'ordonnanceur est celui du moteur.
+# Prints the exact command on stderr (engine log), then execs it:
+# the PID tracked by the scheduler is the engine's.
 run_engine() {
   printf 'bench-launch:' >&2
   printf ' %q' "$@" >&2

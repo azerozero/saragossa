@@ -1,13 +1,13 @@
-"""Recopie un modèle avec des shards safetensors à données alignées sur 16 Ko.
+"""Copy a model with safetensors shards whose data is aligned to 16 KiB.
 
-MLX écrit un en-tête JSON de longueur quelconque : les données commencent à un
-offset impair et `SARAGOSSA_RUST_MMAP_WEIGHTS=1` ne peut pas les envelopper
-sans copie. L'en-tête est complété d'espaces (permis par le format) pour que
-les données commencent sur une page ; les offsets relatifs, déjà alignés sur
-16 octets par MLX, restent inchangés. Les autres fichiers, hors fichiers
-cachés, sont des liens symboliques vers la source.
+MLX writes a JSON header of arbitrary length: the data starts at an odd
+offset and `SARAGOSSA_RUST_MMAP_WEIGHTS=1` cannot wrap it without a copy.
+The header is padded with spaces (allowed by the format) so that the data
+starts on a page boundary; the relative offsets, already aligned to
+16 bytes by MLX, stay unchanged. The other files, except hidden files, are
+symbolic links to the source.
 
-Usage : python3 -I tools/quant/safetensors_align.py SOURCE DESTINATION
+Usage: python3 -I tools/quant/safetensors_align.py SOURCE DESTINATION
 """
 import json
 import shutil
@@ -34,12 +34,12 @@ def align(source: Path, destination: Path) -> None:
 def main() -> None:
     source, destination = (Path(arg).resolve() for arg in sys.argv[1:3])
     if destination.is_relative_to(source):
-        sys.exit(f"destination {destination} sous la source {source}")
+        sys.exit(f"destination {destination} is under the source {source}")
     destination.mkdir(parents=True)
     for path in sorted(source.iterdir()):
         target = destination / path.name
         if path.name.startswith("."):
-            # Caches et métadonnées git restent propres à la source.
+            # Caches and git metadata stay specific to the source.
             continue
         if path.suffix == ".safetensors":
             align(path, target)

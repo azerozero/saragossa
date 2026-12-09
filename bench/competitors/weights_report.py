@@ -1,9 +1,9 @@
-"""Ventilation des octets de poids par catégorie (GGUF et safetensors).
+"""Weight bytes broken down by category (GGUF and safetensors).
 
-Stdlib seulement. Les tailles viennent des offsets du fichier (padding
-d'alignement compris), pas d'une estimation par type.
+Stdlib only. Sizes come from the file offsets (alignment padding
+included), not from a per-type estimate.
 
-Usage : python3 -I weights_report.py FICHIER_OU_DOSSIER... > weights.json
+Usage: python3 -I weights_report.py FILE_OR_DIRECTORY... > weights.json
 """
 
 import hashlib
@@ -18,13 +18,13 @@ GGUF_TYPES = {
     20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16",
 }
 
-# Taille fixe des scalaires GGUF par identifiant de type de valeur.
+# Fixed size of GGUF scalars, by value type id.
 _SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
             10: "Q", 11: "q", 12: "d"}
 
 
 def category(name):
-    """Catégorie d'un tenseur d'après son nom (conventions HF, MLX et GGUF)."""
+    """Category of a tensor from its name (HF, MLX and GGUF conventions)."""
     lowered = name.lower()
     if "mtp" in lowered or "nextn" in lowered:
         return "mtp"
@@ -57,16 +57,16 @@ class _Reader:
         if kind == 9:
             item_kind, count = self.unpack("IQ")
             return [self.value(item_kind) for _ in range(count)]
-        raise ValueError(f"type de valeur GGUF inconnu: {kind}")
+        raise ValueError(f"unknown GGUF value type: {kind}")
 
 
 def gguf_tensors(path):
-    """(nom, type, octets) de chaque tenseur d'un GGUF, et ses métadonnées utiles."""
+    """(name, type, bytes) of each tensor in a GGUF, and its useful metadata."""
     size = path.stat().st_size
     with path.open("rb") as handle:
         reader = _Reader(handle)
         if handle.read(4) != b"GGUF":
-            raise ValueError(f"{path}: magie GGUF absente")
+            raise ValueError(f"{path}: GGUF magic missing")
         (version,) = reader.unpack("I")
         n_tensors, n_kv = reader.unpack("QQ")
         meta = {}
@@ -74,7 +74,7 @@ def gguf_tensors(path):
             key = reader.string()
             (kind,) = reader.unpack("I")
             value = reader.value(kind)
-            # Les tableaux (vocabulaire, merges) ne servent pas au rapport.
+            # Arrays (vocabulary, merges) are not used in the report.
             if not isinstance(value, list):
                 meta[key] = value
         infos = []
@@ -117,16 +117,16 @@ def safetensors_tensors(path):
 def report(path):
     files = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
     if not files:
-        raise ValueError(f"{path}: aucun fichier de poids")
+        raise ValueError(f"{path}: no weight file")
     per_file = []
     categories = {}
     for file in files:
         reader = gguf_tensors if file.suffix == ".gguf" else safetensors_tensors
         header, tensors = reader(file)
         per_file.append({"file": file.name, "bytes_on_disk": file.stat().st_size, **header})
-        # Un fichier de tête MTP (sidecar MLX, GGUF mtp-*) est MTP en entier :
-        # ses tenseurs n'en portent pas toujours le nom. Sa propre copie des
-        # embeddings ou de la tête de sortie reste distinguée (mtp/embeddings).
+        # An MTP head file (MLX sidecar, GGUF mtp-*) is MTP as a whole:
+        # its tensors do not always carry the name. Its own copy of the
+        # embeddings or of the output head stays distinct (mtp/embeddings).
         whole_file_mtp = "mtp" in file.name.lower()
         for name, dtype, nbytes, _ in tensors:
             kind = category(name)

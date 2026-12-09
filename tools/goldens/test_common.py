@@ -1,4 +1,4 @@
-"""Garde des captures : stdlib seule, aucun import de moteur ni modèle."""
+"""Capture guard: stdlib only, no engine or model import."""
 import importlib
 import importlib.metadata
 import sys

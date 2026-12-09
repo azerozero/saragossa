@@ -1,4 +1,4 @@
-"""Régressions du flux safetensors ; --mlx-cpu vérifie les payloads bit à bit."""
+"""Safetensors stream regressions; --mlx-cpu checks the payloads bit for bit."""
 import hashlib
 import json
 from pathlib import Path
@@ -20,7 +20,7 @@ def payload_hash(tensor):
 
 
 def stdlib_checks():
-    # Une longue entrée ne doit pas créer une longue file de blocs en mémoire.
+    # A long input must not create a long queue of blocks in memory.
     class Future:
         def __init__(self, pool, value):
             self.pool, self.value = pool, value
@@ -54,13 +54,13 @@ def stdlib_checks():
         for paths in ([path, path],):
             try:
                 tensor_stream.catalog(paths)
-                raise AssertionError("doublon accepté")
+                raise AssertionError("duplicate accepted")
             except ValueError:
                 pass
         path.write_bytes(path.read_bytes()[:-1])
         try:
             tensor_stream.catalog([path])
-            raise AssertionError("payload tronqué accepté")
+            raise AssertionError("truncated payload accepted")
         except ValueError:
             pass
         with patch.object(tensor_stream.shutil, "disk_usage") as usage:
@@ -71,10 +71,10 @@ def stdlib_checks():
             usage.return_value.free = 29 * 2**30
             try:
                 tensor_stream.copy_shard(path, root / "out", 30)
-                raise AssertionError("réserve disque ignorée")
+                raise AssertionError("disk reserve ignored")
             except OSError:
                 assert (root / "out").stat().st_size == 0
-    print("tensor_stream: en-têtes, doublons, troncature et réserve disque ok")
+    print("tensor_stream: headers, duplicates, truncation and disk reserve ok")
 
 
 def mlx_checks():
@@ -86,11 +86,11 @@ def mlx_checks():
         source, template = root / "source", root / "template"
         source.mkdir()
         template.mkdir()
-        # Plusieurs experts et un bloc traversant leur frontière.
+        # Several experts and a block crossing their boundary.
         x = mx.array(np.random.default_rng(17).normal(size=(2, 14, 128)), mx.bfloat16)
         fused = "model.language_model.layers.0.experts.gate_up_proj"
         mx.save_safetensors(str(source / "model.safetensors"), {fused: x})
-        # convert_ls exige le tokenizer source et le recopie à l'identique.
+        # convert_ls requires the source tokenizer and copies it verbatim.
         (source / "tokenizer.json").write_text('{"fixture": true}')
         bases = ["language_model.model.layers.0.experts.switch_glu." + p
                  for p in ("gate_proj", "up_proj")]
@@ -130,7 +130,7 @@ def mlx_checks():
                 assert (destination / "tokenizer.json").read_bytes() == (source / "tokenizer.json").read_bytes()
                 checked += 1
     assert checked == 10, checked
-    print("tensor_stream: SHA-256 identiques 3/4/5/6/8 bits, blend, experts et shards croisés")
+    print("tensor_stream: identical SHA-256 for 3/4/5/6/8 bits, blend, crossed experts and shards")
 
 
 if __name__ == "__main__":
@@ -138,4 +138,4 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--mlx-cpu"]:
         mlx_checks()
     elif sys.argv[1:]:
-        raise SystemExit("seul argument accepté : --mlx-cpu")
+        raise SystemExit("only accepted argument: --mlx-cpu")

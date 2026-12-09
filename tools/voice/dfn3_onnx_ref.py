@@ -1,12 +1,12 @@
-"""Oracle onnxruntime du réseau DFN3 exporté (enc → erb_dec, df_dec), sans DSP.
+"""onnxruntime oracle of the exported DFN3 network (enc → erb_dec, df_dec), without DSP.
 
-Usage : dfn3_onnx_ref.py <export_dir> <golden_dfn3.safetensors> <out.safetensors>
+Usage: dfn3_onnx_ref.py <export_dir> <golden_dfn3.safetensors> <out.safetensors>
 
-Rejoue les features `erb_feat` [T, 32] et `spec_feat` [T, 96, 2] d'un golden
-existant (`dfn3_ref.py` : elles ne dépendent pas du modèle) dans les trois
-graphes ONNX, sur toute la séquence d'un coup, et écrit les entrées, le masque
-[T, 32], les coefficients DF [T, 96, 10] et le LSNR [T]. Sans anticipation
-(`conv_lookahead = 0`), la trame τ du réseau lit la feature τ.
+Replays the `erb_feat` [T, 32] and `spec_feat` [T, 96, 2] features of an existing
+golden (`dfn3_ref.py`: they do not depend on the model) through the three
+ONNX graphs, over the whole sequence at once, and writes the inputs, the mask
+[T, 32], the DF coefficients [T, 96, 10] and the LSNR [T]. Without lookahead
+(`conv_lookahead = 0`), network frame τ reads feature τ.
 """
 import sys
 from pathlib import Path
@@ -41,4 +41,4 @@ save_file(
     },
     dst,
 )
-print(f"{mask.shape[0]} trames -> {dst}")
+print(f"{mask.shape[0]} frames -> {dst}")

@@ -1,10 +1,10 @@
-"""Disjonction du corpus de calibration et des prompts réservés : SHA exact, préfixe et n-grammes de 64 tokens.
+"""Disjointness of the calibration corpus and the reserved prompts: exact SHA, prefix and 64-token n-grams.
 
   python3 -I -B calib_disjoint.py tools/quant DL_CALIB TOKENIZER_JSON > disjoint.json
 
-DL_CALIB contient les pages no_robots/ et aya/ lues par calib_corpus.py. Exige
-le paquet tokenizers. Chaque compteur doit valoir 0 ; un prompt touché est
-cité par son SHA-256, jamais par son texte.
+DL_CALIB contains the no_robots/ and aya/ pages read by calib_corpus.py. Requires
+the tokenizers package. Every counter must be 0; a prompt that hits is
+reported by its SHA-256, never by its text.
 """
 import hashlib, json, sys, unicodedata
 from pathlib import Path
@@ -15,7 +15,7 @@ from prompt_sets import _rows
 from imatrix import reserved_prompts
 dl, tok = Path(sys.argv[2]), Tokenizer.from_file(sys.argv[3])
 docs = [no_robots_text(r) for _, r in _rows(dl / "no_robots")][:NR_ROWS] + [aya_text(r) for _, r in _rows(dl / "aya")]
-# Unités comparées : chaque document et chacun de ses messages (question, réponse).
+# Compared units: each document and each of its messages (question, answer).
 units = set()
 for _, r in _rows(dl / "no_robots"):
     units.update(m["content"] for m in r["messages"])
@@ -43,7 +43,7 @@ for p in prompts:
     if sha(p) in unit_sha or sha(p.strip()) in unit_sha: hit.append("exact_sha")
     if len(ids) >= N and tuple(ids[:N]) in prefixes: hit.append("prefix")
     if len(ids) >= N and any(hash(tuple(ids[i:i + N])) in grams for i in range(len(ids) - N + 1)): hit.append("ngram_hits")
-    if len(ids) < N:  # prompt plus court que 64 tokens : recherche de la séquence entière
+    if len(ids) < N:  # prompt shorter than 64 tokens: search for the whole sequence
         t = tuple(ids)
         if any(any(tuple(d[i:i + len(t)]) == t for i in range(len(d) - len(t) + 1)) for d in full): hit.append("short_contained")
     if norm(p) in corpus_norm: hit.append("normalized_contained")

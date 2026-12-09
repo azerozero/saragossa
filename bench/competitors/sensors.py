@@ -1,7 +1,7 @@
-"""Collecte macmon continue, facultative, hors du chemin chronométré (stdlib).
+"""Continuous, optional macmon collection, outside the timed path (stdlib).
 
-Les lignes brutes restent dans sensors.jsonl. Les horodatages monotones de
-réception servent à sélectionner les échantillons de chaque requête.
+Raw lines stay in sensors.jsonl. The monotonic receive timestamps are used
+to select the samples of each request.
 """
 
 import ctypes
@@ -15,7 +15,7 @@ import time
 
 
 def pmset(*args):
-    """Lecture bornée ; les erreurs sont des informations, jamais une panne du run."""
+    """Bounded read; errors are information, never a run failure."""
     try:
         return subprocess.run(["pmset", "-g", *args], capture_output=True, text=True,
                               check=True, timeout=3).stdout, None
@@ -38,12 +38,12 @@ def power_state():
 
 def validate_power(state):
     if state["on_ac"] is False or state["low_power"] is True:
-        raise SystemExit("alimentation : secteur requis et mode basse consommation désactivé ; "
-                         "campagne arrêtée, reprise possible")
+        raise SystemExit("power: AC power required and low power mode disabled; "
+                         "campaign stopped, can be resumed")
 
 
 def thermal_pressure():
-    """Niveau `OSThermalPressureLevel` par notify(3), nul si illisible."""
+    """`OSThermalPressureLevel` level via notify(3), None if unreadable."""
     try:
         lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
         token, level = ctypes.c_int(), ctypes.c_uint64()
@@ -60,7 +60,7 @@ def thermal_pressure():
 
 
 def soc_sensors():
-    """Capteurs macmon informatifs ; zéro reste une mesure pour les ventilateurs."""
+    """Informational macmon sensors; zero remains a valid reading for fans."""
     empty = {"cpu_temp_c": None, "gpu_temp_c": None, "fan_rpm": None,
              "sys_power_w": None}
 
@@ -82,8 +82,8 @@ def soc_sensors():
 
 
 def thermal(sampler=None):
-    """État de `pmset -g therm` : bridé si un niveau d'alerte est enregistré
-    ou si une limite de vitesse CPU inférieure à 100 est annoncée."""
+    """State from `pmset -g therm`: throttled if a warning level is recorded
+    or if a CPU speed limit below 100 is reported."""
     out, error = pmset("therm")
     lines = [line.strip() for line in out.splitlines() if line.strip()]
     throttled = False
@@ -101,10 +101,10 @@ def thermal(sampler=None):
 
 
 def wait_idle(matrix, sampler, *, require_sensor=False):
-    """Trois lectures distinctes sous le seuil.
+    """Three distinct readings below the threshold.
 
-    Par défaut, capteur absent : pas d'attente (matrice et nuit inchangées).
-    require_sensor attend son rétablissement jusqu'au plafond et trace la preuve.
+    By default, with the sensor missing: no wait (matrix and night run unchanged).
+    require_sensor waits for it to come back, up to the ceiling, and records the evidence.
     """
     start = time.monotonic()
     deadline = start + matrix.get("busy_wait_max_s", 300)
@@ -141,7 +141,7 @@ def positive(value):
 
 
 def rpm(value):
-    """Vitesse de ventilateur : 0 est une vraie mesure, ventilateur arrêté."""
+    """Fan speed: 0 is a real reading, fan stopped."""
     return (value if type(value) in (int, float) and math.isfinite(value)
             and value >= 0 else None)
 
@@ -179,7 +179,7 @@ def summarize(samples):
 
 
 class Sampler:
-    """Un processus et un lecteur par run ; aucune E/S dans snapshot/latest."""
+    """One process and one reader per run; no I/O in snapshot/latest."""
 
     def __init__(self, path):
         self.path = pathlib.Path(path)
@@ -388,7 +388,7 @@ def _self_check():
                     proc.poll.return_value = 1
                     assert sampler.latest() == (None, {})
                     assert sampler.snapshot(0, time.perf_counter_ns()) == summarize([])
-                    raise SystemExit("arrêt")
+                    raise SystemExit("stop")
             except SystemExit:
                 pass
         launch.assert_called_once_with(["macmon", "pipe", "-i", "1000"],
@@ -410,4 +410,4 @@ def _self_check():
 
 if __name__ == "__main__":
     _self_check()
-    print("sensors: auto-test ok")
+    print("sensors: self-test ok")

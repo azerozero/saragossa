@@ -1,16 +1,16 @@
-"""Fixture N1 : petit modèle qwen4_exp aléatoire, exactement représentable en q4e8.
+"""N1 fixture: small random qwen4_exp model, exactly representable in q4e8.
 
-Écrit `<sortie>/source/` (checkpoint au format FP8 officiel attendu par
-`convert-qwen4exp`) et `<sortie>/golden.safetensors` (sorties officielles
-transformers 5.20.2, f32, sdpa, eval). Les poids sont choisis pour que la
-conversion soit sans perte :
-  - experts : e4m3 entiers dans [-8, 7] × échelle 2^-6, chaque groupe de 64
-    contient -8 et 7 → u4 exact ;
-  - denses u8 : entiers [-128, 127] × 2^-10, chaque groupe contient les deux
-    extrêmes → u8 exact ;
-  - lm_head u6 : entiers [-32, 31] × 2^-8 → u6 exact ;
-  - copies (normes, conv, routeur, gates…) : bf16 quelconques.
-Usage : python -I tools/flashnext/make_mini_fixture.py tests/fixtures/qwen4exp_mini
+Writes `<output>/source/` (checkpoint in the official FP8 format expected by
+`convert-qwen4exp`) and `<output>/golden.safetensors` (official transformers
+5.20.2 outputs, f32, sdpa, eval). The weights are chosen so that the
+conversion is lossless:
+  - experts: integer e4m3 in [-8, 7] × scale 2^-6, each group of 64
+    contains -8 and 7 → exact u4;
+  - dense u8: integers [-128, 127] × 2^-10, each group contains both
+    extremes → exact u8;
+  - lm_head u6: integers [-32, 31] × 2^-8 → exact u6;
+  - copies (norms, conv, router, gates…): arbitrary bf16.
+Usage: python -I tools/flashnext/make_mini_fixture.py tests/fixtures/qwen4exp_mini
 """
 
 import json
@@ -88,7 +88,7 @@ def bf16_round(t):
 
 
 def grid(shape, lo, hi, step, gen, group=64):
-    """Entiers dans [lo, hi] × step, chaque groupe de `group` colonnes contenant lo et hi."""
+    """Integers in [lo, hi] × step, each group of `group` columns containing lo and hi."""
     ints = torch.randint(lo, hi + 1, shape, generator=gen)
     flat = ints.reshape(-1, shape[-1])
     for start in range(0, shape[-1], group):
@@ -117,12 +117,12 @@ def main(out):
         shape = tuple(param.shape)
         leaf = name.split(".")[-2] if name.endswith(".weight") else name.split(".")[-1]
         if "ngram_embedding" in name:
-            continue  # table n-gram : remplie plus bas en e4m3 × échelle
+            continue  # n-gram table: filled in below in e4m3 × scale
         if name.endswith("layer_multipliers") or name.endswith("vocab_sizes") or name.endswith("heads_offsets"):
             sd[name] = param.clone()
             continue
         if ".mlp.experts." in name:
-            continue  # experts : plus bas
+            continue  # experts: further below
         if name == "lm_head.weight":
             sd[name] = grid(shape, -32, 31, 2.0 ** -8, gen)
         elif leaf in exact_u8 or (".shared_expert." in name):
@@ -138,7 +138,7 @@ def main(out):
         else:  # conv, routeur, gates, block_inject, in_proj_a/b
             sd[name] = bf16_round(torch.empty(shape).uniform_(-0.3, 0.3, generator=gen))
 
-    # Experts : e4m3 entiers [-8, 7] × 2^-6 par expert ; échelle par bloc 2^-6.
+    # Experts: integer e4m3 [-8, 7] × 2^-6 per expert; block scale 2^-6.
     expert_src = {}
     for layer in range(config.num_hidden_layers):
         prefix = f"model.layers.{layer}.mlp.experts."
@@ -159,7 +159,7 @@ def main(out):
         sd[prefix + "gate_up_proj"] = gate_up
         sd[prefix + "down_proj"] = down
 
-    # Table n-gram : e4m3 aléatoires (sans NaN) × échelle per-tensor bf16.
+    # N-gram table: random e4m3 (no NaN) × per-tensor bf16 scale.
     ple = model.model.layers[1].ple.ple_embedding
     rows, width = ple.ngram_embedding.weight.shape
     codes = torch.randint(0, 254, (rows, width), generator=gen).to(torch.uint8)
@@ -171,7 +171,7 @@ def main(out):
     missing, unexpected = model.load_state_dict(sd, strict=False)
     assert not unexpected and not missing, (missing, unexpected)
 
-    # Entrées : un EOS au milieu (redémarrage du contexte n-gram).
+    # Inputs: an EOS in the middle (restarts the n-gram context).
     ids = torch.randint(6, config.vocab_size, (1, TOKENS), generator=gen)
     ids[0, 17] = EOS
     last = config.num_hidden_layers - 1
@@ -188,26 +188,26 @@ def main(out):
         if layer.layer_type != "linear_attention":
             layer.self_attn.indexer.register_forward_hook(
                 lambda _m, _i, out: captures.__setitem__("qsa", out.clone()))
-    # Sortie de la dernière couche (visible sinon seulement à travers le mixer).
+    # Output of the last layer (otherwise only visible through the mixer).
     model.model.layers[last].register_forward_hook(
         lambda _m, _i, out: captures.__setitem__("last", (out[0] if isinstance(out, tuple) else out).clone()))
     with TopkCapture() as topk:
         result = model(input_ids=ids, output_hidden_states=True, use_cache=False)
-    hidden = result.hidden_states  # (entrée, couches 0..L-2, sortie du mixer final)
+    hidden = result.hidden_states  # (input, layers 0..L-2, output of the final mixer)
     assert len(hidden) == config.num_hidden_layers + 1
 
-    # Marge des routeurs au seuil : le golden doit être non ambigu sur le routage.
+    # Router margin at the threshold: the golden must be unambiguous on routing.
     worst = float("inf")
     for logits in captures["router"].values():
         probs = torch.softmax(logits.float(), dim=-1).sort(dim=-1, descending=True).values
         k = config.num_experts_per_tok
         worst = min(worst, float((probs[:, k - 1] - probs[:, k]).min()))
-    assert worst > 1e-4, f"marge des routeurs {worst:.2e} : changer de graine"
-    print("marge minimale des routeurs", worst)
+    assert worst > 1e-4, f"router margin {worst:.2e}: change the seed"
+    print("minimum router margin", worst)
 
     golden = {"input_ids": ("I64", ids.shape[1:], ids[0].numpy().astype(np.int64).tobytes()),
               "logits": ("F32", result.logits.shape[1:], result.logits[0].float().numpy().tobytes())}
-    # L'embedding (u8 exact) n'est pas figé : le test Rust le recalcule à l'identique.
+    # The embedding (exact u8) is not frozen: the Rust test recomputes it identically.
     for index in range(config.num_hidden_layers - 1):
         h = hidden[index + 1][0].float()
         golden[f"layer.{index}"] = ("F32", h.shape, h.numpy().tobytes())
@@ -221,7 +221,7 @@ def main(out):
         golden[f"router_logits.{index}"] = ("F32", logits.shape, logits.numpy().tobytes())
     q = captures["qsa"][0, 0].to(torch.uint8)
     golden[f"qsa_mask.{last}"] = ("U8", q.shape, q.numpy().tobytes())
-    # Scores torch de l'indexeur par requête (vides sans bloc complet).
+    # Torch indexer scores per query (empty without a full block).
     compress = config.indexer_compress_ratio
     rows_scores, it = [], iter(topk.indexer)
     for i in range(TOKENS):
@@ -231,8 +231,8 @@ def main(out):
     golden[f"qsa_scores.{last}"] = ("F32", flat.shape, flat.tobytes())
     golden[f"qsa_offsets.{last}"] = ("I64", offsets.shape, offsets.tobytes())
 
-    # Golden QSA à marge nette : module d'attention officiel de la dernière couche
-    # seul, entrée aléatoire, graine cherchée jusqu'à une marge > 1e-3 au seuil.
+    # QSA golden with a clear margin: official attention module of the last layer
+    # alone, random input, seed searched until a margin > 1e-3 at the threshold.
     attn = model.model.layers[last].self_attn
     keep = config.indexer_budget // compress
     pos = M.Qwen4ExpTextRotaryEmbedding(config)(
@@ -251,15 +251,15 @@ def main(out):
         if margins and min(margins) > 1e-3:
             break
     else:
-        raise SystemExit("aucune entrée QSA à marge nette")
-    print("golden QSA net : tentative", attempt, "marge", min(margins))
+        raise SystemExit("no QSA input with a clear margin")
+    print("clear-margin QSA golden: attempt", attempt, "margin", min(margins))
     golden["qsa_clear.x"] = ("F32", x.shape[1:], x[0].numpy().tobytes())
     golden["qsa_clear.out"] = ("F32", out_x.shape[1:], out_x[0].float().numpy().tobytes())
     m = sel["m"][0, 0].to(torch.uint8)
     golden["qsa_clear.mask"] = ("U8", m.shape, m.numpy().tobytes())
     write_safetensors(out / "golden.safetensors", golden)
 
-    # Source au format FP8 officiel (noms model.language_model.*, experts découpés).
+    # Source in the official FP8 format (names model.language_model.*, experts split).
     src = {}
     for name, value in sd.items():
         if ".mlp.experts." in name or "ngram_embedding" in name:

@@ -1,7 +1,7 @@
-"""CPU reference: transformers 5.22.2. Llama 3.1/3.3 : date figée du template.
+"""CPU reference: transformers 5.22.2. Llama 3.1/3.3: frozen template date.
 
-Contrairement à 3.2 (`strftime_now`), le template 3.1/3.3 fixe `date_string` à
-« 26 Jul 2024 » par défaut. Miroir mlx-community : le dépôt Meta est gated.
+Unlike 3.2 (`strftime_now`), the 3.1/3.3 template sets `date_string` to
+"26 Jul 2024" by default. mlx-community mirror: the Meta repo is gated.
 Run with python -I.
 """
 import sys

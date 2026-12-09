@@ -1,18 +1,18 @@
-"""KL en régime chat contre les poids officiels bf16.
+"""KL in chat mode against the official bf16 weights.
 
-  python3 -I chat_kl.py ref  --model BF16_OFFICIEL --out ref.json [--prompts sets/selection.json]
-  python3 -I chat_kl.py eval --model CANDIDAT_MLX  --ref ref.json [--json par_prompt.json] [--reverse]
-  python3 -I chat_kl.py                              # auto-tests stdlib
+  python3 -I chat_kl.py ref  --model OFFICIAL_BF16 --out ref.json [--prompts sets/selection.json]
+  python3 -I chat_kl.py eval --model CANDIDATE_MLX  --ref ref.json [--json per_prompt.json] [--reverse]
+  python3 -I chat_kl.py                              # stdlib self-tests
 
-`ref` : le modèle officiel répond en greedy (192 tokens au plus) à chaque prompt
-(PROMPTS par défaut, ou un ensemble figé de prompt_sets.py) ; on garde, par
-position de réponse, le top-64 de ses logprobs. Avec --full-vocab N, les N
-premiers prompts gardent aussi la distribution complète (`.npy` f32 à côté).
-`eval` : KL sur la partition top-64 + reste, accord top-1 et NLL du texte
-forcé ; --json écrit, par prompt, KL moyenne, p99, max, top-1, NLL et, si
-disponible, la KL exacte sur le vocabulaire complet. --reverse évalue les
-prompts en ordre inverse (contrôle de répétabilité). Pour un modèle instruct,
-ce régime remplace le texte brut, que Gemma 4 ne sait pas prédire.
+`ref`: the official model answers each prompt greedily (192 tokens at most)
+(default PROMPTS, or a frozen set from prompt_sets.py); we keep, per response
+position, the top-64 of its logprobs. With --full-vocab N, the first N prompts
+also keep the full distribution (f32 `.npy` alongside).
+`eval`: KL on the top-64 + remainder partition, top-1 agreement and NLL of the
+forced text; --json writes, per prompt, mean KL, p99, max, top-1, NLL and, when
+available, the exact KL over the full vocabulary. --reverse evaluates the
+prompts in reverse order (repeatability check). For an instruct model,
+this mode replaces raw text, which Gemma 4 cannot predict.
 """
 import argparse
 import hashlib
@@ -35,7 +35,7 @@ TOP_K, MAX_TOKENS = 64, 192
 
 
 def partition_kl(p_logprobs, q_logprobs):
-    """KL(p ‖ q) sur les ids de référence + masse restante."""
+    """KL(p ‖ q) over the reference ids + remaining mass."""
     p = [math.exp(v) for v in p_logprobs]
     q = [math.exp(v) for v in q_logprobs]
     pairs = list(zip(p, q)) + [(max(1 - sum(p), 0.0), max(1 - sum(q), 0.0))]
@@ -43,7 +43,7 @@ def partition_kl(p_logprobs, q_logprobs):
 
 
 def quantile(values, q):
-    """Rang le plus proche, sans interpolation : reproductible et défini dès 1 valeur."""
+    """Nearest rank, no interpolation: reproducible and defined from a single value."""
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, max(0, math.ceil(q * len(ordered)) - 1))]
 
@@ -70,10 +70,10 @@ def reference(model_dir, out, prompts=None, full_vocab=0, min_positions=0):
 
     out = Path(out)
     if out.exists():
-        raise FileExistsError(f"destination existante refusée : {out}")
+        raise FileExistsError(f"existing destination refused : {out}")
     entries, prompts_sha = load_cases(prompts)
     tok = AutoTokenizer.from_pretrained(model_dir)
-    # Sans accelerate : chargement CPU puis copie sur le GPU.
+    # Without accelerate: load on CPU, then copy to the GPU.
     model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16).to("mps").eval()
     cases, short = [], []
     with torch.no_grad():
@@ -95,9 +95,9 @@ def reference(model_dir, out, prompts=None, full_vocab=0, min_positions=0):
                 short.append((entry["id"], len(case["top_ids"])))
             print(entry["id"], len(case["top_ids"]), "positions", flush=True)
     out.write_text(json.dumps(dict(prompts_sha256=prompts_sha, model=str(model_dir), cases=cases)))
-    print("écrit", out, hashlib.sha256(out.read_bytes()).hexdigest(), flush=True)
+    print("written", out, hashlib.sha256(out.read_bytes()).hexdigest(), flush=True)
     if short:
-        raise SystemExit(f"prompts sous {min_positions} positions, à remplacer avant toute mesure : {short}")
+        raise SystemExit(f"prompts under {min_positions} positions, to be replaced before any measurement : {short}")
 
 
 def evaluate(model_dir, ref, json_out=None, reverse=False):
@@ -105,10 +105,10 @@ def evaluate(model_dir, ref, json_out=None, reverse=False):
     from mlx_lm import load
 
     if json_out is not None and Path(json_out).exists():
-        raise FileExistsError(f"destination existante refusée : {json_out}")
+        raise FileExistsError(f"existing destination refused : {json_out}")
     ref = Path(ref)
     data = json.loads(ref.read_text())
-    # Ancien format : une liste de cas sans identifiants.
+    # Old format: a list of cases without ids.
     cases = data["cases"] if isinstance(data, dict) else [dict(c, id=f"hist-{i + 1}", category="prose")
                                                           for i, c in enumerate(data)]
     model, _ = load(model_dir)
@@ -138,7 +138,7 @@ def evaluate(model_dir, ref, json_out=None, reverse=False):
                    kl_prompts=sum(s["kl_mean"] for s in per_prompt.values()) / len(per_prompt),
                    top1=sum(s["top1"] * s["positions"] for s in per_prompt.values()) / total,
                    ppl=math.exp(sum(s["nll"] * s["positions"] for s in per_prompt.values()) / total))
-    print(f"positions {total}  KL {summary['kl_positions']:.4f}  même top-1 {summary['top1']:.2%}"
+    print(f"positions {total}  KL {summary['kl_positions']:.4f}  same top-1 {summary['top1']:.2%}"
           f"  PPL {summary['ppl']:.3f}")
     if json_out is not None:
         Path(json_out).write_text(json.dumps(dict(
@@ -161,24 +161,24 @@ def _self_check():
 def main():
     if len(sys.argv) == 1:
         _self_check()
-        print("chat_kl: auto-tests stdlib ok")
+        print("chat_kl: stdlib self-tests ok")
         return
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=("ref", "eval"))
     parser.add_argument("--model", required=True)
     parser.add_argument("--out")
     parser.add_argument("--ref")
-    parser.add_argument("--prompts", type=Path, help="ensemble figé (prompt_sets.py) ; défaut : PROMPTS")
-    parser.add_argument("--full-vocab", type=int, default=0, help="ref : distribution complète des N premiers prompts")
-    parser.add_argument("--min-positions", type=int, default=0, help="ref : échec si un prompt en a moins")
-    parser.add_argument("--json", help="eval : résultats par prompt")
-    parser.add_argument("--reverse", action="store_true", help="eval : prompts en ordre inverse")
+    parser.add_argument("--prompts", type=Path, help="frozen set (prompt_sets.py); default: PROMPTS")
+    parser.add_argument("--full-vocab", type=int, default=0, help="ref: full distribution of the first N prompts")
+    parser.add_argument("--min-positions", type=int, default=0, help="ref: fail if a prompt has fewer")
+    parser.add_argument("--json", help="eval: per-prompt results")
+    parser.add_argument("--reverse", action="store_true", help="eval: prompts in reverse order")
     args = parser.parse_args()
     if args.action == "ref":
-        reference(args.model, args.out or parser.error("--out requis"), args.prompts, args.full_vocab,
+        reference(args.model, args.out or parser.error("--out required"), args.prompts, args.full_vocab,
                   args.min_positions)
     else:
-        evaluate(args.model, args.ref or parser.error("--ref requis"), args.json, args.reverse)
+        evaluate(args.model, args.ref or parser.error("--ref required"), args.json, args.reverse)
 
 
 if __name__ == "__main__":

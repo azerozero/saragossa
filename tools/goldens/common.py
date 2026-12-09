@@ -9,13 +9,13 @@ from pathlib import Path
 import struct
 
 ROOT = Path(__file__).resolve().parents[2]
-# SARAGOSSA_GOLDEN_ROOT : capture d'un candidat hors du dépôt, jamais des fixtures.
+# SARAGOSSA_GOLDEN_ROOT: capture of a candidate outside the repository, never of the fixtures.
 OUT = Path(os.environ.get("SARAGOSSA_GOLDEN_ROOT") or ROOT / "tests/fixtures/goldens")
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-# Contrat de capture : vérifier les distributions avant tout import de moteur.
+# Capture contract: check the distributions before any engine import.
 PINS = {
     "transformers": "5.22.2",
     "tokenizers": "0.23.3",

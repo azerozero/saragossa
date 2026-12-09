@@ -44,7 +44,7 @@ SURVIVOR_TERM_GRACE = float(os.environ.get("_GPU_LOCK_SURVIVOR_TERM_GRACE", "10"
 def alive(pid):
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:  # Seul ESRCH prouve la mort ; EPERM ne suffit pas.
+    except ProcessLookupError:  # Only ESRCH proves death; EPERM is not enough.
         return False
     except PermissionError:
         pass
@@ -93,13 +93,13 @@ def held(path):
 
 
 def occupied(lock, info):
-    # Métadonnées incomplètes ou étrangères : rester conservateur.
+    # Incomplete or foreign metadata: stay conservative.
     if not info["pid"].isdigit() or int(info["pid"]) <= 0:
         return True
     if held(lock / "holder"):
         return True
     boot = boot_id()
-    # Un changement de source sysctl ne prouve pas un redémarrage.
+    # A change of sysctl source does not prove a reboot.
     if (boot and info["boot"].partition(":")[0] == boot.partition(":")[0]
             and info["boot"] != boot):
         return False
@@ -113,8 +113,8 @@ def occupied(lock, info):
 
 @contextlib.contextmanager
 def guard(lock, deadline=float("inf"), cancelled=lambda: False):
-    # Le rename seul ne protège pas d'un réclamant retardé visant un nouveau tenant.
-    # Ce verrou noyau ne couvre que les mutations et disparaît même après SIGKILL.
+    # The rename alone does not protect against a delayed claimant targeting a new tenant.
+    # This kernel lock only covers mutations and disappears even after SIGKILL.
     with open(str(lock) + ".guard", "a") as handle:
         while True:
             try:
@@ -225,7 +225,7 @@ def run(lock, args):
             if remaining <= 0:
                 log(lock, "timeout", args, start, code=124)
                 return 124
-            # ponytail: sondage à 2 s, latence et famine possibles sous priorité stricte.
+            # ponytail: 2 s polling, latency and starvation possible under strict priority.
             time.sleep(min(2, remaining))
         if stopped:
             code = 128 + stopped
@@ -233,7 +233,7 @@ def run(lock, args):
         if not power_allowed():
             code = 3
             return code
-        # Pipe-barrière : si le lanceur meurt avant publication, EOF interdit exec.
+        # Barrier pipe: if the launcher dies before publication, EOF forbids exec.
         reader, writer = os.pipe()
         try:
             child = subprocess.Popen([sys.executable, "-I", "-B", "-c",

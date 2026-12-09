@@ -1,17 +1,17 @@
-"""KL sur corpus, à la llama-perplexity --kl-divergence.
+"""KL on a corpus, in the style of llama-perplexity --kl-divergence.
 
-Référence mlx-lm float32 sur kld/corpus.txt (domaine public : Project
-Gutenberg n°1661, extrait de « A Scandal in Bohemia »). 8 morceaux de 512
-tokens ; les 256 dernières positions de chaque morceau sont notées. Chaque
-position garde le top-64 float32 et la masse restante. Le même script mesure
-ensuite mlx-lm bf16 contre cette référence : c'est le bruit propre de la
-référence, dénominateur du ratio vérifié en Rust.
+mlx-lm float32 reference on kld/corpus.txt (public domain: Project
+Gutenberg no. 1661, excerpt from "A Scandal in Bohemia"). 8 chunks of 512
+tokens; the last 256 positions of each chunk are scored. Each
+position keeps the float32 top-64 and the remaining mass. The same script then measures
+mlx-lm bf16 against this reference: that is the reference's own noise,
+the denominator of the ratio checked in Rust.
 
-Gemma 4 instruct ne prédit pas le texte brut (README, « Gemma 4 sur texte
-brut ») : ses morceaux sont les 8 prompts de tools/quant/chat_kl.py suivis de la
-réponse greedy de la référence float32, dont les 128 derniers tokens sont notés.
+Gemma 4 instruct does not predict raw text (README, "Gemma 4 on raw
+text"): its chunks are the 8 prompts of tools/quant/chat_kl.py followed by the
+greedy answer of the float32 reference, of which the last 128 tokens are scored.
 
-Lancer sous le verrou GPU, SARAGOSSA_GOLDEN_CAPTURE=1, sans téléchargement.
+Run under the GPU lock, SARAGOSSA_GOLDEN_CAPTURE=1, without downloading.
 """
 import argparse
 import gc
@@ -31,7 +31,7 @@ def chunk_ids(tokenizer):
     bos = [] if tokenizer.bos_token_id is None else [tokenizer.bos_token_id]
     width = CTX - len(bos)
     if len(ids) < CHUNKS * width:
-        raise RuntimeError(f"corpus trop court : {len(ids)} tokens")
+        raise RuntimeError(f"corpus too short: {len(ids)} tokens")
     return [bos + ids[i * width:(i + 1) * width] for i in range(CHUNKS)]
 
 
@@ -48,21 +48,21 @@ def chat_ids(mx, model, tokenizer):
                 break
             answer.append(int(token))
         if len(answer) <= CHAT_SCORED:
-            raise RuntimeError(f"réponse trop courte ({len(answer)} tokens) : {prompt}")
+            raise RuntimeError(f"answer too short ({len(answer)} tokens): {prompt}")
         chunks.append(ids + answer)
     return chunks
 
 
 def canonical_embed_scale(mx, model):
-    """√hidden arrondi en bf16, comme transformers (scale.to(weight.dtype)) et
-    mlx-lm Gemma 3 ; mlx-lm Gemma 4 garde un float Python, exact seulement en f32."""
+    """√hidden rounded to bf16, as in transformers (scale.to(weight.dtype)) and
+    mlx-lm Gemma 3; mlx-lm Gemma 4 keeps a Python float, exact only in f32."""
     for module in model.modules():
         if isinstance(getattr(module, "embed_scale", None), float):
             module.embed_scale = mx.array(module.embed_scale, mx.bfloat16).item()
 
 
 def logprobs(mx, model, chunk, scored):
-    # La position t prédit le token t + 1 : on note les `scored` derniers tokens.
+    # Position t predicts token t + 1: we score the last `scored` tokens.
     logits = model(mx.array([chunk]))[0, len(chunk) - scored - 1:len(chunk) - 1].astype(mx.float32)
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
@@ -91,7 +91,7 @@ def main():
     chat = args.model in CHAT_MODELS
     chunks = chat_ids(mx, model, tokenizer) if chat else chunk_ids(tokenizer)
     scored = CHAT_SCORED if chat else SCORED
-    reference = []  # par position : (ids top-K, logprobs top-K)
+    reference = []  # per position: (top-K ids, top-K logprobs)
     nll = []
     for chunk in chunks:
         lp = logprobs(mx, model, chunk, scored)
@@ -105,7 +105,7 @@ def main():
     gc.collect()
     mx.clear_cache()
 
-    model, _ = load(path)  # dtype natif du checkpoint, bf16 pour ces modèles
+    model, _ = load(path)  # native dtype of the checkpoint, bf16 for these models
     kls, deltas, same = [], [], []
     for index, chunk in enumerate(chunks):
         lp = logprobs(mx, model, chunk, scored)
@@ -121,9 +121,9 @@ def main():
             same.append(int(argmax[row].item()) == ids[0])
     noise = stats(kls, deltas, same)
     print(args.model, "mlx bf16 / f32 :", noise)
-    # Perplexité f32 des tokens notés : un instruct qui ne prédit pas le texte
-    # brut (Gemma 4) se voit ici avant toute comparaison.
-    print(args.model, "perplexité f32 :", math.exp(sum(nll) / len(nll)))
+    # f32 perplexity of the scored tokens: an instruct model that does not predict raw
+    # text (Gemma 4) shows up here before any comparison.
+    print(args.model, "f32 perplexity:", math.exp(sum(nll) / len(nll)))
 
     source = provenance(args.model, path, LOGITS_PACKAGES)
     source["float32_control"] = True
