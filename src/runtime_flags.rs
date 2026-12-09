@@ -2211,6 +2211,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     static BITS: OnceLock<Option<usize>> = OnceLock::new();
     *BITS.get_or_init(|| {
         env_var("SARAGOSSA_OLALA_QUANT")
+            .filter(|v| !v.trim().is_empty())
             .map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX))
             .filter(|&bits| bits != 0)
     })

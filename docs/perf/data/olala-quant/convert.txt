@@ -1,0 +1,11 @@
+== convert u4
+  "elapsed_s": 26.093610416,
+  "peak_footprint_bytes": 154665560,
+  "output_bytes": 4549757063,
+== convert u8
+  "elapsed_s": 29.760513667,
+  "peak_footprint_bytes": 152666760,
+  "output_bytes": 7694609591,
+ 13G	~/workspace/olala-ref/hf/model.safetensors
+4,2G	~/.local/share/saragossa/campagnes/2026-12-09/olala/converted-u4
+7,2G	~/.local/share/saragossa/campagnes/2026-12-09/olala/converted-u8

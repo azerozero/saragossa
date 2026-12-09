@@ -1,0 +1,22 @@
+== quant-unit.log
+test decode_resident::olala::quant_tests::olala_converted_matches_load_time_real ... ignored, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CONVERTED
+test decode_resident::olala::quant_tests::olala_quantized_session_matches_dequantized_exact_real ... ignored, real weights: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_GREEDY, SARAGOSSA_OLALA_QUANT_TEST=4|8
+test decode_resident::olala::quant_tests::affine_concat_and_dequantize_match_fused_quantization ... ok
+test decode_resident::olala::quant_tests::affine_expert_kernels_match_f32_on_dequantized_bitwise ... ok
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 1569 filtered out; finished in 0.20s
+== quant-real-u4.log
+u4: KL mean 1.954e-6 max 7.132e-6 over 9 calls
+test decode_resident::olala::quant_tests::olala_quantized_session_matches_dequantized_exact_real ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1572 filtered out; finished in 46.87s
+== quant-real-u8.log
+u8: KL mean 1.342e-5 max 7.926e-5 over 9 calls
+test decode_resident::olala::quant_tests::olala_quantized_session_matches_dequantized_exact_real ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1572 filtered out; finished in 49.54s
+== convert-check-u4.log
+u4: 373 quantized tensors compared
+test decode_resident::olala::quant_tests::olala_converted_matches_load_time_real ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1572 filtered out; finished in 16.02s
+== convert-check-u8.log
+u8: 373 quantized tensors compared
+test decode_resident::olala::quant_tests::olala_converted_matches_load_time_real ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1572 filtered out; finished in 16.81s

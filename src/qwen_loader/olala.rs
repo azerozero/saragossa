@@ -680,7 +680,60 @@ fn stored_affine(
             return Err(cfg_err(format!("{name} quantized without {pair}")));
         }
     }
+    check_fused_groups(&out, expected)?;
     Ok(out)
+}
+
+/// Members of each fused projection (attention `V` and Mamba `M` layers).
+const FUSED_GROUPS: [&[&str]; 2] = [
+    &[
+        "mixer.c_q",
+        "mixer.W_A_k",
+        "mixer.W_B_k",
+        "mixer.W_A_v",
+        "mixer.W_B_v",
+        "mixer.shift_proj_k",
+        "mixer.shift_proj_v",
+        "mixer.lambda_proj",
+        "gate_proj",
+    ],
+    &["mixer.in_proj", "mixer.in_proj_dyn"],
+];
+
+/// A fused projection is quantized as a whole or not at all: a partial group
+/// would run on dequantized f32 that memory admission does not count.
+fn check_fused_groups<T>(
+    stored: &HashMap<String, T>,
+    expected: &HashMap<String, Vec<usize>>,
+) -> Result<()> {
+    let layers = expected
+        .keys()
+        .filter_map(|n| {
+            n.strip_prefix("model.layers.")?
+                .split('.')
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })
+        .max()
+        .map_or(0, |m| m + 1);
+    for layer in 0..layers {
+        for group in FUSED_GROUPS {
+            let names: Vec<String> = group
+                .iter()
+                .map(|n| format!("model.layers.{layer}.{n}.weight"))
+                .filter(|n| expected.contains_key(n))
+                .collect();
+            let quantized = names.iter().filter(|n| stored.contains_key(*n)).count();
+            if quantized != 0 && quantized != names.len() {
+                return Err(cfg_err(format!(
+                    "layer {layer}: fused projection partly quantized ({quantized}/{})",
+                    names.len()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl OlalaCheckpoint {
@@ -1046,5 +1099,27 @@ impl OlalaCheckpoint {
             vec![rows, cols],
             self.read_elems(name, stack * size..(stack + 1) * size)?,
         )
+    }
+}
+
+#[cfg(test)]
+mod quant_group_tests {
+    use super::*;
+
+    #[test]
+    fn partly_quantized_fused_projection_is_refused() {
+        let expected: HashMap<String, Vec<usize>> = [
+            "model.layers.0.mixer.in_proj.weight",
+            "model.layers.0.mixer.in_proj_dyn.weight",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), vec![64, 64]))
+        .collect();
+        let mut stored = HashMap::new();
+        stored.insert("model.layers.0.mixer.in_proj.weight".to_string(), ());
+        assert!(check_fused_groups(&stored, &expected).is_err());
+        stored.insert("model.layers.0.mixer.in_proj_dyn.weight".to_string(), ());
+        assert!(check_fused_groups(&stored, &expected).is_ok());
+        assert!(check_fused_groups(&HashMap::<String, ()>::new(), &expected).is_ok());
     }
 }
