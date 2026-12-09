@@ -1,12 +1,12 @@
-//! Comparaisons appariées par prompt, portage de `tools/quant/paired.py`.
+//! Paired comparisons per prompt, port of `tools/quant/paired.py`.
 //!
-//! Unité statistique : le prompt. IC 95 % par bootstrap percentile sur les
-//! prompts, 10 000 tirages, graine 0. Le générateur reproduit `random.Random(0)`
-//! de CPython (MT19937, `randrange` par rejet) et les sommes reproduisent
-//! `sum()` de CPython ≥ 3.12 (compensation de Neumaier) : la sortie est
-//! identique bit à bit à `paired.py` sous Python ≥ 3.12. Python ≤ 3.11 somme
-//! sans compensation et peut différer au dernier ULP. Les nombres sont relus
-//! depuis leur texte JSON pour un arrondi exact, comme `json.loads`.
+//! Statistical unit: the prompt. 95 % CI by percentile bootstrap over the
+//! prompts, 10,000 draws, seed 0. The generator reproduces CPython's
+//! `random.Random(0)` (MT19937, `randrange` by rejection) and the sums reproduce
+//! CPython's `sum()` for >= 3.12 (Neumaier compensation): the output is
+//! bit-identical to `paired.py` under Python >= 3.12. Python <= 3.11 sums
+//! without compensation and may differ in the last ULP. Numbers are re-read
+//! from their JSON text for exact rounding, like `json.loads`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,7 +24,7 @@ fn invalid(message: impl Into<String>) -> InferError {
     InferError::Config(format!("paired: {}", message.into()))
 }
 
-/// MT19937 de CPython, initialisé comme `random.seed(0)`.
+/// CPython's MT19937, seeded like `random.seed(0)`.
 struct PyRandom {
     state: [u32; 624],
     index: usize,
@@ -39,7 +39,7 @@ impl PyRandom {
                 .wrapping_mul(state[i - 1] ^ (state[i - 1] >> 30))
                 .wrapping_add(i as u32);
         }
-        // init_by_array(key = [0]) : `key[j] + j` vaut toujours 0.
+        // init_by_array(key = [0]): `key[j] + j` is always 0.
         let mut i = 1;
         for _ in 0..624 {
             state[i] ^= (state[i - 1] ^ (state[i - 1] >> 30)).wrapping_mul(1_664_525);
@@ -80,7 +80,7 @@ impl PyRandom {
         y ^ (y >> 18)
     }
 
-    /// `randrange(n)` : `getrandbits(n.bit_length())` rejeté tant que ≥ n.
+    /// `randrange(n)`: `getrandbits(n.bit_length())` rejected while >= n.
     fn below(&mut self, n: u32) -> u32 {
         let shift = n.leading_zeros();
         loop {
@@ -92,7 +92,7 @@ impl PyRandom {
     }
 }
 
-/// `sum()` de CPython ≥ 3.12 sur des flottants (Neumaier).
+/// CPython's `sum()` (>= 3.12) on floats (Neumaier).
 fn py_sum(values: impl IntoIterator<Item = f64>) -> f64 {
     let (mut sum, mut c) = (0.0_f64, 0.0_f64);
     for x in values {
@@ -119,18 +119,18 @@ fn bootstrap_ci(values: &[f64]) -> Result<[f64; 2]> {
     let n = u32::try_from(values.len())
         .ok()
         .filter(|&n| n > 0)
-        .ok_or_else(|| invalid("aucun prompt ou trop de prompts"))?;
+        .ok_or_else(|| invalid("no prompt or too many prompts"))?;
     let mut rng = PyRandom::seed_zero();
     let mut means: Vec<f64> = (0..DRAWS)
         .map(|_| py_sum((0..n).map(|_| values[rng.below(n) as usize])) / f64::from(n))
         .collect();
-    // Tri stable à égalité, comme `sorted` ; les valeurs sont finies (chargement).
+    // Stable sort on ties, like `sorted`; values are finite (checked at load).
     means.sort_by(f64::total_cmp);
     Ok([means[DRAWS / 40], means[DRAWS * 39 / 40 - 1]])
 }
 
 struct Scores {
-    /// Prompt → (métrique, catégorie), trié par identifiant.
+    /// Prompt -> (metric, category), sorted by identifier.
     prompts: BTreeMap<String, (f64, String)>,
     reference: Option<String>,
 }
@@ -154,8 +154,8 @@ fn load(path: &Path, metric: &str) -> Result<Scores> {
         .prompts
         .into_iter()
         .map(|(id, entry)| {
-            // Texte brut et `str::parse` (arrondi exact, comme `json.loads`) :
-            // le parseur par défaut de serde_json peut s'écarter d'un ULP.
+            // Raw text and `str::parse` (exact rounding, like `json.loads`):
+            // serde_json's default parser can be off by one ULP.
             let value = entry
                 .get(metric)
                 .and_then(|raw| raw.get().parse::<f64>().ok());
@@ -165,7 +165,7 @@ fn load(path: &Path, metric: &str) -> Result<Scores> {
             match (value, category) {
                 (Some(value), Some(category)) if value.is_finite() => Ok((id, (value, category))),
                 _ => Err(invalid(format!(
-                    "{}: prompt {id} sans {metric} fini ou sans catégorie",
+                    "{}: prompt {id} has no finite {metric} or no category",
                     path.display()
                 ))),
             }
@@ -193,11 +193,11 @@ fn aligned(paths: &[&Path], metric: &str) -> Result<Aligned> {
         !scores.prompts.keys().eq(first.prompts.keys()) || scores.reference != first.reference
     }) {
         return Err(invalid(
-            "comparaison refusée : prompts ou référence différents",
+            "comparison refused: different prompts or reference",
         ));
     }
     if first.prompts.is_empty() {
-        return Err(invalid("aucun prompt"));
+        return Err(invalid("no prompt"));
     }
     Ok(Aligned {
         series: loaded
@@ -216,7 +216,7 @@ pub struct Category {
     pub relative: f64,
 }
 
-/// Sortie de `paired diff`, champs dans l'ordre de `paired.py`.
+/// Output of `paired diff`, fields in the order of `paired.py`.
 #[derive(Debug, Serialize)]
 pub struct Diff {
     pub metric: String,
@@ -231,8 +231,8 @@ pub struct Diff {
     pub worst_prompt: String,
 }
 
-/// Différences appariées candidat − référence. Gain si l'IC est entièrement
-/// sous 0 et si aucune catégorie ne régresse de plus de 10 % en moyenne.
+/// Paired differences candidate - reference. Gain if the CI is entirely
+/// below 0 and no category regresses by more than 10 % on average.
 pub fn diff(candidate: &Path, reference: &Path, metric: &str) -> Result<Diff> {
     let Aligned {
         series,
@@ -271,13 +271,13 @@ pub fn diff(candidate: &Path, reference: &Path, metric: &str) -> Result<Diff> {
         .filter(|(_, v)| v.relative > MAX_REGRESSION)
         .map(|(k, _)| k.clone())
         .collect();
-    // `max(zip(d, order))` : plus grand écart, puis plus grand identifiant.
+    // `max(zip(d, order))`: largest gap, then largest identifier.
     let worst_prompt = d
         .iter()
         .zip(&order)
         .max_by(|a, b| a.0.total_cmp(b.0).then_with(|| a.1.cmp(b.1)))
         .map(|(_, id)| id.clone())
-        .ok_or_else(|| invalid("aucun prompt"))?;
+        .ok_or_else(|| invalid("no prompt"))?;
     Ok(Diff {
         metric: metric.into(),
         prompts: d.len(),
@@ -300,7 +300,7 @@ pub struct Effect {
 }
 
 #[derive(Debug, Serialize)]
-#[allow(non_snake_case, reason = "noms de cellules et d'effets de paired.py")]
+#[allow(non_snake_case, reason = "cell and effect names from paired.py")]
 pub struct Cells {
     pub A0F0: f64,
     pub A0F1: f64,
@@ -308,9 +308,9 @@ pub struct Cells {
     pub A1F1: f64,
 }
 
-/// Sortie de `paired factorial` : effets principaux, interaction et cellules.
+/// Output of `paired factorial`: main effects, interaction and cells.
 #[derive(Debug, Serialize)]
-#[allow(non_snake_case, reason = "noms de cellules et d'effets de paired.py")]
+#[allow(non_snake_case, reason = "cell and effect names from paired.py")]
 pub struct Factorial {
     pub A: Effect,
     pub F: Effect,
@@ -318,7 +318,7 @@ pub struct Factorial {
     pub cells: Cells,
 }
 
-/// Plan 2×2 (facteurs A et F, niveaux 0/1), contrastes par prompt.
+/// 2x2 design (factors A and F, levels 0/1), per-prompt contrasts.
 pub fn factorial(cells: [&Path; 4], metric: &str) -> Result<Factorial> {
     let series = aligned(&cells, metric)?.series;
     let [y00, y01, y10, y11] = [&series[0], &series[1], &series[2], &series[3]];
@@ -346,7 +346,7 @@ pub fn factorial(cells: [&Path; 4], metric: &str) -> Result<Factorial> {
     })
 }
 
-/// JSON indenté d'un espace, comme `json.dumps(out, indent=1)`.
+/// JSON indented by one space, like `json.dumps(out, indent=1)`.
 pub fn to_json(value: &impl Serialize) -> Result<String> {
     let mut out = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
@@ -383,7 +383,7 @@ mod tests {
             &path,
             serde_json::json!({"ref_sha256": sha, "prompts": prompts}).to_string(),
         )
-        .expect("invariant: écriture fixture");
+        .expect("invariant: fixture write");
         path
     }
 
@@ -400,17 +400,17 @@ mod tests {
 
     #[test]
     fn py_sum_compensates_like_cpython_312() {
-        // sum([0.1] * 10) vaut 1.0 sous Python ≥ 3.12 (0.9999999999999999 avant).
+        // sum([0.1] * 10) is 1.0 under Python >= 3.12 (0.9999999999999999 before).
         assert_eq!(py_sum([0.1; 10]), 1.0);
         assert_eq!(py_sum([1e100, 1.0, -1e100]), 1.0);
     }
 
     #[test]
     fn self_check_of_paired_py() {
-        assert_eq!(bootstrap_ci(&[1.0; 5]).expect("invariant: IC"), [1.0, 1.0]);
-        let [low, high] = bootstrap_ci(&[-1.0, -2.0, -1.5, -0.5]).expect("invariant: IC");
+        assert_eq!(bootstrap_ci(&[1.0; 5]).expect("invariant: CI"), [1.0, 1.0]);
+        let [low, high] = bootstrap_ci(&[-1.0, -2.0, -1.5, -0.5]).expect("invariant: CI");
         assert!((-2.0..=high).contains(&low) && high < 0.0);
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let dir = dir.path();
         let reference = write(dir, "r.json", &[0.02, 0.03, 0.02, 0.04], "x");
         let better = write(dir, "b.json", &[0.01, 0.02, 0.015, 0.03], "x");
@@ -438,11 +438,11 @@ mod tests {
         assert!(out.F.effect.abs() < 1e-12 && out.AxF.effect.abs() < 1e-12);
     }
 
-    /// Parité bit à bit avec `python3.13 -I tools/quant/paired.py` sur la
-    /// fixture ci-dessous (valeurs relevées le 24 nov. 2026).
+    /// Bit-for-bit parity with `python3.13 -I tools/quant/paired.py` on the
+    /// fixture below (values recorded on 24 Nov 2026).
     #[test]
     fn parity_with_paired_py_fixture() {
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let dir = dir.path();
         let values = |offset: f64, slope: f64| -> Vec<f64> {
             (0..13)
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_metric_and_non_finite_values() {
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let path = dir.path().join("bad.json");
         fs::write(&path, r#"{"prompts": {"p0": {"category": "code"}}}"#)
             .expect("invariant: fixture");

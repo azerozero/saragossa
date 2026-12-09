@@ -1,4 +1,4 @@
-//! Harnais et chargeurs de diagnostic hors moteur nominal.
+//! Diagnostic harnesses and loaders that sit outside the nominal engine.
 
 pub mod convert;
 pub mod dflash;
@@ -39,15 +39,15 @@ pub fn resident_linear_xray_enabled() -> bool {
     env_flag("SARAGOSSA_RUST_RESIDENT_LINEAR_XRAY", false)
 }
 
-/// Harnais d'acceptance light-batch (E2.1) : oracle de byte-identite par flux.
+/// Light-batch acceptance harness (E2.1): per-stream byte-identity oracle.
 ///
-/// Decode chaque prompt SEUL (reference, API prod) puis les deux en light-batch
-/// M=2 ; chaque flux du batch doit produire EXACTEMENT les tokens de son solo.
-/// Les debits sont indicatifs (GPU potentiellement partage) - aucune conclusion
-/// de perf sans GPU idle.
+/// Decodes each prompt ALONE (reference, production API), then both in light-batch
+/// M=2; each stream of the batch must produce EXACTLY the tokens of its solo run.
+/// Throughputs are indicative (the GPU may be shared): draw no performance
+/// conclusion without an idle GPU.
 #[allow(
     clippy::too_many_arguments,
-    reason = "harnais diagnostic: entrées, options et durées mesurées restent visibles à l'appel"
+    reason = "diagnostic harness: inputs, options and measured durations stay visible at the call site"
 )]
 pub fn run_lightbatch_acceptance(
     assets: &ModelAssets,
@@ -73,7 +73,7 @@ pub fn run_lightbatch_acceptance(
     let batch_elapsed = batch_started.elapsed();
     let [batch_a, batch_b] = batch.as_slice() else {
         return Err(InferError::Dimension(format!(
-            "light-batch attendu 2 flux, reçu {}",
+            "light-batch expected 2 streams, got {}",
             batch.len()
         )));
     };
@@ -87,7 +87,7 @@ pub fn run_lightbatch_acceptance(
             .map(checked_generated_token)
             .collect::<Result<Vec<_>>>()?;
         let text = assets.decode_tokens(&generated, true)?;
-        println!("--- flux {label} ---");
+        println!("--- stream {label} ---");
         println!("{}", text.trim());
     }
 
@@ -98,8 +98,8 @@ pub fn run_lightbatch_acceptance(
             0.0
         }
     };
-    // Mur decode du batch = temps total moins les prefills (valable pour le
-    // time-slicing comme pour le pas duo, ou chaque flux compte le pas partage).
+    // Batch decode wall time = total time minus the prefills (valid for
+    // time-slicing as well as for the duo step, where each stream counts the shared step).
     let batch_decode = batch_elapsed
         .saturating_sub(batch_a.timings.prefill)
         .saturating_sub(batch_b.timings.prefill);
@@ -108,7 +108,7 @@ pub fn run_lightbatch_acceptance(
         "lightbatch_acceptance tokens_equal_a={} tokens_equal_b={} generated_a={} generated_b={} \
          solo_a_decode_tok_s={:.3} solo_b_decode_tok_s={:.3} \
          batch_eff_a_tok_s={:.3} batch_eff_b_tok_s={:.3} batch_agg_tok_s={:.3} \
-         load_ms={} warmup_ms={} (débits indicatifs : à mesurer GPU idle)",
+         load_ms={} warmup_ms={} (indicative throughputs: measure with the GPU idle)",
         tokens_equal_a,
         tokens_equal_b,
         batch_a.tokens.len(),
@@ -129,21 +129,22 @@ pub fn run_lightbatch_acceptance(
     );
     if !tokens_equal_a || !tokens_equal_b {
         return Err(InferError::Config(
-            "oracle light-batch échoué: un flux du batch diverge de son solo".to_string(),
+            "light-batch oracle failed: a stream of the batch diverges from its solo run"
+                .to_string(),
         ));
     }
     Ok(())
 }
 
-/// Nombre de flux du harnais multi-flux (`SARAGOSSA_RUST_LIGHTBATCH_STREAMS=N`,
-/// N ≥ 1) ; absent ou invalide → harnais deux flux historique.
+/// Number of streams of the multi-stream harness (`SARAGOSSA_RUST_LIGHTBATCH_STREAMS=N`,
+/// N >= 1); absent or invalid selects the historical two-stream harness.
 fn lightbatch_streams() -> Option<usize> {
     crate::runtime_flags::env_var("SARAGOSSA_RUST_LIGHTBATCH_STREAMS")
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|streams| *streams >= 1)
 }
 
-/// Indice du premier token où `batch` quitte `solo` (`None` si identiques).
+/// Index of the first token where `batch` leaves `solo` (`None` if identical).
 fn first_divergence(batch: &[usize], solo: &[usize]) -> Option<usize> {
     if batch == solo {
         return None;
@@ -157,14 +158,14 @@ fn first_divergence(batch: &[usize], solo: &[usize]) -> Option<usize> {
     )
 }
 
-/// Harnais multi-flux : le flux `i` décode `prompt_{i % 2}` privé de ses `i`
-/// premiers tokens (tous `prompt_a` avec `SARAGOSSA_RUST_LIGHTBATCH_SAME_PROMPT=1`).
-/// Chaque flux est d'abord décodé seul (référence prod), puis tous ensemble ;
-/// chaque pas partagé est chronométré une fois avec sa largeur active.
+/// Multi-stream harness: stream `i` decodes `prompt_{i % 2}` stripped of its first `i`
+/// first tokens (all `prompt_a` with `SARAGOSSA_RUST_LIGHTBATCH_SAME_PROMPT=1`).
+/// Each stream is first decoded alone (production reference), then all together;
+/// each shared step is timed once with its active width.
 ///
-/// Gain = Σ temps decode solo / temps decode du batch. Échoue si le pas
-/// multi-flux dense n'a pas tourné (N ≥ 2) ou si des flux au prompt identique
-/// divergent entre eux ; les écarts au solo sont rapportés (near-ties possibles).
+/// Gain = sum of solo decode times / batch decode time. Fails if the
+/// dense multi-stream step did not run (N >= 2) or if streams with an identical prompt
+/// diverge from each other; differences from solo are reported (near-ties are possible).
 fn run_lightbatch_streams(
     decoder: &CausalDecoder,
     prompt_a: &[usize],
@@ -186,7 +187,7 @@ fn run_lightbatch_streams(
                 .map(<[usize]>::to_vec)
                 .ok_or_else(|| {
                     InferError::Dimension(format!(
-                        "flux {stream}: prompt de {} tokens trop court pour en retirer {skip}",
+                        "stream {stream}: prompt of {} tokens is too short to drop {skip}",
                         base.len()
                     ))
                 })
@@ -217,13 +218,13 @@ fn run_lightbatch_streams(
     };
     for (stream, (output, solo)) in batch.iter().zip(&solos).enumerate() {
         eprintln!(
-            "lightbatch_streams flux={stream} prompt_tokens={} generated={} solo_generated={} \
-             premiere_divergence={} solo_decode_tok_s={:.3}",
+            "lightbatch_streams stream={stream} prompt_tokens={} generated={} solo_generated={} \
+             first_divergence={} solo_decode_tok_s={:.3}",
             prompts[stream].len(),
             output.tokens.len(),
             solo.tokens.len(),
             first_divergence(&output.tokens, &solo.tokens)
-                .map_or_else(|| "aucune".to_string(), |index| index.to_string()),
+                .map_or_else(|| "none".to_string(), |index| index.to_string()),
             per_second(solo.timings.decode_tokens, solo.timings.decode),
         );
     }
@@ -256,8 +257,8 @@ fn run_lightbatch_streams(
     let cross_identical = batch.iter().all(|output| output.tokens == batch[0].tokens);
     eprintln!(
         "lightbatch_streams streams={streams} same_prompt={same_prompt} multi_steps={} \
-         pas={} largeurs=[{widths}] solo_agg_tok_s={:.3} batch_agg_tok_s={:.3} gain={gain:.3} \
-         identiques_au_solo={identical}/{streams} identiques_entre_flux={cross_identical}",
+         steps={} widths=[{widths}] solo_agg_tok_s={:.3} batch_agg_tok_s={:.3} gain={gain:.3} \
+         identical_to_solo={identical}/{streams} identical_across_streams={cross_identical}",
         profile.multi_steps,
         profile.steps.len(),
         per_second(solo_tokens, solo_decode),
@@ -265,13 +266,14 @@ fn run_lightbatch_streams(
     );
     if streams >= 2 && profile.multi_steps == 0 {
         return Err(InferError::Config(
-            "harnais multi-flux: le pas multi-flux dense n'a pas tourné (repli time-slicing)"
+            "multi-stream harness: the dense multi-stream step did not run (time-slicing fallback)"
                 .to_string(),
         ));
     }
     if same_prompt && !cross_identical {
         return Err(InferError::Config(
-            "harnais multi-flux: des flux au prompt identique divergent entre eux".to_string(),
+            "multi-stream harness: streams with an identical prompt diverge from each other"
+                .to_string(),
         ));
     }
     Ok(())
@@ -288,8 +290,8 @@ pub fn run_mtp_acceptance(
 ) -> Result<()> {
     #[cfg(gpu_metal)]
     if env_flag("SARAGOSSA_RUST_PAIRWISE", false) {
-        // Phase 7 : le drafter DFlash n'est chargé que si le répertoire est posé ; les
-        // campagnes MTP seules restent inchangées.
+        // Phase 7: the DFlash drafter is loaded only when the directory is set; MTP-only
+        // campaigns stay unchanged.
         let draft = match crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR") {
             Some(dir) => Some(load_dflash_draft_weights_quantized(
                 &assets.config,
@@ -303,12 +305,12 @@ pub fn run_mtp_acceptance(
     let max_draft = crate::runtime_flags::env_var("SARAGOSSA_RUST_MTP_MAX_DRAFT")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(2);
-    // AR de référence : variante TIMÉE (mêmes tokens greedy que
-    // `generate_greedy_cached_with_options`, qui délègue à cette même fonction)
-    // afin d'exposer la boucle decode SEULE (`timings.decode`, hors prefill/seed)
-    // et rendre le débit AR comparable apples-to-apples au débit spéculatif
-    // (`spec.loop_duration`). La SÉQUENCE de tokens est inchangée : l'oracle de
-    // byte-identité `tokens_equal` reste identique.
+    // Reference AR: TIMED variant (same greedy tokens as
+    // `generate_greedy_cached_with_options`, which delegates to this same function)
+    // in order to expose the decode loop ALONE (`timings.decode`, excluding prefill/seed)
+    // and make the AR throughput apples-to-apples comparable with the speculative throughput
+    // (`spec.loop_duration`). The token SEQUENCE is unchanged: the
+    // byte-identity oracle `tokens_equal` stays identical.
     let ar_started = Instant::now();
     let ar = decoder.generate_greedy_timed_with_options(prompt_ids, max_tokens, options)?;
     let ar_elapsed = ar_started.elapsed();
@@ -359,18 +361,18 @@ pub fn run_mtp_acceptance(
     let text = assets.decode_tokens(&generated, true)?;
     println!("{}", text.trim());
 
-    // Taux d'acceptation STANDARD du decodage speculatif = drafts acceptes /
-    // drafts proposes (Leviathan/Chen). C'est LE chiffre comparable a MTPLX
+    // STANDARD speculative-decoding acceptance rate = accepted drafts /
+    // proposed drafts (Leviathan/Chen). This is THE figure comparable to MTPLX
     // (`accepted_by_depth / drafted_by_depth`).
     let acceptance_rate = if spec.stats.proposed > 0 {
         spec.stats.accepted as f64 / spec.stats.proposed as f64
     } else {
         0.0
     };
-    // NOTE: `avg_accepted_per_verify` = acceptes / forwards de verification. Ce
-    // n'est PAS le taux d'acceptation : chaque pas depth-1 accepte declenche ~2
-    // forwards (verify + bonus), donc cette valeur vaut ~1/2 du taux reel meme a
-    // acceptation parfaite. Conserve pour diagnostic, jamais comme acceptance.
+    // NOTE: `avg_accepted_per_verify` = accepted / verification forwards. It
+    // is NOT the acceptance rate: each accepted depth-1 step triggers ~2
+    // forwards (verify + bonus), so this value is ~1/2 of the real rate even at
+    // perfect acceptance. Kept for diagnostics, never as acceptance.
     let avg_accepted_per_verify = if spec.stats.verifications > 0 {
         spec.stats.accepted as f64 / spec.stats.verifications as f64
     } else {
@@ -382,17 +384,17 @@ pub fn run_mtp_acceptance(
     } else {
         0.0
     };
-    // Débit AR IN-LOOP (boucle decode seule, `timings.decode`), même convention
-    // que `spec_decode_tok_s` (tokens / durée de boucle, hors prefill+seed).
+    // IN-LOOP AR throughput (decode loop only, `timings.decode`), same convention
+    // as `spec_decode_tok_s` (tokens / loop duration, excluding prefill+seed).
     let ar_loop_ms = ar.timings.decode.as_millis();
     let ar_decode_tok_s = if ar.timings.decode.as_secs_f64() > 0.0 {
         ar.tokens.len() as f64 / ar.timings.decode.as_secs_f64()
     } else {
         0.0
     };
-    // Ratio in-loop apples-to-apples = seul chiffre honnête du gain decode PUR :
-    // `ar_ms`/`spec_ms` incluent prefill et seed (biais fixe), donc inexploitables
-    // pour comparer la vitesse par token.
+    // In-loop apples-to-apples ratio = the only honest figure for the PURE decode gain:
+    // `ar_ms`/`spec_ms` include prefill and seed (fixed bias), so they cannot be used
+    // to compare per-token speed.
     let inloop_speedup = if ar_decode_tok_s > 0.0 {
         spec_decode_tok_s / ar_decode_tok_s
     } else {
@@ -447,7 +449,7 @@ pub fn run_mtp_acceptance(
     }
     if options.temperature <= f32::EPSILON && !tokens_equal {
         return Err(InferError::Config(
-            "oracle AR==MTP échoué: tokens divergents en greedy".to_string(),
+            "AR==MTP oracle failed: tokens diverge in greedy mode".to_string(),
         ));
     }
     Ok(())
@@ -455,7 +457,7 @@ pub fn run_mtp_acceptance(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "harnais diagnostic: modèle, draft, options et durées mesurées restent visibles à l'appel"
+    reason = "diagnostic harness: model, draft, options and measured durations stay visible at the call site"
 )]
 pub fn run_dflash_acceptance(
     assets: &ModelAssets,
@@ -471,21 +473,22 @@ pub fn run_dflash_acceptance(
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(draft.info.block_size);
-    // La bascule termine par la boucle MTP : sidecar exigé avant de commencer,
-    // plutôt qu'une erreur en cours de génération.
+    // The switch ends in the MTP loop: require the sidecar before starting,
+    // rather than failing mid-generation.
     let switch_requested = crate::runtime_flags::env_var("SARAGOSSA_RUST_DFLASH_SWITCH_MIN")
         .and_then(|value| value.trim().parse::<f64>().ok())
         .is_some_and(|value| value > 0.0);
     if switch_requested && !decoder.has_mtp_head() {
         return Err(InferError::Config(
-            "bascule DFlash (SARAGOSSA_RUST_DFLASH_SWITCH_MIN) sans sidecar MTP chargé".to_string(),
+            "DFlash switch (SARAGOSSA_RUST_DFLASH_SWITCH_MIN) without a loaded MTP sidecar"
+                .to_string(),
         ));
     }
     let reference_started = Instant::now();
     let reference = decoder
         .generate_greedy_dflash_reference_with_options(prompt_ids, max_tokens, options, draft)?;
     let reference_elapsed = reference_started.elapsed();
-    // Drafter résident : Metal seulement ; sans Metal le harnais garde la boucle CPU.
+    // Resident drafter: Metal only; without Metal the harness keeps the CPU loop.
     let resident = cfg!(gpu_metal) && env_flag("SARAGOSSA_RUST_DFLASH_RESIDENT", false);
     let spec_started = Instant::now();
     #[cfg(gpu_metal)]
@@ -503,11 +506,11 @@ pub fn run_dflash_acceptance(
         prompt_ids, max_tokens, options, draft, max_draft,
     )?;
     let mut spec_elapsed = spec_started.elapsed();
-    // Bascule : la boucle DFlash a rendu la main, la boucle MTP par défaut
-    // termine depuis prompt + généré (re-prefill compris dans le temps mesuré).
+    // Switch: the DFlash loop handed control back, the default MTP loop
+    // finishes from prompt + generated (re-prefill included in the measured time).
     let mut fallback_ms = 0u128;
     if let Some(switched_at) = spec.stats.dflash_switched_at {
-        // Même lecture que `serve::mtp::max_draft_tokens` : minimum strict de un.
+        // Same reading as `serve::mtp::max_draft_tokens`: strict minimum of one.
         let mtp_draft = crate::runtime_flags::env_var("SARAGOSSA_RUST_MTP_MAX_DRAFT")
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
@@ -600,7 +603,7 @@ pub fn run_dflash_acceptance(
             token_prefix(&spec.tokens, 16)
         );
         return Err(InferError::Config(
-            "oracle AR==DFlash échoué: tokens divergents en greedy".to_string(),
+            "AR==DFlash oracle failed: tokens diverge in greedy mode".to_string(),
         ));
     }
     Ok(())
@@ -723,7 +726,7 @@ pub fn print_dflash_draft(draft: &DFlashDraft) {
             .join(","),
         if draft.selector.is_some() {
             format!(
-                "dflash2(conv {}x{}, sélecteur rang {} top {})",
+                "dflash2(conv {}x{}, selector rank {} top {})",
                 info.conv_kernel_size, info.conv_group_size, info.selector_rank, info.selector_top_k
             )
         } else {
@@ -738,13 +741,13 @@ pub fn print_dflash_draft(draft: &DFlashDraft) {
 #[cfg(gpu_metal)]
 fn decode_one_token(assets: &ModelAssets, token: usize) -> Result<String> {
     let token = u32::try_from(token)
-        .map_err(|_| InferError::Dimension(format!("token diagnostic hors plage: {token}")))?;
+        .map_err(|_| InferError::Dimension(format!("diagnostic token out of range: {token}")))?;
     assets.decode_tokens(&[token], true)
 }
 
 fn checked_generated_token(token: usize) -> Result<u32> {
     u32::try_from(token)
-        .map_err(|_| InferError::Dimension(format!("token généré hors plage: {token}")))
+        .map_err(|_| InferError::Dimension(format!("generated token out of range: {token}")))
 }
 
 fn token_prefix(tokens: &[usize], limit: usize) -> String {

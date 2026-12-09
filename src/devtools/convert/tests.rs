@@ -1,4 +1,4 @@
-//! Tests synthétiques du convertisseur (aucun poids réel).
+//! Synthetic tests for the converter (no real weights).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use crate::qwen_loader::read_shard_header;
 use crate::safetensor::f8_e4m3_to_f32;
 
 const H: usize = 128;
-/// 256 lignes : les experts gate/up couvrent deux blocs d'échelle FP8 (128).
+/// 256 rows: the gate/up experts span two FP8 scale blocks (128).
 const I: usize = 256;
 const E: usize = 2;
 const VOCAB: usize = 64;
@@ -27,9 +27,9 @@ fn atomic_write_creates_and_replaces_metadata() {
     let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
     let path = dir.path().join("journal.json");
     for bytes in [b"long initial content".as_slice(), b"{}".as_slice()] {
-        super::write_atomic(&path, bytes).expect("invariant: écriture atomique");
+        super::write_atomic(&path, bytes).expect("invariant: atomic write");
         assert_eq!(
-            std::fs::read(&path).expect("invariant: journal lisible"),
+            std::fs::read(&path).expect("invariant: readable journal"),
             bytes
         );
         assert!(!path.with_extension("tmp-write").exists());
@@ -40,17 +40,17 @@ fn atomic_write_creates_and_replaces_metadata() {
 fn atomic_write_reports_rename_failure() {
     let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
     let path = dir.path().join("occupied");
-    std::fs::create_dir(&path).expect("invariant: destination occupée");
+    std::fs::create_dir(&path).expect("invariant: occupied destination");
     let sentinel = path.join("sentinel");
     std::fs::write(&sentinel, b"original").expect("invariant: sentinelle");
     assert!(super::write_atomic(&path, b"replacement").is_err());
     assert_eq!(
-        std::fs::read(sentinel).expect("invariant: sentinelle préservée"),
+        std::fs::read(sentinel).expect("invariant: sentinel preserved"),
         b"original"
     );
 }
 
-/// Altération d'une source synthétique.
+/// Tampering with a synthetic source.
 type Mutation = Box<dyn Fn(&mut BTreeMap<String, Raw>)>;
 
 struct Raw {
@@ -89,7 +89,7 @@ fn bf16(shape: &[usize], seed: usize) -> Raw {
     }
 }
 
-/// Octets E4M3 déterministes sans NaN (`0x7f`/`0xff` exclus).
+/// Deterministic E4M3 bytes without NaN (`0x7f`/`0xff` excluded).
 fn e4m3_bytes(count: usize, seed: usize) -> Vec<u8> {
     (0..count)
         .map(|i| {
@@ -147,7 +147,7 @@ fn tensor_for(name: &str, seed: usize) -> Raw {
     bf16(&shape, seed)
 }
 
-/// Écrit un checkpoint `qwen4_exp` miniature, réparti sur deux shards.
+/// Writes a miniature `qwen4_exp` checkpoint, split over two shards.
 fn write_source(dir: &Path, mutate: impl FnOnce(&mut BTreeMap<String, Raw>)) {
     let mut tensors: BTreeMap<String, Raw> = BTreeMap::new();
     for (seed, name) in expected_source_names(&layer_types(), Some(LayerType::Full), 1)
@@ -205,7 +205,7 @@ fn write_source(dir: &Path, mutate: impl FnOnce(&mut BTreeMap<String, Raw>)) {
                 );
                 let scale = [shape[0].div_ceil(128), shape[1].div_ceil(128)];
                 let value = 0.001 * (1 + expert + group) as f32;
-                // Échelle distincte par bloc : un mauvais indexage des blocs se voit.
+                // Distinct scale per block: a wrong block indexing shows up.
                 let block_scale = |block: usize| value * (1 + block) as f32;
                 tensors.insert(
                     format!("{base}.weight_scale_inv"),
@@ -234,7 +234,7 @@ fn write_source(dir: &Path, mutate: impl FnOnce(&mut BTreeMap<String, Raw>)) {
         ("model-00002-of-00002.safetensors", second),
     ] {
         let views: Vec<(&str, &Raw)> = part.iter().map(|n| (n.as_str(), &tensors[n])).collect();
-        serialize_to_file(views, None, &dir.join(file)).expect("invariant: écriture du shard test");
+        serialize_to_file(views, None, &dir.join(file)).expect("invariant: test shard write");
         for name in part {
             weight_map.insert(name.clone(), file.into());
         }
@@ -265,7 +265,7 @@ fn write_source(dir: &Path, mutate: impl FnOnce(&mut BTreeMap<String, Raw>)) {
     });
     std::fs::write(dir.join("config.json"), config.to_string()).expect("invariant: config test");
     for side in ["tokenizer.json", "tokenizer_config.json", "LICENSE"] {
-        std::fs::write(dir.join(side), side).expect("invariant: fichier annexe test");
+        std::fs::write(dir.join(side), side).expect("invariant: test side file");
     }
 }
 
@@ -283,9 +283,9 @@ fn options(src: &Path, dst: &Path) -> ConvertOptions {
 }
 
 fn read_tensor(path: &Path, name: &str) -> (Vec<usize>, Vec<u8>) {
-    let header = read_shard_header(path).expect("invariant: en-tête de sortie");
+    let header = read_shard_header(path).expect("invariant: output header");
     let entry = &header.tensors[name];
-    let bytes = std::fs::read(path).expect("invariant: shard de sortie");
+    let bytes = std::fs::read(path).expect("invariant: output shard");
     let start = header.data_start as usize + entry.data_offsets[0];
     let end = header.data_start as usize + entry.data_offsets[1];
     (entry.shape.clone(), bytes[start..end].to_vec())
@@ -306,18 +306,18 @@ fn bf16s(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn find_shard(dst: &Path, name: &str) -> std::path::PathBuf {
-    for entry in std::fs::read_dir(dst).expect("invariant: sortie lisible") {
-        let path = entry.expect("invariant: entrée").path();
+    for entry in std::fs::read_dir(dst).expect("invariant: readable output") {
+        let path = entry.expect("invariant: entry").path();
         if path.extension().is_some_and(|e| e == "safetensors")
             && read_shard_header(&path)
-                .expect("invariant: en-tête")
+                .expect("invariant: header")
                 .tensors
                 .contains_key(name)
         {
             return path;
         }
     }
-    panic!("tenseur {name} introuvable");
+    panic!("tensor {name} not found");
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn converts_synthetic_checkpoint_end_to_end() {
     assert_eq!(report.counts.vision_excluded, 1);
     assert_eq!(report.counts.i64, 3);
 
-    // Config : quantification MLX, vision et FP8 retirés.
+    // Config: MLX quantization, vision and FP8 removed.
     let config: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dst.path().join("config.json")).expect("invariant: config"),
     )
@@ -386,14 +386,14 @@ fn converts_synthetic_checkpoint_end_to_end() {
         8
     );
 
-    // lm_head u6 : [VOCAB, H·6/32] et scales [VOCAB, H/64].
+    // lm_head u6: [VOCAB, H·6/32] and scales [VOCAB, H/64].
     let shard = find_shard(dst.path(), "language_model.lm_head.weight");
     let (shape, _) = read_tensor(&shard, "language_model.lm_head.weight");
     assert_eq!(shape, vec![VOCAB, H * 6 / 32]);
     let (shape, _) = read_tensor(&shard, "language_model.lm_head.scales");
     assert_eq!(shape, vec![VOCAB, H / 64]);
 
-    // Expert 1 de la couche 0 : la restitution affine colle à la source FP8.
+    // Expert 1 of layer 0: the affine reconstruction matches the FP8 source.
     let base = "language_model.model.layers.0.mlp.switch_mlp.gate_proj";
     let shard = find_shard(dst.path(), &format!("{base}.weight"));
     let (shape, packed) = read_tensor(&shard, &format!("{base}.weight"));
@@ -402,13 +402,13 @@ fn converts_synthetic_checkpoint_end_to_end() {
     let (_, biases) = read_tensor(&shard, &format!("{base}.biases"));
     let (packed, scales, biases) = (u32s(&packed), bf16s(&scales), bf16s(&biases));
     let source = e4m3_bytes(I * H, 1);
-    // Expert 1, couche 0 : échelles 0,002 × (1 + bloc de lignes), une colonne de blocs.
+    // Expert 1, layer 0: scales 0.002 × (1 + row block), one column of blocks.
     let src_scale =
         |row: usize| f32::from_bits(u32::from(bf16_bits(0.002 * (1 + row / 128) as f32)) << 16);
     let words_per_expert = I * H / 8;
     let groups_per_expert = I * H / 64;
     for (idx, byte) in source.iter().enumerate() {
-        let w = f8_e4m3_to_f32(*byte).expect("invariant: octet fini") * src_scale(idx / H);
+        let w = f8_e4m3_to_f32(*byte).expect("invariant: finite byte") * src_scale(idx / H);
         let word = packed[words_per_expert + idx / 8];
         let code = (word >> ((idx % 8) * 4)) & 0xf;
         let g = groups_per_expert + idx / 64;
@@ -419,16 +419,16 @@ fn converts_synthetic_checkpoint_end_to_end() {
         );
     }
 
-    // I64 conservés à l'octet ; vision absente.
+    // I64 kept byte for byte; vision absent.
     let name = "language_model.model.layers.1.ple.ple_embedding.layer_multipliers";
     let (_, bytes) = read_tensor(&find_shard(dst.path(), name), name);
     let values: Vec<i64> = bytes
         .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 octets")))
+        .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 bytes")))
         .collect();
     assert_eq!(values, ngram_params().0);
 
-    // N-gram : concaténation compacte dans l'ordre numérique (shard_10 après shard_9).
+    // N-gram: compact concatenation in numeric order (shard_10 after shard_9).
     let table = std::fs::read(dst.path().join("ngram/ngram_e4m3.bin")).expect("invariant: table");
     let rows = ngram_params().3;
     let expected: Vec<u8> = (0..PARTS)
@@ -446,7 +446,7 @@ fn converts_synthetic_checkpoint_end_to_end() {
         .is_some_and(|f| f.contains("weight_scale")));
 
     let manifest: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dst.path().join("convert_manifest.json")).expect("invariant: manifeste"),
+        &std::fs::read(dst.path().join("convert_manifest.json")).expect("invariant: manifest"),
     )
     .expect("invariant: json");
     assert_eq!(
@@ -479,7 +479,7 @@ fn resume_after_partial_run_is_byte_identical() {
     let first = convert_qwen4exp(&partial).expect("invariant: pilote");
     assert!(!first.finalized);
     assert!(!resumed.path().join("config.json").exists());
-    // Interruption simulée : un shard temporaire orphelin est écrasé.
+    // Simulated interruption: an orphaned temporary shard is overwritten.
     std::fs::write(
         resumed.path().join("model-00002-of-00002.safetensors.tmp"),
         b"x",
@@ -528,22 +528,22 @@ fn destination_lock_blocks_a_second_writer() {
 fn rejects_corrupt_or_incomplete_sources() {
     let cases: Vec<(&str, &str, Mutation)> = vec![
         (
-            "expert manquant",
-            "poids ou échelle absent",
+            "missing expert",
+            "weight or scale missing",
             Box::new(|t| {
                 t.remove("model.language_model.layers.0.mlp.experts.1.up_proj.weight");
             }),
         ),
         (
-            "échelle absente",
-            "poids ou échelle absent",
+            "missing scale",
+            "weight or scale missing",
             Box::new(|t| {
                 t.remove("mtp.layers.0.mlp.experts.0.down_proj.weight_scale_inv");
             }),
         ),
         (
-            "échelle mal formée",
-            "échelle [3, 1]",
+            "malformed scale",
+            "scale [3, 1]",
             Box::new(|t| {
                 t.insert(
                     "model.language_model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv"
@@ -553,15 +553,15 @@ fn rejects_corrupt_or_incomplete_sources() {
             }),
         ),
         (
-            "dense manquant",
+            "missing dense",
             "o_proj",
             Box::new(|t| {
                 t.remove("model.language_model.layers.1.self_attn.o_proj.weight");
             }),
         ),
         (
-            "tenseur hors type de couche",
-            "inattendu",
+            "tensor outside the layer type",
+            "unexpected",
             Box::new(|t| {
                 t.insert(
                     "model.language_model.layers.1.linear_attn.in_proj_z.weight".to_string(),
@@ -570,8 +570,8 @@ fn rejects_corrupt_or_incomplete_sources() {
             }),
         ),
         (
-            "shard n-gram manquant",
-            "shards n-gram",
+            "missing n-gram shard",
+            "n-gram shards",
             Box::new(|t| {
                 t.remove(
                     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_11.weight",
@@ -579,8 +579,8 @@ fn rejects_corrupt_or_incomplete_sources() {
             }),
         ),
         (
-            "seed incohérent",
-            "multiplicateurs",
+            "inconsistent seed",
+            "multipliers",
             Box::new(|t| {
                 t.insert(
                     "model.language_model.layers.1.ple.ple_embedding.layer_multipliers".to_string(),
@@ -589,7 +589,7 @@ fn rejects_corrupt_or_incomplete_sources() {
             }),
         ),
         (
-            "NaN E4M3 dans un expert",
+            "E4M3 NaN in an expert",
             "NaN (0x7f)",
             Box::new(|t| {
                 if let Some(raw) =
@@ -600,8 +600,8 @@ fn rejects_corrupt_or_incomplete_sources() {
             }),
         ),
         (
-            "NaN E4M3 dans la table",
-            "octets NaN",
+            "E4M3 NaN in the table",
+            "NaN bytes",
             Box::new(|t| {
                 if let Some(raw) = t.get_mut(
                     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_4.weight",
@@ -617,18 +617,18 @@ fn rejects_corrupt_or_incomplete_sources() {
         write_source(src.path(), |t| mutate(t));
         let error = convert_qwen4exp(&options(src.path(), dst.path()))
             .err()
-            .unwrap_or_else(|| panic!("{label} accepté"));
+            .unwrap_or_else(|| panic!("{label} accepted"));
         assert!(
             error.to_string().contains(needle),
-            "{label}: erreur inattendue {error}"
+            "{label}: unexpected error {error}"
         );
     }
 }
 
 #[test]
 fn real_checkpoint_hash_goldens() {
-    // Valeurs lues dans le checkpoint officiel (rev 236dfdf2) : seed 1234,
-    // vocabulaire 248 320, base 20 000 000, 16 têtes.
+    // Values read from the official checkpoint (rev 236dfdf2): seed 1234,
+    // vocabulary 248 320, base 20 000 000, 16 heads.
     assert_eq!(
         layer_multipliers(248_320, 3, 0, NGRAM_SEED),
         vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
@@ -649,9 +649,9 @@ fn digests(files: &[super::OutputFile]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Altère `ngram_e4m3.bin` après une conversion complète, puis relance sans
-/// `--verify` : la reprise doit refaire les segments touchés et retrouver les
-/// empreintes d'origine.
+/// Damages `ngram_e4m3.bin` after a full conversion, then reruns without
+/// `--verify`: the resume must redo the touched segments and recover the
+/// original digests.
 fn ngram_damage_is_repaired(damage: impl FnOnce(&Path)) {
     let src = tempfile::tempdir().expect("invariant: dossier temporaire");
     let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
@@ -661,7 +661,7 @@ fn ngram_damage_is_repaired(damage: impl FnOnce(&Path)) {
     let second = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: reprise");
     assert!(
         second.units_written.iter().any(|u| u.starts_with("ngram-")),
-        "aucun segment refait: {:?}",
+        "no segment redone: {:?}",
         second.units_written
     );
     assert_eq!(digests(&second.files), digests(&first.files));
@@ -669,7 +669,7 @@ fn ngram_damage_is_repaired(damage: impl FnOnce(&Path)) {
 
 #[test]
 fn resume_repairs_deleted_ngram_file_without_verify() {
-    ngram_damage_is_repaired(|path| std::fs::remove_file(path).expect("invariant: suppression"));
+    ngram_damage_is_repaired(|path| std::fs::remove_file(path).expect("invariant: removal"));
 }
 
 #[test]
@@ -679,7 +679,7 @@ fn resume_repairs_truncated_ngram_file_without_verify() {
             .write(true)
             .open(path)
             .expect("invariant: ouverture");
-        let len = file.metadata().expect("invariant: taille").len();
+        let len = file.metadata().expect("invariant: size").len();
         file.set_len(len / 3).expect("invariant: troncature");
     });
 }
@@ -690,7 +690,7 @@ fn resume_repairs_same_size_ngram_corruption_without_verify() {
         let mut bytes = std::fs::read(path).expect("invariant: lecture");
         let at = bytes.len() / 2;
         bytes[at] ^= 0x01;
-        std::fs::write(path, bytes).expect("invariant: écriture");
+        std::fs::write(path, bytes).expect("invariant: write");
     });
 }
 
@@ -704,14 +704,14 @@ fn finalize_invalidates_corrupt_shard_then_resume_repairs_it() {
     let mut bytes = std::fs::read(&shard).expect("invariant: lecture");
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
-    std::fs::write(&shard, bytes).expect("invariant: écriture");
-    // Même taille : la reprise sans --verify saute l'unité, la finalisation la
-    // rejette et l'invalide.
+    std::fs::write(&shard, bytes).expect("invariant: write");
+    // Same size: the resume without --verify skips the unit, the finalization
+    // rejects it and invalidates it.
     let error = convert_qwen4exp(&options(src.path(), dst.path()))
         .err()
-        .unwrap_or_else(|| panic!("shard corrompu accepté"));
-    assert!(error.to_string().contains("invalidée"), "{error}");
-    let third = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: réparation");
+        .unwrap_or_else(|| panic!("corrupt shard accepted"));
+    assert!(error.to_string().contains("invalidated"), "{error}");
+    let third = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: repair");
     assert!(third
         .units_written
         .iter()
@@ -726,9 +726,9 @@ fn refuses_in_place_conversion_even_through_a_symlink() {
     let config = std::fs::read(src.path().join("config.json")).expect("invariant: config");
     let error = convert_qwen4exp(&options(src.path(), src.path()))
         .err()
-        .unwrap_or_else(|| panic!("conversion sur place acceptée"));
-    assert!(error.to_string().contains("sur place"), "{error}");
-    // Les liens symboliques Windows nécessitent des privilèges supplémentaires.
+        .unwrap_or_else(|| panic!("in-place conversion accepted"));
+    assert!(error.to_string().contains("in-place"), "{error}");
+    // Windows symbolic links need extra privileges.
     #[cfg(unix)]
     {
         let alias = tempfile::tempdir().expect("invariant: dossier temporaire");
@@ -736,9 +736,9 @@ fn refuses_in_place_conversion_even_through_a_symlink() {
         std::os::unix::fs::symlink(src.path(), &link).expect("invariant: lien");
         let error = convert_qwen4exp(&options(src.path(), &link))
             .err()
-            .unwrap_or_else(|| panic!("conversion via alias acceptée"));
-        assert!(error.to_string().contains("sur place"), "{error}");
-        // Alias par composant `.` non normalisé.
+            .unwrap_or_else(|| panic!("conversion via alias accepted"));
+        assert!(error.to_string().contains("in-place"), "{error}");
+        // Alias through a non-normalized `.` component.
         let dotted = link.join(".");
         assert!(convert_qwen4exp(&options(src.path(), &dotted)).is_err());
     }
@@ -746,17 +746,17 @@ fn refuses_in_place_conversion_even_through_a_symlink() {
     assert_eq!(
         std::fs::read(src.path().join("config.json")).expect("invariant: config"),
         config,
-        "la config source ne doit pas changer"
+        "the source config must not change"
     );
     assert!(!src.path().join(".convert").exists());
 }
 
-/// Réécrit l'en-tête JSON d'un shard source (données inchangées).
+/// Rewrites the JSON header of a source shard (data unchanged).
 fn rewrite_header(path: &Path, edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
     let bytes = std::fs::read(path).expect("invariant: shard");
-    let n = u64::from_le_bytes(bytes[..8].try_into().expect("invariant: 8 octets")) as usize;
+    let n = u64::from_le_bytes(bytes[..8].try_into().expect("invariant: 8 bytes")) as usize;
     let mut header: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&bytes[8..8 + n]).expect("invariant: en-tête");
+        serde_json::from_slice(&bytes[8..8 + n]).expect("invariant: header");
     edit(&mut header);
     let mut json = serde_json::to_vec(&header).expect("invariant: json");
     while !json.len().is_multiple_of(8) {
@@ -765,7 +765,7 @@ fn rewrite_header(path: &Path, edit: impl FnOnce(&mut serde_json::Map<String, se
     let mut out = (json.len() as u64).to_le_bytes().to_vec();
     out.extend(json);
     out.extend_from_slice(&bytes[8 + n..]);
-    std::fs::write(path, out).expect("invariant: réécriture");
+    std::fs::write(path, out).expect("invariant: rewrite");
 }
 
 fn plan_error(src: &Path) -> String {
@@ -774,7 +774,7 @@ fn plan_error(src: &Path) -> String {
     opts.plan_only = true;
     convert_qwen4exp(&opts)
         .err()
-        .unwrap_or_else(|| panic!("source invalide acceptée"))
+        .unwrap_or_else(|| panic!("invalid source accepted"))
         .to_string()
 }
 
@@ -783,14 +783,14 @@ fn first_tensor(header: &serde_json::Map<String, serde_json::Value>, dtype: &str
         .iter()
         .find(|(k, v)| *k != "__metadata__" && v["dtype"] == dtype)
         .map(|(k, _)| k.clone())
-        .expect("invariant: tenseur du dtype")
+        .expect("invariant: tensor of the dtype")
 }
 
 #[test]
 fn rejects_inconsistent_source_layouts() {
     type Edit = fn(&mut serde_json::Map<String, serde_json::Value>);
     let cases: [(&str, Edit); 3] = [
-        ("attendus", |h| {
+        ("expected)", |h| {
             let name = first_tensor(h, "BF16");
             let shape = h[&name]["shape"]
                 .as_array()
@@ -800,7 +800,7 @@ fn rejects_inconsistent_source_layouts() {
             shape[0] -= 1;
             h[&name]["shape"] = shape.into();
         }),
-        ("chevauchent", |h| {
+        ("overlap", |h| {
             let name = first_tensor(h, "BF16");
             let start = h[&name]["data_offsets"][0]
                 .as_u64()
@@ -824,11 +824,11 @@ fn rejects_inconsistent_source_layouts() {
             let o_end = h[&other]["data_offsets"][1]
                 .as_u64()
                 .expect("invariant: offset");
-            // Même longueur, décalé sur `name`.
+            // Same length, shifted onto `name`.
             let len = o_end - o_start;
             h[&other]["data_offsets"] = vec![start, start + len].into();
         }),
-        ("hors fichier", |h| {
+        ("outside file", |h| {
             let max = h
                 .values()
                 .filter_map(|v| v["data_offsets"][1].as_u64())
@@ -845,8 +845,8 @@ fn rejects_inconsistent_source_layouts() {
         write_source(src.path(), |_| {});
         let shard = src.path().join("model-00001-of-00002.safetensors");
         rewrite_header(&shard, edit);
-        if needle == "hors fichier" {
-            // Le nouvel en-tête doit figurer à l'index pour atteindre la validation.
+        if needle == "outside file" {
+            // The new header must appear in the index to reach validation.
             let index_path = src.path().join("model.safetensors.index.json");
             let mut index: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&index_path).expect("invariant: index"))
@@ -873,7 +873,7 @@ fn rejects_non_finite_or_non_positive_ngram_scale() {
         });
         let error = plan_error(src.path());
         assert!(
-            error.contains("échelle n-gram invalide"),
+            error.contains("invalid n-gram scale"),
             "0x{bits:04x}: {error}"
         );
     }
@@ -906,7 +906,7 @@ fn degenerate_configs_are_errors_not_panics() {
         serde_json::json!([3]),
         serde_json::json!([1, 2]),
         serde_json::json!([2, -1]),
-        serde_json::json!([2, "invalide"]),
+        serde_json::json!([2, "invalid"]),
         serde_json::json!(["2"]),
         serde_json::json!([-1]),
         serde_json::json!([1.5]),
@@ -926,7 +926,7 @@ fn degenerate_configs_are_errors_not_panics() {
     write_source(src.path(), |t| {
         t.insert("lm_head.weight".to_string(), bf16(&[VOCAB, 0], 0));
     });
-    assert!(plan_error(src.path()).contains("matrice vide"));
+    assert!(plan_error(src.path()).contains("empty matrix"));
 }
 
 #[test]
@@ -946,7 +946,7 @@ fn lm_head_u6_restores_source_values() {
     let groups = H / 64;
     for row in [0, 17, VOCAB - 1] {
         for col in 0..H {
-            // Décodage bitstream indépendant : bits lus un par un, LSB-first.
+            // Independent bitstream decoding: bits read one by one, LSB-first.
             let code = (0..6).fold(0_u32, |acc, bit| {
                 let pos = col * 6 + bit;
                 acc | (((words[row * packed_cols + pos / 32] >> (pos % 32)) & 1) << bit)
@@ -956,7 +956,7 @@ fn lm_head_u6_restores_source_values() {
             let w = source[row * H + col];
             assert!(
                 (w - restored).abs() <= scales[g] * 0.5 + 1.0e-7,
-                "ligne {row} col {col}: {w} vs {restored}"
+                "row {row} col {col}: {w} vs {restored}"
             );
         }
     }
@@ -968,18 +968,18 @@ fn rejects_duplicate_tensor_across_shards() {
     write_source(src.path(), |_| {});
     let first = src.path().join("model-00001-of-00002.safetensors");
     let second = src.path().join("model-00002-of-00002.safetensors");
-    let header = read_shard_header(&first).expect("invariant: en-tête");
+    let header = read_shard_header(&first).expect("invariant: header");
     let (name, entry) = header
         .tensors
         .iter()
         .find(|(_, e)| e.dtype == Dtype::BF16)
         .map(|(n, e)| (n.clone(), e.clone()))
-        .expect("invariant: tenseur bf16");
+        .expect("invariant: bf16 tensor");
     let len = entry.data_offsets[1] - entry.data_offsets[0];
-    // Ajoute une copie valide (plage libre en fin de données) dans l'autre shard.
+    // Adds a valid copy (free range at the end of the data) to the other shard.
     let data_len = std::fs::read(&second).expect("invariant: shard").len()
         - read_shard_header(&second)
-            .expect("invariant: en-tête")
+            .expect("invariant: header")
             .data_start as usize;
     rewrite_header(&second, |h| {
         h.insert(
@@ -994,7 +994,7 @@ fn rejects_duplicate_tensor_across_shards() {
     let mut bytes = std::fs::read(&second).expect("invariant: shard");
     bytes.extend(std::iter::repeat_n(0_u8, len));
     std::fs::write(&second, bytes).expect("invariant: shard");
-    assert!(plan_error(src.path()).contains("incohérents"));
+    assert!(plan_error(src.path()).contains("mismatch"));
 }
 
 #[test]
@@ -1002,7 +1002,7 @@ fn rejects_out_of_range_expert_f32_dense_and_non_finite_block_scale() {
     let cases: Vec<(&str, &str, Mutation)> = vec![
         (
             "expert ≥ num_experts",
-            "hors configuration",
+            "outside the configuration",
             Box::new(|t| {
                 let weight = Raw {
                     dtype: Dtype::F8_E4M3,
@@ -1050,7 +1050,7 @@ fn rejects_out_of_range_expert_f32_dense_and_non_finite_block_scale() {
         write_source(src.path(), |t| mutate(t));
         let error = convert_qwen4exp(&options(src.path(), dst.path()))
             .err()
-            .unwrap_or_else(|| panic!("{label} accepté"));
+            .unwrap_or_else(|| panic!("{label} accepted"));
         assert!(error.to_string().contains(needle), "{label}: {error}");
     }
 }
@@ -1060,18 +1060,18 @@ fn refuses_parent_component_behind_missing_directory() {
     let src = tempfile::tempdir().expect("invariant: dossier temporaire");
     write_source(src.path(), |_| {});
     let config = std::fs::read(src.path().join("config.json")).expect("invariant: config");
-    // `src/inexistant/..` : create_dir_all ramènerait la destination sur la source.
-    let sneaky = src.path().join("inexistant").join("..");
+    // `src/missing/..`: create_dir_all would bring the destination back onto the source.
+    let sneaky = src.path().join("missing").join("..");
     let error = convert_qwen4exp(&options(src.path(), &sneaky))
         .err()
-        .unwrap_or_else(|| panic!("destination ambiguë acceptée"));
-    assert!(error.to_string().contains("ambiguë"), "{error}");
-    assert!(!src.path().join("inexistant").exists());
+        .unwrap_or_else(|| panic!("ambiguous destination accepted"));
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+    assert!(!src.path().join("missing").exists());
     assert_eq!(
         std::fs::read(src.path().join("config.json")).expect("invariant: config"),
         config
     );
-    // Un `..` dans la partie existante est résolu par le système et accepté.
+    // A `..` in the existing part is resolved by the system and accepted.
     let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
     std::fs::create_dir(dst.path().join("x")).expect("invariant: dossier");
     let mut opts = options(src.path(), &dst.path().join("x").join("..").join("y"));
@@ -1087,14 +1087,14 @@ fn corrupt_shard_header_is_invalidated_then_repaired() {
     let first = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     let shard = dst.path().join("model-00002-of-00002.safetensors");
     let mut bytes = std::fs::read(&shard).expect("invariant: lecture");
-    // En-tête JSON illisible, même taille de fichier.
+    // Unreadable JSON header, same file size.
     bytes[8] = b'#';
-    std::fs::write(&shard, bytes).expect("invariant: écriture");
+    std::fs::write(&shard, bytes).expect("invariant: write");
     let error = convert_qwen4exp(&options(src.path(), dst.path()))
         .err()
-        .unwrap_or_else(|| panic!("en-tête corrompu accepté"));
-    assert!(error.to_string().contains("invalidée"), "{error}");
-    let third = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: réparation");
+        .unwrap_or_else(|| panic!("corrupt header accepted"));
+    assert!(error.to_string().contains("invalidated"), "{error}");
+    let third = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: repair");
     assert!(third
         .units_written
         .iter()
@@ -1112,14 +1112,14 @@ fn verify_repairs_corrupt_shard_and_segment_in_one_run() {
     let mut bytes = std::fs::read(&shard).expect("invariant: lecture");
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
-    std::fs::write(&shard, bytes).expect("invariant: écriture");
+    std::fs::write(&shard, bytes).expect("invariant: write");
     let table = dst.path().join("ngram/ngram_e4m3.bin");
     let mut bytes = std::fs::read(&table).expect("invariant: lecture");
     bytes[0] ^= 0x01;
-    std::fs::write(&table, bytes).expect("invariant: écriture");
+    std::fs::write(&table, bytes).expect("invariant: write");
     let mut verify = options(src.path(), dst.path());
     verify.verify = true;
-    let second = convert_qwen4exp(&verify).expect("invariant: réparation --verify");
+    let second = convert_qwen4exp(&verify).expect("invariant: --verify repair");
     assert!(second
         .units_written
         .iter()

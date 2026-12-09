@@ -1,4 +1,4 @@
-//! Capture passive des tenseurs du prefill Gemma 4, limitée au thread appelant.
+//! Passive capture of Gemma 4 prefill tensors, limited to the calling thread.
 
 use crate::{InferError, Result, Tensor};
 use serde::Serialize;
@@ -65,9 +65,9 @@ fn key(layer: Option<usize>, point: &str) -> String {
     layer.map_or_else(|| point.to_owned(), |i| format!("layers.{i:03}.{point}"))
 }
 
-/// Une capture appartient au thread appelant, même lorsque Rayon calcule les matmuls.
+/// A capture belongs to the calling thread, even when Rayon computes the matmuls.
 pub(crate) struct Capture {
-    // Rc rend le garde !Send : son Drop doit vider le même thread-local.
+    // Rc makes the guard !Send: its Drop must clear the same thread-local.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -80,9 +80,9 @@ impl Capture {
     ) -> Result<Self> {
         CAPTURE.with_borrow_mut(|slot| {
             if slot.is_some() {
-                return Err(InferError::Config("capture de couches déjà active".into()));
+                return Err(InferError::Config("layer capture already active".into()));
             }
-            // create_dir refuse aussi un répertoire vide existant : aucun écrasement.
+            // create_dir also rejects an existing empty directory, so nothing is overwritten.
             std::fs::create_dir(directory).map_err(|e| io_error(directory, e))?;
             *slot = Some(State {
                 directory: directory.to_path_buf(),
@@ -101,7 +101,7 @@ impl Capture {
     pub(crate) fn finish(self) -> Result<()> {
         let state = CAPTURE
             .with_borrow_mut(Option::take)
-            .ok_or_else(|| InferError::Config("capture absente".into()))?;
+            .ok_or_else(|| InferError::Config("no active capture".into()))?;
         let mut expected = vec![(None, "embeddings", state.prompt.len())];
         for layer in 0..state.layers {
             expected.extend(POINTS.iter().map(|p| (Some(layer), *p, state.prompt.len())));
@@ -109,7 +109,7 @@ impl Capture {
         expected.extend([(None, "final_norm", 1), (None, "logits", 1)]);
         if state.entries.len() != expected.len() {
             return Err(InferError::Config(
-                "capture incomplète : chemin non instrumenté".into(),
+                "incomplete capture: path not instrumented".into(),
             ));
         }
         let mut entries = Vec::with_capacity(expected.len());
@@ -120,7 +120,7 @@ impl Capture {
                 .get(&name)
                 .filter(|e| e.shape[0] == rows)
                 .ok_or_else(|| {
-                    InferError::Config(format!("capture absente ou incomplète : {name}"))
+                    InferError::Config(format!("capture missing or incomplete: {name}"))
                 })?;
             let path = state.directory.join(&entry.file);
             let mut file = std::io::BufWriter::new(
@@ -133,7 +133,7 @@ impl Capture {
             file.flush().map_err(|e| io_error(&path, e))?;
             entries.push(entry);
         }
-        // index.json est publié en dernier : son absence signale une capture interrompue.
+        // index.json is published last: its absence marks an interrupted capture.
         let index = serde_json::json!({
             "format": "saragossa-layer-dump-v1", "backend": state.backend,
             "prompt_ids": state.prompt, "num_layers": state.layers,
@@ -195,7 +195,7 @@ pub(crate) fn record(point: &str, tensor: &Tensor) -> Result<()> {
         });
         if entry.shape[1] != cols || entry.shape[0] + rows > state.prompt.len() {
             return Err(InferError::Dimension(format!(
-                "capture répétée ou forme incompatible : {name}"
+                "capture repeated or incompatible shape: {name}"
             )));
         }
         entry.shape[0] += rows;
@@ -210,7 +210,7 @@ pub(crate) fn record_routing(mut selections: Vec<Vec<(usize, f32)>>) -> Result<(
     let mut indices = Vec::with_capacity(rows * cols);
     let mut weights = Vec::with_capacity(rows * cols);
     for row in &mut selections {
-        // MLX argpartition ne trie pas les experts ; comparer par ID, sans changer le calcul.
+        // MLX argpartition does not sort the experts; compare by ID without changing the computation.
         row.sort_by_key(|(expert, _)| *expert);
         for (expert, weight) in row {
             indices.push(*expert as f32);

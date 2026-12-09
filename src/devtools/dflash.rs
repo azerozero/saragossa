@@ -1,4 +1,4 @@
-//! Validation et chargement des checkpoints draft DFlash.
+//! Validation and loading of DFlash draft checkpoints.
 
 use crate::{
     catalog::read_safetensors_keys, rms_norm, ForwardRuntime, GatedMlp, InferError, Linear,
@@ -19,53 +19,53 @@ use weights::DraftWeights;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DFlashDraftInfo {
-    /// Repertoire racine du draft DFlash.
+    /// Root directory of the DFlash draft.
     pub draft_dir: PathBuf,
-    /// Fichier de poids principal du draft.
+    /// Main weights file of the draft.
     pub weight_path: PathBuf,
-    /// Nombre de tenseurs presents dans le checkpoint draft.
+    /// Number of tensors present in the draft checkpoint.
     pub tensor_count: usize,
-    /// Taille du bloc speculatif declaree par le draft.
+    /// Speculative block size declared by the draft.
     pub block_size: usize,
-    /// Token masque utilise pour remplir la queue du bloc.
+    /// Mask token used to fill the tail of the block.
     pub mask_token_id: usize,
-    /// Couches du trunk dont les hidden states alimentent le draft.
+    /// Trunk layers whose hidden states feed the draft.
     pub target_layer_ids: Vec<usize>,
-    /// Nombre de couches du mini-decodeur draft.
+    /// Number of layers of the draft mini-decoder.
     pub num_hidden_layers: usize,
-    /// Dimension cachee du draft.
+    /// Hidden dimension of the draft.
     pub hidden_size: usize,
-    /// Dimension cachee du MLP dense du draft.
+    /// Hidden dimension of the draft's dense MLP.
     pub intermediate_size: usize,
-    /// Nombre de tetes Q du draft.
+    /// Number of Q heads of the draft.
     pub num_attention_heads: usize,
-    /// Nombre de tetes KV du draft.
+    /// Number of KV heads of the draft.
     pub num_key_value_heads: usize,
-    /// Dimension d'une tete d'attention.
+    /// Dimension of one attention head.
     pub head_dim: usize,
-    /// Epsilon RMSNorm du draft.
+    /// RMSNorm epsilon of the draft.
     pub rms_norm_eps: f32,
-    /// Base RoPE du draft.
+    /// RoPE base of the draft.
     pub rope_theta: f32,
-    /// Type d'attention de chaque couche draft.
+    /// Attention type of each draft layer.
     pub layer_types: Vec<String>,
-    /// Fenetre des couches `sliding_attention`.
+    /// Window of the `sliding_attention` layers.
     pub sliding_window: Option<usize>,
-    /// Taille du vocabulaire déclarée par le draft (codebooks du sélecteur).
+    /// Vocabulary size declared by the draft (selector codebooks).
     pub vocab_size: usize,
-    /// DFlash 2 : taps de la convolution causale autour de chaque sous-couche (0 = DFlash 1).
+    /// DFlash 2: taps of the causal convolution around each sublayer (0 = DFlash 1).
     pub conv_kernel_size: usize,
-    /// DFlash 2 : canaux partageant un noyau dynamique.
+    /// DFlash 2: channels sharing one dynamic kernel.
     pub conv_group_size: usize,
-    /// DFlash 2 : rang de la transition du sélecteur de candidats.
+    /// DFlash 2: rank of the candidate selector transition.
     pub selector_rank: usize,
-    /// DFlash 2 : candidats unaires reclassés par position.
+    /// DFlash 2: unary candidates reranked per position.
     pub selector_top_k: usize,
 }
 
-/// Quantification affine appliquée aux projections du draft au chargement
-/// (fc, q/k/v/o, gate/up/down, noyaux dynamiques). Normes, noyaux statiques,
-/// sélecteur restent en f32 ; les codebooks passent en bf16 si exact.
+/// Affine quantization applied to the draft projections at load time
+/// (fc, q/k/v/o, gate/up/down, dynamic kernels). Norms, static kernels and
+/// selector stay in f32; codebooks become bf16 when exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DFlashQuant {
     pub group_size: usize,
@@ -73,12 +73,12 @@ pub struct DFlashQuant {
 }
 
 impl DFlashQuant {
-    /// `SARAGOSSA_RUST_DFLASH_QUANT_BITS` : absent ou `0` → dense f32 ; `4` ou `8` →
-    /// affine par groupes de 64 (format des kernels u4/u8 gs64 du tronc).
+    /// `SARAGOSSA_RUST_DFLASH_QUANT_BITS`: absent or `0` -> dense f32; `4` or `8` ->
+    /// affine in groups of 64 (format of the trunk's u4/u8 gs64 kernels).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la variable n'est ni vide, ni `0`, `4` ou `8`.
+    /// Returns an error if the variable is neither empty, nor `0`, `4` or `8`.
     pub fn from_env() -> Result<Option<Self>> {
         match crate::runtime_flags::env_var("SARAGOSSA_RUST_DFLASH_QUANT_BITS") {
             None => Ok(None),
@@ -93,7 +93,7 @@ impl DFlashQuant {
                     bits: 8,
                 })),
                 other => Err(InferError::Config(format!(
-                    "SARAGOSSA_RUST_DFLASH_QUANT_BITS={other} : attendu 0, 4 ou 8"
+                    "SARAGOSSA_RUST_DFLASH_QUANT_BITS={other}: expected 0, 4 or 8"
                 ))),
             },
         }
@@ -104,32 +104,32 @@ impl DFlashQuant {
 pub struct DFlashDraft {
     pub(crate) snapshot_sources: crate::decoder::SnapshotSources,
     pub info: DFlashDraftInfo,
-    /// Quantification appliquée aux projections (None : dense f32).
+    /// Quantization applied to the projections (None: dense f32).
     pub quant: Option<DFlashQuant>,
     pub hidden_norm: Tensor,
     pub fc: Linear,
     pub layers: Vec<DFlashDraftLayer>,
     pub norm: Tensor,
-    /// DFlash 2 : sélecteur de candidats (absent en DFlash 1 : argmax par position).
+    /// DFlash 2: candidate selector (absent in DFlash 1: argmax per position).
     pub selector: Option<DFlashSelector>,
 }
 
-/// DFlash 2 : convolution causale groupée à noyau dynamique autour d'une sous-couche.
-/// `prepare` convole l'entrée (noyau 0), `finish` la sortie (noyau 1) avec le noyau
-/// dynamique produit à l'entrée. Zéro-remplie au début du bloc : ne traverse jamais
-/// la frontière ancre/bloc.
+/// DFlash 2: grouped causal convolution with a dynamic kernel around a sublayer.
+/// `prepare` convolves the input (kernel 0), `finish` the output (kernel 1) with the
+/// dynamic kernel produced at the input. Zero-filled at the start of the block: never crosses
+/// the anchor/block boundary.
 #[derive(Debug, Clone)]
 pub struct DFlashConv {
-    /// `[2, kernel_size, hidden]` : noyaux statiques d'entrée (0) et de sortie (1).
+    /// `[2, kernel_size, hidden]`: static input (0) and output (1) kernels.
     pub base_kernel: Tensor,
-    /// `[2 * kernel_size * groups, hidden]` : noyaux dynamiques par token.
+    /// `[2 * kernel_size * groups, hidden]`: per-token dynamic kernels.
     pub kernel_projection: Linear,
     pub kernel_size: usize,
     pub group_size: usize,
 }
 
-/// DFlash 2 : reclassement des `top_k` candidats unaires par un score de transition
-/// de rang `rank` : `unaire + <pred[précédent] ⊙ proj(h), succ[candidat]>`.
+/// DFlash 2: reranking of the unary `top_k` candidates by a transition score
+/// of rank `rank`: `unary + <pred[previous] ⊙ proj(h), succ[candidate]>`.
 #[derive(Debug, Clone)]
 pub struct DFlashSelector {
     /// `[rank, hidden]`.
@@ -163,15 +163,15 @@ pub struct DFlashAttentionWeights {
 }
 
 impl DFlashDraft {
-    /// Projette les hidden states du trunk cible vers le contexte compact DFlash.
+    /// Projects the target trunk hidden states into the compact DFlash context.
     ///
-    /// L'entree attendue est une matrice `[seq, target_layers * hidden]`,
-    /// c'est-a-dire les hidden states des couches cible concatenees par token.
+    /// The expected input is a `[seq, target_layers * hidden]` matrix,
+    /// i.e. the hidden states of the target layers concatenated per token.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme ne correspond pas au draft ou si la
-    /// projection echoue sur le runtime fourni.
+    /// Returns an error if the shape does not match the draft or if the
+    /// projection fails on the given runtime.
     pub fn project_target_hidden(
         &self,
         target_hidden: &Tensor,
@@ -183,10 +183,10 @@ impl DFlashDraft {
             .target_layer_ids
             .len()
             .checked_mul(self.info.hidden_size)
-            .ok_or_else(|| InferError::Shape("draft DFlash target hidden deborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("DFlash draft target hidden overflow".to_string()))?;
         if cols != expected_cols {
             return Err(InferError::Dimension(format!(
-                "draft DFlash target_hidden attendu [seq,{expected_cols}], recu {:?}",
+                "DFlash draft target_hidden expected [seq,{expected_cols}], got {:?}",
                 target_hidden.shape()
             )));
         }
@@ -194,15 +194,15 @@ impl DFlashDraft {
         rms_norm(&projected, &self.hidden_norm, self.info.rms_norm_eps)
     }
 
-    /// Execute le mini-decodeur DFlash sur un bloc de tokens bruites.
+    /// Runs the DFlash mini-decoder on a block of noised tokens.
     ///
-    /// L'entree `noise_embedding` est `[block, hidden]`, et `draft_context`
-    /// est `[ctx, hidden]`, deja projete par [`Self::project_target_hidden`].
-    /// Ce chemin CPU sans cache sert d'oracle fonctionnel avant le port Metal.
+    /// The input `noise_embedding` is `[block, hidden]`, and `draft_context`
+    /// is `[ctx, hidden]`, already projected by [`Self::project_target_hidden`].
+    /// This cache-less CPU path serves as a functional oracle before the Metal port.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une forme diverge ou si un sous-bloc echoue.
+    /// Returns an error if a shape diverges or if a sub-block fails.
     pub fn forward_projected_context(
         &self,
         noise_embedding: &Tensor,
@@ -265,14 +265,14 @@ impl DFlashConv {
     fn groups(&self, hidden: usize) -> Result<usize> {
         if self.group_size == 0 || !hidden.is_multiple_of(self.group_size) {
             return Err(InferError::Dimension(format!(
-                "draft DFlash conv group_size={} ne divise pas hidden={hidden}",
+                "DFlash draft conv group_size={} does not divide hidden={hidden}",
                 self.group_size
             )));
         }
         Ok(hidden / self.group_size)
     }
 
-    /// Noyau dynamique par token `[len, 2 * kernel_size * groups]` et entrée convolée.
+    /// Per-token dynamic kernel `[len, 2 * kernel_size * groups]` and convolved input.
     pub fn prepare(
         &self,
         hidden: &Tensor,
@@ -286,20 +286,20 @@ impl DFlashConv {
         Ok((output, dynamic))
     }
 
-    /// Sortie de la sous-couche convolée avec le noyau dynamique de `prepare`.
+    /// Output of the sublayer convolved with the dynamic kernel from `prepare`.
     pub fn finish(&self, hidden: &Tensor, dynamic: &[f32]) -> Result<Tensor> {
         self.convolve(hidden, dynamic, 1)
     }
 
     /// `out[t, c] = Σ_off (base[which, off, c] + dyn[t, which, off, g(c)]) · x[t - off, c]`,
-    /// termes `t - off < 0` ignorés (zéro-remplissage causal).
+    /// terms with `t - off < 0` ignored (causal zero-padding).
     fn convolve(&self, hidden: &Tensor, dynamic: &[f32], which: usize) -> Result<Tensor> {
         let (len, width) = hidden.as_matrix()?;
         let groups = self.groups(width)?;
         let per_token = 2 * self.kernel_size * groups;
         if dynamic.len() != len * per_token {
             return Err(InferError::Dimension(format!(
-                "draft DFlash conv dynamique {} valeurs, attendu {}",
+                "DFlash draft dynamic conv {} values, expected {}",
                 dynamic.len(),
                 len * per_token
             )));
@@ -329,7 +329,7 @@ impl DFlashConv {
 }
 
 impl DFlashSelector {
-    /// Candidats `(token, logit)` des `top_k` logits d'une position, ordre quelconque.
+    /// `(token, logit)` candidates of the `top_k` logits of one position, in any order.
     pub fn top_candidates(&self, logits: &[f32]) -> Vec<(usize, f32)> {
         let k = self.top_k.min(logits.len());
         let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
@@ -340,10 +340,10 @@ impl DFlashSelector {
         indexed
     }
 
-    /// Parcourt le bloc depuis `anchor` : à chaque position le candidat de score
-    /// maximal `unaire + <pred[précédent] ⊙ proj(h), succ[candidat]>` devient le
-    /// précédent de la suivante. `hidden` : `[positions, hidden]`, `candidates[p]` :
-    /// les candidats de la position `p`.
+    /// Walks the block from `anchor`: at each position the candidate with the maximal score
+    /// `unary + <pred[previous] ⊙ proj(h), succ[candidate]>` becomes the
+    /// previous one of the next. `hidden`: `[positions, hidden]`, `candidates[p]`:
+    /// the candidates of position `p`.
     pub fn select(
         &self,
         hidden: &Tensor,
@@ -354,7 +354,7 @@ impl DFlashSelector {
         let (positions, _) = hidden.as_matrix()?;
         if candidates.len() != positions {
             return Err(InferError::Dimension(format!(
-                "draft DFlash sélecteur : {} positions, {} listes de candidats",
+                "DFlash draft selector: {} positions, {} candidate lists",
                 positions,
                 candidates.len()
             )));
@@ -365,13 +365,13 @@ impl DFlashSelector {
         self.select_projected(projected.data(), candidates, anchor)
     }
 
-    /// Comme [`Self::select`], avec la projection `[positions, rank]` déjà calculée
-    /// (chemin résident : projection sur GPU, parcours des codebooks sur CPU).
+    /// Like [`Self::select`], with the `[positions, rank]` projection already computed
+    /// (resident path: projection on GPU, codebook traversal on CPU).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les tailles divergent ou si un candidat sort du
-    /// vocabulaire.
+    /// Returns an error if the sizes diverge or if a candidate falls outside the
+    /// vocabulary.
     pub fn select_projected(
         &self,
         projected: &[f32],
@@ -395,7 +395,7 @@ impl DFlashSelector {
                 }
             }
             let (token, _) = best.ok_or_else(|| {
-                InferError::Config("draft DFlash sélecteur sans candidat".to_string())
+                InferError::Config("DFlash draft selector without candidate".to_string())
             })?;
             path.push(token);
             previous = token;
@@ -403,16 +403,16 @@ impl DFlashSelector {
         Ok(path)
     }
 
-    /// Scores de toutes les arêtes du treillis des candidats, pour le diagnostic de
-    /// vérification en arbre (`SARAGOSSA_RUST_DFLASH_TREE_TRACE`) : la ligne 0 donne
-    /// `top_k` scores depuis l'ancre, la ligne `p > 0` une matrice `[prev][cand]`
-    /// aplatie depuis chaque candidat de la ligne `p - 1`. Même score que
-    /// [`Self::select_projected`], dont le parcours glouton est un chemin de ce treillis.
+    /// Scores of all edges of the candidate lattice, for the tree verification
+    /// diagnostic (`SARAGOSSA_RUST_DFLASH_TREE_TRACE`): row 0 gives
+    /// `top_k` scores from the anchor, row `p > 0` a flattened `[prev][cand]` matrix
+    /// from each candidate of row `p - 1`. Same score as
+    /// [`Self::select_projected`], whose greedy walk is one path of this lattice.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les tailles divergent ou si un candidat sort du
-    /// vocabulaire.
+    /// Returns an error if the sizes diverge or if a candidate falls outside the
+    /// vocabulary.
     pub fn transition_scores(
         &self,
         projected: &[f32],
@@ -436,15 +436,15 @@ impl DFlashSelector {
         Ok(rows)
     }
 
-    /// Scores des arêtes `previous → candidat` d'UNE position (projection `proj` de
-    /// rang `rank`), dans l'ordre de `row_candidates` : une ligne du treillis de
-    /// [`Self::transition_scores`], calculée à la demande par la vérification en
-    /// arbre (seuls les nœuds développés paient leur ligne).
+    /// Scores of the edges `previous -> candidate` of ONE position (projection `proj` of
+    /// rank `rank`), in the order of `row_candidates`: one row of the lattice of
+    /// [`Self::transition_scores`], computed on demand by the tree
+    /// verification (only expanded nodes pay for their row).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `proj` n'a pas `rank` valeurs ou si un token sort
-    /// du vocabulaire.
+    /// Returns an error if `proj` does not have `rank` values or if a token falls
+    /// outside the vocabulary.
     pub(crate) fn edge_scores_from(
         &self,
         proj: &[f32],
@@ -462,7 +462,7 @@ impl DFlashSelector {
     fn check_projection(&self, projected: &[f32], positions: usize) -> Result<()> {
         if projected.len() != positions * self.rank {
             return Err(InferError::Dimension(format!(
-                "draft DFlash sélecteur : projection de {} valeurs, attendu {positions}×{}",
+                "DFlash draft selector: projection of {} values, expected {positions}×{}",
                 projected.len(),
                 self.rank
             )));
@@ -478,14 +478,14 @@ impl DFlashSelector {
         let vocab = self.predecessor_codebook.shape()[0];
         if token >= vocab {
             return Err(InferError::Dimension(format!(
-                "draft DFlash sélecteur token {token} hors vocabulaire {vocab}"
+                "DFlash draft selector token {token} outside vocabulary {vocab}"
             )));
         }
         codebook.row_slice(token)
     }
 
-    /// `pred[previous] ⊙ proj(h)` : ne dépend que du prédécesseur, calculé une fois
-    /// par ligne et réutilisé pour tous les candidats.
+    /// `pred[previous] ⊙ proj(h)`: depends only on the predecessor, computed once
+    /// per row and reused for all candidates.
     fn gate(&self, previous: usize, proj: &[f32]) -> Result<Vec<f32>> {
         let pred = self.codebook_row(&self.predecessor_codebook, previous)?;
         Ok(pred.iter().zip(proj).map(|(p, h)| p * h).collect())
@@ -509,7 +509,7 @@ impl DFlashAttentionWeights {
         let (ctx_len, ctx_hidden) = draft_context.as_matrix()?;
         if hidden != info.hidden_size || ctx_hidden != info.hidden_size {
             return Err(InferError::Dimension(format!(
-                "draft attention hidden incompatible hidden={hidden}, ctx={ctx_hidden}, attendu={}",
+                "draft attention hidden mismatch hidden={hidden}, ctx={ctx_hidden}, expected={}",
                 info.hidden_size
             )));
         }
@@ -697,12 +697,12 @@ struct RawRopeParameters {
     rope_theta: Option<f32>,
 }
 
-/// Charge et valide un draft DFlash par rapport au trunk cible.
+/// Loads and validates a DFlash draft against the target trunk.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le repertoire n'est pas un draft DFlash compatible
-/// avec le nombre de couches et la dimension cachee du trunk.
+/// Returns an error if the directory is not a DFlash draft compatible
+/// with the trunk's layer count and hidden dimension.
 pub fn load_dflash_draft_for_target(
     target: &ModelConfig,
     draft_dir: impl AsRef<Path>,
@@ -742,7 +742,7 @@ pub fn load_dflash_draft_for_target(
             .any(|name| name == "DFlashDraftModel")
     {
         return Err(InferError::Config(format!(
-            "draft DFlash architecture absente: {:?}",
+            "DFlash draft architecture missing: {:?}",
             raw.architectures
         )));
     }
@@ -751,7 +751,7 @@ pub fn load_dflash_draft_for_target(
             (false, _) => Ok(0),
             (true, Some(value)) if value > 0 => Ok(value),
             (true, _) => Err(InferError::Config(format!(
-                "draft DFlash 2 requiert dflash_config.{name} > 0"
+                "DFlash 2 draft requires dflash_config.{name} > 0"
             ))),
         }
     };
@@ -761,7 +761,7 @@ pub fn load_dflash_draft_for_target(
     let selector_top_k = v2(raw.dflash_config.selector_top_k, "selector_top_k")?;
     if is_v2 && !raw.hidden_size.is_multiple_of(conv_group_size) {
         return Err(InferError::Config(format!(
-            "draft DFlash 2 conv_group_size={conv_group_size} ne divise pas hidden_size={}",
+            "DFlash 2 draft conv_group_size={conv_group_size} does not divide hidden_size={}",
             raw.hidden_size
         )));
     }
@@ -769,46 +769,46 @@ pub fn load_dflash_draft_for_target(
         (true, Some(vocab)) if vocab > 0 => vocab,
         (true, _) => {
             return Err(InferError::Config(
-                "draft DFlash 2 requiert vocab_size > 0".to_string(),
+                "DFlash 2 draft requires vocab_size > 0".to_string(),
             ))
         }
         (false, vocab) => vocab.unwrap_or(0),
     };
     if raw.hidden_size != target.hidden_size {
         return Err(InferError::Dimension(format!(
-            "draft DFlash hidden_size={} incompatible avec trunk hidden_size={}",
+            "DFlash draft hidden_size={} incompatible with trunk hidden_size={}",
             raw.hidden_size, target.hidden_size
         )));
     }
     if raw.num_target_layers != target.num_hidden_layers {
         return Err(InferError::Dimension(format!(
-            "draft DFlash num_target_layers={} incompatible avec trunk layers={}",
+            "DFlash draft num_target_layers={} incompatible with trunk layers={}",
             raw.num_target_layers, target.num_hidden_layers
         )));
     }
     if raw.dflash_config.block_size == 0 {
         return Err(InferError::Config(
-            "draft DFlash block_size doit etre > 0".to_string(),
+            "DFlash draft block_size must be > 0".to_string(),
         ));
     }
     if raw.num_hidden_layers == 0 {
         return Err(InferError::Config(
-            "draft DFlash num_hidden_layers doit etre > 0".to_string(),
+            "DFlash draft num_hidden_layers must be > 0".to_string(),
         ));
     }
     if raw.intermediate_size == 0 {
         return Err(InferError::Config(
-            "draft DFlash intermediate_size doit etre > 0".to_string(),
+            "DFlash draft intermediate_size must be > 0".to_string(),
         ));
     }
     if raw.num_attention_heads == 0 || raw.num_key_value_heads == 0 {
         return Err(InferError::Config(
-            "draft DFlash attention heads doivent etre > 0".to_string(),
+            "DFlash draft attention heads must be > 0".to_string(),
         ));
     }
     if raw.num_key_value_heads > raw.num_attention_heads {
         return Err(InferError::Config(format!(
-            "draft DFlash num_key_value_heads={} > num_attention_heads={}",
+            "DFlash draft num_key_value_heads={} > num_attention_heads={}",
             raw.num_key_value_heads, raw.num_attention_heads
         )));
     }
@@ -817,7 +817,7 @@ pub fn load_dflash_draft_for_target(
         .is_multiple_of(raw.num_key_value_heads)
     {
         return Err(InferError::Config(format!(
-            "draft DFlash num_attention_heads={} non divisible par num_key_value_heads={}",
+            "DFlash draft num_attention_heads={} not divisible by num_key_value_heads={}",
             raw.num_attention_heads, raw.num_key_value_heads
         )));
     }
@@ -826,12 +826,12 @@ pub fn load_dflash_draft_for_target(
         .unwrap_or_else(|| raw.hidden_size / raw.num_attention_heads);
     if head_dim == 0 {
         return Err(InferError::Config(
-            "draft DFlash head_dim doit etre > 0".to_string(),
+            "DFlash draft head_dim must be > 0".to_string(),
         ));
     }
     if !raw.layer_types.is_empty() && raw.layer_types.len() != raw.num_hidden_layers {
         return Err(InferError::Config(format!(
-            "draft DFlash layer_types={} incompatible avec num_hidden_layers={}",
+            "DFlash draft layer_types={} incompatible with num_hidden_layers={}",
             raw.layer_types.len(),
             raw.num_hidden_layers
         )));
@@ -843,12 +843,12 @@ pub fn load_dflash_draft_for_target(
         && raw.sliding_window.unwrap_or(0) == 0
     {
         return Err(InferError::Config(
-            "draft DFlash sliding_attention requiert sliding_window > 0".to_string(),
+            "DFlash draft sliding_attention requires sliding_window > 0".to_string(),
         ));
     }
     if !raw.rms_norm_eps.is_finite() || raw.rms_norm_eps <= 0.0 {
         return Err(InferError::Config(format!(
-            "draft DFlash rms_norm_eps invalide: {}",
+            "DFlash draft rms_norm_eps invalid: {}",
             raw.rms_norm_eps
         )));
     }
@@ -859,21 +859,21 @@ pub fn load_dflash_draft_for_target(
                 .as_ref()
                 .and_then(|rope| rope.rope_theta)
         })
-        .ok_or_else(|| InferError::Config("draft DFlash rope_theta manquant".to_string()))?;
+        .ok_or_else(|| InferError::Config("DFlash draft rope_theta missing".to_string()))?;
     if !rope_theta.is_finite() || rope_theta <= 0.0 {
         return Err(InferError::Config(format!(
-            "draft DFlash rope_theta invalide: {rope_theta}"
+            "DFlash draft rope_theta invalid: {rope_theta}"
         )));
     }
     if raw.dflash_config.target_layer_ids.is_empty() {
         return Err(InferError::Config(
-            "draft DFlash target_layer_ids vide".to_string(),
+            "DFlash draft target_layer_ids empty".to_string(),
         ));
     }
     for layer_id in &raw.dflash_config.target_layer_ids {
         if *layer_id >= target.num_hidden_layers {
             return Err(InferError::Dimension(format!(
-                "draft DFlash target_layer_id {layer_id} hors trunk layers={}",
+                "DFlash draft target_layer_id {layer_id} outside trunk layers={}",
                 target.num_hidden_layers
             )));
         }
@@ -916,9 +916,9 @@ pub fn load_dflash_draft_for_target(
     })
 }
 
-/// Tenseurs que [`load_dflash_draft_weights_with_runtime`] lit pour `info` :
-/// la découverte s'en sert pour écarter un checkpoint incomplet. Un test
-/// compare cette liste aux clés d'un checkpoint que le loader accepte.
+/// Tensors that [`load_dflash_draft_weights_with_runtime`] reads for `info`:
+/// discovery uses them to reject an incomplete checkpoint. A test
+/// compares this list to the keys of a checkpoint the loader accepts.
 pub(crate) fn dflash_required_keys(info: &DFlashDraftInfo) -> Vec<String> {
     required_keys(
         info.num_hidden_layers,
@@ -967,12 +967,12 @@ fn required_keys(layers: usize, conv: bool, selector: bool) -> Vec<String> {
     keys
 }
 
-/// Charge les poids d'un draft DFlash deja valide par rapport au trunk cible.
+/// Loads the weights of a DFlash draft already validated against the target trunk.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un poids requis est absent, si un dtype n'est pas
-/// convertible en f32 dense, ou si une forme diverge de la config draft.
+/// Returns an error if a required weight is missing, if a dtype cannot be
+/// converted to dense f32, or if a shape diverges from the draft config.
 pub fn load_dflash_draft_weights_for_target(
     target: &ModelConfig,
     draft_dir: impl AsRef<Path>,
@@ -980,13 +980,13 @@ pub fn load_dflash_draft_weights_for_target(
     load_dflash_draft_weights_quantized(target, draft_dir, None)
 }
 
-/// Comme [`load_dflash_draft_weights_for_target`], avec les projections
-/// quantifiées en affine au chargement si `quant` est fourni.
+/// Like [`load_dflash_draft_weights_for_target`], with the projections
+/// quantized to affine at load time if `quant` is provided.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un poids requis est absent, si une forme diverge de la
-/// config draft ou si une dimension d'entrée n'est pas un multiple du groupe.
+/// Returns an error if a required weight is missing, if a shape diverges from the
+/// draft config or if an input dimension is not a multiple of the group size.
 pub fn load_dflash_draft_weights_quantized(
     target: &ModelConfig,
     draft_dir: impl AsRef<Path>,
@@ -1018,15 +1018,15 @@ pub(crate) fn load_dflash_draft_weights_with_runtime(
         .target_layer_ids
         .len()
         .checked_mul(hidden)
-        .ok_or_else(|| InferError::Shape("draft DFlash fc input deborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("DFlash draft fc input overflow".to_string()))?;
     let q_dim = info
         .num_attention_heads
         .checked_mul(info.head_dim)
-        .ok_or_else(|| InferError::Shape("draft DFlash q_dim deborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("DFlash draft q_dim overflow".to_string()))?;
     let kv_dim = info
         .num_key_value_heads
         .checked_mul(info.head_dim)
-        .ok_or_else(|| InferError::Shape("draft DFlash kv_dim deborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("DFlash draft kv_dim overflow".to_string()))?;
 
     let hidden_norm = load_dflash_norm(&st, "hidden_norm.weight", hidden)?;
     let fc = st.linear("fc", hidden, fc_in, quant)?;
@@ -1158,7 +1158,7 @@ fn expect_shape(actual: &[usize], expected: &[usize], key: &str) -> Result<()> {
         Ok(())
     } else {
         Err(InferError::Dimension(format!(
-            "draft DFlash {key} attendu {expected:?}, recu {actual:?}"
+            "DFlash draft {key} expected {expected:?}, got {actual:?}"
         )))
     }
 }
@@ -1167,7 +1167,7 @@ fn expect_matrix_cols(tensor: &Tensor, expected_cols: usize, label: &str) -> Res
     let (rows, cols) = tensor.as_matrix()?;
     if cols != expected_cols {
         return Err(InferError::Dimension(format!(
-            "{label} attendu [seq,{expected_cols}], recu {:?}",
+            "{label} expected [seq,{expected_cols}], got {:?}",
             tensor.shape()
         )));
     }
@@ -1184,7 +1184,7 @@ fn rms_norm_heads(
     let (rows, cols) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || cols != heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "draft RMSNorm heads invalide x={:?}, heads={heads}, head_dim={head_dim}",
+            "invalid draft RMSNorm heads x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
@@ -1215,7 +1215,7 @@ fn apply_rope_heads(
     let (rows, cols) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || cols != heads * head_dim || !head_dim.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
-            "draft RoPE invalide x={:?}, heads={heads}, head_dim={head_dim}",
+            "invalid draft RoPE x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
@@ -1254,7 +1254,7 @@ fn softmax_scores(scores: &[f32]) -> Result<Vec<f32>> {
     let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max.is_finite() {
         return Err(InferError::Dimension(
-            "draft attention sans position visible".to_string(),
+            "draft attention without visible position".to_string(),
         ));
     }
     let mut sum = 0.0_f32;
@@ -1270,7 +1270,7 @@ fn softmax_scores(scores: &[f32]) -> Result<Vec<f32>> {
     }
     if sum <= 0.0 || !sum.is_finite() {
         return Err(InferError::Dimension(
-            "draft attention softmax invalide".to_string(),
+            "invalid draft attention softmax".to_string(),
         ));
     }
     for value in &mut out {
@@ -1389,7 +1389,7 @@ mod tests {
             .expect("invariant: write safetensors");
 
         let info = load_dflash_draft_for_target(&target_config(), temp.path())
-            .expect("invariant: draft dflash valide");
+            .expect("invariant: valid dflash draft");
 
         assert_eq!(info.block_size, 16);
         assert_eq!(info.mask_token_id, 248_077);
@@ -1429,7 +1429,7 @@ mod tests {
     fn discovery_rejects_incomplete_checkpoint_and_derived_variants() {
         let root = tempfile::tempdir().expect("invariant: tempdir");
         let target = target_config();
-        // Checkpoint réduit à fc.weight : écarté.
+        // Checkpoint reduced to fc.weight: rejected.
         let model = root.path().join("m");
         let sibling = model.join("dflash");
         write_draft(&sibling, 40, None);
@@ -1444,7 +1444,7 @@ mod tests {
         assert_eq!(r.dir, None);
         assert!(r.note.contains("hidden_norm.weight"), "{}", r.note);
 
-        // Cache HF : base Qwen3.8-27B ne couvre pas -Instruct.
+        // HF cache: base Qwen3.8-27B does not cover -Instruct.
         let cache = root.path().join("hub");
         let snap = cache.join("models--x--d/snapshots/a");
         write_draft(&snap, 40, None);
@@ -1465,7 +1465,7 @@ mod tests {
                 "{name}"
             );
         }
-        // Un candidat invalide trié avant ne masque pas le suivant.
+        // An invalid candidate sorted earlier does not mask the next one.
         let bad = cache.join("models--a--bad/snapshots/a");
         write_draft(&bad, 40, None);
         std::fs::write(bad.join("README.md"), "base_model:\n  - Qwen/Qwen3.8-27B\n")
@@ -1491,7 +1491,7 @@ mod tests {
     fn invalid_shape_candidate_falls_through_to_next() {
         let root = tempfile::tempdir().expect("invariant: tempdir");
         let tiny = tiny_target_config();
-        // Deux drafters minimaux : le premier (trié avant) a un hidden_norm de forme [1].
+        // Two minimal drafters: the first (sorted earlier) has a hidden_norm of shape [1].
         let mk = |name: &str, norm_dim: usize| {
             let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).expect("invariant: mkdir");
@@ -1536,15 +1536,15 @@ mod tests {
         let (picked, _) = first_loadable(resolution.candidates(), |dir| {
             load_dflash_draft_weights_for_target(&tiny, dir)
         })
-        .expect("invariant: le valide est pris");
+        .expect("invariant: the valid one is picked");
         assert_eq!(picked, good.as_path());
     }
 
     #[test]
     fn discovered_drafter_only_wins_on_dense_bf16() {
-        assert!(dflash_beats_mtp(true, false), "variable : forcé");
-        assert!(dflash_beats_mtp(false, true), "BF16 dense : DFlash");
-        assert!(!dflash_beats_mtp(false, false), "4 bits ou MoE : MTP");
+        assert!(dflash_beats_mtp(true, false), "variable: forced");
+        assert!(dflash_beats_mtp(false, true), "dense BF16: DFlash");
+        assert!(!dflash_beats_mtp(false, false), "4-bit or MoE: MTP");
     }
 
     #[test]
@@ -1556,7 +1556,7 @@ mod tests {
         assert_eq!(forced.dir, Some(PathBuf::from("/x/draft")));
         for off in ["", "0"] {
             let r = resolve_dflash_draft(model.path(), &target, Some(off.as_ref()), None);
-            assert_eq!(r.dir, None, "{off:?} désactive");
+            assert_eq!(r.dir, None, "{off:?} disables");
         }
     }
 
@@ -1566,7 +1566,7 @@ mod tests {
         let target = target_config();
         let none = resolve_dflash_draft(model.path(), &target, None, None);
         assert_eq!(none.dir, None);
-        assert!(none.note.contains("aucun drafter DFlash"));
+        assert!(none.note.contains("no DFlash drafter"));
 
         let sibling = model.path().join("dflash");
         write_draft(&sibling, 40, None);
@@ -1576,7 +1576,7 @@ mod tests {
         write_draft(&sibling, 41, None);
         let bad_layers = resolve_dflash_draft(model.path(), &target, None, None);
         assert_eq!(bad_layers.dir, None);
-        assert!(bad_layers.note.contains("ignoré"), "{}", bad_layers.note);
+        assert!(bad_layers.note.contains("ignored"), "{}", bad_layers.note);
 
         write_draft(&sibling, 40, Some(1234));
         let bad_vocab = resolve_dflash_draft(model.path(), &target, None, None);
@@ -1661,12 +1661,12 @@ mod tests {
             .expect("invariant: write safetensors");
 
         let draft = load_dflash_draft_weights_for_target(&tiny_target_config(), temp.path())
-            .expect("invariant: poids draft dflash valides");
-        let mut present = read_safetensors_keys(&draft.info.weight_path).expect("invariant: clés");
+            .expect("invariant: valid dflash draft weights");
+        let mut present = read_safetensors_keys(&draft.info.weight_path).expect("invariant: keys");
         let mut required = dflash_required_keys(&draft.info);
         present.sort();
         required.sort();
-        assert_eq!(present, required, "liste requise = clés lues par le loader");
+        assert_eq!(present, required, "required list = keys read by the loader");
 
         assert_eq!(draft.info.hidden_size, 4);
         assert_eq!(draft.info.target_layer_ids, vec![0, 2]);
@@ -1685,18 +1685,18 @@ mod tests {
 
         let target_hidden =
             Tensor::from_vec(vec![2, 8], (0..16).map(|idx| idx as f32 * 0.02).collect())
-                .expect("invariant: target hidden valide");
+                .expect("invariant: valid target hidden");
         let projected = draft
             .project_target_hidden(&target_hidden, ForwardRuntime::cpu())
-            .expect("invariant: projection contexte DFlash valide");
+            .expect("invariant: valid DFlash context projection");
         assert_eq!(projected.shape(), &[2, 4]);
 
         let noise_embedding =
             Tensor::from_vec(vec![3, 4], (0..12).map(|idx| idx as f32 * 0.03).collect())
-                .expect("invariant: noise embedding valide");
+                .expect("invariant: valid noise embedding");
         let decoded = draft
             .forward_projected_context(&noise_embedding, &projected, ForwardRuntime::cpu())
-            .expect("invariant: forward DFlash CPU valide");
+            .expect("invariant: valid DFlash CPU forward");
         assert_eq!(decoded.shape(), &[3, 4]);
         assert!(decoded.data().iter().all(|value| value.is_finite()));
     }
@@ -1758,11 +1758,11 @@ mod dflash2_tests {
 
     #[test]
     fn conv_is_causal_grouped_and_dynamic() {
-        // hidden 4, groupes de 2, 2 taps. Projection nulle sauf pour (noyau 0, tap 1, groupe 1)
-        // qui vaut la somme des entrées du token : noyau dynamique = Σx.
+        // hidden 4, groups of 2, 2 taps. Projection zero except for (kernel 0, tap 1, group 1)
+        // which equals the sum of the token's inputs: dynamic kernel = Σx.
         let hidden =
             Tensor::from_vec(vec![2, 4], vec![1.0, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
-        // base[0] : tap 0 = identité, tap 1 = 0 ; base[1] : tap 0 = 2, tap 1 = 0.
+        // base[0]: tap 0 = identity, tap 1 = 0; base[1]: tap 0 = 2, tap 1 = 0.
         let base = Tensor::from_vec(
             vec![2, 2, 4],
             vec![
@@ -1770,7 +1770,7 @@ mod dflash2_tests {
             ],
         )
         .unwrap();
-        // Lignes de la projection : [noyau, tap, groupe] = (0,0,0) (0,0,1) (0,1,0) (0,1,1) (1,0,0) (1,0,1) (1,1,0) (1,1,1).
+        // Projection rows: [kernel, tap, group] = (0,0,0) (0,0,1) (0,1,0) (0,1,1) (1,0,0) (1,0,1) (1,1,0) (1,1,1).
         let mut proj = vec![0.0; 8 * 4];
         proj[3 * 4..4 * 4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
         let conv = DFlashConv {
@@ -1781,8 +1781,8 @@ mod dflash2_tests {
             group_size: 2,
         };
         let (out, dynamic) = conv.prepare(&hidden, ForwardRuntime::cpu()).unwrap();
-        // Token 0 : identité (pas de tap 1). Token 1 : identité + tap 1 dynamique (Σx = 4) sur le groupe 1
-        // appliqué à x[0] = [.., 3, 4].
+        // Token 0: identity (no tap 1). Token 1: identity + dynamic tap 1 (Σx = 4) on group 1
+        // applied to x[0] = [.., 3, 4].
         assert_eq!(
             out.data(),
             &[
@@ -1802,7 +1802,7 @@ mod dflash2_tests {
 
     #[test]
     fn selector_walks_from_anchor_with_transition_scores() {
-        // vocab 3, rang 1. pred = [1, 2, 3], succ = [1, 0, -1], projection = identité sur hidden 1.
+        // vocab 3, rank 1. pred = [1, 2, 3], succ = [1, 0, -1], projection = identity on hidden 1.
         let selector = DFlashSelector {
             hidden_projection: Linear::new(Tensor::from_vec(vec![1, 1], vec![1.0]).unwrap(), None)
                 .unwrap(),
@@ -1818,8 +1818,8 @@ mod dflash2_tests {
         let candidates = selector.top_candidates(&[0.5, 0.1, 0.4]);
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().any(|&(t, _)| t == 0) && candidates.iter().any(|&(t, _)| t == 2));
-        // Position 0 (h = 1, précédent = ancre 1, pred 2) : token 0 → 0.5 + 2·1 = 2.5 ; token 2 → 0.4 − 2 = −1.6.
-        // Position 1 (h = −1, précédent 0, pred 1) : token 0 → 0.5 − 1 = −0.5 ; token 2 → 0.4 + 1 = 1.4.
+        // Position 0 (h = 1, previous = anchor 1, pred 2): token 0 -> 0.5 + 2·1 = 2.5; token 2 -> 0.4 − 2 = −1.6.
+        // Position 1 (h = −1, previous 0, pred 1): token 0 -> 0.5 − 1 = −0.5; token 2 -> 0.4 + 1 = 1.4.
         let hidden = Tensor::from_vec(vec![2, 1], vec![1.0, -1.0]).unwrap();
         let path = selector
             .select(
@@ -1831,8 +1831,8 @@ mod dflash2_tests {
             .unwrap();
         assert_eq!(path, vec![0, 2]);
 
-        // Treillis complet : ligne 0 depuis l'ancre, ligne 1 [prev][cand] ; le parcours
-        // glouton sur ces scores redonne le chemin du sélecteur.
+        // Full lattice: row 0 from the anchor, row 1 [prev][cand]; the greedy
+        // walk over these scores gives back the selector's path.
         let candidates = vec![vec![(0, 0.5), (2, 0.4)], vec![(0, 0.5), (2, 0.4)]];
         let scores = selector
             .transition_scores(&[1.0, -1.0], &candidates, 1)
@@ -1841,7 +1841,7 @@ mod dflash2_tests {
             left.len() == right.len() && left.iter().zip(right).all(|(l, r)| (l - r).abs() < 1e-6)
         };
         assert!(close(&scores[0], &[2.5, -1.6]));
-        // prev 0 (pred 1, h −1) : 0.5 − 1, 0.4 + 1 ; prev 2 (pred 3) : 0.5 − 3, 0.4 + 3.
+        // prev 0 (pred 1, h −1): 0.5 − 1, 0.4 + 1; prev 2 (pred 3): 0.5 − 3, 0.4 + 3.
         assert!(close(&scores[1], &[-0.5, 1.4, -2.5, 3.4]));
         let greedy0 = if scores[0][0] >= scores[0][1] { 0 } else { 1 };
         let row1 = &scores[1][greedy0 * 2..greedy0 * 2 + 2];
