@@ -5123,3 +5123,159 @@ fn distinct_weights(
 fn session_width(session: &FlashNextSession) -> usize {
     session.hc_width()
 }
+
+/// Writes raw little-endian f32 values, for comparison against an MLX dump.
+type DiagResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+fn write_f32(path: &std::path::Path, values: &[f32]) -> DiagResult {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Reads the comma-separated token ids named by `SARAGOSSA_QWEN4_DIAG_IDS`.
+fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let path = std::env::var_os("SARAGOSSA_QWEN4_DIAG_IDS")
+        .ok_or("SARAGOSSA_QWEN4_DIAG_IDS is not set")?;
+    let mut ids = Vec::new();
+    for item in std::fs::read_to_string(path)?.split(',') {
+        if !item.trim().is_empty() {
+            ids.push(item.trim().parse()?);
+        }
+    }
+    if ids.is_empty() {
+        return Err("empty token sequence".into());
+    }
+    Ok(ids)
+}
+
+fn diag_out() -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    Ok(std::env::var_os("SARAGOSSA_QWEN4_DIAG_OUT")
+        .ok_or("SARAGOSSA_QWEN4_DIAG_OUT is not set")?
+        .into())
+}
+
+/// Diagnostic for the Qwen4-35B MLX divergence: dumps, at the last prompt
+/// position, the per-layer residual and the logits of the resident Metal path
+/// (prompt replayed token by token) and, with `SARAGOSSA_QWEN4_DIAG_CPU=1`, of
+/// the cache-free CPU reference.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_OUT"]
+fn qwen4_layer_dump_last_position() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let out = diag_out()?;
+    let (&last, prefix) = ids.split_last().ok_or("empty prompt")?;
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    ckpt.config.mtp_layers = 0;
+    let mut session =
+        FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    for &id in prefix {
+        session.replay(id)?;
+    }
+    let step = session.step(last, true, true)?;
+    write_f32(
+        &out.join("metal-logits.f32"),
+        &step.logits.ok_or("missing logits")?,
+    )?;
+    let layers = step.layers.ok_or("missing layers")?;
+    write_f32(&out.join("metal-layers.f32"), &layers.concat())?;
+    drop(session);
+    if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CPU").as_deref() != Some("1") {
+        return Ok(());
+    }
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let mut h = reference.embed(&ids)?;
+    let mut rows = Vec::new();
+    for index in 0..layers.len() {
+        h = reference.layer(index, &h, &ids)?.hidden;
+        rows.extend_from_slice(h.last_row()?);
+    }
+    write_f32(&out.join("cpu-layers.f32"), &rows)?;
+    let logits = reference.logits(&reference.final_mixer(&h)?)?;
+    write_f32(&out.join("cpu-logits.f32"), logits.last_row()?)?;
+    Ok(())
+}
+
+/// Teacher-forced logits for the Qwen4-35B MLX comparison: the sequence in
+/// `SARAGOSSA_QWEN4_DIAG_IDS` is fed as is, and the logits of its last
+/// `SARAGOSSA_QWEN4_DIAG_ROWS` input positions are written as `[rows, vocab]`
+/// for the resident Metal path and, with `SARAGOSSA_QWEN4_DIAG_CPU=1`, for the
+/// cache-free CPU reference.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_ROWS, SARAGOSSA_QWEN4_DIAG_OUT"]
+fn qwen4_teacher_forced_logits() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_ROWS")
+        .and_then(|v| v.parse().ok())
+        .ok_or("SARAGOSSA_QWEN4_DIAG_ROWS is not set")?;
+    assert!(
+        (1..=ids.len()).contains(&rows),
+        "invariant: 1 <= rows <= sequence"
+    );
+    let out = diag_out()?;
+    let first = ids.len() - rows;
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    ckpt.config.mtp_layers = 0;
+    let mut session =
+        FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    let mut logits = Vec::new();
+    for (position, &id) in ids.iter().enumerate() {
+        if position < first {
+            session.replay(id)?;
+        } else {
+            let step = session.step(id, true, false)?;
+            logits.extend(step.logits.ok_or("missing logits")?);
+        }
+    }
+    write_f32(&out.join("metal-tf-logits.f32"), &logits)?;
+    drop(session);
+    if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CPU").as_deref() != Some("1") {
+        return Ok(());
+    }
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let all = reference.forward_logits(&ids)?;
+    let vocab = all.data().len() / ids.len();
+    write_f32(&out.join("cpu-tf-logits.f32"), &all.data()[first * vocab..])?;
+    Ok(())
+}
+
+/// Prints, for each position of the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`
+/// from `SARAGOSSA_QWEN4_DIAG_FROM` on, the smallest router top-k margin over
+/// all layers of the CPU reference and the layer where it occurs: a margin
+/// near zero marks a position where the expert set can flip between backends.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_FROM"]
+fn qwen4_router_margins() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let from: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_FROM")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let mut h = reference.embed(&ids)?;
+    let mut best = vec![(f32::INFINITY, 0usize); ids.len()];
+    for index in 0..reference.checkpoint().config.layer_kinds.len() {
+        let layer = reference.layer(index, &h, &ids)?;
+        for (slot, &margin) in best.iter_mut().zip(&layer.routing_margins) {
+            if margin < slot.0 {
+                *slot = (margin, index);
+            }
+        }
+        h = layer.hidden;
+    }
+    for (position, (margin, layer)) in best.iter().enumerate().skip(from) {
+        println!("position {position} min_margin {margin:.3e} layer {layer}");
+    }
+    Ok(())
+}

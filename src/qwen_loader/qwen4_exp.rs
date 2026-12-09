@@ -914,6 +914,9 @@ impl Qwen4ExpCheckpoint {
             if self.entry(&name)?.1.dtype != Dtype::BF16 || !scale.is_finite() || scale <= 0.0 {
                 return Err(cfg_err("échelle BF16 n-gram MLX invalide"));
             }
+            // NOTE: mlx-vlm 0.8.4 ignore weight_scale quand la table est en fragments
+            // affines ; le checkpoint oQ4e-mtp (rév. 1818a05) le fixe à 1, donc les deux
+            // lectures coïncident. Une échelle différente devra être revérifiée contre MLX.
             self.ngram.scale = scale;
         } else if scale != self.ngram.scale {
             return Err(cfg_err("weight_scale du shard ≠ ngram/meta.json"));
