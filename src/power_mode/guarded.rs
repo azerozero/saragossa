@@ -50,6 +50,17 @@ impl Guarded {
                 paused: true,
             };
         };
+        // A sampling gap (> 3 s) closed the admission gate downstream: treat it
+        // as a pause, so reopening needs the normal cooling interval and restarts
+        // at a low share instead of the share held before the gap.
+        let gap = self.previous.is_some_and(|(at, _)| {
+            now.checked_sub(at)
+                .is_none_or(|dt| dt > Duration::from_secs(3))
+        });
+        if gap {
+            self.paused = true;
+            self.cool_since = None;
+        }
         let slope = self
             .previous
             .and_then(|(at, old)| {
@@ -157,6 +168,22 @@ mod tests {
         }
         assert_eq!(step(&mut g, 100, 40.0, ThermalState::Serious).share, 25);
         assert_eq!(step(&mut g, 101, 40.0, ThermalState::Nominal).share, 26);
+    }
+
+    #[test]
+    fn sampling_gap_requires_cooling_interval_and_low_share() {
+        let mut g = Guarded::new();
+        for sec in 0..100 {
+            step(&mut g, sec, 40.0, ThermalState::Nominal);
+        }
+        let before = step(&mut g, 100, 40.0, ThermalState::Nominal);
+        assert!(!before.paused && before.share > MIN_SHARE);
+        // 5 s gap, then a reading just under target: stays paused.
+        assert!(step(&mut g, 105, 58.0, ThermalState::Nominal).paused);
+        assert!(step(&mut g, 106, 50.0, ThermalState::Nominal).paused);
+        let resumed = step(&mut g, 108, 50.0, ThermalState::Nominal);
+        assert!(!resumed.paused);
+        assert!(resumed.share <= MIN_SHARE + 1);
     }
 
     #[test]

@@ -466,6 +466,7 @@ mod sensors {
         let mut regulator = super::guarded::Guarded::new();
         let mut previous = None;
         loop {
+            let sampled = std::time::Instant::now();
             let max_temp = smc.as_ref().and_then(|smc| {
                 smc.gpu_keys
                     .iter()
@@ -475,9 +476,9 @@ mod sensors {
             });
             let watts = smc.as_ref().and_then(|s| s.reading().watts);
             let state = thermal_state();
-            let decision = regulator.push(config, start.elapsed(), max_temp, watts, state);
+            let decision = regulator.push(config, sampled - start, max_temp, watts, state);
             saragossa::runtime_flags::set_power_share(decision.share);
-            saragossa::thermal_guard::publish(decision.paused);
+            saragossa::thermal_guard::publish(decision.paused, sampled);
             if previous != Some(decision) {
                 eprintln!("saragossa power guarded: paused={} share={} target={} GPU_max={max_temp:?} state={state:?}", decision.paused, decision.share, config.temp_c);
                 previous = Some(decision);

@@ -37,10 +37,12 @@ impl Gate {
         self.enabled.store(true, Ordering::Release);
     }
 
-    fn publish(&self, paused: bool) {
+    fn publish(&self, paused: bool, sampled: Instant) {
         if let Ok(mut state) = self.state.lock() {
             state.paused = paused;
-            state.sampled = Some(Instant::now());
+            // Acquisition time, not publication time: a stalled sensor loop must
+            // not make an old temperature look fresh.
+            state.sampled = Some(sampled);
             self.changed.notify_all();
         }
         // A poisoned mutex never reopens admission.
@@ -60,15 +62,17 @@ impl Gate {
         let mut state = self.state.lock().map_err(|_| paused_error())?;
         loop {
             let fresh = state.sampled.is_some_and(|at| at.elapsed() <= max_age);
+            // The deadline also applies to a waiter woken late or delayed on the
+            // mutex: past it, never submit, even if the gate is open again.
+            if started.elapsed() >= timeout {
+                return Err(paused_error());
+            }
             if !state.paused && fresh {
                 // The lock only covers commit (non-blocking), never a wait for
                 // GPU completion. A concurrent close cannot overtake this commit.
                 return Ok(submit());
             }
             let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(paused_error());
-            }
             let (next, _) = self
                 .changed
                 .wait_timeout(state, remaining)
@@ -95,9 +99,10 @@ pub fn arm() {
 }
 
 /// Publishes a regulator reading. `true` pauses new submissions.
-/// When the sensor is missing, the caller must publish `true`.
-pub fn publish(paused: bool) {
-    GATE.publish(paused);
+/// When the sensor is missing, the caller must publish `true`. `sampled` is
+/// when the temperature was read; readings older than 3 s close the gate.
+pub fn publish(paused: bool, sampled: Instant) {
+    GATE.publish(paused, sampled);
 }
 
 /// Commits a buffer without waiting for completion, once thermally admitted.
@@ -166,7 +171,7 @@ mod tests {
             .submit(Duration::ZERO, AGE, || calls
                 .fetch_add(1, Ordering::Relaxed))
             .is_err());
-        gate.publish(true);
+        gate.publish(true, Instant::now());
         assert!(gate
             .submit(Duration::ZERO, AGE, || calls
                 .fetch_add(1, Ordering::Relaxed))
@@ -178,10 +183,12 @@ mod tests {
     fn stale_permission_never_submits() {
         let gate = Gate::new();
         gate.arm();
-        gate.publish(false);
-        gate.state.lock().expect("invariant: fresh mutex").sampled =
-            Instant::now().checked_sub(Duration::from_secs(4));
-        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(4))
+            .expect("invariant: monotonic clock past 4 s");
+        // Published now, but acquired 4 s ago: still stale.
+        gate.publish(false, old);
+        assert!(gate.submit(WAIT, AGE, || unreachable!()).is_err());
     }
 
     #[test]
@@ -189,15 +196,28 @@ mod tests {
         let gate = Gate::new();
         gate.arm();
         std::thread::scope(|scope| {
-            let work = scope.spawn(|| gate.submit(Duration::from_secs(2), AGE, || 42));
-            gate.publish(false);
+            let started = Instant::now();
+            let work = scope.spawn(|| gate.submit(Duration::from_secs(5), AGE, || 42));
+            // Let the waiter block first; only the notification can wake it in time.
+            std::thread::sleep(Duration::from_millis(100));
+            gate.publish(false, Instant::now());
             assert_eq!(
                 work.join()
                     .expect("invariant: test thread")
                     .expect("invariant: fresh reading"),
                 42
             );
+            assert!(started.elapsed() < Duration::from_secs(2));
         });
+    }
+
+    #[test]
+    fn reopening_after_deadline_never_submits() {
+        let gate = Gate::new();
+        gate.arm();
+        gate.publish(false, Instant::now());
+        // Open and fresh, but the caller's budget is already spent.
+        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
     }
 
     #[test]
@@ -230,12 +250,12 @@ mod tests {
         let gate = Gate::new();
         gate.arm();
         assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
-        gate.publish(false);
+        gate.publish(false, Instant::now());
         assert_eq!(
             gate.submit(WAIT, AGE, || 23).expect("invariant: gate open"),
             23
         );
-        gate.publish(true);
+        gate.publish(true, Instant::now());
         assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
     }
 }
