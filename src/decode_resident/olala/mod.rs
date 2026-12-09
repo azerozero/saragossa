@@ -27,6 +27,9 @@ mod block;
 mod corpus_tests;
 mod mamba;
 mod moe;
+mod quant;
+#[cfg(test)]
+mod quant_tests;
 mod session;
 #[cfg(test)]
 mod session_tests;
@@ -117,7 +120,7 @@ use crate::metal_backend::{
     MetalLinearWeightBuffers,
 };
 use crate::olala_ref::OlalaReference;
-use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
+use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
 use crate::{InferError, Result, Tensor};
 
 const SOURCE: &str = r#"
@@ -796,7 +799,11 @@ fn weights(
     cols: usize,
     data: &[f32],
     fast: bool,
+    affine: Option<&OlalaAffine>,
 ) -> Result<MetalLinearWeightBuffers> {
+    if let Some(affine) = affine.filter(|_| fast) {
+        return affine_weights(executor, rows, stride, cols, affine);
+    }
     if data.len() != rows * cols || stride < rows {
         return Err(InferError::Shape(format!(
             "olala Metal : poids [{rows}, {cols}] de {} valeurs",
@@ -823,6 +830,73 @@ fn weights(
         }),
         None => dense(executor, stride, cols, data),
     }
+}
+
+/// Affine u4/u8 gs64 weights of a matmul, zero rows up to `stride`, read by
+/// the Qwen affine kernels (`encode_matmul_weight_buffers`).
+fn affine_weights(
+    executor: &MetalExecutor,
+    rows: usize,
+    stride: usize,
+    cols: usize,
+    affine: &OlalaAffine,
+) -> Result<MetalLinearWeightBuffers> {
+    if affine.rows != rows || affine.cols != cols {
+        return Err(InferError::Shape(format!(
+            "olala Metal: affine [{}, {}] for weights [{rows}, {cols}]",
+            affine.rows, affine.cols
+        )));
+    }
+    let padded = OlalaAffine::concat(&[affine], stride)?;
+    let raw = |bytes: &[u8]| {
+        executor.device().new_buffer_with_data(
+            bytes.as_ptr().cast(),
+            bytes.len() as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    let (packed, scales, biases) = (
+        bytemuck::cast_slice(&padded.packed),
+        bytemuck::cast_slice(&padded.scales),
+        bytemuck::cast_slice(&padded.biases),
+    );
+    Ok(MetalLinearWeightBuffers::AffineQuantized {
+        packed: raw(packed),
+        packed_offset: 0,
+        scales: raw(scales),
+        scales_offset: 0,
+        biases: raw(biases),
+        biases_offset: 0,
+        out_dim: stride,
+        in_dim: cols,
+        packed_cols: padded.packed_cols(),
+        group_size: crate::qwen_loader::olala::OLALA_GROUP_SIZE,
+        bits: padded.bits,
+        groups: padded.groups(),
+    })
+}
+
+/// Affine form of the row concatenation of `names` (a fused projection),
+/// `None` unless every part is quantized at the same width.
+fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<OlalaAffine>> {
+    let mut parts = Vec::with_capacity(names.len());
+    for name in names {
+        match ckpt.affine(name)? {
+            Some(part) => parts.push(part),
+            None => return Ok(None),
+        }
+    }
+    let refs: Vec<&OlalaAffine> = parts.iter().map(|p| p.as_ref()).collect();
+    // Mixed widths (convert overrides) cannot share one affine matmul: the
+    // fused projection then runs on the dequantized values.
+    if refs
+        .windows(2)
+        .any(|w| (w[0].bits, w[0].cols) != (w[1].bits, w[1].cols))
+    {
+        return Ok(None);
+    }
+    let rows = refs.iter().map(|p| p.rows).sum();
+    OlalaAffine::concat(&refs, rows).map(Some)
 }
 
 /// Matmul `out = x·Wᵀ` de `rows` lignes. Poids bf16 : qmv bf16 (blocs de 256,
@@ -946,6 +1020,20 @@ impl OlalaAttnMetal {
                 fused.extend_from_slice(part.data());
             }
             let mixer = ckpt.matrix(&format!("{l}mixer_proj.weight"))?;
+            let fused_names: Vec<String> = [
+                "mixer.c_q",
+                "mixer.W_A_k",
+                "mixer.W_B_k",
+                "mixer.W_A_v",
+                "mixer.W_B_v",
+                "mixer.shift_proj_k",
+                "mixer.shift_proj_v",
+                "mixer.lambda_proj",
+                "gate_proj",
+            ]
+            .iter()
+            .map(|n| format!("{l}{n}.weight"))
+            .collect();
             layers.push(Some(VLayer {
                 proj: weights(
                     &executor,
@@ -954,6 +1042,7 @@ impl OlalaAttnMetal {
                     layout.hidden,
                     &fused,
                     fast.weights,
+                    fused_affine(ckpt, &fused_names)?.as_ref(),
                 )?,
                 mixer_proj: weights(
                     &executor,
@@ -962,6 +1051,7 @@ impl OlalaAttnMetal {
                     layout.gated(),
                     mixer.data(),
                     fast.weights,
+                    ckpt.affine(&format!("{l}mixer_proj.weight"))?.as_deref(),
                 )?,
                 q_norm: f32_buffer(&executor, &w.q_norm),
                 k_norm: f32_buffer(&executor, &w.k_norm),

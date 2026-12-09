@@ -20,7 +20,9 @@
 
 use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
 
-use super::{bind, dispatch, f32_buffer, linear, pipelines, set_value, weights, OlalaFast};
+use super::{
+    bind, dispatch, f32_buffer, fused_affine, linear, pipelines, set_value, weights, OlalaFast,
+};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -741,6 +743,14 @@ impl OlalaMambaMetal {
                     layout.hidden,
                     &fused,
                     fast.weights,
+                    fused_affine(
+                        ckpt,
+                        &[
+                            format!("{l}mixer.in_proj.weight"),
+                            format!("{l}mixer.in_proj_dyn.weight"),
+                        ],
+                    )?
+                    .as_ref(),
                 )?,
                 mixer_proj: weights(
                     &executor,
@@ -749,6 +759,7 @@ impl OlalaMambaMetal {
                     layout.inner(),
                     mixer.data(),
                     fast.weights,
+                    ckpt.affine(&format!("{l}mixer_proj.weight"))?.as_deref(),
                 )?,
                 b_norm: f(&w.b_norm),
                 c_norm: f(&w.c_norm),

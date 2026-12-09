@@ -159,7 +159,10 @@ impl OlalaSession {
     ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         guard
-            .check_allocation(crate::qwen_loader::olala::resident_bytes(ckpt))
+            .check_allocation(crate::qwen_loader::olala::resident_bytes_with(
+                ckpt,
+                fast.weights && fast.reorg && !fast.reductions,
+            ))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
         let bf16 = |name: &str| -> Result<Vec<u16>> {
@@ -187,6 +190,8 @@ impl OlalaSession {
         let index = device.new_buffer(4, MTLResourceOptions::StorageModeShared);
         #[cfg(test)]
         let logits = f32_buffer(executor, &vec![0.0; c.vocab]);
+        // The GPU holds its own copies of the affine tensors.
+        ckpt.clear_quant_cache();
         Ok(Self {
             blocks,
             embed,

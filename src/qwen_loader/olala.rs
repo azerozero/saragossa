@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use safetensors::Dtype;
 
@@ -302,6 +303,158 @@ pub struct OlalaCheckpoint {
     pub config: OlalaConfig,
     header: ShardHeader,
     file: File,
+    quant: Option<Quant>,
+    /// Converted checkpoint (`saragossa convert`): logical shape and width
+    /// of each stored affine `.weight`, read from its `.scales`/`.biases`.
+    stored: HashMap<String, (Vec<usize>, usize)>,
+}
+
+/// Affine gs64 group size, the MLX layout read by the Qwen kernels.
+pub const OLALA_GROUP_SIZE: usize = 64;
+
+/// Load-time quantization: width and memoized affine tensors.
+struct Quant {
+    bits: usize,
+    cache: Mutex<HashMap<String, Arc<OlalaAffine>>>,
+}
+
+/// Affine u4/u8 gs64 tensor, rows flattened (`[E, R, C]` gives `E·R` rows):
+/// codes packed LSB first per `u32`, bf16 scales and biases per group of 64
+/// columns. Value `w = code·scale + bias`, product then sum in f32.
+#[derive(Clone, Debug)]
+pub struct OlalaAffine {
+    pub rows: usize,
+    pub cols: usize,
+    pub bits: usize,
+    pub packed: Vec<u32>,
+    pub scales: Vec<u16>,
+    pub biases: Vec<u16>,
+}
+
+impl OlalaAffine {
+    /// `u32` words per row.
+    pub fn packed_cols(&self) -> usize {
+        self.cols * self.bits / 32
+    }
+
+    /// Groups per row.
+    pub fn groups(&self) -> usize {
+        self.cols / OLALA_GROUP_SIZE
+    }
+
+    /// Dequantized values of rows `rows`, the oracle of the GPU kernels.
+    pub fn dequantize(&self, rows: Range<usize>) -> Vec<f32> {
+        let (per_word, mask) = (32 / self.bits, (1_u32 << self.bits) - 1);
+        let (words, groups) = (self.packed_cols(), self.groups());
+        let mut out = Vec::with_capacity(rows.len() * self.cols);
+        for row in rows {
+            for col in 0..self.cols {
+                let word = self.packed[row * words + col / per_word];
+                let code = (word >> ((col % per_word) * self.bits)) & mask;
+                let group = row * groups + col / OLALA_GROUP_SIZE;
+                let scale = f32::from_bits(u32::from(self.scales[group]) << 16);
+                let bias = f32::from_bits(u32::from(self.biases[group]) << 16);
+                out.push(code as f32 * scale + bias);
+            }
+        }
+        out
+    }
+
+    /// Rows of `parts` concatenated, then zero rows (code, scale and bias
+    /// 0, value 0) up to `stride` rows: same layout as quantizing the fused
+    /// matrix, since groups never cross a row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if widths or columns differ, or `stride` is short.
+    pub fn concat(parts: &[&Self], stride: usize) -> Result<Self> {
+        let first = parts
+            .first()
+            .ok_or_else(|| InferError::Shape("olala affine: no part".into()))?;
+        let (cols, bits) = (first.cols, first.bits);
+        if parts.iter().any(|p| p.cols != cols || p.bits != bits) {
+            return Err(InferError::Shape(
+                "olala affine: parts differ in columns or width".into(),
+            ));
+        }
+        let rows: usize = parts.iter().map(|p| p.rows).sum();
+        if stride < rows {
+            return Err(InferError::Shape(format!(
+                "olala affine: stride {stride} < {rows} rows"
+            )));
+        }
+        let mut out = Self {
+            rows: stride,
+            cols,
+            bits,
+            packed: Vec::with_capacity(stride * cols * bits / 32),
+            scales: Vec::with_capacity(stride * cols / OLALA_GROUP_SIZE),
+            biases: Vec::with_capacity(stride * cols / OLALA_GROUP_SIZE),
+        };
+        for part in parts {
+            out.packed.extend_from_slice(&part.packed);
+            out.scales.extend_from_slice(&part.scales);
+            out.biases.extend_from_slice(&part.biases);
+        }
+        out.packed.resize(stride * out.packed_cols(), 0);
+        out.scales.resize(stride * out.groups(), 0);
+        out.biases.resize(stride * out.groups(), 0);
+        Ok(out)
+    }
+}
+
+/// Affine quantization of `data` (`[rows, cols]`) as `saragossa convert`
+/// writes it (`quantize_as_convert`: least squares, proxy importance in the
+/// same row blocks for a dense matrix `dense`); bf16 min-max without the
+/// `devtools` feature.
+pub(crate) fn quantize_rows(
+    data: &[f32],
+    cols: usize,
+    bits: usize,
+    dense: bool,
+) -> Result<OlalaAffine> {
+    let rows = data.len() / cols.max(1);
+    #[cfg(feature = "devtools")]
+    let (packed, scales, biases) =
+        crate::devtools::convert::quantize_as_convert(data, cols, bits, dense)?;
+    #[cfg(not(feature = "devtools"))]
+    let (packed, scales, biases) = {
+        let _ = dense;
+        minmax(data, cols, bits)?
+    };
+    Ok(OlalaAffine {
+        rows,
+        cols,
+        bits,
+        packed,
+        scales,
+        biases,
+    })
+}
+
+#[cfg(not(feature = "devtools"))]
+fn minmax(data: &[f32], cols: usize, bits: usize) -> Result<(Vec<u32>, Vec<u16>, Vec<u16>)> {
+    let rows = data.len() / cols.max(1);
+    let groups = rows * cols / OLALA_GROUP_SIZE;
+    let mut out = (
+        vec![0; rows * cols * bits / 32],
+        vec![0; groups],
+        vec![0; groups],
+    );
+    #[cfg(gpu_metal)]
+    crate::quantization::quantize_affine_bitstream_bf16(
+        data,
+        cols,
+        OLALA_GROUP_SIZE,
+        bits,
+        &mut out.0,
+        &mut out.1,
+        &mut out.2,
+    )?;
+    #[cfg(not(gpu_metal))]
+    return Err(cfg_err("quantization needs the metal or devtools feature"));
+    #[cfg(gpu_metal)]
+    Ok(out)
 }
 
 fn io(path: &Path, source: std::io::Error) -> InferError {
@@ -407,6 +560,14 @@ fn expected_tensors(c: &OlalaConfig) -> HashMap<String, Vec<usize>> {
 /// denses restent en bf16 (kernels rapides). Ici plutôt que dans
 /// `olala_chat` : la session Metal l'appelle sans dépendre du chat.
 pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
+    resident_bytes_with(ckpt, true)
+}
+
+/// [`resident_bytes`] for an execution path: `affine_kernels` (default
+/// levers) keeps quantized tensors compressed, counted twice for the loading
+/// peak (CPU cache and Metal copy, the cache is dropped once the session is
+/// built); otherwise the GPU holds them dequantized in f32 beside the cache.
+pub fn resident_bytes_with(ckpt: &OlalaCheckpoint, affine_kernels: bool) -> u64 {
     let c = &ckpt.config;
     let mut total = 0_u64;
     let mut largest = 0_u64;
@@ -415,7 +576,18 @@ pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
         let bf16 = name.contains(".experts.")
             || name == "model.embedding.weight"
             || name == "lm_head.weight";
-        total += elems * if bf16 { 2 } else { 4 };
+        total += match ckpt.affine_bits(name) {
+            // Codes, then a bf16 scale and bias per group of 64.
+            Some(bits) => {
+                let compressed = elems * bits as u64 / 8 + elems / OLALA_GROUP_SIZE as u64 * 4;
+                if affine_kernels {
+                    2 * compressed
+                } else {
+                    compressed + elems * 4
+                }
+            }
+            None => elems * if bf16 { 2 } else { 4 },
+        };
         largest = largest.max(elems * 4);
     }
     let attention = c
@@ -435,6 +607,133 @@ pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
     let per_token = 4 * (mamba_rows + moe_rows + (5 * c.heads * c.head_dim) as u64);
     let scores = 4 * (16_u64 << 20).max((c.heads * (c.window + 1)) as u64);
     total + attention * kv + CHUNK * per_token + scores + largest
+}
+
+fn strip_suffix_weight(name: &str) -> Result<&str> {
+    name.strip_suffix(".weight")
+        .ok_or_else(|| cfg_err(format!("{name}: `.weight` expected")))
+}
+
+/// Affine tensors of a converted checkpoint: every expected `.weight` with a
+/// `.scales` sibling, at the `quantization` width of `config.json` (MLX
+/// convention, per-tensor `{bits}` overrides). Only 4 and 8 bits, gs64.
+fn stored_affine(
+    json: &serde_json::Value,
+    header: &ShardHeader,
+    expected: &HashMap<String, Vec<usize>>,
+) -> Result<HashMap<String, (Vec<usize>, usize)>> {
+    let mut out = HashMap::new();
+    let Some(quant) = json.get("quantization") else {
+        return Ok(out);
+    };
+    let width = |v: &serde_json::Value| -> Result<usize> {
+        let group = v.get("group_size").and_then(serde_json::Value::as_u64);
+        let bits = v.get("bits").and_then(serde_json::Value::as_u64);
+        match (group, bits) {
+            (Some(64), Some(b @ (4 | 8))) => Ok(b as usize),
+            _ => Err(cfg_err(format!("quantization {v}: gs64 u4 or u8 only"))),
+        }
+    };
+    let default = width(quant)?;
+    for name in header.tensors.keys() {
+        let Some(base) = name.strip_suffix(".scales") else {
+            continue;
+        };
+        let weight = format!("{base}.weight");
+        if weight == "model.embedding.weight" || weight == "lm_head.weight" {
+            return Err(cfg_err(format!(
+                "{weight}: kept bf16 by the Olala session, convert with \
+                 --keep-bf16 model.embedding.weight,lm_head.weight"
+            )));
+        }
+        let logical = expected
+            .get(&weight)
+            .filter(|s| {
+                matches!(s.len(), 2 | 3) && s.last().is_some_and(|c| c % OLALA_GROUP_SIZE == 0)
+            })
+            .ok_or_else(|| cfg_err(format!("{name}: no quantizable {weight}")))?;
+        if !header.tensors.contains_key(&format!("{base}.biases")) {
+            return Err(InferError::MissingWeight(format!("{base}.biases")));
+        }
+        let bits = match quant.get(base) {
+            Some(v) if v.is_object() => width(v)?,
+            _ => default,
+        };
+        out.insert(weight, (logical.clone(), bits));
+    }
+    // One width, both expert stacks of a layer together: every fused
+    // projection and expert pair then runs affine, which is what
+    // `resident_bytes_with` counts.
+    let first = out.values().map(|(_, b)| *b).next();
+    if out.values().any(|(_, b)| Some(*b) != first) {
+        return Err(cfg_err("converted checkpoint: mixed widths not supported"));
+    }
+    for name in out.keys() {
+        let pair = name
+            .strip_suffix(".mlp.experts.experts.weight")
+            .map(|p| format!("{p}.mlp.experts.output_experts.weight"))
+            .or_else(|| {
+                name.strip_suffix(".mlp.experts.output_experts.weight")
+                    .map(|p| format!("{p}.mlp.experts.experts.weight"))
+            });
+        if let Some(pair) = pair.filter(|pair| !out.contains_key(pair)) {
+            return Err(cfg_err(format!("{name} quantized without {pair}")));
+        }
+    }
+    check_fused_groups(&out, expected)?;
+    Ok(out)
+}
+
+/// Members of each fused projection (attention `V` and Mamba `M` layers).
+const FUSED_GROUPS: [&[&str]; 2] = [
+    &[
+        "mixer.c_q",
+        "mixer.W_A_k",
+        "mixer.W_B_k",
+        "mixer.W_A_v",
+        "mixer.W_B_v",
+        "mixer.shift_proj_k",
+        "mixer.shift_proj_v",
+        "mixer.lambda_proj",
+        "gate_proj",
+    ],
+    &["mixer.in_proj", "mixer.in_proj_dyn"],
+];
+
+/// A fused projection is quantized as a whole or not at all: a partial group
+/// would run on dequantized f32 that memory admission does not count.
+fn check_fused_groups<T>(
+    stored: &HashMap<String, T>,
+    expected: &HashMap<String, Vec<usize>>,
+) -> Result<()> {
+    let layers = expected
+        .keys()
+        .filter_map(|n| {
+            n.strip_prefix("model.layers.")?
+                .split('.')
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })
+        .max()
+        .map_or(0, |m| m + 1);
+    for layer in 0..layers {
+        for group in FUSED_GROUPS {
+            let names: Vec<String> = group
+                .iter()
+                .map(|n| format!("model.layers.{layer}.{n}.weight"))
+                .filter(|n| expected.contains_key(n))
+                .collect();
+            let quantized = names.iter().filter(|n| stored.contains_key(*n)).count();
+            if quantized != 0 && quantized != names.len() {
+                return Err(cfg_err(format!(
+                    "layer {layer}: fused projection partly quantized ({quantized}/{})",
+                    names.len()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl OlalaCheckpoint {
@@ -459,18 +758,47 @@ impl OlalaCheckpoint {
         let file = File::open(&path).map_err(|e| io(&path, e))?;
         let len = file.metadata().map_err(|e| io(&path, e))?.len();
         let expected = expected_tensors(&config);
+        let stored = stored_affine(&json, &header, &expected)?;
         for (name, entry) in &header.tensors {
-            let Some(shape) = expected.get(name) else {
-                return Err(cfg_err(format!("{name}: tenseur inattendu")));
-            };
-            if &entry.shape != shape {
-                return Err(cfg_err(format!(
-                    "{name}: forme {:?} ≠ {shape:?}",
-                    entry.shape
-                )));
-            }
-            if !matches!(entry.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
-                return Err(cfg_err(format!("{name}: dtype {:?}", entry.dtype)));
+            let base = name
+                .strip_suffix(".scales")
+                .or_else(|| name.strip_suffix(".biases"))
+                .map(|b| format!("{b}.weight"));
+            if let Some((logical, bits)) = stored.get(name) {
+                let mut packed = logical.clone();
+                if let Some(last) = packed.last_mut() {
+                    *last = *last * bits / 32;
+                }
+                if entry.dtype != Dtype::U32 || entry.shape != packed {
+                    return Err(cfg_err(format!(
+                        "{name}: affine U32 {packed:?} expected, got {:?} {:?}",
+                        entry.dtype, entry.shape
+                    )));
+                }
+            } else if let Some((logical, _)) = base.as_ref().and_then(|b| stored.get(b)) {
+                let mut groups = logical.clone();
+                if let Some(last) = groups.last_mut() {
+                    *last /= OLALA_GROUP_SIZE;
+                }
+                if entry.dtype != Dtype::BF16 || entry.shape != groups {
+                    return Err(cfg_err(format!(
+                        "{name}: BF16 {groups:?} expected, got {:?} {:?}",
+                        entry.dtype, entry.shape
+                    )));
+                }
+            } else {
+                let Some(shape) = expected.get(name) else {
+                    return Err(cfg_err(format!("{name}: tenseur inattendu")));
+                };
+                if &entry.shape != shape {
+                    return Err(cfg_err(format!(
+                        "{name}: forme {:?} ≠ {shape:?}",
+                        entry.shape
+                    )));
+                }
+                if !matches!(entry.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+                    return Err(cfg_err(format!("{name}: dtype {:?}", entry.dtype)));
+                }
             }
             let end = header.data_start.checked_add(entry.data_offsets[1] as u64);
             if entry.payload_len(name).is_err() || end.is_none_or(|e| e > len) {
@@ -480,19 +808,196 @@ impl OlalaCheckpoint {
         if let Some(name) = expected.keys().find(|n| !header.tensors.contains_key(*n)) {
             return Err(InferError::MissingWeight(name.clone()));
         }
+        let quant = stored
+            .values()
+            .map(|(_, bits)| *bits)
+            .max()
+            .map(|bits| Quant {
+                bits,
+                cache: Mutex::new(HashMap::new()),
+            });
         Ok(Self {
             config,
             header,
             file,
+            quant,
+            stored,
         })
     }
 
-    /// Noms et formes de tous les tenseurs du checkpoint.
-    pub fn tensor_shapes(&self) -> impl Iterator<Item = (&str, &[usize])> {
-        self.header
+    /// Quantizes at load time, affine u4 or u8 gs64, every BF16 matrix or
+    /// expert stack whose rows are a multiple of 64 columns, except the
+    /// embedding and `lm_head` (kept bf16). F32 tensors (router, biases,
+    /// MIMO, scalars) and norms are never quantized. Every reader then sees
+    /// the dequantized values: the CPU reference is the oracle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a width other than 4 or 8.
+    pub fn with_quant_bits(mut self, bits: usize) -> Result<Self> {
+        if !matches!(bits, 4 | 8) {
+            return Err(cfg_err(format!("quantization: 4 or 8 bits, not {bits}")));
+        }
+        if !self.stored.is_empty() {
+            return Err(cfg_err("checkpoint already quantized by convert"));
+        }
+        self.quant = Some(Quant {
+            bits,
+            cache: Mutex::new(HashMap::new()),
+        });
+        // Same rule as converted checkpoints: a fused projection whose
+        // members differ in dtype would be quantized only in part.
+        let quantized: HashMap<String, ()> = self
+            .header
+            .tensors
+            .keys()
+            .filter(|n| self.is_quantized(n))
+            .map(|n| (n.clone(), ()))
+            .collect();
+        let shapes: HashMap<String, Vec<usize>> = self
+            .header
             .tensors
             .iter()
-            .map(|(name, entry)| (name.as_str(), entry.shape.as_slice()))
+            .map(|(n, e)| (n.clone(), e.shape.clone()))
+            .collect();
+        check_fused_groups(&quantized, &shapes)?;
+        Ok(self)
+    }
+
+    /// Width of `name` if it is quantized (stored per-tensor width, or the
+    /// load-time width).
+    pub fn affine_bits(&self, name: &str) -> Option<usize> {
+        if let Some((_, bits)) = self.stored.get(name) {
+            return Some(*bits);
+        }
+        self.quant_bits().filter(|_| self.is_quantized(name))
+    }
+
+    /// Drops the memoized affine tensors (the GPU holds its own copies);
+    /// later reads quantize or read them again.
+    pub fn clear_quant_cache(&self) {
+        if let Some(mut cache) = self.quant.as_ref().and_then(|q| q.cache.lock().ok()) {
+            cache.clear();
+        }
+    }
+
+    /// Load-time quantization width, if any.
+    pub fn quant_bits(&self) -> Option<usize> {
+        self.quant.as_ref().map(|q| q.bits)
+    }
+
+    /// True if `name` is quantized under the current width.
+    pub fn is_quantized(&self, name: &str) -> bool {
+        if !self.stored.is_empty() {
+            return self.stored.contains_key(name);
+        }
+        self.quant.is_some()
+            && name != "model.embedding.weight"
+            && name != "lm_head.weight"
+            && self.header.tensors.get(name).is_some_and(|entry| {
+                entry.dtype == Dtype::BF16
+                    && matches!(entry.shape.len(), 2 | 3)
+                    && entry
+                        .shape
+                        .last()
+                        .is_some_and(|&c| c > 0 && c % OLALA_GROUP_SIZE == 0)
+            })
+    }
+
+    /// Affine form of `name`, `None` if it is not quantized. Quantized once,
+    /// then shared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on read or quantization failure.
+    pub fn affine(&self, name: &str) -> Result<Option<Arc<OlalaAffine>>> {
+        let Some(quant) = self.quant.as_ref().filter(|_| self.is_quantized(name)) else {
+            return Ok(None);
+        };
+        let cached = quant
+            .cache
+            .lock()
+            .map_err(|_| cfg_err("quantization cache poisoned"))?
+            .get(name)
+            .cloned();
+        if let Some(affine) = cached {
+            return Ok(Some(affine));
+        }
+        let affine = Arc::new(match self.stored.get(name) {
+            Some((logical, bits)) => self.read_stored(name, logical, *bits)?,
+            None => {
+                let entry = self.entry(name)?;
+                let cols = entry.shape.last().copied().unwrap_or(0);
+                let count = entry.shape.iter().product();
+                quantize_rows(
+                    &self.read_raw(name, 0..count)?,
+                    cols,
+                    quant.bits,
+                    entry.shape.len() == 2,
+                )?
+            }
+        });
+        quant
+            .cache
+            .lock()
+            .map_err(|_| cfg_err("quantization cache poisoned"))?
+            .insert(name.to_string(), Arc::clone(&affine));
+        Ok(Some(affine))
+    }
+
+    /// Noms et formes logiques de tous les tenseurs du checkpoint (affine
+    /// `.scales`/`.biases` omitted, `.weight` at its unpacked shape).
+    pub fn tensor_shapes(&self) -> impl Iterator<Item = (&str, &[usize])> {
+        self.header.tensors.iter().filter_map(|(name, entry)| {
+            if let Some((logical, _)) = self.stored.get(name) {
+                return Some((name.as_str(), logical.as_slice()));
+            }
+            let side = [".scales", ".biases"].iter().any(|suffix| {
+                name.strip_suffix(suffix)
+                    .is_some_and(|b| self.stored.contains_key(&format!("{b}.weight")))
+            });
+            (!side).then_some((name.as_str(), entry.shape.as_slice()))
+        })
+    }
+
+    /// Logical shape of `name`.
+    fn shape(&self, name: &str) -> Result<&[usize]> {
+        match self.stored.get(name) {
+            Some((logical, _)) => Ok(logical),
+            None => Ok(&self.entry(name)?.shape),
+        }
+    }
+
+    /// Stored affine triplet of `name` (`.weight` codes, `.scales`,
+    /// `.biases`), shapes checked at open.
+    fn read_stored(&self, name: &str, logical: &[usize], bits: usize) -> Result<OlalaAffine> {
+        let base = strip_suffix_weight(name)?;
+        let bytes = |tensor: &str| -> Result<Vec<u8>> {
+            let entry = self.entry(tensor)?;
+            let mut buf = vec![0_u8; entry.data_offsets[1] - entry.data_offsets[0]];
+            let offset = self.header.data_start + entry.data_offsets[0] as u64;
+            pread_exact(&self.file, &mut buf, offset).map_err(|e| io(&self.header.path, e))?;
+            Ok(buf)
+        };
+        let words = |b: Vec<u8>| -> Vec<u32> {
+            b.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let halves = |b: Vec<u8>| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let cols = logical.last().copied().unwrap_or(0);
+        Ok(OlalaAffine {
+            rows: logical.iter().product::<usize>() / cols.max(1),
+            cols,
+            bits,
+            packed: words(bytes(name)?),
+            scales: halves(bytes(&format!("{base}.scales"))?),
+            biases: halves(bytes(&format!("{base}.biases"))?),
+        })
     }
 
     fn entry(&self, name: &str) -> Result<&ShardTensorEntry> {
@@ -502,8 +1007,24 @@ impl OlalaCheckpoint {
             .ok_or_else(|| InferError::MissingWeight(name.to_string()))
     }
 
-    /// Éléments `elems` (plage en éléments, tenseur aplati) convertis en f32.
+    /// Éléments `elems` (plage en éléments, tenseur aplati) convertis en f32,
+    /// dequantized when the tensor is quantized.
     fn read_elems(&self, name: &str, elems: Range<usize>) -> Result<Vec<f32>> {
+        if let Some(affine) = self.affine(name)? {
+            let cols = affine.cols;
+            if elems.start > elems.end || elems.end > affine.rows * cols {
+                return Err(InferError::Shape(format!("{name}: lecture hors tenseur")));
+            }
+            let first = elems.start / cols;
+            let values = affine.dequantize(first..elems.end.div_ceil(cols));
+            let skip = elems.start - first * cols;
+            return Ok(values[skip..skip + elems.len()].to_vec());
+        }
+        self.read_raw(name, elems)
+    }
+
+    /// Stored elements `elems` converted to f32, never dequantized.
+    fn read_raw(&self, name: &str, elems: Range<usize>) -> Result<Vec<f32>> {
         let entry = self.entry(name)?;
         let size = entry.dtype.bitsize() / 8;
         let total = entry.data_offsets[1] - entry.data_offsets[0];
@@ -523,8 +1044,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si le tenseur manque ou sur lecture.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
-        let entry = self.entry(name)?;
-        let count = entry.shape.iter().product();
+        let count = self.shape(name)?.iter().product();
         self.read_elems(name, 0..count)
     }
 
@@ -546,7 +1066,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si le tenseur manque, n'est pas 2-D ou sur lecture.
     pub fn matrix(&self, name: &str) -> Result<Tensor> {
-        let shape = self.entry(name)?.shape.clone();
+        let shape = self.shape(name)?.to_vec();
         if shape.len() != 2 {
             return Err(InferError::Shape(format!("{name}: 2-D attendu")));
         }
@@ -559,7 +1079,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si la plage sort du tenseur ou sur lecture.
     pub fn rows(&self, name: &str, rows: Range<usize>) -> Result<Tensor> {
-        let shape = &self.entry(name)?.shape;
+        let shape = self.shape(name)?;
         let [total, cols] = shape[..] else {
             return Err(InferError::Shape(format!("{name}: 2-D attendu")));
         };
@@ -581,7 +1101,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si l'indice sort de la pile ou sur lecture.
     pub fn stacked(&self, name: &str, stack: usize) -> Result<Tensor> {
-        let shape = &self.entry(name)?.shape;
+        let shape = self.shape(name)?;
         let [count, rows, cols] = shape[..] else {
             return Err(InferError::Shape(format!("{name}: 3-D attendu")));
         };
@@ -595,5 +1115,30 @@ impl OlalaCheckpoint {
             vec![rows, cols],
             self.read_elems(name, stack * size..(stack + 1) * size)?,
         )
+    }
+}
+
+#[cfg(test)]
+mod quant_group_tests {
+    use super::*;
+
+    fn mini() -> OlalaCheckpoint {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
+        OlalaCheckpoint::open(&dir).expect("invariant: fixture olala_mini")
+    }
+
+    #[test]
+    fn partly_quantized_fused_projection_is_refused() {
+        // Whole BF16 groups quantize together.
+        assert!(mini().with_quant_bits(4).is_ok());
+        // An F32 member leaves in_proj_dyn unquantized while in_proj would be
+        // quantized: with_quant_bits must refuse the split group.
+        let mut ckpt = mini();
+        ckpt.header
+            .tensors
+            .get_mut("model.layers.0.mixer.in_proj_dyn.weight")
+            .expect("invariant: mini has in_proj_dyn")
+            .dtype = Dtype::F32;
+        assert!(ckpt.with_quant_bits(4).is_err());
     }
 }

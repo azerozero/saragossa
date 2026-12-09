@@ -474,3 +474,111 @@ fn olala_corpus_v3_real() {
         "défaut : {default_failures:#?}"
     );
 }
+
+/// Load-time quantization (`quant.rs`), measurement without threshold: u4
+/// and u8 defaults against the bf16 default, lockstep on the forced fork
+/// greedy of every case (no stored distributions). Full KL(bf16‖quant) per
+/// token, top-1 agreement with bf16, fork statistics; per-prompt JSON to
+/// `SARAGOSSA_OLALA_QUANT_JSON` for the paired bootstrap.
+#[test]
+#[ignore = "real weights and corpus: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_CORPUS, SARAGOSSA_OLALA_QUANT_JSON"]
+fn olala_corpus_quant_real() {
+    let corpus = corpus();
+    let bf16 = reference();
+    let quantized: Vec<(usize, OlalaReference)> = [4, 8]
+        .into_iter()
+        .map(|bits| {
+            let ckpt = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))
+                .and_then(|c| c.with_quant_bits(bits))
+                .expect("invariant: weights");
+            (bits, OlalaReference::new(ckpt))
+        })
+        .collect();
+    let mut base = open(&bf16, OlalaStateMode::Upstream, OlalaFast::DEFAULT);
+    let mut gpus: Vec<OlalaSession> = quantized
+        .iter()
+        .map(|(_, r)| open(r, OlalaStateMode::Upstream, OlalaFast::DEFAULT))
+        .collect();
+    let mut base_stats = Stats::default();
+    let mut stats: Vec<Stats> = quantized.iter().map(|_| Stats::default()).collect();
+    let mut top1 = vec![0_usize; quantized.len()];
+    let mut rows = Vec::new();
+    for case in &corpus {
+        let steps = STEPS.min(case.greedy.len());
+        base.reset().expect("invariant: reset");
+        for g in &mut gpus {
+            g.reset().expect("invariant: reset");
+        }
+        let mut firsts = vec![None; quantized.len()];
+        let mut base_first = None;
+        let mut per = vec![(0.0_f64, 0_usize); quantized.len()];
+        for k in 0..steps {
+            let feed = if k == 0 {
+                case.ids.clone()
+            } else {
+                case.greedy[k - 1..k].to_vec()
+            };
+            let want = log_softmax(&base.logits(&feed).expect("invariant: bf16 logits"));
+            base_stats.step(case, k, &want, None, &mut base_first);
+            for (q, g) in gpus.iter_mut().enumerate() {
+                let lp = log_softmax(&g.logits(&feed).expect("invariant: quant logits"));
+                stats[q].step(case, k, &lp, Some(&want), &mut firsts[q]);
+                let same = argmax(&lp) == argmax(&want);
+                top1[q] += usize::from(same);
+                per[q].0 += *stats[q].kl.last().unwrap_or(&0.0);
+                per[q].1 += usize::from(same);
+            }
+        }
+        base_stats.close(base_first);
+        for (q, s) in stats.iter_mut().enumerate() {
+            s.close(firsts[q]);
+        }
+        rows.push(serde_json::json!({
+            "name": case.name,
+            "steps": steps,
+            "prompt_tokens": case.ids.len(),
+            "u4_kl_mean": per[0].0 / steps as f64,
+            "u4_top1": per[0].1,
+            "u8_kl_mean": per[1].0 / steps as f64,
+            "u8_top1": per[1].1,
+        }));
+    }
+    base_stats.print("bf16 default vs fork");
+    for (q, (bits, _)) in quantized.iter().enumerate() {
+        stats[q].print(&format!("u{bits} vs bf16"));
+        eprintln!(
+            "u{bits}: top-1 agreement with bf16 {}/{}",
+            top1[q],
+            stats[q].kl.len()
+        );
+    }
+    if let Some(path) = std::env::var_os("SARAGOSSA_OLALA_QUANT_JSON") {
+        let summary: Vec<_> = quantized
+            .iter()
+            .enumerate()
+            .map(|(q, (bits, _))| {
+                serde_json::json!({
+                    "bits": bits,
+                    "tokens": stats[q].kl.len(),
+                    "kl_mean": mean(&stats[q].kl),
+                    "kl_p50": quantile(&stats[q].kl, 0.5),
+                    "kl_p99": quantile(&stats[q].kl, 0.99),
+                    "kl_max": quantile(&stats[q].kl, 1.0),
+                    "top1": top1[q],
+                    "agree_fork_32": stats[q].agree[0],
+                    "agree_fork_128": stats[q].agree[1],
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "bf16_agree_fork": base_stats.agree,
+            "summary": summary,
+            "prompts": rows,
+        });
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&out).expect("invariant: json"),
+        )
+        .expect("invariant: json written");
+    }
+}

@@ -24,7 +24,12 @@ pub use crate::qwen_loader::olala::resident_bytes;
 ///
 /// Renvoie une erreur si le checkpoint est illisible ou refusé.
 pub fn resident_bytes_of_dir(dir: &Path) -> crate::Result<u64> {
-    crate::qwen_loader::olala::OlalaCheckpoint::open(dir).map(|ckpt| resident_bytes(&ckpt))
+    let ckpt = crate::qwen_loader::olala::OlalaCheckpoint::open(dir)?;
+    let ckpt = match crate::runtime_flags::olala_quant_bits() {
+        Some(bits) => ckpt.with_quant_bits(bits)?,
+        None => ckpt,
+    };
+    Ok(resident_bytes(&ckpt))
 }
 
 const CHANNEL_START: &str = "<|channel_start|>";
@@ -260,7 +265,10 @@ mod engine {
         ///
         /// Renvoie une erreur de config, de garde mémoire, de lecture ou Metal.
         pub fn load(dir: &Path, guard: &MemoryGuard) -> Result<Self> {
-            let ckpt = OlalaCheckpoint::open(dir)?;
+            let mut ckpt = OlalaCheckpoint::open(dir)?;
+            if let Some(bits) = crate::runtime_flags::olala_quant_bits() {
+                ckpt = ckpt.with_quant_bits(bits)?;
+            }
             let max_context = ckpt.config.max_positions;
             let eos = usize::try_from(ckpt.config.eos)
                 .map_err(|_| InferError::Config("olala : eos_token_id hors plage".into()))?;

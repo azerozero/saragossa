@@ -868,6 +868,37 @@ impl<'a> OutStream<'a> {
     }
 }
 
+/// Affine u4/u8 gs64 quantization of a `[rows, cols]` matrix exactly as
+/// `convert` writes it by default: least squares, dense matrices (`dense`)
+/// in the same row blocks with the same proxy importance, stacks without
+/// weighting. Load-time quantization of Olala calls it so a converted
+/// checkpoint holds the same codes.
+///
+/// # Errors
+///
+/// Returns the quantizer error (width, columns, non-finite value).
+pub(crate) fn quantize_as_convert(
+    data: &[f32],
+    cols: usize,
+    bits: usize,
+    dense: bool,
+) -> Result<(Vec<u32>, Vec<u16>, Vec<u16>)> {
+    let (mut packed, mut scales, mut biases) = (Vec::new(), Vec::new(), Vec::new());
+    let block_rows = if dense {
+        (DENSE_BLOCK_ELEMENTS / cols).max(1)
+    } else {
+        data.len() / cols.max(1)
+    };
+    for chunk in data.chunks(block_rows.max(1) * cols) {
+        let proxy = dense.then(|| proxy_importance(chunk, cols)).flatten();
+        let block = quantize_block(chunk, cols, bits, AffineFit::LeastSquares, proxy.as_deref())?;
+        packed.extend(block.packed);
+        scales.extend(block.scales);
+        biases.extend(block.biases);
+    }
+    Ok((packed, scales, biases))
+}
+
 /// Affine result of a block: codes, scales, biases (bf16 bits) and error.
 struct AffineBlock {
     packed: Vec<u32>,

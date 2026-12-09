@@ -10,6 +10,7 @@ mod audit;
 mod hf;
 mod imatrix;
 mod least_squares;
+pub(crate) use plan::quantize_as_convert;
 mod ngram;
 mod plan;
 mod rules;
