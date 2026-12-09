@@ -5127,6 +5127,9 @@ fn session_width(session: &FlashNextSession) -> usize {
 /// Writes raw little-endian f32 values, for comparison against an MLX dump.
 type DiagResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
+/// Expert sets `[layer][position]` and the logits of the evaluated rows.
+type RoutedRun = (Vec<Vec<Vec<usize>>>, Vec<f32>);
+
 fn write_f32(path: &std::path::Path, values: &[f32]) -> DiagResult {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(path, bytes)?;
@@ -5277,5 +5280,127 @@ fn qwen4_router_margins() -> DiagResult {
     for (position, (margin, layer)) in best.iter().enumerate().skip(from) {
         println!("position {position} min_margin {margin:.3e} layer {layer}");
     }
+    Ok(())
+}
+
+/// Routing proof for the Qwen4-35B Metal/CPU divergence. Runs the CPU
+/// reference over the sequence (expert sets, router margins, logits of the
+/// last `SARAGOSSA_QWEN4_DIAG_ROWS` rows), then the resident Metal path twice:
+/// natively, capturing its expert sets, and with every expert set imposed from
+/// the CPU. Writes `routing-proof.json`, `cpu-tf-logits.f32`,
+/// `metal-tf-logits.f32` and `metal-forced-tf-logits.f32`.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_ROWS, SARAGOSSA_QWEN4_DIAG_OUT"]
+fn qwen4_routing_proof() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let ids = diag_ids()?;
+    let out = diag_out()?;
+    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_ROWS")
+        .and_then(|v| v.parse().ok())
+        .ok_or("SARAGOSSA_QWEN4_DIAG_ROWS is not set")?;
+    if !(1..=ids.len()).contains(&rows) {
+        return Err("rows must be in 1..=sequence length".into());
+    }
+    let first = ids.len() - rows;
+
+    // CPU reference: sets[layer][position], margins[layer][position].
+    let reference = crate::qwen4_exp::Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir)?);
+    let layer_count = reference.checkpoint().config.layer_kinds.len();
+    let mut cpu_sets = Vec::with_capacity(layer_count);
+    let mut margins = Vec::with_capacity(layer_count);
+    let mut h = reference.embed(&ids)?;
+    for index in 0..layer_count {
+        let layer = reference.layer(index, &h, &ids)?;
+        cpu_sets.push(layer.routing);
+        margins.push(layer.routing_margins);
+        h = layer.hidden;
+    }
+    let logits = reference.logits(&reference.final_mixer(&h)?)?;
+    let vocab = logits.data().len() / ids.len();
+    write_f32(
+        &out.join("cpu-tf-logits.f32"),
+        &logits.data()[first * vocab..],
+    )?;
+    drop((reference, h, logits));
+
+    let run = |force: bool| -> std::result::Result<RoutedRun, Box<dyn std::error::Error>> {
+        let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+        ckpt.config.mtp_layers = 0;
+        let mut session =
+            FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+        let mut sets = vec![Vec::with_capacity(ids.len()); layer_count];
+        let mut out_logits = Vec::new();
+        for (position, &id) in ids.iter().enumerate() {
+            if force {
+                session.forced_routing = (0..layer_count)
+                    .map(|l| Some(cpu_sets[l][position].iter().map(|&e| e as u32).collect()))
+                    .collect();
+            }
+            let step = session.step(id, position >= first, true)?;
+            let routing = step.routing.ok_or("missing routing capture")?;
+            for (layer, experts) in routing.into_iter().enumerate() {
+                let mut experts: Vec<usize> = experts.into_iter().map(|e| e as usize).collect();
+                experts.sort_unstable();
+                sets[layer].push(experts);
+            }
+            if let Some(row) = step.logits {
+                out_logits.extend(row);
+            }
+        }
+        Ok((sets, out_logits))
+    };
+
+    let (metal_sets, metal_logits) = run(false)?;
+    write_f32(&out.join("metal-tf-logits.f32"), &metal_logits)?;
+    let mut divergence = None;
+    'scan: for position in 0..ids.len() {
+        for layer in 0..layer_count {
+            if metal_sets[layer][position] != cpu_sets[layer][position] {
+                divergence = Some((position, layer));
+                break 'scan;
+            }
+        }
+    }
+    let before = |position: usize, layer: usize, p: usize, l: usize| {
+        p < position || (p == position && l < layer)
+    };
+    let (near_ties_before, min_margin_before) = match divergence {
+        Some((p0, l0)) => {
+            let mut count = 0usize;
+            let mut min = f32::INFINITY;
+            for (layer, row) in margins.iter().enumerate() {
+                for (position, &margin) in row.iter().enumerate() {
+                    if before(p0, l0, position, layer) {
+                        min = min.min(margin);
+                        count += usize::from(margin <= 1e-6);
+                    }
+                }
+            }
+            (count, min)
+        }
+        None => (0, f32::INFINITY),
+    };
+    let (_, forced_logits) = run(true)?;
+    write_f32(&out.join("metal-forced-tf-logits.f32"), &forced_logits)?;
+    let report = serde_json::json!({
+        "positions": ids.len(),
+        "layers": layer_count,
+        "first_divergence": divergence.map(|(p, l)| serde_json::json!({
+            "position": p,
+            "layer": l,
+            "cpu_margin": margins[l][p],
+            "cpu_set": cpu_sets[l][p],
+            "metal_set": metal_sets[l][p],
+        })),
+        "near_ties_before_without_flip": near_ties_before,
+        "min_margin_before": if min_margin_before.is_finite() { Some(min_margin_before) } else { None },
+    });
+    std::fs::write(
+        out.join("routing-proof.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
     Ok(())
 }
