@@ -24,7 +24,7 @@ same review. The existing goldens and their tolerances stay frozen.
   spoken occurrences separated by silence must both remain in the final text,
   in order.
 - **STT-2 — silence**: five seconds of zeros must produce an empty text. This
-  is a quality criterion required by the real recipe, still to be measured on
+  is a quality criterion required by the real-world acceptance test, still to be measured on
   the local weights; the test does not mask a possible hallucination.
 - **STT-3 — stop**: a decoder limit reached without EOT is an explicit error.
 - **STT-4 — quality**: the HTTP matrix requires a word similarity ≥ 0.8 and a
@@ -71,7 +71,7 @@ inferred from the embedded voice alone.
   the server and the measurement client; they do not copy an approximation of
   them.
 
-## Running the recipes
+## Running the acceptance tests
 
 - **RUN-1 — separation**: the ordinary CPU gates download no weights. The
   mini-model is generated in a temporary directory from constants.
@@ -83,4 +83,4 @@ inferred from the embedded voice alone.
   tolerance is widened to turn a result green.
 
 The [test strategy](docs/TEST_STRATEGY.md) links each contract to its proof and
-separates the CPU gates from the recipes that need weights.
+separates the CPU gates from the acceptance tests that need weights.
