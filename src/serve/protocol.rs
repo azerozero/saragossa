@@ -1,4 +1,4 @@
-//! Types JSON OpenAI compatibles pour `/v1`.
+//! JSON types compatible with OpenAI for `/v1`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -11,86 +11,85 @@ use serde_json::Value;
 
 use super::error::{ServeError, ServeResult};
 
-/// Requête `/v1/chat/completions`.
+/// `/v1/chat/completions` request.
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ChatCompletionRequest {
-    /// Identifiant du modèle demandé.
+    /// Identifier of the requested model.
     pub(super) model: String,
     /// Historique role-tagged.
     pub(super) messages: Vec<WireMessage>,
-    /// Active le flux SSE.
+    /// Enables the SSE stream.
     #[serde(default)]
     pub(super) stream: bool,
-    /// Nombre de réponses demandé ; seule une réponse est prise en charge.
+    /// Number of responses requested; only one response is supported.
     #[serde(default)]
     pub(super) n: Option<usize>,
-    /// Budget de génération.
+    /// Generation budget.
     #[serde(default)]
     pub(super) max_tokens: Option<usize>,
-    /// Alias OpenAI récent du budget.
+    /// Recent OpenAI alias of the budget.
     #[serde(default)]
     pub(super) max_completion_tokens: Option<usize>,
-    /// Température de sampling.
+    /// Sampling temperature.
     #[serde(default)]
     pub(super) temperature: Option<f32>,
     /// Nucleus sampling.
     #[serde(default)]
     pub(super) top_p: Option<f32>,
-    /// Extension locale pour le top-k.
+    /// Local extension for top-k.
     #[serde(default)]
     pub(super) top_k: Option<usize>,
     /// Stop textuel OpenAI.
     #[serde(default)]
     pub(super) stop: Option<StopSpec>,
-    /// Format de réponse OpenAI.
+    /// OpenAI response format.
     #[serde(default)]
     pub(super) response_format: Option<ResponseFormat>,
-    /// Identifiant utilisateur OpenAI, utilisé comme session de repli.
+    /// OpenAI user identifier, used as the fallback session.
     #[serde(default)]
     pub(super) user: Option<String>,
-    /// Outils OpenAI (`{"type":"function","function":{...}}`), rendus et
-    /// parsés pour flint seulement ; les autres familles les ignorent.
+    /// OpenAI tools (`{"type":"function","function":{...}}`), rendered and
+    /// parsed for flint only; other families ignore them.
     #[serde(default)]
     pub(super) tools: Option<Vec<DeclaredTool>>,
-    /// Choix d'outil OpenAI (`none`, `auto`, `required`, outil nommé).
+    /// OpenAI tool choice (`none`, `auto`, `required`, named tool).
     #[serde(default)]
     pub(super) tool_choice: Option<Value>,
-    /// Appels d'outils multiples autorisés (défaut vrai).
+    /// Multiple tool calls allowed (defaults to true).
     #[serde(default)]
     pub(super) parallel_tool_calls: Option<bool>,
-    /// Graine signée OpenAI ; absente ou null, la graine historique 0.
+    /// OpenAI signed seed; when absent or null, the historical seed 0.
     #[serde(default)]
     pub(super) seed: Option<i64>,
-    /// Arguments du template de chat (extension vLLM / llama.cpp) : seul
-    /// `enable_thinking` est reconnu (et seulement à `false`, cf. `validate`),
-    /// toute autre clé est refusée.
+    /// Chat template arguments (vLLM / llama.cpp extension): only
+    /// `enable_thinking` is recognized (and only as `false`, see `validate`),
+    /// any other key is rejected.
     #[serde(default)]
     pub(super) chat_template_kwargs: Option<serde_json::Map<String, Value>>,
-    /// Options du flux SSE (`stream_options` OpenAI).
+    /// SSE stream options (OpenAI `stream_options`).
     #[serde(default)]
     pub(super) stream_options: Option<Value>,
-    /// Filtre min-p : non implémenté, seule la valeur neutre 0 est admise.
+    /// Min-p filter: not implemented, only the neutral value 0 is accepted.
     #[serde(default)]
     pub(super) min_p: Option<f32>,
-    /// Biais de logits non implémenté : seul un objet vide ou null est admis.
+    /// Logit bias not implemented: only an empty object or null is accepted.
     #[serde(default)]
     pub(super) logit_bias: Option<Value>,
-    /// Pénalité de présence OpenAI : non implémentée, neutre 0 seulement.
+    /// OpenAI presence penalty: not implemented, only the neutral 0.
     #[serde(default)]
     pub(super) presence_penalty: Option<f32>,
-    /// Pénalité de fréquence OpenAI : non implémentée, neutre 0 seulement.
+    /// OpenAI frequency penalty: not implemented, only the neutral 0.
     #[serde(default)]
     pub(super) frequency_penalty: Option<f32>,
-    /// Pénalité de répétition (vLLM, llama.cpp) : non implémentée, neutre 1
-    /// seulement.
+    /// Repetition penalty (vLLM, llama.cpp): not implemented, only the neutral 1.
     #[serde(default)]
     pub(super) repetition_penalty: Option<f32>,
-    /// Log-probabilités des tokens générés (OpenAI) : celles du modèle,
-    /// avant température, top-k, top-p ou grammaire.
+    /// Log-probabilities of the generated tokens (OpenAI): the model's own,
+    /// before temperature, top-k, top-p or grammar.
     #[serde(default)]
     pub(super) logprobs: Option<bool>,
-    /// Alternatives rendues par token, de 0 à [`MAX_TOP_LOGPROBS`] ; exige
-    /// `logprobs: true` comme OpenAI.
+    /// Alternatives returned per token, from 0 to [`MAX_TOP_LOGPROBS`]; requires
+    /// `logprobs: true`, as in OpenAI.
     #[serde(default)]
     pub(super) top_logprobs: Option<usize>,
 }
@@ -98,13 +97,13 @@ pub(super) struct ChatCompletionRequest {
 /// Plafond OpenAI de `top_logprobs`.
 pub(super) const MAX_TOP_LOGPROBS: usize = 20;
 
-/// Outil déclaré par la requête, lu une seule fois.
+/// Tool declared by the request, read only once.
 #[derive(Clone, Debug)]
 pub(super) struct DeclaredTool {
-    /// Texte JSON brut, que les templates rendent dans l'ordre du client
-    /// (`Value` trierait les clés).
+    /// Raw JSON text, which templates render in the client's order
+    /// (`Value` would sort the keys).
     pub(super) json: String,
-    /// Même outil en `Value`, pour lire son schéma.
+    /// Same tool as a `Value`, to read its schema.
     pub(super) value: Value,
 }
 
@@ -119,16 +118,16 @@ impl<'de> Deserialize<'de> for DeclaredTool {
     }
 }
 
-/// Plafond du nombre de stop sequences (OpenAI en accepte 4 ; Anthropic peut
-/// en déclarer davantage).
+/// Cap on the number of stop sequences (OpenAI accepts 4; Anthropic may
+/// declare more).
 const MAX_STOP_SEQUENCES: usize = 16;
-/// Plafond de taille d'une stop sequence.
+/// Cap on the size of a stop sequence.
 const MAX_STOP_BYTES: usize = 1024;
 
 impl ChatCompletionRequest {
-    /// Le routage spéculatif laisse-t-il DFlash servir la requête ? Lit toute
-    /// la conversation et les outils (`saragossa::spec_route::allows_dflash`),
-    /// rien quand le routage est coupé.
+    /// Does speculative routing let DFlash serve the request? Reads the whole
+    /// conversation and the tools (`saragossa::spec_route::allows_dflash`),
+    /// nothing when routing is off.
     pub(super) fn allows_dflash(&self) -> bool {
         saragossa::spec_route::allows_dflash(
             self.messages
@@ -138,21 +137,21 @@ impl ChatCompletionRequest {
         )
     }
 
-    /// Désérialise sans exposer le diagnostic serde, qui peut citer une valeur.
-    /// Le JSON brut reste utilisé sur le chemin valide (ordre des outils).
+    /// Deserializes without exposing the serde diagnostic, which may quote a value.
+    /// The raw JSON is still used on the valid path (tool order).
     pub(super) fn parse(body: &[u8]) -> ServeResult<Self> {
         serde_json::from_slice(body).map_err(|_| {
             let fields = match serde_json::from_slice::<Value>(body) {
                 Ok(Value::Object(fields)) => fields,
-                Ok(value) => return invalid_field("requête", &value),
-                Err(_) => return ServeError::Http("requête: syntaxe JSON invalide".into()),
+                Ok(value) => return invalid_field("request", &value),
+                Err(_) => return ServeError::Http("request: invalid JSON syntax".into()),
             };
             for required in ["model", "messages"] {
                 if !fields.contains_key(required) {
                     return ServeError::Http(format!("{required}: champ absent"));
                 }
             }
-            // Isole le champ fautif sans conserver ni afficher sa valeur.
+            // Isolates the faulty field without keeping or showing its value.
             for (name, value) in fields {
                 let mut probe = serde_json::json!({"model":"", "messages":[]});
                 probe[&name] = value.clone();
@@ -160,49 +159,49 @@ impl ChatCompletionRequest {
                     return invalid_field(&name, &value);
                 }
             }
-            ServeError::Http("requête: structure JSON invalide".into())
+            ServeError::Http("request: invalid JSON structure".into())
         })
     }
 
-    /// Réinterprète la graine signée en u64 en complément à deux : -1 devient
-    /// u64::MAX. La conversion modulo 2^64 est déterministe.
+    /// Reinterprets the signed seed as u64 in two's complement: -1 becomes
+    /// u64::MAX. The modulo 2^64 conversion is deterministic.
     pub(super) fn sampler_seed(&self) -> u64 {
         self.seed.unwrap_or(0) as u64
     }
 
-    /// Renvoie le budget effectif.
+    /// Returns the effective budget.
     pub(super) fn max_tokens(&self) -> usize {
         self.max_tokens
             .or(self.max_completion_tokens)
             .unwrap_or(512)
     }
 
-    /// Renvoie le budget effectif après plafond serveur.
+    /// Returns the effective budget after the server cap.
     pub(super) fn max_tokens_capped(&self, cap: usize) -> ServeResult<usize> {
         let requested = self.max_tokens();
         if requested > cap {
             return Err(ServeError::Http(format!(
-                "max_tokens: type JSON number, dépasse le plafond serveur {cap}"
+                "max_tokens: type JSON number, exceeds the server cap {cap}"
             )));
         }
         Ok(requested)
     }
 
-    /// Validation commune avant tout chargement de modèle, solo comme lot :
-    /// budget plafonné, format de sortie et stop sequences bornées. Rend le
-    /// budget effectif.
+    /// Validation shared before any model load, solo or batch:
+    /// capped budget, output format and bounded stop sequences. Returns the
+    /// effective budget.
     pub(super) fn validate(&self, max_tokens_cap: usize) -> ServeResult<usize> {
         for message in &self.messages {
             if message.content.as_ref().is_some_and(contains_vision_media) {
                 #[cfg(not(feature = "vision"))]
                 return Err(ServeError::NotImplementedParameter {
                     param: "messages.content".to_string(),
-                    message: "modalité vision absente : recompiler avec --features vision",
+                    message: "vision modality missing: rebuild with --features vision",
                 });
                 #[cfg(feature = "vision")]
                 return Err(ServeError::InvalidParameter {
                     param: "messages.content",
-                    message: "vision non implémentée : les images et vidéos sont refusées",
+                    message: "vision not implemented: images and videos are rejected",
                 });
             }
         }
@@ -213,13 +212,13 @@ impl ChatCompletionRequest {
         {
             return Err(ServeError::InvalidParameter {
                 param: "logit_bias",
-                message: "le biais de logits n'est pas implémenté",
+                message: "logit bias is not implemented",
             });
         }
         if self.n.is_some_and(|n| n != 1) {
             return Err(ServeError::InvalidParameter {
                 param: "n",
-                message: "seule la valeur 1 est prise en charge",
+                message: "only the value 1 is supported",
             });
         }
         let max_tokens = self.max_tokens_capped(max_tokens_cap)?;
@@ -227,7 +226,7 @@ impl ChatCompletionRequest {
             if top > MAX_TOP_LOGPROBS {
                 return Err(ServeError::InvalidParameter {
                     param: "top_logprobs",
-                    message: "entier attendu entre 0 et 20",
+                    message: "integer expected between 0 and 20",
                 });
             }
             if self.logprobs != Some(true) {
@@ -240,7 +239,7 @@ impl ChatCompletionRequest {
         self.response_format_mode()?;
         if self.enable_thinking()? == Some(true) {
             return Err(ServeError::Http(
-                "chat_template_kwargs.enable_thinking: type JSON boolean non supporté (thinking désactivé)".into(),
+                "chat_template_kwargs.enable_thinking: type JSON boolean not supported (thinking disabled)".into(),
             ));
         }
         self.reject_unsupported_sampling()?;
@@ -257,24 +256,24 @@ impl ChatCompletionRequest {
                 }
             }
         }
-        // Un tableau de chaînes vides pèse ~12× son JSON une fois désérialisé :
-        // bornées, les stops ne peuvent plus amplifier la mémoire des requêtes.
+        // An array of empty strings weighs ~12x its JSON once deserialized:
+        // once bounded, the stops can no longer amplify request memory.
         let stops = self.stop_texts();
         if stops.len() > MAX_STOP_SEQUENCES {
             return Err(ServeError::Http(format!(
-                "stop: {} séquences, au plus {MAX_STOP_SEQUENCES}",
+                "stop: {} sequences, at most {MAX_STOP_SEQUENCES}",
                 stops.len()
             )));
         }
         if stops.iter().any(|stop| stop.len() > MAX_STOP_BYTES) {
             return Err(ServeError::Http(format!(
-                "stop: séquence de plus de {MAX_STOP_BYTES} octets"
+                "stop: sequence longer than {MAX_STOP_BYTES} bytes"
             )));
         }
         Ok(max_tokens)
     }
 
-    /// Convertit les messages wire en messages de template.
+    /// Converts wire messages into template messages.
     pub(super) fn template_messages(&self) -> Vec<ChatTemplateMessage> {
         self.messages
             .iter()
@@ -290,9 +289,9 @@ impl ChatCompletionRequest {
             .collect()
     }
 
-    /// Outils à rendre et à parser selon `tool_choice` : aucun pour `none`,
-    /// tous pour `auto` ou en l'absence de choix. `required` et un outil nommé
-    /// demandent une génération contrainte que serve n'a pas : refusés.
+    /// Tools to render and parse according to `tool_choice`: none for `none`,
+    /// all for `auto` or when no choice is given. `required` and a named tool
+    /// need constrained generation, which serve lacks: they are rejected.
     pub(super) fn active_tools(&self) -> ServeResult<&[DeclaredTool]> {
         let tools = self.tools.as_deref().unwrap_or_default();
         match &self.tool_choice {
@@ -300,20 +299,20 @@ impl ChatCompletionRequest {
             Some(Value::String(choice)) if choice == "auto" => Ok(tools),
             Some(Value::String(choice)) if choice == "none" => Ok(&[]),
             Some(Value::String(choice)) if choice == "required" => Err(ServeError::Http(
-                "tool_choice \"required\" n'est pas supporté (génération non contrainte) ; utiliser \"auto\""
+                "tool_choice \"required\" is not supported (unconstrained generation); use \"auto\""
                     .to_string(),
             )),
             Some(Value::Object(_)) => Err(ServeError::Http(
-                "tool_choice nommé n'est pas supporté (génération non contrainte) ; utiliser \"auto\""
+                "named tool_choice is not supported (unconstrained generation); use \"auto\""
                     .to_string(),
             )),
             Some(other) => Err(invalid_field("tool_choice", other)),
         }
     }
 
-    /// `chat_template_kwargs.enable_thinking` demandé, `None` s'il est absent.
-    /// Une autre clé ou une valeur non booléenne est refusée : un argument de
-    /// template ignoré en silence changerait le prompt sans le dire.
+    /// Requested `chat_template_kwargs.enable_thinking`, `None` if absent.
+    /// Any other key or a non-boolean value is rejected: a silently ignored
+    /// template argument would change the prompt without saying so.
     pub(super) fn enable_thinking(&self) -> ServeResult<Option<bool>> {
         let Some(kwargs) = &self.chat_template_kwargs else {
             return Ok(None);
@@ -336,9 +335,9 @@ impl ChatCompletionRequest {
         Ok(thinking)
     }
 
-    /// Refuse un filtre ou une pénalité que le sampler n'applique pas : une
-    /// valeur non neutre acceptée en silence changerait la distribution
-    /// annoncée au client. La valeur neutre, ou l'absence, reste admise.
+    /// Rejects a filter or penalty the sampler does not apply: a non-neutral
+    /// value silently accepted would change the distribution advertised to
+    /// the client. The neutral value, or its absence, is still accepted.
     fn reject_unsupported_sampling(&self) -> ServeResult<()> {
         let fields = [
             ("min_p", self.min_p, 0.0),
@@ -347,17 +346,17 @@ impl ChatCompletionRequest {
             ("repetition_penalty", self.repetition_penalty, 1.0),
         ];
         for (name, value, neutral) in fields {
-            // NaN est refusé aussi : `!=` est vrai pour lui.
+            // NaN is rejected too: `!=` is true for it.
             if value.is_some_and(|value| value != neutral) {
                 return Err(ServeError::Http(format!(
-                    "{name}: type JSON number, valeur non supportée"
+                    "{name}: type JSON number, unsupported value"
                 )));
             }
         }
         Ok(())
     }
 
-    /// Le flux SSE se termine-t-il par un chunk d'usage ?
+    /// Does the SSE stream end with a usage chunk?
     pub(super) fn include_usage(&self) -> bool {
         self.stream
             && self
@@ -368,12 +367,12 @@ impl ChatCompletionRequest {
                 == Some(true)
     }
 
-    /// Appels d'outils multiples autorisés ?
+    /// Multiple tool calls allowed?
     pub(super) fn parallel_tool_calls(&self) -> bool {
         self.parallel_tool_calls.unwrap_or(true)
     }
 
-    /// Renvoie les chaînes stop demandées.
+    /// Returns the requested stop strings.
     pub(super) fn stop_texts(&self) -> Vec<String> {
         match &self.stop {
             Some(StopSpec::One(value)) => vec![value.clone()],
@@ -382,7 +381,7 @@ impl ChatCompletionRequest {
         }
     }
 
-    /// Renvoie le mode de sortie structuré demandé.
+    /// Returns the requested structured output mode.
     pub(super) fn response_format_mode(&self) -> ServeResult<ResponseFormatMode> {
         let Some(format) = &self.response_format else {
             return Ok(ResponseFormatMode::Text);
@@ -401,11 +400,11 @@ impl ChatCompletionRequest {
         }
     }
 
-    /// Requête servable par un lot multi-flux : valide (sinon le solo rend
-    /// son erreur sans charger de modèle), greedy, texte libre, budget non nul
-    /// et outils acceptés. Le streaming se vérifie à part, le champ
-    /// `stream` n'étant pas porté par la conversion Anthropic.
-    /// Nombre d'alternatives demandées par token, `None` sans `logprobs`.
+    /// Request that a multi-stream batch can serve: valid (otherwise solo returns
+    /// its error without loading a model), greedy, free text, non-zero budget
+    /// and accepted tools. Streaming is checked separately, as the `stream`
+    /// field is not carried by the Anthropic conversion.
+    /// Number of alternatives requested per token, `None` without `logprobs`.
     pub(super) fn logprobs_top(&self) -> Option<usize> {
         (self.logprobs == Some(true)).then(|| self.top_logprobs.unwrap_or(0))
     }
@@ -419,7 +418,7 @@ impl ChatCompletionRequest {
             && self.active_tools().is_ok()
     }
 
-    /// Dérive la clé de session effective.
+    /// Derives the effective session key.
     pub(super) fn session_key(&self, header: Option<&str>) -> Option<String> {
         header
             .and_then(normalize_session_key)
@@ -428,7 +427,7 @@ impl ChatCompletionRequest {
     }
 }
 
-/// Le nom est borné puis échappé pour empêcher l'injection dans le journal.
+/// The name is bounded then escaped to prevent injection into the log.
 fn invalid_field(name: &str, value: &Value) -> ServeError {
     let mut field: String = name
         .chars()
@@ -447,7 +446,7 @@ fn invalid_field(name: &str, value: &Value) -> ServeError {
         Value::Object(_) => "object",
     };
     ServeError::Http(format!(
-        "{field}: type JSON {kind} invalide ou non supporté"
+        "{field}: type JSON {kind} invalid or not supported"
     ))
 }
 
@@ -468,23 +467,23 @@ pub(super) fn normalize_session_key(value: &str) -> Option<&str> {
     }
 }
 
-/// Mode de sortie structuré supporté par `serve`.
+/// Structured output mode supported by `serve`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ResponseFormatMode {
     /// Comportement texte existant.
     Text,
-    /// Objet JSON racine contraint par le sampler.
+    /// Root JSON object constrained by the sampler.
     JsonObject,
-    /// Objet racine contraint par un schéma JSON.
+    /// Root object constrained by a JSON schema.
     JsonSchema,
-    /// Suite NDJSON saragossa, un objet JSON racine complet par ligne.
+    /// saragossa NDJSON sequence, one complete root JSON object per line.
     JsonLines,
 }
 
 /// Objet `response_format` OpenAI minimal.
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ResponseFormat {
-    /// Type demandé (`text`, `json_object`, `json_lines`, `json_schema`).
+    /// Requested type (`text`, `json_object`, `json_lines`, `json_schema`).
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -520,7 +519,7 @@ impl ResponseFormat {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(ServeError::Http(
-                "json_schema.name: 1 à 64 caractères alphanumériques, _ ou - requis".into(),
+                "json_schema.name: 1 to 64 alphanumeric characters, _ or - required".into(),
             ));
         }
         // false/absent retain the same guarantee; unsupported schemas never degrade to text.
@@ -545,7 +544,7 @@ impl ResponseFormat {
                 .is_none_or(|o| o.keys().any(|key| key != "type" && key != "schema"))
         {
             return Err(ServeError::Http(
-                "output_config.format: seuls type=json_schema et schema sont supportés".into(),
+                "output_config.format: only type=json_schema and schema are supported".into(),
             ));
         }
         let response = Self {
@@ -565,24 +564,24 @@ impl ResponseFormat {
 /// Message OpenAI minimal.
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct WireMessage {
-    /// Ordre natif Anthropic/Responses, renseigné par la conversion interne.
+    /// Anthropic/Responses native order, filled in by the internal conversion.
     #[serde(skip)]
     pub(super) assistant_blocks: Option<Vec<saragossa::chat_template::AssistantBlock>>,
-    /// Nom de l'outil qui a produit ce résultat.
+    /// Name of the tool that produced this result.
     #[serde(default)]
     pub(super) name: Option<String>,
-    /// Identifiant stable de l'appel associé.
+    /// Stable identifier of the associated call.
     #[serde(default)]
     pub(super) tool_call_id: Option<String>,
-    /// Rôle du message.
+    /// Role of the message.
     pub(super) role: String,
-    /// Contenu OpenAI: string ou segments.
+    /// OpenAI content: string or segments.
     #[serde(default)]
     pub(super) content: Option<Value>,
-    /// Raisonnement d'un tour assistant passé.
+    /// Reasoning of a past assistant turn.
     #[serde(default)]
     pub(super) reasoning_content: Option<String>,
-    /// Appels d'outils d'un tour assistant passé.
+    /// Tool calls of a past assistant turn.
     #[serde(default)]
     pub(super) tool_calls: Option<Vec<Box<RawValue>>>,
 }
@@ -637,13 +636,13 @@ fn contains_vision_media(value: &Value) -> bool {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub(super) enum StopSpec {
-    /// Une seule chaîne stop.
+    /// A single stop string.
     One(String),
-    /// Plusieurs chaînes stop.
+    /// Several stop strings.
     Many(Vec<String>),
 }
 
-/// Réponse `/v1/models`.
+/// `/v1/models` response.
 #[derive(Debug, Serialize)]
 pub(super) struct ModelsResponse {
     object: &'static str,
@@ -651,7 +650,7 @@ pub(super) struct ModelsResponse {
 }
 
 impl ModelsResponse {
-    /// Construit la réponse models depuis les identifiants exposés.
+    /// Builds the models response from the exposed identifiers.
     pub(super) fn from_ids(ids: &[String]) -> Self {
         Self {
             object: "list",
@@ -660,23 +659,23 @@ impl ModelsResponse {
     }
 }
 
-/// Réponse `/health`.
+/// `/health` response.
 ///
-/// Statut seul, volontairement : la liste des modèles vit derrière le bearer
-/// (`/v1/models`) — l'exemption d'auth du health-check ne doit rien fuiter.
+/// Status only, on purpose: the model list lives behind the bearer
+/// (`/v1/models`), so the health-check auth exemption must leak nothing.
 #[derive(Debug, Serialize)]
 pub(super) struct HealthResponse {
     status: &'static str,
 }
 
 impl HealthResponse {
-    /// Construit la réponse de santé nominale.
+    /// Builds the nominal health response.
     pub(super) fn ok() -> Self {
         Self { status: "ok" }
     }
 }
 
-/// Entrée de modèle OpenAI.
+/// OpenAI model entry.
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct ModelInfo {
     id: String,
@@ -686,7 +685,7 @@ pub(super) struct ModelInfo {
 }
 
 impl ModelInfo {
-    /// Construit une entrée de modèle.
+    /// Builds a model entry.
     pub(super) fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -715,18 +714,18 @@ impl Usage {
         }
     }
 
-    /// Renvoie les tokens d'entrée.
+    /// Returns the input tokens.
     pub(super) fn prompt_tokens(&self) -> usize {
         self.prompt_tokens
     }
 
-    /// Renvoie les tokens de sortie.
+    /// Returns the output tokens.
     pub(super) fn completion_tokens(&self) -> usize {
         self.completion_tokens
     }
 }
 
-/// Réponse non-streaming.
+/// Non-streaming response.
 #[derive(Debug, Serialize)]
 pub(super) struct ChatCompletionResponse {
     id: String,
@@ -738,7 +737,7 @@ pub(super) struct ChatCompletionResponse {
 }
 
 impl ChatCompletionResponse {
-    /// Construit une réponse complète.
+    /// Builds a complete response.
     pub(super) fn new(
         model: &str,
         message: AssistantMessage,
@@ -761,7 +760,7 @@ impl ChatCompletionResponse {
         }
     }
 
-    /// Ajoute `choices[0].logprobs` quand la requête les demandait.
+    /// Adds `choices[0].logprobs` when the request asked for them.
     pub(super) fn with_logprobs(mut self, logprobs: Option<Vec<LogprobEntry>>) -> Self {
         if let (Some(content), Some(choice)) = (logprobs, self.choices.first_mut()) {
             choice.logprobs = Some(ChoiceLogprobs {
@@ -773,27 +772,27 @@ impl ChatCompletionResponse {
     }
 }
 
-/// Entrée `logprobs.content[]` d'OpenAI (chat et Responses).
+/// OpenAI `logprobs.content[]` entry (chat and Responses).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct LogprobEntry {
-    /// Texte du token ; octets hors UTF-8 échappés en `\\xNN`.
+    /// Token text; non-UTF-8 bytes escaped as `\\xNN`.
     pub(crate) token: String,
-    /// Log-probabilité du token sous le modèle.
+    /// Log-probability of the token under the model.
     pub(crate) logprob: f32,
-    /// Octets UTF-8 bruts du token.
+    /// Raw UTF-8 bytes of the token.
     pub(crate) bytes: Vec<u8>,
-    /// Alternatives les plus probables, triées.
+    /// Most probable alternatives, sorted.
     pub(crate) top_logprobs: Vec<TopLogprob>,
 }
 
 /// Alternative `top_logprobs[]` d'OpenAI.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct TopLogprob {
-    /// Texte du token.
+    /// Token text.
     pub(crate) token: String,
-    /// Log-probabilité du token sous le modèle.
+    /// Log-probability of the token under the model.
     pub(crate) logprob: f32,
-    /// Octets UTF-8 bruts du token.
+    /// Raw UTF-8 bytes of the token.
     pub(crate) bytes: Vec<u8>,
 }
 
@@ -803,7 +802,7 @@ struct ChoiceLogprobs {
     refusal: Option<Vec<LogprobEntry>>,
 }
 
-/// Message assistant d'une réponse non-streaming.
+/// Assistant message of a non-streaming response.
 #[derive(Debug, Serialize)]
 pub(super) struct AssistantMessage {
     role: &'static str,
@@ -815,13 +814,13 @@ pub(super) struct AssistantMessage {
 }
 
 impl AssistantMessage {
-    /// Message texte seul.
+    /// Text-only message.
     pub(super) fn text(content: String) -> Self {
         Self::new(Some(content), None, Vec::new())
     }
 
-    /// Message complet : `content` vaut `null` quand seuls des appels d'outils
-    /// ont été produits, comme l'API OpenAI.
+    /// Full message: `content` is `null` when only tool calls
+    /// were produced, as in the OpenAI API.
     pub(super) fn new(
         content: Option<String>,
         reasoning_content: Option<String>,
@@ -839,24 +838,24 @@ impl AssistantMessage {
 /// Appel d'outil OpenAI (`tool_calls[]`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct ToolCall {
-    /// Position de l'appel, présente dans les deltas streamés seulement.
+    /// Position of the call, present in streamed deltas only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) index: Option<usize>,
-    /// Identifiant de l'appel, repris par le message `tool` de réponse.
+    /// Identifier of the call, reused by the reply `tool` message.
     pub(super) id: String,
     /// Toujours `function`.
     #[serde(rename = "type")]
     pub(super) kind: &'static str,
-    /// Fonction appelée.
+    /// Function called.
     pub(super) function: ToolCallFunction,
 }
 
 /// Fonction d'un appel d'outil OpenAI.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct ToolCallFunction {
-    /// Nom de la fonction.
+    /// Name of the function.
     pub(super) name: String,
-    /// Arguments sérialisés en JSON (objet).
+    /// Arguments serialized as JSON (object).
     pub(super) arguments: String,
 }
 
@@ -897,20 +896,20 @@ pub(super) struct ChatCompletionChunk {
 }
 
 impl ChatCompletionChunk {
-    /// Identifiant distinct par flux dans ce processus (compteur atomique),
-    /// partagé par tous ses chunks, même pour des flux ouverts simultanément.
+    /// Distinct identifier per stream within this process (atomic counter),
+    /// shared by all its chunks, even for streams opened concurrently.
     pub(super) fn stream_id() -> String {
         response_id("chatcmpl")
     }
 
-    /// Applique les métadonnées communes du flux au chunk.
+    /// Applies the stream's common metadata to the chunk.
     pub(super) fn with_identity(mut self, id: &str, created: u64) -> Self {
         id.clone_into(&mut self.id);
         self.created = created;
         self
     }
 
-    /// Inclut `usage: null` sur les chunks intermédiaires lorsque demandé.
+    /// Includes `usage: null` on intermediate chunks when requested.
     pub(super) fn with_usage_option(mut self, include_usage: bool) -> Self {
         if include_usage && self.usage.is_none() {
             self.usage = Some(None);
@@ -918,7 +917,7 @@ impl ChatCompletionChunk {
         self
     }
 
-    /// Construit le chunk d'usage final (`stream_options.include_usage`).
+    /// Builds the final usage chunk (`stream_options.include_usage`).
     pub(super) fn usage(model: &str, usage: Usage) -> Self {
         Self {
             id: response_id("chatcmpl"),
@@ -930,8 +929,8 @@ impl ChatCompletionChunk {
         }
     }
 
-    /// Porte les logprobs des tokens de ce delta (`choices[0].logprobs`) ;
-    /// sans entrée, le chunk reste inchangé.
+    /// Carries the logprobs of this delta's tokens (`choices[0].logprobs`);
+    /// without entries, the chunk is left unchanged.
     pub(super) fn with_logprobs(mut self, content: Vec<LogprobEntry>) -> Self {
         if let Some(choice) = self.choices.first_mut().filter(|_| !content.is_empty()) {
             choice.logprobs = Some(ChoiceLogprobs {
@@ -942,7 +941,7 @@ impl ChatCompletionChunk {
         self
     }
 
-    /// Construit le chunk de rôle initial.
+    /// Builds the initial role chunk.
     pub(super) fn role(model: &str) -> Self {
         Self::chunk(
             model,
@@ -990,7 +989,7 @@ impl ChatCompletionChunk {
         )
     }
 
-    /// Construit le chunk final.
+    /// Builds the final chunk.
     pub(super) fn done(model: &str, finish_reason: &str) -> Self {
         Self {
             id: response_id("chatcmpl"),
@@ -1026,14 +1025,14 @@ impl ChatCompletionChunk {
     }
 }
 
-/// Evénement d'erreur terminale pour le streaming OpenAI.
+/// Terminal error event for OpenAI streaming.
 #[derive(Debug, Serialize)]
 pub(super) struct StreamErrorEvent<'a> {
     error: StreamErrorPayload<'a>,
 }
 
 impl<'a> StreamErrorEvent<'a> {
-    /// Construit une erreur terminale SSE.
+    /// Builds a terminal SSE error.
     pub(super) fn new(message: &'a str, error_type: &'a str) -> Self {
         Self {
             error: StreamErrorPayload {
@@ -1051,12 +1050,12 @@ struct StreamErrorPayload<'a> {
     kind: &'a str,
 }
 
-/// Sérialise en JSON bytes.
+/// Serializes to JSON bytes.
 pub(super) fn json_bytes<T: Serialize>(value: &T) -> ServeResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|e| ServeError::json("sérialisation réponse", e))
+    serde_json::to_vec(value).map_err(|e| ServeError::json("response serialization", e))
 }
 
-/// Sérialise un chunk SSE.
+/// Serializes an SSE chunk.
 pub(super) fn sse_event<T: Serialize>(value: &T) -> ServeResult<Vec<u8>> {
     let mut bytes = b"data: ".to_vec();
     bytes.extend(json_bytes(value)?);
@@ -1064,7 +1063,7 @@ pub(super) fn sse_event<T: Serialize>(value: &T) -> ServeResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Renvoie l'événement SSE final.
+/// Returns the final SSE event.
 pub(super) fn sse_done() -> Vec<u8> {
     b"data: [DONE]\n\n".to_vec()
 }
@@ -1079,8 +1078,8 @@ pub(super) fn created_now() -> u64 {
 pub(super) fn response_id(prefix: &str) -> String {
     static EPOCH: OnceLock<u128> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    // Une seule lecture d'horloge pour le préfixe du processus ; le compteur
-    // garantit l'unicité même si l'horloge recule entre deux requêtes.
+    // A single clock read for the process prefix; the counter
+    // guarantees uniqueness even if the clock goes backwards between two requests.
     let epoch = EPOCH.get_or_init(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1106,12 +1105,12 @@ mod tests {
         ] {
             let value = serde_json::json!({
                 "model": "m", "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": "décris"}, {"type": kind}
+                    {"type": "text", "text": "describe"}, {"type": kind}
                 ]}]
             });
             let request: ChatCompletionRequest =
-                serde_json::from_value(value).expect("invariant: requête synthétique valide");
-            let error = request.validate(512).expect_err("média non pris en charge");
+                serde_json::from_value(value).expect("invariant: valid synthetic request");
+            let error = request.validate(512).expect_err("unsupported media");
             #[cfg(feature = "vision")]
             assert!(matches!(error, ServeError::InvalidParameter { .. }));
             #[cfg(not(feature = "vision"))]
@@ -1130,7 +1129,7 @@ mod tests {
             let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "model": "m", "messages": [{"role": "user", "content": content}]
             }))
-            .expect("invariant: requête synthétique valide");
+            .expect("invariant: valid synthetic request");
             assert!(request.validate(512).is_err());
         }
     }
@@ -1148,7 +1147,7 @@ mod tests {
             .collect();
         let ids: std::collections::HashSet<_> = handles
             .into_iter()
-            .flat_map(|h| h.join().expect("invariant: génération sans échec"))
+            .flat_map(|h| h.join().expect("invariant: generation does not fail"))
             .collect();
         assert_eq!(ids.len(), 1024);
     }
@@ -1171,9 +1170,9 @@ mod tests {
             let input = serde_json::json!({"model":"m", "messages":[],
                 "chat_template_kwargs": {field: "SECRET"}});
             let err = ChatCompletionRequest::parse(input.to_string().as_bytes())
-                .expect("invariant: JSON valide")
+                .expect("invariant: valid JSON")
                 .validate(1024)
-                .expect_err("invariant: argument refusé")
+                .expect_err("invariant: argument rejected")
                 .to_string();
             assert!(!err.contains("SECRET") && !err.contains('\n'));
             assert!(err.len() < 200 && err.contains("string"));
@@ -1183,7 +1182,7 @@ mod tests {
     #[test]
     fn logprobs_bounds_and_wire_shape() {
         let parse = |body: serde_json::Value| -> ChatCompletionRequest {
-            serde_json::from_value(body).expect("invariant: requête test")
+            serde_json::from_value(body).expect("invariant: test request")
         };
         let base = serde_json::json!({"model":"m","messages":[]});
         let with = |fields: serde_json::Value| {
@@ -1256,7 +1255,7 @@ mod tests {
         .expect("invariant: JSON");
         assert!(
             plain["choices"][0].get("logprobs").is_none(),
-            "sortie inchangée"
+            "output unchanged"
         );
     }
 
@@ -1266,14 +1265,14 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "model": "m", "messages": [], "stop": stop
             }))
-            .expect("invariant: requête test valide")
+            .expect("invariant: valid test request")
         };
 
         assert!(request(serde_json::json!(["a", "b"]))
             .validate(1024)
             .is_ok());
         let many = request(serde_json::json!(vec![""; 17])).validate(1024);
-        assert!(matches!(many, Err(ServeError::Http(message)) if message.contains("au plus 16")));
+        assert!(matches!(many, Err(ServeError::Http(message)) if message.contains("at most 16")));
         let long = request(serde_json::json!("x".repeat(1025))).validate(1024);
         assert!(matches!(long, Err(ServeError::Http(_))));
     }
@@ -1283,7 +1282,7 @@ mod tests {
         let req: ChatCompletionRequest = serde_json::from_str(
             r#"{"model":"reti-35b","messages":[],"stop":"\n\n","max_tokens":4}"#,
         )
-        .expect("invariant: JSON valide");
+        .expect("invariant: valid JSON");
 
         assert_eq!(req.stop_texts(), vec!["\n\n".to_string()]);
         assert_eq!(req.max_tokens(), 4);
@@ -1297,7 +1296,7 @@ mod tests {
     #[test]
     fn request_reads_seed() {
         let parse = |json: &str| -> ChatCompletionRequest {
-            serde_json::from_str(json).expect("invariant: JSON valide")
+            serde_json::from_str(json).expect("invariant: valid JSON")
         };
 
         assert_eq!(
@@ -1327,7 +1326,7 @@ mod tests {
             serde_json::from_str(&format!(
                 r#"{{"model":"m","messages":[],"chat_template_kwargs":{kwargs}}}"#
             ))
-            .expect("invariant: JSON valide")
+            .expect("invariant: valid JSON")
         };
 
         assert_eq!(
@@ -1358,7 +1357,7 @@ mod tests {
             serde_json::from_str::<ChatCompletionRequest>(&format!(
                 r#"{{"model":"m","messages":[]{fields}}}"#
             ))
-            .expect("invariant: JSON valide")
+            .expect("invariant: valid JSON")
             .validate(1024)
         };
 
@@ -1385,12 +1384,12 @@ mod tests {
     fn request_rejects_tokens_above_cap() {
         let req: ChatCompletionRequest =
             serde_json::from_str(r#"{"model":"reti-35b","messages":[],"max_tokens":4097}"#)
-                .expect("invariant: JSON valide");
+                .expect("invariant: valid JSON");
 
         let error = req
             .max_tokens_capped(4096)
-            .expect_err("invariant: cap dépassé");
-        assert!(error.to_string().contains("plafond serveur 4096"));
+            .expect_err("invariant: cap exceeded");
+        assert!(error.to_string().contains("server cap 4096"));
     }
 
     #[test]
@@ -1402,7 +1401,7 @@ mod tests {
             let body =
                 format!(r#"{{"model":"m","messages":[{{"role":"user","content":{content}}}]}}"#);
             let request =
-                ChatCompletionRequest::parse(body.as_bytes()).expect("invariant: requête valide");
+                ChatCompletionRequest::parse(body.as_bytes()).expect("invariant: valid request");
             assert_eq!(
                 request.template_messages()[0].content.as_deref(),
                 Some(r#"{"a":0,"z":[{"a":1,"z":2}]}"#)
@@ -1415,7 +1414,7 @@ mod tests {
         let req: ChatCompletionRequest = serde_json::from_str(
             r#"{"model":"reti-35b","messages":[{"role":"user","content":[{"type":"text","text":"bon"},{"type":"text","text":"jour"}]}]}"#,
         )
-        .expect("invariant: JSON valide");
+        .expect("invariant: valid JSON");
 
         let messages = req.template_messages();
         assert_eq!(messages[0].content.as_deref(), Some("bonjour"));
@@ -1426,11 +1425,11 @@ mod tests {
         let req: ChatCompletionRequest = serde_json::from_str(
             r#"{"model":"reti-35b","messages":[],"response_format":{"type":"json_lines"}}"#,
         )
-        .expect("invariant: JSON valide");
+        .expect("invariant: valid JSON");
 
         assert_eq!(
             req.response_format_mode()
-                .expect("invariant: json_lines supporté"),
+                .expect("invariant: json_lines supported"),
             ResponseFormatMode::JsonLines
         );
     }
@@ -1439,7 +1438,7 @@ mod tests {
     fn request_accepts_user_as_session_fallback() {
         let req: ChatCompletionRequest =
             serde_json::from_str(r#"{"model":"reti-35b","messages":[],"user":" agent-a "}"#)
-                .expect("invariant: JSON valide");
+                .expect("invariant: valid JSON");
 
         assert_eq!(req.session_key(None).as_deref(), Some("agent-a"));
     }
@@ -1448,7 +1447,7 @@ mod tests {
     fn request_session_header_overrides_user() {
         let req: ChatCompletionRequest =
             serde_json::from_str(r#"{"model":"reti-35b","messages":[],"user":"agent-a"}"#)
-                .expect("invariant: JSON valide");
+                .expect("invariant: valid JSON");
 
         assert_eq!(req.session_key(Some("agent-b")).as_deref(), Some("agent-b"));
     }
@@ -1461,7 +1460,7 @@ mod tests {
                 "tool_calls":[{"id":"c0","type":"function","function":{"name":"heure","arguments":"{}"}}]},
                 {"role":"tool","tool_call_id":"c0","content":"12:00"}]}"#,
         )
-        .expect("invariant: JSON valide");
+        .expect("invariant: valid JSON");
 
         let messages = req.template_messages();
         let tools = req.active_tools().expect("invariant: tool_choice absent");
@@ -1478,7 +1477,7 @@ mod tests {
             serde_json::from_str(&format!(
                 r#"{{"model":"flint","messages":[],"tools":[{{"name":"heure"}}],"tool_choice":{choice}}}"#
             ))
-            .expect("invariant: JSON valide")
+            .expect("invariant: valid JSON")
         };
 
         assert_eq!(
@@ -1513,7 +1512,7 @@ mod tests {
         };
         let message = AssistantMessage::new(None, Some("r".to_string()), vec![call]);
         let value: Value =
-            serde_json::from_slice(&json_bytes(&message).expect("invariant: message sérialisable"))
+            serde_json::from_slice(&json_bytes(&message).expect("invariant: message serializable"))
                 .expect("invariant: JSON");
 
         assert_eq!(value["content"], Value::Null);
@@ -1529,8 +1528,9 @@ mod tests {
             "reti-35b",
             "salut".to_string(),
         ))
-        .expect("invariant: chunk sérialisable");
-        let value: Value = serde_json::from_slice(&bytes).expect("invariant: JSON chunk sérialisé");
+        .expect("invariant: chunk serializable");
+        let value: Value =
+            serde_json::from_slice(&bytes).expect("invariant: serialized chunk JSON");
 
         assert_eq!(value["object"], "chat.completion.chunk");
         assert_eq!(value["choices"][0]["delta"]["content"], "salut");
@@ -1542,7 +1542,7 @@ mod tests {
             "json incomplet (max_tokens)",
             "incomplete_json",
         ))
-        .expect("invariant: erreur SSE sérialisable");
+        .expect("invariant: SSE error serializable");
         let text = String::from_utf8(bytes).expect("invariant: SSE UTF-8");
         let data = text
             .strip_prefix("data: ")
@@ -1566,8 +1566,8 @@ mod logit_bias_tests {
         for suffix in ["", ", \"logit_bias\":null", ", \"logit_bias\":{}"] {
             let body = format!(r#"{{"model":"m", "messages":[], "max_tokens":1{suffix}}}"#);
             let request =
-                ChatCompletionRequest::parse(body.as_bytes()).expect("invariant: JSON valide");
-            assert_eq!(request.validate(1).expect("invariant: sans biais"), 1);
+                ChatCompletionRequest::parse(body.as_bytes()).expect("invariant: valid JSON");
+            assert_eq!(request.validate(1).expect("invariant: no bias"), 1);
         }
     }
 
@@ -1577,7 +1577,7 @@ mod logit_bias_tests {
             let body =
                 format!(r#"{{"model":"m", "messages":[], "max_tokens":1, "logit_bias":{bias}}}"#);
             let request =
-                ChatCompletionRequest::parse(body.as_bytes()).expect("invariant: JSON valide");
+                ChatCompletionRequest::parse(body.as_bytes()).expect("invariant: valid JSON");
             assert!(matches!(
                 request.validate(1),
                 Err(ServeError::InvalidParameter {

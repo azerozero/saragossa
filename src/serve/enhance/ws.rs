@@ -1,4 +1,4 @@
-//! RFC 6455 synchrone : messages bornés, masque client et contrôle de flux socket.
+//! Synchronous RFC 6455: bounded messages, client mask and socket flow control.
 use super::pcm::{invalid, loopback_origin, Config, Pcm, MAX_FRAME};
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -11,15 +11,15 @@ impl EnhanceService {
         socket: &mut S,
         request: &mut HttpRequest,
     ) -> ServeResult<()> {
-        // Un navigateur joint toujours Origin : une page tierce ne doit pas piloter l'endpoint local.
+        // A browser always sends Origin: a third-party page must not drive the local endpoint.
         if request
             .header("origin")
             .is_some_and(|o| !loopback_origin(o))
         {
-            return send_error(socket, 403, "origine WebSocket non loopback refusée");
+            return send_error(socket, 403, "non-loopback WebSocket origin rejected");
         }
         let Some(_slot) = self.reserve() else {
-            return send_error(socket, 503, "trop de flux enhance simultanés");
+            return send_error(socket, 503, "too many concurrent enhance streams");
         };
         socket.configure(enhance_idle_timeout())?;
         let prepared = (|| {
@@ -37,7 +37,7 @@ impl EnhanceService {
         };
         write!(socket, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n")
             .map_err(|e| ServeError::io("handshake WS", e))?;
-        // Le navigateur exige qu'un sous-protocole proposé soit renvoyé tel quel.
+        // The browser requires an offered subprotocol to be echoed back unchanged.
         let offered = request.header("sec-websocket-protocol").unwrap_or("");
         let chosen = offered
             .split(',')
@@ -64,24 +64,21 @@ impl EnhanceService {
         session(&mut wire, &mut pcm, enhance_idle_timeout())
     }
 }
-/// Pings ou pongs tolérés entre deux messages de données.
+/// Pings or pongs tolerated between two data messages.
 const MAX_CONTROL_RUN: usize = 32;
-/// Code de fermeture RFC 6455 pour une erreur PCM : 1007 donnée invalide, 1011 interne.
+/// RFC 6455 close code for a PCM error: 1007 invalid data, 1011 internal.
 fn close_code(error: &ServeError) -> u16 {
     match error {
         ServeError::Args(_) | ServeError::Http(_) | ServeError::InvalidParameter { .. } => 1007,
         _ => 1011,
     }
 }
-/// Lecteur dont l'échéance est fixée pour toute une trame, pas par `read()`.
+/// Reader whose deadline is set for a whole frame, not per `read()`.
 struct Until<'a, R>(&'a mut R, Instant);
 impl<R: Read> Read for Until<'_, R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         if Instant::now() >= self.1 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "trame WS trop lente",
-            ));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "WS frame too slow"));
         }
         self.0.read(b)
     }
@@ -106,14 +103,14 @@ pub(in crate::serve) fn handshake(request: &HttpRequest) -> ServeResult<String> 
     }
     let key = request
         .header("sec-websocket-key")
-        .ok_or_else(|| invalid("clé WS absente"))?;
+        .ok_or_else(|| invalid("WS key missing"))?;
     if STANDARD
         .decode(key)
-        .map_err(|_| invalid("clé WS base64 invalide"))?
+        .map_err(|_| invalid("invalid base64 WS key"))?
         .len()
         != 16
     {
-        return Err(invalid("clé WS de 16 octets requise"));
+        return Err(invalid("16-byte WS key required"));
     }
     let mut sha = sha1_smol::Sha1::new();
     sha.update(key.as_bytes());
@@ -167,7 +164,7 @@ fn session(socket: &mut (impl Read + Write), pcm: &mut Pcm<'_>, idle: Duration) 
                 controls += 1;
                 if controls > MAX_CONTROL_RUN {
                     write_frame(socket, 8, &1008_u16.to_be_bytes())?;
-                    return Err(invalid("trop de pings WS sans audio"));
+                    return Err(invalid("too many WS pings without audio"));
                 }
                 if opcode == 9 {
                     write_frame(socket, 10, &bytes)?;
@@ -185,12 +182,12 @@ fn session(socket: &mut (impl Read + Write), pcm: &mut Pcm<'_>, idle: Duration) 
             }
             _ => {
                 write_frame(socket, 8, &1002_u16.to_be_bytes())?;
-                return Err(invalid("opcode ou fragmentation WS invalide"));
+                return Err(invalid("invalid WS opcode or fragmentation"));
             }
         }
         if message.len() > MAX_FRAME {
             write_frame(socket, 8, &1009_u16.to_be_bytes())?;
-            return Err(invalid("message WS trop grand"));
+            return Err(invalid("WS message too large"));
         }
         if opcode <= 2 && fin {
             if message.is_empty() {
@@ -226,7 +223,7 @@ pub(in crate::serve) fn valid_close(bytes: &[u8]) -> bool {
 fn read_frame(reader: &mut impl Read) -> Result<(bool, u8, Vec<u8>), (u16, io::Error)> {
     read_frame_max(reader, MAX_FRAME)
 }
-/// Lit une trame cliente masquée d'au plus `max` octets : (fin, opcode, charge).
+/// Reads a masked client frame of at most `max` bytes: (fin, opcode, payload).
 pub(in crate::serve) fn read_frame_max(
     reader: &mut impl Read,
     max: usize,
@@ -263,7 +260,7 @@ pub(in crate::serve) fn read_frame_max(
         if len > max as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                "trame WS trop grande",
+                "WS frame too large",
             ));
         }
         let mut mask = [0; 4];
@@ -307,7 +304,7 @@ pub(in crate::serve) fn write_frame(
         writer.write_all(bytes)?;
         writer.flush()
     })()
-    .map_err(|e| ServeError::io("écriture WS", e))
+    .map_err(|e| ServeError::io("WS write", e))
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Etat d'inférence longue durée du serveur local.
+//! Long-lived inference state of the local server.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -44,33 +44,33 @@ use super::streaming::{
 use super::warmup;
 use crate::RuntimeKind;
 
-/// Réponse d'inférence prête à sérialiser en OpenAI.
+/// Inference response ready to serialize as OpenAI.
 #[derive(Debug)]
 pub(super) struct ServedCompletion {
-    /// Identifiant OpenAI du modèle.
+    /// OpenAI identifier of the model.
     pub(super) model: String,
-    /// Texte assistant généré.
+    /// Generated assistant text.
     pub(super) content: String,
     /// Raison de fin OpenAI.
     pub(super) finish_reason: &'static str,
-    /// Stop sequence textuelle qui a arrêté la génération.
+    /// Text stop sequence that ended the generation.
     pub(super) matched_stop: Option<String>,
     /// Usage token OpenAI.
     pub(super) usage: Usage,
     /// Nombre de tokens prompt.
     pub(super) prompt_tokens: usize,
-    /// Nombre de tokens repris d'un prompt déjà vu.
+    /// Number of tokens reused from an already seen prompt.
     pub(super) reused_prefix_tokens: usize,
-    /// Timings du moteur.
+    /// Engine timings.
     pub(super) timings: GenerationTimings,
-    /// Mur total de génération.
+    /// Total wall time of the generation.
     pub(super) total: Duration,
-    /// Log-probabilités des tokens générés, si la requête les demandait.
+    /// Log-probabilities of the generated tokens, if the request asked for them.
     pub(super) logprobs: Option<Vec<LogprobEntry>>,
 }
 
 impl ServedCompletion {
-    /// Renvoie les headers de diagnostic non standards.
+    /// Returns the non-standard diagnostic headers.
     pub(super) fn metric_headers(&self) -> Vec<(&'static str, String)> {
         vec![
             (
@@ -95,21 +95,21 @@ impl ServedCompletion {
     }
 }
 
-/// Etat mutable du serveur. Les decodeurs restent vivants entre requêtes.
+/// Mutable server state. Decoders stay alive between requests.
 ///
-/// L'état appartient au thread moteur, celui qui l'a construit : les arènes et
-/// pools scratch GPU sont `thread_local`, un décodeur appelé depuis un autre
-/// thread perdrait ses buffers résidents. Sous `--engines N`, chaque moteur a
-/// le sien ; les poids viennent de `shared`.
+/// The state belongs to the engine thread, the one that built it: GPU arenas and
+/// scratch pools are `thread_local`, so a decoder called from another thread
+/// would lose its resident buffers. Under `--engines N`, each engine has its
+/// own; the weights come from `shared`.
 pub(super) struct ServeState {
     engine_thread: ThreadId,
-    /// Poids et sessions communs aux moteurs de `--engines`.
+    /// Weights and sessions shared by the `--engines` engines.
     shared: EngineShared,
-    /// Arguments du lancement, pour construire les moteurs secondaires.
+    /// Launch arguments, used to build the secondary engines.
     args: Arc<ServeArgs>,
-    /// Dernier rechargement SIGHUP appliqué (moteurs secondaires).
+    /// Last SIGHUP reload applied (secondary engines).
     models_generation: u64,
-    /// Voie audio dédiée : ne purge pas à l'inactivité les caches LLM du process.
+    /// Dedicated audio lane: does not purge the process's LLM caches on idle.
     lane: bool,
     models: Vec<ModelSlot>,
     backend: RuntimeKind,
@@ -138,12 +138,12 @@ pub(super) struct EngineSeed {
 }
 
 impl EngineSeed {
-    /// Construit le `ServeState` du moteur sur le thread appelant, qui devient
-    /// son thread moteur.
+    /// Builds the engine's `ServeState` on the calling thread, which becomes
+    /// its engine thread.
     pub(super) fn build(self) -> ServeState {
         #[cfg(gpu_metal)]
         saragossa::set_scratch_engine(
-            u32::try_from(self.engine).expect("invariant: --engines borné à 16"),
+            u32::try_from(self.engine).expect("invariant: --engines bounded to 16"),
         );
         #[cfg(not(gpu_metal))]
         let _ = self.engine;
@@ -154,14 +154,14 @@ impl EngineSeed {
 }
 
 impl ServeState {
-    /// Construit l'état à partir des chemins CLI, sans charger les poids.
+    /// Builds the state from the CLI paths, without loading the weights.
     #[cfg(test)]
     pub(super) fn new(args: &ServeArgs) -> Self {
         Self::with_shared(args, EngineShared::default())
     }
 
-    /// Construit l'état d'un moteur sur le thread appelant, ses poids venant
-    /// du registre `shared` commun aux moteurs.
+    /// Builds the state of one engine on the calling thread, its weights coming
+    /// from the `shared` registry common to all engines.
     pub(super) fn with_shared(args: &ServeArgs, shared: EngineShared) -> Self {
         Self::for_engine(Arc::new(args.clone()), shared)
     }
@@ -202,12 +202,12 @@ impl ServeState {
         Arc::clone(&self.shared.responses)
     }
 
-    /// Moteurs demandés par `--engines`.
+    /// Engines requested by `--engines`.
     pub(super) fn engines(&self) -> usize {
         self.args.engines
     }
 
-    /// De quoi construire le moteur secondaire `engine` sur son propre thread.
+    /// What is needed to build the secondary engine `engine` on its own thread.
     pub(super) fn engine_seed(&self, engine: usize) -> EngineSeed {
         EngineSeed {
             args: Arc::clone(&self.args),
@@ -217,7 +217,7 @@ impl ServeState {
         }
     }
 
-    /// Graine d'une voie audio dédiée, sur le scratch Metal `engine`.
+    /// Seed of a dedicated audio lane, on the Metal scratch `engine`.
     pub(super) fn lane_seed(&self, engine: usize) -> EngineSeed {
         EngineSeed {
             lane: true,
@@ -225,9 +225,9 @@ impl ServeState {
         }
     }
 
-    /// Voies audio à ouvrir : (STT ou diarisation, TTS) configurés ; le
-    /// parsing refuse déjà une modalité absente de la compilation. `enabled`
-    /// à faux (`SARAGOSSA_SERVE_AUDIO_LANES=0`) n'en ouvre aucune.
+    /// Audio lanes to open: configured (STT or diarization, TTS); parsing
+    /// already rejects a modality absent from the build. `enabled` set to false
+    /// (`SARAGOSSA_SERVE_AUDIO_LANES=0`) opens none.
     pub(super) fn audio_lanes_with(&self, enabled: bool) -> (bool, bool) {
         let args = &*self.args;
         (
@@ -236,16 +236,16 @@ impl ServeState {
         )
     }
 
-    /// Compte le job courant d'une voie audio (`None` hors voie).
+    /// Counts the current job of an audio lane (`None` outside a lane).
     pub(super) fn lane_busy(&self) -> Option<super::shared::LaneBusy> {
         self.lane
             .then(|| super::shared::LaneBusy::enter(&self.shared.lanes_busy))
     }
 
-    /// Sert, entre deux jobs, les évictions demandées par une voie audio
-    /// refusée par la garde mémoire : le LLM le moins récent est déchargé.
+    /// Serves, between two jobs, the evictions requested by an audio lane
+    /// refused by the memory guard: the least recently used LLM is unloaded.
     pub(super) fn serve_evictions(&mut self) {
-        // Une voie n'a pas de LLM : acquitter à sa place tromperait la demande.
+        // A lane has no LLM: acknowledging in its place would mislead the request.
         if self.lane {
             return;
         }
@@ -259,12 +259,12 @@ impl ServeState {
         evictions.acknowledge(upto);
     }
 
-    /// Le thread courant (moteur principal) sert les évictions des voies.
+    /// The current thread (main engine) serves the lanes' evictions.
     pub(super) fn serve_evictions_here(&self) {
         self.shared.weights.evictions.serve_from_current_thread();
     }
 
-    /// Aucune voie audio n'a de job en cours.
+    /// No audio lane has a job in flight.
     pub(super) fn lanes_idle(&self) -> bool {
         self.shared
             .lanes_busy
@@ -272,12 +272,12 @@ impl ServeState {
             == 0
     }
 
-    /// Ordre des morceaux STT streamés, commun aux moteurs.
+    /// Order of the streamed STT chunks, shared across engines.
     pub(super) fn stt_order(&self) -> Arc<super::shared::SttOrder> {
         Arc::clone(&self.shared.stt_order)
     }
 
-    /// Pose (ou rend, avec `None`) le tour STT du job en cours.
+    /// Sets (or returns, with `None`) the STT turn of the job in flight.
     pub(super) fn set_stt_turn(&mut self, turn: Option<super::shared::SttTicket>) {
         #[cfg(feature = "stt")]
         {
@@ -295,12 +295,12 @@ impl ServeState {
         self.models_generation = generation;
     }
 
-    /// Renvoie le plafond serveur du budget de génération.
+    /// Returns the server cap on the generation budget.
     pub(super) fn max_tokens_cap(&self) -> usize {
         super::reload::max_tokens_cap(self.max_tokens_cap)
     }
 
-    /// Renvoie l'état audio mutable pour les endpoints STT/TTS.
+    /// Returns the mutable audio state for the STT/TTS endpoints.
     #[cfg(any(
         feature = "stt",
         feature = "tts",
@@ -312,21 +312,21 @@ impl ServeState {
         &mut self.audio
     }
 
-    /// Renvoie l'état embeddings mutable pour l'endpoint `/v1/embeddings`.
+    /// Returns the mutable embeddings state for the `/v1/embeddings` endpoint.
     #[cfg(feature = "embed")]
     pub(super) fn embeddings_mut(&mut self) -> &mut EmbeddingsState {
         self.assert_engine_thread();
         &mut self.embeddings
     }
 
-    /// Renvoie l'état des endpoints `/v1/decide` et `/v1/systemone`.
+    /// Returns the state of the `/v1/decide` and `/v1/systemone` endpoints.
     #[cfg(feature = "decision")]
     pub(super) fn decision_mut(&mut self) -> &mut DecisionState {
         self.assert_engine_thread();
         &mut self.decision
     }
 
-    /// Compte avec le template de génération sans ouvrir les poids ni le décodeur.
+    /// Counts with the generation template without opening the weights or the decoder.
     pub(super) fn count_tokens(&self, request: &ChatCompletionRequest) -> ServeResult<usize> {
         let slot = self
             .models
@@ -341,7 +341,7 @@ impl ServeState {
         Ok(encode_chat_prompt(&config, &tokenizer, request)?.len())
     }
 
-    /// Choisit le même parseur que Chat sans charger les poids.
+    /// Picks the same parser as Chat without loading the weights.
     pub(super) fn response_output_parser(
         &self,
         request: &ChatCompletionRequest,
@@ -358,7 +358,7 @@ impl ServeState {
         output_parser_for_config(&config, request)
     }
 
-    /// Charge tous les modèles configurés.
+    /// Loads all configured models.
     pub(super) fn preload(&mut self) -> ServeResult<()> {
         for index in 0..self.models.len() {
             self.ensure_loaded_index(index)?;
@@ -366,17 +366,17 @@ impl ServeState {
         Ok(())
     }
 
-    /// Identifiants exposés par `/v1/models`, figés au démarrage : les threads
-    /// de connexion servent cette route sans toucher à l'état moteur.
+    /// Identifiers exposed by `/v1/models`, frozen at startup: connection threads
+    /// serve this route without touching the engine state.
     pub(super) fn model_ids(&self) -> Vec<String> {
         self.models.iter().map(|model| model.id.clone()).collect()
     }
 
-    /// Remplace la liste des modèles (rechargement SIGHUP). Un modèle de même
-    /// alias et chemin garde son slot et ses poids ; un retrait ou une
-    /// modification décharge l'ancien, un ajout reste paresseux (chargé par
-    /// `ensure_loaded_index` à la 1re requête). Appelé entre deux requêtes sur
-    /// le thread moteur : rien n'utilise donc les modèles déchargés.
+    /// Replaces the model list (SIGHUP reload). A model with the same alias and
+    /// path keeps its slot and weights; a removal or a change unloads the old
+    /// one, an addition stays lazy (loaded by `ensure_loaded_index` on the first
+    /// request). Called between two requests on the engine thread: nothing uses
+    /// the unloaded models.
     pub(super) fn set_models(&mut self, wanted: &[ServeModelConfig]) {
         self.assert_engine_thread();
         let mut old = std::mem::take(&mut self.models);
@@ -394,19 +394,19 @@ impl ServeState {
             .collect();
         for slot in old {
             eprintln!(
-                "saragossa serve retiré model={} loaded={}",
+                "saragossa serve removed model={} loaded={}",
                 slot.id,
                 slot.loaded.is_some()
             );
         }
     }
 
-    /// NOTE: `catch_unwind` ne couvre pas une panique entre la création d'un
-    /// encodeur Metal et son `endEncoding`, ni un `Drop` qui panique pendant
-    /// l'unwind (abandon du processus) : l'invalidation reste au mieux.
+    /// NOTE: `catch_unwind` does not cover a panic between the creation of a
+    /// Metal encoder and its `endEncoding`, nor a `Drop` that panics during the
+    /// unwind (process abort): the invalidation stays best effort.
     ///
-    /// Abandonne tous les poids chargés après une panique du moteur ; les
-    /// slots se rechargent à la prochaine requête.
+    /// Drops all loaded weights after an engine panic; the slots reload on the
+    /// next request.
     pub(super) fn invalidate_models(&mut self) {
         for slot in &mut self.models {
             slot.loaded = None;
@@ -433,11 +433,11 @@ impl ServeState {
         debug_assert_eq!(
             thread::current().id(),
             self.engine_thread,
-            "invariant: ServeState n'est utilisé que sur le thread moteur"
+            "invariant: ServeState is only used on the engine thread"
         );
     }
 
-    /// Exécute une complétion chat OpenAI.
+    /// Runs an OpenAI chat completion.
     pub(super) fn complete(
         &mut self,
         request: ChatCompletionRequest,
@@ -461,13 +461,13 @@ impl ServeState {
         let completion = self.models[index]
             .loaded
             .as_mut()
-            .ok_or_else(|| ServeError::args(format!("modèle {model_id} absent après chargement")))?
+            .ok_or_else(|| ServeError::args(format!("model {model_id} missing after loading")))?
             .complete(request, max_tokens, session_key, &memory_guard)?;
         self.enforce_memory_budget(0, Some(index))?;
         Ok(completion)
     }
 
-    /// Exécute une complétion chat en envoyant les deltas via `on_event`.
+    /// Runs a chat completion, sending the deltas through `on_event`.
     pub(super) fn complete_streaming(
         &mut self,
         request: ChatCompletionRequest,
@@ -492,7 +492,7 @@ impl ServeState {
         let completion = self.models[index]
             .loaded
             .as_mut()
-            .ok_or_else(|| ServeError::args(format!("modèle {model_id} absent après chargement")))?
+            .ok_or_else(|| ServeError::args(format!("model {model_id} missing after loading")))?
             .complete_streaming(
                 request,
                 max_tokens,
@@ -504,9 +504,9 @@ impl ServeState {
         Ok(completion)
     }
 
-    /// Le modèle `model` peut-il servir un lot multi-flux dense ? Le charge au
-    /// besoin, comme la complétion qui suit ; une erreur de chargement rend
-    /// `false` et sera rapportée par le chemin solo.
+    /// Can the model `model` serve a dense multi-stream batch? Loads it if
+    /// needed, like the completion that follows; a load error returns `false`
+    /// and is reported by the solo path.
     pub(super) fn batch_ready(&mut self, model: &str) -> bool {
         let Some(index) = self.models.iter().position(|slot| slot.id == model) else {
             return false;
@@ -518,14 +518,14 @@ impl ServeState {
                 .is_some_and(|loaded| loaded.llm.decoder.lightbatch_multi_dense_ready())
     }
 
-    /// Exécute un lot de complétions chat streamées greedy d'un même modèle.
-    /// `sinks[i]` reçoit les événements de `requests[i]` puis est terminé ;
-    /// l'issue `Err` d'un client n'a pas encore été écrite, l'appelant envoie
-    /// l'erreur HTTP.
+    /// Runs a batch of greedy streamed chat completions on the same model.
+    /// `sinks[i]` receives the events of `requests[i]` and is then finished;
+    /// the `Err` outcome of a client has not been written yet, the caller sends
+    /// the HTTP error.
     ///
-    /// Les requêtes sont découpées en sous-lots consécutifs qui tiennent dans
-    /// la garde mémoire ; un sous-lot d'une requête prend le chemin solo
-    /// inchangé (MTP). Rend aussi le nombre de pas multi-flux dense encodés.
+    /// Requests are split into consecutive sub-batches that fit in the memory
+    /// guard; a one-request sub-batch takes the unchanged solo path (MTP). Also
+    /// returns the number of dense multi-stream steps encoded.
     pub(super) fn complete_streaming_batch(
         &mut self,
         requests: Vec<ChatCompletionRequest>,
@@ -561,7 +561,7 @@ impl ServeState {
                 self.models[index]
                     .loaded
                     .as_ref()
-                    .ok_or_else(|| ServeError::args(format!("modèle {model} absent")))?
+                    .ok_or_else(|| ServeError::args(format!("model {model} missing")))?
                     .prepare(request, max)
             });
             match outcome {
@@ -581,9 +581,9 @@ impl ServeState {
             let (chunk, tail) = rest.split_at(take);
             rest = tail;
             if let [(slot, _)] = chunk {
-                // NOTE: seul dans son sous-lot (mémoire) : chemin solo inchangé,
-                // sans session. Une requête-session n'arrive ici que si le solo
-                // la servirait en MTP, qui ignore la session (cf. `batch_chat`).
+                // NOTE: alone in its sub-batch (memory): unchanged solo path, without a
+                // session. A session request only gets here if solo would serve it with
+                // MTP, which ignores the session (see `batch_chat`).
                 let Some(request) = requests[*slot].take() else {
                     continue;
                 };
@@ -610,19 +610,20 @@ impl ServeState {
             }
         }
         if let Err(error) = self.enforce_memory_budget(0, Some(index)) {
-            eprintln!("saragossa serve batch garde mémoire après lot: {error}");
+            eprintln!("saragossa serve batch memory guard after batch: {error}");
         }
         let results = results
             .into_iter()
             .map(|result| {
-                result.unwrap_or_else(|| Err(ServeError::Batch("requête non traitée".to_string())))
+                result
+                    .unwrap_or_else(|| Err(ServeError::Batch("request not processed".to_string())))
             })
             .collect();
         (results, multi_steps)
     }
 
-    /// Le modèle `model` est-il chargé avec son decode MTP actif ? Ne charge
-    /// rien : un modèle absent répond `false`.
+    /// Is the model `model` loaded with its MTP decode active? Loads nothing:
+    /// an absent model answers `false`.
     pub(super) fn model_routes_mtp(&self, model: &str) -> bool {
         self.models
             .iter()
@@ -631,7 +632,7 @@ impl ServeState {
             .is_some_and(|loaded| loaded.llm.mtp_active)
     }
 
-    /// Choisit le parseur commun aux API selon la famille réellement chargée.
+    /// Picks the parser common to the APIs according to the family actually loaded.
     pub(super) fn output_parser(
         &mut self,
         request: &ChatCompletionRequest,
@@ -650,12 +651,12 @@ impl ServeState {
         let loaded = self.models[index]
             .loaded
             .as_ref()
-            .ok_or_else(|| ServeError::Http("modèle non chargé".into()))?;
+            .ok_or_else(|| ServeError::Http("model not loaded".into()))?;
         output_parser_for_config(&loaded.llm.assets.config, request)
     }
 
-    /// Vrai si `model` est un modèle Olala, servi par sa session résidente
-    /// hors du `CausalDecoder` (ni lot, ni cache de préfixe serveur).
+    /// True if `model` is an Olala model, served by its resident session outside
+    /// the `CausalDecoder` (no batch, no server prefix cache).
     pub(super) fn is_olala_model(&self, model: &str) -> bool {
         self.models
             .iter()
@@ -663,7 +664,7 @@ impl ServeState {
             .is_some_and(|slot| slot.is_olala)
     }
 
-    /// Indice du slot Olala `model`, chargé au besoin ; `None` hors Olala.
+    /// Index of the Olala slot `model`, loaded if needed; `None` outside Olala.
     fn olala_index(&mut self, model: &str) -> ServeResult<Option<usize>> {
         if !self.is_olala_model(model) {
             return Ok(None);
@@ -700,8 +701,8 @@ impl ServeState {
         Ok(Some(index))
     }
 
-    /// Complétion Olala : rendu `olala.rs`, session résidente, texte à
-    /// marqueurs de canal (découpé par le parseur Olala de la route).
+    /// Olala completion: `olala.rs` rendering, resident session, text with
+    /// channel markers (split by the route's Olala parser).
     #[cfg(gpu_metal)]
     fn complete_olala(
         &mut self,
@@ -716,7 +717,7 @@ impl ServeState {
             || request.n.is_some_and(|n| n > 1)
         {
             return Err(ServeError::Http(
-                "olala : logprobs, response_format, stop et n > 1 non pris en charge".into(),
+                "olala : logprobs, response_format, stop et n > 1 not supported".into(),
             ));
         }
         let messages = request.template_messages();
@@ -739,7 +740,7 @@ impl ServeState {
         let chat = self.models[index]
             .olala
             .as_mut()
-            .ok_or_else(|| ServeError::args(format!("modèle {model} absent après chargement")))?;
+            .ok_or_else(|| ServeError::args(format!("model {model} missing after loading")))?;
         chat.check_options(&options)
             .map_err(|error| ServeError::Http(error.to_string()))?;
         let prompt = chat.encode_chat(&messages, &tools, effort)?;
@@ -809,7 +810,7 @@ impl ServeState {
     }
 
     fn ensure_loaded_index(&mut self, index: usize) -> ServeResult<()> {
-        // NOTE: tout appel décodeur LLM passe par ici, chargé ou non.
+        // NOTE: every LLM decoder call goes through here, loaded or not.
         self.assert_engine_thread();
         if self.models[index].loaded.is_some() {
             return Ok(());
@@ -818,9 +819,9 @@ impl ServeState {
         let started = Instant::now();
         let weights = self.shared.weights.clone();
         let path = self.models[index].path.clone();
-        // Des poids déjà tenus par un autre moteur sont rattachés sans
-        // admission ; sinon admission et chargement se font sous le verrou du
-        // registre, à l'abri d'un chargement concurrent.
+        // Weights already held by another engine are attached without admission;
+        // otherwise admission and loading happen under the registry lock, safe from
+        // a concurrent load.
         let alias = self.models[index].id.clone();
         let llm = weights.get_or_load_alias("llm", &path, &alias, || {
             let additional = self.models[index].estimated_model_bytes();
@@ -837,11 +838,11 @@ impl ServeState {
         Ok(())
     }
 
-    /// Décharge tous les modèles (poids, arènes, KV, caches de préfixe en RAM)
-    /// après `secs` secondes d'inactivité ; le prochain job les recharge. LLM,
-    /// STT, TTS, diarisation et embeddings sont déchargés ; les sessions STT
-    /// survivent (sans poids) et le cache de préfixe SSD reste sur disque. Les
-    /// modèles `--preload` ne sont pas exemptés.
+    /// Unloads all models (weights, arenas, KV, in-RAM prefix caches) after
+    /// `secs` seconds of inactivity; the next job reloads them. LLM, STT, TTS,
+    /// diarization and embeddings are unloaded; STT sessions survive (without
+    /// weights) and the SSD prefix cache stays on disk. `--preload` models are
+    /// not exempt.
     pub(super) fn unload_idle(&mut self, secs: u64) {
         self.assert_engine_thread();
         let started = Instant::now();
@@ -871,16 +872,16 @@ impl ServeState {
         {
             any |= self.decision.unload();
         }
-        // Les purgeables du process servent aussi les autres moteurs : seul le
-        // moteur unique les vide à l'inactivité (la pression mémoire purge
-        // toujours).
+        // The process's purgeable caches also serve the other engines: only the
+        // single engine empties them on idle (memory pressure purges
+        // always).
         if !any || self.engines() > 1 || self.lane {
             return;
         }
-        // Les purgeables (caches de préfixe des décodeurs, talker TTS compris)
-        // servent aussi les voies audio : la purge d'inactivité s'arrête dès
-        // qu'une voie travaille. ponytail: un job de voie qui démarre pendant
-        // un `purge_one` voit au plus une entrée purgée (sous verrou du cache).
+        // The purgeables (decoder prefix caches, including the TTS talker) also
+        // serve the audio lanes: the idle purge stops as soon as a lane is working.
+        // ponytail: a lane job starting during a `purge_one` sees at most one
+        // purged entry (under the cache lock).
         while self.lanes_idle()
             && process_purge_registry()
                 .lock()
@@ -984,9 +985,9 @@ impl ServeState {
                 })
                 .unwrap_or(PurgeOutcome::Empty)
         });
-        // Cache de préfixe du décodeur (chemin MTP) et autres purgeables du
-        // process : sans eux, une requête MTP échouait alors qu'ils étaient
-        // libérables.
+        // Decoder prefix cache (MTP path) and the process's other purgeables:
+        // without them, an MTP request failed while they were
+        // freeable.
         registry.register(15, "process-purgeables", |_, pressure| {
             process_purge_registry()
                 .lock()
@@ -1018,10 +1019,10 @@ struct ModelSlot {
     path: PathBuf,
     backend: RuntimeKind,
     loaded: Option<LoadedModel>,
-    /// Session Olala résidente (famille servie hors `CausalDecoder`).
+    /// Resident Olala session (family served outside `CausalDecoder`).
     #[cfg(gpu_metal)]
     olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
-    /// Famille Olala, lue une fois dans `config.json` à la création du slot.
+    /// Olala family, read once from `config.json` when the slot is created.
     is_olala: bool,
     last_used: u64,
     estimated_model_bytes: u64,
@@ -1042,7 +1043,7 @@ impl ModelSlot {
         }
     }
 
-    /// Poids présents en mémoire : `CausalDecoder` ou session Olala.
+    /// Weights present in memory: `CausalDecoder` or Olala session.
     fn is_occupied(&self) -> bool {
         #[cfg(gpu_metal)]
         if self.olala.is_some() {
@@ -1051,8 +1052,8 @@ impl ModelSlot {
         self.loaded.is_some()
     }
 
-    /// Occupation estimée ; Olala garde ses poids hors experts en f32 sur GPU,
-    /// au-delà de la taille du fichier.
+    /// Estimated footprint; Olala keeps its non-expert weights in f32 on the GPU,
+    /// beyond the file size.
     fn estimated_model_bytes(&mut self) -> u64 {
         if self.estimated_model_bytes == 0 {
             self.estimated_model_bytes = if self.is_olala {
@@ -1065,7 +1066,7 @@ impl ModelSlot {
         self.estimated_model_bytes
     }
 
-    /// Rattache au slot des poids chargés ou partagés ; caches neufs.
+    /// Attaches loaded or shared weights to the slot; fresh caches.
     fn attach(&mut self, llm: Arc<SharedLlm>) {
         self.loaded = Some(LoadedModel {
             id: self.id.clone(),
@@ -1077,7 +1078,7 @@ impl ModelSlot {
     }
 }
 
-/// Charge et chauffe les poids d'un modèle LLM ; une fois par process.
+/// Loads and warms the weights of an LLM model; once per process.
 fn load_shared_llm(
     id: &str,
     path: &Path,
@@ -1095,7 +1096,10 @@ fn load_shared_llm(
     let mtp_active = mtp::active_for(&assets, backend);
     if mtp_active {
         let path = assets.mtp.path.as_ref().ok_or_else(|| {
-            ServeError::args(format!("modèle {} qualifié MTP sans chemin de sidecar", id))
+            ServeError::args(format!(
+                "model {} qualified for MTP without a sidecar path",
+                id
+            ))
         })?;
         decoder = decoder.with_mtp_weights(&assets.mtp)?;
         eprintln!(
@@ -1105,7 +1109,7 @@ fn load_shared_llm(
             mtp::max_draft_tokens()
         );
     }
-    // Le drafter n'est joignable que par le chemin MTP : inutile sans lui.
+    // The drafter is only reachable through the MTP path: useless without it.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if mtp_active {
         decoder = decoder.with_dflash_draft_auto(&assets)?;
@@ -1130,8 +1134,8 @@ fn load_shared_llm(
     })
 }
 
-/// Poids et métadonnées d'un modèle LLM, partagés entre moteurs par
-/// le registre `SharedWeights` : la génération ne prend que `&self`.
+/// Weights and metadata of an LLM model, shared between engines through the
+/// `SharedWeights` registry: generation only takes `&self`.
 struct SharedLlm {
     assets: ModelAssets,
     decoder: CausalDecoder,
@@ -1139,13 +1143,13 @@ struct SharedLlm {
     mtp_active: bool,
 }
 
-/// Modèle chargé d'un moteur : poids partagés, caches propres au moteur.
+/// Model loaded by an engine: shared weights, engine-owned caches.
 struct LoadedModel {
     id: String,
     llm: Arc<SharedLlm>,
-    /// Catalogue des bytes par token, bâti paresseusement à la 1ʳᵉ requête
-    /// `json_object`/`json_lines` : un déploiement texte pur ne paie jamais le
-    /// décodage du vocab entier ni son étape faillible au chargement.
+    /// Catalog of bytes per token, built lazily on the first `json_object` or
+    /// `json_lines` request: a text-only deployment never pays for decoding the
+    /// whole vocab nor its fallible load step.
     json_token_catalog: OnceLock<Arc<JsonTokenCatalog>>,
     schema_token_catalog: OnceLock<Arc<SchemaTokenCatalog>>,
     prefix_cache: BlockAwarePrefixCache,
@@ -1155,7 +1159,7 @@ struct PromptEncoding {
     tokens: Vec<usize>,
 }
 
-/// Requête chat validée et encodée, prête pour le solo ou un lot.
+/// Validated and encoded chat request, ready for solo or a batch.
 struct PreparedRequest {
     tokens: Vec<usize>,
     options: GenerationOptions,
@@ -1164,18 +1168,18 @@ struct PreparedRequest {
     max_tokens: usize,
 }
 
-/// Etat de streaming d'un flux du lot, possédé par ce flux.
+/// Streaming state of one batch stream, owned by that stream.
 struct BatchFlux<'a> {
     detokenizer: StreamingTextDetokenizer<'a>,
     tokens: Vec<usize>,
     first_token: Option<Instant>,
     started: bool,
-    /// Issue du client, posée dès que son flux s'arrête.
+    /// Client outcome, set as soon as its stream stops.
     outcome: Option<ServeResult<()>>,
 }
 
-/// Nombre de requêtes en tête de `rest` dont la somme des octets estimés tient
-/// sous la garde mémoire ; au moins une (le solo garde sa propre garde).
+/// Number of requests at the head of `rest` whose estimated byte sum fits
+/// under the memory guard; at least one (solo keeps its own guard).
 fn fitting_streams<T>(
     memory_guard: &MemoryGuard,
     rest: &[(usize, T)],
@@ -1193,16 +1197,16 @@ fn fitting_streams<T>(
     take.max(1)
 }
 
-/// Etiquettes du journal de complétion.
+/// Labels of the completion log.
 struct CompletionPath {
     prefix_cache: &'static str,
     decode_path: &'static str,
     streaming: bool,
-    /// Compteurs spéculatifs (MTP ou DFlash) ; `None` en AR.
+    /// Speculative counters (MTP or DFlash); `None` in AR.
     speculative: Option<saragossa::SpeculativeStats>,
 }
 
-/// `dflash` quand le drafter DFlash a servi la requête, sinon `mtp` ou `ar`.
+/// `dflash` when the DFlash drafter served the request, otherwise `mtp` or `ar`.
 fn speculative_decode_path(stats: Option<&saragossa::SpeculativeStats>) -> &'static str {
     match stats {
         Some(stats) if stats.dflash_tours.is_some() => "dflash",
@@ -1211,8 +1215,8 @@ fn speculative_decode_path(stats: Option<&saragossa::SpeculativeStats>) -> &'sta
     }
 }
 
-/// Suffixe ` spec_proposed=… spec_accepted=…` du journal, plus ` spec_tours=…`
-/// (un draft + une vérification) en DFlash ; vide en AR.
+/// Suffix ` spec_proposed=… spec_accepted=…` of the log, plus ` spec_tours=…`
+/// (one draft + one verification) in DFlash; empty in AR.
 fn speculative_log(stats: Option<&saragossa::SpeculativeStats>) -> String {
     stats.map_or_else(String::new, |stats| {
         let tours = stats
@@ -1226,24 +1230,24 @@ fn speculative_log(stats: Option<&saragossa::SpeculativeStats>) -> String {
 }
 
 impl LoadedModel {
-    /// Poids modifiables d'un modèle de test, seul détenteur de son `Arc`.
+    /// Mutable weights of a test model, sole holder of its `Arc`.
     #[cfg(test)]
     fn llm_mut(&mut self) -> &mut SharedLlm {
-        Arc::get_mut(&mut self.llm).expect("invariant: modèle de test non partagé")
+        Arc::get_mut(&mut self.llm).expect("invariant: test model not shared")
     }
 
     #[cfg(test)]
     fn into_llm(self) -> SharedLlm {
         Arc::try_unwrap(self.llm)
             .ok()
-            .expect("invariant: modèle de test non partagé")
+            .expect("invariant: test model not shared")
     }
 
-    /// Le solo sert-il `request` en MTP ? Même règle en non-stream et stream.
+    /// Does solo serve `request` with MTP? Same rule in non-stream and stream.
     fn routes_mtp(&self, request: &ChatCompletionRequest, prepared: &PreparedRequest) -> bool {
         let sampled = mtp::sampled_for(&self.llm.assets.config);
-        // NOTE: logprobs forcent l'AR : les valeurs viennent de la ligne de
-        // logits de la cible à chaque pas, sans passer par la vérification.
+        // NOTE: logprobs force AR: the values come from the target's logits row at
+        // each step, without going through verification.
         request.logprobs_top().is_none()
             && self.llm.mtp_active
             && mtp::routes_request(request, prepared.response_format, sampled)
@@ -1270,10 +1274,10 @@ impl LoadedModel {
         let use_mtp = self.routes_mtp(&request, &prepared);
         let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
-            // NOTE: v1 MTP assume son propre prefill via le prefix-cache du
-            // décodeur (longest-prefix + extension). Il by-passe donc les
-            // snapshots par blocs de serve pour ces seules requêtes greedy
-            // non guidées ; le chemin AR reste strictement inchangé.
+            // NOTE: v1 MTP does its own prefill through the decoder's prefix cache
+            // (longest-prefix + extension). It therefore bypasses serve's block
+            // snapshots for these unguided greedy requests only; the AR path stays
+            // strictly unchanged.
             let mut text_stop = TextStop::new(&self.llm.assets, stop_texts, max_tokens);
             let output = self.llm.decoder.generate_greedy_mtp_routed(
                 prompt_tokens_ids,
@@ -1300,8 +1304,8 @@ impl LoadedModel {
                     session_key,
                     memory_guard,
                 )?;
-            // TODO: Câbler une annulation non-stream quand serve aura un signal partagé fiable.
-            // Sans stop texte, la variante sans callback garde le decode pipeliné.
+            // TODO: Wire a non-stream cancellation once serve has a reliable shared signal.
+            // Without a text stop, the callback-free variant keeps the decode pipelined.
             let output = if let Some(top) = request.logprobs_top() {
                 let mut text_stop = TextStop::new(&self.llm.assets, stop_texts, max_tokens);
                 let (output, entries) = self.llm.decoder.generate_with_logprobs_from_prompt_state(
@@ -1406,10 +1410,10 @@ impl LoadedModel {
         let mut speculative = None;
         let mut logprobs = None;
         let output = if use_mtp {
-            // NOTE: comme le non-stream, MTP préremplit via le cache longest-prefix
-            // du décodeur et by-passe les snapshots serve v1. Le callback observe
-            // uniquement les tokens committés, puis le detokenizer existant garde
-            // l'exacte même politique de stops et de texte visible.
+            // NOTE: like non-stream, MTP prefills through the decoder's longest-prefix
+            // cache and bypasses the serve v1 snapshots. The callback only observes
+            // committed tokens, then the existing detokenizer keeps the exact same
+            // stop and visible-text policy.
             let output = self.llm.decoder.generate_greedy_mtp_routed(
                 prompt_tokens_ids,
                 max_tokens,
@@ -1424,11 +1428,11 @@ impl LoadedModel {
                         let start = StreamingCompletionStart {
                             model: self.id.clone(),
                             prompt_tokens,
-                            // NOTE: le hit MTP n'est connu qu'en fin de génération ;
-                            // l'en-tête reste à 0, le journal de fin le porte.
+                            // NOTE: the MTP hit is only known at the end of generation; the header
+                            // stays at 0, the end-of-run log carries it.
                             reused_prefix_tokens: 0,
-                            // Le callback MTP commence après son prefill interne.
-                            // Cette mesure inclut au plus le premier pas verify.
+                            // The MTP callback starts after its internal prefill.
+                            // This measurement includes at most the first verify step.
                             prefill: started.elapsed(),
                         };
                         if let Err(error) = on_event(CompletionStreamEvent::Start(&start)) {
@@ -1437,8 +1441,8 @@ impl LoadedModel {
                         }
                         stream_started = true;
                     }
-                    // Stop texte vu sans séquence d'ids terminée (découpe
-                    // différente) : le decode s'arrête là aussi.
+                    // Text stop seen without a finished id sequence (different split): the
+                    // decode stops there too.
                     match detokenizer.push_token(token, on_event) {
                         Ok(()) => !detokenizer.stopped(),
                         Err(error) => {
@@ -1453,7 +1457,7 @@ impl LoadedModel {
             mtp::into_generation_output(output, started.elapsed())
         } else if let Some(top) = request.logprobs_top() {
             let state = prompt_state
-                .ok_or_else(|| ServeError::args("état de prompt AR absent avant decode"))?;
+                .ok_or_else(|| ServeError::args("AR prompt state missing before decode"))?;
             let mut entries = Vec::new();
             let (output, _) = self.llm.decoder.generate_with_logprobs_from_prompt_state(
                 state,
@@ -1486,7 +1490,7 @@ impl LoadedModel {
                 .decoder
                 .generate_greedy_timed_from_prompt_state_with_options_and_callback(
                     prompt_state
-                        .ok_or_else(|| ServeError::args("état de prompt AR absent avant decode"))?,
+                        .ok_or_else(|| ServeError::args("AR prompt state missing before decode"))?,
                     prefill,
                     max_tokens,
                     options,
@@ -1544,7 +1548,7 @@ impl LoadedModel {
         Ok(completion)
     }
 
-    /// Valide et encode une requête chat : stops, prompt, options.
+    /// Validates and encodes a chat request: stops, prompt, options.
     fn prepare(
         &self,
         request: &ChatCompletionRequest,
@@ -1563,7 +1567,7 @@ impl LoadedModel {
         })
     }
 
-    /// Texte final, raison de fin et journal d'une génération terminée.
+    /// Final text, finish reason and log of a finished generation.
     fn finish_completion(
         &self,
         prepared: &PreparedRequest,
@@ -1579,9 +1583,9 @@ impl LoadedModel {
             &generated,
         )?);
         let matched_stop = matched_text_stop(&decoded, &prepared.stop_texts);
-        // La fermeture racine termine json_object même lorsqu'elle consomme
-        // le dernier token du budget : aucun pas supplémentaire pour EOS
-        // n'est alors disponible. Une frontière NDJSON reste prolongeable.
+        // The root closure ends json_object even when it consumes the last token of
+        // the budget: no extra step for EOS is then available. An NDJSON boundary
+        // stays extendable.
         let completed_json_object = matches!(
             prepared.response_format,
             ResponseFormatMode::JsonObject | ResponseFormatMode::JsonSchema
@@ -1630,12 +1634,12 @@ impl LoadedModel {
         })
     }
 
-    /// Décode `streams` ensemble par le light-batch (pas multi-flux dense si
-    /// éligible) et termine chaque client ; rend aussi le nombre de pas multi.
+    /// Decodes `streams` together through the light-batch (dense multi-stream
+    /// step if eligible) and finishes each client; also returns the multi-step count.
     ///
-    /// NOTE: le prefill passe par le cache longest-prefix du décodeur, comme
-    /// MTP, pas par les snapshots par blocs de serve (les requêtes avec
-    /// session restent en solo, sauf celles que le solo servirait en MTP).
+    /// NOTE: prefill goes through the decoder's longest-prefix cache, like MTP,
+    /// not through serve's block snapshots (session requests stay solo, except
+    /// those solo would serve with MTP).
     fn complete_lightbatch(
         &self,
         streams: &[&PreparedRequest],
@@ -1644,8 +1648,8 @@ impl LoadedModel {
         let prompts: Vec<Vec<usize>> = streams.iter().map(|stream| stream.tokens.clone()).collect();
         let budgets: Vec<usize> = streams.iter().map(|stream| stream.max_tokens).collect();
         let stop_ids = streams[0].options.stop_token_ids.clone();
-        // Tokens d'arrêt et stops texte sont vus par flux dans `drive_batch` :
-        // le light-batch rend chaque token, qui finalise son flux sur-le-champ.
+        // Stop tokens and text stops are seen per stream in `drive_batch`: the
+        // light-batch returns each token, which finalizes its stream immediately.
         let options = GenerationOptions {
             stop_token_ids: Vec::new(),
             stop_sequences: Vec::new(),
@@ -1661,10 +1665,10 @@ impl LoadedModel {
         })
     }
 
-    /// Distribue les tokens de `generate` aux flux : SSE, stops, puis issue de
-    /// chaque client dès que SON flux s'arrête (token d'arrêt, stop texte,
-    /// budget, client parti). Une erreur de `generate` ne touche que les flux
-    /// encore actifs.
+    /// Distributes the tokens of `generate` to the streams: SSE, stops, then the
+    /// outcome of each client as soon as ITS stream stops (stop token, text stop,
+    /// budget, client gone). An error from `generate` only touches the streams
+    /// that are still active.
     fn drive_batch(
         &self,
         streams: &[&PreparedRequest],
@@ -1746,8 +1750,8 @@ impl LoadedModel {
                     return outcome;
                 }
                 match &generated {
-                    // Le light-batch s'est arrêté sans token final pour ce
-                    // flux : on le termine avec ce qu'il a produit.
+                    // The light-batch stopped without a final token for this stream: we
+                    // finish it with what it produced.
                     Ok(_) => self.finish_flux(flux, sink, stream, started),
                     Err(error) => {
                         let message = error.to_string();
@@ -1766,7 +1770,7 @@ impl LoadedModel {
         (outcomes, multi_steps)
     }
 
-    /// Envoie le début de réponse d'un flux s'il n'est pas encore parti.
+    /// Sends the start of a stream's response if it has not gone out yet.
     fn start_flux(
         &self,
         flux: &mut BatchFlux<'_>,
@@ -1781,7 +1785,7 @@ impl LoadedModel {
             model: self.id.clone(),
             prompt_tokens: stream.tokens.len(),
             reused_prefix_tokens: 0,
-            // Les prefills de tout le lot précèdent le premier token.
+            // The prefills of the whole batch precede the first token.
             prefill,
         };
         sink.event(CompletionStreamEvent::Start(&start))?;
@@ -1789,8 +1793,8 @@ impl LoadedModel {
         Ok(())
     }
 
-    /// Termine un client : texte final, `finish_reason`, usage, journal et
-    /// fin de réponse SSE.
+    /// Finishes a client: final text, `finish_reason`, usage, log and end of
+    /// SSE response.
     fn finish_flux(
         &self,
         flux: &mut BatchFlux<'_>,
@@ -1838,13 +1842,13 @@ impl LoadedModel {
         sink.finish(Ok(completion))
     }
 
-    /// Majorant des octets propres à un flux du lot : K/V des couches
-    /// full-attention en f32 (le decode passe en bf16 au-delà d'un seuil de
-    /// contexte, la borne surestime alors), état récurrent des couches
-    /// linear-attention et une marge fixe pour le scratch par flux.
+    /// Upper bound of the bytes specific to one batch stream: K/V of the
+    /// full-attention layers in f32 (decode switches to bf16 above a context
+    /// threshold, so the bound then overestimates), recurrent state of the
+    /// linear-attention layers and a fixed margin for the per-stream scratch.
     ///
-    /// ponytail: estimation analytique, pas une mesure de l'arène ; la
-    /// remplacer par la taille réelle de l'arène si la garde se montre fausse.
+    /// ponytail: analytic estimate, not a measurement of the arena; replace it
+    /// with the real arena size if the guard turns out wrong.
     fn stream_bytes_upper(&self, prompt_tokens: usize, max_tokens: usize) -> u64 {
         const F32: u64 = 4;
         const SCRATCH_MARGIN: u64 = 64 << 20;
@@ -1883,9 +1887,9 @@ impl LoadedModel {
         })
     }
 
-    /// [`Self::prefill_prompt_state`] avec une réserve K/V pour la queue du
-    /// prompt (moins d'un bloc) et `max_tokens` : l'arène de decode adopte
-    /// alors le K/V du prefill au lieu de le recopier.
+    /// [`Self::prefill_prompt_state`] with a K/V reserve for the prompt tail
+    /// (less than one block) and `max_tokens`: the decode arena then adopts the
+    /// prefill's K/V instead of copying it.
     fn prefill_prompt_state_reserving(
         &mut self,
         tokens: &[usize],
@@ -1906,29 +1910,29 @@ impl LoadedModel {
         memory_guard: &MemoryGuard,
     ) -> ServeResult<(CausalDecoderPromptState, usize, Duration)> {
         let started = Instant::now();
-        // Plafond flint vérifié avant toute recherche ou construction de
-        // blocs : sinon les blocs complets seraient préremplis pour rien.
+        // Flint cap checked before any lookup or construction of blocks: otherwise
+        // the full blocks would be prefilled for nothing.
         self.llm
             .decoder
             .ensure_prompt_within_prefill_cap(tokens.len())?;
-        // NOTE: l'extension en lignes coûte ~2,3× un prefill à froid par token
-        // (29k étendus en 127 s contre 32k à froid en 63 s, 27B) : sans prefill
-        // résident, un hit qui couvre moins de la moitié des blocs est ignoré.
+        // NOTE: line-wise extension costs ~2.3x a cold prefill per token (29k
+        // extended in 127 s against 32k cold in 63 s, 27B): without a resident
+        // prefill, a hit covering less than half the blocks is ignored.
         let cheap_extend = self
             .llm
             .decoder
             .prefix_extend_as_cheap_as_cold(tokens.len());
-        // NOTE: serve utilise les APIs uncached/extend ; le cache interne du
-        // décodeur reste hors chemin pour éviter un partage inter-session.
+        // NOTE: serve uses the uncached/extend APIs; the decoder's internal cache
+        // stays off the path to avoid sharing across sessions.
         if !prefix_blocks_usable(self.llm.assets.config.is_flint(), cheap_extend) {
             let state = self.llm.decoder.prefill_prompt_state_uncached(tokens)?;
             return Ok((state, 0, started.elapsed()));
         }
 
         let block_tokens = self.prefix_cache.block_tokens();
-        // Queue effective du décodeur (alignement et seuil du prolongement
-        // résident) : elle passe par le prefill résident, comme les mêmes
-        // positions d'un prefill à froid, et non par l'extension en lignes.
+        // Effective tail of the decoder (alignment and threshold of the resident
+        // extension): it goes through the resident prefill, like the same positions
+        // of a cold prefill, and not through line-wise extension.
         let tail = self
             .llm
             .decoder
@@ -1959,12 +1963,12 @@ impl LoadedModel {
             CausalDecoderPromptState::position,
         );
 
-        // NOTE: une seule frontière mémorisée par prompt, la dernière complète.
-        // Un snapshot par bloc partageait l'Arc du KV avec l'état vivant : chaque
-        // extension recopiait tout le préfixe, soit O(n²) retenu (~65 Gio en 16k).
-        // ponytail: un préfixe commun plus court que le prompt servi (prompt
-        // système partagé) n'est réutilisé que s'il a été servi seul ; ajouter
-        // une frontière déclarée (fin du message système) si ce cas compte.
+        // NOTE: a single boundary is remembered per prompt, the last complete one.
+        // A snapshot per block shared the KV Arc with the live state: each extension
+        // copied the whole prefix, i.e. O(n^2) retained (~65 GiB at 16k).
+        // ponytail: a common prefix shorter than the served prompt (shared system
+        // prompt) is only reused if it was served alone; add a declared boundary
+        // (end of the system message) if that case matters.
         let mut state = if let Some(state) = persistent {
             self.extend_persistent_prefix(root, &tokens[..full_block_tokens], state, memory_guard)?
         } else if let Some(hit) = hit {
@@ -1980,10 +1984,10 @@ impl LoadedModel {
             self.llm
                 .decoder
                 .extend_prompt_state(&mut state, &tokens[hit.tokens..full_block_tokens])?;
-            // Prolongement qui a recopié tout le K/V dans un buffer neuf : les
-            // blocs de la session qui tiennent l'ancien buffer retiendraient une
-            // seconde copie complète de la conversation à chaque tour. Retirés
-            // avant la garde mémoire, pour ne pas évincer d'autres sessions.
+            // Extension that copied the whole K/V into a fresh buffer: the session's
+            // blocks holding the old buffer would retain a second full copy of the
+            // conversation on every turn. Removed before the memory guard, so that
+            // other sessions are not evicted.
             let live_kv = kv_allocations(&state);
             if !hit_kv.is_empty() && hit_kv.is_disjoint(&live_kv) {
                 self.prefix_cache.remove_superseded(root, &hit_kv, &live_kv);
@@ -2014,8 +2018,8 @@ impl LoadedModel {
         Ok((state, reused_prefix_tokens, started.elapsed()))
     }
 
-    /// La relecture possède déjà sa récurrence Metal indépendante. La garder
-    /// vivante évite snapshot + restauration ; seule l'entrée RAM est copiée.
+    /// The re-read already owns its independent Metal recurrence. Keeping it
+    /// alive avoids snapshot + restore; only the RAM entry is copied.
     fn extend_persistent_prefix(
         &mut self,
         root: BlockHash,
@@ -2030,7 +2034,7 @@ impl LoadedModel {
                 .fold(root, |hash, block| hash.chain(block, &[]));
             self.remember_prefix_block(root, hash, boundary, &state, memory_guard)?;
         }
-        // Une frontière prolongée sera mémorisée une seule fois par l'appelant.
+        // An extended boundary will be remembered once by the caller.
         self.llm
             .decoder
             .extend_prompt_state(&mut state, &tokens[boundary..])?;
@@ -2046,8 +2050,8 @@ impl LoadedModel {
         memory_guard: &MemoryGuard,
     ) -> ServeResult<()> {
         let metal = self.llm.decoder.snapshot_prompt_state_metal(state)?;
-        // Le snapshot partage les segments KV de l'état vivant, déjà en mémoire :
-        // un second passage sur le même `seen` ne compte que le reste.
+        // The snapshot shares the KV segments of the live state, already in memory:
+        // a second pass over the same `seen` only counts the rest.
         let mut seen = std::collections::HashSet::new();
         state.estimated_cpu_bytes_unseen(&mut seen);
         let additional = usize_to_u64_saturating(
@@ -2084,8 +2088,8 @@ impl LoadedModel {
         let catalog = Arc::new(JsonTokenCatalog::from_tokenizer(
             &self.llm.assets.tokenizer,
         )?);
-        // En cas de course, `set` échoue et on réutilise la valeur déjà
-        // installée (le catalogue est immutable, les deux builds sont égaux).
+        // On a race, `set` fails and we reuse the value already installed (the
+        // catalog is immutable, both builds are equal).
         let _ = self.json_token_catalog.set(Arc::clone(&catalog));
         Ok(self.json_token_catalog.get().map_or(catalog, Arc::clone))
     }
@@ -2186,7 +2190,7 @@ impl LoadedModel {
     }
 }
 
-/// Prétraitement partagé : aucune ressource du décodeur ni poids requis.
+/// Shared preprocessing: no decoder resource or weights required.
 pub(super) fn encode_chat_prompt(
     config: &saragossa::ModelConfig,
     tokenizer: &saragossa::RustTokenizer,
@@ -2223,9 +2227,9 @@ fn load_decoder_with_runtime(
         RuntimeKind::Cpu => Ok(saragossa::load_causal_decoder(assets)?),
         RuntimeKind::Metal => load_decoder_metal(assets),
     }
-    // NOTE: les poids sont admis par `enforce_memory_budget` avant l'appel ;
-    // la garde partagée attachée budgète ensuite le K/V du prompt et l'arène,
-    // en voyant les réservations des autres moteurs et des voies audio.
+    // NOTE: the weights are admitted by `enforce_memory_budget` before the call;
+    // the attached shared guard then budgets the prompt K/V and the arena, seeing
+    // the reservations of the other engines and of the audio lanes.
     .map(|decoder| decoder.with_memory_guard(memory_guard.clone()))
 }
 
@@ -2241,7 +2245,7 @@ fn load_decoder_metal(assets: &ModelAssets) -> ServeResult<CausalDecoder> {
 #[cfg(not(gpu_metal))]
 fn load_decoder_metal(_assets: &ModelAssets) -> ServeResult<CausalDecoder> {
     Err(ServeError::args(
-        "backend metal indisponible dans ce build — recompile avec --features metal",
+        "metal backend unavailable in this build; rebuild with --features metal",
     ))
 }
 
@@ -2264,7 +2268,7 @@ fn stop_texts_for_response_format(
             ResponseFormatMode::Text => "text",
         };
         return Err(ServeError::Http(format!(
-            "stop n'est pas supporté avec response_format {format}"
+            "stop is not supported with response_format {format}"
         )));
     }
     Ok(stop_texts)
@@ -2278,16 +2282,16 @@ fn ensure_guided_finished(constraint: Option<&dyn TokenConstraint>) -> ServeResu
         return Ok(());
     }
     Err(ServeError::incomplete_json(
-        "structured output JSON incomplet avant la fin du budget max_tokens",
+        "structured JSON output incomplete before the end of the max_tokens budget",
     ))
 }
 
-/// Le cache de préfixe par blocs de serve est-il utilisable pour ce modèle ?
+/// Is serve's block prefix cache usable for this model?
 ///
-/// NOTE: flint n'étend un reliquat de bloc ou le suffixe d'un hit que par le
-/// prefill résident prolongé (`resident_extend`), dès un token ; sans lui,
-/// l'extension passerait par le forward CPU per-op (~0,6 s par token) et son
-/// prompt entier reste au prefill à froid, sans blocs.
+/// NOTE: flint only extends a block remainder or a hit's suffix through the
+/// extended resident prefill (`resident_extend`), from one token; without it,
+/// the extension would go through the per-op CPU forward (~0.6 s per token) and
+/// its whole prompt stays on cold prefill, without blocks.
 fn prefix_blocks_usable(flint: bool, resident_extend: bool) -> bool {
     serve_prefix_cache_enabled() && (!flint || resident_extend)
 }
@@ -2323,7 +2327,7 @@ fn tokens_to_usize(ids: &[u32]) -> ServeResult<Vec<usize>> {
         .copied()
         .map(|id| {
             usize::try_from(id).map_err(|_| {
-                ServeError::args(format!("token id hors plage pour cette plateforme: {id}"))
+                ServeError::args(format!("token id out of range for this platform: {id}"))
             })
         })
         .collect()
@@ -2334,7 +2338,7 @@ fn tokens_to_u32(ids: &[usize]) -> ServeResult<Vec<u32>> {
         .copied()
         .map(|id| {
             u32::try_from(id)
-                .map_err(|_| ServeError::args(format!("token généré hors plage: {id}")))
+                .map_err(|_| ServeError::args(format!("generated token out of range: {id}")))
         })
         .collect()
 }
@@ -2343,9 +2347,9 @@ fn usize_to_u64_saturating(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// Empreinte FNV-1a 64 bits des ids du prompt, chacun en u32 little-endian.
-/// Publiée dans le journal de complétion, elle prouve à un client que les ids
-/// réellement ingérés sont ceux qu'il a calculés de son côté.
+/// 64-bit FNV-1a fingerprint of the prompt ids, each as little-endian u32.
+/// Published in the completion log, it proves to a client that the ids
+/// actually ingested are the ones it computed on its side.
 fn prompt_fingerprint_log(tokens: &[usize], enabled: bool) -> String {
     if enabled {
         format!(" prompt_fnv1a64={:016x}", prompt_fingerprint(tokens))
@@ -2363,16 +2367,16 @@ fn prompt_fingerprint(tokens: &[usize]) -> u64 {
         })
 }
 
-/// Thinking demandé par `chat_template_kwargs` : seul `false` (le rendu
-/// historique) est admis, et seulement par un rendu qui désactive le thinking
-/// (`renders_off` : Qwen ChatML, Gemma 4). Flint et Gemma 3, sans
-/// interrupteur, refusent toute valeur explicite plutôt que de l'ignorer.
+/// Thinking requested by `chat_template_kwargs`: only `false` (the historical
+/// rendering) is accepted, and only by a rendering that disables thinking
+/// (`renders_off`: Qwen ChatML, Gemma 4). Flint and Gemma 3, without a
+/// switch, reject any explicit value rather than ignore it.
 ///
-/// NOTE: `validate()` a déjà refusé `enable_thinking=true`, avant chargement.
+/// NOTE: `validate()` already rejected `enable_thinking=true`, before loading.
 fn check_thinking(requested: Option<bool>, renders_off: bool) -> ServeResult<()> {
     match requested {
         Some(false) if !renders_off => Err(ServeError::Http(
-            "chat_template_kwargs.enable_thinking n'est pas supporté pour ce modèle".to_string(),
+            "chat_template_kwargs.enable_thinking is not supported for this model".to_string(),
         )),
         _ => Ok(()),
     }
@@ -2398,8 +2402,8 @@ mod batch_drive_tests;
 #[cfg(all(test, gpu_metal))]
 mod batch_tests;
 
-/// Identités des allocations K/V (et autres segments comptés) d'un état de
-/// prompt : deux états qui n'en partagent aucune ne se partagent pas le K/V.
+/// Identities of the K/V allocations (and other counted segments) of a prompt
+/// state: two states that share none do not share K/V.
 fn kv_allocations(state: &CausalDecoderPromptState) -> std::collections::HashSet<usize> {
     let mut seen = std::collections::HashSet::new();
     state.estimated_cpu_bytes_unseen(&mut seen);
@@ -2419,7 +2423,7 @@ pub(super) fn output_parser_for_config(
         .any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()));
     if family.is_none() && (!tools.is_empty() || has_history) {
         return Err(ServeError::Http(format!(
-            "outils non pris en charge pour la famille {}",
+            "tools not supported for the family {}",
             config.model_type
         )));
     }
@@ -2471,7 +2475,7 @@ fn render_chat_prompt(
     } else if let Some(rendered) =
         saragossa::chat_template::render_llama_or_mistral_chat(config, &messages)
     {
-        // Outils déjà refusés par `output_parser_for_config` (famille sans parseur).
+        // Tools already rejected by `output_parser_for_config` (family without a parser).
         check_thinking(thinking, false)?;
         rendered.map_err(|e| ServeError::Http(e.to_string()))?
     } else {
@@ -2536,7 +2540,7 @@ mod tests {
         let want = saragossa::olala_chat::resident_bytes_of_dir(&dir).expect("invariant: fixture");
         assert!(
             want > estimate_model_bytes(&dir),
-            "occupation au-delà du fichier"
+            "footprint beyond the file"
         );
         assert_eq!(slot.estimated_model_bytes(), want);
         assert!(!ModelSlot::new(&cfg("a", "/x/a"), RuntimeKind::Cpu).is_olala);
@@ -2544,7 +2548,7 @@ mod tests {
 
     #[cfg(gpu_metal)]
     #[test]
-    #[ignore = "poids réels : SARAGOSSA_OLALA_DIR"]
+    #[ignore = "real weights : SARAGOSSA_OLALA_DIR"]
     fn olala_slot_counts_as_loaded_and_is_evicted_real() {
         let dir = std::env::var("SARAGOSSA_OLALA_DIR").expect("SARAGOSSA_OLALA_DIR requis");
         let args = ServeArgs::parse([
@@ -2565,9 +2569,9 @@ mod tests {
         assert!(state.models[0].olala.is_none());
     }
 
-    // Le moteur applique la liste entre deux requêtes : tant qu'il ne l'a pas
-    // fait (requête simulée en cours), le modèle retiré reste en place avec ses
-    // poids ; modifié = retrait + ajout paresseux, inchangé = slot gardé.
+    // The engine applies the list between two requests: until it has done so
+    // (simulated in-flight request), the removed model stays in place with its
+    // weights; modified = removal + lazy addition, unchanged = slot kept.
     #[test]
     fn set_models_waits_for_the_engine_and_keeps_unchanged_slots() {
         let args = ServeArgs::parse(
@@ -2580,25 +2584,25 @@ mod tests {
         assert_eq!(
             state.model_ids(),
             ["a", "b"],
-            "requête en cours : rien appliqué"
+            "request in flight: nothing applied"
         );
         state.set_models(&wanted);
         assert_eq!(state.model_ids(), ["b", "c"]);
         assert_eq!(state.models[0].last_used, 7, "b garde son slot");
         assert!(state.models.iter().all(|slot| slot.loaded.is_none()));
         state.set_models(&[cfg("b", "/y/b")]);
-        assert_eq!(state.models[0].last_used, 0, "modifié = nouveau slot");
+        assert_eq!(state.models[0].last_used, 0, "modified = new slot");
     }
 
     #[test]
     fn metal_loader_passes_model_profile_to_executor() {
-        // Inspecter le chemin réel sans créer de device ni charger de poids en CI CPU.
+        // Inspect the real path without creating a device or loading weights on CPU CI.
         let loader = include_str!("state.rs")
             .split_once("fn load_decoder_metal(assets: &ModelAssets)")
-            .expect("invariant: constructeur Metal présent")
+            .expect("invariant: Metal constructor present")
             .1
             .split_once("\n}")
-            .expect("invariant: fin du constructeur présente")
+            .expect("invariant: constructor tail present")
             .0;
         let compact: String = loader.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(compact.contains(
@@ -2607,9 +2611,9 @@ mod tests {
         assert!(!compact.contains("MetalExecutor::new()"));
     }
 
-    /// Blocs du cache de préfixe : toujours hors flint ; pour flint, seulement
-    /// si le prolongement résident existe, sans quoi le reliquat passerait par
-    /// le forward CPU.
+    /// Prefix cache blocks: always off for non-flint; for flint, only if the
+    /// resident extension exists, otherwise the remainder would go through the
+    /// CPU forward.
     #[test]
     fn flint_uses_prefix_blocks_only_with_resident_extend() {
         let enabled = serve_prefix_cache_enabled();
@@ -2618,7 +2622,7 @@ mod tests {
         assert!(!prefix_blocks_usable(true, false));
     }
 
-    /// Vecteurs recalculés indépendamment (FNV-1a 64 de référence).
+    /// Vectors recomputed independently (reference 64-bit FNV-1a).
     #[test]
     fn prompt_fingerprint_matches_reference_fnv1a() {
         assert!(prompt_fingerprint_log(&[248_045, 872, 198], false).is_empty());
@@ -2686,8 +2690,8 @@ mod tests {
         assert_eq!(text, "abc ");
     }
 
-    /// Le sous-lot s'arrête au premier flux qui ferait passer la garde ; un
-    /// flux seul passe toujours (le solo applique sa propre garde).
+    /// The sub-batch stops at the first stream that would trip the guard; a
+    /// single stream always passes (solo applies its own guard).
     #[test]
     fn fitting_streams_cuts_batch_at_memory_limit() {
         let limits = saragossa::memory_guard::MemoryLimits {
@@ -2749,19 +2753,19 @@ mod tests {
         assert_eq!(state.position(), 3);
         assert!(
             loaded.prefix_cache.match_prefix(root, &[0, 1, 2]).is_none(),
-            "la frontière intermédiaire ne doit pas déclencher de snapshot"
+            "the intermediate boundary must not trigger a snapshot"
         );
     }
 
-    /// `serve --engines N` : des moteurs sur leurs threads, partageant le même
-    /// décodeur Metal (poids, executor), rendent en parallèle les tokens greedy
-    /// du moteur unique, requête par requête.
+    /// `serve --engines N`: engines on their own threads, sharing the same Metal
+    /// decoder (weights, executor), render in parallel the greedy tokens of the
+    /// single engine, request by request.
     #[cfg(gpu_metal)]
     #[test]
-    #[ignore = "requiert un device Metal ; GPU synthétique exécuté par gpu-synthetic.yml"]
+    #[ignore = "requires a Metal device; synthetic GPU run by gpu-synthetic.yml"]
     fn engines_sharing_decoder_match_serial_greedy() {
-        // Tête et attention non triviales : les tokens dépendent du prefill
-        // et du KV, un aliasing entre moteurs changerait la sortie.
+        // Non-trivial head and attention: the tokens depend on the prefill and the
+        // KV, so aliasing between engines would change the output.
         let mut weights = super::json_tests::tiny_weights();
         let mut set = |name: &str, shape: Vec<usize>, values: Vec<f32>| {
             weights.insert(
@@ -2797,15 +2801,15 @@ mod tests {
         let decoder = CausalDecoder::from_tensors(weights, Default::default())
             .unwrap()
             .with_metal_runtime()
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         let mut loaded = super::json_tests::tiny_loaded_model();
         loaded.llm_mut().decoder = decoder;
         let llm = Arc::clone(&loaded.llm);
         let prompts: Vec<Vec<usize>> = (0..4)
             .map(|k| (0..24 + 5 * k).map(|i| (i * 7 + i / 3 + k) % 3).collect())
             .collect();
-        // Bits de l'état final du prefill (sensibles à tout le contexte) puis
-        // tokens greedy : une corruption du prefill ou du KV se voit.
+        // Bits of the final prefill state (sensitive to the whole context) then
+        // greedy tokens: a corrupted prefill or KV shows.
         let greedy = |prompt: &[usize]| {
             let state = llm.decoder.prefill_prompt_state_uncached(prompt).unwrap();
             let bits: Vec<u32> = state
@@ -2852,12 +2856,12 @@ mod tests {
         }
     }
 
-    /// Tour d'agent : au tour N+1 seuls les nouveaux tokens sont préremplis,
-    /// la sortie greedy ne dépend pas du cache, et une modification au milieu
-    /// de l'historique invalide la réutilisation.
+    /// Agent turn: at turn N+1 only the new tokens are prefilled, the greedy
+    /// output does not depend on the cache, and a change in the middle of the
+    /// history invalidates the reuse.
     #[cfg(gpu_metal)]
     #[test]
-    #[ignore = "requiert un device Metal ; GPU synthétique exécuté par gpu-synthetic.yml"]
+    #[ignore = "requires a Metal device; synthetic GPU run by gpu-synthetic.yml"]
     fn agent_turn_prefills_only_new_tokens_and_matches_cold() {
         let mut loaded = super::json_tests::tiny_loaded_model();
         let llm = loaded.llm_mut();
@@ -2867,7 +2871,7 @@ mod tests {
         );
         llm.decoder = decoder
             .with_metal_runtime()
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         loaded.prefix_cache = BlockAwarePrefixCache::new(1, 8);
         let guard = MemoryGuard::disabled();
         let history: Vec<usize> = (0..40).map(|i| (i * 7 + i / 3) % 2).collect();
@@ -2890,14 +2894,14 @@ mod tests {
         let (_, reused, _) = loaded
             .prefill_prompt_state(&history, Some("agent"), &guard)
             .unwrap();
-        assert_eq!(reused, 0, "tour N à froid");
+        assert_eq!(reused, 0, "turn N cold");
         let (state, reused, _) = loaded
             .prefill_prompt_state(&next, Some("agent"), &guard)
             .unwrap();
         assert_eq!(
             reused,
             history.len(),
-            "tour N+1 : seul le delta est préérempli"
+            "turn N+1: only the delta is prefilled"
         );
         let cold = loaded
             .llm
@@ -2911,10 +2915,7 @@ mod tests {
         let (_, reused, _) = loaded
             .prefill_prompt_state(&edited, Some("agent"), &guard)
             .unwrap();
-        assert_eq!(
-            reused, 0,
-            "historique modifié : le cache ne doit pas servir"
-        );
+        assert_eq!(reused, 0, "history changed: the cache must not serve");
     }
 
     #[test]
@@ -2922,8 +2923,8 @@ mod tests {
         assert_eq!(usize_to_u64_saturating(42), 42);
     }
 
-    /// Une voie audio n'acquitte jamais une éviction (elle n'a pas de LLM) ;
-    /// le moteur principal la sert et débloque la voie demandeuse.
+    /// An audio lane never acknowledges an eviction (it has no LLM); the main
+    /// engine serves it and unblocks the requesting lane.
     #[test]
     fn only_the_main_engine_serves_lane_evictions() {
         let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
@@ -2940,7 +2941,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         lane.serve_evictions();
-        assert!(evictions.pending().is_some(), "la voie n'acquitte pas");
+        assert!(
+            evictions.pending().is_some(),
+            "the lane does not acknowledge"
+        );
         main.serve_evictions();
         assert!(evictions.pending().is_none());
         assert!(requester.join().expect("invariant: demandeur fini"));

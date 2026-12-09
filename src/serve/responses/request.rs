@@ -1,5 +1,5 @@
-//! Conversion du profil Responses vers le chat du moteur ; l'historique
-//! vient du client ou d'une réponse stockée (`previous_response_id`).
+//! Conversion of the Responses profile to the engine chat; the history
+//! comes from the client or from a stored response (`previous_response_id`).
 
 use saragossa::chat_template::{canonical_json, AssistantBlock};
 use serde_json::{json, Value};
@@ -11,18 +11,18 @@ use super::store::ResponseStore;
 pub(super) struct Request {
     pub chat: ChatCompletionRequest,
     pub options: Value,
-    /// `store` demandé (défaut `true`, comme OpenAI).
+    /// Requested `store` (default `true`, as in OpenAI).
     pub store: bool,
     pub previous_response_id: Option<String>,
-    /// Contexte d'entrée complet (historique chaîné puis entrée du tour),
-    /// items normalisés et identifiés, tel que stocké.
+    /// Full input context (chained history, then the turn's input),
+    /// normalized and identified items, as stored.
     pub input_items: Vec<Value>,
 }
 
-/// Item d'entrée au format stocké : `type` explicite, contenu en parties
-/// typées, identifiant attribué s'il manque.
+/// Input item in stored format: explicit `type`, content as typed parts,
+/// identifier assigned if missing.
 fn normalized(mut item: Value) -> Value {
-    // Un item non objet est refusé plus loin ; l'indexation mutable paniquerait.
+    // A non-object item is rejected further on; mutable indexing would panic.
     if !item.is_object() {
         return item;
     }
@@ -70,9 +70,7 @@ fn text(value: &Value) -> ServeResult<String> {
     let mut result = String::new();
     for part in parts {
         if !matches!(part["type"].as_str(), Some("input_text" | "output_text")) {
-            return Err(ServeError::not_implemented(
-                "Responses: contenu autre que texte",
-            ));
+            return Err(ServeError::not_implemented("Responses: non-text content"));
         }
         result.push_str(
             part["text"]
@@ -84,10 +82,10 @@ fn text(value: &Value) -> ServeResult<String> {
 }
 
 impl Request {
-    /// `store` résout `previous_response_id` ; sans magasin, il est refusé.
+    /// `store` resolves `previous_response_id`; without a store, it is rejected.
     pub fn parse(body: &[u8], cap: usize, store: Option<&ResponseStore>) -> ServeResult<Self> {
         let mut value: Value = serde_json::from_slice(body).map_err(|_| invalid("JSON"))?;
-        let fields = value.as_object().ok_or_else(|| invalid("corps"))?;
+        let fields = value.as_object().ok_or_else(|| invalid("body"))?;
         for (key, val) in fields {
             match key.as_str() {
                 "background" if !val.is_null() => {
@@ -132,7 +130,8 @@ impl Request {
                 .and_then(|store| store.get(id))
                 .ok_or(ServeError::InvalidParameter {
                     param: "previous_response_id",
-                    message: "réponse précédente introuvable (inconnue, expirée, supprimée ou non stockée)",
+                    message:
+                        "previous response not found (unknown, expired, deleted or not stored)",
                 })?
                 .history(),
             None => Vec::new(),
@@ -145,8 +144,8 @@ impl Request {
             _ => return Err(invalid("input")),
         }
         let mut calls = std::collections::HashSet::new();
-        // Le template flint représente les retours par position. Les call_id
-        // servent à les réordonner selon les appels, même s'ils arrivent à l'envers.
+        // The flint template represents returns by position. The call_ids
+        // are used to reorder them to match the calls, even if they arrive reversed.
         let mut pending = std::collections::VecDeque::new();
         let mut results = std::collections::HashMap::new();
         for item in &input_items {
@@ -173,7 +172,7 @@ impl Request {
                     }
                     let id = string(item, "call_id")?;
                     if !calls.insert(id.to_owned()) {
-                        return Err(invalid("call_id dupliqué"));
+                        return Err(invalid("duplicate call_id"));
                     }
                     pending.push_back(id.to_owned());
                     let name = string(item, "name")?;
@@ -196,14 +195,14 @@ impl Request {
                 "function_call_output" => {
                     let id = string(item, "call_id")?;
                     if !pending.iter().any(|pending| pending == id) || results.contains_key(id) {
-                        return Err(invalid("call_id du retour"));
+                        return Err(invalid("call_id of the return"));
                     }
                     results.insert(id.to_owned(), text(&item["output"])?);
                     if results.len() == pending.len() {
                         for id in pending.drain(..) {
                             let content = results
                                 .remove(&id)
-                                .ok_or_else(|| invalid("call_id du retour"))?;
+                                .ok_or_else(|| invalid("call_id of the return"))?;
                             messages
                                 .push(json!({"role":"tool","tool_call_id":id,"content":content}));
                         }
@@ -225,7 +224,7 @@ impl Request {
             {
                 if tool["type"] != "function" {
                     return Err(ServeError::not_implemented(
-                        "Responses: seuls les outils function sont supportés",
+                        "Responses: only function tools are supported",
                     ));
                 }
                 for key in tool.as_object().ok_or_else(|| invalid("tools"))?.keys() {
@@ -249,7 +248,7 @@ impl Request {
                     None | Some(Value::Null | Value::Bool(false)) => {}
                     Some(Value::Bool(true)) => return Err(ServeError::NotImplementedParameter {
                         param: format!("tools[{index}].strict"),
-                        message: "Responses: strict=true exige une génération contrainte des arguments, non disponible",
+                        message: "Responses: strict=true requires constrained argument generation, which is not available",
                     }),
                     Some(_) => return Err(invalid(&format!("tools[{index}].strict"))),
                 }
@@ -279,15 +278,15 @@ impl Request {
                 chat[key] = v.clone();
             }
         }
-        // Seule l'inclusion des logprobs du texte est servie ; `top_logprobs`
-        // les active aussi, comme l'API Responses.
+        // Only the inclusion of text logprobs is served; `top_logprobs`
+        // enables them too, as in the Responses API.
         if let Some(include) = value.get("include").filter(|v| !v.is_null()) {
             for item in include.as_array().ok_or_else(|| invalid("include"))? {
                 match item.as_str() {
                     Some("message.output_text.logprobs") => chat["logprobs"] = json!(true),
                     Some(_) => {
                         return Err(ServeError::not_implemented(
-                            "Responses: include, seul message.output_text.logprobs est servi",
+                            "Responses: include, only message.output_text.logprobs is served",
                         ))
                     }
                     None => return Err(invalid("include")),
@@ -312,9 +311,9 @@ impl Request {
             }
         }
         let mut chat = ChatCompletionRequest::parse(canonical_json::to_string(&chat).as_bytes())?;
-        // Un tour assistant peut alterner texte et appels. Le regrouper avec
-        // ses blocs ordonnés garde les retours adjacents pour les templates
-        // positionnels, sans déplacer le texte devant les appels.
+        // An assistant turn can alternate text and calls. Grouping it with
+        // its ordered blocks keep returns adjacent for positional templates,
+        // without moving the text in front of the calls.
         for mut message in std::mem::take(&mut chat.messages) {
             if message.role != "assistant" {
                 chat.messages.push(message);
@@ -350,8 +349,8 @@ impl Request {
                 chat.messages.push(message);
             }
         }
-        // Les valeurs effectives exposées dans Response restent indépendantes
-        // des presets locaux de sampling du modèle.
+        // The effective values exposed in Response stay independent
+        // of the model's local sampling presets.
         chat.temperature.get_or_insert(0.0);
         chat.top_p.get_or_insert(1.0);
         chat.top_k = Some(0);

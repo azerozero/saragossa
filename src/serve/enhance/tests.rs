@@ -86,7 +86,7 @@ fn http_duplex_emits_audio_before_upload_finishes() {
                 "POST /v1/audio/enhance HTTP/1.1\r\nContent-Type: {ty}\r\n{framing}\r\n\r\n"
             )
             .unwrap();
-            // Garde plus de la moitié du corps côté client jusqu'à la réponse.
+            // Keep more than half of the body on the client side until the response.
             let split = 3000;
             if chunked {
                 write!(client, "{split:x}\r\n").unwrap();
@@ -209,7 +209,7 @@ fn write_inactivity_is_bounded_on_a_real_socket() {
     }
     assert!(
         failed,
-        "le client ne lit pas, le timeout doit interrompre l'écriture"
+        "the client does not read, the timeout must interrupt the write"
     );
     assert!(start.elapsed() < Duration::from_secs(5));
 }
@@ -313,7 +313,7 @@ fn enhance_without_model_returns_clear_error() {
     let error = service
         .handle(&mut server, &mut request, length)
         .unwrap_err();
-    assert!(error.to_string().contains("enhance non configuré"));
+    assert!(error.to_string().contains("enhance not configured"));
     assert!(headers(&mut BufReader::new(client)).starts_with("HTTP/1.1 400"));
 }
 
@@ -324,26 +324,26 @@ fn idle_dfn3_waits_for_the_end_of_the_stream() {
     *service.model.lock().unwrap() = Some(super::test_support::model());
     let start = Instant::now();
     let at = |ms| move || start + Duration::from_millis(ms);
-    assert!(!service.unload_idle(0, at(600_000)), "0 : désactivé");
+    assert!(!service.unload_idle(0, at(600_000)), "0: disabled");
     let slot = service.reserve().unwrap();
     let held = service.model().unwrap();
     assert!(!service.unload_idle(1, at(5_000)), "flux actif : on garde");
     drop(slot);
-    // Fin datée par la réservation : délai compté depuis elle.
+    // End dated by the reservation: the delay counts from it.
     let ended = *service.usage.lock().unwrap();
     let after = |ms| move || ended + Duration::from_millis(ms);
     assert!(!service.unload_idle(1, after(999)));
     assert!(service.unload_idle(1, after(1_000)));
     assert!(service.model.lock().unwrap().is_none());
-    // L'Arc déjà cloné reste utilisable après le vidage du slot.
+    // The already cloned Arc stays usable after the slot is emptied.
     let _stream = DenoiseStream::new(&held);
-    assert!(!service.unload_idle(1, at(600_000)), "déjà vide");
+    assert!(!service.unload_idle(1, at(600_000)), "already empty");
 }
 
 #[cfg(any(feature = "ws", feature = "h2", feature = "webtransport"))]
 #[test]
 fn idle_dfn3_counts_from_a_stream_ended_between_two_passes() {
-    // Délai 1 s, modèle pris à ~0, flux fini à 0,24 s, passage suivant à 1,02 s.
+    // Delay 1 s, model taken at ~0, stream finished at 0.24 s, next pass at 1.02 s.
     let service = EnhanceService::new(None);
     *service.model.lock().unwrap() = Some(super::test_support::model());
     let start = Instant::now();
@@ -352,11 +352,8 @@ fn idle_dfn3_counts_from_a_stream_ended_between_two_passes() {
     thread::sleep(Duration::from_millis(240));
     drop((held, slot));
     let at = |ms| move || start + Duration::from_millis(ms);
-    assert!(
-        !service.unload_idle(1, at(1_020)),
-        "0,78 s d'inactivité seulement"
-    );
-    // L'échéance se compte depuis la fin réelle du flux, quel que soit l'ordonnanceur.
+    assert!(!service.unload_idle(1, at(1_020)), "only 0.78 s idle");
+    // The deadline counts from the real end of the stream, whatever the scheduler.
     let ended = *service.usage.lock().unwrap();
     assert!(service.unload_idle(1, move || ended + Duration::from_millis(1_000)));
 }
@@ -365,7 +362,7 @@ fn idle_dfn3_counts_from_a_stream_ended_between_two_passes() {
 #[test]
 fn idle_dfn3_keeps_a_model_whose_loading_outlasted_the_delay() {
     let service = EnhanceService::new(Some(PathBuf::from("lent.safetensors")));
-    // Chemin h2 : réservation, puis chargement plus long que le délai d'1 s.
+    // h2 path: reservation, then a load longer than the 1 s delay.
     let slot = service.reserve().unwrap();
     let held = thread::scope(|scope| {
         let loader = scope.spawn(|| {
@@ -375,11 +372,11 @@ fn idle_dfn3_keeps_a_model_whose_loading_outlasted_the_delay() {
             })
         });
         thread::sleep(Duration::from_millis(200));
-        // Bloqué derrière le chargement ; l'horloge est lue après.
+        // Blocked behind the load; the clock is read afterwards.
         assert!(!service.unload_idle(1, Instant::now));
         loader.join().unwrap().unwrap()
     });
-    // Flux bref après un long chargement : aucun déchargement immédiat.
+    // Short stream after a long load: no immediate unload.
     drop((held, slot));
     assert!(!service.unload_idle(1, Instant::now));
     assert!(!service.unload_idle(1, Instant::now));

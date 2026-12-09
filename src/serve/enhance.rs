@@ -1,4 +1,4 @@
-//! Débruitage duplex sur le thread de connexion, indépendant du moteur Metal.
+//! Duplex denoising on the connection thread, independent of the Metal engine.
 use super::dispatch::{Reservation, ServeStream};
 use super::enhance_body::{Body, Multipart};
 use super::error::{ServeError, ServeResult};
@@ -29,7 +29,7 @@ pub(super) struct EnhanceService {
     path: Option<PathBuf>,
     model: Mutex<Option<Arc<DeepFilterNet3>>>,
     active: Arc<AtomicUsize>,
-    // Dernier usage : prise du modèle ou fin d'un flux (drop de sa réservation).
+    // Last use: model acquisition or end of a stream (drop of its reservation).
     usage: Arc<Mutex<Instant>>,
     #[cfg(feature = "webtransport")]
     certificate: Mutex<Option<certificate::CertificateInfo>>,
@@ -70,7 +70,7 @@ impl EnhanceService {
             None => {
                 let path = self.path.as_ref().ok_or_else(|| {
                     ServeError::args(
-                        "endpoint enhance non configuré: --enhance-model <dfn3.safetensors> requis",
+                        "endpoint enhance not configured: --enhance-model <dfn3.safetensors> required",
                     )
                 })?;
                 let model = load(path)?;
@@ -78,33 +78,33 @@ impl EnhanceService {
                 model
             }
         };
-        // Horodaté après un chargement éventuel : il ne compte pas comme inactivité.
+        // Timestamped after any load: loading does not count as idle time.
         if let Ok(mut usage) = self.usage.lock() {
             *usage = usage.max(Instant::now());
         }
         Ok(model)
     }
 
-    /// Vide le slot DFN3 après `secs` sans flux (0 : jamais) ; vrai s'il était
-    /// chargé. Un flux qui a déjà cloné l'`Arc` le garde, le suivant recharge.
+    /// Empties the DFN3 slot after `secs` without a stream (0: never); true if it
+    /// was loaded. A stream that already cloned the `Arc` keeps it, the next one reloads.
     ///
-    /// `clock` est lu sous les verrous, pour qu'une attente derrière un
-    /// chargement ne date pas l'usage dans le passé. Un flux tient sa
-    /// réservation ([`Self::reserve`]) jusqu'au bout, qui date sa fin.
+    /// `clock` is read under the locks, so that waiting behind a load does not
+    /// date the use in the past. A stream holds its reservation
+    /// ([`Self::reserve`]) to the end, which dates its end.
     pub(super) fn unload_idle(&self, secs: u64, clock: impl Fn() -> Instant) -> bool {
-        // Même ordre de verrous que `model_with` : slot puis usage.
+        // Same lock order as `model_with`: slot, then usage.
         let (Ok(mut model), Ok(usage)) = (self.model.lock(), self.usage.lock()) else {
             return false;
         };
         let now = clock();
-        // La réservation date sa fin avant de rendre sa part : `active == 0`
-        // vu sous ce verrou implique un horodatage à jour.
+        // The reservation dates its end before releasing its share: `active == 0`
+        // seen under this lock implies an up-to-date timestamp.
         self.active.load(Ordering::Acquire) == 0
             && super::dispatch::idle_expired(*usage, now, secs)
             && model.take().is_some()
     }
 
-    /// Réserve un flux ; sa libération date le dernier usage.
+    /// Reserves a stream; releasing it dates the last use.
     pub(super) fn reserve(&self) -> Option<Reservation> {
         Reservation::acquire(&self.active, 1, enhance_max_streams())
             .map(|slot| slot.stamped(&self.usage))
@@ -116,14 +116,14 @@ impl EnhanceService {
         request: &mut HttpRequest,
         length: usize,
     ) -> ServeResult<()> {
-        // Même réservation RAII que les connexions : aucun état évincé
-        // pendant un flux actif, place rendue à chaque sortie, erreur comprise.
+        // Same RAII reservation as connections: no state is evicted
+        // during an active stream, and the slot is returned on every exit, errors included.
         let Some(_slot) = self.reserve() else {
-            return send_error(socket, 503, "trop de flux enhance simultanés");
+            return send_error(socket, 503, "too many concurrent enhance streams");
         };
         socket.configure(enhance_idle_timeout())?;
         serve(socket, request, length, |wav, started| {
-            // Validation WAV avant tout chargement : fréquence invalide => 400.
+            // WAV validation before any load: invalid sample rate => 400.
             let model = self.model()?;
             let mut denoise = DenoiseStream::new(&model);
             pump(wav, started, |chunk, final_chunk| {
@@ -194,26 +194,26 @@ fn serve<S: Read + Write>(
             )
         } else {
             return Err(ServeError::Http(
-                "Content-Type audio/wav ou multipart/form-data requis".into(),
+                "Content-Type audio/wav or multipart/form-data required".into(),
             ));
         };
         let mut wav = WavStream::new(envelope).map_err(|e| ServeError::Http(e.to_string()))?;
         process(&mut wav, &mut started)?;
         wav.finish_input()
-            .map_err(|e| ServeError::io("fin du corps enhance", e))?;
+            .map_err(|e| ServeError::io("enhance body end", e))?;
         if let Envelope::Form(form) = wav.get_mut() {
             form.finish()
-                .map_err(|e| ServeError::io("fin multipart enhance", e))?;
+                .map_err(|e| ServeError::io("enhance multipart end", e))?;
         }
         wav.get_mut()
             .write_all(b"0\r\n\r\n")
-            .map_err(|e| ServeError::io("fin réponse enhance", e))?;
+            .map_err(|e| ServeError::io("enhance response end", e))?;
         wav.get_mut()
             .flush()
             .map_err(|e| ServeError::io("flush enhance", e))
     })();
-    // Après le 200, fermeture sans chunk terminal : le client détecte le flux
-    // tronqué. Ne jamais concaténer une deuxième réponse HTTP dans le WAV.
+    // After the 200, close without a terminal chunk: the client detects the
+    // truncated stream. Never append a second HTTP response to the WAV.
     if started {
         result
     } else {
@@ -229,10 +229,10 @@ fn pump<R: Read + Write>(
     let mut resampler = StreamResampler::new(wav.sample_rate(), SAMPLE_RATE)?;
     *started = true;
     wav.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-        .map_err(|e| ServeError::io("en-têtes enhance", e))?;
+        .map_err(|e| ServeError::io("enhance headers", e))?;
     write_chunk(
         wav.get_mut(),
-        &pcm16_stream_header().map_err(|e| ServeError::io("en-tête WAV", e))?,
+        &pcm16_stream_header().map_err(|e| ServeError::io("WAV header", e))?,
     )?;
     loop {
         let chunk = wav
@@ -264,7 +264,7 @@ fn write_chunk(writer: &mut impl Write, bytes: &[u8]) -> ServeResult<()> {
         writer.write_all(b"\r\n")?;
         writer.flush()
     })()
-    .map_err(|e| ServeError::io("écriture chunk enhance", e))
+    .map_err(|e| ServeError::io("enhance chunk write", e))
 }
 
 #[cfg(test)]

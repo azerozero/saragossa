@@ -1,4 +1,4 @@
-//! Sélection et résolution des modèles servis.
+//! Selection and resolution of the served models.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -9,7 +9,7 @@ use crate::hf_resolve::{self, CachedModel};
 
 const DEFAULT_MODELS_DIR: &str = "models";
 
-/// Sélectionne un modèle quand aucun `--model` n'a été fourni.
+/// Selects a model when no `--model` was provided.
 pub(super) fn select_if_missing(args: &mut ServeArgs) -> ServeResult<()> {
     if !args.models.is_empty()
         || (cfg!(feature = "embed") && args.embed_model.is_some())
@@ -33,26 +33,25 @@ pub(super) fn select_if_missing(args: &mut ServeArgs) -> ServeResult<()> {
     args.add_model(model)
 }
 
-/// Résout les références HF nues et journalise chaque enregistrement.
+/// Resolves bare HF references and logs each registration.
 pub(super) fn resolve_models(args: &mut ServeArgs) -> ServeResult<()> {
     for model in &mut args.models {
         let Some(repo) = model.hf_repo.take() else {
             eprintln!(
-                "saragossa serve model enregistré alias={} path={} source=local",
+                "saragossa serve model registered alias={} path={} source=local",
                 model.id,
                 model.path.display()
             );
             continue;
         };
         eprintln!(
-            "saragossa serve résolution Hugging Face alias={} repo={repo}",
+            "saragossa serve Hugging Face resolution alias={} repo={repo}",
             model.id
         );
-        let resolved = hf_resolve::resolve_model(&repo).map_err(|error| {
-            ServeError::args(format!("résolution du modèle HF {repo}: {error}"))
-        })?;
+        let resolved = hf_resolve::resolve_model(&repo)
+            .map_err(|error| ServeError::args(format!("resolving HF model {repo}: {error}")))?;
         eprintln!(
-            "saragossa serve modèle HF résolu alias={} repo={repo} path={}",
+            "saragossa serve HF model resolved alias={} repo={repo} path={}",
             model.id,
             resolved.display()
         );
@@ -63,9 +62,9 @@ pub(super) fn resolve_models(args: &mut ServeArgs) -> ServeResult<()> {
 
 fn discover_models() -> ServeResult<Vec<CachedModel>> {
     let cache_dir = hf_resolve::hf_cache_dir_from_env()
-        .map_err(|error| ServeError::args(format!("découverte du cache HF: {error}")))?;
+        .map_err(|error| ServeError::args(format!("discovering the HF cache: {error}")))?;
     hf_resolve::discover_local_models(&cache_dir, Path::new(DEFAULT_MODELS_DIR))
-        .map_err(|error| ServeError::args(format!("découverte des modèles locaux: {error}")))
+        .map_err(|error| ServeError::args(format!("discovering local models: {error}")))
 }
 
 fn prompt_for_model(
@@ -75,22 +74,22 @@ fn prompt_for_model(
 ) -> ServeResult<ServeModelConfig> {
     write_model_list(models, output)?;
     if models.is_empty() {
-        write!(output, "Quel modèle servir ? [org/repo] ")?;
+        write!(output, "Which model to serve? [org/repo] ")?;
     } else {
         write!(
             output,
-            "Quel modèle servir ? [1-{} ou org/repo] ",
+            "Which model to serve? [1-{} or org/repo] ",
             models.len()
         )?;
     }
     output
         .flush()
-        .map_err(|source| ServeError::io("flush du picker modèle", source))?;
+        .map_err(|source| ServeError::io("flushing the model picker", source))?;
 
     let mut answer = String::new();
     input
         .read_line(&mut answer)
-        .map_err(|source| ServeError::io("lecture du picker modèle", source))?;
+        .map_err(|source| ServeError::io("reading the model picker", source))?;
     let answer = answer.trim();
     if let Ok(index) = answer.parse::<usize>() {
         let selected = index
@@ -98,7 +97,7 @@ fn prompt_for_model(
             .and_then(|index| models.get(index))
             .ok_or_else(|| {
                 ServeError::args(format!(
-                    "choix modèle hors plage: {answer} (attendu 1-{})",
+                    "model choice out of range: {answer} (expected 1-{})",
                     models.len()
                 ))
             })?;
@@ -106,7 +105,7 @@ fn prompt_for_model(
     }
     if !hf_resolve::is_hf_model_id(answer) {
         return Err(ServeError::args(format!(
-            "choix modèle invalide: {answer:?} — entrez un numéro ou un id HF org/repo"
+            "invalid model choice: {answer:?} — enter a number or an HF id org/repo"
         )));
     }
     parse_model_registration(answer)
@@ -131,11 +130,11 @@ fn write_model_list(models: &[CachedModel], output: &mut impl Write) -> ServeRes
     if models.is_empty() {
         writeln!(
             output,
-            "Aucun modèle local trouvé dans le cache Hugging Face ou {DEFAULT_MODELS_DIR}/."
+            "No local model found in the Hugging Face cache or {DEFAULT_MODELS_DIR}/."
         )?;
         return Ok(());
     }
-    writeln!(output, "Modèles locaux disponibles :")?;
+    writeln!(output, "Available local models:")?;
     for (index, model) in models.iter().enumerate() {
         writeln!(
             output,
@@ -150,12 +149,12 @@ fn write_model_list(models: &[CachedModel], output: &mut impl Write) -> ServeRes
 
 fn non_tty_message(models: &[CachedModel]) -> String {
     let mut message = String::from(
-        "aucun --model fourni et stdin n'est pas un TTY; sélection interactive impossible\n",
+        "no --model provided and stdin is not a TTY; interactive selection impossible\n",
     );
     if models.is_empty() {
-        message.push_str("modèles locaux trouvés: aucun\n");
+        message.push_str("local models found: none\n");
     } else {
-        message.push_str("modèles locaux trouvés:\n");
+        message.push_str("local models found:\n");
         for model in models {
             message.push_str(&format!(
                 "  - {} ({})\n",
@@ -165,7 +164,7 @@ fn non_tty_message(models: &[CachedModel]) -> String {
         }
     }
     message.push_str(
-        "exemples:\n\
+        "examples:\n\
          saragossa serve --model models/Qwen3.6-27B-greedy36\n\
          saragossa serve --model Qwen/Qwen3-4B",
     );
@@ -174,7 +173,7 @@ fn non_tty_message(models: &[CachedModel]) -> String {
 
 impl From<io::Error> for ServeError {
     fn from(source: io::Error) -> Self {
-        Self::io("écriture du picker modèle", source)
+        Self::io("writing the model picker", source)
     }
 }
 
@@ -202,14 +201,14 @@ mod tests {
         let mut output = Vec::new();
 
         let selected = prompt_for_model(&models, &mut input, &mut output)
-            .expect("invariant: choix numérique valide");
+            .expect("invariant: valid numeric choice");
 
         assert_eq!(selected.id, "local-beta");
         assert_eq!(selected.path, PathBuf::from("models/local-beta"));
         assert_eq!(selected.hf_repo, None);
         assert!(String::from_utf8(output)
             .expect("invariant: sortie UTF-8")
-            .contains("Quel modèle servir ? [1-2 ou org/repo]"));
+            .contains("Which model to serve? [1-2 or org/repo]"));
     }
 
     #[test]
@@ -218,7 +217,7 @@ mod tests {
         let mut output = Vec::new();
 
         let selected =
-            prompt_for_model(&[], &mut input, &mut output).expect("invariant: id HF valide");
+            prompt_for_model(&[], &mut input, &mut output).expect("invariant: valid HF id");
 
         assert_eq!(selected.id, "Qwen3-4B");
         assert_eq!(selected.hf_repo.as_deref(), Some("Qwen/Qwen3-4B"));
@@ -228,7 +227,7 @@ mod tests {
     fn non_tty_error_lists_models_and_two_examples() {
         let message = non_tty_message(&[discovered("org/alpha", "/cache/alpha")]);
 
-        assert!(message.contains("stdin n'est pas un TTY"));
+        assert!(message.contains("stdin is not a TTY"));
         assert!(message.contains("org/alpha (/cache/alpha)"));
         assert!(message.contains("--model models/Qwen3.6-27B-greedy36"));
         assert!(message.contains("--model Qwen/Qwen3-4B"));

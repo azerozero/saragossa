@@ -1,5 +1,5 @@
 use ::h2 as protocol;
-// HTTP/2 prior knowledge h2c sur un listener opt-in, avec fenêtres bornées.
+// HTTP/2 prior-knowledge h2c on an opt-in listener, with bounded windows.
 use super::super::dispatch::Front;
 use super::async_io::{deadline, drained, error, Drain, Worker};
 use super::pcm::{Config, MAX_FRAME};
@@ -10,7 +10,7 @@ use std::future::poll_fn;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
-/// Accepte jusqu'au relais, puis attend la fin des connexions (GOAWAY).
+/// Accepts until the relay, then waits for connections to end (GOAWAY).
 pub(super) async fn listen(
     listener: TcpListener,
     front: Arc<Front>,
@@ -19,7 +19,7 @@ pub(super) async fn listen(
 ) {
     let mut tasks = JoinSet::new();
     let mut draining = false;
-    // NOTE: `drain` reste emprunté par le select ; les connexions clonent celui-ci.
+    // NOTE: `drain` stays borrowed by the select; connections clone it.
     let connection_drain = drain.clone();
     while !(draining && tasks.is_empty()) {
         tokio::select! {
@@ -27,14 +27,14 @@ pub(super) async fn listen(
                 let (socket, _) = match accepted {
                     Ok(accepted) => accepted,
                     Err(e) => {
-                        // NOTE: EMFILE ou ECONNABORTED sont transitoires, le listener survit.
+                        // NOTE: EMFILE and ECONNABORTED are transient, the listener survives.
                         eprintln!("enhance h2c accept: {e}");
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     }
                 };
                 let Some(slot) = Reservation::acquire(&connections, 1, saragossa::runtime_flags::serve_max_connections()) else {
-                    // Avant SETTINGS, aucune réponse HTTP/2 ne peut être envoyée.
+                    // No HTTP/2 response can be sent before SETTINGS.
                     drop(socket); continue;
                 };
                 let front = Arc::clone(&front);
@@ -68,7 +68,7 @@ pub(super) async fn connection(
     let mut tasks = JoinSet::new();
     let mut draining = false;
     loop {
-        // Sans flux en cours, une connexion inactive expire.
+        // Without an active stream, an idle connection expires.
         let idle = if tasks.is_empty() {
             enhance_idle_timeout()
         } else {
@@ -78,8 +78,8 @@ pub(super) async fn connection(
             request = tokio::time::timeout(idle, conn.accept()) => request.map_err(error)?,
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
             _ = drained(&mut drain), if !draining => {
-                // GOAWAY : les flux en cours finissent ici, les suivants
-                // partent sur une nouvelle connexion, chez le successeur.
+                // GOAWAY: in-flight streams finish here, the following ones
+                // go to a new connection, on the successor.
                 draining = true;
                 conn.graceful_shutdown();
                 continue;
@@ -164,10 +164,10 @@ async fn request_stream(
             let frame = frame.map_err(error)?;
             let n = frame.len();
             if n > MAX_FRAME {
-                return Err(error("trame h2 trop grande"));
+                return Err(error("h2 frame too large"));
             }
             let output = worker.process(Some(frame.to_vec())).await?;
-            // Libère la fenêtre entrante seulement après consommation de la sortie.
+            // Release the incoming window only after the output is consumed.
             send_bytes(&mut send, output, false).await?;
             recv.flow_control().release_capacity(n).map_err(error)?;
         }
@@ -199,7 +199,7 @@ pub(super) async fn send_bytes(
             tokio::time::timeout(enhance_idle_timeout(), poll_fn(|cx| send.poll_capacity(cx)))
                 .await
                 .map_err(error)?
-                .ok_or_else(|| error("flux h2 fermé"))?
+                .ok_or_else(|| error("h2 stream closed"))?
                 .map_err(error)?
         };
         if capacity == 0 {

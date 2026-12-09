@@ -14,7 +14,7 @@ fn request(extra: Value) -> Request {
         512,
         None,
     )
-    .expect("invariant: requête valide")
+    .expect("invariant: valid request")
 }
 
 fn completion(reason: &'static str) -> ServedCompletion {
@@ -48,7 +48,7 @@ fn events(bytes: Vec<u8>) -> Vec<Value> {
     let events: Vec<Value> = wire
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
-        .map(|data| serde_json::from_str(data).expect("invariant: événement JSON"))
+        .map(|data| serde_json::from_str(data).expect("invariant: JSON event"))
         .collect();
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event["sequence_number"], index);
@@ -194,7 +194,7 @@ fn text_sse_order_identity_unicode_and_usage() {
         sink.event(CompletionStreamEvent::Delta(delta))
             .expect("invariant: delta");
     }
-    sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+    sink.finish(Ok(completion("stop"))).expect("invariant: end");
     let events = events(bytes);
     assert_eq!(
         events
@@ -253,7 +253,7 @@ fn logprobs_from_include_or_top_logprobs_reach_events_and_parts() {
         .expect("invariant: delta");
     sink.event(CompletionStreamEvent::Logprob(&jour))
         .expect("invariant: logprob retenu");
-    sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+    sink.finish(Ok(completion("stop"))).expect("invariant: end");
     let events = events(bytes);
     let delta = events
         .iter()
@@ -293,7 +293,7 @@ fn function_sse_buffers_fragmented_xml_and_preserves_call_identity() {
         for ch in text.chars() {
             sink.event(CompletionStreamEvent::Delta(&ch.to_string())).expect("invariant: delta");
         }
-        sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+        sink.finish(Ok(completion("stop"))).expect("invariant: end");
         let events = events(bytes);
         assert_eq!(events.iter().map(|v| v["type"].as_str().expect("invariant: type")).collect::<Vec<_>>(), [
             "response.created", "response.in_progress", "response.output_item.added",
@@ -324,7 +324,7 @@ fn terminal_failure_is_once_and_prestart_error_stays_http() {
     }))
     .expect("invariant: erreur");
     sink.finish(Err(ServeError::Http("fixture".into())))
-        .expect("invariant: déjà terminé");
+        .expect("invariant: already finished");
     let events = events(bytes);
     assert_eq!(events.len(), 3);
     assert_eq!(events[2]["type"], "response.failed");
@@ -338,7 +338,7 @@ fn length_uses_official_incomplete_event() {
     sink.event(CompletionStreamEvent::Start(&start()))
         .expect("invariant: start");
     sink.finish(Ok(completion("length")))
-        .expect("invariant: fin");
+        .expect("invariant: end");
     let events = events(bytes);
     let last = events.last().expect("invariant: terminal");
     assert_eq!(last["type"], "response.incomplete");
@@ -391,7 +391,7 @@ fn tools_are_explicitly_non_strict_in_every_response() {
     let mut sink = ResponsesSse::new(&mut bytes, response, None);
     sink.event(CompletionStreamEvent::Start(&start()))
         .expect("invariant: start");
-    sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+    sink.finish(Ok(completion("stop"))).expect("invariant: end");
     for event in events(bytes)
         .iter()
         .filter(|event| event.get("response").is_some())
@@ -418,19 +418,19 @@ fn strict_tools_return_http_501_with_indexed_parameter() {
     )
     .err()
     .expect("invariant: refus strict");
-    // Le chemin de réplication doit aussi conserver le paramètre structuré.
+    // The replication path must also keep the structured parameter.
     for error in [error.replicate(), error] {
         let mut bytes = Vec::new();
         assert!(super::super::http::reply_on_error(&mut bytes, Err(error)).is_err());
         let wire = String::from_utf8(bytes).expect("invariant: UTF-8");
         assert!(wire.starts_with("HTTP/1.1 501 "));
-        let (_, body) = wire.split_once("\r\n\r\n").expect("invariant: corps HTTP");
+        let (_, body) = wire.split_once("\r\n\r\n").expect("invariant: HTTP body");
         let body: Value = serde_json::from_str(body).expect("invariant: JSON");
         assert_eq!(body["error"]["param"], "tools[1].strict");
         assert!(body["error"]["message"]
             .as_str()
             .expect("invariant: message")
-            .contains("génération contrainte"));
+            .contains("constrained argument generation"));
     }
 }
 
@@ -479,7 +479,7 @@ fn streamed_output(
         sink.event(CompletionStreamEvent::Delta(&ch.to_string()))
             .expect("invariant: delta");
     }
-    sink.finish(Ok(completion(reason))).expect("invariant: fin");
+    sink.finish(Ok(completion(reason))).expect("invariant: end");
     events(bytes)
 }
 
@@ -500,7 +500,7 @@ fn json_and_sse_keep_interleaved_output_order_and_closed_statuses() {
             format!("Avant 🌍{call}Après{second_call}Fin"),
             format!("Avant{call}"),
             format!("{call}Après"),
-            "Texte seul".into(),
+            "Text only".into(),
             String::new(),
         ] {
             for reason in ["stop", "length"] {
@@ -571,7 +571,7 @@ fn complete_sse_history_replays_with_assistant_text_and_call_ids() {
             .expect("invariant: output");
         let mut input = vec![json!({"role":"user","content":"Météo ?"})];
         input.extend(output.iter().cloned());
-        // Le client rejoue tous les items SSE, puis rend les résultats à l'envers.
+        // The client replays all SSE items, then returns the results in reverse order.
         input.push(json!({"type":"function_call_output","call_id":output[3]["call_id"],"output":"second résultat"}));
         input.push(json!({"type":"function_call_output","call_id":output[1]["call_id"],"output":"premier résultat"}));
         let req = request(json!({"input":input}));
@@ -613,7 +613,7 @@ fn complete_sse_history_replays_with_assistant_text_and_call_ids() {
             .scan(0, |offset, needle| {
                 let found = rendered[*offset..]
                     .find(needle)
-                    .expect("invariant: bloc rendu dans l'ordre");
+                    .expect("invariant: block rendered in order");
                 *offset += found + needle.len();
                 Some(*offset)
             })
@@ -632,7 +632,7 @@ fn intermediate_assistant_keeps_history_validation() {
     for input in [
         json!([call, assistant]),
         json!([call, assistant, {"role":"user","content":"suite"}, result]),
-        json!([call, assistant, {"type":"function_call_output","call_id":"autre","output":"x"}]),
+        json!([call, assistant, {"type":"function_call_output","call_id":"other","output":"x"}]),
         json!([call, assistant, result, result]),
         json!([call, assistant, call, result]),
     ] {
@@ -647,7 +647,7 @@ fn previous_response_id_chains_stored_inputs_outputs_and_function_results() {
     let store = ResponseStore::default();
     let mut previous: Option<String> = None;
     let mut call_id = Value::Null;
-    // Tour 1 : texte ; tour 2 : appel d'outil ; tour 3 : retour de l'outil.
+    // Turn 1: text; turn 2: tool call; turn 3: tool result.
     for (input, content, parser) in [
         (json!("Bonjour"), "Salut", None),
         (
@@ -669,12 +669,12 @@ fn previous_response_id_chains_stored_inputs_outputs_and_function_results() {
             body["input"][0]["call_id"] = call_id.clone();
         }
         let bytes = serde_json::to_vec(&body).expect("invariant: JSON");
-        let request = Request::parse(&bytes, 512, Some(&store)).expect("invariant: tour valide");
+        let request = Request::parse(&bytes, 512, Some(&store)).expect("invariant: valid turn");
         let messages = request.chat.template_messages();
         assert_eq!(
             messages[0].content.as_deref(),
             Some("bref"),
-            "instructions du tour seul"
+            "instructions of the turn alone"
         );
         assert_eq!(messages.iter().filter(|m| m.role == "system").count(), 1);
         assert!(request
@@ -697,7 +697,7 @@ fn previous_response_id_chains_stored_inputs_outputs_and_function_results() {
     }
     let last = store
         .get(previous.as_deref().unwrap_or_default())
-        .expect("invariant: stockée");
+        .expect("invariant: stored");
     let kinds: Vec<_> = last
         .history()
         .iter()
@@ -753,35 +753,35 @@ fn stored_routes_get_delete_and_page_input_items() {
     };
     let path = format!("/v1/responses/{id}");
     let items = format!("{path}/input_items");
-    let (status, body) = call("GET", &path, "").expect("invariant: routée");
+    let (status, body) = call("GET", &path, "").expect("invariant: routed");
     assert_eq!((status.as_str(), &body["id"]), ("200", &json!(id)));
-    let (_, page) = call("GET", &items, "limit=2").expect("invariant: routée");
+    let (_, page) = call("GET", &items, "limit=2").expect("invariant: routed");
     assert_eq!(page["object"], "list");
     assert_eq!(
         page["data"][0]["content"][0]["text"], "c",
-        "desc par défaut"
+        "desc by default"
     );
     assert_eq!(page["data"][1]["content"][0]["type"], "output_text");
     assert_eq!(page["has_more"], true);
     let after = page["last_id"].as_str().unwrap_or_default().to_owned();
-    let (_, rest) = call("GET", &items, &format!("after={after}")).expect("invariant: routée");
+    let (_, rest) = call("GET", &items, &format!("after={after}")).expect("invariant: routed");
     assert_eq!(rest["data"][0]["content"][0]["text"], "a");
     assert_eq!(rest["has_more"], false);
-    let (_, asc) = call("GET", &items, "order=asc&limit=1").expect("invariant: routée");
+    let (_, asc) = call("GET", &items, "order=asc&limit=1").expect("invariant: routed");
     assert_eq!(asc["data"][0]["content"][0]["text"], "a");
     assert!(matches!(
         route_stored(&mut Vec::new(), &store, "GET", &items, "limit=0"),
         Some(Err(ServeError::InvalidParameter { param: "limit", .. }))
     ));
-    assert!(call("POST", &path, "").is_none(), "POST laissé au moteur");
+    assert!(call("POST", &path, "").is_none(), "POST left to the engine");
     assert!(call("DELETE", &items, "").is_none());
-    let (status, deleted) = call("DELETE", &path, "").expect("invariant: routée");
+    let (status, deleted) = call("DELETE", &path, "").expect("invariant: routed");
     assert_eq!(
         (status.as_str(), &deleted["deleted"]),
         ("200", &json!(true))
     );
     for method in ["GET", "DELETE"] {
-        let (status, missing) = call(method, &path, "").expect("invariant: routée");
+        let (status, missing) = call(method, &path, "").expect("invariant: routed");
         assert_eq!(status, "404");
         assert_eq!(missing["error"]["type"], "invalid_request_error");
     }
@@ -793,7 +793,7 @@ fn refused_storage_reports_store_false_in_json_and_final_event() {
         let store = Arc::new(ResponseStore::new(cap));
         let req = request(json!({}));
         let mut response = Response::new(&req);
-        assert_eq!(response.value["store"], true, "annoncé avant la fin");
+        assert_eq!(response.value["store"], true, "announced before the end");
         response.complete(&completion("stop"));
         response.keep(&store, req.input_items.clone());
         assert_eq!(response.value["store"], stored, "JSON, plafond {cap}");
@@ -805,9 +805,9 @@ fn refused_storage_reports_store_false_in_json_and_final_event() {
         sink.keep = Some((Arc::clone(&store), req.input_items));
         sink.event(CompletionStreamEvent::Start(&start()))
             .expect("invariant: start");
-        sink.finish(Ok(completion("stop"))).expect("invariant: fin");
+        sink.finish(Ok(completion("stop"))).expect("invariant: end");
         let events = events(bytes);
-        let last = events.last().expect("invariant: événement final");
+        let last = events.last().expect("invariant: final event");
         assert_eq!(last["type"], "response.completed");
         assert_eq!(last["response"]["store"], stored, "SSE, plafond {cap}");
         let id = last["response"]["id"].as_str().unwrap_or_default();
@@ -820,7 +820,7 @@ fn identities_are_unique_and_unpredictable() {
     let ids: Vec<String> = (0..64).map(|_| identity("resp")).collect();
     let suffixes: std::collections::HashSet<&str> =
         ids.iter().filter_map(|id| id.rsplit('_').next()).collect();
-    assert_eq!(suffixes.len(), ids.len(), "suffixe aléatoire distinct");
+    assert_eq!(suffixes.len(), ids.len(), "distinct random suffix");
     for suffix in suffixes {
         assert_eq!(suffix.len(), 32);
         assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));

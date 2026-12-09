@@ -24,7 +24,7 @@ fn tools_and_arguments_keep_main_sorted_bytes_for_client_key_orders() {
                 r#"{{"model":"m","max_tokens":1,"tools":[{{"name":"f","description":"D","input_schema":{schema}}}],"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"c","name":"f","input":{input}}}]}}]}}"#
             );
             let (chat, _, _) =
-                anthropic_chat(body.as_bytes(), None).expect("invariant: requête valide");
+                anthropic_chat(body.as_bytes(), None).expect("invariant: valid request");
             let tools = chat.active_tools().expect("invariant: outils actifs");
             let messages = chat.template_messages();
             assert_eq!(tools[0].json.as_bytes(), expected_tool.as_bytes());
@@ -56,7 +56,7 @@ fn json_content_fallbacks_keep_main_sorted_bytes() {
         assert_eq!(content_value_to_text(&value), expected);
         assert_eq!(
             tool_result_text(&json!({"type":"tool_result","tool_use_id":"c","content":value}))
-                .expect("invariant: résultat valide"),
+                .expect("invariant: valid result"),
             Some(expected.into())
         );
     }
@@ -69,9 +69,9 @@ fn request_ignores_logit_bias() {
             "model": "m", "max_tokens": 1, "messages": [], "logit_bias": bias
         });
         let (chat, _, _) = anthropic_chat(body.to_string().as_bytes(), None)
-            .expect("invariant: requête Anthropic valide");
+            .expect("invariant: valid Anthropic request");
         assert!(chat.logit_bias.is_none());
-        assert_eq!(chat.validate(1).expect("invariant: champ ignoré"), 1);
+        assert_eq!(chat.validate(1).expect("invariant: ignored field"), 1);
     }
 }
 
@@ -104,7 +104,7 @@ fn request_translates_blocks_system_and_stop_sequences() {
 
     let chat = request
         .to_chat_request()
-        .expect("invariant: requête traduisible");
+        .expect("invariant: translatable request");
 
     assert_eq!(chat.model, "reti-35b");
     assert_eq!(chat.max_tokens(), 64);
@@ -148,7 +148,7 @@ fn request_preserves_tools_without_injecting_a_generic_prompt_or_stop() {
 
     let chat = request
         .to_chat_request()
-        .expect("invariant: requête traduisible");
+        .expect("invariant: translatable request");
     let messages = chat.template_messages();
 
     assert_eq!(messages.len(), 1);
@@ -207,7 +207,7 @@ fn response_serializes_anthropic_message_shape() {
     let completion = fake_completion("reti-35b", "bonjour", "stop", None, 9, 3);
 
     let value = serde_json::to_value(AnthropicMessageResponse::from_completion(&completion))
-        .expect("invariant: réponse sérialisable");
+        .expect("invariant: serializable response");
 
     assert_eq!(value["type"], "message");
     assert_eq!(value["role"], "assistant");
@@ -236,7 +236,7 @@ fn response_maps_matched_stop_sequence() {
     );
 
     let value = serde_json::to_value(AnthropicMessageResponse::from_completion(&completion))
-        .expect("invariant: réponse sérialisable");
+        .expect("invariant: serializable response");
 
     assert_eq!(value["stop_reason"], "stop_sequence");
     assert_eq!(value["stop_sequence"], "</stop>");
@@ -247,7 +247,7 @@ fn sse_events_follow_anthropic_order_and_fields() {
     let completion = fake_completion("reti-35b", "salut", "length", None, 5, 4);
     let mut stream = Vec::new();
 
-    send_anthropic_sse(&mut stream, &completion).expect("invariant: SSE sérialisable");
+    send_anthropic_sse(&mut stream, &completion).expect("invariant: serializable SSE");
 
     let body = http_body(&stream);
     let events = sse_events(body);
@@ -284,13 +284,13 @@ fn live_blocks_stream_text_deltas() {
 
     blocks
         .push_text_delta(&mut stream, "sal")
-        .expect("invariant: delta texte sérialisable");
+        .expect("invariant: serializable text delta");
     blocks
         .push_text_delta(&mut stream, "ut")
-        .expect("invariant: delta texte sérialisable");
+        .expect("invariant: serializable text delta");
     let has_tool_use = blocks
         .finish(&mut stream, &completion)
-        .expect("invariant: fin bloc texte sérialisable");
+        .expect("invariant: serializable text block end");
 
     assert!(!has_tool_use);
     let events = sse_events(http_bodyless(&stream));
@@ -314,13 +314,13 @@ fn live_blocks_stream_text_deltas() {
 fn anthropic_error_uses_messages_error_shape() {
     let mut stream = Vec::new();
 
-    send_anthropic_error(&mut stream, 400, "requête invalide")
-        .expect("invariant: erreur sérialisable");
+    send_anthropic_error(&mut stream, 400, "invalid request")
+        .expect("invariant: serializable error");
 
     let value: Value = serde_json::from_str(http_body(&stream)).expect("invariant: JSON erreur");
     assert_eq!(value["type"], "error");
     assert_eq!(value["error"]["type"], "invalid_request_error");
-    assert_eq!(value["error"]["message"], "requête invalide");
+    assert_eq!(value["error"]["message"], "invalid request");
 }
 
 #[test]
@@ -337,12 +337,12 @@ fn handler_smoke_returns_anthropic_json_with_mock_completion() {
         assert_eq!(request.max_tokens(), 4);
         Ok(fake_completion("reti-35b", "Salut", "stop", None, 3, 1))
     })
-    .expect("invariant: handler Anthropic avec génération mockée");
+    .expect("invariant: Anthropic handler with mocked generation");
 
-    let response = String::from_utf8(stream).expect("invariant: réponse UTF-8");
+    let response = String::from_utf8(stream).expect("invariant: UTF-8 response");
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     let value: Value =
-        serde_json::from_str(http_body(response.as_bytes())).expect("invariant: JSON réponse");
+        serde_json::from_str(http_body(response.as_bytes())).expect("invariant: response JSON");
     assert_eq!(value["type"], "message");
     assert_eq!(value["content"][0]["text"], "Salut");
     assert_eq!(
@@ -431,7 +431,7 @@ fn http_body(bytes: &[u8]) -> &str {
     let text = std::str::from_utf8(bytes).expect("invariant: HTTP UTF-8");
     text.split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("invariant: séparation headers/body")
+        .expect("invariant: headers/body separation")
 }
 
 fn http_bodyless(bytes: &[u8]) -> &str {
@@ -483,7 +483,7 @@ fn common_qwen_and_gemma_parser_produce_anthropic_blocks_and_sse() {
         assert_eq!(tool.1["content_block"]["name"], "weather");
         assert!(events.iter().any(|(_, v)| v["delta"]["partial_json"] == r#"{"city":"Paris"}"#));
         assert!(events.iter().any(|(_, v)| v["delta"]["stop_reason"] == "tool_use"));
-        // L'identifiant émis se retrouve intact dans l'historique du tour suivant.
+        // The emitted identifier is found intact in the next turn's history.
         let request = json!({"model":"test","max_tokens":5,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":id,"name":"weather","input":{"city":"Paris"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"18"}]}]});
         let (chat, _, _) = anthropic_chat(&serde_json::to_vec(&request).expect("wire"), None).expect("convert");
         assert_eq!(chat.messages[1].tool_call_id.as_deref(), Some(id));

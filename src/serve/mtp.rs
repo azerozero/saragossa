@@ -1,4 +1,4 @@
-//! Politique du decode MTP partagée par la CLI, `run` et `serve`.
+//! MTP decode policy shared by the CLI, `run` and `serve`.
 
 #[cfg(feature = "serve")]
 use std::time::Duration;
@@ -14,9 +14,9 @@ use saragossa::ModelAssets;
 const MTP_DECODE_ENV: &str = "SARAGOSSA_RUST_MTP_DECODE";
 const MTP_MAX_DRAFT_ENV: &str = "SARAGOSSA_RUST_MTP_MAX_DRAFT";
 
-/// Indique si le modèle peut charger automatiquement sa tête MTP.
+/// Tells whether the model can automatically load its MTP head.
 ///
-/// Journalise le choix : tête MTP retenue, ou raison du decode AR.
+/// Logs the choice: the MTP head selected, or the reason for the AR decode.
 pub(crate) fn active_for(assets: &ModelAssets, backend: crate::RuntimeKind) -> bool {
     let flag = saragossa::runtime_flags::env_var(MTP_DECODE_ENV);
     let reason = if decode_enabled(flag.as_deref()) {
@@ -27,11 +27,11 @@ pub(crate) fn active_for(assets: &ModelAssets, backend: crate::RuntimeKind) -> b
             saragossa::runtime_flags::mtp_sidecar_override().as_deref(),
         )
     } else {
-        Some("désactivé par SARAGOSSA_RUST_MTP_DECODE")
+        Some("disabled by SARAGOSSA_RUST_MTP_DECODE")
     };
     let Some(reason) = reason else {
         let head = if assets.mtp.embedded {
-            "tête embarquée".to_string()
+            "embedded head".to_string()
         } else {
             assets
                 .mtp
@@ -39,33 +39,33 @@ pub(crate) fn active_for(assets: &ModelAssets, backend: crate::RuntimeKind) -> b
                 .as_ref()
                 .map_or_else(String::new, |path| format!("sidecar {}", path.display()))
         };
-        eprintln!("saragossa MTP : {head} (décodage spéculatif)");
+        eprintln!("saragossa MTP: {head} (speculative decoding)");
         return true;
     };
     let dflash = saragossa::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
         .is_some_and(|value| !value.is_empty() && value != "0");
     eprintln!(
-        "saragossa MTP inactif model_dir={} raison={reason}{} : decode AR{}",
+        "saragossa MTP inactive model_dir={} reason={reason}{} : AR decode{}",
         assets.model_dir.display(),
         if dflash {
-            " (drafter DFlash ignoré, joignable par le seul chemin MTP)"
+            " (DFlash drafter ignored, reachable only through the MTP path)"
         } else {
             ""
         },
         if flag.is_some_and(|value| !decode_enabled(Some(&value))) {
             ""
         } else if assets.config.is_moe() {
-            ", gain possible avec une tête MTP désignée par SARAGOSSA_RUST_MTP_SIDECAR"
+            ", possible gain with an MTP head designated by SARAGOSSA_RUST_MTP_SIDECAR"
         } else {
-            ", gain possible avec mtp.safetensors dans le dossier du modèle"
+            ", possible gain with mtp.safetensors in the model directory"
         }
     );
     false
 }
 
-/// Un tronc MoE n'active le MTP qu'avec une tête désignée explicitement par
-/// `SARAGOSSA_RUST_MTP_SIDECAR` (tête officielle du 35B-A3B, qualifiée en
-/// greedy) : aucun sidecar MoE détecté en silence n'a passé ces portes.
+/// An MoE trunk only enables MTP with a head explicitly designated by
+/// `SARAGOSSA_RUST_MTP_SIDECAR` (the official 35B-A3B head, qualified in
+/// greedy): no silently detected MoE sidecar has passed these gates.
 #[cfg(test)]
 fn supports_model(
     config: &saragossa::ModelConfig,
@@ -76,7 +76,7 @@ fn supports_model(
     inactive_reason(config, mtp, backend, explicit_sidecar).is_none()
 }
 
-/// Raison pour laquelle le MTP reste inactif, `None` s'il est admis.
+/// Reason why MTP stays inactive, `None` if it is admitted.
 fn inactive_reason(
     config: &saragossa::ModelConfig,
     mtp: &saragossa::MtpWeightsInfo,
@@ -84,46 +84,46 @@ fn inactive_reason(
     explicit_sidecar: Option<&std::path::Path>,
 ) -> Option<&'static str> {
     if backend != crate::RuntimeKind::Metal {
-        Some("backend non Metal")
+        Some("non-Metal backend")
     } else if mtp.path.is_none() || !mtp.is_available() {
-        Some("aucune tête MTP (ni sidecar, ni tenseurs mtp.* dans un shard)")
+        Some("no MTP head (neither sidecar nor mtp.* tensors in a shard)")
     } else if config.is_moe()
         && explicit_sidecar.is_none_or(|path| mtp.path.as_deref() != Some(path))
     {
-        Some("tronc MoE sans SARAGOSSA_RUST_MTP_SIDECAR")
+        Some("MoE trunk without SARAGOSSA_RUST_MTP_SIDECAR")
     } else {
         None
     }
 }
 
-/// Le MTP échantillonné est-il admis pour ce modèle ? Coupé sur un tronc MoE :
-/// 0,94 à 0,99× l'AR mesurés (porte G5, docs/perf/mtp-pairwise.md), ces
-/// requêtes restent donc en AR. Ailleurs, kill-switch
+/// Is sampled MTP admitted for this model? Disabled on an MoE trunk:
+/// 0.94 to 0.99x the AR measured (gate G5, docs/perf/mtp-pairwise.md), so these
+/// requests stay on AR. Elsewhere, kill-switch
 /// `SARAGOSSA_RUST_MTP_SAMPLED=0`.
 pub(crate) fn sampled_for(config: &saragossa::ModelConfig) -> bool {
     saragossa::runtime_flags::mtp_sampled_enabled() && !config.is_moe()
 }
 
-/// Température admise par le decode MTP : greedy, ou toute température finie
-/// strictement positive quand l'échantillonnage lossless est activé
-/// (cf. [`sampled_for`], résolu par l'appelant pour son modèle).
+/// Temperature admitted by the MTP decode: greedy, or any finite strictly
+/// positive temperature when lossless sampling is enabled
+/// (see [`sampled_for`], resolved by the caller for its model).
 fn temperature_supported(temperature: f32, sampled: bool) -> bool {
     temperature.abs() <= f32::EPSILON || (sampled && temperature.is_finite() && temperature > 0.0)
 }
 
-/// Le MTP vérifie le greedy non contraint et, par défaut, l'échantillonnage
-/// (accept/reject lossless) quand `sampled` (cf. [`sampled_for`]) l'admet. Les
-/// stop sequences sont tenues par le cœur MTP comme par DFlash (sortie de
-/// l'AR, séquence incluse).
+/// MTP verifies unconstrained greedy and, by default, sampling
+/// (lossless accept/reject) when `sampled` (see [`sampled_for`]) admits it. Stop
+/// sequences are honored by the MTP core as by DFlash (output of
+/// the AR, sequence included).
 ///
-/// NOTE: une stop texte est tokenisée seule (`LoadedModel::stop_sequences`) ;
-/// si le modèle l'écrit avec une autre découpe, l'arrêt sur ids manque et le
-/// filtre texte de serve la retire et arrête le decode, streamé ou non.
+/// NOTE: a text stop is tokenized on its own (`LoadedModel::stop_sequences`);
+/// if the model writes it with another split, the stop on ids is missed and the
+/// serve text filter strips it and stops the decode, streamed or not.
 pub(crate) fn supports_options(options: &saragossa::GenerationOptions, sampled: bool) -> bool {
     temperature_supported(options.temperature, sampled) && options.token_constraint.is_none()
 }
 
-/// Indique si une requête doit emprunter le chemin MTP.
+/// Tells whether a request must take the MTP path.
 #[cfg(feature = "serve")]
 pub(super) fn routes_request(
     request: &ChatCompletionRequest,
@@ -136,10 +136,10 @@ pub(super) fn routes_request(
             .is_none_or(|temperature| temperature_supported(temperature, sampled))
 }
 
-/// Renvoie la profondeur draft MTP, avec un minimum strict de un.
+/// Returns the MTP draft depth, with a strict minimum of one.
 ///
-/// Défaut 2 depuis le 2026-10-15 : plafond de la profondeur adaptative (PW04,
-/// campagne pairwise). `SARAGOSSA_RUST_MTP_MAX_DRAFT=1` rétablit le D1.
+/// Default 2 since 2026-10-15: cap of the adaptive depth (PW04,
+/// pairwise campaign). `SARAGOSSA_RUST_MTP_MAX_DRAFT=1` restores D1.
 pub(crate) fn max_draft_tokens() -> usize {
     saragossa::runtime_flags::env_var(MTP_MAX_DRAFT_ENV)
         .and_then(|value| value.parse::<usize>().ok())
@@ -147,7 +147,7 @@ pub(crate) fn max_draft_tokens() -> usize {
         .unwrap_or(2)
 }
 
-/// Convertit les métriques spéculatives vers le contrat de métriques serveur.
+/// Converts the speculative metrics to the server metrics contract.
 #[cfg(feature = "serve")]
 pub(super) fn into_generation_output(
     output: SpeculativeOutput,
@@ -178,7 +178,7 @@ mod tests {
 
     #[cfg(feature = "serve")]
     fn request(json: &str) -> ChatCompletionRequest {
-        serde_json::from_str(json).expect("invariant: requête test valide")
+        serde_json::from_str(json).expect("invariant: valid test request")
     }
 
     #[test]
@@ -188,12 +188,12 @@ mod tests {
             "num_attention_heads": 1, "num_key_value_heads": 1,
             "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "vocab_size": 3
         }))
-        .expect("invariant: configuration test valide");
+        .expect("invariant: valid test configuration");
         let mut mtp = saragossa::MtpWeightsInfo::default();
-        // Ni sidecar ni tenseurs embarqués : la raison de l'avertissement.
+        // Neither sidecar nor embedded tensors: the reason for the warning.
         assert!(
             inactive_reason(&config, &mtp, crate::RuntimeKind::Metal, None)
-                .is_some_and(|reason| reason.starts_with("aucune tête MTP"))
+                .is_some_and(|reason| reason.starts_with("no MTP head"))
         );
         mtp.path = Some("mtp.safetensors".into());
         assert!(!supports_model(
@@ -229,9 +229,9 @@ mod tests {
             crate::RuntimeKind::Metal,
             None
         ));
-        // Tronc MoE : seulement avec la tête désignée explicitement.
+        // MoE trunk: only with the explicitly designated head.
         let explicit = std::path::Path::new("mtp.safetensors");
-        let other = std::path::Path::new("autre.safetensors");
+        let other = std::path::Path::new("other.safetensors");
         assert!(supports_model(
             &config,
             &mtp,
@@ -337,7 +337,7 @@ mod tests {
         assert!(decode_enabled(None));
         assert!(decode_enabled(Some("1")));
         for value in ["0", " false ", "OFF"] {
-            assert!(!decode_enabled(Some(value)), "{value} doit désactiver MTP");
+            assert!(!decode_enabled(Some(value)), "{value} must disable MTP");
         }
     }
 

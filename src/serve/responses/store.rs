@@ -1,8 +1,8 @@
-//! Stockage en mémoire des réponses `/v1/responses` (`store`, défaut `true`).
+//! In-memory storage of `/v1/responses` responses (`store`, default `true`).
 //!
-//! Borné en nombre, en octets (`--responses-store-mib`) et en âge ; jamais
-//! écrit sur disque. Le verrou ne couvre que la lecture ou l'insertion d'une
-//! entrée : la génération se fait hors verrou, sur des copies `Arc`.
+//! Bounded by count, bytes (`--responses-store-mib`) and age; never
+//! written to disk. The lock only covers reading or inserting an
+//! entry: generation runs outside the lock, on `Arc` copies.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// Octets stockés par défaut.
+/// Bytes stored by default.
 pub(in crate::serve) const DEFAULT_STORE_MIB: usize = 64;
-/// Réponses gardées au plus, quelle que soit leur taille.
+/// Maximum number of responses kept, whatever their size.
 const MAX_ENTRIES: usize = 1024;
-/// Âge maximal d'une réponse : au-delà, elle n'est plus lisible ni chaînable.
+/// Maximum age of a response: beyond it, it can no longer be read or chained.
 const TTL: Duration = Duration::from_secs(24 * 3600);
 
-/// Réponse stockée : l'objet `response` final et le contexte d'entrée complet
-/// (historique chaîné puis entrée du tour), items identifiés.
+/// Stored response: the final `response` object and the full input context
+/// (chained history, then the turn's input), with identified items.
 #[derive(Clone)]
 pub(in crate::serve) struct Stored {
     pub response: Arc<Value>,
@@ -26,7 +26,7 @@ pub(in crate::serve) struct Stored {
 }
 
 impl Stored {
-    /// Historique à rejouer pour un tour suivant : entrées puis sorties.
+    /// History to replay for a following turn: inputs, then outputs.
     pub fn history(&self) -> Vec<Value> {
         let mut items = self.input_items.as_ref().clone();
         if let Some(output) = self.response["output"].as_array() {
@@ -50,7 +50,7 @@ struct Inner {
     clock: u64,
 }
 
-/// Magasin partagé par les moteurs et le thread de connexion.
+/// Store shared by the engines and the connection thread.
 pub(in crate::serve) struct ResponseStore {
     inner: Mutex<Inner>,
     max_bytes: usize,
@@ -63,7 +63,7 @@ impl Default for ResponseStore {
 }
 
 impl ResponseStore {
-    /// `max_bytes == 0` désactive le stockage : `store` est alors ignoré.
+    /// `max_bytes == 0` disables storage: `store` is then ignored.
     pub fn new(max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
@@ -76,15 +76,15 @@ impl ResponseStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // Un panic sous verrou laisse au pire une entrée orpheline : la carte reste cohérente.
+        // A panic under the lock leaves at worst an orphan entry: the map stays consistent.
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Stocke une réponse ; une réponse plus grosse que le plafond n'est pas
-    /// gardée. Évince les entrées expirées puis les moins récemment utilisées.
-    /// `false` : réponse refusée (sans id ou plus grosse que le plafond).
+    /// Stores a response; a response larger than the cap is not
+    /// kept. Evicts expired entries, then the least recently used.
+    /// `false`: response rejected (no id or larger than the cap).
     #[must_use]
     pub fn insert(&self, response: Value, input_items: Vec<Value>) -> bool {
         self.insert_at(response, input_items, Instant::now())
@@ -105,8 +105,8 @@ impl ResponseStore {
         if let Some(old) = inner.entries.remove(&id) {
             inner.bytes -= old.bytes;
         }
-        // ponytail: recherche linéaire du LRU, O(n) avec n <= 1024 ; passer
-        // à une liste ordonnée si le plafond d'entrées grandit.
+        // ponytail: linear LRU search, O(n) with n <= 1024; switch to an
+        // ordered list if the entry cap grows.
         while inner.entries.len() >= MAX_ENTRIES || inner.bytes + bytes > self.max_bytes {
             let Some(oldest) = inner
                 .entries
@@ -136,7 +136,7 @@ impl ResponseStore {
         true
     }
 
-    /// Lit une réponse non expirée et la marque comme récente.
+    /// Reads a non-expired response and marks it as recent.
     pub fn get(&self, id: &str) -> Option<Stored> {
         self.get_at(id, Instant::now())
     }
@@ -158,7 +158,7 @@ impl ResponseStore {
         Some(entry.stored.clone())
     }
 
-    /// Supprime une réponse ; `false` si elle était absente.
+    /// Deletes a response; `false` if it was absent.
     pub fn delete(&self, id: &str) -> bool {
         self.lock().remove(id)
     }
@@ -201,13 +201,13 @@ mod tests {
         let store = ResponseStore::new(one * 2);
         assert!(store.insert(response("r0", "x"), Vec::new()));
         assert!(store.insert(response("r1", "x"), Vec::new()));
-        assert!(store.get("r0").is_some(), "r0 devient le plus récent");
+        assert!(store.get("r0").is_some(), "r0 becomes the most recent");
         assert!(store.insert(response("r2", "x"), Vec::new()));
-        assert!(store.get("r1").is_none(), "r1 évincé (LRU)");
+        assert!(store.get("r1").is_none(), "r1 evicted (LRU)");
         assert!(store.get("r0").is_some() && store.get("r2").is_some());
         assert!(!store.insert(response("big", &"x".repeat(one * 2)), Vec::new()));
-        assert!(store.get("big").is_none(), "plus gros que le plafond");
-        assert!(store.get("r0").is_some(), "le refus n'évince rien");
+        assert!(store.get("big").is_none(), "larger than the cap");
+        assert!(store.get("r0").is_some(), "the rejection evicts nothing");
     }
 
     #[test]
@@ -223,7 +223,7 @@ mod tests {
                 .map(|h| (h[0]["role"].clone(), h[1]["role"].clone())),
             Some((json!("user"), json!("assistant")))
         );
-        assert!(store.get_at("r", now + TTL).is_none(), "expirée");
+        assert!(store.get_at("r", now + TTL).is_none(), "expired");
         store.insert_at(response("r", "b"), Vec::new(), now);
         assert!(store.delete("r"));
         assert!(!store.delete("r"));
