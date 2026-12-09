@@ -7,7 +7,7 @@ deterministic CPU computation, transport without real weights, parser
 robustness, and user-facing quality on local snapshots. CPU coverage does not
 measure audio quality or Metal parity.
 
-Audit points 1–6 are handled on the TTS fix branch; that branch does not
+Audit points 1–6 are handled on the TTS fix branch; this branch does not
 change their oracles. Point 7 is reserved and documented in
 [tests/fixtures/wer](../tests/fixtures/wer/README.md), with no download.
 

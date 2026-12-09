@@ -10,7 +10,7 @@ environment variable. Search order, the first match wins:
    and `model.safetensors`);
 3. the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME` or `~/.cache/huggingface/hub`):
    a snapshot whose `README.md` declares a `base_model` (`Qwen/Qwen3.8-27B`)
-   and whose name is a prefix of the model name (`Qwen3.8-27B-4bit`).
+   and whose declared base-model name is a prefix of the model name (`Qwen3.8-27B-4bit`).
 
 A discovered drafter (cases 2 and 3) must match the model's `hidden_size`,
 `num_target_layers` and, if it declares one, `vocab_size`; otherwise it is

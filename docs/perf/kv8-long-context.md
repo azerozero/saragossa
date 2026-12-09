@@ -48,7 +48,7 @@ the bound.
 - Q3 = 99 %: `prefill-bf16.md` measures 99.8 % (511/512) for a KV dtype
   change. 99 % allows 1 diverging step in 100, no more.
 - M1 = 0.60: q8 stores 1 byte per value plus a scale and bias per group of
-  64: the expected ratio is ≈ 0.53; 0.60 absorbs the layers folded back to bf16.
+  64: the expected ratio is ≈ 0.53; 0.60 absorbs the layers that fall back to bf16.
 - M2 = −5 %: below this gain, the complexity of a length-dependent default is
   not justified; the peak also depends on prefill, not only on the KV.
 - V1 = V2: 0.98 tolerates the machine's ABBA noise (2 %), without accepting a
