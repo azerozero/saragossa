@@ -139,3 +139,9 @@ required-features = ["decision"]
 [[example]]
 name = "letters_bench"
 required-features = ["decision"]
+
+[lints.clippy]
+# NOTE: Clippy 1.100 suggests `as_chunks` once the MSRV reaches 1.88. The
+# rewrite changes the iterated item type in hot CPU loops; adopt it per module
+# with a measured change, not as part of a toolchain bump.
+chunks_exact_to_as_chunks = "allow"
