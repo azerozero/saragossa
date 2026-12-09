@@ -57,6 +57,7 @@ pub mod sse;
 pub mod tensor;
 #[cfg(feature = "embed")]
 pub mod text_embedder;
+pub mod thermal_guard;
 pub mod tokenizer;
 #[cfg(feature = "tts")]
 pub mod tts;

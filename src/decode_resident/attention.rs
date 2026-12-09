@@ -617,6 +617,8 @@ struct AdoptedKv {
 impl Drop for AdoptedKv {
     fn drop(&mut self) {
         let command_buffer = self.queue.new_command_buffer();
+        // Empty drain: must stay possible under a thermal pause to release
+        // the leases after already committed work, without any compute.
         command_buffer.commit();
         command_buffer.wait_until_completed();
     }

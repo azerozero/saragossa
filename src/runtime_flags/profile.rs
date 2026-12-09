@@ -119,7 +119,7 @@ pub struct ServeSection {
     pub auto_yield_dynamic: Option<bool>,
     /// Secondes d'inactivité avant de rendre la part configurée (défaut 60).
     pub auto_yield_idle_secs: Option<u64>,
-    /// Équivalent de `--power` : `default`, `quiet` ou `auto` (batterie seule).
+    /// Équivalent de `--power` : `default`, `quiet`, `auto` (batterie seule) ou `guarded`.
     pub power: Option<String>,
     /// Équivalent de `--power-temp-c` : seuil de température GPU du mode silencieux.
     pub power_temp_c: Option<f64>,
@@ -263,10 +263,10 @@ impl Profile {
             }
         }
         if let Some(power) = &self.serve.power {
-            if !matches!(power.as_str(), "default" | "quiet" | "auto") {
+            if !matches!(power.as_str(), "default" | "quiet" | "auto" | "guarded") {
                 return Err(err(
                     "serve.power",
-                    "attendu \"default\", \"quiet\" ou \"auto\"",
+                    "attendu \"default\", \"quiet\", \"auto\" ou \"guarded\"",
                 ));
             }
         }
@@ -674,6 +674,14 @@ mod tests {
         assert_eq!(env["SARAGOSSA_SERVE_QUEUE"], "3");
         assert_eq!(env["SARAGOSSA_SERVE_MEMORY_HEADROOM_BYTES"], "0");
         assert!(!env.contains_key("SARAGOSSA_SERVE_MODEL_POOL"));
+    }
+
+    #[test]
+    fn guarded_profile_preserves_explicit_temperature() {
+        let p = Profile::parse("[serve]\npower = \"guarded\"\npower_temp_c = 60\n")
+            .expect("invariant: valid guarded profile");
+        assert_eq!(p.serve.power.as_deref(), Some("guarded"));
+        assert_eq!(p.serve.power_temp_c, Some(60.0));
     }
 
     #[test]

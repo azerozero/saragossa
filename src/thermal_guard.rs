@@ -1,0 +1,241 @@
+//! Admission of new Metal submissions while the GPU cools down.
+//!
+//! The mode stays opt-in. Already submitted commands are not cancelled.
+//! A stale reading closes the gate; after 10 s without permission the request
+//! fails explicitly instead of taking the GPU back or waiting forever.
+
+use crate::{InferError, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+struct State {
+    paused: bool,
+    sampled: Option<Instant>,
+}
+
+struct Gate {
+    enabled: AtomicBool,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            state: Mutex::new(State {
+                paused: true,
+                sampled: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        // Closed until the first reading, even if the sensor thread fails.
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    fn publish(&self, paused: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.paused = paused;
+            state.sampled = Some(Instant::now());
+            self.changed.notify_all();
+        }
+        // A poisoned mutex never reopens admission.
+    }
+
+    #[cfg_attr(not(gpu_metal), allow(dead_code))]
+    fn submit<T>(
+        &self,
+        timeout: Duration,
+        max_age: Duration,
+        submit: impl FnOnce() -> T,
+    ) -> Result<T> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return Ok(submit());
+        }
+        let started = Instant::now();
+        let mut state = self.state.lock().map_err(|_| paused_error())?;
+        loop {
+            let fresh = state.sampled.is_some_and(|at| at.elapsed() <= max_age);
+            if !state.paused && fresh {
+                // The lock only covers commit (non-blocking), never a wait for
+                // GPU completion. A concurrent close cannot overtake this commit.
+                return Ok(submit());
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(paused_error());
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| paused_error())?;
+            state = next;
+        }
+    }
+}
+
+#[cfg_attr(not(gpu_metal), allow(dead_code))]
+fn paused_error() -> InferError {
+    InferError::Config(
+        "GPU submission paused: cooling down or thermal sensor unavailable (10 s maximum wait)"
+            .into(),
+    )
+}
+
+static GATE: Gate = Gate::new();
+
+/// Closes admission until the regulator publishes its first valid reading.
+/// Call before loading a model or starting the engines.
+pub fn arm() {
+    GATE.arm();
+}
+
+/// Publishes a regulator reading. `true` pauses new submissions.
+/// When the sensor is missing, the caller must publish `true`.
+pub fn publish(paused: bool) {
+    GATE.publish(paused);
+}
+
+/// Commits a buffer without waiting for completion, once thermally admitted.
+#[cfg(gpu_metal)]
+pub(crate) fn commit(buffer: &metal::CommandBufferRef) -> Result<()> {
+    #[cfg(test)]
+    test_admission()?;
+    GATE.submit(Duration::from_secs(10), Duration::from_secs(3), || {
+        buffer.commit()
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REMAINING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Thread-local injection for tests, leaving the production gate untouched.
+#[cfg(test)]
+pub(crate) fn reject_after_for_test<T>(accepted: usize, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_REMAINING.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_REMAINING.replace(Some(accepted)));
+    work()
+}
+
+#[cfg(test)]
+fn test_admission() -> Result<()> {
+    match TEST_REMAINING.get() {
+        Some(0) => Err(paused_error()),
+        Some(left) => {
+            TEST_REMAINING.set(Some(left - 1));
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    const WAIT: Duration = Duration::from_millis(100);
+    const AGE: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn disabled_does_not_require_a_sensor() {
+        assert_eq!(
+            Gate::new()
+                .submit(WAIT, AGE, || 7)
+                .expect("invariant: gate disabled"),
+            7
+        );
+    }
+
+    #[test]
+    fn no_work_before_first_sample_or_when_paused() {
+        let gate = Gate::new();
+        gate.arm();
+        let calls = AtomicUsize::new(0);
+        assert!(gate
+            .submit(Duration::ZERO, AGE, || calls
+                .fetch_add(1, Ordering::Relaxed))
+            .is_err());
+        gate.publish(true);
+        assert!(gate
+            .submit(Duration::ZERO, AGE, || calls
+                .fetch_add(1, Ordering::Relaxed))
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stale_permission_never_submits() {
+        let gate = Gate::new();
+        gate.arm();
+        gate.publish(false);
+        gate.state.lock().expect("invariant: fresh mutex").sampled =
+            Instant::now().checked_sub(Duration::from_secs(4));
+        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
+    }
+
+    #[test]
+    fn cooling_wakes_waiters_without_changing_their_work() {
+        let gate = Gate::new();
+        gate.arm();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| gate.submit(Duration::from_secs(2), AGE, || 42));
+            gate.publish(false);
+            assert_eq!(
+                work.join()
+                    .expect("invariant: test thread")
+                    .expect("invariant: fresh reading"),
+                42
+            );
+        });
+    }
+
+    #[test]
+    fn pause_wait_is_bounded() {
+        let gate = Gate::new();
+        gate.arm();
+        let started = Instant::now();
+        assert!(gate
+            .submit(Duration::from_millis(5), AGE, || unreachable!())
+            .is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn injection_rejects_exactly_after_budget_and_restores_on_unwind() {
+        let result = std::panic::catch_unwind(|| {
+            reject_after_for_test(1, || {
+                assert!(test_admission().is_ok());
+                assert!(test_admission().is_err());
+                assert!(test_admission().is_err());
+                panic!("test interruption");
+            });
+        });
+        assert!(result.is_err());
+        assert!(test_admission().is_ok());
+    }
+
+    #[test]
+    fn refused_submission_does_not_poison_next_request() {
+        let gate = Gate::new();
+        gate.arm();
+        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
+        gate.publish(false);
+        assert_eq!(
+            gate.submit(WAIT, AGE, || 23).expect("invariant: gate open"),
+            23
+        );
+        gate.publish(true);
+        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
+    }
+}

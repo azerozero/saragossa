@@ -986,7 +986,7 @@ mod tests {
             kernels.encode_linear_state_rollback(encoder, &ctrl, &state, &row0, &pre)?;
         }
         encoder.end_encoding();
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
         wait_for_completion(command_buffer)?;
 
         let mut cpu_ctrl = init;

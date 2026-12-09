@@ -69,7 +69,7 @@ impl CausalDecoder {
             Some(sample),
         )?;
         crate::metal_backend::wait_for_completion(&inflight.command_buffer)?;
-        if let Some(readback) = inflight.logits_readback {
+        if let Some(readback) = inflight.logits_readback.as_ref() {
             let logits = crate::metal_backend::read_f32_buffer(
                 readback.lease.tensor().buffer(),
                 readback.len,
@@ -211,7 +211,7 @@ impl CausalDecoder {
             logits.tensor().buffer(),
         )?;
         encoder.end_encoding();
-        crate::metal_backend::commit_nonblocking(command_buffer);
+        crate::metal_backend::commit_nonblocking(command_buffer)?;
         crate::metal_backend::wait_for_completion(command_buffer)?;
         #[cfg(test)]
         REFERENCE_INITIAL_PROJECTIONS.with(|count| count.set(count.get() + 1));
@@ -250,6 +250,7 @@ impl CausalDecoder {
         crate::metal_backend::wait_for_completion(&inflight.command_buffer)?;
         let readback = inflight
             .logits_readback
+            .as_ref()
             .ok_or_else(|| InferError::Metal("logits résidents absents".into()))?;
         crate::metal_backend::read_f32_buffer(readback.lease.tensor().buffer(), readback.len)
     }
@@ -643,7 +644,7 @@ impl CausalDecoder {
         // Section lm_head (instrumentée) ou commit unique du token (chemin 1c.4).
         let lmhead_started = timer.map(|_| Instant::now());
         encoder.end_encoding();
-        crate::metal_backend::commit_nonblocking(command_buffer);
+        crate::metal_backend::commit_nonblocking(command_buffer)?;
         if let (Some(timer), Some(started)) = (timer, lmhead_started) {
             timer.record_lmhead(started.elapsed().as_nanos());
         }

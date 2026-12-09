@@ -1257,7 +1257,7 @@ impl MetalExecutor {
             topk,
         )?;
         warmup_encoder.end_encoding();
-        warmup.commit();
+        crate::thermal_guard::commit(warmup)?;
         warmup.wait_until_completed();
         ensure_completed(warmup.status())?;
 
@@ -1278,7 +1278,7 @@ impl MetalExecutor {
         let encode_us = encode_started.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
         encoder.end_encoding();
         let wait_started = std::time::Instant::now();
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
         command_buffer.wait_until_completed();
         let wait_us = wait_started.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
         ensure_completed(command_buffer.status())?;

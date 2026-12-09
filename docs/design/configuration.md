@@ -35,3 +35,36 @@ quantizations, tokenizer, MTP/DFlash sidecars and classifier embedder
 are chosen at load time: changing them requires at minimum draining,
 invalidating the caches and reloading the model. A profile never resets
 an already read `OnceLock` and never reinterprets a cache under another layout.
+
+## Early thermal protection (experimental)
+
+`serve --power guarded --power-temp-c 60` (or `serve.power = "guarded"` in a
+profile) enables the protection on macOS Metal, on AC power and on battery.
+The same mode exists in `run`. It stays opt-in and has not yet been validated
+for thermal overshoot on real hardware.
+
+The controller uses the maximum of the readable SMC GPU sensors, its slope over
+the latest readings and `NSProcessInfo.thermalState`. It slows down before the
+target, suspends new Metal submissions close to it and resumes them gradually
+after two seconds below the target minus 5 °C. An Apple `critical` state also
+closes admission. Fans stay managed by macOS. Kernels and numerical choices are
+unchanged.
+
+This is not a hardware cap: an already submitted kernel can finish, the
+temperature can still rise, other applications can heat the machine and some
+sensors can be missing. The mode aims to reduce the engine's contribution. It
+can strongly reduce tok/s.
+
+Before the first reading, when the temperature is missing, or when the last
+reading is more than three seconds old, no new compute submission is admitted.
+After ten seconds waiting at the same point, the request fails with an explicit
+cooling/sensor error, without silent fallback. A disconnect can therefore wait
+for this bound before releasing the engine. An SSE response that has already
+started can be interrupted; it must not be treated as a complete generation.
+Empty drain commands stay admitted to release the resources of work already
+engaged.
+
+System reference: [Apple thermal states](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum).
+The validation criteria are the maximum overshoot and its duration, the
+suspended time, the end-to-end latency and token identity, with the same model
+and prompt. No "never above 60 °C" guarantee is made.

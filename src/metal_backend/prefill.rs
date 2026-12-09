@@ -900,7 +900,7 @@ impl MetalExecutor {
         let encode_us = encode_started.elapsed().as_micros();
         encoder_guard.end();
         let wait_started = std::time::Instant::now();
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
         command_buffer.wait_until_completed();
         let wait_us = wait_started.elapsed().as_micros();
         ensure_completed(command_buffer.status())?;
