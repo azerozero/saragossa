@@ -21,6 +21,8 @@
 
 use std::collections::VecDeque;
 
+mod guarded;
+
 /// Mode d'alimentation demandé.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Power {
@@ -30,13 +32,15 @@ pub(crate) enum Power {
     Quiet,
     /// Régulation sur batterie seulement.
     Auto,
+    /// Early throttling and pause of new submissions.
+    Guarded,
 }
 
 /// Réglage du mode silencieux.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PowerConfig {
     pub(crate) mode: Power,
-    /// Seuil de température GPU moyenne (°C).
+    /// GPU target (°C): average in quiet/auto, readable maximum in guarded.
     pub(crate) temp_c: f64,
     /// Plafond de puissance système moyenne (W).
     pub(crate) watts: f64,
@@ -64,8 +68,9 @@ pub(crate) fn parse_mode(value: &str) -> Result<Power, String> {
         "default" => Ok(Power::Default),
         "quiet" => Ok(Power::Quiet),
         "auto" => Ok(Power::Auto),
+        "guarded" => Ok(Power::Guarded),
         other => Err(format!(
-            "--power attend default, quiet ou auto, reçu {other}"
+            "--power attend default, quiet, auto ou guarded, reçu {other}"
         )),
     }
 }
@@ -171,6 +176,10 @@ pub(crate) fn spawn(config: PowerConfig) {
     }
     #[cfg(gpu_metal)]
     {
+        if config.mode == Power::Guarded {
+            saragossa::thermal_guard::arm();
+            saragossa::runtime_flags::set_power_share(MIN_SHARE);
+        }
         let spawned = std::thread::Builder::new()
             .name("power-quiet".into())
             .spawn(move || sensors::run(config));
@@ -376,6 +385,10 @@ mod sensors {
 
     pub(super) fn run(config: PowerConfig) {
         let smc = Smc::open();
+        if config.mode == Power::Guarded {
+            run_guarded(config, smc);
+            return;
+        }
         match &smc {
             Some(smc) => eprintln!(
                 "saragossa power: mode {:?}, GPU ≤ {} °C, système ≤ {} W ({} capteurs GPU, {} ventilateurs)",
@@ -410,6 +423,74 @@ mod sensors {
                     smc.as_ref().and_then(Smc::fan_rpm).map(|r| r.round())
                 );
                 logged = Some(share);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    // SAFETY: links the system framework for the NSProcessInfo singleton;
+    // this block exposes no symbol or pointer.
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    fn thermal_state() -> super::guarded::ThermalState {
+        use super::guarded::ThermalState;
+        use objc::runtime::{Class, Object, Sel};
+        use objc::Message;
+        let Some(class) = Class::get("NSProcessInfo") else {
+            return ThermalState::Critical;
+        };
+        // SAFETY: Foundation is linked; argument-less processInfo returns the
+        // NSProcessInfo singleton, alive for the whole process lifetime.
+        let info =
+            unsafe { class.send_message::<_, *mut Object>(Sel::register("processInfo"), ()) };
+        let Ok(info) = info else {
+            return ThermalState::Critical;
+        };
+        if info.is_null() {
+            return ThermalState::Critical;
+        }
+        // SAFETY: info is the non-null singleton above; argument-less
+        // thermalState returns NSProcessInfoThermalState, an NSInteger.
+        let raw = unsafe { (&*info).send_message::<_, isize>(Sel::register("thermalState"), ()) };
+        match raw {
+            Ok(0) => ThermalState::Nominal,
+            Ok(1) => ThermalState::Fair,
+            Ok(2) => ThermalState::Serious,
+            _ => ThermalState::Critical,
+        }
+    }
+
+    fn run_guarded(config: PowerConfig, smc: Option<Smc>) {
+        let start = std::time::Instant::now();
+        let mut regulator = super::guarded::Guarded::new();
+        let mut previous = None;
+        let mut last_sampled = None;
+        loop {
+            let sampled = std::time::Instant::now();
+            let max_temp = smc.as_ref().and_then(|smc| {
+                smc.gpu_keys
+                    .iter()
+                    .filter_map(|&key| smc.read_f32(key))
+                    .filter(|t| t.is_finite() && *t > 0.0 && *t < 150.0)
+                    .reduce(f64::max)
+            });
+            let watts = smc.as_ref().and_then(|s| s.reading().watts);
+            let state = thermal_state();
+            // The gate closes 3 s after the previous acquisition; if that
+            // already happened, this reading must not reopen it directly.
+            if last_sampled
+                .is_some_and(|last: std::time::Instant| last.elapsed() > Duration::from_secs(3))
+            {
+                regulator.reset_after_stale_publication();
+            }
+            let decision = regulator.push(config, sampled - start, max_temp, watts, state);
+            saragossa::runtime_flags::set_power_share(decision.share);
+            saragossa::thermal_guard::publish(decision.paused, sampled);
+            last_sampled = Some(sampled);
+            if previous != Some(decision) {
+                eprintln!("saragossa power guarded: paused={} share={} target={} GPU_max={max_temp:?} state={state:?}", decision.paused, decision.share, config.temp_c);
+                previous = Some(decision);
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -508,6 +589,7 @@ mod tests {
     #[test]
     fn parses_flags() {
         assert_eq!(parse_mode("quiet"), Ok(Power::Quiet));
+        assert_eq!(parse_mode("guarded"), Ok(Power::Guarded));
         assert!(parse_mode("silent").is_err());
         assert_eq!(parse_bounded("--power-watts", "25", 5.0, 300.0), Ok(25.0));
         assert!(parse_bounded("--power-watts", "1", 5.0, 300.0).is_err());

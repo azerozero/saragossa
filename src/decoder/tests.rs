@@ -9,6 +9,9 @@ use super::*;
 mod gemma4_oracles;
 #[path = "mtp_generation_tests.rs"]
 mod mtp_generation_tests;
+#[cfg(all(gpu_metal, feature = "devtools"))]
+#[path = "thermal_tests.rs"]
+mod thermal_tests;
 use crate::oracle::assert_close_abs as assert_close;
 use safetensors::{serialize, Dtype, View};
 use std::borrow::Cow;

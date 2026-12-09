@@ -36,6 +36,59 @@ pub(super) struct ResidentDecodeInflight {
 }
 
 #[cfg(gpu_metal)]
+impl Drop for ResidentDecodeInflight {
+    fn drop(&mut self) {
+        // An admission error on the next step or an interrupted callback can
+        // skip the explicit pipeline drain. Each value only holds an already
+        // committed buffer: wait for it before returning the scratch leases,
+        // without going through the thermal admission gate again.
+        self.command_buffer.wait_until_completed();
+    }
+}
+
+#[cfg(all(test, gpu_metal))]
+mod thermal_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Metal device and the GPU lock"]
+    fn inflight_drop_drains_under_rejection_and_unwind() -> Result<()> {
+        let device = metal::Device::system_default()
+            .ok_or_else(|| InferError::Metal("Metal device missing".into()))?;
+        let queue = device.new_command_queue();
+        for unwind in [false, true] {
+            let output = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
+            let command = queue.new_command_buffer();
+            let encoder = command.new_blit_command_encoder();
+            encoder.fill_buffer(&output, metal::NSRange::new(0, 4), 0x7f);
+            encoder.end_encoding();
+            crate::thermal_guard::commit(command)?;
+            let inflight = ResidentDecodeInflight {
+                command_buffer: command.to_owned(),
+                index: output.clone(),
+                logits_readback: None,
+                _owned: vec![output.clone()],
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::thermal_guard::reject_after_for_test(0, || {
+                    let _pending = inflight;
+                    if unwind {
+                        panic!("pipeline callback interruption");
+                    }
+                });
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert_eq!(command.status(), metal::MTLCommandBufferStatus::Completed);
+            assert_eq!(
+                crate::metal_backend::read_u32_buffer(&output, 1)?,
+                [0x7f7f_7f7f]
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(gpu_metal)]
 pub(super) struct ResidentLogitsReadback {
     pub(super) lease: crate::decode_resident::ScratchLease,
     pub(super) len: usize,

@@ -252,7 +252,7 @@ pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Resul
     if commit_components_enabled() {
         let label = COMMIT_LABEL.with(std::cell::Cell::get);
         let started = std::time::Instant::now();
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
         command_buffer.wait_until_completed();
         record_commit_component(label, started.elapsed().as_secs_f64());
         duty_pause(command_buffer);
@@ -261,12 +261,12 @@ pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Resul
     if decode_profile_enabled() {
         DECODE_PROFILE_CB.fetch_add(1, Relaxed);
         let started = std::time::Instant::now();
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
         command_buffer.wait_until_completed();
         DECODE_PROFILE_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         DECODE_PROFILE_GPU_NS.fetch_add(command_buffer_gpu_ns(command_buffer), Relaxed);
     } else {
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
         command_buffer.wait_until_completed();
     }
     duty_pause(command_buffer);
@@ -291,9 +291,9 @@ pub(crate) fn commit_and_wait_with(
     let components = commit_components_enabled();
     let started = std::time::Instant::now();
     if components {
-        command_buffer.commit();
+        crate::thermal_guard::commit(command_buffer)?;
     } else {
-        commit_nonblocking(command_buffer);
+        commit_nonblocking(command_buffer)?;
     }
     let drain = DrainOnDrop(Some(|| command_buffer.wait_until_completed()));
     #[cfg(feature = "devtools")]
@@ -389,12 +389,12 @@ pub fn dump_commit_components() {
     }
 }
 
-pub(crate) fn commit_nonblocking(command_buffer: &metal::CommandBufferRef) {
+pub(crate) fn commit_nonblocking(command_buffer: &metal::CommandBufferRef) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     if decode_profile_enabled() {
         DECODE_PROFILE_CB.fetch_add(1, Relaxed);
     }
-    command_buffer.commit();
+    crate::thermal_guard::commit(command_buffer)
 }
 
 pub(crate) fn wait_for_completion(command_buffer: &metal::CommandBufferRef) -> Result<()> {

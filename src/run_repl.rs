@@ -130,7 +130,7 @@ mod olala {
 
 fn print_run_help() {
     println!(
-        "Usage: saragossa run <chemin|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W]\n\nCtrl-D quitte le REPL. HF_TOKEN ou HUGGING_FACE_HUB_TOKEN est requis pour les modèles gated."
+        "Usage: saragossa run <chemin|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W]\n\nCtrl-D quitte le REPL. HF_TOKEN ou HUGGING_FACE_HUB_TOKEN est requis pour les modèles gated."
     );
 }
 

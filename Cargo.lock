@@ -2194,6 +2194,7 @@ dependencies = [
  "mach-sys",
  "md5",
  "metal",
+ "objc",
  "proptest",
  "quinn",
  "rayon",

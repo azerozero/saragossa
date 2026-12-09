@@ -177,6 +177,7 @@ impl ServeArgs {
             mode: match profile.serve.power.as_deref() {
                 Some("quiet") => crate::power_mode::Power::Quiet,
                 Some("auto") => crate::power_mode::Power::Auto,
+                Some("guarded") => crate::power_mode::Power::Guarded,
                 _ => crate::power_mode::Power::Default,
             },
             temp_c: profile
@@ -505,7 +506,7 @@ pub(super) fn help_text() -> String {
         "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
-         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
+         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
          Config: optional TOML profile (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI/--set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
@@ -535,6 +536,9 @@ pub(super) fn help_text() -> String {
          off on an M5 Max (about 5 tok/s on a 27B); --power auto does \
          it on battery only. Unreadable sensors pin the share to 25. Combined with \
          --gpu-share and --auto-yield by minimum; SARAGOSSA_RUST_POWER_QUIET=0 disables it.\n\
+         Guarded mode: --power guarded anticipates heating using the maximum readable GPU sensor,\n\
+         pauses new Metal submissions near --power-temp-c and resumes after cooling.\n\
+         Missing/stale sensors close admission; a wait over 10 s fails the request. This is not a hardware temperature guarantee.\n\
          Priorities: --background-model ID (repeatable, serve.background_models) marks a \
          chat model as background; while any other request runs (realtime: audio routes, \
          chat on other models), background generation drops to --background-share N \
@@ -694,6 +698,27 @@ fn parse_positive_usize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_power_mode_is_opt_in_and_parses_target() {
+        let off = ServeArgs::parse(["--model", "a=/x/a"].map(String::from))
+            .expect("invariant: valid minimal arguments");
+        assert_eq!(off.power.mode, crate::power_mode::Power::Default);
+        let guarded = ServeArgs::parse(
+            [
+                "--model",
+                "a=/x/a",
+                "--power",
+                "guarded",
+                "--power-temp-c",
+                "60",
+            ]
+            .map(String::from),
+        )
+        .expect("invariant: valid guarded arguments");
+        assert_eq!(guarded.power.mode, crate::power_mode::Power::Guarded);
+        assert_eq!(guarded.power.temp_c, 60.0);
+    }
 
     #[test]
     fn idle_unload_secs_defaults_to_off_and_parses() {
