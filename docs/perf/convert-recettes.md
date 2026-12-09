@@ -1,106 +1,106 @@
-# Recettes `saragossa convert` : imatrix, GPTQ, mixte — Qwen3.8-27B (22-26 nov. 2026)
+# `saragossa convert` recipes: imatrix, GPTQ, mixed — Qwen3.8-27B (Nov. 22-26, 2026)
 
-Verdict : **le défaut reste (a), `convert` u4 par moindres carrés.** `--imatrix`
-(b) donne la meilleure KL de sélection à budget égal, mais perd 3 à 6 % de débit
-decode en MTP et en DFlash. Il reste donc une option.
+Verdict: **the default stays (a), `convert` u4 by least squares.** `--imatrix`
+(b) gives the best selection KL at equal budget, but loses 3 to 6% of decode
+throughput in MTP and in DFlash. It therefore stays an option.
 
-## Critère pré-enregistré
+## Pre-registered criterion
 
-Le critère a été écrit dans le journal de campagne le 22 nov., avant toute mesure.
-Il est cité tel quel :
+The criterion was written in the campaign log on Nov. 22, before any
+measurement. It is quoted verbatim:
 
-> **Critère du défaut** : parmi les variantes à bpw langage ≤ 4,6, la meilleure KL moyenne de
-> sélection, à condition d'un débit decode ≥ 0,97 × (a) dans chacun des modes AR/MTP/DFlash à 1 k et
-> 16 k. Si son écart apparié à (a) a un IC 95 % qui inclut 0, (a) reste le défaut (pas de
-> corpus requis). (d) et (e) sont hors budget : repères seulement.
+> **Default criterion**: among the variants with language bpw ≤ 4.6, the best mean selection KL,
+> provided decode throughput ≥ 0.97 × (a) in each of the AR/MTP/DFlash modes at 1k and
+> 16k. If its paired gap to (a) has a 95% CI that includes 0, (a) stays the default (no
+> corpus required). (d) and (e) are out of budget: reference points only.
 
-## Variantes et protocole
+## Variants and protocol
 
-| Variante | Recette |
+| Variant | Recipe |
 |---|---|
-| (a) | `saragossa convert` u4 gs64, moindres carrés (défaut actuel) |
-| (b) | (a) + `--imatrix` (moindres carrés pondérés par E[x²]) |
-| (c) | GPTQ u4 gs64 (`tools/quant/gptq.py`, template u4 uniforme) |
-| (d) | mixte ≈ 4,82 bpw, imatrix : u5 `linear_attn` sauf `in_proj_qkv`, u5 `self_attn`, embedding u5, `lm_head` u6 (`--bits-for`) |
+| (a) | `saragossa convert` u4 gs64, least squares (current default) |
+| (b) | (a) + `--imatrix` (least squares weighted by E[x²]) |
+| (c) | GPTQ u4 gs64 (`tools/quant/gptq.py`, uniform u4 template) |
+| (d) | mixed ≈ 4.82 bpw, imatrix: u5 `linear_attn` except `in_proj_qkv`, u5 `self_attn`, u5 embedding, u6 `lm_head` (`--bits-for`) |
 | (e) | u8 |
 
-- Imatrix : `tools/quant/imatrix.py --samples 128 --length 512 --chat` sur un corpus
-  publiable (`tools/quant/calib_corpus.py` : no_robots train + aya_dataset train,
-  937 375 tokens, SHA-256 `c5f353a5…`). Imatrix produite : 497 vecteurs, SHA-256 `94b402ad…`.
-- Disjonction (`tools/quant/calib_disjoint.py`) : contrôle fait avant toute KL contre les 48 prompts réservés.
-  Résultat : 0 SHA exact, 0 préfixe ni n-gramme commun de 64 tokens, 0 contenu après normalisation.
-- Qualité : `chat_kl.py eval --json` sur les 24 prompts de sélection
-  (`tools/quant/sets/selection.json`), 4 608 positions. `paired.py` compare chaque variante à (a) :
-  IC 95 % par bootstrap, 10 000 tirages, graine 0.
-- Budget : `audit_bytes.py`, octets `language_model.*`, `model.language_model.*` et `lm_head.*`
-  / 26 895 998 464 paramètres.
-- Débit : `bench/ab.py`, ordre ABBA, 4 blocs, 8 passages par côté. 256 tokens greedy, prompts demandés de
-  1 024 et 16 384 tokens (1 036 et 16 396 tokens effectifs), caches de préfixe coupés. Les passes rejetées par le harnais
-  (bridage thermique, échec) ont été relancées. Versions retenues : `ab-d-ar-16384-r2`,
-  `ab-d-mtp-16384-r3`, `ab-d-dflash-16384-r5`, les autres en première passe.
+- Imatrix: `tools/quant/imatrix.py --samples 128 --length 512 --chat` on a
+  publishable corpus (`tools/quant/calib_corpus.py`: no_robots train + aya_dataset train,
+  937,375 tokens, SHA-256 `c5f353a5…`). Imatrix produced: 497 vectors, SHA-256 `94b402ad…`.
+- Disjointness (`tools/quant/calib_disjoint.py`): checked before any KL against the 48 reserved prompts.
+  Result: 0 exact SHA, no shared 64-token prefix or n-gram, 0 matching content after normalization.
+- Quality: `chat_kl.py eval --json` on the 24 selection prompts
+  (`tools/quant/sets/selection.json`), 4,608 positions. `paired.py` compares each variant to (a):
+  95% CI by bootstrap, 10,000 draws, seed 0.
+- Budget: `audit_bytes.py`, bytes of `language_model.*`, `model.language_model.*` and `lm_head.*`
+  / 26,895,998,464 parameters.
+- Throughput: `bench/ab.py`, ABBA order, 4 blocks, 8 passes per side. 256 greedy tokens, requested prompts of
+  1,024 and 16,384 tokens (1,036 and 16,396 effective tokens), prefix caches off. Passes rejected by the harness
+  (thermal throttling, failure) were rerun. Versions kept: `ab-d-ar-16384-r2`,
+  `ab-d-mtp-16384-r3`, `ab-d-dflash-16384-r5`, the others from the first pass.
 
-## Qualité
+## Quality
 
-| Variante | bpw langage | KL moy. | top-1 | écart vs (a) | IC 95 % |
+| Variant | language bpw | mean KL | top-1 | gap vs (a) | 95% CI |
 |---|---|---|---|---|---|
-| (a) convert u4 | 4,501 | 0,0323 | 0,937 | — | — |
-| (b) + imatrix | 4,501 | 0,0220 | 0,947 | −0,0104 | [−0,0125 ; −0,0084] |
-| (c) GPTQ | 4,501 | 0,0248 | 0,943 | −0,0075 | [−0,0097 ; −0,0053] |
-| (d) mixte (repère) | 4,818 | 0,0165 | 0,955 | −0,0158 | [−0,0183 ; −0,0135] |
-| (e) u8 (repère) | 8,501 | 0,0007 | 0,991 | −0,0317 | [−0,0356 ; −0,0280] |
+| (a) convert u4 | 4.501 | 0.0323 | 0.937 | — | — |
+| (b) + imatrix | 4.501 | 0.0220 | 0.947 | −0.0104 | [−0.0125 ; −0.0084] |
+| (c) GPTQ | 4.501 | 0.0248 | 0.943 | −0.0075 | [−0.0097 ; −0.0053] |
+| (d) mixed (reference) | 4.818 | 0.0165 | 0.955 | −0.0158 | [−0.0183 ; −0.0135] |
+| (e) u8 (reference) | 8.501 | 0.0007 | 0.991 | −0.0317 | [−0.0356 ; −0.0280] |
 
-(a), (b) et (c) tiennent dans le budget de 4,6 bpw. (b) a la meilleure KL et son IC exclut 0.
-(a) ne reste donc pas défaut d'office : la condition de débit décide.
+(a), (b) and (c) fit within the 4.6 bpw budget. (b) has the best KL and its CI excludes 0.
+(a) therefore does not stay the default automatically: the throughput condition decides.
 
-## Débit decode (ratio variante / (a), IC 95 % du harnais)
+## Decode throughput (ratio variant / (a), harness 95% CI)
 
-| Mode | Contexte | (a) tok/s | (b) tok/s | ratio (b) | IC (b) | ≥ 0,97 | (d) tok/s | ratio (d) |
+| Mode | Context | (a) tok/s | (b) tok/s | ratio (b) | CI (b) | ≥ 0.97 | (d) tok/s | ratio (d) |
 |---|---|---|---|---|---|---|---|---|
-| AR | 1 k | 32,85 | 32,89 | 1,0006 | [0,997 ; 1,004] | oui | 30,84 | 0,937 |
-| AR | 16 k | 30,41 | 30,41 | 0,9961 | [0,982 ; 1,010] | oui | 28,65 | 0,939 |
-| MTP | 1 k | 57,01 | 53,33 | 0,9433 | [0,931 ; 0,956] | **non** | 47,53 | 0,865 |
-| MTP | 16 k | 50,70 | 48,58 | 0,9627 | [0,938 ; 0,989] | **non** | 39,98 | 0,840 |
-| DFlash | 1 k | 56,64 | 53,22 | 0,9376 | [0,934 ; 0,941] | **non** | 48,22 | 0,861 |
-| DFlash | 16 k | 50,73 | 48,64 | 0,9664 | [0,927 ; 1,008] | **non** | 39,82 | 0,835 |
+| AR | 1k | 32.85 | 32.89 | 1.0006 | [0.997 ; 1.004] | yes | 30.84 | 0.937 |
+| AR | 16k | 30.41 | 30.41 | 0.9961 | [0.982 ; 1.010] | yes | 28.65 | 0.939 |
+| MTP | 1k | 57.01 | 53.33 | 0.9433 | [0.931 ; 0.956] | **no** | 47.53 | 0.865 |
+| MTP | 16k | 50.70 | 48.58 | 0.9627 | [0.938 ; 0.989] | **no** | 39.98 | 0.840 |
+| DFlash | 1k | 56.64 | 53.22 | 0.9376 | [0.934 ; 0.941] | **no** | 48.22 | 0.861 |
+| DFlash | 16k | 50.73 | 48.64 | 0.9664 | [0.927 ; 1.008] | **no** | 39.82 | 0.835 |
 
-Les débits sont des médianes par côté. La colonne (a) vient des passes (b) contre (a). Les passes
-(d) contre (a) mesurent (a) à 6 % près de ces valeurs, et le ratio (d) vient du rapport
-de sa propre passe. Le critère porte sur le ratio mesuré. En MTP 1 k et DFlash 1 k, l'IC entier
-est sous 0,97 : le verdict ne dépend pas de cette lecture. Le prefill de (b) est indistinct de (a)
-(0,97 à 1,01). Celui de (d) perd 10 à 12 %.
+Throughputs are per-side medians. The (a) column comes from the (b) versus (a) passes. The (d)
+versus (a) passes measure (a) within 6% of these values, and the (d) ratio comes from the ratio
+of its own pass. The criterion applies to the measured ratio. In MTP 1k and DFlash 1k, the whole CI
+is below 0.97: the verdict does not depend on this reading. The prefill of (b) is indistinguishable from (a)
+(0.97 to 1.01). That of (d) loses 10 to 12%.
 
 ## Verdict
 
-- (b) passe en AR, mais échoue en MTP (0,943 / 0,963) et en DFlash (0,938 / 0,966). Le critère
-  n'est pas rempli : **(a) reste le défaut**. `--imatrix` reste une option.
-- (c) n'a pas de mesure de débit. Le journal du 23 nov. applique le critère en deux temps :
-  meilleure KL d'abord, puis la condition de débit pour ce seul candidat. Dans cette lecture, (c)
-  n'est pas candidat. Si on lit « meilleure KL parmi les variantes qui passent le débit », (c)
-  redevient candidat après l'échec de (b), et son débit reste à mesurer : rien ne le disqualifie.
-- (d), qui n'est qu'un repère, conserve 0,84 à 0,94 fois le débit decode de (a) selon le mode
-  (perte de 6 à 16 %).
-- Dérogation au protocole : la validation aveugle (`tools/quant/sets/validation.json`) n'a pas été
-  ouverte. Le journal prévoyait de l'ouvrir pour la variante retenue, sans exception si celle-ci est
-  (a). Cette dérogation ne change pas l'échec de (b) au seuil de débit.
+- (b) passes in AR, but fails in MTP (0.943 / 0.963) and in DFlash (0.938 / 0.966). The criterion
+  is not met: **(a) stays the default**. `--imatrix` stays an option.
+- (c) has no throughput measurement. The Nov. 23 log applies the criterion in two steps:
+  best KL first, then the throughput condition for that candidate only. In that reading, (c)
+  is not a candidate. If we read "best KL among the variants that pass throughput", (c)
+  becomes a candidate again after (b) fails, and its throughput remains to be measured: nothing disqualifies it.
+- (d), which is only a reference point, keeps 0.84 to 0.94 times the decode throughput of (a) depending on the mode
+  (loss of 6 to 16%).
+- Protocol deviation: the blind validation (`tools/quant/sets/validation.json`) was not
+  opened. The log planned to open it for the retained variant, with no exception if that variant is
+  (a). This deviation does not change the failure of (b) at the throughput threshold.
 
-## Recette recommandée
+## Recommended recipe
 
-- Par défaut, quand le débit spéculatif (MTP, DFlash) compte : `saragossa convert` sans option.
-- Quand la qualité prime sur la vitesse spéculative : `saragossa convert --imatrix FICHIER`, avec
-  une imatrix de `tools/quant/imatrix.py` calculée sur un corpus disjoint des prompts
-  d'évaluation. Gain mesuré à budget égal, sans différence de débit AR détectée : Qwen3.8-27B 0,0323 → 0,0220 en KL.
-  Mistral-7B v0.3 u4 : 0,188 → 0,126 (`kl_mlx.py` hors dépôt, ablation dans
+- By default, when speculative throughput (MTP, DFlash) matters: `saragossa convert` with no option.
+- When quality matters more than speculative speed: `saragossa convert --imatrix FILE`, with
+  an imatrix from `tools/quant/imatrix.py` computed on a corpus disjoint from the evaluation
+  prompts. Gain measured at equal budget, with no AR throughput difference detected: Qwen3.8-27B 0.0323 → 0.0220 in KL.
+  Mistral-7B v0.3 u4: 0.188 → 0.126 (`kl_mlx.py` outside the repo, ablation in
   [`tools/quant/README.md`](../../tools/quant/README.md)).
-- `--bits-for motif=N,…` sert aux recettes mixtes. La recette (d) mesurée ici sort du budget de
-  4,6 bpw et coûte du débit. D'autres choix de largeurs n'ont pas été mesurés.
+- `--bits-for pattern=N,…` is for mixed recipes. Recipe (d) as measured here is outside the
+  4.6 bpw budget and costs throughput. Other width choices were not measured.
 
-## Limites
+## Limits
 
-- La perte MTP/DFlash de (b) vient probablement de l'acceptance des drafts, plus basse avec des
-  poids cibles différents, puisqu'aucune différence de débit AR n'est détectée. **Non vérifié** : l'acceptance n'a
-  pas été extraite des passes.
-- (c) GPTQ n'a pas été mesuré en débit.
-- Un seul modèle cible pour le critère (Qwen3.8-27B), un prompt par contexte dans le harnais de
-  débit, 256 tokens greedy.
-- Les données brutes (rapports `ab-*.report.json`, KL par prompt) sont restées hors dépôt, sous
+- The MTP/DFlash loss of (b) probably comes from draft acceptance, lower with different target
+  weights, since no AR throughput difference is detected. **Not verified**: acceptance was not
+  extracted from the passes.
+- (c) GPTQ was not measured for throughput.
+- A single target model for the criterion (Qwen3.8-27B), one prompt per context in the throughput
+  harness, 256 greedy tokens.
+- The raw data (`ab-*.report.json` reports, per-prompt KL) stayed outside the repo, under
   `~/workspace/ai_model-quant/convert-recettes/`.

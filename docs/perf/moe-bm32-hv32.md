@@ -1,31 +1,32 @@
-# Prefill MoE BM32 et gated delta hv32
+# MoE BM32 prefill and gated delta hv32
 
-Le GEMM groupé u4 gs64 BM32 reste activé par défaut et est accessible aux
-routeurs softmax, y compris aux experts routés du chemin partagé. Le softmax garde BM16 lorsque
-`rows × top_k < 16 × experts` : le padding BM32 double sur les petits lots
-uniformes et les sondes mesurent une régression. Le routeur sigmoïde garde
-sa sélection existante. Les overrides de test forcent les deux variantes
-pour continuer à les comparer sous le seuil. Le grouping, le padding et les deux
-GEMM utilisent la même hauteur de tuile. Les formes non alignées, les poids
-u8 et les pipelines manquants gardent le chemin 16 × 32. Le kill-switch
-historique `SARAGOSSA_RUST_FLINT_MOE_COOP_TILED=0` couvre aussi le softmax.
+The u4 gs64 BM32 grouped GEMM stays enabled by default and is available to
+softmax routers, including the routed experts of the shared path. Softmax keeps
+BM16 when `rows × top_k < 16 × experts`: BM32 padding doubles on small
+uniform batches and the probes measure a regression. The sigmoid router keeps
+its existing selection. The test overrides force both variants so they can
+still be compared below the threshold. Grouping, padding and both GEMMs use
+the same tile height. Unaligned shapes, u8 weights and missing pipelines keep
+the 16 × 32 path. The historical kill-switch
+`SARAGOSSA_RUST_FLINT_MOE_COOP_TILED=0` also covers softmax.
 
-Le gated delta NAX sélectionne les instanciations hk16/hv32 et hk16/hv48,
-dk=dv=128, et dimensionne la grille sur Hv. Les autres formes et les pipelines
-absents suivent le repli existant. L'état bf16 reste hors du chemin NAX.
-hv32 est opt-in via `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` (défaut OFF).
-hv48 reste activé par défaut comme sur main. Sans opt-in, hv32 suit le
-repli séquentiel existant. hv32 utilise trois produits compensés
-(hi×hi + hi×lo + lo×hi) dans le layout MPP existant : la précision relâchée du
-port hv48 dépasse la borne de 5e-4 sur la sonde à T=512. hv48 conserve
-son mode historique. Le kernel conserve l'écrêtage `log(max(g, 1e-6))` de la variante hv48.
-`SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` désactive les deux instanciations.
+The NAX gated delta selects the hk16/hv32 and hk16/hv48 instantiations,
+dk=dv=128, and sizes the grid on Hv. Other shapes and absent pipelines follow
+the existing fallback. The bf16 state stays off the NAX path.
+hv32 is opt-in through `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` (default OFF).
+hv48 stays enabled by default as on main. Without the opt-in, hv32 follows the
+existing sequential fallback. hv32 uses three compensated products
+(hi×hi + hi×lo + lo×hi) in the existing MPP layout: the relaxed precision of
+the hv48 port exceeds the 5e-4 bound on the T=512 probe. hv48 keeps its
+historical mode. The kernel keeps the `log(max(g, 1e-6))` clamp of the hv48
+variant.
+`SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` disables both instantiations.
 
 ## Oracles
 
-Compiler hors verrou, puis lancer les tests GPU en série sous le verrou
-commun. Les tests ignorés de modèle exigent un chemin local explicite ;
-ils ne téléchargent aucun poids.
+Build outside the lock, then run the GPU tests serially under the shared
+lock. The ignored model tests require an explicit local path; they download
+no weights.
 
 ```sh
 rtk cargo test --release --all-features --lib --no-run
@@ -41,20 +42,20 @@ rtk proxy python3 tools/gpulock.py run --owner prefill-oracles --prio 10 -- \
   moe_routed_rows_coop_matches_gather_30b_multitile
 ```
 
-NAX est comparé au CPU et au scan séquentiel pour y et l'état final,
-avec état initial non nul, à T=1,15,16,17,55,300, et aussi T=512 pour hv32.
-La tolérance absolue
-préexistante de 5e-4 est inchangée. Les oracles MoE exigent l'identité des
-bits, avec routages déséquilibrés, experts vides, queues et résidu.
+NAX is compared against the CPU and the sequential scan for y and the final
+state, with a non-zero initial state, at T=1,15,16,17,55,300, and also T=512
+for hv32. The existing absolute tolerance of 5e-4 is unchanged. The MoE
+oracles require bit identity, with unbalanced routings, empty experts, tails
+and residue.
 
-Avec l’opt-in explicite, le modèle est comparé sous les quatre combinaisons
-BM16/BM32 × repli/NAX.
-Le cache de préfixe est coupé ; les compteurs doivent prouver les chemins
-utilisés. Ce test exige des tokens greedy strictement identiques sur son
-corpus court ; les hidden BM32/BM16 également, à récurrence identique.
+With the explicit opt-in, the model is compared under the four combinations
+BM16/BM32 × fallback/NAX.
+The prefix cache is off; the counters must prove which paths were used. This
+test requires strictly identical greedy tokens on its short corpus; the
+BM32/BM16 hidden states too, with an identical recurrence.
 
 ```sh
-# MODEL désigne le dossier local Qwen3.6-35B-A3B-4bit.
+# MODEL is the local Qwen3.6-35B-A3B-4bit folder.
 rtk proxy python3 tools/gpulock.py run --owner prefill-greedy --prio 10 -- \
   env SARAGOSSA_RUST_PREFIX_CACHE=0 SARAGOSSA_RUST_MTP_DECODE=0 \
   SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 \
@@ -66,22 +67,22 @@ rtk proxy python3 tools/gpulock.py run --owner prefill-greedy --prio 10 -- \
   --test-threads=1 --nocapture
 ```
 
-`SARAGOSSA_TEST_PREFILL_PROMPT` accepte un fichier texte externe. Ses tokens
-sont répétés ou tronqués aux longueurs demandées. Sans fichier, le test utilise
-une phrase synthétique sur Rust. Pour étendre la validation, changer le corpus,
-les longueurs et le nombre de tokens ; la réussite ne vaut que pour les cas
-exécutés.
+`SARAGOSSA_TEST_PREFILL_PROMPT` accepts an external text file. Its tokens are
+repeated or truncated to the requested lengths. Without a file, the test uses
+a synthetic sentence about Rust. To extend the validation, change the corpus,
+the lengths and the number of tokens; a pass only holds for the cases that
+were run.
 
-## Sondes et A/B
+## Probes and A/B
 
-Les sondes reprises de kbench sont ignorées par défaut. `KB_REPS` est borné
-entre 1 et 31 (défaut 5). `kb_moe_coop` compare le softmax à 256 experts top-8
-et 512 experts top-10 sur 64,128,512,4096 tokens, et rapporte les lignes
-réellement padées à partir des indices GPU. Il exige l'identité des bits.
-`kb_gated_delta` compare seq f32, seq bf16 et NAX à Hv=32,48 et
-T=512,4096,8192 ; y et l'état hv32 NAX/seq f32 doivent rester dans 5e-4.
-Le contrôle hv48 long rapporte l'écart sans ajouter de borne au kernel
-historique ; son oracle CPU court garde sa tolérance de 5e-4.
+The probes taken from kbench are ignored by default. `KB_REPS` is bounded
+between 1 and 31 (default 5). `kb_moe_coop` compares softmax with 256 experts
+top-8 and 512 experts top-10 over 64,128,512,4096 tokens, and reports the rows
+actually padded, computed from the GPU indices. It requires bit identity.
+`kb_gated_delta` compares seq f32, seq bf16 and NAX at Hv=32,48 and
+T=512,4096,8192; y and the hv32 NAX/seq f32 state must stay within 5e-4.
+The long hv48 check reports the gap without adding a bound to the historical
+kernel; its short CPU oracle keeps its 5e-4 tolerance.
 
 ```sh
 rtk proxy python3 tools/gpulock.py run --owner prefill-sondes --prio 10 -- \
@@ -91,9 +92,9 @@ rtk proxy python3 tools/gpulock.py run --owner prefill-sondes --prio 10 -- \
   metal_backend::tests::kb_moe_coop metal_backend::tests::kb_gated_delta
 ```
 
-L'A/B intégré ci-dessous isole C1, B1 et leur combinaison. Il utilise le
-même binaire, le greedy AR et l'identité des ids. Les quatre blocs ABBA par
-comparaison sont à lancer séparément des validations courtes.
+The integrated A/B below isolates C1, B1 and their combination. It uses the
+same binary, greedy AR and id identity. The four ABBA blocks per comparison
+are to be run separately from the short validations.
 
 ```sh
 rtk cargo build --release --all-features
@@ -119,81 +120,81 @@ for lot in c1 b1 ensemble; do
 done
 ```
 
-## Validation courte du 14 novembre 2026
+## Short validation of 14 November 2026
 
-M5 Max, trois répétitions, routage synthétique uniforme, verrou partagé.
-Ces durées murales sont une sonde de padding, pas une campagne de débit :
-les temps sont nettement plus élevés que les mesures kbench initiales.
-Le seuil reste conservateur ; la campagne ABBA ci-dessus doit confirmer
-le gain intégré sur un corpus représentatif.
+M5 Max, three repetitions, uniform synthetic routing, shared lock. These wall
+times are a padding probe, not a throughput campaign: the times are clearly
+higher than the initial kbench measurements. The threshold stays
+conservative; the ABBA campaign above must confirm the integrated gain on a
+representative corpus.
 
-| Experts/top-k | Tokens | Slots utiles | Lignes BM16/BM32 | Médiane BM16/BM32 (ms) |
+| Experts/top-k | Tokens | Useful slots | BM16/BM32 rows | BM16/BM32 median (ms) |
 |---|---:|---:|---:|---:|
-| 512/10 | 64 | 640 | 6912 / 13824 | 23,94 / 31,97 |
-| 512/10 | 128 | 1280 | 8192 / 16384 | 26,96 / 44,85 |
-| 512/10 | 512 | 5120 | 8192 / 16384 | 48,71 / 57,95 |
+| 512/10 | 64 | 640 | 6912 / 13824 | 23.94 / 31.97 |
+| 512/10 | 128 | 1280 | 8192 / 16384 | 26.96 / 44.85 |
+| 512/10 | 512 | 5120 | 8192 / 16384 | 48.71 / 57.95 |
 
-Les sorties des huit cas MoE (256/8 et 512/10, quatre longueurs) sont
-identiques bit à bit. À exactement 16 slots/expert, les mesures dépendent
-du routage : le cas uniforme de cette sonde régresse, tandis que kbench
-mesurait un gain sur 256/8 à 512 tokens. BM32 reste sélectionné à cette
-frontière pour préserver ce cas déjà mesuré.
+The outputs of the eight MoE cases (256/8 and 512/10, four lengths) are
+bit-identical. At exactly 16 slots/expert, the measurements depend on the
+routing: the uniform case of this probe regresses, while kbench measured a
+gain on 256/8 at 512 tokens. BM32 stays selected at this boundary to preserve
+that already measured case.
 
-La version hv32 compensée passe l'oracle CPU (y et état, écart maximal
-2,11e-6) et le scan séquentiel jusqu'à 8192 tokens (écart maximal 1,04e-5),
-sans relâcher 5e-4. La sonde longue hv48 historique rapporte environ
-1,12e-3 ; son oracle court reste à 3,75e-4 et son calcul n'a pas changé.
+The compensated hv32 version passes the CPU oracle (y and state, max gap
+2.11e-6) and the sequential scan up to 8192 tokens (max gap 1.04e-5), without
+relaxing 5e-4. The long historical hv48 probe reports about 1.12e-3; its
+short oracle stays at 3.75e-4 and its computation has not changed.
 
-Sur Qwen3.6-35B-A3B-4bit, `code4k-1` répété/tronqué à 512 et 4096 tokens :
-les 32 tokens greedy sont identiques dans les quatre combinaisons.
-Le contrôle vérifie séparément les chemins du hidden et de la génération :
-40 appels BM32 et 30 appels NAX hv32 par prefill lorsque ces variantes
-sont forcées. Les hidden BM16/BM32 sont bit-identiques. Les huit tests
-finaux passent en 18,15 s sous verrou.
+On Qwen3.6-35B-A3B-4bit, `code4k-1` repeated/truncated to 512 and 4096
+tokens: the 32 greedy tokens are identical in all four combinations. The
+check verifies the hidden-state and generation paths separately: 40 BM32 calls
+and 30 NAX hv32 calls per prefill when these variants are forced. The
+BM16/BM32 hidden states are bit-identical. The eight final tests pass in
+18.15 s under the lock.
 
-Les mesures NAX compensées ont une seule répétition : 4,66 ms à T=512,
-6,05 ms à T=4096 et 9,44 ms à T=8192 contre 3,62 / 11,32 / 22,59 ms pour
-seq f32. Elles ne constituent pas un verdict de performance, notamment à
-T=512. L'A/B intégré et les répétitions supplémentaires restent à lancer.
+The compensated NAX measurements have a single repetition: 4.66 ms at T=512,
+6.05 ms at T=4096 and 9.44 ms at T=8192 against 3.62 / 11.32 / 22.59 ms for
+seq f32. They are not a performance verdict, notably at T=512. The integrated
+A/B and the additional repetitions are still to be run.
 
-## KL forcée et choix des défauts
+## Forced KL and choice of defaults
 
-La mesure contre main sur Qwen3.6-35B-A3B-4bit utilise un prompt de
-4 709 tokens et 64 tokens de continuation. Les distributions sont comparées
-sur la même continuation imposée, afin d'isoler l'écart numérique avant
-l'amplification d'une divergence greedy.
+The measurement against main on Qwen3.6-35B-A3B-4bit uses a prompt of 4,709
+tokens and 64 continuation tokens. The distributions are compared on the same
+forced continuation, to isolate the numerical gap before a greedy divergence
+amplifies it.
 
-| Configuration du candidat | KL moyenne | Accord top-1 |
+| Candidate configuration | Mean KL | Top-1 agreement |
 |---|---:|---:|
-| BM32 et NAX hv32 activés | 2,3e-3 | 98,4 % |
-| BM32 coupé, NAX hv32 activé | 2,3e-3 | 98,4 % |
-| BM32 activé, NAX linéaire coupé | 0 | 100 % |
+| BM32 and NAX hv32 enabled | 2.3e-3 | 98.4 % |
+| BM32 off, NAX hv32 enabled | 2.3e-3 | 98.4 % |
+| BM32 enabled, linear NAX off | 0 | 100 % |
 
-L'ablation attribue la divergence à NAX hv32. BM32 conserve l'identité
-bit à bit sur ce cas et reste activé par défaut. Les oracles synthétiques
-hv32 et le corpus court ci-dessus passent, mais ne garantissent pas
-l'identité greedy sur ce prompt plus long. hv32 devient donc opt-in ;
-l'analyse d'un remède d'identité est en cours. Aucune tolérance des oracles
-n'est relâchée. hv48 conserve son comportement historique de main.
+The ablation attributes the divergence to NAX hv32. BM32 keeps bit identity
+on this case and stays enabled by default. The synthetic hv32 oracles and the
+short corpus above pass, but do not guarantee greedy identity on this longer
+prompt. hv32 therefore becomes opt-in; the analysis of an identity fix is in
+progress. No oracle tolerance is relaxed. hv48 keeps its historical behavior
+from main.
 
-Les commandes d'oracles, de sondes et d'A/B ci-dessus activent hv32
-explicitement. `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` reste prioritaire sur
-cet opt-in et désactive aussi hv48.
+The oracle, probe and A/B commands above enable hv32 explicitly.
+`SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` still takes priority over this opt-in
+and also disables hv48.
 
-### Vérification des défauts après passage en opt-in
+### Checking the defaults after the switch to opt-in
 
-Le 14 novembre 2026, sous verrou GPU partagé, le candidat sans override de
-calcul retrouve la référence main (`def0a02`, binaire de la mesure KL) :
-KL moyenne et maximale nulles, accord top-1 de 100 % sur les 64 pas forcés.
-Une génération greedy libre séparée produit les mêmes 64 identifiants de
-tokens que main (`--temperature 0 --max-tokens 64 --ignore-stop-tokens`).
-Le prompt de 4 709 tokens est celui de l'ablation : 300 notes numérotées sur
-l'imprimerie, précédées de « Summarize the following notes. ».
+On 14 November 2026, under the shared GPU lock, the candidate without compute
+overrides matches the main reference (`def0a02`, the binary of the KL
+measurement): mean and max KL are zero, top-1 agreement is 100 % over the 64
+forced steps. A separate free greedy generation produces the same 64 token
+ids as main (`--temperature 0 --max-tokens 64 --ignore-stop-tokens`). The
+4,709-token prompt is the one from the ablation: 300 numbered notes about
+printing, preceded by "Summarize the following notes.".
 
-Les oracles sont rejoués avec les défauts (hv48 actif, hv32 absent), avec
-`SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` (les deux formes actives), puis avec
-le kill-switch global (les deux absentes). Les sept tests ciblés BM32/NAX,
-la sonde hv32 jusqu'à 8 192 tokens et les quatre combinaisons du modèle à
-512/4 096 tokens passent. Les compteurs confirment 30 appels NAX hv32 par
-prefill avec l'opt-in. Les 15 tests de flags passent aussi, dont les cas
-isolés défaut OFF, OFF explicite, opt-in et priorité du kill-switch global.
+The oracles are replayed with the defaults (hv48 active, hv32 absent), with
+`SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` (both shapes active), then with the
+global kill-switch (both absent). The seven targeted BM32/NAX tests, the hv32
+probe up to 8,192 tokens and the four model combinations at 512/4,096 tokens
+pass. The counters confirm 30 NAX hv32 calls per prefill with the opt-in. The
+15 flag tests also pass, including the isolated cases default OFF, explicit
+OFF, opt-in and priority of the global kill-switch.

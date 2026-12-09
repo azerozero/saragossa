@@ -1,129 +1,128 @@
-# Prefill BF16 dense : GEMM à un produit (19 nov. 2026)
+# Dense BF16 prefill: single-product GEMM (Nov. 19, 2026)
 
-Modèle : Qwen3.8-27B-BF16, sur M5 Max. Les noyaux sont comparés à Herbert
-(`556fcae`, MIT), qui faisait le même prefill 2,3 fois plus vite.
+Model: Qwen3.8-27B-BF16, on an M5 Max. The kernels are compared with Herbert
+(`556fcae`, MIT), which ran the same prefill 2.3 times faster.
 
 ## Cause
 
-Toutes les projections denses du prefill passaient par
-`gemm_nax_bf16_nt_tiled_x2`. Ce noyau scinde l'activation f32 en hi + lo
-bf16 et fait deux MMA par pas de K. Herbert n'en fait qu'un, sur une
-activation bf16. Le prefill de 4096 tokens représente environ 199 TFLOP
-de GEMM :
+All dense prefill projections went through
+`gemm_nax_bf16_nt_tiled_x2`. This kernel splits the f32 activation into
+bf16 hi + lo and does two MMAs per K step. Herbert does only one, on a bf16
+activation. A 4096-token prefill is about 199 TFLOP of GEMM:
 
 | Projection | TFLOP |
 |---|---:|
-| gate/up | 93,5 |
-| down | 46,7 |
-| qkv linéaire | 20,6 |
-| o/out | 16,5 |
-| z | 12,4 |
-| q | 8,3 |
-| k/v | 1,4 |
+| gate/up | 93.5 |
+| down | 46.7 |
+| linear qkv | 20.6 |
+| o/out | 16.5 |
+| z | 12.4 |
+| q | 8.3 |
+| k/v | 1.4 |
 
-Herbert tenait 50 TFLOP/s effectifs, saragossa 21.
+Herbert sustained 50 effective TFLOP/s, saragossa 21.
 
-## Changement
+## Change
 
-Le GEMM à un produit arrondit l'activation une fois en bf16
-(`f32_to_bf16`), puis la multiplie par `gemm_nax_bf16_nt_bn128` (matmul2d,
-tuiles 64×128, grille N d'abord). L'accumulation reste en f32. Sur le 27B,
-le prefill est 36 à 44 % plus court.
+The single-product GEMM rounds the activation to bf16 once
+(`f32_to_bf16`), then multiplies it with `gemm_nax_bf16_nt_bn128` (matmul2d,
+64×128 tiles, N-first grid). Accumulation stays in f32. On the 27B, prefill
+is 36 to 44% shorter.
 
-Il s'active par défaut quand toutes ces conditions sont réunies :
+It is enabled by default when all these conditions hold:
 
-- c'est une projection d'une couche du prefill résident d'un LLM Qwen dont
-  toutes les queues MLP sont denses en bf16 (portée `DenseBf16X1Scope`) ;
-- M ≥ 64 lignes ;
-- K et N sont multiples de 64, et N l'est aussi de 128.
+- it is a projection of a layer in the resident prefill of a Qwen LLM whose
+  MLP tails are all dense bf16 (scope `DenseBf16X1Scope`);
+- M ≥ 64 rows;
+- K and N are multiples of 64, and N is also a multiple of 128.
 
-Partout ailleurs, le GEMM hi + lo reste en place :
+Everywhere else, the hi + lo GEMM stays in place:
 
-- la tête MTP ;
-- le drafter DFlash ;
-- Gemma ;
-- les tenseurs restés en bf16 dans les modèles quantifiés ;
-- le decode et la vérification, même avec un plancher
-  `SARAGOSSA_RUST_DENSE_BF16_GEMM_MIN_BATCH` sous 64.
+- the MTP head;
+- the DFlash drafter;
+- Gemma;
+- tensors left in bf16 in quantized models;
+- decode and verification, even with a
+  `SARAGOSSA_RUST_DENSE_BF16_GEMM_MIN_BATCH` floor below 64.
 
-`SARAGOSSA_RUST_DENSE_BF16_GEMM_X1=1` force le GEMM à un produit partout, ces
-chemins compris. `=0` le coupe partout.
+`SARAGOSSA_RUST_DENSE_BF16_GEMM_X1=1` forces the single-product GEMM
+everywhere, including these paths. `=0` disables it everywhere.
 
-Le tampon bf16 de A (M×K) est gardé en cache, un par K distinct (5120, 6144
-et 17408 sur le 27B). Il occupe 2·M·K octets : 142 Mo pour le down_proj à
-4096 lignes, 285 Mo à 8192.
+The bf16 buffer of A (M×K) is cached, one per distinct K (5120, 6144 and
+17408 on the 27B). It takes 2·M·K bytes: 142 MB for down_proj at 4096 rows,
+285 MB at 8192.
 
-Écartés :
+Rejected:
 
-- le double tampon threadgroup du x2 (PR #261) : 6 à 12 % plus lent ;
-- la grille N d'abord pour le x2, pourtant égale au bit : 26 % plus lente
-  (11,8 s contre 9,4 s à 4096 tokens).
+- the double threadgroup buffer of the x2 kernel (PR #261): 6 to 12% slower;
+- the N-first grid for the x2 kernel, although bit-identical: 26% slower
+  (11.8 s against 9.4 s at 4096 tokens).
 
-## Vitesse
+## Speed
 
-Prefill en temps mur, tête comprise (`--prefill-only --prefill-repeat 1`).
-ABBA ×3 avec un processus neuf par mesure et charge inférieure à 2 au
-lancement. Chaque case donne la médiane sur 6 mesures.
+Wall-clock prefill, head included (`--prefill-only --prefill-repeat 1`).
+ABBA ×3 with a fresh process per measurement and load below 2 at launch.
+Each cell gives the median of 6 measurements.
 
 | Tokens | hi + lo | X1 | Gain | Herbert |
 |---:|---:|---:|---:|---:|
-| 512 | 1,117 s | 0,620 s | −44 % | 0,467 s |
-| 4096 | 9,357 s | 5,509 s | −41 % | 3,951 s |
-| 16384 | 37,89 s | 24,12 s | −36 % | 17,27 s |
+| 512 | 1.117 s | 0.620 s | −44% | 0.467 s |
+| 4096 | 9.357 s | 5.509 s | −41% | 3.951 s |
+| 16384 | 37.89 s | 24.12 s | −36% | 17.27 s |
 
-Les timestamps GPU par section (`SARAGOSSA_RUST_GPU_TIMESTAMPS=1`) donnent,
-sur 4096 tokens, la répartition suivante. La méthode « stage boundary »
-attribue mal le temps entre noyaux, ces chiffres sont des ordres de
-grandeur.
+The per-section GPU timestamps (`SARAGOSSA_RUST_GPU_TIMESTAMPS=1`) give the
+following breakdown over 4096 tokens. The "stage boundary" method
+misattributes time between kernels, so these figures are orders of
+magnitude.
 
 | Section | hi + lo | X1 |
 |---|---:|---:|
-| MLP (`tail_dense`) | 6,08 s | 3,49 s |
-| linear attention (projections + delta) | 2,31 s | 1,44 s |
-| qkv | 0,43 s | 0,24 s |
-| o_proj | 0,17 s | 0,10 s |
-| attention causale | 0,13 s | 0,13 s |
-| normes et porte | 0,08 s | 0,08 s |
+| MLP (`tail_dense`) | 6.08 s | 3.49 s |
+| linear attention (projections + delta) | 2.31 s | 1.44 s |
+| qkv | 0.43 s | 0.24 s |
+| o_proj | 0.17 s | 0.10 s |
+| causal attention | 0.13 s | 0.13 s |
+| norms and gate | 0.08 s | 0.08 s |
 
-Il reste environ 1,6 s d'écart avec Herbert à 4096 tokens. La moitié se
-trouve dans le MLP (gate et up séparés, SwiGLU f32), le reste dans la linear
-attention, où les projections b/a (N = 48) passent par le qmv scalaire.
+About 1.6 s of gap with Herbert remains at 4096 tokens. Half of it is in
+the MLP (separate gate and up, f32 SwiGLU), the rest in linear attention,
+where the b/a projections (N = 48) go through the scalar qmv.
 
-## Exactitude
+## Accuracy
 
-On compare le KL du GEMM X1 au GEMM hi + lo, pris comme référence. Chaque
-position garde le top-64 et la masse restante, avec une normalisation en
-f64. Le test est `golden::kld` en auto-comparaison.
+We compare the KL of the X1 GEMM against the hi + lo GEMM, taken as the
+reference. Each position keeps the top-64 and the remaining mass, with f64
+normalization. The test is `golden::kld` in self-comparison.
 
-| Corpus | Positions | KL moyen | KL max | Top-1 | Greedy 64 tokens |
+| Corpus | Positions | Mean KL | Max KL | Top-1 | Greedy 64 tokens |
 |---|---:|---:|---:|---:|---|
-| 8 morceaux de 512 tokens, 256 notées (corpus kld) | 2048 | 7,0e-6 | 5,8e-4 | 100 % | 8/8 identiques |
-| 8 prompts du corpus, 64 tokens générés (`--kl-compare`) | 512 | ≤ 3e-5 | — | 99,8 % (511/512) | — |
-| 4 fenêtres de 2048 tokens + 64 notées (pg1661) | 256 | 1,8e-5 | 4,5e-4 | 100 % | 3/4 identiques, 1 diverge au 10e token |
-| 4 fenêtres de 8192 tokens + 64 notées (pg1661) | 256 | 2,1e-5 | 4,0e-4 | 98,8 % (253/256) | 4/4 identiques |
+| 8 chunks of 512 tokens, 256 scored (kld corpus) | 2048 | 7.0e-6 | 5.8e-4 | 100% | 8/8 identical |
+| 8 corpus prompts, 64 generated tokens (`--kl-compare`) | 512 | ≤ 3e-5 | — | 99.8% (511/512) | — |
+| 4 windows of 2048 tokens + 64 scored (pg1661) | 256 | 1.8e-5 | 4.5e-4 | 100% | 3/4 identical, 1 diverges at the 10th token |
+| 4 windows of 8192 tokens + 64 scored (pg1661) | 256 | 2.1e-5 | 4.0e-4 | 98.8% (253/256) | 4/4 identical |
 
-Les fenêtres longues viennent de « The Adventures of Sherlock Holmes »
-(Project Gutenberg n° 1661, domaine public), le même livre que le corpus kld.
-Il s'agit de 4 fenêtres réparties sur le livre. Avec
-`KLD_SELF_TEXT`/`KLD_SELF_PREFIX`, le test auto-compare a été lancé en local,
-puis retiré de la PR. Δp max : 0,012 à 2048 et à 8192.
+The long windows come from "The Adventures of Sherlock Holmes" (Project
+Gutenberg no. 1661, public domain), the same book as the kld corpus. They
+are 4 windows spread over the book. The self-compare test was run locally
+with `KLD_SELF_TEXT`/`KLD_SELF_PREFIX`, then removed from the PR. Max Δp:
+0.012 at 2048 and at 8192.
 
-L'arrondi bf16 de l'activation touche le prefill seulement. Le decode M = 1
-reste sur le qmv f32. Voir [greedy-identity.md](greedy-identity.md).
+The bf16 rounding of the activation affects prefill only. M = 1 decode
+stays on the f32 qmv. See [greedy-identity.md](greedy-identity.md).
 
-## Fusions opt-in (MLP, b/a)
+## Opt-in fusions (MLP, b/a)
 
-`SARAGOSSA_RUST_DENSE_BF16_FUSED_MLP=1` calcule gate et up dans un seul
-dispatch matmul2d, avec le SwiGLU en épilogue et H écrit en bf16. Le résultat
-est égal au bit au chemin X1 (`dense_bf16_fused_mlp_matches_x1`).
+`SARAGOSSA_RUST_DENSE_BF16_FUSED_MLP=1` computes gate and up in a single
+matmul2d dispatch, with SwiGLU as epilogue and H written in bf16. The result
+is bit-identical to the X1 path (`dense_bf16_fused_mlp_matches_x1`).
 
-`SARAGOSSA_RUST_DENSE_BF16_LA_BA_GEMM=1` remplace les deux qmv des
-projections b/a par un GEMM hi + lo sur `[b; a]`. Les deux flags actifs sont
-comparés au défaut, dans le même protocole qu'au-dessus :
+`SARAGOSSA_RUST_DENSE_BF16_LA_BA_GEMM=1` replaces the two qmvs of the b/a
+projections with a hi + lo GEMM on `[b; a]`. With both flags active, results
+are compared with the default, using the same protocol as above:
 
-| Corpus | Positions | KL moyen | KL max | Top-1 | Greedy 64 tokens |
+| Corpus | Positions | Mean KL | Max KL | Top-1 | Greedy 64 tokens |
 |---|---:|---:|---:|---:|---|
-| corpus kld, 8 × 512 | 2048 | 1,1e-5 | 1,7e-3 | 100 % | 7/8 identiques, 1 diverge au 64e token |
-| pg1661, 4 fenêtres de 8192 + 64 | 256 | 2,3e-5 | 3,8e-4 | 98,4 % (252/256) | 3/4 identiques, 1 diverge au 43e token |
+| kld corpus, 8 × 512 | 2048 | 1.1e-5 | 1.7e-3 | 100% | 7/8 identical, 1 diverges at the 64th token |
+| pg1661, 4 windows of 8192 + 64 | 256 | 2.3e-5 | 3.8e-4 | 98.4% (252/256) | 3/4 identical, 1 diverges at the 43rd token |
 
-Le gain en temps n'est pas encore mesuré.
+The timing gain is not measured yet.

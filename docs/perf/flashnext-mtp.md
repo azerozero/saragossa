@@ -1,602 +1,603 @@
-# Qwen3.8-Flash-Next : tête MTP et décodage spéculatif exact
+# Qwen3.8-Flash-Next: MTP head and exact speculative decoding
 
-Étape 6 du portage `qwen4_exp`. Elle porte la tête MTP du checkpoint, la
-branche sur la session résidente et en tire un décodage spéculatif glouton dont
-la sortie est **identique au bit près** à l'AR glouton. Elle mesure ensuite ce
-que coûterait une vérification en lignes (D) avant d'en écrire le code.
+Step 6 of the `qwen4_exp` port. It ports the checkpoint's MTP head, wires it
+into the resident session and derives a greedy speculative decoding whose
+output is **bit-identical** to greedy AR. It then measures what a row-wise
+verification (D) would cost before writing its code.
 
-Bilan :
+Summary:
 
-- la tête MTP, résidente, est validée contre une référence CPU et contre
-  transformers (A, B) ;
-- le spéculatif exact en pas mono (C) est vert : identité sur 8 prompts × 3
-  profondeurs, retour arrière contrôlé par oracle d'état ;
-- il est **plus lent que l'AR** (×0,53 à ×0,84), puisque la vérification de R
-  lignes coûte R pas ;
-- le profil de D chiffre le gain d'une vérification en lignes : ×0,88 au mieux
-  en code à profondeur 3 dans l'hypothèse réaliste, sous le seuil de ×1,2 fixé
-  avant la mesure. **D s'arrête.**
+- the MTP head, resident, is validated against a CPU reference and against
+  transformers (A, B);
+- exact speculative decoding with single-row steps (C) is green: identity on
+  8 prompts × 3 depths, rollback checked by a state oracle;
+- it is **slower than AR** (×0.53 to ×0.84), since verifying R rows costs R
+  steps;
+- the D profile quantifies the gain of a row-wise verification: ×0.88 at best
+  on code at depth 3 under the realistic hypothesis, below the ×1.2
+  threshold set before the measurement. **D stops.**
 
-Le spéculatif reste **désactivé par défaut** sur Flash-Next. C sert de base
-exacte : retour arrière, historique MTP et identité.
+Speculative decoding stays **disabled by default** on Flash-Next. C serves as
+the exact base: rollback, MTP history and identity.
 
-## Contrat
+## Contract
 
-- **Historique MTP.** La ligne `j` contient la paire `(h_j, tok_{j+1})`, où
-  `h_j` est le résiduel hc du tronc **vérifié**, pris avant le mixer final. Elle
-  porte la position RoPE `j`, et ses blocs d'indexeur sont comptés en indices
-  de ligne. Un décalage global est invariant (RoPE relative) ; seuls des
-  décalages de requêtes seules ou de clés seules sont détectables, et les
-  mutations les utilisent.
-- **Entrée** (transcrite de `graph_mtp` de llama.cpp) :
-  `e = rms(embed(tok))·(1+w_e)`, répété sur les 4 flux ;
-  `h_s = rms_flux(h)·(1+w_h)` ;
+- **MTP history.** Row `j` holds the pair `(h_j, tok_{j+1})`, where `h_j` is
+  the hc residual of the **verified** trunk, taken before the final mixer. It
+  carries RoPE position `j`, and its indexer blocks are counted in row
+  indices. A global shift is invariant (relative RoPE); only shifts of the
+  queries alone or the keys alone are detectable, and the mutations use them.
+- **Input** (transcribed from llama.cpp's `graph_mtp`):
+  `e = rms(embed(tok))·(1+w_e)`, repeated over the 4 streams;
+  `h_s = rms_stream(h)·(1+w_h)`;
   `res_s = fc_embedding·e + fc_hidden·h_s`.
-  Viennent ensuite une couche QSA + MoE en hyper-connection, sans PLE, puis le
-  mixer de tête et le `lm_head` partagé.
-- **Normes `1+w`** appliquées une seule fois : le kernel de norme groupée ajoute
-  déjà le `1`, la tête charge les poids bruts.
-- **Les drafts peuvent être inexacts** : seule la sortie vérifiée compte.
+  Then come a QSA + MoE layer in hyper-connection, without PLE, then the head
+  mixer and the shared `lm_head`.
+- **`1+w` norms** applied only once: the grouped-norm kernel already adds the
+  `1`, the head loads the raw weights.
+- **Drafts may be inexact**: only the verified output counts.
 
-## A. Référence CPU
+## A. CPU reference
 
-`src/qwen4_exp/mtp.rs` porte `mtp_input`, `mtp_layer` et `mtp_head`.
-`tools/flashnext/oracle_dump.py --mtp` assemble la couche MTP à partir des
-blocs transformers du tronc et produit `mtp_golden.safetensors` (4095 paires,
-dont 2044 en régime QSA creux).
+`src/qwen4_exp/mtp.rs` holds `mtp_input`, `mtp_layer` and `mtp_head`.
+`tools/flashnext/oracle_dump.py --mtp` assembles the MTP layer from the
+transformers blocks of the trunk and produces `mtp_golden.safetensors` (4095
+pairs, 2044 of them in sparse QSA regime).
 
-Le test `n2_mtp_head_matches_transformers_blocks` contrôle la provenance du
-golden, l'entrée et la sortie à 1e-4, quatre mutations (paires décalées, flux
-permutés, gain absent, gain doublé), et l'accord du draft avec le tronc
-(plancher ½, mesuré 49/64).
+The test `n2_mtp_head_matches_transformers_blocks` checks the golden's
+provenance, the input and the output at 1e-4, four mutations (shifted pairs,
+permuted streams, missing gain, doubled gain), and the agreement of the draft
+with the trunk (floor ½, measured 49/64).
 
-## B. Tête résidente
+## B. Resident head
 
-- Les poids `mtp.*` sont un sidecar indexé après validation ; une collision de
-  noms est refusée.
-- La couche MTP passe par le **même encodeur de couche** que le tronc
-  (`LayerEncoder`). Le refactor a été prouvé au bit près : 8 pas, dont 2 en
-  régime creux, ont donné le même dump binaire avant et après.
-- Un pas MTP = un command buffer, avec la même gestion d'échec qu'un pas de
-  tronc.
+- The `mtp.*` weights are a sidecar indexed after validation; a name
+  collision is refused.
+- The MTP layer goes through the **same layer encoder** as the trunk
+  (`LayerEncoder`). The refactor was proven bit for bit: 8 steps, 2 of them
+  in sparse regime, gave the same binary dump before and after.
+- One MTP step = one command buffer, with the same failure handling as a
+  trunk step.
 
-**N2, GPU contre CPU sur les entrées du golden** (ré-ancré ligne par ligne) :
+**N2, GPU against CPU on the golden inputs** (re-anchored row by row):
 
-| porte | seuil | mesuré |
+| gate | threshold | measured |
 |---|---|---|
-| sortie hc | 1e-4 | 4,2e-5 |
-| scores de l'indexeur | 1e-5 | 4,2e-6 |
-| KL des logits de tête | 1e-3 | 2,3e-9 |
-| sortie contre transformers | 1e-4 | 1,05e-5 |
+| hc output | 1e-4 | 4.2e-5 |
+| indexer scores | 1e-5 | 4.2e-6 |
+| head logits KL | 1e-3 | 2.3e-9 |
+| output against transformers | 1e-4 | 1.05e-5 |
 
-Onze mutations rougissent toutes, dont :
+Eleven mutations all turn red, including:
 
-- mauvais expert, mauvais bloc ;
-- gain absent ou doublé ;
-- requêtes QSA seules décalées ;
-- requêtes d'indexeur seules décalées, jugées sur la porte des scores
-  (≥ 2 × 1e-5 sur 256 lignes creuses) et en variante de 1024 sur la sélection ;
-- historique figé.
+- wrong expert, wrong block;
+- missing or doubled gain;
+- QSA queries alone shifted;
+- indexer queries alone shifted, judged on the scores gate
+  (≥ 2 × 1e-5 over 256 sparse rows) and in a 1024 variant on the selection;
+- frozen history.
 
-Mémoire : la session à 256k alloue 14,64 Go d'état. Le test vérifie que
-l'allocation reste sous le budget calculé ; elle l'égale au centième de Go
-près. Il a été relancé après l'ajout de l'instantané de 2 Kio des clés brutes
-MTP.
-Tronc inchangé : ABBA à 1k, −0,13 % [−0,52 ; +0,25].
+Memory: the 256k session allocates 14.64 GB of state. The test checks that
+the allocation stays under the computed budget; it equals it to within a
+hundredth of a GB. It was rerun after adding the 2 KiB snapshot of the MTP
+raw keys.
+Trunk unchanged: ABBA at 1k, −0.13% [−0.52 ; +0.25].
 
-## C. Spéculatif exact en pas mono
+## C. Exact speculative decoding with single-row steps
 
-Un cycle, à profondeur d :
+One cycle, at depth d:
 
-1. `D_1 = MTP(h_p, y)` sur la ligne vérifiée `p`, puis
-   `D_i = MTP(h'_{i-1}, D_{i-1})` ;
-2. `verify([y, D_1 … D_d])` : R = d + 1 pas mono dans **un** command buffer,
-   avec captures par ligne (états DeltaNet conv et SSM, clés brutes de
-   l'indexeur, anneau PLE, résiduel hc) ;
-3. k = plus long préfixe où `D_i` égale l'argmax de la ligne précédente, puis
-   `accept(k)` restaure l'état de la ligne k ;
-4. l'historique MTP est tronqué à `p + 1`, puis reçoit les paires vérifiées ;
-   le jeton en attente devient `a_k`.
+1. `D_1 = MTP(h_p, y)` on the verified row `p`, then
+   `D_i = MTP(h'_{i-1}, D_{i-1})`;
+2. `verify([y, D_1 … D_d])`: R = d + 1 single-row steps in **one** command
+   buffer, with per-row captures (DeltaNet conv and SSM states, raw indexer
+   keys, PLE ring, hc residual);
+3. k = longest prefix where `D_i` equals the argmax of the previous row, then
+   `accept(k)` restores the state of row k;
+4. the MTP history is truncated to `p + 1`, then receives the verified pairs;
+   the pending token becomes `a_k`.
 
-Les drafts enchaînés écrivent dans l'anneau des clés brutes de l'indexeur
-MTP : un instantané, pris après le premier pas MTP du cycle, est restauré par
-la troncature.
+Chained drafts write into the ring of raw MTP indexer keys: a snapshot,
+taken after the first MTP step of the cycle, is restored by the truncation.
 
-En cas d'échec récupérable en cours de cycle (erreur d'encodage, y compris
-pendant la reconstruction après `accept`), l'historique MTP revient aux `p + 1`
-paires vérifiées, clés brutes comprises. Le tronc garde ce qu'il a engagé, et
-toute reprise passe par un `reset`.
+On a recoverable failure in the middle of a cycle (encoding error, including
+during the rebuild after `accept`), the MTP history returns to the `p + 1`
+verified pairs, raw keys included. The trunk keeps what it committed, and any
+resumption goes through a `reset`.
 
-Une erreur GPU, ou une copie de restauration ou d'instantané en échec,
-invalide au contraire la session : tout pas et toute troncature sont refusés
-jusqu'à un `reset` ou une reprise réussis. L'erreur d'origine est remontée.
+A GPU error, or a failed restore or snapshot copy, instead invalidates the
+session: every step and truncation is refused until a successful `reset` or
+resumption. The original error is propagated.
 
-Conventions alignées sur l'AR :
+Conventions aligned with AR:
 
-- **arrêt** : comme en AR ;
-- **dernier jeton émis** : jamais consommé par le tronc. Un cycle émet au plus
-  le budget restant moins un jeton.
+- **stop**: as in AR;
+- **last emitted token**: never consumed by the trunk. A cycle emits at most
+  the remaining budget minus one token.
 
-### Identité (porte dure)
+### Identity (hard gate)
 
-Test `speculative_greedy_matches_ar_bitwise`, commit 3f44595 : 2907 s, pic
-79,1 Go. Il était déjà vert à 4035bc5 (2914 s). Sur le même binaire,
-`mtp_failed_raw_restore_poisons_session` vérifie l'invalidation sur échec de
-restauration et la réhabilitation par `reset`.
+Test `speculative_greedy_matches_ar_bitwise`, commit 3f44595: 2907 s, peak
+79.1 GB. It was already green at 4035bc5 (2914 s). On the same binary,
+`mtp_failed_raw_restore_poisons_session` checks the invalidation on restore
+failure and the rehabilitation by `reset`.
 
-| prompt | d1 | d2 | d3 (jetons par cycle) |
+| prompt | d1 | d2 | d3 (tokens per cycle) |
 |---|---|---|---|
-| golden 64 | 1,92 | 2,63 | 3,27 |
-| golden 512 | 1,81 | 2,34 | 2,55 |
-| golden 2040 | 1,98 | 2,87 | 3,81 |
-| golden 3000 (creux) | 1,77 | 2,36 | 2,71 |
-| wikitext 1024 | 1,86 | 2,52 | 3,11 |
-| wikitext 2600 (creux) | 1,59 | 1,82 | 1,93 |
-| code4k-1 | 1,89 | 2,60 | 3,19 |
-| code4k-2 | 1,85 | 2,52 | 2,93 |
+| golden 64 | 1.92 | 2.63 | 3.27 |
+| golden 512 | 1.81 | 2.34 | 2.55 |
+| golden 2040 | 1.98 | 2.87 | 3.81 |
+| golden 3000 (sparse) | 1.77 | 2.36 | 2.71 |
+| wikitext 1024 | 1.86 | 2.52 | 3.11 |
+| wikitext 2600 (sparse) | 1.59 | 1.82 | 1.93 |
+| code4k-1 | 1.89 | 2.60 | 3.19 |
+| code4k-2 | 1.85 | 2.52 | 2.93 |
 
-Les 24 sorties sont identiques à l'AR, jetons et résiduels compris. L'état
-final du tronc l'est aussi : position, KV, états DeltaNet, indexeur et PLE.
-Cette empreinte d'état est contrôlée sur chacun des cas limites suivants :
+The 24 outputs are identical to AR, tokens and residuals included. The final
+trunk state is too: position, KV, DeltaNet states, indexer and PLE. This
+state fingerprint is checked on each of the following edge cases:
 
-- rejet forcé : 0 draft accepté sur 63 cycles ;
-- arrêt sur un draft accepté et sur un draft rejeté ;
-- acceptation complète forcée (drafts = jetons AR), budgets 2 à 8 : les
-  acceptations par cycle sont vérifiées une à une ([0], [1], [2], [3], [3, 0],
-  [3, 1], [3, 2]) ;
-- capacité limite, puis capacité + 1 (dernière position) ;
-- profondeur 0 (délégation à l'AR) ;
-- budgets 0 à 3.
+- forced rejection: 0 drafts accepted over 63 cycles;
+- stop on an accepted draft and on a rejected draft;
+- forced full acceptance (drafts = AR tokens), budgets 2 to 8: the
+  acceptances per cycle are verified one by one ([0], [1], [2], [3], [3, 0],
+  [3, 1], [3, 2]);
+- capacity limit, then capacity + 1 (last position);
+- depth 0 (delegation to AR);
+- budgets 0 to 3.
 
-Une profondeur `usize::MAX` est refusée.
+A depth of `usize::MAX` is refused.
 
-Les jetons par cycle diffèrent parfois d'un centième de la version précédente.
-Le dernier cycle est désormais réduit à `restant − 2` drafts, pour que le
-dernier jeton émis ne soit pas consommé.
+The tokens per cycle sometimes differ by a hundredth from the previous
+version. The last cycle is now reduced to `remaining − 2` drafts, so that the
+last emitted token is not consumed.
 
-**Oracles de l'historique MTP.**
+**MTP history oracles.**
 
-- **`D_1`.** Le draft `D_1` de chaque cycle est contrôlé contre un rejeu
-  séquentiel des paires AR. Aucun écart sur 100 cycles (golden 512) ni sur 80
-  cycles (code4k-1). Cet oracle a ses limites :
-  - l'indexeur est sans effet en régime dense, d'où l'oracle d'état qui suit ;
-  - le rejeu suit la même convention d'historique que le code testé ; c'est
-    l'acceptation et la partie A qui valident cette convention.
-- **État.** L'historique MTP (KV, clés poolées, clés brutes du bloc en cours)
-  est égal au rejeu séquentiel des paires AR, en régime dense (golden 512,
-  256 jetons) et creux (golden 3000, 64 jetons).
-- **Échec de reconstruction.** Un échec est injecté à la 2ᵉ paire sur un
-  préfixe aligné (512), puis à la 3ᵉ sur un préfixe congru à 3 modulo 4 (515).
-  Dans les deux cas, l'historique revient aux `|prompt| + 8` lignes propres et
-  le tronc s'arrête à `|prompt| + 12`. L'état MTP est alors égal au rejeu.
-- **Échec de vérification.** Un échec d'encodage est injecté au cycle 3 :
-  l'historique MTP revient à ses lignes vérifiées.
+- **`D_1`.** The draft `D_1` of each cycle is checked against a sequential
+  replay of the AR pairs. No gap over 100 cycles (golden 512) nor over 80
+  cycles (code4k-1). This oracle has its limits:
+  - the indexer has no effect in dense regime, hence the state oracle that
+    follows;
+  - the replay follows the same history convention as the tested code;
+    acceptance and part A are what validate this convention.
+- **State.** The MTP history (KV, pooled keys, raw keys of the current block)
+  equals the sequential replay of the AR pairs, in dense regime (golden 512,
+  256 tokens) and sparse regime (golden 3000, 64 tokens).
+- **Rebuild failure.** A failure is injected at the 2nd pair on an aligned
+  prefix (512), then at the 3rd on a prefix congruent to 3 modulo 4 (515).
+  In both cases, the history returns to the `|prompt| + 8` clean rows and the
+  trunk stops at `|prompt| + 12`. The MTP state then equals the replay.
+- **Verification failure.** An encoding failure is injected at cycle 3: the
+  MTP history returns to its verified rows.
 
-| mutation | `D_1`, golden 512 | `D_1`, code4k-1 | état MTP, 512 et 3000 |
+| mutation | `D_1`, golden 512 | `D_1`, code4k-1 | MTP state, 512 and 3000 |
 |---|---|---|---|
-| troncature oubliée | 3 écarts | 2 écarts | détectée |
-| historique construit sur des `h` spéculatifs | 4 écarts | 6 écarts | détectée |
-| clés brutes non restaurées | — | — | détectée |
+| truncation forgotten | 3 gaps | 2 gaps | detected |
+| history built on speculative `h` | 4 gaps | 6 gaps | detected |
+| raw keys not restored | — | — | detected |
 
-`resident_verify_rows_and_accept_match_ar_bitwise` vérifie de son côté que
-`verify` puis `accept(k)` laissent, pour k = 0 à R−1, un état égal au bit près
-à celui de l'AR (empreinte de tous les états), aux frontières 2046 à 2049, sous
-six mutations.
+`resident_verify_rows_and_accept_match_ar_bitwise` checks for its part that
+`verify` then `accept(k)` leave, for k = 0 to R−1, a state bit-identical to
+that of AR (fingerprint of all states), at boundaries 2046 to 2049, under six
+mutations.
 
-### Débit (sans porte)
+### Throughput (no gate)
 
-Test `bench_speculative_mono_vs_ar`, M3 Ultra, 256 jetons, 2 répétitions.
+Test `bench_speculative_mono_vs_ar`, M3 Ultra, 256 tokens, 2 repetitions.
 
 | | AR | d1 | d2 | d3 |
 |---|---|---|---|---|
-| prose (golden 512) | 45,8–46,5 tok/s | ×0,80 | ×0,66 | ×0,53–0,54 |
-| code (code4k-1) | 45,2–46,2 tok/s | ×0,83–0,84 | ×0,73 | ×0,66–0,67 |
+| prose (golden 512) | 45.8–46.5 tok/s | ×0.80 | ×0.66 | ×0.53–0.54 |
+| code (code4k-1) | 45.2–46.2 tok/s | ×0.83–0.84 | ×0.73 | ×0.66–0.67 |
 
-- Pas AR : 21,49 ms. Pas MTP : 3,60 ms. `T_mtp/T_ar = 0,168`, mesuré sur un
-  historique MTP court (64 lignes), où l'attention de la tête est négligeable.
-  L'argmax du `lm_head` pèse 2,93 ms de ce pas.
-- Modèle d'un cycle : `gain = n / [ρ(R) + m·T_mtp/T_ar + h]`, où :
-  - n : jetons par cycle ;
-  - m = d + n − 1 : pas MTP du cycle (d drafts, puis n − 1 paires
-    reconstruites), soit n + 2 à profondeur 3 ;
-  - h : coût hôte, sans dimension.
+- AR step: 21.49 ms. MTP step: 3.60 ms. `T_mtp/T_ar = 0.168`, measured on a
+  short MTP history (64 rows), where the head's attention is negligible.
+  The `lm_head` argmax weighs 2.93 ms of this step.
+- Model of one cycle: `gain = n / [ρ(R) + m·T_mtp/T_ar + h]`, where:
+  - n: tokens per cycle;
+  - m = d + n − 1: MTP steps of the cycle (d drafts, then n − 1 rebuilt
+    pairs), i.e. n + 2 at depth 3;
+  - h: host cost, dimensionless.
 
-  En pas mono, ρ(R) = R. Le modèle reproduit C avec h ≈ 0 : en code à
-  profondeur 3, ×0,66 prédit pour ×0,665 mesuré.
+  With single-row steps, ρ(R) = R. The model reproduces C with h ≈ 0: on code
+  at depth 3, ×0.66 predicted for ×0.665 measured.
 
-## D. Vérification en lignes : profil avant code
+## D. Row-wise verification: profile before code
 
-D remplacerait les R pas mono de `verify` par un passage du tronc sur R lignes,
-sans changer un bit. Le gain viendrait d'une lecture unique des poids pour R
-lignes. Avant d'écrire ce code, chaque brique est profilée en lignes avec les
-kernels existants.
+D would replace the R single-row steps of `verify` by one trunk pass over R
+rows, without changing a bit. The gain would come from a single read of the
+weights for R rows. Before writing this code, each building block is profiled
+in rows with the existing kernels.
 
-### Méthode
+### Method
 
-- **Matmuls à poids**
-  (`profile_rows_matmuls_flash_next_shapes`) : formes réelles, poids
-  synthétiques, mode normal et strict, R = 1 à 4.
-  - Chaque command buffer lit des copies distinctes du poids (≥ 512 Mo, une
-    lecture par copie), pour mesurer depuis la DRAM comme le decode. Un premier
-    jet relisait vingt fois le même poids depuis le SLC et donnait des ρ < 1.
-  - Chauffe, puis minimum de 3 tours alternés mono et lots.
-  - L'exactitude de chaque ligne contre le pas mono est vérifiée par
+- **Weight matmuls**
+  (`profile_rows_matmuls_flash_next_shapes`): real shapes, synthetic weights,
+  normal and strict mode, R = 1 to 4.
+  - Each command buffer reads distinct copies of the weight (≥ 512 MB, one
+    read per copy), to measure from DRAM like decode. A first draft re-read
+    the same weight twenty times from the SLC and gave ρ < 1.
+  - Warm-up, then minimum of 3 alternating rounds of single-row and batches.
+  - The exactness of each row against the single-row step is checked by
     `to_bits()`.
-- **Reste du pas** (`profile_resident_decode_after_1k_context`, avec
-  `SARAGOSSA_FLASH_NEXT_PROFILE=1` et `SARAGOSSA_RUST_DECODE_PROFILE=1`), sur
-  les vrais poids après 1k de contexte :
-  - temps GPU et dispatches par brique ;
-  - latence d'un dispatch suivi d'une barrière, part qu'un kernel en lignes
-    garde une seule fois pour R lignes ;
-  - argmax de tête en lignes sur le vrai `lm_head` u6, contre R argmax mono.
-- **Chevauchement des experts** entre jetons consécutifs : routage du golden
-  long, 48 couches × 4096 positions.
+- **Rest of the step** (`profile_resident_decode_after_1k_context`, with
+  `SARAGOSSA_FLASH_NEXT_PROFILE=1` and `SARAGOSSA_RUST_DECODE_PROFILE=1`), on
+  the real weights after 1k of context:
+  - GPU time and dispatches per block;
+  - latency of a dispatch followed by a barrier, the share that a row-wise
+    kernel keeps only once for R rows;
+  - head argmax in rows on the real u6 `lm_head`, against R single-row
+    argmaxes.
+- **Expert overlap** between consecutive tokens: routing of the long golden,
+  48 layers × 4096 positions.
 
-### Hypothèses du modèle, fixées avant la re-mesure
+### Model hypotheses, fixed before the re-measurement
 
-Les relectures ont montré que la première mesure lisait un seul buffer GPU
-pour toutes les « copies » (cache indexé par `weight_id`). Les chiffres des
-sections suivantes viennent de la re-mesure (c96e469) et des mesures in situ (994d9aa). Les définitions ci-dessous ont été
-écrites et commitées **avant** la re-mesure, pour ne pas être ajustées après
-coup. La règle de décision, fixée par avance, ne change pas : D s'arrête si
-aucune option ne dépasse ×1,2 en code à profondeur 3 dans l'hypothèse
-réaliste.
+The reviews showed that the first measurement read a single GPU buffer for
+all the "copies" (cache indexed by `weight_id`). The figures in the following
+sections come from the re-measurement (c96e469) and the in situ measurements
+(994d9aa). The definitions below were written and committed **before** the
+re-measurement, so as not to be adjusted after the fact. The decision rule,
+fixed in advance, does not change: D stops if no option exceeds ×1.2 on code
+at depth 3 under the realistic hypothesis.
 
-**Formule.** `gain = n / [ρ(R) + m·T_mtp/T_ar + h]`, avec :
+**Formula.** `gain = n / [ρ(R) + m·T_mtp/T_ar + h]`, with:
 
-- n les jetons par cycle mesurés en C ;
-- m = d + n − 1 pas MTP par cycle (d drafts, puis n − 1 paires reconstruites),
-  soit n + 2 à profondeur 3 ;
-- h = 0, calé sur C (code d3 : prédit ×0,66, mesuré ×0,665) ;
-- `T_mtp/T_ar` mesuré en temps mural ;
-- ρ(R) = temps GPU des R lignes / temps GPU d'un pas mono, sommés sur les
-  briques du profil.
+- n the tokens per cycle measured in C;
+- m = d + n − 1 MTP steps per cycle (d drafts, then n − 1 rebuilt pairs),
+  i.e. n + 2 at depth 3;
+- h = 0, calibrated on C (code d3: predicted ×0.66, measured ×0.665);
+- `T_mtp/T_ar` measured in wall-clock time;
+- ρ(R) = GPU time of the R rows / GPU time of a single-row step, summed over
+  the profile blocks.
 
-Décision sur le code à profondeur 3 : n = 3,20, R = 4.
+Decision on code at depth 3: n = 3.20, R = 4.
 
-**Hypothèse réaliste** (chaque facteur est mesuré, sauf le travail du reste, qui
-est sans amortissement faute de kernel en lignes) :
+**Realistic hypothesis** (each factor is measured, except the rest-of-block
+work, which has no amortization for lack of a row-wise kernel):
 
-- **matmuls à poids** : ρ(R) strict mesuré par forme, sur des poids distincts
-  lus depuis la DRAM ;
-- **hc Down** : temps mono du split-K de production, multiplié par le ρ(R) du
-  matmul générique de même forme (témoin : il n'existe pas de split-K en
-  lignes) ;
-- **experts routés** : union des experts distincts, chacun lu une fois.
-  Facteur = `Σ_m N_m · ρ_expert(m) / 10`, où :
-  - N_m est la multiplicité mesurée sur le golden long
-    (`tools/flashnext/expert_overlap.py`) : nombre moyen d'experts distincts
-    servant exactement m des R lignes ;
-  - ρ_expert(m) est le ρ strict mesuré d'un même expert lu pour m lignes ;
-  - gate/up et down sont pondérés par leur temps mono ;
-- **argmax de tête** : ρ(R) mesuré du kernel en lignes existant, sur le vrai
-  `lm_head` u6 ;
-- **reste de chaque brique** (hors matmuls à poids) :
-  - la latence d'un dispatch suivi de sa barrière, mesurée sur la copie de
-    10 240 mots, est comptée une fois pour R lignes ;
-  - le travail restant est multiplié par R ;
-- **PLE** : × R, séquentiel.
+- **weight matmuls**: strict ρ(R) measured per shape, on distinct weights
+  read from DRAM;
+- **hc Down**: single-row time of the production split-K, multiplied by the
+  ρ(R) of the generic matmul of the same shape (reference: there is no row-wise
+  split-K);
+- **routed experts**: union of the distinct experts, each read once.
+  Factor = `Σ_m N_m · ρ_expert(m) / 10`, where:
+  - N_m is the multiplicity measured on the long golden
+    (`tools/flashnext/expert_overlap.py`): average number of distinct experts
+    serving exactly m of the R rows;
+  - ρ_expert(m) is the measured strict ρ of a single expert read for m rows;
+  - gate/up and down are weighted by their single-row time;
+- **head argmax**: measured ρ(R) of the existing row-wise kernel, on the real
+  u6 `lm_head`;
+- **rest of each block** (excluding weight matmuls):
+  - the latency of a dispatch followed by its barrier, measured on the
+    10,240-word copy, is counted once for R rows;
+  - the remaining work is multiplied by R;
+- **PLE**: × R, sequential.
 
-**Hypothèse optimiste** : comme la réaliste, avec deux exceptions supposées et
-non mesurées :
+**Optimistic hypothesis**: like the realistic one, with two assumed,
+unmeasured exceptions:
 
-- travail du reste × 1,2 ;
-- argmax de tête par un qmv-T u6 exact, à écrire, au ρ(R) du `q_proj`.
+- rest-of-block work × 1.2;
+- head argmax by an exact u6 qmv-T, to be written, at the ρ(R) of `q_proj`.
 
-**Borne basse** (kernels en lignes idéaux partout) :
+**Lower bound** (ideal row-wise kernels everywhere):
 
-- tout ce qui n'est pas un expert routé est à ρ = 1 : lecture unique et calcul
-  gratuit ;
-- experts routés à `Σ_m N_m / 10`, soit les experts distincts lus une fois.
+- everything that is not a routed expert is at ρ = 1: single read and free
+  compute;
+- routed experts at `Σ_m N_m / 10`, i.e. the distinct experts read once.
 
-**Variante** publiée à part, sans entrer dans la décision : le scan DeltaNet
-lit son état une seule fois pour R lignes. L'état fait 36 couches × 48 têtes ×
-128 × 128 × 4 octets = 113 Mo, lus et écrits ; c'est le temps soustrait au
-travail × R.
+**Variant** published separately, without entering the decision: the DeltaNet
+scan reads its state only once for R rows. The state is 36 layers × 48 heads
+× 128 × 128 × 4 bytes = 113 MB, read and written; this is the time subtracted
+from the work × R.
 
-**Options :**
+**Options:**
 
-- D complet ;
-- draft sur sous-vocabulaire seul : 32k jetons de vocabulaire de draft, le
-  `lm_head` du pas MTP mis à l'échelle 32 000 / 248 320, acceptation supposée
-  inchangée ;
-- les deux.
+- full D;
+- sub-vocabulary draft alone: 32k tokens of draft vocabulary, the MTP step's
+  `lm_head` scaled by 32,000 / 248,320, acceptance assumed unchanged;
+- both.
 
-### Mesures complémentaires, combinaison fixée avant la mesure
+### Complementary measurements, combination fixed before the measurement
 
-La re-mesure sur poids distincts tombe au seuil (×1,19 à ×1,23 selon le
-traitement du scan). Ce paragraphe a été écrit et commité **avant** les deux
-mesures qui suivent ; il dit comment elles remplacent les postes concernés du
-réaliste.
+The re-measurement on distinct weights lands at the threshold (×1.19 to ×1.23
+depending on the treatment of the scan). This paragraph was written and
+committed **before** the two measurements that follow; it says how they
+replace the affected items of the realistic hypothesis.
 
-**(1) DeltaNet et MoE in situ.** Vrais poids de la session après 1k de
-contexte : 36 et 48 couches distinctes, donc lues depuis la DRAM comme en
-decode. Chaque mesure est faite sur toutes les couches dans un command buffer,
-après une chauffe, au minimum de 3.
+**(1) DeltaNet and MoE in situ.** Real weights of the session after 1k of
+context: 36 and 48 distinct layers, hence read from DRAM as in decode. Each
+measurement is made on all layers in one command buffer, after a warm-up, at
+the minimum of 3.
 
 - **DeltaNet.**
-  - `T_dn(1)` : les 36 couches résidentes
-    (`encode_linear_attn_resident_dense_buffers`), sur leurs vrais états.
-  - `M_dn(R)` : les matmuls de ces couches (`in_proj_qkv`, `in_proj_z`,
-    `out_proj`, `in_proj_a/b`) sur R lignes, en vérification greedy stricte,
-    avec l'exactitude au bit contre le mono.
-  - Reste in situ = `T_dn(1) − M_dn(1)` : scan, conv, normes, portes. Un reste
-    négatif invalide la mesure et est publié comme tel.
-  - `DeltaNet(R) = M_dn(R) + R × reste` : pas de kernel en lignes pour l2/σ, scan
-    séquentiel.
+  - `T_dn(1)`: the 36 resident layers
+    (`encode_linear_attn_resident_dense_buffers`), on their real states.
+  - `M_dn(R)`: the matmuls of these layers (`in_proj_qkv`, `in_proj_z`,
+    `out_proj`, `in_proj_a/b`) on R rows, in strict greedy verification, with
+    bit exactness against the single-row step.
+  - In situ rest = `T_dn(1) − M_dn(1)`: scan, conv, norms, gates. A negative
+    rest invalidates the measurement and is published as such.
+  - `DeltaNet(R) = M_dn(R) + R × rest`: no row-wise kernel for l2/σ,
+    sequential scan.
 - **MoE.**
-  - `T_moe(R)` : les 48 couches MoE (routeur, top-k, experts, expert partagé) en
-    R lignes par le kernel existant (`encode_moe_shared_buffers_verify_rows`,
-    routage par ligne, sans union), en vérification greedy stricte, avec
-    l'exactitude au bit de chaque ligne contre le MoE mono.
-  - Si les lignes sont exactes : `MoE(R) = T_moe(R)`.
-  - Sinon : `MoE(R) = T_moe(1) × F_union(R)`, où `F_union` est le facteur des
-    experts défini plus haut (`Σ_m N_m · ρ_expert(m) / 10`, pondéré). L'écart
-    d'exactitude est publié.
-- **Combinaison.** Chaque brique garde son temps mono du profil par brique et
-  prend le rapport mesuré : DeltaNet × `DeltaNet(R) / T_dn(1)`, MoE ×
-  `MoE(R) / T_moe(1)`. Hyper-connections, QSA, tête et PLE gardent les postes
-  réalistes de la re-mesure (commit c96e469).
+  - `T_moe(R)`: the 48 MoE layers (router, top-k, experts, shared expert) in
+    R rows through the existing kernel
+    (`encode_moe_shared_buffers_verify_rows`, per-row routing, no union), in
+    strict greedy verification, with bit exactness of each row against the
+    single-row MoE.
+  - If the rows are exact: `MoE(R) = T_moe(R)`.
+  - Otherwise: `MoE(R) = T_moe(1) × F_union(R)`, where `F_union` is the
+    expert factor defined above (`Σ_m N_m · ρ_expert(m) / 10`, weighted). The
+    exactness gap is published.
+- **Combination.** Each block keeps its single-row time from the per-block
+  profile and takes the measured ratio: DeltaNet × `DeltaNet(R) / T_dn(1)`,
+  MoE × `MoE(R) / T_moe(1)`. Hyper-connections, QSA, head and PLE keep the
+  realistic items of the re-measurement (commit c96e469).
 
-**(2) Acceptation d'un draft sur sous-vocabulaire.**
+**(2) Acceptance of a sub-vocabulary draft.**
 
-- **Sous-vocabulaire.** V_sub = les 32 000 jetons les plus fréquents, ou tous
-  les jetons vus s'il y en a moins, plus EOS. Corpus : wikitext `corpus32k`,
-  `code4k-2`, `code4k-3` et `chat-1` à `chat-6` (fixtures `rowsexact`), tous
-  distincts des prompts d'évaluation.
-- **Évaluation.** C à profondeur 3, 256 jetons :
-  - prose : golden 512 ;
-  - code : `code4k-1`, 1024 jetons.
+- **Sub-vocabulary.** V_sub = the 32,000 most frequent tokens, or all seen
+  tokens if there are fewer, plus EOS. Corpus: wikitext `corpus32k`,
+  `code4k-2`, `code4k-3` and `chat-1` to `chat-6` (`rowsexact` fixtures), all
+  distinct from the evaluation prompts.
+- **Evaluation.** C at depth 3, 256 tokens:
+  - prose: golden 512;
+  - code: `code4k-1`, 1024 tokens.
 
-  Les drafts sont l'argmax des logits MTP restreint à V_sub. L'identité à l'AR
-  reste vérifiée.
-- **Modèle.**
-  - `n_sub` (jetons par cycle mesurés) remplace n dans les options à
-    sous-vocabulaire, avec m = d + n_sub − 1.
-  - `T_mtp_sub = T_mtp − T_tête × (1 − |V_sub| / V)`, où `T_tête` = 2,93 ms
-    (argmax mono mesuré).
+  The drafts are the argmax of the MTP logits restricted to V_sub. Identity
+  with AR is still verified.
+- **Model.**
+  - `n_sub` (measured tokens per cycle) replaces n in the sub-vocabulary
+    options, with m = d + n_sub − 1.
+  - `T_mtp_sub = T_mtp − T_head × (1 − |V_sub| / V)`, where `T_head` = 2.93 ms
+    (measured single-row argmax).
 
-**Décision.** Réaliste, code à profondeur 3, seuil ×1,2, inchangé. Si la
-meilleure option passe ×1,2 en code mais reste sous ×1 en prose, D ne sera
-activable que par opt-in, jamais par défaut.
+**Decision.** Realistic, code at depth 3, threshold ×1.2, unchanged. If the
+best option passes ×1.2 on code but stays below ×1 on prose, D will only be
+activatable by opt-in, never by default.
 
-### Matmuls à poids (re-mesure, commit c96e469)
+### Weight matmuls (re-measurement, commit c96e469)
 
-Mode strict, poids synthétiques aux formes réelles. Copies distinctes, adresses
-GPU vérifiées, lues depuis la DRAM ; minimum de 3 après chauffe. Toutes les
-lignes sont exactes au bit près.
+Strict mode, synthetic weights at real shapes. Distinct copies, GPU addresses
+verified, read from DRAM; minimum of 3 after warm-up. All rows are
+bit-exact.
 
-| matmul | forme, bits | ×/pas | mono | Go/s | ρ(2) | ρ(3) | ρ(4) |
+| matmul | shape, bits | ×/step | single-row | GB/s | ρ(2) | ρ(3) | ρ(4) |
 |---|---|---|---|---|---|---|---|
-| q_proj (q + gate) | 12288×2560 u8 | 12 | 73,0 µs | 458 | 1,01 | 1,26 | 1,46 |
-| k/v_proj | 512×2560 u8 | 24 | 8,8 µs | 159 | 0,98 | 1,01 | 1,05 |
-| o_proj | 2560×6144 u8 | 12 | 38,5 µs | 434 | 1,00 | 1,36 | 1,63 |
-| DeltaNet in_proj_qkv | 10240×2560 u8 | 36 | 63,2 µs | 440 | 1,01 | 1,20 | 1,46 |
-| DeltaNet in_proj_z | 6144×2560 u8 | 36 | 40,0 µs | 418 | 0,99 | 1,21 | 1,43 |
-| DeltaNet out_proj | 2560×6144 u8 | 36 | 38,8 µs | 431 | 1,01 | 1,37 | 1,66 |
-| DeltaNet in_proj_a/b (f32) | 48×2560 | 72 | 7,2 µs | 68 | 1,01 | 1,02 | 1,03 |
-| hc Up | 10240×320 u8 | 96 | 12,2 µs | 285 | 1,25 | 1,51 | 1,82 |
-| hc Down, matmul générique | 320×10240 u8 | 96 | 25,9 µs | 134 | 0,97 | 0,98 | 1,00 |
-| hc Down, split-K de production | 320×10240 u8 | 96 | 16,6 µs | 210 | — | — | — |
-| expert gate/up | 640×2560 u4 | 960 | 5,4 µs | 170 | 1,85 | 1,70 | 1,77 |
-| expert down | 2560×640 u4 | 480 | 5,7 µs | 162 | 1,08 | 1,28 | 1,51 |
-| partagé gate/up | 640×2560 u8 | 96 | 9,1 µs | 191 | 0,97 | 1,03 | 1,07 |
-| partagé down | 2560×640 u8 | 48 | 7,1 µs | 247 | 1,07 | 1,25 | 1,36 |
-| `index_qk_proj` | 640×2560 u8 | 12 | 9,1 µs | 192 | 0,97 | 1,03 | 1,07 |
-| routeur (f32) | 512×2560 | 48 | 13,0 µs | 403 | 1,08 | 1,13 | 1,32 |
+| q_proj (q + gate) | 12288×2560 u8 | 12 | 73.0 µs | 458 | 1.01 | 1.26 | 1.46 |
+| k/v_proj | 512×2560 u8 | 24 | 8.8 µs | 159 | 0.98 | 1.01 | 1.05 |
+| o_proj | 2560×6144 u8 | 12 | 38.5 µs | 434 | 1.00 | 1.36 | 1.63 |
+| DeltaNet in_proj_qkv | 10240×2560 u8 | 36 | 63.2 µs | 440 | 1.01 | 1.20 | 1.46 |
+| DeltaNet in_proj_z | 6144×2560 u8 | 36 | 40.0 µs | 418 | 0.99 | 1.21 | 1.43 |
+| DeltaNet out_proj | 2560×6144 u8 | 36 | 38.8 µs | 431 | 1.01 | 1.37 | 1.66 |
+| DeltaNet in_proj_a/b (f32) | 48×2560 | 72 | 7.2 µs | 68 | 1.01 | 1.02 | 1.03 |
+| hc Up | 10240×320 u8 | 96 | 12.2 µs | 285 | 1.25 | 1.51 | 1.82 |
+| hc Down, generic matmul | 320×10240 u8 | 96 | 25.9 µs | 134 | 0.97 | 0.98 | 1.00 |
+| hc Down, production split-K | 320×10240 u8 | 96 | 16.6 µs | 210 | — | — | — |
+| expert gate/up | 640×2560 u4 | 960 | 5.4 µs | 170 | 1.85 | 1.70 | 1.77 |
+| expert down | 2560×640 u4 | 480 | 5.7 µs | 162 | 1.08 | 1.28 | 1.51 |
+| shared gate/up | 640×2560 u8 | 96 | 9.1 µs | 191 | 0.97 | 1.03 | 1.07 |
+| shared down | 2560×640 u8 | 48 | 7.1 µs | 247 | 1.07 | 1.25 | 1.36 |
+| `index_qk_proj` | 640×2560 u8 | 12 | 9.1 µs | 192 | 0.97 | 1.03 | 1.07 |
+| router (f32) | 512×2560 | 48 | 13.0 µs | 403 | 1.08 | 1.13 | 1.32 |
 
-Les ρ des experts portent sur un même expert lu pour 2, 3 ou 4 lignes : ce
-sont les `ρ_expert(m)` du facteur des experts.
+The expert ρ values are for a single expert read for 2, 3 or 4 rows: these are
+the `ρ_expert(m)` of the expert factor.
 
-**Chevauchement des experts** (`tools/flashnext/expert_overlap.py`, golden long,
-48 couches × 4096 positions). Experts distincts parmi les top-10 de R jetons
-consécutifs :
+**Expert overlap** (`tools/flashnext/expert_overlap.py`, long golden, 48
+layers × 4096 positions). Distinct experts among the top-10 of R consecutive
+tokens:
 
-- R = 2 : 16,84 sur 20 ;
-- R = 3 : 22,67 sur 30 ;
-- R = 4 : 27,93 sur 40, de multiplicité N_1 = 19,54, N_2 = 5,55, N_3 = 2,00,
-  N_4 = 0,84.
+- R = 2: 16.84 out of 20;
+- R = 3: 22.67 out of 30;
+- R = 4: 27.93 out of 40, with multiplicity N_1 = 19.54, N_2 = 5.55,
+  N_3 = 2.00, N_4 = 0.84.
 
-Facteur des experts à R = 4 :
+Expert factor at R = 4:
 
-- gate/up 3,47, down 2,94, pondéré 3,29 ;
-- union seule (Σ N_m / 10) : 2,79.
+- gate/up 3.47, down 2.94, weighted 3.29;
+- union alone (Σ N_m / 10): 2.79.
 
-### Reste du pas
+### Rest of the step
 
-Profil par brique après 1k, sur 128 pas : 20,65 ms GPU, 1627 dispatches par
-pas. Un dispatch suivi de sa barrière coûte 0,97 µs (copie de 10 240 mots ;
-0,92 µs pour 1 mot, 1,16 µs pour 40 960 mots). Argmax de tête en lignes sur le
-vrai `lm_head` u6 : 2,93 ms en mono, ρ = 1,94, 2,88 et 3,86 pour R = 2, 3 et
-4, avec les mêmes indices. Il n'y a pas de qmv-T u6 : le kernel relit les poids
-par ligne.
+Per-block profile after 1k, over 128 steps: 20.65 ms GPU, 1627 dispatches per
+step. A dispatch followed by its barrier costs 0.97 µs (10,240-word copy;
+0.92 µs for 1 word, 1.16 µs for 40,960 words). Head argmax in rows on the
+real u6 `lm_head`: 2.93 ms single-row, ρ = 1.94, 2.88 and 3.86 for R = 2, 3
+and 4, with the same indices. There is no u6 qmv-T: the kernel re-reads the
+weights per row.
 
-| brique | mono (ms) | matmuls (micro-bench) | reste | dont latence |
+| block | single-row (ms) | matmuls (micro-bench) | rest | of which latency |
 |---|---|---|---|---|
-| hyper-connections | 3,41 | 2,77 | 0,65 | 0,47 (480 dispatches) |
-| QSA (dense, 1k) | 2,09 | 1,66 | 0,43 | 0,10 (99 dispatches) |
-| DeltaNet | 5,07 | 5,63 | **négatif** | — |
-| MoE, routeur compris | 7,22 | 9,76 | **négatif** | — |
-| `lm_head` (argmax) | 2,75 | — | — | — |
-| PLE et mixer final | 0,12 | — | — | — |
+| hyper-connections | 3.41 | 2.77 | 0.65 | 0.47 (480 dispatches) |
+| QSA (dense, 1k) | 2.09 | 1.66 | 0.43 | 0.10 (99 dispatches) |
+| DeltaNet | 5.07 | 5.63 | **negative** | — |
+| MoE, router included | 7.22 | 9.76 | **negative** | — |
+| `lm_head` (argmax) | 2.75 | — | — | — |
+| PLE and final mixer | 0.12 | — | — | — |
 
-Pour DeltaNet et le MoE, les matmuls isolés lus depuis la DRAM coûtent plus
-que la brique entière dans le pas : les experts isolés coûtent plus que le
-kernel MoE fusionné, et les dispatches isolés plus que les dispatches
-enchaînés. La soustraction ne donne donc pas de reste. D'où les mesures in
-situ.
+For DeltaNet and the MoE, the isolated matmuls read from DRAM cost more than
+the whole block in the step: isolated experts cost more than the fused MoE
+kernel, and isolated dispatches more than chained dispatches. The subtraction
+therefore gives no rest. Hence the in situ measurements.
 
-### Mesures in situ (commit 994d9aa)
+### In situ measurements (commit 994d9aa)
 
-Vrais poids de la session après 1k, toutes les couches dans un command buffer,
-vérification greedy stricte.
+Real weights of the session after 1k, all layers in one command buffer,
+strict greedy verification.
 
-- **DeltaNet, 36 couches.**
-  - Couche entière : 5,499 ms.
-  - Matmuls de ces couches : 4,609 ms, d'où un **reste in situ de 0,890 ms**
-    (scan, conv, normes, portes).
-  - Matmuls en lignes : 4,735 ms (ρ = 1,03) à R = 2, 5,913 ms (ρ = 1,28) à
-    R = 3, 7,059 ms (ρ = 1,53) à R = 4.
-  - Lignes exactes.
-- **MoE, 48 couches.**
-  - Mono : 6,834 ms.
-  - Kernel de vérification en lignes existant : 20,649 ms (ρ = 3,02) à R = 2,
-    23,373 ms (ρ = 3,42) à R = 3, 26,223 ms (ρ = 3,84) à R = 4.
-  - Lignes exactes au bit sur les 48 couches.
-  - Ce kernel route chaque ligne sans union : dès deux lignes, il coûte plus
-    que deux MoE mono.
-- **Second passage (commit 4035bc5).**
-  - L'exactitude est publiée en trois classes, sans tolérance sur le signe des
-    zéros, pour toutes les couches et R = 2..4 :
-    - DeltaNet : 972 lignes de projection identiques au bit, 0 au signe des
-      zéros près, 0 différente ;
-    - MoE : 432 lignes identiques au bit, 0 au signe des zéros près,
-      0 différente.
+- **DeltaNet, 36 layers.**
+  - Whole layer: 5.499 ms.
+  - Matmuls of these layers: 4.609 ms, hence an **in situ rest of 0.890 ms**
+    (scan, conv, norms, gates).
+  - Matmuls in rows: 4.735 ms (ρ = 1.03) at R = 2, 5.913 ms (ρ = 1.28) at
+    R = 3, 7.059 ms (ρ = 1.53) at R = 4.
+  - Exact rows.
+- **MoE, 48 layers.**
+  - Single-row: 6.834 ms.
+  - Existing row-wise verification kernel: 20.649 ms (ρ = 3.02) at R = 2,
+    23.373 ms (ρ = 3.42) at R = 3, 26.223 ms (ρ = 3.84) at R = 4.
+  - Bit-exact rows over the 48 layers.
+  - This kernel routes each row without union: from two rows on, it costs
+    more than two single-row MoEs.
+- **Second pass (commit 4035bc5).**
+  - Exactness is published in three classes, with no tolerance on the sign of
+    zeros, for all layers and R = 2..4:
+    - DeltaNet: 972 projection rows bit-identical, 0 identical up to the sign
+      of zeros, 0 different;
+    - MoE: 432 rows bit-identical, 0 identical up to the sign of zeros,
+      0 different.
 
-    Le critère « lignes exactes » de e5ef5b6 est donc rempli strictement.
-  - Mesures refaites.
-    - DeltaNet : couche entière 5,542 ms, matmuls 4,567 ms en R1 et 7,027 ms
-      en R4, d'où un reste de 0,975 ms.
-    - MoE : 6,905 ms en mono, puis ρ = 2,99, 3,40 et 3,78 (26,132 ms) pour
-      R = 2, 3 et 4.
+    The "exact rows" criterion of e5ef5b6 is therefore strictly met.
+  - Measurements redone.
+    - DeltaNet: whole layer 5.542 ms, matmuls 4.567 ms at R1 and 7.027 ms at
+      R4, hence a rest of 0.975 ms.
+    - MoE: 6.905 ms single-row, then ρ = 2.99, 3.40 and 3.78 (26.132 ms) for
+      R = 2, 3 and 4.
 
-    Avec ces mesures, appliquées aux temps mono non arrondis du profil
-    (DeltaNet 5,065 ms, MoE 7,215 ms) :
-    - DeltaNet ×(7,027 + 4 × 0,975) / 5,542 = ×1,972, soit 9,99 ms ;
-    - MoE ×3,785, soit 27,31 ms ;
-    - les autres postes sont inchangés.
+    With these measurements, applied to the unrounded single-row times of the
+    profile (DeltaNet 5.065 ms, MoE 7.215 ms):
+    - DeltaNet ×(7.027 + 4 × 0.975) / 5.542 = ×1.972, i.e. 9.99 ms;
+    - MoE ×3.785, i.e. 27.31 ms;
+    - the other items are unchanged.
 
-    Le total donne 57,03 ms, soit ρ(4) = 2,76 : D complet ×0,88, les deux ×0,83
-    en code. La décision reste calculée sur le premier passage, comme convenu ;
-    le second ne la change pas.
+    The total gives 57.03 ms, i.e. ρ(4) = 2.76: full D ×0.88, both ×0.83 on
+    code. The decision stays computed on the first pass, as agreed; the second
+    does not change it.
 
-### Acceptation d'un draft sur sous-vocabulaire (commit 994d9aa)
+### Acceptance of a sub-vocabulary draft (commit 994d9aa)
 
-Le corpus distinct (41 464 jetons) ne contient que **5 623 jetons distincts**,
-EOS compris : V_sub est donc l'ensemble des jetons vus, pas 32 000. La sortie
-AR évaluée est couverte à 196/256 en code et à 134/256 en prose.
+The distinct corpus (41,464 tokens) contains only **5,623 distinct tokens**,
+EOS included: V_sub is therefore the set of seen tokens, not 32,000. The
+evaluated AR output is covered at 196/256 on code and 134/256 on prose.
 
-| | drafts pleins | drafts restreints |
+| | full drafts | restricted drafts |
 |---|---|---|
-| code (`code4k-1`), profondeur 3 | 3,19 jetons par cycle | **2,41** |
-| prose (golden 512), profondeur 3 | 2,55 | 1,71 |
+| code (`code4k-1`), depth 3 | 3.19 tokens per cycle | **2.41** |
+| prose (golden 512), depth 3 | 2.55 | 1.71 |
 
-Les sorties restent identiques à l'AR. Le pas MTP restreint est estimé à
-`T_mtp_sub = 3,60 − 2,93 × (1 − 5 623 / 248 320) = 0,74 ms`, soit
-`T_mtp_sub/T_ar = 0,034`.
+The outputs stay identical to AR. The restricted MTP step is estimated at
+`T_mtp_sub = 3.60 − 2.93 × (1 − 5,623 / 248,320) = 0.74 ms`, i.e.
+`T_mtp_sub/T_ar = 0.034`.
 
-### Modèle à R = 4, combinaison e5ef5b6 appliquée telle quelle
+### Model at R = 4, e5ef5b6 combination applied as is
 
-| brique | mono (ms) | R = 4 réaliste (ms) | source |
+| block | single-row (ms) | R = 4 realistic (ms) | source |
 |---|---|---|---|
-| PLE | 0,09 | 0,37 | × R |
-| hyper-connections | 3,41 | 4,91 | Up × 1,82, Down split-K × 1,00, latence une fois, travail × 4 |
-| DeltaNet | 5,07 | 9,78 | × (7,059 + 4 × 0,890) / 5,499 = × 1,93 |
-| QSA | 2,09 | 3,80 | matmuls aux ρ stricts, latence une fois, travail × 4 |
-| MoE | 7,22 | 27,69 | × 26,223 / 6,834 = × 3,84 (lignes exactes) |
-| mixer final | 0,03 | 0,04 | matmuls aux ρ stricts |
-| `lm_head` (argmax) | 2,75 | 10,61 | × 3,86 |
-| **total** | **20,65** | **57,20** | **ρ(4) = 2,77** |
+| PLE | 0.09 | 0.37 | × R |
+| hyper-connections | 3.41 | 4.91 | Up × 1.82, split-K Down × 1.00, latency once, work × 4 |
+| DeltaNet | 5.07 | 9.78 | × (7.059 + 4 × 0.890) / 5.499 = × 1.93 |
+| QSA | 2.09 | 3.80 | matmuls at strict ρ, latency once, work × 4 |
+| MoE | 7.22 | 27.69 | × 26.223 / 6.834 = × 3.84 (exact rows) |
+| final mixer | 0.03 | 0.04 | matmuls at strict ρ |
+| `lm_head` (argmax) | 2.75 | 10.61 | × 3.86 |
+| **total** | **20.65** | **57.20** | **ρ(4) = 2.77** |
 
-**Gain modélisé**, réaliste. `T_mtp/T_ar = 0,168` et m = d + n − 1 pas MTP par
-cycle.
+**Modeled gain**, realistic. `T_mtp/T_ar = 0.168` and m = d + n − 1 MTP steps
+per cycle.
 
 | option | code d3 | prose d3 |
 |---|---|---|
-| D complet (n = 3,20 / 2,55) | **×0,88** | ×0,72 |
-| draft sur sous-vocabulaire seul (n_sub = 2,41 / 1,71) | **×0,58** | ×0,41 |
-| les deux | **×0,83** | ×0,59 |
-| pour mémoire : C actuel, mesuré | ×0,665 | ×0,53 |
+| full D (n = 3.20 / 2.55) | **×0.88** | ×0.72 |
+| sub-vocabulary draft alone (n_sub = 2.41 / 1.71) | **×0.58** | ×0.41 |
+| both | **×0.83** | ×0.59 |
+| for reference: current C, measured | ×0.665 | ×0.53 |
 
-**Changement de poste entre db5635c et e5ef5b6, à déclarer.**
+**Change of item between db5635c and e5ef5b6, to be declared.**
 
-- En db5635c, le MoE réaliste était l'union des experts, au facteur mesuré de
-  3,29. En e5ef5b6, il est devenu le kernel en lignes existant, mesuré (s'il
-  est exact), soit ×3,84.
-- Ce changement a été écrit après le modèle intermédiaire de la re-mesure,
-  au point d'étape du 7 nov. Ce modèle portait sur les seules données de
-  c96e469, avec une acceptation supposée inchangée sous sous-vocabulaire, et
-  donnait ×1,23 avec un reste DeltaNet nul et ×1,19 avec l'état du scan × R.
-- Ce changement a donc été écrit avant les mesures in situ, mais après un
-  résultat intermédiaire au seuil.
-- La décision ne dépend pas de ce poste : sous la définition db5635c, D complet
-  donne ×0,93 et les deux options ×0,88 (tableau ci-dessous). Ce qui fait
-  tomber l'option combinée, c'est l'acceptation mesurée sous sous-vocabulaire
-  (2,41 jetons par cycle au lieu des 3,20 supposés).
+- In db5635c, the realistic MoE was the union of experts, at the measured
+  factor of 3.29. In e5ef5b6, it became the existing row-wise kernel,
+  measured (if exact), i.e. ×3.84.
+- This change was written after the intermediate model of the re-measurement,
+  at the Nov. 7 checkpoint. That model relied only on the c96e469 data, with
+  an acceptance assumed unchanged under sub-vocabulary, and gave ×1.23 with a
+  zero DeltaNet rest and ×1.19 with the scan state × R.
+- This change was therefore written before the in situ measurements, but
+  after an intermediate result at the threshold.
+- The decision does not depend on this item: under the db5635c definition,
+  full D gives ×0.93 and both options ×0.88 (table below). What sinks the
+  combined option is the acceptance measured under sub-vocabulary (2.41
+  tokens per cycle instead of the assumed 3.20).
 
-**Hypothèses de db5635c, publiées comme annoncé**, avec les mesures in situ et
-l'acceptation mesurée. La décision ne porte que sur la première ligne.
+**db5635c hypotheses, published as announced**, with the in situ measurements
+and the measured acceptance. The decision rests on the first row only.
 
-| hypothèse | ρ(4) | D complet, code | les deux, code | D complet, prose | les deux, prose |
+| hypothesis | ρ(4) | full D, code | both, code | full D, prose | both, prose |
 |---|---|---|---|---|---|
-| réaliste e5ef5b6 (décision) | 2,77 | ×0,88 | ×0,83 | ×0,72 | ×0,59 |
-| réaliste db5635c (union MoE × 3,29) | 2,58 | ×0,93 | ×0,88 | ×0,76 | ×0,63 |
-| optimiste db5635c (travail × 1,2, qmv-T u6, union) | 2,077 | ×1,09 | ×1,08 | ×0,90 | ×0,78 |
-| borne basse db5635c (tout à ρ = 1 sauf les experts, Σ N_m / 10) | 1,51 | ×1,34 | ×1,45 | ×1,12 | ×1,05 |
-| variante : état du scan lu une fois | 2,70 | ×0,90 | ×0,85 | ×0,74 | ×0,60 |
-| reste DeltaNet in situ nul (borne de son biais) | 2,61 | ×0,92 | ×0,87 | ×0,76 | ×0,62 |
+| realistic e5ef5b6 (decision) | 2.77 | ×0.88 | ×0.83 | ×0.72 | ×0.59 |
+| realistic db5635c (MoE union × 3.29) | 2.58 | ×0.93 | ×0.88 | ×0.76 | ×0.63 |
+| optimistic db5635c (work × 1.2, u6 qmv-T, union) | 2.077 | ×1.09 | ×1.08 | ×0.90 | ×0.78 |
+| lower bound db5635c (everything at ρ = 1 except experts, Σ N_m / 10) | 1.51 | ×1.34 | ×1.45 | ×1.12 | ×1.05 |
+| variant: scan state read once | 2.70 | ×0.90 | ×0.85 | ×0.74 | ×0.60 |
+| in situ DeltaNet rest zero (bound on its bias) | 2.61 | ×0.92 | ×0.87 | ×0.76 | ×0.62 |
 
-Construction des lignes du tableau :
+Construction of the table rows:
 
-- **Borne basse** : les experts routés sont pris à 7,92 / 9,76 de la brique MoE,
-  leur part dans les micro-bench. Ils sont comptés à Σ N_m / 10 = 2,79, le
-  reste de la brique à ρ = 1.
-- **Variante scan** : l'état DeltaNet (226 Mo lus et écrits par pas) coûte
-  0,527 ms à 430 Go/s, débit des projections DeltaNet mesuré. Lu une seule fois
-  pour R lignes, il économise 3 × 0,527 ms sur `R × reste` ; l'économie passe
-  par le rapport de la brique (× 5,065 / 5,499), comme le reste.
-- **Optimiste** : ρ = 2,077, soit ×1,085 pour D complet avec `T_mtp/T_ar` non
-  arrondi (3,60 / 21,49), ×1,084 avec 0,168. Les gains de ce tableau sont tous
-  calculés avec le rapport non arrondi.
+- **Lower bound**: the routed experts are taken at 7.92 / 9.76 of the MoE
+  block, their share in the micro-bench. They are counted at Σ N_m / 10 =
+  2.79, the rest of the block at ρ = 1.
+- **Scan variant**: the DeltaNet state (226 MB read and written per step)
+  costs 0.527 ms at 430 GB/s, the measured throughput of the DeltaNet
+  projections. Read only once for R rows, it saves 3 × 0.527 ms out of
+  `R × rest`; the saving goes through the block ratio (× 5.065 / 5.499), like
+  the rest.
+- **Optimistic**: ρ = 2.077, i.e. ×1.085 for full D with the unrounded
+  `T_mtp/T_ar` (3.60 / 21.49), ×1.084 with 0.168. The gains of this table are
+  all computed with the unrounded ratio.
 
-- Seule la borne basse dépasse ×1,2 en code. Elle suppose des kernels en
-  lignes idéaux partout : lecture unique et calcul gratuit, y compris pour
-  l'argmax de tête, le scan, l'attention et les hyper-connections.
-- Scénario d'une acceptation inchangée sous sous-vocabulaire (n = 3,20) : les
-  deux options donnent ×1,09 en réaliste. Ce n'est pas une borne. Un masque
-  plus large peut réintroduire un mauvais candidat mieux classé, et un masque
-  qui exclut un argmax incorrect peut au contraire améliorer l'acceptation.
+- Only the lower bound exceeds ×1.2 on code. It assumes ideal row-wise
+  kernels everywhere: single read and free compute, including for the head
+  argmax, the scan, attention and the hyper-connections.
+- Scenario of an acceptance unchanged under sub-vocabulary (n = 3.20): both
+  options give ×1.09 under the realistic hypothesis. This is not a bound. A
+  wider mask can reintroduce a better-ranked wrong candidate, and a mask that
+  excludes an incorrect argmax can on the contrary improve acceptance.
 
-**Limites des mesures in situ.**
+**Limits of the in situ measurements.**
 
-- **DeltaNet.** Le reste (0,89 ms) est une estimation par soustraction, sur des
-  entrées synthétiques ; les états avancent entre les répétitions.
-  - Les matmuls soustraits sont ceux des poids séparés (`qkv_z`, `beta_gate`,
-    `out_proj`) : mêmes octets, mais pas forcément les mêmes dispatches que la
-    couche, qui peut passer par les concaténations fusionnées.
-  - Le micro-bench des mêmes formes (5,63 ms) dépasse la mesure in situ
-    (4,61 ms) : les dispatches enchaînés d'un même command buffer coûtent
-    moins que les dispatches isolés.
-  - Un reste nul borne ce biais (ligne ci-dessus) : ×0,92.
-- **MoE.** Les quatre entrées aléatoires servent à toutes les couches. Ce n'est
-  pas un rejeu des activations et des routages de quatre jetons consécutifs
-  réels. Le kernel en lignes dépend de `SARAGOSSA_RUST_MOE_VERIFY_TAIL`
-  (défaut 2).
-- **Temps de tête.** `T_tête` = 2,93 ms est l'argmax mono mesuré isolément (pour
-  `T_mtp_sub`) ; la brique `lm_head` du profil vaut 2,75 ms dans le pas.
-- **Prompt de prose.** Le golden 512 est le début de `docs/perf/mtp-pairwise.md`
-  (provenance du golden), distinct du wikitext `corpus32k`.
+- **DeltaNet.** The rest (0.89 ms) is an estimate by subtraction, on
+  synthetic inputs; the states advance between repetitions.
+  - The subtracted matmuls are those of the separate weights (`qkv_z`,
+    `beta_gate`, `out_proj`): same bytes, but not necessarily the same
+    dispatches as the layer, which may go through the fused concatenations.
+  - The micro-bench of the same shapes (5.63 ms) exceeds the in situ
+    measurement (4.61 ms): chained dispatches of one command buffer cost less
+    than isolated dispatches.
+  - A zero rest bounds this bias (row above): ×0.92.
+- **MoE.** The four random inputs serve all layers. This is not a replay of
+  the activations and routings of four real consecutive tokens. The row-wise
+  kernel depends on `SARAGOSSA_RUST_MOE_VERIFY_TAIL` (default 2).
+- **Head time.** `T_head` = 2.93 ms is the single-row argmax measured in
+  isolation (for `T_mtp_sub`); the `lm_head` block of the profile is 2.75 ms
+  in the step.
+- **Prose prompt.** Golden 512 is the beginning of
+  `docs/perf/mtp-pairwise.md` (golden provenance), distinct from the wikitext
+  `corpus32k`.
 
-### Décision
+### Decision
 
-Aucune option ne dépasse ×1,2 en code à profondeur 3 dans l'hypothèse
-réaliste : **D s'arrête**, selon la règle fixée avant la mesure. La mention
-« opt-in seulement » ne s'applique pas, aucune option ne passant en code.
+No option exceeds ×1.2 on code at depth 3 under the realistic hypothesis:
+**D stops**, according to the rule fixed before the measurement. The "opt-in
+only" clause does not apply, since no option passes on code.
 
-- Le MoE domine : en lignes, il coûte ×3,84 à R = 4 avec le kernel exact
-  existant, et l'union des experts ne ramènerait que vers ×3,3, car seuls
-  30 % des experts sont partagés entre jetons consécutifs.
-- L'argmax de tête relit le `lm_head` par ligne (×3,86).
-- Le reste DeltaNet in situ, 0,89 ms par pas, est séquentiel.
-- Le draft sur sous-vocabulaire perd plus en acceptation (3,19 → 2,41 jetons
-  par cycle en code) qu'il ne gagne sur le pas MTP. Le corpus distinct n'a
-  fourni que 5 623 jetons. Même avec une acceptation inchangée, les deux
-  options resteraient à ×1,09.
-- C reste en place comme base exacte. Le spéculatif reste désactivé par défaut
-  sur Flash-Next et n'est atteint par aucun point d'entrée (`serve`, `run`,
+- The MoE dominates: in rows, it costs ×3.84 at R = 4 with the existing exact
+  kernel, and the union of experts would only bring it down to about ×3.3,
+  since only 30% of experts are shared between consecutive tokens.
+- The head argmax re-reads the `lm_head` per row (×3.86).
+- The in situ DeltaNet rest, 0.89 ms per step, is sequential.
+- The sub-vocabulary draft loses more in acceptance (3.19 → 2.41 tokens per
+  cycle on code) than it gains on the MTP step. The distinct corpus only
+  provided 5,623 tokens. Even with an unchanged acceptance, both options
+  would stay at ×1.09.
+- C stays in place as the exact base. Speculative decoding stays disabled by
+  default on Flash-Next and is reached by no entry point (`serve`, `run`,
   CLI).
 
-## Reproduire
+## Reproduce
 
 ```bash
 export SARAGOSSA_QWEN4EXP_DIR=…/Qwen3.8-Flash-Next-MLX-q4e8
@@ -614,8 +615,8 @@ cargo test --release --features metal,devtools --lib -- --ignored --nocapture \
 python -I tools/flashnext/expert_overlap.py …/n2_golden_v3/long.safetensors
 SARAGOSSA_FLASH_NEXT_PROFILE=1 SARAGOSSA_RUST_DECODE_PROFILE=1 \
   cargo test --release --features metal,devtools --lib -- --ignored --nocapture \
-  $T::profile_resident_decode_after_1k_context   # briques, reste, in situ
+  $T::profile_resident_decode_after_1k_context   # blocks, rest, in situ
 ```
 
-Les tests GPU tournent seuls sur la machine ; aucune mesure de débit n'est
-prise pendant une autre charge GPU.
+GPU tests run alone on the machine; no throughput measurement is taken during
+another GPU load.

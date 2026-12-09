@@ -1,169 +1,166 @@
-# Qwen3.8-Flash-Next : loader q4e8 et référence CPU f32
+# Qwen3.8-Flash-Next: q4e8 loader and f32 CPU reference
 
-Étape 1 du portage `qwen4_exp`. Le loader (`src/qwen_loader/qwen4_exp.rs`) lit
-la sortie de `convert-qwen4exp`. La référence CPU f32 (`src/qwen4_exp/`)
-transcrit couche par couche les modules transformers 5.20.2 (`sdpa`).
+Step 1 of the `qwen4_exp` port. The loader (`src/qwen_loader/qwen4_exp.rs`)
+reads the output of `convert-qwen4exp`. The f32 CPU reference
+(`src/qwen4_exp/`) transcribes the transformers 5.20.2 modules (`sdpa`) layer
+by layer.
 
-Il s'agit d'une **référence sans cache** : un seul passage sur toute la
-séquence. Le decode incrémental, le prefill découpé et le chemin Metal viendront
-avec le chemin résident.
+It is a **reference without cache**: a single pass over the whole sequence.
+Incremental decode, chunked prefill and the Metal path will come with the
+resident path.
 
-## Ce que la référence implémente
+## What the reference implements
 
 - **Gated residual.**
-  - Norme groupée par `hidden`, avec un gain `1 + w`.
-  - Poids de mélange `a = σ(W_up·SiLU(W_down·n/hc))` et entrée de branche
+  - Norm grouped per `hidden`, with a `1 + w` gain.
+  - Mixing weights `a = σ(W_up·SiLU(W_down·n/hc))` and branch input
     `x = mean_flux(a ⊙ n)`.
-  - Injection `2σ(W_inject·n/hc)` sur le résiduel non normalisé.
-  - Le mixer final ne fait pas d'injection, et aucune norme n'est ajoutée avant
-    le lm_head.
-- **Gated DeltaNet.** Cette variante est propre à Flash-Next :
-  - normalisation l2 des têtes `x/√(Σx²+ε)`, au lieu de l'unité RMS des autres
-    familles, qui calcule `x/√(Σx²+d·ε)` ;
-  - gate `σ(z)` ou `SiLU(z)` selon `output_gate_type` ;
-  - `linear_attn.norm` à gain `w` direct.
+  - Injection `2σ(W_inject·n/hc)` on the unnormalized residual.
+  - The final mixer does no injection, and no norm is added before the
+    lm_head.
+- **Gated DeltaNet.** This variant is specific to Flash-Next:
+  - l2 normalization of the heads `x/√(Σx²+ε)`, instead of the RMS unit of
+    the other families, which computes `x/√(Σx²+d·ε)`;
+  - gate `σ(z)` or `SiLU(z)` depending on `output_gate_type`;
+  - `linear_attn.norm` with a direct `w` gain.
 - **QSA.**
-  - Indexeur : requêtes normées par `q_layernorm` puis tournées par la RoPE ;
-    clés brutes moyennées par blocs de `compress` tokens, puis normées par
-    `k_layernorm`, puis tournées par la RoPE au premier token du bloc.
-  - Score `Σ_têtes ReLU(q·k)/√d`, top-`budget/compress` blocs, plus la queue :
+  - Indexer: queries normed by `q_layernorm` then rotated by RoPE; raw keys
+    averaged over blocks of `compress` tokens, then normed by `k_layernorm`,
+    then rotated by RoPE at the first token of the block.
+  - Score `Σ_heads ReLU(q·k)/√d`, top-`budget/compress` blocks, plus the tail:
     `compress·min(⌊V/compress⌋, budget/compress) + V mod compress` tokens.
-  - Attention GQA avec un `q_proj` entrelacé par tête (query | gate), et
-    `σ(gate)` appliquée avant `o_proj`.
-  - mRoPE sur 64 dimensions, θ = 1e7, avec les mêmes positions sur les trois
-    axes en texte seul.
+  - GQA attention with a `q_proj` interleaved per head (query | gate), and
+    `σ(gate)` applied before `o_proj`.
+  - mRoPE over 64 dimensions, θ = 1e7, with the same positions on the three
+    axes for text only.
 - **PLE.**
-  - Hash n-gram : XOR des produits `token × multiplicateur` en u64, modulo un
-    nombre premier par tête, plus l'offset de la tête ; EOS en bord de segment.
-  - Gather E4M3 multiplié par l'échelle per-tensor.
+  - n-gram hash: XOR of the `token × multiplier` products in u64, modulo one
+    prime per head, plus the head offset; EOS at segment boundaries.
+  - E4M3 gather multiplied by the per-tensor scale.
   - Gate `σ(sign(s)·√max(|s|, 1e-6))`.
-  - Convolution depthwise de noyau 4 et de dilation 3.
-  - Le résultat est ajouté aux flux avant l'hyper-connection d'attention de la
-    couche d'indice 1.
-- **MoE.** Softmax f32 sur tous les experts, top-k, renormalisation, puis expert
-  partagé multiplié par `σ(gate)`. Les experts sont déquantifiés un par un et
-  seulement s'ils sont routés.
+  - Depthwise convolution with kernel 4 and dilation 3.
+  - The result is added to the streams before the attention hyper-connection
+    of the layer at index 1.
+- **MoE.** f32 softmax over all experts, top-k, renormalization, then shared
+  expert multiplied by `σ(gate)`. Experts are dequantized one at a time and
+  only if routed.
 - **Loader.**
-  - Config : invariants vérifiés dans l'ordre, dimensions bornées à 2^20,
-    arithmétique vérifiée, `group_size` nul refusé.
-  - Inventaire exact des tenseurs du tronc **et du sidecar MTP** : formes,
-    dtypes, triplets affines et leurs bits, plages physiques.
-  - Table n-gram, avec des buffers de hachage recalculés par SplitMix64 (seed
-    1234).
-  - Lectures bornées et déquantification à la demande.
+  - Config: invariants checked in order, dimensions bounded to 2^20,
+    arithmetic checked, zero `group_size` rejected.
+  - Exact inventory of the tensors of the trunk **and of the MTP sidecar**:
+    shapes, dtypes, affine triplets and their bits, physical ranges.
+  - n-gram table, with hash buffers recomputed by SplitMix64 (seed 1234).
+  - Bounded reads and on-demand dequantization.
 
-## Oracles et quasi-égalités
+## Oracles and near-ties
 
-Tolérances :
+Tolerances:
 
-- par couche : norme relative `‖a−b‖/‖b‖` ≤ 1e-4, mesurée sur l'entrée torch de
-  la couche précédente (ablation locale) ;
-- logits : KL(oracle‖rust) ≤ 1e-3, en moyenne comme au maximum par token ;
-- top-1 identique.
+- per layer: relative norm `‖a−b‖/‖b‖` ≤ 1e-4, measured on the torch input of
+  the previous layer (local ablation);
+- logits: KL(oracle‖rust) ≤ 1e-3, both on average and at the per-token
+  maximum;
+- identical top-1.
 
-Les goldens figent les **scores de l'oracle** : logits du routeur et scores de
-l'indexeur pour chaque requête.
+The goldens freeze the **oracle scores**: router logits and indexer scores
+for each query.
 
-Une quasi-égalité n'est admise que si l'oracle la justifie :
+A near-tie is accepted only if the oracle justifies it:
 
-- **Expert échangé** : sa probabilité torch doit être au seuil torch du top-k, à
-  1e-5 près. Les échanges sont journalisés.
-- **Bloc QSA échangé** : même règle, avec les scores torch. De plus, les scores
-  Rust de l'indexeur doivent égaler ceux de torch à 1e-4 près, sur toutes les
-  requêtes.
+- **Swapped expert**: its torch probability must be at the torch top-k
+  threshold, within 1e-5. The swaps are logged.
+- **Swapped QSA block**: same rule, with the torch scores. In addition, the
+  Rust indexer scores must equal those of torch within 1e-4, on all queries.
 
-Un test négatif vérifie qu'un indexeur dont les scores Rust sont tous nuls est
-bien rejeté.
+A negative test checks that an indexer whose Rust scores are all zero is
+indeed rejected.
 
-Deux passes sont mesurées :
+Two passes are measured:
 
-- **Ablation** : la sélection torch est imposée à toute couche QSA. C'est elle
-  qui sert de porte sur les sorties.
-- **Passe chaînée native** : sélection propre de l'indexeur, sur l'entrée Rust
-  enchaînée. Elle est mesurée, avec un garde-fou large de 1e-2 en norme
-  relative.
+- **Ablation**: the torch selection is imposed on every QSA layer. This is
+  the one that gates the outputs.
+- **Native chained pass**: the indexer's own selection, on the chained Rust
+  input. It is measured, with a wide guard of 1e-2 in relative norm.
 
-### N1 : modèle synthétique, dans le dépôt, sans poids
+### N1: synthetic model, in the repository, no weights
 
-La fixture `tests/fixtures/qwen4exp_mini` fait 825 490 octets. Elle contient un
-modèle de 3 couches (DeltaNet, DeltaNet + PLE, QSA), avec hidden 64, hc 2,
-4 experts top-2, un indexeur à 4 têtes non alignées et un budget QSA de 16
-tokens par blocs de 4. La séquence fait 40 tokens, avec un EOS en position 17.
+The fixture `tests/fixtures/qwen4exp_mini` is 825 490 bytes. It contains a
+3-layer model (DeltaNet, DeltaNet + PLE, QSA), with hidden 64, hc 2, 4 experts
+top-2, a 4-head unaligned indexer and a QSA budget of 16 tokens in blocks of
+4. The sequence is 40 tokens, with an EOS at position 17.
 
-Tous les poids sont aléatoires mais exactement représentables en q4e8 : la
-conversion est sans perte. Le test enchaîne conversion, loader et forward, puis
-compare aux sorties officielles. La sortie de la dernière couche est capturée
-par un hook.
+All weights are random but exactly representable in q4e8: the conversion is
+lossless. The test chains conversion, loader and forward, then compares with
+the official outputs. The output of the last layer is captured by a hook.
 
-| mesure | valeur |
+| measure | value |
 |---|---|
-| couches 0 à 2 (locale / chaînée imposée / chaînée native) | ≤ 4,4e-7 / ≤ 2,8e-7 / ≤ 2,8e-7 |
-| mixer final | 2,1e-7 |
-| logits | KL moyen 2,6e-15, max 1,2e-14, top-1 identique ; idem en passe native |
-| routage | identique ; marge minimale de l'oracle au seuil : 4,2e-3 |
-| QSA (indexeur aléatoire) | scores Rust égaux aux scores torch ; 0 ex æquo |
-| golden QSA à marge nette (marge 2,8e-2) | sélection identique sans quasi-égalité, sortie 2,4e-7 |
+| layers 0 to 2 (local / imposed chained / native chained) | ≤ 4.4e-7 / ≤ 2.8e-7 / ≤ 2.8e-7 |
+| final mixer | 2.1e-7 |
+| logits | mean KL 2.6e-15, max 1.2e-14, identical top-1; same in native pass |
+| routing | identical; minimum margin of the oracle at the threshold: 4.2e-3 |
+| QSA (random indexer) | Rust scores equal to torch scores; 0 ties |
+| QSA golden with a clear margin (margin 2.8e-2) | identical selection with no near-tie, output 2.4e-7 |
 
-Régénération : `tools/flashnext/make_mini_fixture.py`, graine 20261110,
-torch 2.14.1 et transformers 5.20.2 (voir `tools/flashnext/README.md` et
-`RECIPE.json`). Les sha256 sont figés dans le test, et la fixture est sous la
-licence du dépôt.
+Regeneration: `tools/flashnext/make_mini_fixture.py`, seed 20261110,
+torch 2.14.1 and transformers 5.20.2 (see `tools/flashnext/README.md` and
+`RECIPE.json`). The sha256 values are frozen in the test, and the fixture is
+under the repository license.
 
-### N2 : vrais poids q4e8 v2
+### N2: real q4e8 v2 weights
 
-Ces tests sont ignorés par défaut. Ils s'activent avec `SARAGOSSA_QWEN4EXP_DIR`
-et `SARAGOSSA_QWEN4EXP_GOLDEN`.
+These tests are ignored by default. They are enabled with
+`SARAGOSSA_QWEN4EXP_DIR` and `SARAGOSSA_QWEN4EXP_GOLDEN`.
 
-Les goldens viennent de `tools/flashnext/oracle_dump.py` : couches officielles
-`Qwen4ExpTextDecoderLayer`, experts placés dans le module officiel. Avant
-l'inférence, les tests vérifient `provenance.json`, qui contient une entrée par
-golden :
+The goldens come from `tools/flashnext/oracle_dump.py`: official
+`Qwen4ExpTextDecoderLayer` layers, with experts placed in the official module.
+Before inference, the tests check `provenance.json`, which contains one entry
+per golden:
 
-- l'empreinte du golden ;
-- les empreintes de `config.json` et de chaque fichier de poids réellement
-  ouvert (shards, MTP, `ngram/meta.json` et la table qu'il désigne),
-  **recalculées sur disque** ;
-- la version de transformers, le backend sdpa et le dtype f32.
+- the fingerprint of the golden;
+- the fingerprints of `config.json` and of each weight file actually opened
+  (shards, MTP, `ngram/meta.json` and the table it points to), **recomputed
+  on disk**;
+- the transformers version, the sdpa backend and the f32 dtype.
 
-`oracle_dump.py` refuse de mélanger dans un même dossier des goldens issus
-d'autres poids, d'une autre config ou d'un autre environnement. Le refus
-intervient avant toute écriture, et la publication est atomique. Un test Rust
-modifie tour à tour un shard, la table, la config et le golden, puis redirige
-`meta.json` vers une autre table, et exige le refus.
+`oracle_dump.py` refuses to mix, in the same folder, goldens coming from other
+weights, another config or another environment. The refusal happens before
+any write, and publication is atomic. A Rust test modifies in turn a shard,
+the table, the config and the golden, then redirects `meta.json` to another
+table, and requires a refusal.
 
-Pour les couches 0 à 3, une seule séquence de 8000 tokens suffit : comme tout
-est causal, ses préfixes donnent les longueurs 64, 2047 à 2052 et 3000. La porte
-locale est vérifiée sur chacun de ces préfixes.
+For layers 0 to 3, a single sequence of 8000 tokens is enough: since
+everything is causal, its prefixes give the lengths 64, 2047 to 2052 and 3000.
+The local gate is checked on each of these prefixes.
 
-| couche | locale (tous préfixes, hors échanges justifiés) | chaînée native (8000) | échanges et écarts natifs |
+| layer | local (all prefixes, excluding justified swaps) | native chained (8000) | native swaps and gaps |
 |---|---|---|---|
-| 0 (DeltaNet) | ≤ 1,7e-6 | 1,6e-6 | aucun |
-| 1 (DeltaNet + PLE) | ≤ 7,6e-7 | 2,1e-6 | aucun |
-| 2 (DeltaNet) | ≤ 7,1e-7 | 1,1e-4 | passe native : 1 routage basculé |
-| 3 (QSA) | ≤ 5,0e-7 | 1,6e-4 | token 159 : experts 79 ↔ 373, justifiés par l'oracle ; passe native : 2 routages et 36 sélections QSA ≠ torch |
+| 0 (DeltaNet) | ≤ 1.7e-6 | 1.6e-6 | none |
+| 1 (DeltaNet + PLE) | ≤ 7.6e-7 | 2.1e-6 | none |
+| 2 (DeltaNet) | ≤ 7.1e-7 | 1.1e-4 | native pass: 1 routing flipped |
+| 3 (QSA) | ≤ 5.0e-7 | 1.6e-4 | token 159: experts 79 ↔ 373, justified by the oracle; native pass: 2 routings and 36 QSA selections ≠ torch |
 
-Frontières QSA : de V = 2047 à 2051, la sélection est dense et identique à
-torch. À V = 2052, la sélection réelle retient 2048 tokens, identiques à torch.
-Sur les vrais poids, les scores Rust de l'indexeur sont égaux à ceux de torch,
-sans aucun ex æquo.
+QSA boundaries: from V = 2047 to 2051, the selection is dense and identical to
+torch. At V = 2052, the actual selection keeps 2048 tokens, identical to
+torch. On the real weights, the Rust indexer scores equal those of torch, with
+no ties at all.
 
-Dans la passe native, la dérive d'entrée fait basculer quelques routages et
-sélections, d'où une erreur relative de 1e-4 en enchaînant les couches. Avec la
-sélection imposée, l'erreur locale de la couche 3 reste à 4,2e-7, hors token
-159.
+In the native pass, the input drift flips a few routings and selections,
+hence a relative error of 1e-4 when chaining layers. With the selection
+imposed, the local error of layer 3 stays at 4.2e-7, excluding token 159.
 
-Modèle complet (48 couches, mixer, lm_head) sur 4 prompts de 14 à 32 tokens :
-KL moyen au plus 6,8e-11, KL max au plus 5,3e-10, logits à une erreur relative
-de 2,7e-6 à 5,8e-6, top-1 identique partout.
+Full model (48 layers, mixer, lm_head) on 4 prompts of 14 to 32 tokens: mean
+KL at most 6.8e-11, max KL at most 5.3e-10, logits within a relative error of
+2.7e-6 to 5.8e-6, identical top-1 everywhere.
 
-## Coût mesuré (M5 Max, CPU, binaire de test seul)
+## Measured cost (M5 Max, CPU, test binary alone)
 
-| passage | durée | pic (`peak memory footprint`) |
+| pass | duration | peak (`peak memory footprint`) |
 |---|---|---|
-| modèle complet, 4 prompts courts | 286 s | 0,96 Go |
-| couches 0 à 3 sur 8000 tokens, test compris | 394 s | 5,1 Go |
+| full model, 4 short prompts | 286 s | 0.96 GB |
+| layers 0 to 3 over 8000 tokens, test included | 394 s | 5.1 GB |
 
-Le second pic inclut les goldens chargés et plusieurs résiduels `[8000, 10240]`
-f32 (328 Mo chacun) conservés par le test. Il ne mesure donc pas isolément la
-référence. Celle-ci garde les poids bornés à une couche à la fois, mais ses
-activations croissent avec la longueur de la séquence.
+The second peak includes the loaded goldens and several `[8000, 10240]` f32
+residuals (328 MB each) kept by the test. It therefore does not measure the
+reference in isolation. The reference keeps the weights bounded to one layer
+at a time, but its activations grow with the sequence length.

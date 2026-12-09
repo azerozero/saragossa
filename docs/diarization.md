@@ -1,121 +1,120 @@
-# Diarisation : nvidia/Nemotron-3-Diarization
+# Diarization: nvidia/Nemotron-3-Diarization
 
-`saragossa diarize` et `POST /v1/audio/diarization` répondent à « qui parle
-quand » sur un enregistrement, jusqu'à 8 locuteurs, hors ligne.
+`saragossa diarize` and `POST /v1/audio/diarization` answer "who speaks
+when" on a recording, up to 8 speakers, offline.
 
-## Licence et notices
+## License and notices
 
-Les poids `nvidia/Nemotron-3-Diarization` sont publiés par NVIDIA sous
-**OpenMDW-1.1** (<https://openmdw.ai/license/1-1/>) : usage commercial ou non,
-modification et redistribution sans restriction, aucune contrainte sur les
-sorties. La licence et ses notices doivent accompagner toute redistribution des
-poids ; saragossa n'en embarque aucun et ne les télécharge pas. La clause de
-résiliation de la licence s'applique en cas d'action en contrefaçon contre le
-modèle. Le code de référence suivi est celui de 🤗 Transformers 5.22
-(Apache-2.0) ; aucun fichier n'en est copié dans ce dépôt.
+The `nvidia/Nemotron-3-Diarization` weights are published by NVIDIA under
+**OpenMDW-1.1** (<https://openmdw.ai/license/1-1/>): commercial or non-commercial
+use, modification and redistribution without restriction, no constraint on the
+outputs. The license and its notices must accompany any redistribution of the
+weights; saragossa ships none and does not download them. The license's
+termination clause applies in case of an infringement action against the
+model. The reference code followed is that of 🤗 Transformers 5.22
+(Apache-2.0); no file from it is copied into this repository.
 
 ## Usage
 
 ```bash
-saragossa diarize --model-dir /chemin/Nemotron-3-Diarization audio.wav            # RTTM
-saragossa diarize --model-dir /chemin/Nemotron-3-Diarization --format json a.wav  # JSON
-saragossa serve --diar-model /chemin/Nemotron-3-Diarization ...
+saragossa diarize --model-dir /path/Nemotron-3-Diarization audio.wav            # RTTM
+saragossa diarize --model-dir /path/Nemotron-3-Diarization --format json a.wav  # JSON
+saragossa serve --diar-model /path/Nemotron-3-Diarization ...
 curl --unix-socket /tmp/saragossa-serve.sock -F file=@a.wav [-F response_format=rttm] \
      http://localhost/v1/audio/diarization
 ```
 
-Fichiers lus : `config.json` et `model.safetensors`. Le WAV est replié en mono
-et rééchantillonné à 16 kHz (même lecteur que le STT, 500 s au plus). La
-réponse JSON vaut `{"duration": s, "segments": [{"speaker", "start", "end"}]}`,
-en secondes ; les locuteurs sont numérotés dans leur ordre d'arrivée. API Rust :
+Files read: `config.json` and `model.safetensors`. The WAV is downmixed to mono
+and resampled to 16 kHz (same reader as the STT, 500 s at most). The JSON
+response is `{"duration": s, "segments": [{"speaker", "start", "end"}]}`,
+in seconds; speakers are numbered in order of arrival. Rust API:
 `saragossa::diarization::DiarizationModel::{from_model_dir, diarize,
 speaker_probabilities}`.
 
-## Spécification
+## Specification
 
-Source : `config.json`, `processor_config.json`, le `model_config.yaml` du
-`.nemo`, et le code 🤗 Transformers 5.22
+Source: `config.json`, `processor_config.json`, the `model_config.yaml` of the
+`.nemo`, and the 🤗 Transformers 5.22 code
 (`modeling_nemotron3_diarization.py`, `processing_nemotron3_diarization.py`,
 `feature_extraction_nemotron_asr_streaming.py`).
 
-| Étage | Détail |
+| Stage | Detail |
 |---|---|
-| Entrée | mono 16 kHz, f32 |
-| Front-end | préaccentuation 0,97 ; STFT 512 points, pas 160 (10 ms), fenêtre Hann symétrique de 400 centrée dans 512, `center=True` à zéros ; puissance ; banc mel Slaney 128 bandes 0-8 kHz (librosa, norm Slaney) ; `ln(x + 2^-24)` ; **aucune normalisation** ; `floor(L/160)` trames valides, la trame de centrage finale est masquée à 0. Pas de dither à l'inférence. |
-| Sous-échantillonnage | **pas de conv2D** : `feature_stacking` ×8, 8 trames de 128 bandes concaténées (zéros pour le dernier groupe) puis `Linear 1024 → 512` sans biais. Trame encodeur = 80 ms. |
-| Découpage hors ligne | morceaux de 340 trames (27,2 s) + 40 trames d'anticipation, sans retour arrière. Chaque morceau est précédé du cache des locuteurs (≤ 264 trames) et de la FIFO (≤ 40). Positions RoPE remises à 0 à chaque morceau. |
-| Encodeur | LayerNorm d'entrée ; 31 couches pré-norme : `x + o(attn(LN1 x))`, `x + fc2(GELU(fc1(LN2 x)))` ; d = 512, 8 têtes de 64, MHA bidirectionnelle (pas de GQA), q/k/v sans biais, o avec biais ; RoPE rotate-half sur toute la tête, θ = 10⁴ ; FFN 2048, GELU exacte (erf) ; LayerNorm finale ; eps 1e-5. 99,2 M paramètres. |
-| Tête | `Linear 512 → 192` ; conv1d sous-pixel `192 → 1536`, k = 3, padding 1, relue `[T, 8, 192]` → `[8T, 192]` (retour à 10 ms) ; `ReLU → Linear 192 → 192 → ReLU → Linear 192 → 8` ; sigmoïde = activité par locuteur. |
-| Cache (AOSC) | après chaque morceau, les trames du morceau entrent dans la FIFO ; si elle dépasse 40, au moins 300 trames passent au cache ; au-delà de 264 trames, compression par score `ln p − ln(1−p) + Σ ln(1−p) − ln ½` (bornes 0,25), bonus 0,05 aux trames récentes, bonus fort (+2 ln 2) aux 24 et faible (+ln 2) aux 48 meilleures par locuteur, 1 créneau de silence appris par locuteur, 33 créneaux par locuteur. |
-| Post-traitement | `p > 0,5` par locuteur et par trame de 10 ms ; segments = suites de trames actives ; **aucune fusion, durée minimale ni marge** ; chevauchements conservés ; 8 locuteurs au plus. |
+| Input | mono 16 kHz, f32 |
+| Front-end | pre-emphasis 0.97; 512-point STFT, hop 160 (10 ms), symmetric Hann window of 400 centered in 512, `center=True` with zero padding; power; 128-band Slaney mel bank 0-8 kHz (librosa, Slaney norm); `ln(x + 2^-24)`; **no normalization**; `floor(L/160)` valid frames, the final centering frame is masked to 0. No dither at inference. |
+| Subsampling | **no conv2D**: `feature_stacking` ×8, 8 frames of 128 bands concatenated (zeros for the last group) then `Linear 1024 → 512` without bias. Encoder frame = 80 ms. |
+| Offline chunking | chunks of 340 frames (27.2 s) + 40 lookahead frames, no look-back. Each chunk is preceded by the speaker cache (≤ 264 frames) and the FIFO (≤ 40). RoPE positions reset to 0 for each chunk. |
+| Encoder | input LayerNorm; 31 pre-norm layers: `x + o(attn(LN1 x))`, `x + fc2(GELU(fc1(LN2 x)))`; d = 512, 8 heads of 64, bidirectional MHA (no GQA), q/k/v without bias, o with bias; rotate-half RoPE over the whole head, θ = 10⁴; FFN 2048, exact GELU (erf); final LayerNorm; eps 1e-5. 99.2 M parameters. |
+| Head | `Linear 512 → 192`; sub-pixel conv1d `192 → 1536`, k = 3, padding 1, reshaped to `[T, 8, 192]` → `[8T, 192]` (back to 10 ms); `ReLU → Linear 192 → 192 → ReLU → Linear 192 → 8`; sigmoid = per-speaker activity. |
+| Cache (AOSC) | after each chunk, the chunk's frames enter the FIFO; if it exceeds 40, at least 300 frames move to the cache; beyond 264 frames, compression by score `ln p − ln(1−p) + Σ ln(1−p) − ln ½` (bounds 0.25), bonus 0.05 for recent frames, strong bonus (+2 ln 2) for the best 24 and weak bonus (+ln 2) for the best 48 per speaker, 1 learned silence slot per speaker, 33 slots per speaker. |
+| Post-processing | `p > 0.5` per speaker and per 10 ms frame; segments = runs of active frames; **no merging, minimum duration or margin**; overlaps kept; 8 speakers at most. |
 
-Le streaming (morceaux de 3 à 9 trames, FIFO 264) réutilise le même cache avec
-d'autres tailles ; il n'est pas exposé ici.
+Streaming (chunks of 3 to 9 frames, FIFO 264) reuses the same cache with
+other sizes; it is not exposed here.
 
-## Exécution dans saragossa
+## Execution in saragossa
 
-- Front-end, empilement, cache et seuillage : CPU (rayon pour le mel).
-- 31 couches : encodeur résident de Whisper, un command buffer par morceau,
-  GEMM f32, avec un kernel `rope_heads_inplace_f32` appliqué à q et k. Le
-  chemin GEMM bf16 de Whisper n'est pas activé pour la diarisation.
-- Projection, conv1d (im2col + GEMM) et tête : `Linear` (GEMM Metal per-op).
-- La dernière trame encodeur, quand elle ne contient que la trame de centrage
-  masquée, reste une requête (la conv1d de la tête lit sa voisine) mais sort
-  des clés : Steel d64 avec `kL` réduit, ou K/V tronqués sur CPU.
-- Sans Metal (`--cpu`), l'oracle CPU fait le même calcul.
+- Front-end, stacking, cache and thresholding: CPU (rayon for the mel).
+- 31 layers: Whisper's resident encoder, one command buffer per chunk,
+  f32 GEMM, with a `rope_heads_inplace_f32` kernel applied to q and k. Whisper's
+  bf16 GEMM path is not enabled for diarization.
+- Projection, conv1d (im2col + GEMM) and head: `Linear` (per-op Metal GEMM).
+- The last encoder frame, when it only contains the masked centering frame,
+  stays a query (the head's conv1d reads its neighbor) but leaves the keys:
+  Steel d64 with reduced `kL`, or truncated K/V on CPU.
+- Without Metal (`--cpu`), the CPU oracle does the same computation.
 
-## Mesures (M5 Max, 16 nov. 2026)
+## Measurements (M5 Max, 16 Nov 2026)
 
-Référence : réimplémentation torch f32 CPU du code 🤗 5.22 (transformers 5.8.1
-installé ne connaît pas ce modèle), sur 5 clips FLEURS EN concaténés (46,6 s),
-5 clips FLEURS FR (45,4 s) et le dialogue à 8 voix de la fiche (97,6 s).
+Reference: f32 CPU torch reimplementation of the 🤗 5.22 code (the installed
+transformers 5.8.1 does not know this model), on 5 concatenated FLEURS EN clips
+(46.6 s), 5 FLEURS FR clips (45.4 s) and the 8-voice dialogue from the model
+card (97.6 s).
 
-| | Écart max | Écart moyen | Segments |
+| | Max gap | Mean gap | Segments |
 |---|---|---|---|
-| Tolérance figée (2 × bruit bf16 torch) | 0,292 | 1,6e-3 | identiques |
-| FLEURS EN | 2,7e-6 | 8e-9 | identiques |
-| FLEURS FR | 2,3e-6 | 3e-9 | identiques |
-| Dialogue 8 voix | 1,5e-2 | 4,5e-5 | 1 trame de 10 ms basculée (p_ref = 0,502) |
+| Frozen tolerance (2 × torch bf16 noise) | 0.292 | 1.6e-3 | identical |
+| FLEURS EN | 2.7e-6 | 8e-9 | identical |
+| FLEURS FR | 2.3e-6 | 3e-9 | identical |
+| 8-voice dialogue | 1.5e-2 | 4.5e-5 | 1 frame of 10 ms flipped (p_ref = 0.502) |
 
-Sur le dialogue, l'écart reste à 4e-6 sur les deux premiers morceaux. Il naît à
-la 2ᵉ compression du cache, qui départage deux scores distants de 1e-7 (trames
-574 et 587) ; la référence torch elle-même change de sélection et bascule
-2 trames sous un bruit de 2e-6 sur les probabilités. C'est une quasi-égalité
-du score AOSC, pas un écart du calcul ; le test l'accepte pour les seules
-trames à moins de 0,01 du seuil (qualification ajoutée après la mesure).
+On the dialogue, the gap stays at 4e-6 over the first two chunks. It originates
+at the 2nd cache compression, which separates two scores 1e-7 apart (frames
+574 and 587); the torch reference itself changes selection and flips
+2 frames under a noise of 2e-6 on the probabilities. This is a near-tie of the
+AOSC score, not a computation error; the test accepts it only for frames within
+0.01 of the threshold (qualification added after the measurement).
 
-Débit, 1 h d'audio (dialogue répété), charge < 2 : **5,7 s** de bout en bout
-avec Metal (mel CPU 0,05 s). Référence torch f32 (forward seul, mel exclu) :
-28,7 s sur CPU, **3,5 s sur MPS**. saragossa est donc 1,6× plus lent que torch
-MPS : la tête (projection, conv1d, classifieur) passe par des GEMM per-op avec
-aller-retour CPU, et LayerNorm d'entrée et cache restent sur CPU, à chaque
-morceau de 27,2 s. TODO: fusionner la tête dans le command buffer de l'encodeur.
+Throughput, 1 h of audio (repeated dialogue), load < 2: **5.7 s** end to end
+with Metal (CPU mel 0.05 s). Torch f32 reference (forward only, mel excluded):
+28.7 s on CPU, **3.5 s on MPS**. saragossa is therefore 1.6× slower than torch
+MPS: the head (projection, conv1d, classifier) goes through per-op GEMMs with
+a CPU round trip, and the input LayerNorm and the cache stay on CPU, at every
+27.2 s chunk. TODO: fuse the head into the encoder's command buffer.
 
-Français : la langue n'est pas publiée. Sur les 5 clips FR, chaque clip reçoit
-un seul locuteur (pureté 1,0) et le modèle en trouve 3 ; les trois clips
-regroupés ont une F0 médiane de 173 à 183 Hz, les deux autres 273 et 108 Hz.
-FLEURS ne donne pas l'identité des locuteurs : pas de DER exact, regroupement
-cohérent. En anglais, 3 locuteurs pour 5 clips, avec un regroupement de clips
-à 127, 155 et 175 Hz, moins évident.
+French: the language is not published. On the 5 FR clips, each clip gets a
+single speaker (purity 1.0) and the model finds 3; the three grouped clips have
+a median F0 of 173 to 183 Hz, the other two 273 and 108 Hz. FLEURS does not
+give speaker identity: no exact DER, coherent grouping. In English, 3 speakers
+for 5 clips, with a clip grouping at 127, 155 and 175 Hz, less obvious.
 
-## Proposition : transcription attribuée (non implémentée)
+## Proposal: attributed transcription (not implemented)
 
-Les segments `verbose_json` de Whisper (PR #231 : `start`, `end`, `text` par
-segment, granularité `word` absente) se fusionnent sur CPU, sans relancer de
-modèle :
+Whisper's `verbose_json` segments (PR #231: `start`, `end`, `text` per
+segment, no `word` granularity) merge on CPU, without rerunning a model:
 
-1. Diariser et transcrire le même tableau d'échantillons 16 kHz ; la
-   diarisation donne `p[t, k]` toutes les 10 ms.
-2. Pour chaque segment Whisper `[s, e)`, sommer `p[t, k]` sur ses trames et
-   attribuer le locuteur d'activité cumulée maximale (`speaker`), avec
-   `speaker_confidence` = part de cette masse. Sommer les probabilités plutôt
-   que les segments seuillés garde une décision quand aucune trame ne dépasse 0,5.
-3. Si deux locuteurs dépassent chacun 30 % de la masse, couper le segment au
-   changement d'argmax lissé (médiane sur 0,3 s) et répartir le texte au
-   prorata des durées, au mot près. Le découpage exact attendra des
-   horodatages par mot.
-4. Champ additif dans la réponse : `segments[].speaker` (entier dans l'ordre
-   d'arrivée) et `speakers[]` en tête ; `response_format=verbose_json` +
-   `diarize=true` sur `/v1/audio/transcriptions`, actif seulement avec
-   `--diar-model`. Le mode flux reste hors périmètre tant que l'AOSC en
-   streaming n'est pas exposé.
+1. Diarize and transcribe the same array of 16 kHz samples; diarization gives
+   `p[t, k]` every 10 ms.
+2. For each Whisper segment `[s, e)`, sum `p[t, k]` over its frames and
+   assign the speaker with the highest cumulative activity (`speaker`), with
+   `speaker_confidence` = share of that mass. Summing probabilities rather than
+   thresholded segments keeps a decision when no frame exceeds 0.5.
+3. If two speakers each exceed 30% of the mass, cut the segment at the
+   smoothed argmax change (median over 0.3 s) and split the text in proportion
+   to durations, to the nearest word. Exact splitting will wait for word-level
+   timestamps.
+4. Additive field in the response: `segments[].speaker` (integer in order of
+   arrival) and `speakers[]` at the top; `response_format=verbose_json` +
+   `diarize=true` on `/v1/audio/transcriptions`, active only with
+   `--diar-model`. Streaming mode stays out of scope until streaming AOSC is
+   exposed.

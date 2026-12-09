@@ -1,32 +1,32 @@
-# Stratégie de tests
+# Test strategy
 
-## Périmètre et niveaux de preuve
+## Scope and levels of evidence
 
-La suite valide le moteur et ses interfaces publiques. Elle sépare le calcul
-CPU déterministe, le transport sans poids réels, la résistance des parseurs,
-et la qualité utilisateur sur snapshots locaux. Une couverture CPU ne mesure
-pas la qualité audio ni la parité Metal.
+The suite validates the engine and its public interfaces. It separates
+deterministic CPU computation, transport without real weights, parser
+robustness, and user-facing quality on local snapshots. CPU coverage does not
+measure audio quality or Metal parity.
 
-Les points 1–6 de l’audit sont traités sur la branche de correction TTS ; cette
-branche ne modifie pas leurs oracles. Le point 7 est réservé et documenté dans
-[tests/fixtures/wer](../tests/fixtures/wer/README.md), sans téléchargement.
+Audit points 1–6 are handled on the TTS fix branch; this branch does not
+change their oracles. Point 7 is reserved and documented in
+[tests/fixtures/wer](../tests/fixtures/wer/README.md), with no download.
 
-## Matrice de traçabilité
+## Traceability matrix
 
-| Point / contrat | Preuve ou cible | Exécution | Limite |
+| Point / contract | Proof or target | Execution | Limit |
 | --- | --- | --- | --- |
-| 8 / STT-1 | `long_fixture_covers_every_sample`, `quality_whisper_long_audio_keeps_every_chunk` | Construction CPU ; transcription ignorée, nightly locale | Voix embarquée répétée, pas un corpus |
-| 8 / STT-2 | `quality_whisper_five_seconds_silence_is_empty` | Whisper + Metal, ignoré | Peut révéler une hallucination à corriger |
-| 9 / STT-4, TTS-1/2 | `tools/e2e/matrix.py` : `wav`, `wav_long`, `voice_custom`, transcriptions JSON/texte | Serveur et poids locaux | CustomVoice dépend des corrections TTS |
-| 10 / EMB-1/2 | `golden_synthetic_embedder_cpu` | CPU, non ignoré | BERT synthétique, pas la qualité sémantique E5 |
-| 10 / EMB-3 | `embeddings_http_cpu_matches_synthetic_golden` | HTTP sur socket Unix, CPU, non ignoré avec devtools | Pas de transport socket Unix sous Windows |
-| 11 / WIRE-1/2/3, LLM-3 | `wav_decode`, `multipart`, `sse_parse`, `chat_template` | Nightly CI, 300 s par cible | Check local ≠ campagne fuzz exécutée |
-| 12 / LLM-1/2, TTS-1 | `.cargo/mutants.toml`, workflow `mutants.yml` | CPU, hebdomadaire | Survivants à examiner, pas un taux supposé |
-| 13 / RUN-3 | `tests/sampling_properties.rs`, `proptest-regressions/` | CPU, CI | Aucun historique de panne inventé |
-| 14 / RUN-2 | `tools/nightly-real.sh` | Local, release, sous gpulock | Exige les modèles déjà présents |
-| 15 / tous | `CONTRACTS.md`, ce document | Revue | Un contrat exigé peut rester non validé en réel |
+| 8 / STT-1 | `long_fixture_covers_every_sample`, `quality_whisper_long_audio_keeps_every_chunk` | CPU construction; transcription ignored, local nightly | Embedded voice repeated, not a corpus |
+| 8 / STT-2 | `quality_whisper_five_seconds_silence_is_empty` | Whisper + Metal, ignored | May reveal a hallucination to fix |
+| 9 / STT-4, TTS-1/2 | `tools/e2e/matrix.py`: `wav`, `wav_long`, `voice_custom`, JSON/text transcriptions | Local server and weights | CustomVoice depends on the TTS fixes |
+| 10 / EMB-1/2 | `golden_synthetic_embedder_cpu` | CPU, not ignored | Synthetic BERT, not E5 semantic quality |
+| 10 / EMB-3 | `embeddings_http_cpu_matches_synthetic_golden` | HTTP over Unix socket, CPU, not ignored with devtools | No Unix socket transport on Windows |
+| 11 / WIRE-1/2/3, LLM-3 | `wav_decode`, `multipart`, `sse_parse`, `chat_template` | Nightly CI, 300 s per target | Local check ≠ fuzz campaign run |
+| 12 / LLM-1/2, TTS-1 | `.cargo/mutants.toml`, workflow `mutants.yml` | CPU, weekly | Survivors to review, no assumed rate |
+| 13 / RUN-3 | `tests/sampling_properties.rs`, `proptest-regressions/` | CPU, CI | No invented failure history |
+| 14 / RUN-2 | `tools/nightly-real.sh` | Local, release, under gpulock | Requires models already present |
+| 15 / all | `CONTRACTS.md`, this document | Review | A required contract may remain unvalidated on real models |
 
-## Gates ordinaires
+## Ordinary gates
 
 ```sh
 cargo fmt --all -- --check
@@ -40,56 +40,56 @@ bash -n tools/nightly-real.sh
 shellcheck tools/nightly-real.sh
 ```
 
-Sur macOS, préfixer les compilations par `taskpolicy -b`. `--all-features`
-compile aussi Metal : la recette CPU stricte utilise `--no-default-features`
-ou exécute les binaires all-features dans un environnement sans device Metal.
-Les tests ignorés restent exclus de ces gates. Les tests synthétiques figurent
-parmi les intégrations exécutées par le gate all-features existant.
+On macOS, prefix builds with `taskpolicy -b`. `--all-features` also compiles
+Metal: the strict CPU recipe uses `--no-default-features` or runs the
+all-features binaries in an environment without a Metal device.
+Ignored tests stay excluded from these gates. The synthetic tests are among the
+integrations run by the existing all-features gate.
 
-Le mini-embedder est construit au runtime avec les dépendances déjà verrouillées
-(safetensors et tempfile). Il n’utilise aucun poids ni golden capturé.
+The mini-embedder is built at runtime with the already-locked dependencies
+(safetensors and tempfile). It uses no weights and no captured golden.
 
-## Matrice audio réelle
+## Real audio matrix
 
-Le plancher de durée est `max(1, mots / 5)` secondes, y compris pour la phrase
-longue. Les transcriptions exigent similarité ≥ 0,8 et WER ≤ 0,20. Les mots sont
-normalisés en Unicode NFC, en minuscules, avec séparation de la ponctuation.
-Un seuil de similarité CLI supérieur est respecté ; un seuil inférieur ne
-relâche pas le minimum de 0,8. Une référence vide est une erreur.
+The duration floor is `max(1, words / 5)` seconds, including for the long
+sentence. Transcriptions require similarity ≥ 0.8 and WER ≤ 0.20. Words are
+normalized to Unicode NFC, lowercased, with punctuation split off.
+A higher CLI similarity threshold is respected; a lower one does not relax the
+minimum of 0.8. An empty reference is an error.
 
-Pour `voice_custom`, fournir `E2E_CUSTOM_VOICE` et un snapshot local CustomVoice
-via `E2E_QWEN3_TTS_MODEL`. Ce cas vérifie la requête et la sortie audio ; il ne
-certifie pas l’identité perceptuelle de la voix. Les points 1–6 restent requis
-pour le support effectif et la qualité TTS complète.
+For `voice_custom`, provide `E2E_CUSTOM_VOICE` and a local CustomVoice snapshot
+via `E2E_QWEN3_TTS_MODEL`. This case checks the request and the audio output; it
+does not certify the perceptual identity of the voice. Points 1–6 remain
+required for effective support and full TTS quality.
 
 ## Fuzzing
 
-`fuzz/` est un crate autonome hors workspace, comme celui de grob. Seul ce
-crate dépend de `libfuzzer-sys = 0.4.13`. Ses cibles appellent `wire_audio`,
-`sse` et `chat_template` publics. Les parseurs partagés préservent la conversion
-des erreurs en HTTP 400 dans le serveur.
+`fuzz/` is a standalone crate outside the workspace, like grob's. Only this
+crate depends on `libfuzzer-sys = 0.4.13`. Its targets call the public
+`wire_audio`, `sse` and `chat_template`. The shared parsers preserve the
+conversion of errors to HTTP 400 in the server.
 
-Le workflow `fuzz.yml` installe uniquement en CI `cargo-fuzz 0.13.1` et
-`nightly-2026-09-02`, puis exécute chaque cible pendant cinq minutes. Les actions
-sont épinglées par SHA. En local, sans installation :
+The `fuzz.yml` workflow installs `cargo-fuzz 0.13.1` and
+`nightly-2026-09-02` in CI only, then runs each target for five minutes. Actions
+are pinned by SHA. Locally, with no installation:
 
 ```sh
 rustup toolchain list
 taskpolicy -b rustup run nightly cargo check --offline --locked --manifest-path fuzz/Cargo.toml
 ```
 
-Le lockfile du crate séparé est versionné. Un crash doit être réduit puis
-reproduit par un test déterministe avant correction ; les corpus générés et
-les sorties volumineuses restent hors Git.
+The separate crate's lockfile is versioned. A crash must be minimized and then
+reproduced by a deterministic test before fixing; generated corpora and
+large outputs stay out of Git.
 
-## Mutations et propriétés
+## Mutations and properties
 
-Le job hebdomadaire utilise `cargo-mutants 24.11.2` sur les trois modules
-TTS `sampling`, `helpers`, `synth`, ainsi que `serve/audio.rs` et `sampling.rs`.
-Il compile sans Metal, avec devtools pour inclure les tests du serveur.
-Aucun survivant n’est automatiquement exclu.
+The weekly job uses `cargo-mutants 24.11.2` on the three TTS modules
+`sampling`, `helpers`, `synth`, as well as `serve/audio.rs` and `sampling.rs`.
+It builds without Metal, with devtools to include the server tests.
+No survivor is excluded automatically.
 
-Commande locale bornée aux deux fichiers autorisés :
+Local command limited to the two allowed files:
 
 ```sh
 TMPDIR=/private/tmp taskpolicy -b cargo mutants \
@@ -98,19 +98,19 @@ TMPDIR=/private/tmp taskpolicy -b cargo mutants \
   -C --offline -C --locked -- --lib --bins -- sampling:: serve::audio::
 ```
 
-Placer les temporaires hors du checkout évite une copie récursive de celui-ci.
-Conserver `caught`, `missed`, `timeout`, `unviable`, la commande et la révision.
-Les assertions ajoutées après une campagne ne sont pas un résultat de seconde
-campagne : distinguer leur test normal de la vérification d’un mutant rejoué.
+Putting temporaries outside the checkout avoids a recursive copy of it.
+Keep `caught`, `missed`, `timeout`, `unviable`, the command and the revision.
+Assertions added after a campaign are not a second-campaign result: distinguish
+their normal test from the verification of a replayed mutant.
 
-Les graines sont expliquées dans
-[proptest-regressions](../proptest-regressions/README.md). Rejouer les échecs
-réduits avant d’augmenter le nombre de tirages aléatoires.
+The seeds are explained in
+[proptest-regressions](../proptest-regressions/README.md). Replay the minimized
+failures before increasing the number of random draws.
 
-## Nightly réelle et verrou
+## Real nightly and lock
 
-Configurer un chemin de verrou commun aux consommateurs GPU et les chemins
-de snapshots locaux. Ne pas lancer de téléchargement implicite :
+Configure a lock path shared by GPU consumers and the local snapshot paths.
+Do not start an implicit download:
 
 ```sh
 export GPU_LOCK="${TMPDIR:-/tmp}/saragossa-gpu.lock"
@@ -118,27 +118,27 @@ export NIGHTLY_LOG_DIR="target/nightly-real"
 bash tools/nightly-real.sh
 ```
 
-`GPU_LOCK_TOOL`, `GPU_LOCK_OWNER` et `GPU_LOCK_PRIO` sont paramétrables.
-Le script fixe `SARAGOSSA_REQUIRE_REAL_MODELS=1`, `SARAGOSSA_REQUIRE_METAL=1`,
-`HF_HUB_OFFLINE=1` et `CARGO_NET_OFFLINE=true`. Il lance en release les tests
-ignorés dont le nom contient `live_`, `golden_`, `quality_` ou `external_`, avec
-un seul thread de test. Ces filtres sont une union, chaque test n’est joué
-qu’une fois. Le journal garde la sortie et le code retour, y compris en échec.
+`GPU_LOCK_TOOL`, `GPU_LOCK_OWNER` and `GPU_LOCK_PRIO` are configurable.
+The script sets `SARAGOSSA_REQUIRE_REAL_MODELS=1`, `SARAGOSSA_REQUIRE_METAL=1`,
+`HF_HUB_OFFLINE=1` and `CARGO_NET_OFFLINE=true`. It runs in release the ignored
+tests whose name contains `live_`, `golden_`, `quality_` or `external_`, with
+a single test thread. These filters are a union; each test is run only
+once. The log keeps the output and the exit code, including on failure.
 
-Pour vérifier seulement le verrou et le refus d’un modèle absent, sélectionner
-un unique test ignoré `external_whisper_small_matches_transformers` avec un
-chemin de modèle inexistant. Un code 101 est attendu et ne prouve aucune
-inférence réelle. Ne pas confondre cette sonde avec une nightly complète.
+To check only the lock and the refusal of a missing model, select
+a single ignored test `external_whisper_small_matches_transformers` with a
+nonexistent model path. An exit code of 101 is expected and proves no real
+inference. Do not mistake this probe for a full nightly.
 
-## Critères de sortie
+## Exit criteria
 
-- Gates format, clippy, build et tests concernés réussis ; écarts préexistants
-  séparés des régressions introduites.
-- Aucun poids téléchargé, golden régénéré ni tolérance élargie.
-- Fuzz : compilation locale des quatre cibles, puis campagnes CI à réussir.
-- Mutants : rapport conservé, survivants significatifs reliés à des assertions,
-  inconnues et équivalences explicitement signalées.
-- Recettes réelles : assets identifiés, verrou détenu, zéro saut de précondition,
-  texte/durée/silence mesurés et seuils respectés avant de déclarer la qualité
-  utilisateur validée.
-- Huit commits séparés, sans publication automatique.
+- Format, clippy, build and relevant test gates passed; preexisting failures
+  kept separate from regressions introduced.
+- No weights downloaded, no golden regenerated, no tolerance widened.
+- Fuzz: local build of the four targets, then CI campaigns to pass.
+- Mutants: report kept, significant survivors tied to assertions,
+  unknowns and equivalences explicitly flagged.
+- Real recipes: assets identified, lock held, zero precondition skips,
+  text/duration/silence measured and thresholds met before declaring user
+  quality validated.
+- Eight separate commits, no automatic publication.
