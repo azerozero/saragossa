@@ -1501,7 +1501,7 @@ mod tests {
         let error = handle_speech(&mut stream, &mut audio, body)
             .expect_err("invariant: empty input rejected");
 
-        assert!(error.to_string().contains("'input' requis"));
+        assert!(error.to_string().contains("'input' field required"));
     }
 }
 

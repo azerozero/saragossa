@@ -245,6 +245,6 @@ mod tests {
         let error = handle_embeddings(&mut stream, &mut state, body)
             .expect_err("invariant: empty input is rejected");
 
-        assert!(error.to_string().contains("'input' vide"));
+        assert!(error.to_string().contains("empty 'input' field"));
     }
 }

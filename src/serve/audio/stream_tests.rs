@@ -482,5 +482,5 @@ fn unknown_voice_lists_model_voices_but_openai_names_fall_back() {
     assert!(error.to_string().contains("\"bob\""));
     assert!(error
         .to_string()
-        .contains("voix disponibles: serena, vivian"));
+        .contains("available voices: serena, vivian"));
 }
