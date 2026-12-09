@@ -304,6 +304,9 @@ pub struct OlalaCheckpoint {
     header: ShardHeader,
     file: File,
     quant: Option<Quant>,
+    /// Converted checkpoint (`saragossa convert`): logical shape and width
+    /// of each stored affine `.weight`, read from its `.scales`/`.biases`.
+    stored: HashMap<String, (Vec<usize>, usize)>,
 }
 
 /// Affine gs64 group size, the MLX layout read by the Qwen kernels.
@@ -591,6 +594,61 @@ pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
     total + attention * kv + CHUNK * per_token + scores + largest
 }
 
+fn strip_suffix_weight(name: &str) -> Result<&str> {
+    name.strip_suffix(".weight")
+        .ok_or_else(|| cfg_err(format!("{name}: `.weight` expected")))
+}
+
+/// Affine tensors of a converted checkpoint: every expected `.weight` with a
+/// `.scales` sibling, at the `quantization` width of `config.json` (MLX
+/// convention, per-tensor `{bits}` overrides). Only 4 and 8 bits, gs64.
+fn stored_affine(
+    json: &serde_json::Value,
+    header: &ShardHeader,
+    expected: &HashMap<String, Vec<usize>>,
+) -> Result<HashMap<String, (Vec<usize>, usize)>> {
+    let mut out = HashMap::new();
+    let Some(quant) = json.get("quantization") else {
+        return Ok(out);
+    };
+    let width = |v: &serde_json::Value| -> Result<usize> {
+        let group = v.get("group_size").and_then(serde_json::Value::as_u64);
+        let bits = v.get("bits").and_then(serde_json::Value::as_u64);
+        match (group, bits) {
+            (Some(64), Some(b @ (4 | 8))) => Ok(b as usize),
+            _ => Err(cfg_err(format!("quantization {v}: gs64 u4 or u8 only"))),
+        }
+    };
+    let default = width(quant)?;
+    for name in header.tensors.keys() {
+        let Some(base) = name.strip_suffix(".scales") else {
+            continue;
+        };
+        let weight = format!("{base}.weight");
+        if weight == "model.embedding.weight" || weight == "lm_head.weight" {
+            return Err(cfg_err(format!(
+                "{weight}: kept bf16 by the Olala session, convert with \
+                 --keep-bf16 model.embedding.weight,lm_head.weight"
+            )));
+        }
+        let logical = expected
+            .get(&weight)
+            .filter(|s| {
+                matches!(s.len(), 2 | 3) && s.last().is_some_and(|c| c % OLALA_GROUP_SIZE == 0)
+            })
+            .ok_or_else(|| cfg_err(format!("{name}: no quantizable {weight}")))?;
+        if !header.tensors.contains_key(&format!("{base}.biases")) {
+            return Err(InferError::MissingWeight(format!("{base}.biases")));
+        }
+        let bits = match quant.get(base) {
+            Some(v) if v.is_object() => width(v)?,
+            _ => default,
+        };
+        out.insert(weight, (logical.clone(), bits));
+    }
+    Ok(out)
+}
+
 impl OlalaCheckpoint {
     /// Ouvre `dir/config.json` et `dir/model.safetensors`, valide la config,
     /// l'inventaire exact (noms, formes, dtypes flottants) et les plages.
@@ -613,18 +671,47 @@ impl OlalaCheckpoint {
         let file = File::open(&path).map_err(|e| io(&path, e))?;
         let len = file.metadata().map_err(|e| io(&path, e))?.len();
         let expected = expected_tensors(&config);
+        let stored = stored_affine(&json, &header, &expected)?;
         for (name, entry) in &header.tensors {
-            let Some(shape) = expected.get(name) else {
-                return Err(cfg_err(format!("{name}: tenseur inattendu")));
-            };
-            if &entry.shape != shape {
-                return Err(cfg_err(format!(
-                    "{name}: forme {:?} ≠ {shape:?}",
-                    entry.shape
-                )));
-            }
-            if !matches!(entry.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
-                return Err(cfg_err(format!("{name}: dtype {:?}", entry.dtype)));
+            let base = name
+                .strip_suffix(".scales")
+                .or_else(|| name.strip_suffix(".biases"))
+                .map(|b| format!("{b}.weight"));
+            if let Some((logical, bits)) = stored.get(name) {
+                let mut packed = logical.clone();
+                if let Some(last) = packed.last_mut() {
+                    *last = *last * bits / 32;
+                }
+                if entry.dtype != Dtype::U32 || entry.shape != packed {
+                    return Err(cfg_err(format!(
+                        "{name}: affine U32 {packed:?} expected, got {:?} {:?}",
+                        entry.dtype, entry.shape
+                    )));
+                }
+            } else if let Some((logical, _)) = base.as_ref().and_then(|b| stored.get(b)) {
+                let mut groups = logical.clone();
+                if let Some(last) = groups.last_mut() {
+                    *last /= OLALA_GROUP_SIZE;
+                }
+                if entry.dtype != Dtype::BF16 || entry.shape != groups {
+                    return Err(cfg_err(format!(
+                        "{name}: BF16 {groups:?} expected, got {:?} {:?}",
+                        entry.dtype, entry.shape
+                    )));
+                }
+            } else {
+                let Some(shape) = expected.get(name) else {
+                    return Err(cfg_err(format!("{name}: tenseur inattendu")));
+                };
+                if &entry.shape != shape {
+                    return Err(cfg_err(format!(
+                        "{name}: forme {:?} ≠ {shape:?}",
+                        entry.shape
+                    )));
+                }
+                if !matches!(entry.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+                    return Err(cfg_err(format!("{name}: dtype {:?}", entry.dtype)));
+                }
             }
             let end = header.data_start.checked_add(entry.data_offsets[1] as u64);
             if entry.payload_len(name).is_err() || end.is_none_or(|e| e > len) {
@@ -634,11 +721,20 @@ impl OlalaCheckpoint {
         if let Some(name) = expected.keys().find(|n| !header.tensors.contains_key(*n)) {
             return Err(InferError::MissingWeight(name.clone()));
         }
+        let quant = stored
+            .values()
+            .map(|(_, bits)| *bits)
+            .max()
+            .map(|bits| Quant {
+                bits,
+                cache: Mutex::new(HashMap::new()),
+            });
         Ok(Self {
             config,
             header,
             file,
-            quant: None,
+            quant,
+            stored,
         })
     }
 
@@ -655,6 +751,9 @@ impl OlalaCheckpoint {
         if !matches!(bits, 4 | 8) {
             return Err(cfg_err(format!("quantization: 4 or 8 bits, not {bits}")));
         }
+        if !self.stored.is_empty() {
+            return Err(cfg_err("checkpoint already quantized by convert"));
+        }
         self.quant = Some(Quant {
             bits,
             cache: Mutex::new(HashMap::new()),
@@ -669,6 +768,9 @@ impl OlalaCheckpoint {
 
     /// True if `name` is quantized under the current width.
     pub fn is_quantized(&self, name: &str) -> bool {
+        if !self.stored.is_empty() {
+            return self.stored.contains_key(name);
+        }
         self.quant.is_some()
             && name != "model.embedding.weight"
             && name != "lm_head.weight"
@@ -701,15 +803,20 @@ impl OlalaCheckpoint {
         if let Some(affine) = cached {
             return Ok(Some(affine));
         }
-        let entry = self.entry(name)?;
-        let cols = entry.shape.last().copied().unwrap_or(0);
-        let count = entry.shape.iter().product();
-        let affine = Arc::new(quantize_rows(
-            &self.read_raw(name, 0..count)?,
-            cols,
-            quant.bits,
-            entry.shape.len() == 2,
-        )?);
+        let affine = Arc::new(match self.stored.get(name) {
+            Some((logical, bits)) => self.read_stored(name, logical, *bits)?,
+            None => {
+                let entry = self.entry(name)?;
+                let cols = entry.shape.last().copied().unwrap_or(0);
+                let count = entry.shape.iter().product();
+                quantize_rows(
+                    &self.read_raw(name, 0..count)?,
+                    cols,
+                    quant.bits,
+                    entry.shape.len() == 2,
+                )?
+            }
+        });
         quant
             .cache
             .lock()
@@ -718,12 +825,59 @@ impl OlalaCheckpoint {
         Ok(Some(affine))
     }
 
-    /// Noms et formes de tous les tenseurs du checkpoint.
+    /// Noms et formes logiques de tous les tenseurs du checkpoint (affine
+    /// `.scales`/`.biases` omitted, `.weight` at its unpacked shape).
     pub fn tensor_shapes(&self) -> impl Iterator<Item = (&str, &[usize])> {
-        self.header
-            .tensors
-            .iter()
-            .map(|(name, entry)| (name.as_str(), entry.shape.as_slice()))
+        self.header.tensors.iter().filter_map(|(name, entry)| {
+            if let Some((logical, _)) = self.stored.get(name) {
+                return Some((name.as_str(), logical.as_slice()));
+            }
+            let side = [".scales", ".biases"].iter().any(|suffix| {
+                name.strip_suffix(suffix)
+                    .is_some_and(|b| self.stored.contains_key(&format!("{b}.weight")))
+            });
+            (!side).then_some((name.as_str(), entry.shape.as_slice()))
+        })
+    }
+
+    /// Logical shape of `name`.
+    fn shape(&self, name: &str) -> Result<&[usize]> {
+        match self.stored.get(name) {
+            Some((logical, _)) => Ok(logical),
+            None => Ok(&self.entry(name)?.shape),
+        }
+    }
+
+    /// Stored affine triplet of `name` (`.weight` codes, `.scales`,
+    /// `.biases`), shapes checked at open.
+    fn read_stored(&self, name: &str, logical: &[usize], bits: usize) -> Result<OlalaAffine> {
+        let base = strip_suffix_weight(name)?;
+        let bytes = |tensor: &str| -> Result<Vec<u8>> {
+            let entry = self.entry(tensor)?;
+            let mut buf = vec![0_u8; entry.data_offsets[1] - entry.data_offsets[0]];
+            let offset = self.header.data_start + entry.data_offsets[0] as u64;
+            pread_exact(&self.file, &mut buf, offset).map_err(|e| io(&self.header.path, e))?;
+            Ok(buf)
+        };
+        let words = |b: Vec<u8>| -> Vec<u32> {
+            b.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let halves = |b: Vec<u8>| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let cols = logical.last().copied().unwrap_or(0);
+        Ok(OlalaAffine {
+            rows: logical.iter().product::<usize>() / cols.max(1),
+            cols,
+            bits,
+            packed: words(bytes(name)?),
+            scales: halves(bytes(&format!("{base}.scales"))?),
+            biases: halves(bytes(&format!("{base}.biases"))?),
+        })
     }
 
     fn entry(&self, name: &str) -> Result<&ShardTensorEntry> {
@@ -770,8 +924,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si le tenseur manque ou sur lecture.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
-        let entry = self.entry(name)?;
-        let count = entry.shape.iter().product();
+        let count = self.shape(name)?.iter().product();
         self.read_elems(name, 0..count)
     }
 
@@ -793,7 +946,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si le tenseur manque, n'est pas 2-D ou sur lecture.
     pub fn matrix(&self, name: &str) -> Result<Tensor> {
-        let shape = self.entry(name)?.shape.clone();
+        let shape = self.shape(name)?.to_vec();
         if shape.len() != 2 {
             return Err(InferError::Shape(format!("{name}: 2-D attendu")));
         }
@@ -806,7 +959,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si la plage sort du tenseur ou sur lecture.
     pub fn rows(&self, name: &str, rows: Range<usize>) -> Result<Tensor> {
-        let shape = &self.entry(name)?.shape;
+        let shape = self.shape(name)?;
         let [total, cols] = shape[..] else {
             return Err(InferError::Shape(format!("{name}: 2-D attendu")));
         };
@@ -828,7 +981,7 @@ impl OlalaCheckpoint {
     ///
     /// Renvoie une erreur si l'indice sort de la pile ou sur lecture.
     pub fn stacked(&self, name: &str, stack: usize) -> Result<Tensor> {
-        let shape = &self.entry(name)?.shape;
+        let shape = self.shape(name)?;
         let [count, rows, cols] = shape[..] else {
             return Err(InferError::Shape(format!("{name}: 3-D attendu")));
         };

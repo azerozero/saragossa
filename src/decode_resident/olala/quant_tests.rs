@@ -325,3 +325,52 @@ fn olala_quantized_session_matches_dequantized_exact_real() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// Converted checkpoint (`saragossa convert <hf> <out> --bits B --keep-bf16
+/// model.embedding.weight,lm_head.weight`) against load-time quantization of
+/// the source: same quantized set, identical codes, scales and biases (both
+/// go through `quantize_as_convert`).
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CONVERTED"]
+fn olala_converted_matches_load_time_real() {
+    use crate::olala_ref::tests::env_dir;
+    use crate::qwen_loader::olala::OlalaCheckpoint;
+
+    let converted = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_CONVERTED"))
+        .expect("invariant: converted checkpoint");
+    let bits = converted
+        .quant_bits()
+        .expect("invariant: quantized checkpoint");
+    let live = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))
+        .and_then(|c| c.with_quant_bits(bits))
+        .expect("invariant: source checkpoint");
+    let names: Vec<String> = live.tensor_shapes().map(|(n, _)| n.to_string()).collect();
+    let mut failures = Vec::new();
+    let mut quantized = 0;
+    for name in &names {
+        let (a, b) = (
+            live.affine(name).expect("invariant: live affine"),
+            converted.affine(name).expect("invariant: stored affine"),
+        );
+        match (a, b) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                quantized += 1;
+                if (a.rows, a.cols, a.bits) != (b.rows, b.cols, b.bits)
+                    || a.packed != b.packed
+                    || a.scales != b.scales
+                    || a.biases != b.biases
+                {
+                    failures.push(format!("{name}: affine differs"));
+                }
+            }
+            (a, b) => failures.push(format!(
+                "{name}: quantized live {} converted {}",
+                a.is_some(),
+                b.is_some()
+            )),
+        }
+    }
+    eprintln!("u{bits}: {quantized} quantized tensors compared");
+    assert!(failures.is_empty(), "{failures:#?}");
+}

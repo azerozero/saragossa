@@ -227,6 +227,22 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>
 /// Experts fusionnés du tronc → segments `(base switch_mlp, lignes)`.
 fn fused_experts(tensor: &TensorRef) -> Result<Option<Vec<(String, usize)>>> {
     let name = tensor.name.as_str();
+    // Olala stacks `[E, R, C]` keep their name and layout: one segment.
+    if name.ends_with(".mlp.experts.experts.weight")
+        || name.ends_with(".mlp.experts.output_experts.weight")
+    {
+        let valid = tensor.dtype == Dtype::BF16
+            && matches!(tensor.shape[..], [experts, rows, cols]
+                if experts > 0 && rows > 0 && cols > 0 && cols % GROUP_SIZE == 0);
+        let (&[_, rows, _], true) = (&tensor.shape[..], valid) else {
+            return Err(InferError::Config(format!(
+                "olala experts {name}: BF16 [E, R, C] with C a multiple of {GROUP_SIZE} expected, \
+                 got {:?} {:?}",
+                tensor.dtype, tensor.shape
+            )));
+        };
+        return Ok(Some(vec![(strip_weight(name)?.to_string(), rows)]));
+    }
     let (prefix, gate_up) = if let Some(prefix) = name.strip_suffix(".mlp.experts.gate_up_proj") {
         (prefix, true)
     } else if let Some(prefix) = name.strip_suffix(".mlp.experts.down_proj") {

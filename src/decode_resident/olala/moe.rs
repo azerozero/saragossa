@@ -1083,8 +1083,9 @@ struct Kernels {
     expert_out: [ComputePipelineState; 2],
     relu2: ComputePipelineState,
     embed: ComputePipelineState,
-    /// Affine experts (`quant.rs`), compiled only for a quantized session.
-    quant: Option<QuantKernels>,
+    /// Affine experts (`quant.rs`) for u4 then u8, compiled only for a
+    /// quantized session.
+    quant: Option<[QuantKernels; 2]>,
 }
 
 /// Exact-order affine expert kernels: decode in, decode out parts, prefill
@@ -1106,8 +1107,9 @@ struct Experts {
     affine: Option<AffineScales>,
 }
 
-/// bf16 scales and biases of the affine expert stacks.
+/// Width, bf16 scales and biases of the affine expert stacks.
 struct AffineScales {
+    bits: usize,
     in_scales: Buffer,
     in_biases: Buffer,
     out_scales: Buffer,
@@ -1226,6 +1228,7 @@ fn affine_experts(executor: &MetalExecutor, w_in: &OlalaAffine, w_out: &OlalaAff
         w_out: raw(bytemuck::cast_slice(&w_out.packed)),
         bf16: false,
         affine: Some(AffineScales {
+            bits: w_in.bits,
             in_scales: raw(bytemuck::cast_slice(&w_in.scales)),
             in_biases: raw(bytemuck::cast_slice(&w_in.biases)),
             out_scales: raw(bytemuck::cast_slice(&w_out.scales)),
@@ -1267,33 +1270,36 @@ impl Dims {
 /// quantized session needs `reorg` without `reductions`.
 fn quant_kernels(
     executor: &MetalExecutor,
-    bits: Option<usize>,
+    quantized: bool,
     fast: OlalaFast,
-) -> Result<Option<QuantKernels>> {
-    let Some(bits) = bits else {
+) -> Result<Option<[QuantKernels; 2]>> {
+    if !quantized {
         return Ok(None);
-    };
+    }
     if !fast.reorg || fast.reductions {
         return Err(InferError::Config(
             "olala: quantized experts need the reorg lever without reductions".into(),
         ));
     }
-    let [expert_in, expert_out_parts, expert_in_seq, expert_out_seq] = pipelines(
-        executor,
-        quant::SOURCE,
-        [
-            format!("olala_expert_in_q{bits}").as_str(),
-            format!("olala_expert_out_parts_q{bits}").as_str(),
-            format!("olala_expert_in_seq_q{bits}").as_str(),
-            format!("olala_expert_out_seq_q{bits}").as_str(),
-        ],
-    )?;
-    Ok(Some(QuantKernels {
-        expert_in,
-        expert_out_parts,
-        expert_in_seq,
-        expert_out_seq,
-    }))
+    let kernels = |bits: usize| -> Result<QuantKernels> {
+        let [expert_in, expert_out_parts, expert_in_seq, expert_out_seq] = pipelines(
+            executor,
+            quant::SOURCE,
+            [
+                format!("olala_expert_in_q{bits}").as_str(),
+                format!("olala_expert_out_parts_q{bits}").as_str(),
+                format!("olala_expert_in_seq_q{bits}").as_str(),
+                format!("olala_expert_out_seq_q{bits}").as_str(),
+            ],
+        )?;
+        Ok(QuantKernels {
+            expert_in,
+            expert_out_parts,
+            expert_in_seq,
+            expert_out_seq,
+        })
+    };
+    Ok(Some([kernels(4)?, kernels(8)?]))
 }
 
 impl OlalaMoeMetal {
@@ -1362,7 +1368,7 @@ impl OlalaMoeMetal {
             geodesic_reorg,
             expert_in_seq: [in_seq_f32, in_seq_bf16],
             expert_out_seq: [out_seq_f32, out_seq_bf16],
-            quant: quant_kernels(&executor, ckpt.quant_bits().filter(|_| fast.weights), fast)?,
+            quant: quant_kernels(&executor, ckpt.quant_bits().is_some() && fast.weights, fast)?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -1639,7 +1645,8 @@ impl OlalaMoeMetal {
         grouped: bool,
     ) {
         let (d, s) = (self.dims, &self.scratch);
-        if let (Some(q), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+        if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+            let q = &qs[usize::from(a.bits == 8)];
             if self.seq_grouped(rows) {
                 self.encode_group(encoder, rows);
                 encoder.set_compute_pipeline_state(&q.expert_in_seq);
@@ -1718,7 +1725,8 @@ impl OlalaMoeMetal {
         let (d, s) = (self.dims, &self.scratch);
         let variant = usize::from(w.experts.bf16);
         if grouped || (self.reorg && !self.fast) {
-            if let (Some(q), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+            if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+                let q = &qs[usize::from(a.bits == 8)];
                 if self.seq_grouped(rows) {
                     encoder.set_compute_pipeline_state(&q.expert_out_seq);
                     bind(
