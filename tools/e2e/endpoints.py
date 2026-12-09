@@ -13,13 +13,13 @@ def response_contract(value, model):
     from openai.types.responses import Response
 
     Response.model_validate(value)
-    c.require(value["object"] == "response" and value["model"] == model, "identité Responses")
-    c.require(value["status"] in {"completed", "incomplete"}, "statut Responses")
-    c.require(value["error"] is None, "erreur Responses inattendue")
+    c.require(value["object"] == "response" and value["model"] == model, "Responses identity")
+    c.require(value["status"] in {"completed", "incomplete"}, "Responses status")
+    c.require(value["error"] is None, "unexpected Responses error")
     usage = value["usage"]
     for field in ("input_tokens", "output_tokens", "total_tokens"):
-        c.require(type(usage[field]) is int and usage[field] >= 0, "usage Responses")
-    c.require(usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"], "total Responses")
+        c.require(type(usage[field]) is int and usage[field] >= 0, "Responses usage")
+    c.require(usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"], "Responses total")
     return value
 
 
@@ -28,41 +28,41 @@ def stream_contract(events, model):
     from pydantic import TypeAdapter
 
     adapter = TypeAdapter(ResponseStreamEvent)
-    c.require(bool(events) and events[0]["type"] == "response.created", "response.created absent")
+    c.require(bool(events) and events[0]["type"] == "response.created", "response.created missing")
     added, done, text, arguments = {}, {}, {}, {}
     terminals = []
     for sequence, event in enumerate(events):
         adapter.validate_python(event)
-        c.require(event["sequence_number"] == sequence, "séquence SSE")
+        c.require(event["sequence_number"] == sequence, "SSE sequence")
         kind = event["type"]
         if kind == "response.output_item.added":
             index = event["output_index"]
-            c.require(index == len(added), "ordre output_index")
+            c.require(index == len(added), "output_index order")
             added[index] = event["item"]
         elif kind in {"response.output_text.delta", "response.function_call_arguments.delta"}:
             index = event["output_index"]
-            c.require(index in added and index not in done, "delta hors item ouvert")
+            c.require(index in added and index not in done, "delta outside an open item")
             c.require(event["item_id"] == added[index]["id"], "item_id delta")
             target = text if kind == "response.output_text.delta" else arguments
             target[index] = target.get(index, "") + event["delta"]
         elif kind in {"response.output_text.done", "response.function_call_arguments.done"}:
             index = event["output_index"]
-            c.require(index in added and index not in done, "done hors item ouvert")
+            c.require(index in added and index not in done, "done outside an open item")
             c.require(event["item_id"] == added[index]["id"], "item_id done")
             target, field = (text, "text") if kind == "response.output_text.done" else (arguments, "arguments")
-            c.require(target.get(index, "") == event[field], "deltas et done différents")
+            c.require(target.get(index, "") == event[field], "deltas and done differ")
         elif kind == "response.output_item.done":
             index = event["output_index"]
-            c.require(index in added and index not in done, "item done absent/dupliqué")
-            c.require(event["item"]["id"] == added[index]["id"], "item_id final")
+            c.require(index in added and index not in done, "item done missing/duplicated")
+            c.require(event["item"]["id"] == added[index]["id"], "final item_id")
             done[index] = event["item"]
         elif kind in {"response.completed", "response.incomplete", "response.failed"}:
             terminals.append(sequence)
-    c.require(terminals == [len(events) - 1], "événement terminal unique et final")
+    c.require(terminals == [len(events) - 1], "single, final terminal event")
     final = response_contract(events[-1]["response"], model)
-    c.require(final["id"] == events[0]["response"]["id"], "response.id change")
-    c.require(final["output"] == [done[i] for i in sorted(done)], "output final différent des items SSE")
-    c.require(set(added) == set(done), "items non terminés")
+    c.require(final["id"] == events[0]["response"]["id"], "response.id changed")
+    c.require(final["output"] == [done[i] for i in sorted(done)], "final output differs from the SSE items")
+    c.require(set(added) == set(done), "unfinished items")
     return final
 
 
@@ -100,7 +100,7 @@ class Endpoints:
             value = self.create(body)
         output = "".join(part["text"] for item in value["output"] if item["type"] == "message"
                          for part in item["content"] if part["type"] == "output_text")
-        c.require(("saphir" if roles else "bonjour") in output.casefold(), "texte Responses absent")
+        c.require(("saphir" if roles else "bonjour") in output.casefold(), "Responses text missing")
 
     def count(self, tools=False):
         from matrix import ANTHROPIC_TOOL
@@ -111,10 +111,10 @@ class Endpoints:
         method = self.clients.anthropic.messages.count_tokens
         inspect.signature(method).bind(**body)
         counted = method(**body)
-        c.require(type(counted.input_tokens) is int and counted.input_tokens > 0, "input_tokens invalide")
+        c.require(type(counted.input_tokens) is int and counted.input_tokens > 0, "invalid input_tokens")
         generated = self.clients.anthropic.messages.create(**dict(body, max_tokens=1),
                                                          extra_body={"temperature":0})
-        c.require(counted.input_tokens == generated.usage.input_tokens, "comptage différent du prompt généré")
+        c.require(counted.input_tokens == generated.usage.input_tokens, "count differs from the generated prompt")
 
     def reject(self, option):
         import openai
@@ -125,10 +125,10 @@ class Endpoints:
         try:
             self.clients.openai.responses.create(**body)
         except openai.APIStatusError as error:
-            c.require(error.status_code in {400, 501}, "option non supportée: statut")
+            c.require(error.status_code in {400, 501}, "unsupported option: status")
             c.error(error.response.json())
             return
-        raise AssertionError("option non supportée acceptée: " + option)
+        raise AssertionError("unsupported option accepted: " + option)
 
     def unknown(self, count=False):
         import openai
@@ -139,10 +139,10 @@ class Endpoints:
             else:
                 self.clients.openai.responses.create(model="absent", input="x", store=False)
         except (openai.APIStatusError, anthropic.APIStatusError) as error:
-            c.require(error.status_code == 404, "modèle inconnu: statut")
+            c.require(error.status_code == 404, "unknown model: status")
             c.error(error.response.json(), anthropic=count)
             return
-        raise AssertionError("modèle inconnu accepté")
+        raise AssertionError("unknown model accepted")
 
     def tool(self, stream=False):
         from matrix import FUNCTION, TOOL_PROMPT
@@ -154,21 +154,21 @@ class Endpoints:
         else:
             first = self.create(body)
         calls = [item for item in first["output"] if item["type"] == "function_call"]
-        c.require(bool(calls), "function_call absent")
+        c.require(bool(calls), "function_call missing")
         history = [{"role":"user", "content":TOOL_PROMPT}] + first["output"]
         for call in calls:
-            c.require(call["name"] == "get_weather" and "paris" in json.loads(call["arguments"])["city"].casefold(), "appel météo incorrect")
+            c.require(call["name"] == "get_weather" and "paris" in json.loads(call["arguments"])["city"].casefold(), "incorrect weather call")
             history.append({"type":"function_call_output", "call_id":call["call_id"], "output":'{"temperature":17}'})
         body.update(input=history, tools=[], tool_choice="none")
         final = self.create(body)
-        c.require("17" in json.dumps(final["output"], ensure_ascii=False), "retour outil absent")
+        c.require("17" in json.dumps(final["output"], ensure_ascii=False), "tool result missing")
 
 
 def add_cases(matrix):
     endpoint = Endpoints(matrix)
-    unavailable = "" if matrix.family == "chat" else "Profil sans LLM."
+    unavailable = "" if matrix.family == "chat" else "Profile without an LLM."
     matrix.add(COUNT, "exact_prompt", endpoint.count, unavailable, smoke=True)
-    no_tools = "" if matrix.supports_tools else "src/serve/tool_output.rs: outils non pris en charge pour cette famille."
+    no_tools = "" if matrix.supports_tools else "src/serve/tool_output.rs: tools not supported for this family."
     matrix.add(COUNT, "tools_exact_prompt", lambda: endpoint.count(True), no_tools)
     matrix.add(RESPONSES, "text", endpoint.text, unavailable, smoke=True)
     matrix.add(RESPONSES, "roles_instructions", lambda: endpoint.text(roles=True), unavailable)

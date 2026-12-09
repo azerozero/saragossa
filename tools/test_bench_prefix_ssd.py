@@ -1,4 +1,4 @@
-"""Vérifie le diagnostic du bench sans modèle ni GPU."""
+"""Check the bench diagnostics with no model or GPU."""
 import os
 from pathlib import Path
 import subprocess
@@ -8,12 +8,12 @@ import unittest
 
 
 class BenchFailureTest(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix", "binaire synthétique POSIX")
+    @unittest.skipUnless(os.name == "posix", "synthetic POSIX binary")
     def test_binary_stderr_is_shown_and_preserved_on_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / "failure"
-            binary.write_text("#!/bin/sh\nprintf 'échec synthétique SSD\\n' >&2\nexit 7\n")
+            binary.write_text("#!/bin/sh\nprintf 'synthetic SSD failure\\n' >&2\nexit 7\n")
             binary.chmod(0o700)
             output = root / "reports"
             result = subprocess.run(
@@ -23,11 +23,11 @@ class BenchFailureTest(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("échec synthétique SSD", result.stderr)
+            self.assertIn("synthetic SSD failure", result.stderr)
             self.assertIn("32768 tokens (baseline)", result.stderr)
             log = output / "32768-baseline.log"
             self.assertIn(str(log), result.stderr)
-            self.assertEqual(log.read_text(), "échec synthétique SSD\n")
+            self.assertEqual(log.read_text(), "synthetic SSD failure\n")
             self.assertFalse((output / "32768-cold.log").exists())
 
 

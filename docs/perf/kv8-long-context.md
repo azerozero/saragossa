@@ -1,157 +1,158 @@
-# KV 8 bits par défaut au-delà d'un seuil de contexte ?
+# 8-bit KV by default above a context threshold?
 
-Question : le KV résident full-attn doit-il passer en q8 (`SARAGOSSA_RUST_KV_QUANT=8`)
-au-delà d'un seuil de contexte, pour diviser par deux la mémoire là où le KV
-domine ? Aujourd'hui le défaut est bf16 (PR #55 : q8 est opt-in, decode +2 à +3 %
-à 115k/256k, −1 % à 32k, texte changé à 32k, pic RSS 256k non réduit).
+Question: should the resident full-attn KV switch to q8 (`SARAGOSSA_RUST_KV_QUANT=8`)
+above a context threshold, to halve memory where the KV dominates? Today the
+default is bf16 (PR #55: q8 is opt-in, decode +2 to +3 % at 115k/256k, −1 % at
+32k, text changed at 32k, 256k RSS peak not reduced).
 
-Ce paragraphe et le critère ci-dessous sont écrits et commités AVANT toute
-mesure. Les résultats viennent après, sous « Résultats ».
+This paragraph and the criterion below are written and committed BEFORE any
+measurement. The results come after, under "Results".
 
-## Critère pré-enregistré
+## Pre-registered criterion
 
-Modèle : Qwen3.8-27B 4 bits, M5 Max. Référence : le même binaire en KV bf16
-(arène bf16 forcée, `SARAGOSSA_RUST_KV_QUANT=bf16`). Candidat de décision : q8 ;
-k8v4 est mesuré et rapporté, il ne peut pas être le défaut.
+Model: Qwen3.8-27B 4-bit, M5 Max. Reference: the same binary with bf16 KV
+(bf16 arena forced, `SARAGOSSA_RUST_KV_QUANT=bf16`). Decision candidate: q8;
+k8v4 is measured and reported, it cannot be the default.
 
-Le défaut q8 au-delà d'un seuil N est adopté si TOUTES les conditions tiennent à
-tous les contextes mesurés ≥ N :
+The q8 default above a threshold N is adopted if ALL conditions hold at every
+measured context ≥ N:
 
-| # | Condition | Seuil |
+| # | Condition | Threshold |
 |---|---|---|
-| Q1 | KL moyenne(bf16 ‖ q8), 2 prompts, 64 pas forcés | ≤ 1e-3 |
-| Q2 | KL p99 sur les pas (agrégés sur les 2 prompts) | ≤ 5e-3 |
-| Q3 | Accord top-1 avec le bf16 | ≥ 99 % |
-| M1 | Taille de l'arène KV full-attn (analytique, relevée au chargement) | ≤ 0,60 × bf16 |
-| M2 | Pic `peak memory footprint` du processus à 128k | au moins −5 % contre bf16 |
-| V1 | Decode tok/s médian ABBA, AR et MTP | ≥ 0,98 × bf16 |
-| V2 | TTFT médian ABBA | ≤ 1,02 × bf16 |
-| I1 | md5 de la sortie MTP = md5 AR, KV q8 des deux côtés, 2 prompts | identiques |
+| Q1 | Mean KL(bf16 ‖ q8), 2 prompts, 64 forced steps | ≤ 1e-3 |
+| Q2 | KL p99 over the steps (aggregated over the 2 prompts) | ≤ 5e-3 |
+| Q3 | Top-1 agreement with bf16 | ≥ 99 % |
+| M1 | Size of the full-attn KV arena (analytic, read at load) | ≤ 0.60 × bf16 |
+| M2 | Process `peak memory footprint` at 128k | at least −5 % against bf16 |
+| V1 | Median ABBA decode tok/s, AR and MTP | ≥ 0.98 × bf16 |
+| V2 | Median ABBA TTFT | ≤ 1.02 × bf16 |
+| I1 | MTP output md5 = AR md5, q8 KV on both sides, 2 prompts | identical |
 
-Choix de N : 32768 si tout passe à 32k (Q, V, I) et à 64k/128k ; sinon 65536
-si Q1-Q3 passent à 64k, V1/V2/I1 à 128k et M1/M2 ; sinon aucun défaut ne change
-et seul ce rapport est publié. La KL n'est pas mesurable à 128k : l'outil
-`--kl-record` plafonne le prompt à 65 536 tokens. 128k n'est donc couvert que
-par la vitesse, la mémoire et l'identité ; la KL à 64k est prise comme borne.
+Choice of N: 32768 if everything passes at 32k (Q, V, I) and at 64k/128k;
+otherwise 65536 if Q1-Q3 pass at 64k, V1/V2/I1 at 128k and M1/M2; otherwise no
+default changes and only this report is published. KL cannot be measured at
+128k: the `--kl-record` tool caps the prompt at 65 536 tokens. 128k is
+therefore covered only by speed, memory and identity; the KL at 64k is taken as
+the bound.
 
-### Justification des seuils
+### Threshold rationale
 
-- Q1 = 1e-3 : porte KL des optimisations de kernels dans le dépôt
+- Q1 = 1e-3: the KL gate for kernel optimizations in the repo
   (`flashnext-resident.md`, `flashnext-cpu-ref.md`, `flashnext-qsa-sparse.md`).
-  La référence « bf16 contre f32 » (`prefill-bf16.md`) est à ≤ 3e-5 : q8 est une
-  perte volontaire plus grosse, on tolère donc 30 fois plus, pas davantage. En
-  comparaison, la KL des poids 4 bits contre bf16 est de 0,03 à 0,13 : 1e-3
-  reste très en dessous du bruit de quantification des poids.
-- Q2 = 5e-3 : 5 × Q1. La queue p99 est bornée (le gate Gemma 4 est exprimé en
-  multiple du bruit bf16 sur KL moyenne ET p99, `gemma4-prefill.md`).
-- Q3 = 99 % : `prefill-bf16.md` mesure 99,8 % (511/512) pour un changement de
-  dtype du KV. 99 % laisse 1 pas divergent sur 100, sans plus.
-- M1 = 0,60 : q8 stocke 1 octet par valeur plus échelle et biais par groupe de
-  64 : le ratio attendu est ≈ 0,53 ; 0,60 absorbe les couches repliées en bf16.
-- M2 = −5 % : sous ce gain, la complexité d'un défaut dépendant de la longueur
-  ne se justifie pas ; le pic dépend aussi du prefill, pas seulement du KV.
-- V1 = V2 : 0,98 tolère le bruit ABBA de la machine (2 %), sans accepter une
-  régression réelle.
-- I1 : règle du dépôt, la sortie spéculative greedy est identique au bit à l'AR.
+  The "bf16 against f32" reference (`prefill-bf16.md`) is at ≤ 3e-5: q8 is a
+  deliberate, larger loss, so we tolerate 30 times more, no further. For
+  comparison, the KL of 4-bit weights against bf16 is 0.03 to 0.13: 1e-3
+  stays far below the weight quantization noise.
+- Q2 = 5e-3: 5 × Q1. The p99 tail is bounded (the Gemma 4 gate is expressed as
+  a multiple of the bf16 noise on mean AND p99 KL, `gemma4-prefill.md`).
+- Q3 = 99 %: `prefill-bf16.md` measures 99.8 % (511/512) for a KV dtype
+  change. 99 % allows 1 diverging step in 100, no more.
+- M1 = 0.60: q8 stores 1 byte per value plus a scale and bias per group of
+  64: the expected ratio is ≈ 0.53; 0.60 absorbs the layers that fall back to bf16.
+- M2 = −5 %: below this gain, the complexity of a length-dependent default is
+  not justified; the peak also depends on prefill, not only on the KV.
+- V1 = V2: 0.98 tolerates the machine's ABBA noise (2 %), without accepting a
+  real regression.
+- I1: repo rule, the greedy speculative output is bit-identical to AR.
 
-### Protocole
+### Protocol
 
-- Prompts : concaténation déterministe des sources du dépôt (code `src/**/*.rs`
-  et prose `docs/**/*.md`, ordre trié, commit de base de la branche) coupée au
-  nombre de tokens visé, avec l'instruction de revue de code de
-  `bench/competitors/prompts.py`. Le corpus Rust stdlib des campagnes n'est pas
-  installé sur cette machine ; il est de même nature (code Rust, prose).
-- KL : `saragossa run --kl-record` (bf16, référence) puis `--kl-compare` avec
-  q8 et k8v4, 64 pas, 32k et 64k, prompt code et prompt prose.
-- Vitesse : ABBA (bf16, q8, q8, bf16), 3 paires, `run --metrics`, 128 tokens,
-  caches de préfixe coupés, médianes. Chaque passe n'est gardée que si
-  `os.getloadavg()[0] < 2` et le Mac sur secteur ; sinon elle est rejouée.
-- Mémoire : `/usr/bin/time -l` (`peak memory footprint`) sur un decode de 16
-  tokens à 64k, 128k, 256k, pour bf16, q8, k8v4.
-- Aucune tolérance n'est élargie, aucun golden n'est régénéré.
+- Prompts: deterministic concatenation of the repo sources (code `src/**/*.rs`
+  and prose `docs/**/*.md`, sorted order, branch base commit) cut to the
+  target token count, with the code-review instruction from
+  `bench/competitors/prompts.py`. The Rust stdlib corpus of the campaigns is not
+  installed on this machine; it is of the same nature (Rust code, prose).
+- KL: `saragossa run --kl-record` (bf16, reference) then `--kl-compare` with
+  q8 and k8v4, 64 steps, 32k and 64k, code prompt and prose prompt.
+- Speed: ABBA (bf16, q8, q8, bf16), 3 pairs, `run --metrics`, 128 tokens,
+  prefix caches off, medians. Each pass is kept only if
+  `os.getloadavg()[0] < 2` and the Mac is on AC power; otherwise it is replayed.
+- Memory: `/usr/bin/time -l` (`peak memory footprint`) on a 16-token decode at
+  64k, 128k, 256k, for bf16, q8, k8v4.
+- No tolerance is widened, no golden is regenerated.
 
-## Résultats
+## Results
 
-Machine : M5 Max, Qwen3.8-27B 4 bits, prompts code/prose du dépôt. Données brutes :
-71 lignes de `results.jsonl` de la campagne (~/scratchpad/kv8). Seules les passes
-valides sont enregistrées en vitesse ; les passes jetées par la porte
-`loadavg < 2` sont rejouées et n'apparaissent pas (KL, identité et mémoire ne
-sont pas soumises à cette porte). Tailles réelles : 32 605 / 65 358 / 130 884 /
-261 956 tokens, soit un peu sous 32 768 / 65 536 / 131 072 / 262 144. Le binaire
-est antérieur au merge de origin/main ; son SHA n'est pas enregistré. KL :
-`SARAGOSSA_KL_KV_BF16=1` est requis pour une référence bf16.
+Machine: M5 Max, Qwen3.8-27B 4-bit, repo code/prose prompts. Raw data:
+71 lines of `results.jsonl` from the campaign (~/scratchpad/kv8). Only valid
+passes are recorded for speed; passes discarded by the `loadavg < 2` gate are
+replayed and do not appear (KL, identity and memory are not subject to this
+gate). Actual sizes: 32 605 / 65 358 / 130 884 / 261 956 tokens, slightly under
+32 768 / 65 536 / 131 072 / 262 144. The binary predates the merge of
+origin/main; its SHA is not recorded. KL: `SARAGOSSA_KL_KV_BF16=1` is required
+for a bf16 reference.
 
-### Qualité (KL contre bf16, 64 pas forcés)
+### Quality (KL against bf16, 64 forced steps)
 
-| Contexte | Prompt | KL moy. q8 | KL p99 q8 | Top-1 q8 | KL moy. k8v4 |
+| Context | Prompt | q8 mean KL | q8 KL p99 | q8 top-1 | k8v4 mean KL |
 |---|---|---|---|---|---|
-| 32k | code | 1,4e-5 | 1,2e-4 | 100 % | 1,3e-3 |
-| 32k | prose | 1,2e-5 | 1,6e-4 | 100 % | 2,0e-3 |
-| 64k | code | 1,4e-5 | 1,9e-4 | 98,4 % | 1,2e-3 |
-| 64k | prose | 1,9e-5 | 2,9e-4 | 98,4 % | 1,0e-3 |
+| 32k | code | 1.4e-5 | 1.2e-4 | 100 % | 1.3e-3 |
+| 32k | prose | 1.2e-5 | 1.6e-4 | 100 % | 2.0e-3 |
+| 64k | code | 1.4e-5 | 1.9e-4 | 98.4 % | 1.2e-3 |
+| 64k | prose | 1.9e-5 | 2.9e-4 | 98.4 % | 1.0e-3 |
 
-Q1 et Q2 passent largement. Q3 échoue à 64k (63/64 = 98,4 % < 99 %, les deux
-prompts) ; il passe à 32k.
+Q1 and Q2 pass by a wide margin. Q3 fails at 64k (63/64 = 98.4 % < 99 %, both
+prompts); it passes at 32k.
 
-### Vitesse (ABBA, médiane des rapports q8/bf16 par bloc ABBA, choix d'agrégation postérieur au critère (rapport des médianes globales : mêmes décisions) ; decode tok/s)
+### Speed (ABBA, median of the q8/bf16 ratios per ABBA block, aggregation choice made after the criterion (ratio of global medians: same decisions); decode tok/s)
 
-| Contexte | Mode | bf16 | q8 | Rapport (blocs) | TTFT q8/bf16 |
+| Context | Mode | bf16 | q8 | Ratio (blocks) | TTFT q8/bf16 |
 |---|---|---|---|---|---|
-| 32k | AR | 28,39 | 28,64 | 1,011 (1,008-1,012, 3 blocs) | 1,046 |
-| 32k | MTP | 43,28 | 39,99 | 0,923 (0,908-0,931, 3 blocs) | 1,012 |
-| 128k | AR | 20,48 | 21,12 | 1,029 (1,028-1,031, 2 blocs) | 1,010 |
-| 128k | MTP | 32,27 | 23,51 | 0,728 (0,728-0,729, 2 blocs) | 1,007 |
+| 32k | AR | 28.39 | 28.64 | 1.011 (1.008-1.012, 3 blocks) | 1.046 |
+| 32k | MTP | 43.28 | 39.99 | 0.923 (0.908-0.931, 3 blocks) | 1.012 |
+| 128k | AR | 20.48 | 21.12 | 1.029 (1.028-1.031, 2 blocks) | 1.010 |
+| 128k | MTP | 32.27 | 23.51 | 0.728 (0.728-0.729, 2 blocks) | 1.007 |
 
-Pas d'IC formel : 2 à 3 blocs, on donne l'étendue min-max. Aucun bloc ne
-chevauche le seuil 0,98 en MTP.
+No formal CI: 2 to 3 blocks, so we give the min-max range. No block
+overlaps the 0.98 threshold in MTP.
 
-### Mémoire (pic `peak memory footprint`, decode de 16 tokens, Gio)
+### Memory (`peak memory footprint` peak, 16-token decode, GiB)
 
-| Contexte | bf16 | q8 | q8/bf16 | k8v4 |
+| Context | bf16 | q8 | q8/bf16 | k8v4 |
 |---|---|---|---|---|
-| 64k | 20,9 | 26,8 | 1,28 | 26,4 |
-| 128k | 27,0 | 37,6 | 1,39 | 38,0 |
-| 256k | 32,7 | 58,7 | 1,80 | 56,5 |
+| 64k | 20.9 | 26.8 | 1.28 | 26.4 |
+| 128k | 27.0 | 37.6 | 1.39 | 38.0 |
+| 256k | 32.7 | 58.7 | 1.80 | 56.5 |
 
-M2 échoue : le pic q8 est plus haut que bf16 (+39 % à 128k), pas plus bas. M1
-(taille analytique de l'arène) n'a pas été relevé par la campagne : non évalué.
+M2 fails: the q8 peak is higher than bf16 (+39 % at 128k), not lower. M1
+(analytic arena size) was not recorded by the campaign: not evaluated.
 
-### Identité (md5 de la sortie, KV q8, 200 tokens)
+### Identity (output md5, q8 KV, 200 tokens)
 
-MTP = AR sur code-32k, prose-32k et code-128k : identiques. I1 est donc passant à 32k et seulement partiel à 128k (prose-128k non testé).
+MTP = AR on code-32k, prose-32k and code-128k: identical. I1 therefore passes at 32k and only partially at 128k (prose-128k not tested).
 
-### Application du critère
+### Applying the criterion
 
 | Condition | 32k | 64k | 128k |
 |---|---|---|---|
-| Q1, Q2 | passe | passe | non mesurable |
-| Q3 | passe | échoue (98,4 %) | non mesurable |
-| M1 | non relevé | non relevé | non relevé |
-| M2 (défini à 128k) | n/a | +28 % (observé) | échoue (+39 %) |
-| V1 AR | passe | non mesuré | passe |
-| V1 MTP | échoue (0,923) | non mesuré | échoue (0,728) |
-| V2 | échoue en AR (1,046) | non mesuré | passe (1,010) |
-| I1 | passe | non mesuré | partiel (code seul) |
+| Q1, Q2 | passes | passes | not measurable |
+| Q3 | passes | fails (98.4 %) | not measurable |
+| M1 | not recorded | not recorded | not recorded |
+| M2 (defined at 128k) | n/a | +28 % (observed) | fails (+39 %) |
+| V1 AR | passes | not measured | passes |
+| V1 MTP | fails (0.923) | not measured | fails (0.728) |
+| V2 | fails in AR (1.046) | not measured | passes (1.010) |
+| I1 | passes | not measured | partial (code only) |
 
-Ni N = 32768 (V1 MTP, V2, Q3 à 64k) ni N = 65536 (Q3 à 64k, V1 MTP à 128k, M2)
-ne sont atteints.
+Neither N = 32768 (V1 MTP, V2, Q3 at 64k) nor N = 65536 (Q3 at 64k, V1 MTP at
+128k, M2) is reached.
 
 ## Verdict
 
-Aucun défaut ne change : q8 reste opt-in (`SARAGOSSA_RUST_KV_QUANT=8`), rapport
-seul. Les causes sont mesurées : le decode MTP perd 8 % à 32k et 27 % à 128k, et
-le pic mémoire monte au lieu de baisser (cause non isolée ; hypothèse : le prefill garde un KV bf16 en plus de
-l'arène q8).
+No default changes: q8 stays opt-in (`SARAGOSSA_RUST_KV_QUANT=8`), report
+only. The causes are measured: MTP decode loses 8 % at 32k and 27 % at 128k, and
+the memory peak goes up instead of down (cause not isolated; hypothesis: prefill keeps a bf16 KV in addition to
+the q8 arena).
 
-## Limites
+## Limits
 
-- 128k : 2 blocs ABBA au lieu de 3 ; KL
-  non mesurée au-delà de 64k (plafond de `--kl-record`).
-- Les identités comparent le texte imprimé (md5 de stdout), pas les identifiants de tokens.
-- Q2 : p99 par prompt de 64 pas (donc le maximum), pas sur les 128 pas agrégés ; tous les maxima restent sous 5e-3.
-- « TTFT » = `prefill_ms` des métriques, pas un premier token mesuré séparément.
-- Les 2 blocs à 128k sont programmés dans le script, pas seulement un effet de la porte de charge.
-- Q3 repose sur 64 pas : un seul pas divergent donne 98,4 %.
-- M1 non relevé ; le critère n'est pas rejoué avec ce seul point.
-- Une seule machine, un seul modèle ; corpus du dépôt à la place du corpus Rust stdlib.
-- Le pic mémoire inclut le prefill ; la réduction du KV seul n'est pas isolée.
+- 128k: 2 ABBA blocks instead of 3; KL
+  not measured beyond 64k (`--kl-record` cap).
+- Identities compare the printed text (stdout md5), not the token ids.
+- Q2: p99 per prompt over 64 steps (so the maximum), not over the 128 aggregated steps; all maxima stay under 5e-3.
+- "TTFT" = `prefill_ms` from the metrics, not a first token measured separately.
+- The 2 blocks at 128k are scheduled in the script, not only an effect of the load gate.
+- Q3 rests on 64 steps: a single diverging step gives 98.4 %.
+- M1 not recorded; the criterion is not replayed with this single data point.
+- One machine, one model; repo corpus in place of the Rust stdlib corpus.
+- The memory peak includes prefill; the reduction from the KV alone is not isolated.

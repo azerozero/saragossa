@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-02",
+  "scope": "BF16 fallback test fixture only; production orchestration unchanged in this follow-up",
+  "source_sha256": {
+    "src/decoder/tests.rs": "95ca2a4b4f9d3b65aad28becfd92337e269d06ad17804329cbe76b4221cab185"
+  },
+  "checks": [
+    {
+      "check": "mtp-final-fmt",
+      "exit_code": 0,
+      "elapsed_s": 6.657654583
+    },
+    {
+      "check": "mtp-final-clippy",
+      "exit_code": 0,
+      "elapsed_s": 6.856234292000001
+    },
+    {
+      "check": "mtp-final-test-build",
+      "exit_code": 0,
+      "elapsed_s": 7.105481541000001
+    }
+  ],
+  "gpu_test_executed": false,
+  "gpu_pause_requested": true,
+  "historical_gpu_result": {
+    "passed": 7,
+    "failed": 1
+  },
+  "production_behavior_fix_claimed": false
+}

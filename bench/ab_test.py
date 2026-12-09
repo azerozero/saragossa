@@ -1,4 +1,4 @@
-"""Auto-tests de ab.py, exécutés par python3 -I -B bench/ab.py sans matériel."""
+"""Self-tests of ab.py, run by python3 -I -B bench/ab.py without hardware."""
 
 import contextlib
 import copy
@@ -33,7 +33,7 @@ if mode == 'crash':
 value = float(os.environ.get('AB_SPEED', '10')) + n * float(os.environ.get('AB_DRIFT', '0'))
 prefill = os.environ.get('AB_PREFILL', '2000')
 prefill_rate = os.environ.get('AB_PREFILL_RATE', str(8000 / float(prefill)))
-print('été metrics decode_tok_s=999 — texte identique')
+print('été metrics decode_tok_s=999 — identical text')
 print('diagnostic metrics faux', file=sys.stderr)
 if 'SARAGOSSA_RUST_ORACLE_DUMP_IDS' in os.environ and mode != 'noids':
     print('oracle_ids ' + ('1,2,4' if mode == 'ids' else '1,2,3'), file=sys.stderr)
@@ -64,13 +64,13 @@ class Sampler:
 
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
-    binary = root / "faux moteur"
+    binary = root / "fake engine"
     binary.write_text(f"#!/usr/bin/env -S {sys.executable} -I -B\n" + FAKE)
     binary.chmod(0o700)
     counter = root / "counter"
     base = SimpleNamespace(a=str(binary), b=str(binary), env_a=[f"AB_COUNTER={counter}"],
                            env_b=[f"AB_COUNTER={counter}"], prompt_file=None, prompt_tokens=8,
-                           model_dir=str(root / "aucun-modèle"), max_tokens=3, temperature=0,
+                           model_dir=str(root / "no-model"), max_tokens=3, temperature=0,
                            seed=1, blocks=4, order="abba", random_seed=42, identity="ids",
                            primary="decode_tok_s", min_effect=0.01, allow_battery=False, cooldown=0)
     ac = dict(on_ac=True, low_power=False)
@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
           patch.object(ab.sensors, "power_state", return_value=ac) as power,
           patch.object(ab.sensors, "thermal", return_value=normal) as thermal,
           patch.object(ab.sensors, "wait_idle", return_value=dict(machine_busy=False, idle_established=True)) as idle,
-          patch.dict(os.environ, {"SARAGOSSA_AMBIENT_POISON": "interdit"})):
+          patch.dict(os.environ, {"SARAGOSSA_AMBIENT_POISON": "forbidden"})):
         serial = [0]
 
         def campaign(speed="10", mode="", **changes):
@@ -117,30 +117,30 @@ with tempfile.TemporaryDirectory() as tmp:
         assert config["sides"]["a"]["sha256"] == ab.digest(binary)
         before = counter.read_text()
         ab.run(path, config)
-        assert counter.read_text() == before  # Un bloc terminé ne se rejoue pas.
+        assert counter.read_text() == before  # A finished block is not replayed.
         bad_config = copy.deepcopy(config)
         bad_config["sides"]["b"]["env"]["AB_SPEED"] = "11"
         try:
             ab.run(path, bad_config)
-            raise AssertionError("configuration modifiée acceptée")
+            raise AssertionError("modified configuration accepted")
         except ValueError as error:
             assert "reprise refusée" in str(error)
-        # Plan antérieur à --cooldown (sans la clé) : reprenable à 0, refusé sinon.
+        # Plan predating --cooldown (without the key): resumable at 0, refused otherwise.
         legacy = {k: v for k, v in config.items() if k != "cooldown"}
         (path / "plan.json").write_text(json.dumps(legacy))
         ab.run(path, config)
         assert counter.read_text() == before
         try:
             ab.run(path, dict(config, cooldown=5))
-            raise AssertionError("cooldown modifié accepté")
+            raise AssertionError("modified cooldown accepted")
         except ValueError as error:
             assert "reprise refusée" in str(error)
-        # Attente entre blocs seulement (3 pour 4 blocs), tracée sur la 1re passe.
+        # Wait between blocks only (3 for 4 blocks), recorded on the first pass.
         with patch.object(ab.time, "sleep") as sleep:
             cool_path, cool_config, _ = campaign("12", cooldown=7)
         assert cool_config["cooldown"] == 7 and [c.args for c in sleep.call_args_list if c.args == (7,)] == [(7,)] * 3
         assert [r["cooldown_s"] for r in ab.journal(cool_path)[0] if "cooldown_s" in r] == [7] * 3
-        # Reprise partielle : la pause est refaite avant le premier bloc rejoué.
+        # Partial resume: the pause is redone before the first replayed block.
         part, original = root / "part", ab.passage
         n = [0]
 
@@ -171,7 +171,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert secondary["metrics"]["prefill_ms"]["verdict"] == "perte"
         _, _, latency = campaign(env_b=base.env_b + ["AB_PREFILL=1000"])
         assert abs(latency["metrics"]["prefill_ms"]["ratio"] - 2) < 1e-12
-        assert latency["metrics"]["prefill_ms"]["verdict"] == "gain"  # Exactement 1 s reste précis.
+        assert latency["metrics"]["prefill_ms"]["verdict"] == "gain"  # Exactly 1 s stays precise.
         for order in ("abba", "random"):
             _, _, drift = campaign(order=order, env_a=base.env_a + ["AB_DRIFT=3"],
                                     env_b=base.env_b + ["AB_DRIFT=3"])
@@ -200,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp:
         power.return_value = ac
         power.side_effect = [ac, dict(on_ac=False, low_power=False)] * 16
         _, _, unplugged = campaign()
-        verdict(unplugged, "invalide")  # Relecture après, pas seulement avant.
+        verdict(unplugged, "invalide")  # Re-read afterwards, not only before.
         power.side_effect = None
         for state in (dict(throttled=True, pressure=0), dict(throttled=False, pressure=2)):
             thermal.return_value = state
@@ -245,7 +245,7 @@ with tempfile.TemporaryDirectory() as tmp:
         with patch.object(ab, "passage", side_effect=interrupted):
             try:
                 ab.run(resume, config)
-                raise AssertionError("interruption perdue")
+                raise AssertionError("interruption lost")
             except KeyboardInterrupt:
                 pass
         partial = ab.report(resume)
@@ -272,13 +272,13 @@ with tempfile.TemporaryDirectory() as tmp:
                             "--model-dir", str(root), "--prompt-file", *map(str, prompts),
                             "--blocks", "1", "--max-tokens", "3"]) == 2
         assert "insuffisant" in output.getvalue() and "40 / 42" in output.getvalue()
-        # report est autonome et ne sollicite aucun capteur.
+        # report is self-contained and uses no sensor.
         cli = subprocess.run([sys.executable, "-I", "-B", ab.__file__, "report", str(path), "--json"],
                              capture_output=True, text=True)
         assert cli.returncode == 0 and json.loads(cli.stdout)["blocks"] == 4, cli.stderr
 
         def replay(change, **config_changes):
-            """Rejoue seulement le rapport d'un journal factice, sans processus."""
+            """Replays only the report of a fake journal, without processes."""
             saved = root / str(serial[0])
             serial[0] += 1
             saved.mkdir()
@@ -294,7 +294,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert ab.main(["report", str(saved)]) == expected, output.getvalue()
             return output.getvalue()
 
-        # Une absence de preuve reste visible, même si les mesures favorisent B.
+        # A lack of proof stays visible, even if the measurements favor B.
         unknown_cases = [
             (lambda r: r.pop("sensors"), "capteur absent"),
             (lambda r: r.update(sensors=None), "capteur absent"),
@@ -317,9 +317,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 decode_tok_s=speed if r["side"] == "b" else 10), allow_battery=True)
             assert result["indicative"]
             report_code(saved, 2)
-        saved, result = replay(lambda r: r["errors"].append("échec factice"), allow_battery=True)
+        saved, result = replay(lambda r: r["errors"].append("fake failure"), allow_battery=True)
         verdict(result, "invalide")
-        report_code(saved, 3)  # Une mesure invalide prime sur le caractère indicatif.
+        report_code(saved, 3)  # An invalid measurement takes precedence over the indicative status.
         for ratios in ((0.1, 0.1), (0.1, 0.3)):
             with (patch.object(ab.sensors.time, "monotonic", side_effect=[0, 0, 1, 1]),
                   patch.object(ab.sensors.time, "sleep")):
@@ -330,7 +330,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result["indicative"] == (ratios[-1] < 0.2)
             report_code(saved, 2 if ratios[-1] < 0.2 else 3)
 
-        # Les ms entiers trompent : seul prompt_tokens / prefill_tok_s fait foi.
+        # Whole ms are misleading: only prompt_tokens / prefill_tok_s is authoritative.
         saved, result = replay(lambda r: r["metrics"].update(
             prefill_ms=4000 if r["side"] == "b" else 1000,
             prefill_tok_s=8 if r["side"] == "b" else 4), primary="prefill_ms")
@@ -358,7 +358,7 @@ with tempfile.TemporaryDirectory() as tmp:
             report_code(saved, 3)
         saved, result = replay(lambda r: r["metrics"].update(tokens=4, decode_tokens=3),
                                args=[a for a in config["args"] if a != "--ignore-stop-tokens"])
-        verdict(result, "gain")  # Le nombre demandé n'est imposé qu'avec ignore-stop.
+        verdict(result, "gain")  # The requested count is enforced only with ignore-stop.
 
         def single_token(row):
             row["metrics"].update(tokens=1, decode_tokens=0, decode_tok_s=0)
@@ -404,28 +404,28 @@ with tempfile.TemporaryDirectory() as tmp:
         assert any("instables" in e for e in result["errors"])
         report_code(saved, 3)
 
-        for argv in ([], ["inconnu"], ["report"], ["report", str(path), "--inconnu"],
-                     ["run", str(root), "--blocks", "texte"], ["report", str(root / "absent")]):
+        for argv in ([], ["unknown"], ["report"], ["report", str(path), "--unknown"],
+                     ["run", str(root), "--blocks", "text"], ["report", str(root / "missing")]):
             with contextlib.redirect_stderr(io.StringIO()):
                 assert ab.main(argv) == 3, argv
             if argv:
                 process = subprocess.run([sys.executable, "-I", "-B", ab.__file__, *argv],
                                          capture_output=True, text=True)
                 assert process.returncode == 3, (argv, process.stderr)
-        for error in (KeyError("clé"), TypeError("type"), OverflowError("exp"), RuntimeError("erreur"),
+        for error in (KeyError("key"), TypeError("type"), OverflowError("exp"), RuntimeError("error"),
                       KeyboardInterrupt(), SystemExit(0), SystemExit(1), SystemExit(2)):
             with (patch.object(ab, "report", side_effect=error), contextlib.redirect_stderr(io.StringIO())):
                 assert ab.main(["report", str(path)]) == 3, error
         with contextlib.redirect_stdout(io.StringIO()):
             assert ab.main(["--help"]) == 0
-        broken_dir = root / "plan-invalide"
+        broken_dir = root / "invalid-plan"
         broken_dir.mkdir()
         (broken_dir / "plan.json").write_text("{}")
         process = subprocess.run([sys.executable, "-I", "-B", ab.__file__, "report", str(broken_dir)],
                                  capture_output=True, text=True)
         assert process.returncode == 3 and "invalide" in process.stderr
-        # La frontière sans argument protège aussi les échecs des auto-tests.
-        entry = root / "frontière-cli"
+        # The no-argument boundary also guards against self-test failures.
+        entry = root / "cli-boundary"
         entry.mkdir()
         (entry / "ab.py").write_bytes(pathlib.Path(ab.__file__).read_bytes())
         (entry / "competitors").symlink_to(pathlib.Path(ab.sensors.__file__).resolve().parent,
@@ -454,14 +454,14 @@ with tempfile.TemporaryDirectory() as tmp:
                    raw.replace(b"prefill_tok_s=4.0", b"prefill_tok_s=1e-320")):
         try:
             ab.parse(broken, "ids")
-            raise AssertionError("parseur permissif")
+            raise AssertionError("permissive parser")
         except ValueError:
             pass
     strata = [[0.0, 0.1, 0.2, 0.3], [-0.3, -0.2, -0.1, 0.0]]
     result = ab.estimate(strata, 0.01)
     assert result == ab.estimate(strata, 0.01)
     assert result["ratio"] == 1 and result["interval"][0] < 1 < result["interval"][1]
-    # Calcul indépendant : quatre blocs, pas huit observations indépendantes.
+    # Independent computation: four blocks, not eight independent observations.
     block_means = [-0.15, -0.05, 0.05, 0.15]
     margin = 3.1824463053 * statistics.stdev(block_means) / 2
     expected = [math.exp(-margin), math.exp(margin)]
@@ -476,8 +476,8 @@ with tempfile.TemporaryDirectory() as tmp:
                          (31, 2.0395134464), (32, 2.0369333435), (60, 2.0002978220),
                          (120, 1.9799304051)):
         assert abs(ab.student_critical(df) - expected) < 1e-9, df
-    # A=A : effet commun à tous les prompts du bloc + bruit propre à chacun.
-    # Un rééchantillonnage indépendant par prompt sous-couvre fortement ce cas.
+    # A=A: effect common to all prompts of the block + noise specific to each.
+    # Independent resampling per prompt strongly undercovers this case.
     for blocks in (4, 6):
         rng = random.Random(20261109 + blocks)
         rejected, trials = 0, 4000
@@ -486,10 +486,10 @@ with tempfile.TemporaryDirectory() as tmp:
             logs = [[effect + rng.gauss(0, 0.03) for effect in common] for _ in range(3)]
             rejected += ab.estimate(logs, 0)["verdict"] != "indistinct"
         assert rejected / trials <= 0.08, (blocks, rejected, trials)
-        print(f"A=A : {blocks} blocs, effet commun, faux verdicts {rejected}/{trials} ({rejected / trials:.2%})")
+        print(f"A=A: {blocks} blocks, common effect, false verdicts {rejected}/{trials} ({rejected / trials:.2%})")
     for log in (-0.005, 0.005):
         assert ab.estimate([[log] * 4], 0.01)["verdict"] == "indistinct"
     assert ab.CODES == {"gain": 0, "perte": 1, "indistinct": 2, "invalide": 3}
 
-print("ab: auto-tests ok (Student, prefill, AR/MTP, comptes, capteurs, codes CLI, ABBA, identité, reprise)")
+print("ab: self-tests ok (Student, prefill, AR/MTP, counts, sensors, CLI codes, ABBA, identity, resume)")
 TESTS_COMPLETED = True

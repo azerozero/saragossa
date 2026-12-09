@@ -1,8 +1,8 @@
-"""Outils communs aux oracles qwen4_exp : lecture des poids q4e8, construction
-des couches officielles transformers et utilitaires de position.
+"""Shared tools for the qwen4_exp oracles: reading the q4e8 weights, building
+the official transformers layers and position utilities.
 
-Dépendances de développement hors crate (voir README) : torch, transformers
-(qwen4_exp), numpy, tokenizers. Toujours lancer Python avec `-I`.
+Development dependencies outside the crate (see README): torch, transformers
+(qwen4_exp), numpy, tokenizers. Always run Python with `-I`.
 """
 
 import json
@@ -26,16 +26,16 @@ E4M3[[0x7F, 0xFF]] = np.nan
 
 
 def ngram_table(meta):
-    """Chemin de la table n-gram relatif à `ngram/`, même règle que le loader
-    Rust : ni absolu ni `..`, sans quoi la provenance hacherait un autre fichier."""
+    """Path of the n-gram table relative to `ngram/`, same rule as the Rust
+    loader: neither absolute nor `..`, otherwise provenance would hash another file."""
     name = meta["file"]
     if not isinstance(name, str) or name.startswith("/") or any(p in ("", ".", "..") for p in name.split("/")):
-        raise SystemExit(f"ngram/meta.json: file {name!r} hors de ngram/")
+        raise SystemExit(f"ngram/meta.json: file {name!r} outside ngram/")
     return f"ngram/{name}"
 
 
 def footprint_gb():
-    """Pic RSS du processus (octets sous macOS)."""
+    """Peak RSS of the process (bytes on macOS)."""
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e9
 
 
@@ -57,7 +57,7 @@ def write_safetensors(path, tensors, metadata=None):
 
 
 class Shards:
-    """Lecteur safetensors minimal par memmap."""
+    """Minimal safetensors reader using memmap."""
 
     def __init__(self, directory, extra=()):
         self.dir = Path(directory)
@@ -95,7 +95,7 @@ class Shards:
 
 
 def unpack_codes(words, bits, cols):
-    """Codes MLX LSB-first en flux de bits par ligne : [N, P] uint32 → [N, cols]."""
+    """MLX codes, LSB-first, as a per-row bit stream: [N, P] uint32 → [N, cols]."""
     w = words.astype(np.uint64)
     pos = np.arange(cols, dtype=np.int64) * bits
     word, shift = pos >> 5, (pos & 31).astype(np.uint64)
@@ -107,7 +107,7 @@ def unpack_codes(words, bits, cols):
 
 
 def mlx_dequant(words, scales, biases, bits, gs=64, chunk=4096):
-    """`w = q·scale + bias` (u4/u8 en lanes, u6 chevauchant deux u32)."""
+    """`w = q·scale + bias` (u4/u8 in lanes, u6 straddling two u32)."""
     rows, packed = words.shape
     cols = packed * 32 // bits
     out = np.empty((rows, cols), dtype=np.float32)
@@ -127,7 +127,7 @@ def q_name(name):
 
 
 class QWeights:
-    """Sortie q4e8 de convert-qwen4exp : affines déquantifiés, copies telles quelles."""
+    """q4e8 output of convert-qwen4exp: dequantized affines, other tensors copied as is."""
 
     def __init__(self, qdir):
         self.dir = Path(qdir)
@@ -170,7 +170,7 @@ class QWeights:
 
 
 class MmapNgram(torch.nn.Module):
-    """Remplace `nn.Embedding` n-gram : gather E4M3 × échelle per-tensor dans ngram/."""
+    """Replaces the n-gram `nn.Embedding`: E4M3 gather × per-tensor scale from ngram/."""
 
     def __init__(self, qdir, scale):
         super().__init__()
@@ -195,10 +195,10 @@ def text_config(qdir):
 
 
 def build_layer(tc, index, weights, with_experts=True, prefix=None):
-    """Couche officielle `Qwen4ExpTextDecoderLayer` sur les poids q4e8, experts f32
-    dans le module officiel `Qwen4ExpTextExperts` (MoE non réimplémenté). `index`
-    fixe le type de couche ; `prefix` choisit les poids (tronc par défaut, ou
-    `mtp.layers.0.` pour la couche MTP)."""
+    """Official `Qwen4ExpTextDecoderLayer` on the q4e8 weights, f32 experts
+    in the official `Qwen4ExpTextExperts` module (MoE not reimplemented). `index`
+    sets the layer type; `prefix` selects the weights (trunk by default, or
+    `mtp.layers.0.` for the MTP layer)."""
     with torch.device("meta"):
         layer = M.Qwen4ExpTextDecoderLayer(tc, index)
     layer.mlp.experts = torch.nn.Identity()
@@ -248,8 +248,8 @@ def embed(tc, weights, ids):
 
 
 class TopkCapture:
-    """Capture les top-k des routeurs (`torch.topk`) et de l'indexeur QSA
-    (`Tensor.topk` sur des scores 1-D), pour figer les scores de l'oracle."""
+    """Captures the top-k of the routers (`torch.topk`) and of the QSA indexer
+    (`Tensor.topk` on 1-D scores), to freeze the oracle scores."""
 
     def __init__(self):
         self.indexer = []
@@ -272,7 +272,7 @@ class TopkCapture:
 
 
 def flatten_scores(scores):
-    """Scores par requête → (valeurs aplaties F32, offsets I64 de longueur n+1)."""
+    """Per-query scores → (flattened F32 values, I64 offsets of length n+1)."""
     offsets = [0]
     for row in scores:
         offsets.append(offsets[-1] + len(row))

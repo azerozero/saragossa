@@ -1,132 +1,132 @@
-# Quantification mixte par sensibilité
+# Sensitivity-based mixed quantization
 
-Outils Python qui produisent les quantifications mixtes 3/4 bits publiées pour
-ce moteur, et mesurent leur qualité. Annexes au moteur Rust : ils servent à
-fabriquer des poids, pas à les exécuter.
+Python tools that produce the mixed 3/4-bit quantizations published for this
+engine, and measure their quality. They are companions to the Rust engine: they
+build weights, they do not run them.
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `mixed_quant.py` | Alloue deux largeurs de bits par couche selon la sensibilité, écrit un modèle MLX |
-| `kl_eval.py` | Mesure KL(bf16 ‖ quantifié) et l'accord top-1, en teacher forcing (portage : `saragossa kl-eval`) |
-| `test_allocation.py` | Tests de la logique d'allocation, sans dépendance à MLX |
-| `convert_ls.py` | Re-quantifie en affine gs64 (3/4/5/6/8 bits, selon le template) par moindres carrés, éventuellement pondérés par l'imatrix |
-| `gptq.py` | Quantification de second ordre, Hessienne complète par module/expert, mêmes largeurs et format que le template |
-| `gptq_capture.py` | Collecte des Hessiennes par lots bornés, routage MoE trié ou non trié |
-| `test_gptq.py` | Auto-tests stdlib et tests CPU GPTQ, MoE, GatedDeltaNet et checkpoint miniature |
-| `opt_quant.py` | Ajustement d'échelle et de biais par groupe utilisé par `convert_ls.py` |
-| `imatrix.py` | Capture BF16 de E[x²] par canal d'entrée, corpus indépendant |
-| `sensitivity.py` | Allocation calibrée 3/4/5/6/8 bits sous budget réel, appelée par `mixed_quant.py` |
-| `test_quant.py` | Auto-tests stdlib et contrôle facultatif MLX CPU sur de petits tenseurs |
-| `tokenizer_sidecar.py` | Recopie `tokenizer.json` de la source à l'identique et refuse une regex de pré-tokenizer réécrite par transformers (`test_tokenizer_sidecar.py`) |
-| `chat_kl.py` | KL en régime chat contre les poids officiels bf16 (référence transformers, candidat mlx-lm) ; `--prompts`, `--json` par prompt, `--full-vocab`, `--reverse` |
-| `prompt_sets.py` | Ensembles figés `sets/selection.json` et `sets/validation.json` (aveugle), disjonction et SHA-256 |
-| `paired.py` | Différences appariées par prompt, IC 95 % bootstrap, plan factoriel 2×2 (portage : `saragossa paired`) |
-| `audit_bytes.py` | bpw langage et total depuis les en-têtes safetensors, refus au-delà d'une limite |
+| `mixed_quant.py` | Allocates two bit widths per layer according to sensitivity, writes an MLX model |
+| `kl_eval.py` | Measures KL(bf16 ‖ quantized) and top-1 agreement, with teacher forcing (port: `saragossa kl-eval`) |
+| `test_allocation.py` | Tests of the allocation logic, with no MLX dependency |
+| `convert_ls.py` | Re-quantizes to affine gs64 (3/4/5/6/8 bits, following the template) by least squares, optionally weighted by the imatrix |
+| `gptq.py` | Second-order quantization, full Hessian per module/expert, same widths and format as the template |
+| `gptq_capture.py` | Collects Hessians in bounded batches, sorted or unsorted MoE routing |
+| `test_gptq.py` | Stdlib self-tests and CPU tests of GPTQ, MoE, GatedDeltaNet and a miniature checkpoint |
+| `opt_quant.py` | Per-group scale and bias fit used by `convert_ls.py` |
+| `imatrix.py` | BF16 capture of E[x²] per input channel, independent corpus |
+| `sensitivity.py` | Calibrated 3/4/5/6/8-bit allocation under a real budget, called by `mixed_quant.py` |
+| `test_quant.py` | Stdlib self-tests and optional MLX CPU check on small tensors |
+| `tokenizer_sidecar.py` | Copies the source `tokenizer.json` verbatim and rejects a pre-tokenizer regex rewritten by transformers (`test_tokenizer_sidecar.py`) |
+| `chat_kl.py` | KL in chat mode against the official bf16 weights (transformers reference, mlx-lm candidate); `--prompts`, per-prompt `--json`, `--full-vocab`, `--reverse` |
+| `prompt_sets.py` | Frozen sets `sets/selection.json` and `sets/validation.json` (blind), disjointness and SHA-256 |
+| `paired.py` | Paired per-prompt differences, 95% bootstrap CI, 2×2 factorial design (port: `saragossa paired`) |
+| `audit_bytes.py` | Language and total bpw from the safetensors headers, rejection beyond a limit |
 
-## Conversion native, sans Python
+## Native conversion, without Python
 
-`saragossa convert` fait la même quantification affine gs64 directement depuis
-le checkpoint HF BF16 officiel, sans MLX ni template :
+`saragossa convert` does the same affine gs64 quantization directly from the
+official BF16 HF checkpoint, without MLX or a template:
 
 ```bash
-saragossa convert Qwen3.8-27B-BF16 Qwen3.8-27B-u4          # u4, moindres carrés
+saragossa convert Qwen3.8-27B-BF16 Qwen3.8-27B-u4          # u4, least squares
 saragossa convert SRC DST --bits 8                          # u8
-saragossa convert SRC DST --minmax                          # min-max bf16 seul
+saragossa convert SRC DST --minmax                          # bf16 min-max only
 saragossa convert SRC DST --keep-8bit self_attn --keep-bf16 lm_head
 ```
 
-Avec `--imatrix FICHIER` (format de `imatrix.py`), les moindres carrés minimisent
-`Σ_j E[x_j²]·(w_j − ŵ_j)²` par groupe ; le meilleur de min-max, grille MLX et
-fit pondéré est gardé en erreur pondérée. L'embedding et la tête MTP restent
-en fit uniforme, comme les piles d'experts MoE fusionnées, que `--bits-for`
-n'atteint pas non plus ; un autre linéaire sans vecteur est refusé. Des poids tous
-égaux redonnent exactement le fit non pondéré, mais pas la conversion sans
-imatrix (importance fictive ci-dessous). `--bits-for motif=N,…`
-(2, 3, 4, 5, 6 ou 8 bits, première correspondance) sert aux recettes mixtes. Recettes
-mesurées : [docs/perf/convert-recettes.md](../../docs/perf/convert-recettes.md).
-Chaque groupe essaie aussi une « grille à zéro » (biais −k·s, k entier), gardée
-seulement si elle réduit l'erreur. Sans imatrix, les colonnes dont |w| moyen
-est sous 0,1 fois la médiane des colonnes (au plus 16 par bloc de lignes)
-reçoivent une importance fictive de 1e4 : signature poids seuls des
-super-activations à poids quasi nuls. `--audit-report FICHIER.json` liste, par
-tenseur, les colonnes qui portent plus de 10 % de l'erreur `E[x²]·δ²` (avec
-imatrix) et ces petites colonnes (classées sur le tenseur entier, pas par bloc).
+With `--imatrix FILE` (format of `imatrix.py`), the least squares minimize
+`Σ_j E[x_j²]·(w_j − ŵ_j)²` per group; the best of min-max, MLX grid and
+weighted fit is kept by weighted error. The embedding and the MTP head stay
+on the uniform fit, like the fused MoE expert stacks, which `--bits-for`
+does not reach either; any other linear layer without a vector is rejected.
+All-equal weights give exactly the unweighted fit, but not the conversion
+without imatrix (dummy importance below). `--bits-for pattern=N,…`
+(2, 3, 4, 5, 6 or 8 bits, first match) is used for mixed recipes. Measured
+recipes: [docs/perf/convert-recettes.md](../../docs/perf/convert-recettes.md).
+Each group also tries a "zero grid" (bias −k·s, k integer), kept
+only if it reduces the error. Without imatrix, columns whose mean |w|
+is below 0.1 times the median over columns (at most 16 per row block)
+get a dummy importance of 1e4: the weights-only signature of
+super-activations with near-zero weights. `--audit-report FILE.json` lists, per
+tensor, the columns that carry more than 10% of the `E[x²]·δ²` error (with
+imatrix) and these small columns (ranked over the whole tensor, not per block).
 
-Limites de l'importance fictive :
+Limits of the dummy importance:
 
-- elle n'existe que sans `--imatrix` : une imatrix de 1 donne le fit uniforme,
-  donc une autre sortie que sans imatrix ; les tenseurs exemptés par
-  `--imatrix` (embedding, MTP) restent en fit uniforme ;
-- elle est décidée par bloc de lecture (2²⁴ éléments, soit
-  `2²⁴ / colonnes` lignes), seulement sur un bloc d'au moins 256 lignes et
-  1 à 16 petites colonnes : la protection dépend donc du découpage. Un dernier
-  bloc de moins de 256 lignes n'en reçoit pas, et au-delà de 65 536 colonnes
-  aucun bloc n'atteint 256 lignes.
+- it exists only without `--imatrix`: an imatrix of 1 gives the uniform fit,
+  hence a different output than without imatrix; the tensors exempted by
+  `--imatrix` (embedding, MTP) stay on the uniform fit;
+- it is decided per read block (2²⁴ elements, i.e.
+  `2²⁴ / columns` rows), only on a block of at least 256 rows and
+  1 to 16 small columns: protection therefore depends on the blocking. A last
+  block of fewer than 256 rows gets none, and beyond 65,536 columns
+  no block reaches 256 rows.
 
-Ablation Mistral-7B v0.3 u4 (KL moyen contre bf16, `kl_mlx.py`, script hors dépôt) : base 0,188,
-grille à zéro seule 0,1887, grille + importance fictive 0,169, `--imatrix`
-0,120 (0,126 avant ce changement). NOTE: le 0,120 avec imatrix est à refaire
-avec le code final (fusion de la branche imatrix à jour) ; non remesuré.
-Sans imatrix, le gain vient donc de l'importance fictive. Avec imatrix, la
-mesure ne sépare pas la part de la grille à zéro. Qwen3.8-27B : 0,0323 → 0,0318 (IC95 contient zéro).
+Mistral-7B v0.3 u4 ablation (mean KL against bf16, `kl_mlx.py`, script outside the repo): base 0.188,
+zero grid alone 0.1887, grid + dummy importance 0.169, `--imatrix`
+0.120 (0.126 before this change). NOTE: the 0.120 with imatrix has to be redone
+with the final code (merge of the up-to-date imatrix branch); not remeasured.
+Without imatrix, the gain therefore comes from the dummy importance. With imatrix, the
+measurement does not separate the share of the zero grid. Qwen3.8-27B: 0.0323 → 0.0318 (95% CI contains zero).
 
-Corpus de calibration publiable : `calib_corpus.py` (splits train de
-no_robots et aya_dataset), disjonction contrôlée par `calib_disjoint.py`.
+Publishable calibration corpus: `calib_corpus.py` (train splits of
+no_robots and aya_dataset), disjointness checked by `calib_disjoint.py`.
 
-Contrat des conversions MLX : toute matrice BF16 `.weight` de rang 2 dont la
-largeur est un multiple de 64 est quantifiée, embeddings et `lm_head` compris ;
-normes, `A_log`, `dt_bias`, `conv1d` et tour vision restent bf16 ; routeur MoE
-et `shared_expert_gate` en 8 bits. Les motifs `--keep-*` sont des
-sous-chaînes du nom HF. La tête `mtp.*` est conservée (les conversions
-mlx-community la retirent), toujours en u4 (le loader MTP n'accepte que u4
-ou bf16), et regroupée dans un seul shard : le MTP démarre sans sidecar. Noms et layouts HF bruts conservés, un tenseur lu par blocs de
-~64 Mo, sortie déterministe, reprise par shard refusée si un shard source a changé
-(taille ou sha256) ; `tokenizer.json` est recopié
-à l'octet. Les experts MoE ne sont pas encore pris en charge (refus explicite).
+Contract of the MLX conversions: every rank-2 BF16 `.weight` matrix whose
+width is a multiple of 64 is quantized, embeddings and `lm_head` included;
+norms, `A_log`, `dt_bias`, `conv1d` and the vision tower stay bf16; the MoE router
+and `shared_expert_gate` use 8 bits. The `--keep-*` patterns are
+substrings of the HF name. The `mtp.*` head is kept (mlx-community conversions
+remove it), always in u4 (the MTP loader only accepts u4
+or bf16), and gathered in a single shard: MTP starts without a sidecar. Raw HF names and layouts are kept, a tensor is read in blocks of
+~64 MB, output is deterministic, per-shard resume is refused if a source shard changed
+(size or sha256); `tokenizer.json` is copied
+byte for byte. MoE experts are not yet supported (explicit rejection).
 
-Sans `--imatrix`, `mixed_quant.py --target-bpw` classe en espace des poids
-(taille · ‖ΔW‖²/‖W‖² du fit uniforme, sans corpus). `convert_ls.py --uniform-fit`
-remplit un template imatrix sans pondération. Résultats de la campagne ≤ 4,2 bpw :
+Without `--imatrix`, `mixed_quant.py --target-bpw` ranks in weight space
+(size · ‖ΔW‖²/‖W‖² of the uniform fit, no corpus). `convert_ls.py --uniform-fit`
+fills an imatrix template without weighting. Results of the ≤ 4.2 bpw campaign:
 [docs/perf/quant-campagne-42bpw.md](../../docs/perf/quant-campagne-42bpw.md).
 
-### Mistral-7B v0.3 : la LS perd contre `mx.quantize`
+### Mistral-7B v0.3: LS loses against `mx.quantize`
 
-La KL top-64 est mesurée dans mlx-lm contre la référence f32 `kld/mistral7b` sur 2048 positions. saragossa trouve la même valeur, à 2e-4 près.
+The top-64 KL is measured in mlx-lm against the f32 reference `kld/mistral7b` over 2048 positions. saragossa finds the same value, within 2e-4.
 
-- **Constat.** Le u4 LS de `convert` donne 0,188, contre 0,175 pour `mlx_lm.convert` q4, au même débit de 4,50 bpw.
-- **Cause probable.** Passer le seul module `layers.1.mlp.down_proj` en 8 bits fait tomber la KL de 0,188 à 0,156 : ce module porte une part importante de l'écart. Dans ce module, la colonne d'entrée 7310 est une super-activation : son E[x²] vaut 2290, contre environ 2e-5 ailleurs, et elle porte 89 % de l'erreur E[x²]·δ² du module (0,325 sur 0,365, contre 0,089 chez MLX). Ses poids sont quasi nuls. Le lien entre cette erreur pondérée et la KL n'est pas mesuré directement.
-- **Hypothèse expliquant l'avantage de MLX.** Sa grille contient le zéro exact (biais = q0·s), et 3921 de ces 4096 poids reviennent exactement à 0. Notre LS déplace le biais : seulement 680 reviennent à 0, et les autres prennent un bruit que la super-activation pourrait amplifier.
-- **Le bord exact des super-poids ne suffit pas.** Forcer le bord exact pour les groupes à plus de 50× la médiane de ligne (9 groupes du module) laisse la KL à 0,1883 et l'erreur pondérée du module inchangée. Cette expérience est conservée hors de main.
-- **Recettes**, avec `--bits-for` et `--imatrix` de la branche `feat/convert-imatrix` :
+- **Finding.** The LS u4 from `convert` gives 0.188, against 0.175 for `mlx_lm.convert` q4, at the same 4.50 bpw.
+- **Probable cause.** Moving only the module `layers.1.mlp.down_proj` to 8 bits drops the KL from 0.188 to 0.156: this module carries a large share of the gap. In this module, input column 7310 is a super-activation: its E[x²] is 2290, against about 2e-5 elsewhere, and it carries 89% of the module's E[x²]·δ² error (0.325 out of 0.365, against 0.089 for MLX). Its weights are near zero. The link between this weighted error and the KL is not measured directly.
+- **Hypothesis explaining the MLX advantage.** Its grid contains an exact zero (bias = q0·s), and 3921 of these 4096 weights come back exactly to 0. Our LS moves the bias: only 680 come back to 0, and the others pick up noise that the super-activation could amplify.
+- **Exact edge for super-weights is not enough.** Forcing the exact edge for groups above 50× the row median (9 groups of the module) leaves the KL at 0.1883 and the module's weighted error unchanged. This experiment is kept off main.
+- **Recipes**, with `--bits-for` and `--imatrix` from the `feat/convert-imatrix` branch:
 
-  | recette | bpw | KL |
+  | recipe | bpw | KL |
   |---|---|---|
-  | `--bits-for layers.1.mlp.down_proj=8` | 4,53 | 0,156 |
-  | `--imatrix` | 4,50 | 0,126 |
-  | `--imatrix --bits-for v_proj=8` | 4,57 | 0,112 |
+  | `--bits-for layers.1.mlp.down_proj=8` | 4.53 | 0.156 |
+  | `--imatrix` | 4.50 | 0.126 |
+  | `--imatrix --bits-for v_proj=8` | 4.57 | 0.112 |
 
-  L'imatrix se capture avec `imatrix.py`, qui accepte les modèles sans préfixe `language_model.`.
+  The imatrix is captured with `imatrix.py`, which accepts models without the `language_model.` prefix.
 
-Limites : chaque KL est une mesure unique sur un seul corpus de 2048 positions, sans IC apparié ; les scripts de diagnostic ne sont pas dans le dépôt.
+Limits: each KL is a single measurement on a single corpus of 2048 positions, with no paired CI; the diagnostic scripts are not in the repo.
 
-Piste non mesurée : un candidat LS « zéro exact » (contrainte b = −k·s) pour les colonnes à |w| anormalement petit, comme recette sans corpus.
+Unmeasured lead: an LS candidate with "exact zero" (constraint b = −k·s) for columns with abnormally small |w|, as a corpus-free recipe.
 
-## Qwen3.8-27B : alternative GPTQ à 4,2 bpw
+## Qwen3.8-27B: GPTQ alternative at 4.2 bpw
 
-GPTQ collecte `H = XᵀX / N` sur les entrées BF16, puis quantifie colonne par
-colonne en compensant l'erreur dans les colonnes restantes avec le facteur
-supérieur de `H⁻¹`. La normalisation par N ne change pas cette compensation.
-Aucune rétropropagation : les couches GatedDeltaNet restent compatibles.
-L'extraction, le mélange texte/chat et le refus des `PROMPTS` réservés sont
-ceux de `imatrix.py`.
+GPTQ collects `H = XᵀX / N` on the BF16 inputs, then quantizes column by
+column, compensating the error in the remaining columns with the upper
+factor of `H⁻¹`. The normalization by N does not change this compensation.
+No backpropagation: GatedDeltaNet layers stay compatible.
+The extraction, the text/chat mix and the rejection of reserved `PROMPTS` are
+those of `imatrix.py`.
 
-Avec `mlx` et `mlx-lm` compatibles avec `qwen3_5` dans l'environnement Python,
-depuis la racine (et des destinations encore inexistantes) :
+With `mlx` and `mlx-lm` compatible with `qwen3_5` in the Python environment,
+from the root (and destinations that do not exist yet):
 
 ```bash
-MODEL_ROOT="/chemin/vers/modeles"
+MODEL_ROOT="/path/to/models"
 SRC="$MODEL_ROOT/Qwen3.8-27B-BF16"
-CALIB="/chemin/vers/corpus-independant.txt"  # au moins 65 536 tokens
+CALIB="/path/to/independent-corpus.txt"  # at least 65,536 tokens
 IMATRIX="$MODEL_ROOT/qwen38-imatrix.safetensors"
 TEMPLATE="$MODEL_ROOT/Qwen3.8-27B-imatrix42-template"
 DST="$MODEL_ROOT/Qwen3.8-27B-GPTQ42"
@@ -134,7 +134,7 @@ DST="$MODEL_ROOT/Qwen3.8-27B-GPTQ42"
 python3 -I -B tools/quant/test_gptq.py
 python3 -I -B tools/quant/test_gptq.py --mlx-cpu
 
-# Omettre cette collecte si une imatrix de même provenance existe déjà.
+# Skip this collection if an imatrix of the same provenance already exists.
 python3 -I -B tools/quant/imatrix.py --model "$SRC" --calib "$CALIB" \
     --out "$IMATRIX" --samples 128 --length 512 --chat
 python3 -I -B tools/quant/mixed_quant.py --input "$SRC" --output "$TEMPLATE" \
@@ -145,78 +145,78 @@ python3 -I -B tools/quant/gptq.py --src "$SRC" --template "$TEMPLATE" --dst "$DS
     --dampening 0.01 --act-order --hessian-memory-mib 2048
 ```
 
-Le budget est celui de `mixed_quant.py` : **au plus 4,2 bpw langage**, avec
-échelles/biais et tenseurs non quantifiés compris. GPTQ conserve exactement les
-largeurs, formes, dtypes et fichiers d'index du template. L'imatrix ne sert ici
-qu'à l'allocation ; GPTQ recalcule les Hessiennes complètes depuis le corpus.
-`allocation.json` reste le rapport de l'allocation LS du template, pas une mesure
-de qualité GPTQ. `gptq.json` enregistre le SHA-256 du corpus, les paramètres, le
-nombre de lignes observées par expert et les erreurs LS/GPTQ sur la calibration.
+The budget is that of `mixed_quant.py`: **at most 4.2 language bpw**, with
+scales/biases and unquantized tensors included. GPTQ keeps exactly the
+widths, shapes, dtypes and index files of the template. The imatrix is used here
+only for the allocation; GPTQ recomputes the full Hessians from the corpus.
+`allocation.json` remains the report of the template's LS allocation, not a measure
+of GPTQ quality. `gptq.json` records the SHA-256 of the corpus, the parameters, the
+number of rows observed per expert and the LS/GPTQ errors on the calibration.
 
-`--dampening` ajoute une fraction strictement positive de la moyenne de la
-diagonale à H (défaut 0,01). Les canaux jamais activés sont régularisés avant
-inversion. `--act-order`, désactivé par défaut, visite les colonnes par énergie
-décroissante ; les grilles LS BF16 des **groupes d'origine de 64 colonnes**
-restent fixes. Les codes sont remis dans l'ordre d'origine avant l'emballage,
-sans `g_idx`, permutation des activations ni nouveau kernel côté MLX/saragossa.
-`--block-size` (128 par défaut) regroupe les compensations hors bloc en matmul.
+`--dampening` adds a strictly positive fraction of the mean of the
+diagonal to H (default 0.01). Channels that are never activated are regularized before
+inversion. `--act-order`, off by default, visits columns by decreasing
+energy; the BF16 LS grids of the **original 64-column groups**
+stay fixed. The codes are put back in the original order before packing,
+without `g_idx`, activation permutation or any new kernel on the MLX/saragossa side.
+`--block-size` (128 by default) groups out-of-block compensations into a matmul.
 
-Pour chaque ligne, le résultat emballé GPTQ est comparé aux fits LS uniforme
-et pondéré par `diag(H)` selon l'erreur complète `eᵀHe`. Le meilleur est gardé,
-ce qui protège l'erreur sur la calibration, sans garantir la KL sur d'autres
-textes. Les embeddings, dont l'entrée est un identifiant, utilisent le fit LS
-uniforme. Les tests CPU vérifient aussi une amélioration du candidat GPTQ brut,
-avant tout repli LS, sur des activations corrélées en 3/4/5/6/8 bits.
+For each row, the packed GPTQ result is compared with the uniform LS fit
+and the one weighted by `diag(H)`, on the full error `eᵀHe`. The best is kept,
+which protects the calibration error, without guaranteeing the KL on other
+texts. Embeddings, whose input is an identifier, use the uniform LS fit.
+The CPU tests also check an improvement of the raw GPTQ candidate,
+before any LS fallback, on correlated activations in 3/4/5/6/8 bits.
 
-Chaque expert possède sa propre Hessienne, construite uniquement avec les
-activations qui lui sont routées, y compris celles de `down_proj` et après le
-tri des tokens par mlx-lm. Un module ou expert jamais observé fait échouer la
-conversion : élargir le corpus. Aucune Hessienne partagée ou uniforme implicite.
-Les experts exposés comme linéaires individuels sont capturés séparément aussi.
+Each expert has its own Hessian, built only from the
+activations routed to it, including those of `down_proj` and after
+mlx-lm's token sorting. A module or expert that is never observed makes the
+conversion fail: widen the corpus. No implicit shared or uniform Hessian.
+Experts exposed as individual linear layers are captured separately too.
 
-Le budget `--hessian-memory-mib` borne les **accumulateurs H**, pas la mémoire
-totale. Une matrice exige `4 × colonnes²` octets ; le modèle BF16, les activations,
-les copies de factorisation CPU et les poids de travail s'ajoutent. Une H qui
-dépasse ce budget est refusée. Chaque lot relit tous les extraits en forward
-BF16 avec un état récurrent vierge ; réduire le budget augmente le nombre de
-passes. Les matrices quantifiées intermédiaires sont stockées temporairement
-sur disque, à côté de la destination ; prévoir aussi cet espace et celui du
-checkpoint final. La destination n'apparaît qu'après succès complet.
+The `--hessian-memory-mib` budget bounds the **H accumulators**, not the total
+memory. A matrix needs `4 × columns²` bytes; the BF16 model, the activations,
+the CPU factorization copies and the working weights come on top. An H that
+exceeds this budget is rejected. Each batch re-reads all the excerpts in BF16
+forward with a blank recurrent state; reducing the budget increases the number of
+passes. The intermediate quantized matrices are stored temporarily
+on disk, next to the destination; plan for that space as well as for the final
+checkpoint. The destination only appears after complete success.
 
-Les tests ne chargent aucun modèle externe : matrices 6×128, petits experts,
-petite GatedDeltaNet et checkpoint miniature rechargé avec les modules MLX.
-Sur MLX 0.32, le fixture BF16 MoE CPU convertit temporairement les opérandes de
-`gather_mm` en f32, seule précision de ce kernel CPU ; le routage réel SwitchGLU
-est aussi testé directement en f32, trié et non trié. La conversion réelle garde
-le forward BF16 de mlx-lm sur le périphérique par défaut. Aucun résultat 27B ni
-gain KL de cette recette n'est revendiqué.
+The tests load no external model: 6×128 matrices, small experts,
+a small GatedDeltaNet and a miniature checkpoint reloaded with the MLX modules.
+On MLX 0.32, the BF16 MoE CPU fixture temporarily converts the operands of
+`gather_mm` to f32, the only precision of this CPU kernel; the real SwitchGLU routing
+is also tested directly in f32, sorted and unsorted. The real conversion keeps
+mlx-lm's BF16 forward on the default device. No 27B result or
+KL gain of this recipe is claimed.
 
-## Qwen3.8-27B : recette imatrix à 4,8 bpw
+## Qwen3.8-27B: imatrix recipe at 4.8 bpw
 
-Recette expérimentale, **aucun gain KL encore mesuré**. Objectif : battre
-Jundot/Qwen3.8-27B-oQ4e-mtp (KL chat 0,0164, même top-1 94,66 %, 4,84 bpw
-langage), contre mix46 ≈ 0,021 et u4ls ≈ 0,031 à 4,5 bpw. Le corpus doit
-être indépendant des huit `PROMPTS` de `chat_kl.py` : leur présence est refusée
-avant chargement, après découpage et après application du chat template,
-y compris après normalisation de casse, espaces et ponctuation. Ce contrôle
-ne détecte pas les paraphrases ni la contamination sémantique du corpus.
+Experimental recipe, **no KL gain measured yet**. Goal: beat
+Jundot/Qwen3.8-27B-oQ4e-mtp (chat KL 0.0164, same top-1 94.66%, 4.84 language
+bpw), against mix46 ≈ 0.021 and u4ls ≈ 0.031 at 4.5 bpw. The corpus must
+be independent of the eight `PROMPTS` of `chat_kl.py`: their presence is rejected
+before loading, after splitting and after applying the chat template,
+including after normalization of case, whitespace and punctuation. This check
+does not detect paraphrases or semantic contamination of the corpus.
 
-Depuis la racine du dépôt, avec `mlx`, `mlx-lm`, `torch` et `transformers`
-compatibles avec `qwen3_5` dans l'environnement Python actif :
+From the repository root, with `mlx`, `mlx-lm`, `torch` and `transformers`
+compatible with `qwen3_5` in the active Python environment:
 
 ```bash
 MODEL_ROOT="$HOME/workspace/ai_model"
 SRC="$MODEL_ROOT/Qwen3.8-27B-BF16"
-CALIB="/chemin/vers/corpus-independant.txt"  # à fournir, au moins 65 536 tokens
+CALIB="/path/to/independent-corpus.txt"  # to be provided, at least 65,536 tokens
 IMATRIX="$MODEL_ROOT/qwen38-imatrix.safetensors"
 REF="$MODEL_ROOT/qwen38-chatref.json"
 
 python3 -I -B tools/quant/test_quant.py
-python3 -I -B tools/quant/test_quant.py --mlx-cpu  # petits tenseurs, aucun poids externe
+python3 -I -B tools/quant/test_quant.py --mlx-cpu  # small tensors, no external weights
 python3 -I -B tools/quant/imatrix.py --model "$SRC" --calib "$CALIB" \
     --out "$IMATRIX" --samples 128 --length 512 --chat
 
-# B : imatrix brute, allocation 4/5/6/8 à 4,8 bpw (défaut).
+# B: raw imatrix, 4/5/6/8 allocation at 4.8 bpw (default).
 python3 -I -B tools/quant/mixed_quant.py --input "$SRC" \
     --output "$MODEL_ROOT/Qwen3.8-27B-imatrix48-B-template" \
     --imatrix "$IMATRIX" --target-bpw 4.8 --high-bits 6 --force-high 'embed|lm_head'
@@ -224,7 +224,7 @@ python3 -I -B tools/quant/convert_ls.py --src "$SRC" \
     --template "$MODEL_ROOT/Qwen3.8-27B-imatrix48-B-template" \
     --imatrix "$IMATRIX" --dst "$MODEL_ROOT/Qwen3.8-27B-imatrix48-B"
 
-# C : même budget, fit et allocation avec mélange imatrix/amplitude.
+# C: same budget, fit and allocation with imatrix/amplitude blend.
 python3 -I -B tools/quant/mixed_quant.py --input "$SRC" \
     --output "$MODEL_ROOT/Qwen3.8-27B-imatrix48-C-template" \
     --imatrix "$IMATRIX" --imatrix-blend --target-bpw 4.8 \
@@ -240,47 +240,47 @@ python3 -I -B tools/quant/chat_kl.py eval \
     --model "$MODEL_ROOT/Qwen3.8-27B-oQ4e-mtp-Jundot" --ref "$REF"
 ```
 
-Si l'imatrix existe déjà, réutiliser le fichier et sa provenance sans relancer
-`imatrix.py` : seules les quatre commandes B/C sont nécessaires à la production.
-Les destinations doivent être nouvelles. Réutiliser le même `REF` pour tous
-les candidats (8 réponses greedy, 192 tokens maximum, KL top-64 + reste).
-Conserver le corpus, son SHA-256 enregistré dans l'imatrix, les versions des
-bibliothèques et `allocation.json`. Le template est un vrai checkpoint MLX
-min-max avec une entrée `config.json.quantization` par module ; prévoir
-l'espace du template et du candidat final.
+If the imatrix already exists, reuse the file and its provenance without rerunning
+`imatrix.py`: only the four B/C commands are needed for production.
+The destinations must be new. Reuse the same `REF` for all
+candidates (8 greedy answers, 192 tokens maximum, top-64 KL + remainder).
+Keep the corpus, its SHA-256 recorded in the imatrix, the library
+versions and `allocation.json`. The template is a real min-max MLX checkpoint
+with one `config.json.quantization` entry per module; plan for
+the space of the template and the final candidate.
 
-`--chat` enveloppe un extrait sur deux ; les extraits disjoints sont répartis
-dans le corpus, sans cache partagé. Les tokens du chat template s'ajoutent
-aux 512 tokens et comptent dans E[x²]. Le forward utilise les poids BF16,
-sauf les exceptions prévues par mlx-lm, notamment `A_log`.
+`--chat` wraps every other excerpt; the disjoint excerpts are spread across
+the corpus, with no shared cache. The chat template tokens come on top of
+the 512 tokens and count in E[x²]. The forward uses the BF16 weights,
+except for the exceptions provided by mlx-lm, notably `A_log`.
 
-Le fit minimise Σ E[x_j²] (W_quant − W)², en gardant le meilleur groupe entre
-min-max et ajustement après arrondi BF16. Le chemin sans `weight` conserve
-les opérations historiques 4/8 bits. L'allocation mesure cette erreur totale
-après fit en **3/4/5/6/8 bits**, puis promeut par pas **3→4→5→6→8**,
-au meilleur gain par bit supplémentaire. Un pas sans gain est refusé, même
-si une largeur ultérieure améliorerait le score. C'est un glouton, sans
-garantie d'optimum global. Le budget réel inclut les
-0,5 bpw d'échelles/biais gs64, les tenseurs langage non quantifiés et les
-épinglés ; vision et MTP retirés par mlx-lm ne comptent pas. Il est contrôlé
-avant sauvegarde et consigné dans `allocation.json`.
+The fit minimizes Σ E[x_j²] (W_quant − W)², keeping the best group between
+min-max and the fit after BF16 rounding. The path without `weight` keeps
+the original 4/8-bit operations. The allocation measures this total error
+after the fit in **3/4/5/6/8 bits**, then promotes in steps **3→4→5→6→8**,
+at the best gain per extra bit. A step with no gain is rejected, even
+if a later width would improve the score. It is a greedy method, with no
+guarantee of a global optimum. The real budget includes the
+0.5 bpw of gs64 scales/biases, the unquantized language tensors and the
+pinned ones; vision and MTP removed by mlx-lm do not count. It is checked
+before saving and recorded in `allocation.json`.
 
-Dans ce mode, `--high-fraction` est ignoré, `--base-bits` vaut **4 par défaut**
-et fixe la largeur de départ. `--low-bits`, s'il est explicite, doit lui être égal.
-`--base-bits` doit être inférieur ou égal à `--high-bits`, et
-`--high-bits` fixe le minimum de `--force-high` (6 par défaut, 5 ou 8 possibles).
-Les trios experts gate/up/down restent uniformes, même si un seul membre
-est épinglé ; `--moe` active le regex structurel historique. Un budget
-infaisable est refusé. L'embedding reçoit une entrée one-hot : sans fréquences
-mesurées, chaque token a une probabilité **1/vocab**, de somme 1. Son score est
-donc `sum((W_quant-W)²) / vocab`, y compris lorsque le scan découpe la table
-en blocs ; il ne grossit plus artificiellement avec le vocabulaire. Tout
-linéaire sans vecteur valide est refusé.
+In this mode, `--high-fraction` is ignored, `--base-bits` is **4 by default**
+and sets the starting width. `--low-bits`, if explicit, must equal it.
+`--base-bits` must be less than or equal to `--high-bits`, and
+`--high-bits` sets the minimum of `--force-high` (6 by default, 5 or 8 possible).
+The gate/up/down expert trios stay uniform, even if only one member
+is pinned; `--moe` enables the original structural regex. An
+infeasible budget is rejected. The embedding receives a one-hot input: without measured
+frequencies, each token has probability **1/vocab**, summing to 1. Its score is
+therefore `sum((W_quant-W)²) / vocab`, including when the scan splits the table
+into blocks; it no longer grows artificially with the vocabulary. Any
+linear layer without a valid vector is rejected.
 
-### Base 3 bits : budget de 4,2 bpw
+### 3-bit base: 4.2 bpw budget
 
-Pour viser moins que les **4,5 bpw effectifs de u4**, partir de 3 bits avec
-`--base-bits 3`. Avec l'imatrix déjà capturée, depuis la racine du dépôt :
+To aim below the **4.5 effective bpw of u4**, start from 3 bits with
+`--base-bits 3`. With the imatrix already captured, from the repository root:
 
 ```bash
 MODEL_ROOT="$HOME/workspace/ai_model"
@@ -296,202 +296,202 @@ python3 -I -B tools/quant/convert_ls.py --src "$SRC" --template "$TEMPLATE" \
     --imatrix "$IMATRIX" --dst "$DST"
 ```
 
-Le budget est un plafond : les promotions portent sur des modules entiers,
-donc `allocation.json.actual_bpw` peut être inférieur à 4,2. Les échelles,
-biais, tenseurs fixes et modules épinglés sont inclus. Le rapport conserve
-aussi `base_bits`. Les codes 3 bits sont emballés en flux little-endian
-contigu, 32 codes dans 3 mots u32, validés contre MLX sur CPU.
+The budget is a ceiling: promotions apply to whole modules,
+so `allocation.json.actual_bpw` can be below 4.2. Scales,
+biases, fixed tensors and pinned modules are included. The report also
+keeps `base_bits`. The 3-bit codes are packed as a contiguous little-endian
+stream, 32 codes in 3 u32 words, validated against MLX on CPU.
 
-`convert_ls.py` lit seulement les en-têtes des checkpoints, puis les poids
-source par mmap et blocs de 256 lignes (`--block-rows`). Les groupes de 64
-et les lignes du mélange restent entiers. Le calcul de `opt_quant.fit` est
-inchangé ; les payloads quantifiés sont écrits directement aux offsets des
-shards du template, y compris pour un module réparti entre plusieurs shards.
-Les tenseurs non quantifiés sont copiés octet pour octet. Seul l'ordre de
-cumul du diagnostic RMSE global change.
+`convert_ls.py` reads only the checkpoint headers, then the source
+weights by mmap and in blocks of 256 rows (`--block-rows`). The 64-groups
+and the blend rows stay whole. The `opt_quant.fit` computation is
+unchanged; the quantized payloads are written directly at the offsets of the
+template shards, including for a module spread across several shards.
+Unquantized tensors are copied byte for byte. Only the accumulation order
+of the global RMSE diagnostic changes.
 
-La conversion refuse une destination existante et s'arrête sous 30 Gio libres
-(`--min-free-gib`). Une interruption laisse des shards `.partial` à supprimer
-avant de recommencer ; ils ne constituent pas un checkpoint utilisable. Aucun
-chargement du modèle entier ni accumulation des sorties n'est nécessaire.
-`--workers N` permet d'ajuster jusqu'à N blocs indépendants du même tenseur
-en parallèle sur CPU. La file est bornée à N blocs ; la mémoire augmente
-proportionnellement à N. Chaque processus écrit une plage distincte et le
-diagnostic est cumulé dans l'ordre des lignes. Le défaut reste un processus.
-Tests du flux, des experts fusionnés et des payloads SHA-256 sur CPU :
+The conversion refuses an existing destination and stops below 30 GiB free
+(`--min-free-gib`). An interruption leaves `.partial` shards to delete
+before starting over; they are not a usable checkpoint. No
+loading of the whole model or accumulation of outputs is needed.
+`--workers N` fits up to N independent blocks of the same tensor
+in parallel on CPU. The queue is bounded to N blocks; memory grows
+proportionally to N. Each process writes a distinct range and the
+diagnostic is accumulated in row order. The default stays one process.
+Tests of the stream, fused experts and SHA-256 payloads on CPU:
 
 ```bash
 python3 -I -B tools/quant/test_tensor_stream.py
 python3 -I -B tools/quant/test_tensor_stream.py --mlx-cpu
 ```
 
-L'objectif qualité est **KL < 0,031 (u4ls)** ; il n'est pas encore mesuré
-pour cette recette. L'erreur pondérée utilisée par l'allocation ne garantit
-pas la KL. Comparer le candidat avec `chat_kl.py eval` sur la même référence
-BF16 que u4ls avant de conclure à un gain.
+The quality target is **KL < 0.031 (u4ls)**; it is not yet measured
+for this recipe. The weighted error used by the allocation does not guarantee
+the KL. Compare the candidate with `chat_kl.py eval` on the same BF16
+reference as u4ls before concluding on a gain.
 
-### Mélange imatrix/amplitude
+### Imatrix/amplitude blend
 
-`--imatrix-blend` est facultatif et doit être passé **aux deux étapes**, scan
-et conversion. Il applique, pour chaque élément d'un linéaire :
+`--imatrix-blend` is optional and must be passed to **both stages**, scan
+and conversion. For each element of a linear layer it applies:
 
 ```text
-sigma2_i = moyenne_j(W_ij²)               # ligne entière, pas groupe de 64
+sigma2_i = mean_j(W_ij²)               # whole row, not a 64-group
 importance_ij = imatrix_j * sqrt(sigma2_i + W_ij²)
 ```
 
-Ce mélange, inspiré de llama.cpp, fait intervenir l'amplitude des poids dans
-l'importance d'activation. Le fit, le choix du meilleur groupe après arrondi
-BF16 et les scores d'allocation utilisent tous ces poids par élément. Les
-RMSE sont normalisées par leur somme ; le rapport restitue l'erreur totale
-non normalisée. L'embedding conserve sa fréquence uniforme sans mélange.
-Sans l'option, l'imatrix brute reste le défaut. `allocation.json` enregistre
-les largeurs, `imatrix_blend`, la métrique et le score distinct de l'embedding ;
-le convertisseur refuse un mode blend différent de celui du rapport du template.
-Comparer B/C avec la même imatrix et la même référence KL : aucun gain du
-mélange n'est présumé avant cette mesure.
+This blend, inspired by llama.cpp, brings the weight amplitude into the
+activation importance. The fit, the choice of the best group after BF16
+rounding and the allocation scores all use these per-element weights. The
+RMSEs are normalized by their sum; the report gives back the unnormalized
+total error. The embedding keeps its uniform frequency without blend.
+Without the option, the raw imatrix remains the default. `allocation.json` records
+the widths, `imatrix_blend`, the metric and the separate score of the embedding;
+the converter rejects a blend mode different from that of the template's report.
+Compare B/C with the same imatrix and the same KL reference: no gain from the
+blend is assumed before this measurement.
 
-Pour le Qwen dense 64 couches, les noms attendus sont
-`language_model.model.layers.N.linear_attn.in_proj_{qkv,z,a,b}` et `out_proj`,
-`self_attn.{q,k,v,o}_proj`, `mlp.{gate,up,down}_proj`, puis
-`language_model.lm_head` : normalement **497 vecteurs**. Ils sont découverts
-via `named_modules()` et interceptés par classe, sans renommage. Vérifier
-ces noms avec la version installée de [qwen3_5 dans mlx-lm](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/qwen3_5.py) ;
-un module jamais appelé fait échouer la capture. Le proxy diagonal ignore
-les corrélations et l'amplification SSM ; en MoE, le vecteur est partagé entre
-experts, sans pondération par fréquence de routage. Le gain KL et la capture
-27B restent à mesurer. Les auto-tests stdlib couvrent l'emballage LE contigu
-5/6 bits ; `test_quant.py --mlx-cpu` vérifie les mots contre `mx.quantize`,
-la restitution par `mx.dequantize`, les fits 4/5/6/8 brut/blend, le score de
-l'embedding sur plusieurs blocs et une conversion miniature complète.
-Ces tests CPU ne prouvent ni la qualité 27B ni les performances du moteur.
+For the 64-layer dense Qwen, the expected names are
+`language_model.model.layers.N.linear_attn.in_proj_{qkv,z,a,b}` and `out_proj`,
+`self_attn.{q,k,v,o}_proj`, `mlp.{gate,up,down}_proj`, then
+`language_model.lm_head`: normally **497 vectors**. They are discovered
+through `named_modules()` and intercepted by class, with no renaming. Check
+these names against the installed version of [qwen3_5 in mlx-lm](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/qwen3_5.py);
+a module that is never called makes the capture fail. The diagonal proxy ignores
+correlations and SSM amplification; in MoE, the vector is shared across
+experts, with no weighting by routing frequency. The KL gain and the 27B
+capture remain to be measured. The stdlib self-tests cover contiguous LE packing
+of 5/6 bits; `test_quant.py --mlx-cpu` checks the words against `mx.quantize`,
+the restitution by `mx.dequantize`, the raw/blend 4/5/6/8 fits, the
+embedding score over several blocks and a complete miniature conversion.
+These CPU tests prove neither the 27B quality nor the engine performance.
 
-## Méthode historique sans calibration
+## Historical method without calibration
 
-Pour chaque couche linéaire, on mesure l'erreur relative de la largeur basse :
+For each linear layer, the relative error of the low width is measured:
 
 ```text
 rel_err(W) = ‖W − dequant(quant(W))‖_F / ‖W‖_F
 ```
 
-Les couches sont classées par erreur décroissante et promues en largeur haute
-tant qu'un budget en paramètres n'est pas épuisé. Aucune donnée de calibration
-n'intervient, donc le résultat est déterministe et reproductible.
+Layers are ranked by decreasing error and promoted to the high width
+until a parameter budget is exhausted. No calibration data
+is involved, so the result is deterministic and reproducible.
 
-Sur les architectures hybrides GatedDeltaNet/SSM, ce classement en espace des
-poids bat le classement pondéré par activations (façon imatrix) : les
-projections de porte récurrentes sont systématiquement sous-protégées par les
-proxys d'activation d'entrée. Mesuré sur le 27B : KL 0,065 contre 0,18 à 0,20
-pour trois variantes imatrix à bpw égal. Les méthodes à gradient (DWQ) ne
-s'appliquent pas ici, MLX n'ayant pas de rétropropagation sur les opérateurs
-SSM.
+On hybrid GatedDeltaNet/SSM architectures, this weight-space ranking
+beats the activation-weighted ranking (imatrix style): the recurrent
+gate projections are systematically under-protected by input-activation
+proxies. Measured on the 27B: KL 0.065 against 0.18 to 0.20
+for three imatrix variants at equal bpw. Gradient methods (DWQ) do not
+apply here, since MLX has no backpropagation on the SSM
+operators.
 
-Deux garde-fous structurels comptent autant que le classement :
+Two structural safeguards matter as much as the ranking:
 
-- `--force-high` épingle hors budget ce dont l'erreur se propage. Le défaut
-  suit l'architecture : en dense seuls `embed` et `lm_head` sortent du budget,
-  tandis que `--moe` y ajoute la récurrence SSM, le routeur, les experts
-  partagés et l'attention pleine. Appliquer la recette MoE à un modèle dense
-  épingle plus de la moitié des paramètres et fait grimper le bpw sans que
-  rien ne le signale (mesuré sur un 0,6B : 55,7 % épinglés, 4,35 bpw au lieu
-  de 4,06).
-- `--moe` décide **par trio de couche** (`gate`/`up`/`down` ensemble). Les
-  kernels experts fusionnés exigent des largeurs identiques ; un trio
-  dépareillé perd tout chemin rapide. Mesuré : 10 couches sur 40 dépareillées
-  faisaient tomber le décodage de ≥140 à 95 tok/s, sans la moindre erreur
-  visible.
+- `--force-high` pins, outside the budget, whatever propagates its error. The default
+  follows the architecture: in dense models only `embed` and `lm_head` are outside the budget,
+  while `--moe` adds the SSM recurrence, the router, the shared
+  experts and full attention. Applying the MoE recipe to a dense model
+  pins more than half of the parameters and raises the bpw with nothing
+  signaling it (measured on a 0.6B: 55.7% pinned, 4.35 bpw instead of
+  4.06).
+- `--moe` decides **per layer trio** (`gate`/`up`/`down` together). The fused
+  expert kernels require identical widths; a mismatched trio
+  loses any fast path. Measured: 10 mismatched layers out of 40
+  dropped decoding from ≥140 to 95 tok/s, without any visible
+  error.
 
-## Prérequis
+## Prerequisites
 
 ```bash
 pip install mlx mlx-lm
 ```
 
-Apple Silicon requis. Prévoir la place disque du modèle bf16 source (~52 Go
-pour un 27B, ~67 Go pour un 35B) et autant de mémoire unifiée que possible :
-`mixed_quant.py` charge le modèle entier avant de le réécrire.
+Apple Silicon required. Plan for the disk space of the source bf16 model (~52 GB
+for a 27B, ~67 GB for a 35B) and as much unified memory as possible:
+`mixed_quant.py` loads the whole model before rewriting it.
 
-## Reproduire les modèles publiés
+## Reproducing the published models
 
-Récupérer d'abord le modèle bf16 de référence depuis Hugging Face. Les
-commandes ci-dessous s'exécutent depuis ce répertoire (`tools/quant/`) :
+First fetch the reference bf16 model from Hugging Face. The
+commands below run from this directory (`tools/quant/`):
 
 ```bash
-# Dense 27B, mixte 3/4 bits -> 3,85 bpw, 12 Go
-# 0,25 est la valeur du modèle publié (9,5 % épinglés + 25,2 % promus = 34,6 %).
+# Dense 27B, mixed 3/4 bits -> 3.85 bpw, 12 GB
+# 0.25 is the value of the published model (9.5% pinned + 25.2% promoted = 34.6%).
 python3 mixed_quant.py \
     --input Qwen3.6-27B-bf16 --output Qwen3.6-27B-mixed34 \
     --low-bits 3 --high-bits 4 --high-fraction 0.25
 
-# MoE 35B-A3B : décision par trio, garde-fous structurels -> 3,85 bpw, 16 Go
-# 0,28 est la valeur du modèle publié (7,1 % épinglés + 27,9 % promus).
+# MoE 35B-A3B: per-trio decision, structural safeguards -> 3.85 bpw, 16 GB
+# 0.28 is the value of the published model (7.1% pinned + 27.9% promoted).
 python3 mixed_quant.py \
     --input Qwen3.6-35B-A3B-bf16 --output Qwen3.6-35B-A3B-mixed34 \
     --low-bits 3 --high-bits 4 --high-fraction 0.28 --moe
 ```
 
-Le second produit 12 couches expertes en 4 bits sur 40, le partage annoncé sur
-la carte du modèle.
+The second produces 12 expert layers in 4 bits out of 40, the split announced on
+the model card.
 
-`--high-fraction` est un budget **hors modules épinglés** : la part promue par
-sensibilité, à laquelle s'ajoute celle de `--force-high`. La part totale en
-largeur haute est donc la somme des deux, et c'est elle que rapporte la ligne
-de synthèse affichée par le script.
+`--high-fraction` is a budget **excluding pinned modules**: the share promoted by
+sensitivity, to which the share of `--force-high` is added. The total share in
+high width is therefore the sum of the two, and it is the one reported by the summary
+line the script prints.
 
-Cette convention explique un écart apparent avec la carte du 27B, qui annonce
-un « 30 % parameter budget » : le script d'origine comptait `embed` et
-`lm_head` **dans** le budget, si bien que 0,30 y produisait 34,6 % de
-paramètres en 4 bits. Ici les épinglés sont hors budget, donc `0,25 + 9,5 %`
-donne le même 34,6 % et le même modèle. Les deux chiffres décrivent la même
-quantification sous deux conventions différentes.
+This convention explains an apparent gap with the 27B card, which announces
+a "30% parameter budget": the original script counted `embed` and
+`lm_head` **inside** the budget, so that 0.30 produced 34.6% of
+parameters in 4 bits. Here the pinned ones are outside the budget, so `0.25 + 9.5%`
+gives the same 34.6% and the same model. The two figures describe the same
+quantization under two different conventions.
 
-Puis mesurer l'écart au bf16 :
+Then measure the gap to bf16:
 
 ```bash
 python3 kl_eval.py \
     --reference Qwen3.6-27B-bf16 --candidate Qwen3.6-27B-mixed34
 ```
 
-Valeurs attendues : KL ≈ 0,065 pour le 27B, ≈ 0,162 pour le 35B-A3B. Repères
-d'interprétation : KL < 0,05 excellent, < 0,15 bon, > 0,3 dégradation notable ;
-un accord top-1 > 0,95 vaut quasi-sans-perte.
+Expected values: KL ≈ 0.065 for the 27B, ≈ 0.162 for the 35B-A3B. Interpretation
+guidelines: KL < 0.05 excellent, < 0.15 good, > 0.3 notable degradation;
+a top-1 agreement > 0.95 is close to lossless.
 
-Le jeu de prompts est figé dans `kl_eval.py` pour que deux exécutions restent
-comparables. Le remplacer via `--prompts` change les valeurs absolues, pas
-seulement leur bruit : ne comparez que des mesures issues du même jeu.
+The prompt set is frozen in `kl_eval.py` so that two runs stay
+comparable. Replacing it via `--prompts` changes the absolute values, not
+only their noise: only compare measurements from the same set.
 
-## Gemma 4 26B-A4B : attention en 8 bits
+## Gemma 4 26B-A4B: 8-bit attention
 
-Le checkpoint `mlx-community/gemma-4-26b-a4b-it-4bit` (attention, experts et
-embeddings en 4 bits ; MLP dense et routeur en 8) perd nettement face aux poids
-Google bf16. Mesure en régime chat avec `chat_kl.py` : 8 réponses greedy de
-192 tokens au plus générées par transformers bf16, top-64 par position, KL sur
-la partition top-64 + reste (1 505 positions). Le texte brut ne convient pas :
-sur un extrait de Sherlock Holmes précédé du BOS, les poids officiels dans
-transformers 5.22.2 ont une perplexité d'environ 10⁵, sur CPU comme sur MPS,
-alors qu'ils répondent correctement en chat.
+The checkpoint `mlx-community/gemma-4-26b-a4b-it-4bit` (attention, experts and
+embeddings in 4 bits; dense MLP and router in 8) loses clearly against the Google
+bf16 weights. Measured in chat mode with `chat_kl.py`: 8 greedy answers of
+at most 192 tokens generated by transformers bf16, top-64 per position, KL on
+the top-64 + remainder partition (1,505 positions). Raw text is not suitable:
+on a Sherlock Holmes excerpt preceded by BOS, the official weights in
+transformers 5.22.2 have a perplexity of about 10⁵, on CPU as on MPS,
+even though they answer correctly in chat.
 
-Chaque ligne « + … » modifie un seul groupe de modules par rapport au
-checkpoint mlx-community ; les lignes ne se cumulent pas.
+Each "+ …" row modifies a single group of modules relative to the
+mlx-community checkpoint; the rows do not accumulate.
 
-| variante (mlx-lm) | KL | même top-1 | taille |
+| variant (mlx-lm) | KL | same top-1 | size |
 |---|---|---|---|
-| poids Google bf16 (plancher mlx/transformers) | 0,0037 | 99,1 % | bf16 |
-| mlx-community 4 bits | 0,134 | 92,0 % | 13,5 Gio |
-| + embeddings 8 bits | 0,129 | 92,6 % | 13,8 Gio |
-| + k/v 8 bits | 0,083 | 93,4 % | 13,6 Gio |
-| + attention 8 bits | 0,046 | 95,1 % | 14,0 Gio |
-| + attention non quantifiée | 0,046 | 95,2 % | 15,0 Gio |
-| + experts 8 bits | 0,107 | 92,2 % | 24,1 Gio |
-| attention et embeddings 8 bits (q4a8) | 0,041 | 95,4 % | 14,3 Gio |
-| q4a8 + `convert_ls.py` | **0,034** | **96,0 %** | 14,3 Gio |
+| Google bf16 weights (mlx/transformers floor) | 0.0037 | 99.1% | bf16 |
+| mlx-community 4 bits | 0.134 | 92.0% | 13.5 GiB |
+| + embeddings 8 bits | 0.129 | 92.6% | 13.8 GiB |
+| + k/v 8 bits | 0.083 | 93.4% | 13.6 GiB |
+| + attention 8 bits | 0.046 | 95.1% | 14.0 GiB |
+| + unquantized attention | 0.046 | 95.2% | 15.0 GiB |
+| + experts 8 bits | 0.107 | 92.2% | 24.1 GiB |
+| attention and embeddings 8 bits (q4a8) | 0.041 | 95.4% | 14.3 GiB |
+| q4a8 + `convert_ls.py` | **0.034** | **96.0%** | 14.3 GiB |
 
-Dans le moteur Rust, q4a8 + moindres carrés donne KL 0,031 et 96,2 % de top-1,
-contre 0,132 et 91,7 % sur le checkpoint mlx-community. Les moindres carrés
-seuls sur le checkpoint mlx-community ne changent rien (KL 0,137, dans le bruit) : l'erreur
-dominante vient de la largeur de l'attention, pas de l'arrondi. Coût en
-decode, A/B ABBA sur 5 blocs (prompt de 1 024 tokens, 256 générés, M5 Max) :
-18,35 contre 18,95 tok/s, soit −3,2 %.
+In the Rust engine, q4a8 + least squares gives KL 0.031 and 96.2% top-1,
+against 0.132 and 91.7% on the mlx-community checkpoint. Least squares
+alone on the mlx-community checkpoint change nothing (KL 0.137, within noise): the dominant
+error comes from the attention width, not from rounding. Cost in
+decode, ABBA A/B over 5 blocks (1,024-token prompt, 256 generated, M5 Max):
+18.35 against 18.95 tok/s, i.e. −3.2%.
 
 ```bash
 python3 mixed_quant.py --input gemma-4-26B-A4B-it --output gemma4-q4a8-minmax \
@@ -503,71 +503,71 @@ python3 chat_kl.py ref --model gemma-4-26B-A4B-it --out chatref.json  # transfor
 python3 chat_kl.py eval --model gemma4-q4a8-ls --ref chatref.json
 ```
 
-`convert_ls.py` suit la largeur de chaque tenseur du template (3, 4, 5, 6 ou 8 bits) et
-découpe les experts fusionnés `gate_up_proj` des poids Google comme mlx-lm.
+`convert_ls.py` follows the width of each template tensor (3, 4, 5, 6 or 8 bits) and
+splits the fused `gate_up_proj` experts of the Google weights like mlx-lm.
 
-## Référence KL du moteur Rust
+## KL reference of the Rust engine
 
-Avec les features `metal,devtools` (actives par défaut), sur deux modèles locaux :
+With the `metal,devtools` features (on by default), on two local models:
 
 ```bash
-saragossa run /chemin/reference --prompt "Bonjour" --max-tokens 32 --kl-record /tmp/kl-ref
-saragossa run /chemin/candidat --kl-compare /tmp/kl-ref
+saragossa run /path/to/reference --prompt "Bonjour" --max-tokens 32 --kl-record /tmp/kl-ref
+saragossa run /path/to/candidate --kl-compare /tmp/kl-ref
 ```
 
-Les mêmes options fonctionnent avec `--model-dir` à la place de `run`.
-`--kl-record` et `--kl-compare` sont exclusifs. Aucun téléchargement : le modèle
-est local. Le répertoire de sortie doit être nouveau ; il contient `ref.json`
-(version 1, prompt, tokens greedy imposés, dimensions, empreintes et transformations)
-et `ref.bin` (log-softmax f32 little-endian, matrice `[n, vocab]`). La ligne `i`
-prédit `forced_ids[i]` après le prompt et `forced_ids[..i]`. Seule la dernière
-position du prefill est évaluée, puis les `n−1` pas de decode GPU résident.
-L'enregistrement fait exactement `--max-tokens` pas, y compris après EOS.
+The same options work with `--model-dir` in place of `run`.
+`--kl-record` and `--kl-compare` are mutually exclusive. No download: the model
+is local. The output directory must be new; it contains `ref.json`
+(version 1, prompt, forced greedy tokens, dimensions, fingerprints and transformations)
+and `ref.bin` (f32 little-endian log-softmax, matrix `[n, vocab]`). Row `i`
+predicts `forced_ids[i]` after the prompt and `forced_ids[..i]`. Only the last
+prefill position is evaluated, then the `n−1` resident GPU decode steps.
+The recording does exactly `--max-tokens` steps, including after EOS.
 
-Les logits sont pris après softcapping, avant température/top-k/top-p ; ces
-options de sampling n'affectent pas le diagnostic. Le KV du decode est f32.
-La comparaison relit le prompt et les tokens enregistrés, refuse le repli du
-decode résident, les versions inconnues, vocabulaires différents et fichiers
-tronqués. Le JSON est borné à 1 Mio, le binaire à 256 Mio et les séquences à
-65 536 tokens. L'empreinte SHA-256 de config et celle d'un échantillon de poids
-(embeddings exécutés premier/milieu/dernier et norme finale) sont informatives : ce ne
-sont ni une preuve d'identité de tous les poids ni un contrôle du tokenizer.
-Conserver le même vocabulaire et la même correspondance token/id entre modèles.
+The logits are taken after softcapping, before temperature/top-k/top-p; these
+sampling options do not affect the diagnostic. The decode KV is f32.
+The comparison re-reads the prompt and the recorded tokens, and rejects the resident
+decode fallback, unknown versions, differing vocabularies and truncated
+files. The JSON is capped at 1 MiB, the binary at 256 MiB and sequences at
+65,536 tokens. The SHA-256 fingerprint of the config and that of a weight sample
+(executed embeddings first/middle/last and final norm) are informative: they are
+neither proof of the identity of all weights nor a check of the tokenizer.
+Keep the same vocabulary and the same token/id mapping across models.
 
-`--kl-compare` écrit une ligne JSON : `kl_mean`, `kl_max` en nats,
-`top1_agreement`, `forced_delta_p_mean` (écart signé candidat moins référence),
-`forced_delta_p_max` (maximum absolu), `forced_abs_delta_p_mean` (moyenne absolue
-du token imposé) et `mean_abs_delta_p` (moyenne absolue sur les entrées `[n, vocab]`). Les log-probabilités f32 des deux côtés sont
-renormalisées en f64 pour les métriques. La KL couvre tout le vocabulaire ;
-ce format est propre au moteur, sans compatibilité binaire llama.cpp.
+`--kl-compare` writes one JSON line: `kl_mean`, `kl_max` in nats,
+`top1_agreement`, `forced_delta_p_mean` (signed gap, candidate minus reference),
+`forced_delta_p_max` (absolute maximum), `forced_abs_delta_p_mean` (absolute mean
+of the forced token) and `mean_abs_delta_p` (absolute mean over the `[n, vocab]` entries). The f32 log-probabilities on both sides are
+renormalized in f64 for the metrics. The KL covers the whole vocabulary;
+this format is specific to the engine, with no llama.cpp binary compatibility.
 
-## Portages Rust de `paired.py` et `kl_eval.py`
+## Rust ports of `paired.py` and `kl_eval.py`
 
-Avec la feature `devtools` (active par défaut) :
+With the `devtools` feature (on by default):
 
 ```bash
-saragossa paired diff CANDIDAT.json REFERENCE.json [--metric kl_mean]
+saragossa paired diff CANDIDATE.json REFERENCE.json [--metric kl_mean]
 saragossa paired factorial A0F0.json A0F1.json A1F0.json A1F1.json
-saragossa kl-eval --reference MODELE-bf16 --candidate MODELE-quantifie [--prompts F] [--backend cpu|metal]
+saragossa kl-eval --reference MODEL-bf16 --candidate MODEL-quantized [--prompts F] [--backend cpu|metal]
 ```
 
-`paired` lit les mêmes JSON (`chat_kl.py eval --json`) et rend le même JSON
-que `paired.py` : générateur MT19937 de `random.Random(0)`, sommes compensées
-comme `sum()` de Python ≥ 3.12. Sur la fixture de
-`src/devtools/paired.rs`, la sortie est identique octet pour octet à
-`python3.13 paired.py`. Python 3.9 somme sans compensation et diffère au
-dernier ULP. Une valeur non finie est refusée au chargement.
+`paired` reads the same JSON (`chat_kl.py eval --json`) and returns the same JSON
+as `paired.py`: MT19937 generator of `random.Random(0)`, compensated sums
+like Python ≥ 3.12 `sum()`. On the fixture of
+`src/devtools/paired.rs`, the output is byte-for-byte identical to
+`python3.13 paired.py`. Python 3.9 sums without compensation and differs in the
+last ULP. A non-finite value is rejected at load time.
 
-`kl-eval` garde les prompts figés, la tokenisation avec tokens spéciaux et la
-formule `Σ p·(ln(p+1e-9) − ln(q+1e-9))`, calculée en f64 au lieu du f32 MLX.
-Les logits viennent du prefill batché du moteur et non de mlx-lm : la parité de
-bout en bout sur un vrai modèle n'est pas encore mesurée. `paired.py` et
-`kl_eval.py` restent la référence d'ici là. Le prefill en morceaux
-(`SARAGOSSA_RUST_PREFILL_CHUNK`) est refusé. Les logits `[T, V]` f32 de la référence restent
-en mémoire pour tous les prompts (4·V·ΣT octets, ~120 Mo pour le jeu figé
-avec V = 248k) ; ceux du candidat sont comparés puis libérés prompt par prompt.
+`kl-eval` keeps the frozen prompts, tokenization with special tokens and the
+formula `Σ p·(ln(p+1e-9) − ln(q+1e-9))`, computed in f64 instead of MLX f32.
+The logits come from the engine's batched prefill and not from mlx-lm: end-to-end
+parity on a real model is not yet measured. `paired.py` and
+`kl_eval.py` remain the reference until then. Chunked prefill
+(`SARAGOSSA_RUST_PREFILL_CHUNK`) is rejected. The reference's f32 `[T, V]` logits stay
+in memory for all prompts (4·V·ΣT bytes, ~120 MB for the frozen set
+with V = 248k); those of the candidate are compared then freed prompt by prompt.
 
-## Modèles publiés avec ces outils
+## Models published with these tools
 
 - [Qwen3.6-27B-mixed-3-4bit-3.85bpw-mlx](https://huggingface.co/destynova002/Qwen3.6-27B-mixed-3-4bit-3.85bpw-mlx)
 - [Qwen3.6-35B-A3B-mixed-3-4bit-3.85bpw-mlx](https://huggingface.co/destynova002/Qwen3.6-35B-A3B-mixed-3-4bit-3.85bpw-mlx)
@@ -579,6 +579,6 @@ python3 -I -B test_allocation.py
 python3 -I -B test_quant.py
 ```
 
-Les tests couvrent le classement, le budget, les couches épinglées et
-l'invariant des trios MoE. Ils n'importent pas `mlx`, donc ils tournent sur
-n'importe quelle machine.
+The tests cover the ranking, the budget, the pinned layers and
+the MoE trio invariant. They do not import `mlx`, so they run on
+any machine.

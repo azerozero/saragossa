@@ -12,7 +12,7 @@ def main():
     require_versions(TEMPLATE_PACKAGES)
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", action="append", help="ne capturer que ces modèles")
+    parser.add_argument("--model", action="append", help="capture only these models")
     args = parser.parse_args()
     from transformers import AutoTokenizer
     multi = [dict(role="system", content="Réponds brièvement."),
@@ -43,7 +43,7 @@ def main():
                 for thinking in thinking_modes:
                     kwargs = {} if thinking is None else dict(enable_thinking=thinking)
                     if "strftime_now" in str(template):
-                        # Llama 3.2 date son bloc système : date figée, injectée côté Rust.
+                        # Llama 3.2 dates its system block: fixed date, injected on the Rust side.
                         kwargs["date_string"] = "26 Jul 2024"
                     case = dict(name=f"{kind}/generation={generation}/thinking={thinking}",
                                 messages=messages, tools=definitions, add_generation_prompt=generation,

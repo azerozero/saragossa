@@ -1,25 +1,25 @@
-"""Ordonnanceur du bench concurrents (stdlib seule, sauf `freeze`).
+"""Scheduler of the competitor bench (stdlib only, except `freeze`).
 
   python3 -I run_matrix.py env RUN_DIR NAME        # versions, binaires, machine -> env-NAME.json
-  python3 -I run_matrix.py plan RUN_DIR PHASE...   # tire et écrit RUN_DIR/plan.json
-  python3 -I run_matrix.py run RUN_DIR             # exécute le plan, écrit results.jsonl
-  VENV_PY -I run_matrix.py freeze RUN_DIR          # règle de sélection -> matrix.frozen.json
-  python3 -I -B run_matrix.py reuse-freeze RUN_DIR ANCIEN_GEL
+  python3 -I run_matrix.py plan RUN_DIR PHASE...   # draws and writes RUN_DIR/plan.json
+  python3 -I run_matrix.py run RUN_DIR             # runs the plan, writes results.jsonl
+  VENV_PY -I run_matrix.py freeze RUN_DIR          # selection rule -> matrix.frozen.json
+  python3 -I -B run_matrix.py reuse-freeze RUN_DIR OLD_FREEZE
 
-L'unité de randomisation est la configuration chargée : dans chaque bloc,
-l'ordre des configurations est permuté, puis tous les prompts d'une
-configuration passent à la suite dans un ordre tiré. Le tirage dépend de la
-seule graine de `matrix.json`, publiée avec le plan avant toute mesure.
+The randomization unit is the loaded configuration: in each block,
+the order of the configurations is permuted, then all the prompts of a
+configuration run in a row in a drawn order. The draw depends only on the
+seed in `matrix.json`, published with the plan before any measurement.
 
-Identifiants : `campaign` (sha du plan), `run_seq` (n-ième lancement de
-`run` sur ce dossier), `attempt` (chargement d'une entrée) et `request_id`
-(phase, bloc, configuration, prompt, graine, répétition). Reprise : une
-entrée terminée (`entry_done`) n'est pas rejouée ; une entrée interrompue
-est rejouée en entier et ses lignes antérieures sont déclarées
-`superseded`, que l'analyse écarte.
+Identifiers: `campaign` (sha of the plan), `run_seq` (n-th launch of
+`run` on this directory), `attempt` (load of an entry) and `request_id`
+(phase, block, configuration, prompt, seed, repetition). Resume: a
+finished entry (`entry_done`) is not replayed; an interrupted entry
+is replayed in full and its earlier lines are marked
+`superseded`, which the analysis discards.
 
-Le GPU est exclusif : le lanceur de la campagne prend le verrou GPU avant
-`run` et le rend après ; ce script ne lance qu'un moteur à la fois.
+The GPU is exclusive: the campaign launcher takes the GPU lock before
+`run` and releases it afterwards; this script launches only one engine at a time.
 """
 
 import hashlib
@@ -47,7 +47,7 @@ from results import read_results  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-# Statuts d'échec d'une configuration ou d'une requête, en plus de ceux du client.
+# Failure statuses of a configuration or a request, in addition to the client's.
 UNSUPPORTED = "unsupported"
 INVALID_CONFIG = "invalid_config"
 LOAD_FAILED = "load_failed"
@@ -64,7 +64,7 @@ MAX_ATTEMPTS = 3
 
 
 def load_matrix(run_dir=None):
-    """Matrice gelée du run si elle existe (après `freeze`), sinon celle du dépôt."""
+    """The run's frozen matrix if it exists (after `freeze`), otherwise the repository's."""
     frozen = pathlib.Path(run_dir) / "matrix.frozen.json" if run_dir else None
     path = frozen if frozen and frozen.exists() else HERE / "matrix.json"
     return json.loads(path.read_text()), path
@@ -79,10 +79,10 @@ def sha256_file(path):
 
 
 def resolve(matrix, config_id, override=None):
-    """Configuration effective : base, puis chaque réglage (`slots`) gelé ou par défaut.
+    """Effective configuration: base, then each setting (`slots`), frozen or default.
 
-    Un réglage non gelé (`{}`) prend le premier candidat de sa famille, le
-    défaut documenté du moteur. `override` = (famille, candidat) pour le réglage.
+    An unfrozen setting (`{}`) takes the first candidate of its family, the
+    engine's documented default. `override` = (family, candidate) for the tuning.
     """
     base = matrix["configs"][config_id]
     args, env = list(base.get("args", [])), dict(base.get("env", {}))
@@ -98,7 +98,7 @@ def resolve(matrix, config_id, override=None):
 
 
 def tuning_entries(matrix):
-    """(id, prompts, configuration) de chaque candidat de la grille de réglage."""
+    """(id, prompts, configuration) of each candidate in the tuning grid."""
     for family, spec in matrix["tuning"].items():
         for index, candidate in enumerate(spec["candidates"]):
             yield (f"tune:{family}:{index}", spec["prompts"],
@@ -106,10 +106,10 @@ def tuning_entries(matrix):
 
 
 def tuning_references(matrix):
-    """Références AR du réglage : une par configuration AR citée par une famille
-    spéculative (`reference`), sur l'union des prompts de ces familles. Mêmes
-    nonces que les candidats : l'identité greedy de chaque candidat se vérifie
-    contre elle (analyze.pair_function)."""
+    """AR references of the tuning: one per AR configuration cited by a speculative
+    family (`reference`), over the union of the prompts of those families. Same
+    nonces as the candidates: the greedy identity of each candidate is checked
+    against it (analyze.pair_function)."""
     refs = {}
     for spec in matrix["tuning"].values():
         if spec.get("reference"):
@@ -119,7 +119,7 @@ def tuning_references(matrix):
 
 
 def nonce(*parts):
-    """16 chiffres dérivés de la graine et de la clé d'observation."""
+    """16 digits derived from the seed and the observation key."""
     digest = hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
     return f"{int(digest, 16) % 10**16:016d}"
 
@@ -134,7 +134,7 @@ def plan(run_dir, phases):
     for phase in phases:
         spec = matrix["phases"].get(phase)
         if spec is None and phase == "eval-L-mlx":
-            # Un gel d'une nuit précédente reste intact et utilisable en partial.
+            # A freeze from a previous night stays intact and usable in partial.
             spec = dict(matrix["phases"]["eval-L"],
                         configs=["sar-ar", "sar-mtp", "sar-dflash", "mlx-ar"])
         if spec is None:
@@ -154,9 +154,9 @@ def plan(run_dir, phases):
         rng = random.Random(f"{matrix['seed']}:{phase}")
         cls = matrix["classes"][spec["class"]]
         seeds = spec.get("seeds", [None])
-        # Requêtes identiques réservées au diagnostic (validate) : ailleurs, le
-        # nonce change à chaque répétition mesurée et reste commun aux
-        # configurations appariées (même phase, bloc, prompt, graine, répétition).
+        # Identical requests reserved for diagnostics (validate): elsewhere, the
+        # nonce changes at each measured repetition and is shared by the
+        # paired configurations (same phase, block, prompt, seed, repetition).
         same = spec.get("identical_repeats", False)
         if spec["configs"] == "tuning":
             candidates = list(tuning_entries(matrix)) + list(tuning_references(matrix))
@@ -204,12 +204,12 @@ def plan(run_dir, phases):
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(out, indent=1)
     path.write_text(text)
-    # Copie nommée : `plan.json` est le plan courant, chaque plan publié reste.
+    # Named copy: `plan.json` is the current plan, each published plan is kept.
     (path.parent / f"plan-{'+'.join(phases)}.json").write_text(text)
     real = [e for e in entries if not e["config_spec"].get("unsupported")]
     n = sum(len(e["requests"]) for e in real)
-    print(f"{len(real)} chargements, {n} requêtes mesurées "
-          f"(hors {len(entries) - len(real)} entrées non supportées), "
+    print(f"{len(real)} loads, {n} measured requests "
+          f"(excluding {len(entries) - len(real)} unsupported entries), "
           f"sha256 {hashlib.sha256(text.encode()).hexdigest()}")
 
 
@@ -242,7 +242,7 @@ def require_power(camp, **meta):
 
 
 def cooldown(matrix, sampler=None):
-    """Repos historique, ou température réelle après un plancher, avec plafond."""
+    """Historical rest, or actual temperature after a floor, with a ceiling."""
     start = time.monotonic()
     time.sleep(matrix["cooldown_min_s"])
     rest = time.monotonic()
@@ -254,7 +254,7 @@ def cooldown(matrix, sampler=None):
             remaining = matrix["cooldown_max_s"] - (time.monotonic() - start)
             waiting = temperature > matrix.get("cooldown_target_gpu_c", 45)
         else:
-            # Repli exact sur l'attente historique : plafond après le plancher.
+            # Exact fallback to the historical wait: ceiling after the floor.
             sensor_mode = False
             remaining = matrix["cooldown_max_s"] - (time.monotonic() - rest)
             waiting = state["throttled"]
@@ -267,7 +267,7 @@ def cooldown(matrix, sampler=None):
 
 
 def port_free(port):
-    """Vrai si le port peut être lié sans SO_REUSEADDR (TIME_WAIT compris)."""
+    """True if the port can be bound without SO_REUSEADDR (TIME_WAIT included)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         try:
             probe.bind(("127.0.0.1", port))
@@ -286,28 +286,28 @@ def wait_port_free(port, timeout_s=180):
 
 
 def engine_env(extra):
-    """Environnement maîtrisé du moteur : rien n'est hérité hors de cette liste."""
+    """Controlled engine environment: nothing is inherited outside this list."""
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "USER")
            if key in os.environ}
-    # Aucun téléchargement possible pendant une mesure.
+    # No download is possible during a measurement.
     env.update({"LANG": "en_US.UTF-8", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
     if "BENCH_ENV" in os.environ:
         env["BENCH_ENV"] = os.environ["BENCH_ENV"]
-    # Chemins déjà résolus par paths.sh : le lanceur n'a pas besoin de local.env.
+    # Paths already resolved by paths.sh: the launcher does not need local.env.
     env.update(config_paths())
     env.update(extra)
     return env
 
 
 class Engine:
-    """Processus moteur lancé par ce script, dans son propre groupe de processus."""
+    """Engine process launched by this script, in its own process group."""
 
     def __init__(self, matrix, entry, log_path):
         config = entry["config_spec"]
         self.matrix = matrix
         self.engine = config["engine"]
         self.port = matrix["port"]
-        # Arguments par classe de contexte du moteur (fractions mémoire de llmd).
+        # Arguments per engine context class (llmd memory fractions).
         class_args = matrix["engines"][self.engine].get("class_args", {}).get(entry["class"], [])
         self.argv = [str(HERE / config["launch"][0]), *config["launch"][1:],
                      str(self.port), str(entry["ctx"]), *config["args"], *class_args]
@@ -345,7 +345,7 @@ class Engine:
         return pathlib.Path(self.log_path).read_text(errors="replace")
 
     def jetsam_report(self):
-        """Rapport JetsamEvent postérieur au lancement qui cite ce PID, s'il existe."""
+        """JetsamEvent report posted after launch that cites this PID, if any."""
         for report in JETSAM_DIR.glob("JetsamEvent-*.ips"):
             try:
                 if report.stat().st_mtime < self.started_wall:
@@ -357,7 +357,7 @@ class Engine:
         return None
 
     def failure_status(self):
-        """OOM seulement sur preuve : marqueur du journal ou rapport jetsam du PID."""
+        """OOM only on proof: log marker or jetsam report of the PID."""
         text = self.log_text().lower()
         if any(marker in text for marker in OOM_MARKERS) or self.jetsam_report():
             return OOM
@@ -368,7 +368,7 @@ class Engine:
         return any(marker in text for marker in BIND_MARKERS)
 
     def stop(self):
-        """SIGTERM au groupe, SIGKILL après 30 s ; vrai si le groupe a disparu."""
+        """SIGTERM to the group, SIGKILL after 30 s; true if the group is gone."""
         try:
             if self.alive():
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -380,7 +380,7 @@ class Engine:
                         self.proc.wait(timeout=30)
                     except subprocess.TimeoutExpired:
                         return False
-            # Fils éventuels du même groupe : SIGKILL, puis vérification.
+            # Possible children in the same group: SIGKILL, then verification.
             try:
                 os.killpg(self.proc.pid, signal.SIGKILL)
                 time.sleep(1)
@@ -395,21 +395,21 @@ class Engine:
 
 
 def ingest_proof(matrix, engine, port, body, eng):
-    """Preuve d'entrée, hors chronométrage ; sa nature est écrite dans `kind`.
+    """Input proof, outside timing; its nature is written in `kind`.
 
-    - `log` (saragossa) : ids ingérés lus dans le journal de la requête ;
-    - `server_reconstruction` (llama.cpp) : `/apply-template` puis `/tokenize`
-      sur le serveur chargé, reconstruction de la chaîne du chemin chat, pas
-      lecture des ids de la requête ;
-    - `offline` (mlx-lm, llmd) : ids calculés hors moteur, recoupés par
-      `usage.prompt_tokens`.
+    - `log` (saragossa): ingested ids read from the request log;
+    - `server_reconstruction` (llama.cpp): `/apply-template` then `/tokenize`
+      on the loaded server, reconstruction of the chat path chain, not
+      a reading of the request ids;
+    - `offline` (mlx-lm, llmd): ids computed outside the engine, cross-checked
+      against `usage.prompt_tokens`.
     """
     kind = matrix["engines"][engine]["ingest"]
     if kind == "log":
         lines = [line for line in eng.log_text().splitlines()
                  if "saragossa serve completion" in line]
         if not lines:
-            return {"kind": "log", "error": "ligne de complétion absente"}
+            return {"kind": "log", "error": "completion line missing"}
         fields = dict(item.split("=", 1) for item in lines[-1].split() if "=" in item)
         return {"kind": "log", **fields}
     if kind == "server_reconstruction":
@@ -428,7 +428,7 @@ def ingest_proof(matrix, engine, port, body, eng):
 
 
 class Campaign:
-    """Contexte d'écriture d'un `run` : identifiants et flux de résultats."""
+    """Write context of a `run`: identifiers and result streams."""
 
     def __init__(self, run_dir, matrix, prompts, out, campaign, run_seq):
         self.run_dir = run_dir
@@ -471,7 +471,7 @@ def run_request(camp, eng, entry, request, kind, meta):
         error_text = (error_body if isinstance(error_body, str)
                       else json.dumps(error_body, ensure_ascii=False)).lower()
         if any(m in error_text for m in ADMISSION_MARKERS):
-            # Refus d'admission (octets en vol, file pleine) : pas un manque de mémoire.
+            # Admission refusal (bytes in flight, full queue): not an out-of-memory condition.
             record["status"] = REFUSED_BUSY
         elif any(m in error_text for m in OOM_MARKERS):
             record["status"] = OOM
@@ -481,7 +481,7 @@ def run_request(camp, eng, entry, request, kind, meta):
         "body_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(),
         "body_params": {k: v for k, v in body.items() if k != "messages"},
         "memory": {"before": before, "after": after,
-                   # Échantillons conservés, en ns depuis t0 de la requête.
+                   # Samples kept, in ns since the request's t0.
                    "samples": [(t - t0, v) for t, v in sampler.samples]},
         **record, "sensors": sensor_summary,
     }
@@ -498,12 +498,12 @@ def run_request(camp, eng, entry, request, kind, meta):
 
 
 def nonce_probe(camp, eng, entry, meta, measure_meta):
-    """Sonde de cache par chargement (llmd, sans compteur de réutilisation).
+    """Per-load cache probe (llmd, without a reuse counter).
 
-    Même document, deux nonces : A est froid (document jamais envoyé à ce
-    chargement), B ne diffère que par le nonce. Si le cache réutilisait le
-    document au-delà du nonce, le TTFT de B s'effondrerait ; la sonde passe si
-    TTFT(B) ≥ 0,8 × TTFT(A). Le document n'est pas celui de la chauffe.
+    Same document, two nonces: A is cold (document never sent to this
+    load), B differs only by the nonce. If the cache reused the
+    document beyond the nonce, B's TTFT would collapse; the probe passes if
+    TTFT(B) ≥ 0.8 × TTFT(A). The document is not the warmup one.
     """
     warmup_doc = entry["warmup"]["prompt"]
     doc = "tune-prose4k-1" if warmup_doc != "tune-prose4k-1" else "tune-code4k-1"
@@ -530,8 +530,8 @@ def nonce_probe(camp, eng, entry, meta, measure_meta):
 
 
 def argmax_check(camp, eng, entry):
-    """Greedy effectif (llama.cpp, qui expose les logprobs) : chaque token choisi
-    est le top-1 de sa distribution. Requête non streamée de 64 tokens, hors mesure."""
+    """Effective greedy (llama.cpp, which exposes logprobs): each chosen token
+    is the top-1 of its distribution. Non-streamed 64-token request, outside measurement."""
     request = entry["requests"][0]
     content = content_for(camp.prompts, request["prompt"], request["nonce"])
     body = request_body(camp.matrix, eng.engine, entry["sampling"], content, request["seed"])
@@ -567,18 +567,18 @@ def entry_key(entry):
 
 
 class SurvivingEngine(SystemExit):
-    """Un moteur dont la disparition n'est pas confirmée arrête la campagne."""
+    """An engine whose disappearance is not confirmed stops the campaign."""
 
 
 def run_entry(camp, entry):
-    """Vrai si l'entrée est définitive, faux si l'infrastructure impose une reprise."""
+    """True if the entry is final, false if the infrastructure forces a resume."""
     config = entry["config_spec"]
     if config.get("unsupported"):
         for request in entry["requests"]:
             camp.write({"kind": "measure", **entry_meta(entry), **request,
                         "status": UNSUPPORTED, "reason": config["unsupported"]})
         return True
-    # Même un ancien plan entrelacé protège toutes les générations longues.
+    # Even an old interleaved plan protects all long generations.
     pending = sorted(entry["requests"], key=lambda r: bool(r.get("ttft_only")))
     for attempt in range(MAX_ATTEMPTS):
         meta = entry_meta(entry, attempt)
@@ -611,7 +611,7 @@ def run_entry(camp, entry):
             else:
                 camp.write(load)
                 print(f"[{entry['phase']} b{entry['block']} p{entry['position']}] "
-                      f"{entry['config']} prêt en {load['load_s']} s", flush=True)
+                      f"{entry['config']} ready in {load['load_s']} s", flush=True)
                 measure_meta = {**meta, "thermal_before_load": state["throttled"]}
                 require_power(camp, **meta)
                 status = run_request(camp, eng, entry, entry["warmup"], "warmup", measure_meta)
@@ -625,14 +625,14 @@ def run_entry(camp, entry):
                 if entry["phase"] == "validate" and status == client.OK and eng.engine == "llama":
                     require_power(camp, **meta)
                     camp.write({"kind": "argmax_check", **meta, **argmax_check(camp, eng, entry)})
-                    # Matière à prouver la nature de la reconstruction /tokenize.
+                    # Material to prove the nature of the /tokenize reconstruction.
                     camp.write({"kind": "slots_probe", **meta,
                                 "slots": client.http_json("127.0.0.1", eng.port, "GET",
                                                           "/slots")})
                 final = {"kind": "unload", "time": time.time(), **meta,
                          "rusage": memwatch.rusage(eng.proc.pid), "power": power_state(),
                          "thermal_after": thermal(camp.sensors)}
-                # vmmap est lent : après les mesures, moteur encore chargé.
+                # vmmap is slow: after the measurements, engine still loaded.
                 if eng.alive():
                     final["file_backed"] = memwatch.file_backed(eng.proc.pid)
                 camp.write(final)
@@ -642,14 +642,14 @@ def run_entry(camp, entry):
                 gone = eng.stop()
                 camp.write({"kind": "stopped", "time": time.time(), **meta, "group_gone": gone})
                 if not gone:
-                    raise SurvivingEngine(f"moteur {entry['config']} encore vivant : campagne arrêtée")
+                    raise SurvivingEngine(f"engine {entry['config']} still alive: campaign stopped")
         if probe_failed:
             skip_rest(camp, meta, pending, status)
             return True
         if not pending:
             return True
-        # Un timeout censure sa requête, un échec de bind se retente ; le
-        # moteur est rechargé pour la suite. Tout autre échec clôt l'entrée.
+        # A timeout censors its request, a bind failure is retried; the
+        # engine is reloaded for the rest. Any other failure closes the entry.
         if status not in (client.TIMEOUT,) and not retry:
             skip_rest(camp, meta, pending, status)
             return True
@@ -658,9 +658,9 @@ def run_entry(camp, entry):
 
 
 def run(run_dir):
-    """Le collecteur est arrêté sur toute sortie, y compris SystemExit."""
+    """The collector is stopped on every exit, including SystemExit."""
     def interrupted(signum, frame):
-        raise SystemExit("campagne interrompue par SIGTERM ; reprise possible")
+        raise SystemExit("campaign interrupted by SIGTERM; resume possible")
 
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
@@ -671,14 +671,14 @@ def run(run_dir):
 
 
 def _run(run_dir, sampler):
-    """Exécute le plan courant ; reprise idempotente (voir l'en-tête du module)."""
+    """Run the current plan; idempotent resume (see the module header)."""
     run_dir = pathlib.Path(run_dir)
     plan_path = run_dir / "plan.json"
     plan_data = json.loads(plan_path.read_text())
     if not plan_data["entries"]:
-        raise SystemExit("plan vide : aucune entrée à mesurer")
-    # La matrice est celle du tirage du plan : un plan de réglage repris après le
-    # gel reste lié à matrix.json, pas à matrix.frozen.json.
+        raise SystemExit("empty plan: no entry to measure")
+    # The matrix is the one used to draw the plan: a tuning plan resumed after the
+    # freeze stays tied to matrix.json, not to matrix.frozen.json.
     matrix_path = (run_dir / plan_data["matrix"] if plan_data["matrix"] == "matrix.frozen.json"
                    else HERE / "matrix.json")
     matrix = json.loads(matrix_path.read_text())
@@ -688,7 +688,7 @@ def _run(run_dir, sampler):
     hashes = {"plan_sha256": sha256_file(plan_path), "prompts_sha256": sha256_file(prompts_path),
               "matrix_sha256": sha256_file(matrix_path)}
     if hashes["matrix_sha256"] != plan_data["matrix_sha256"]:
-        raise SystemExit("matrice modifiée depuis le tirage du plan")
+        raise SystemExit("matrix modified since the plan was drawn")
     (run_dir / "logs").mkdir(exist_ok=True)
     results = run_dir / "results.jsonl"
     done, seen, run_seq = set(), {}, 1
@@ -699,9 +699,9 @@ def _run(run_dir, sampler):
                 run_seq = max(run_seq, line["run_seq"] + 1)
                 overlap = phases & set(line.get("phases", []))
                 if overlap and line["plan_sha256"] != hashes["plan_sha256"]:
-                    raise SystemExit(f"plan différent pour {sorted(overlap)} : reprise refusée")
+                    raise SystemExit(f"plan differs for {sorted(overlap)}: resume refused")
                 if line["prompts_sha256"] != hashes["prompts_sha256"]:
-                    raise SystemExit("prompts.json modifié depuis un run précédent")
+                    raise SystemExit("prompts.json modified since a previous run")
             elif line.get("kind") == "entry_done":
                 done.add(line["entry_key"])
             elif "entry_key" in line:
@@ -727,11 +727,11 @@ def _run(run_dir, sampler):
                 require_power(camp, **entry_meta(entry))
                 camp.write({"kind": "entry_done", "time": time.time(), "entry_key": key})
             else:
-                raise SystemExit(f"infrastructure indisponible pour {key} : "
-                                 "campagne arrêtée, reprise possible")
+                raise SystemExit(f"infrastructure unavailable for {key}: "
+                                 "campaign stopped, resume possible")
 
-    # Une reprise déjà terminée réussit, mais une nuit sans aucune génération
-    # longue réussie ne peut être présentée comme une campagne exécutée.
+    # A resume that is already complete succeeds, but a night without any successful
+    # long generation cannot be presented as an executed campaign.
     rows = read_results(results)
     replaced = {(r["entry_key"], r["superseded_run_seq"]) for r in rows
                 if r.get("kind") == "superseded"}
@@ -739,19 +739,19 @@ def _run(run_dir, sampler):
     if not any(r.get("kind") == "measure" and r.get("status") == client.OK
                and not r.get("ttft_only") and r.get("entry_key") in keys
                and (r.get("entry_key"), r.get("run_seq")) not in replaced for r in rows):
-        raise SystemExit("nuit vide : aucune mesure longue réussie")
+        raise SystemExit("empty night: no successful long measurement")
 
 
 def freeze(run_dir):
-    """Applique la règle de sélection aux mesures **admissibles** de la phase `tune`.
+    """Apply the selection rule to the **admissible** measurements of the `tune` phase.
 
-    Par famille : un candidat est retenu s'il a, pour chaque prompt de sa
-    famille, toutes les répétitions du plan admissibles (preuves et, pour un
-    spéculatif, identité greedy avec la référence AR `tune-ref:*`) et au moins
-    une valeur de la métrique (exacte pour le débit). Score = moyenne géométrique, sur ces prompts, de la
-    médiane de la métrique ; le meilleur remplace le défaut (premier candidat)
-    seulement s'il le bat de plus de `tie_margin`. Une famille sans candidat
-    admissible arrête le gel : aucune évaluation ne part d'un réglage non mesuré.
+    Per family: a candidate is kept if, for each prompt of its family, it has
+    all the plan repetitions, each admissible (proofs and, for a
+    speculative one, greedy identity with the AR reference `tune-ref:*`) and at least
+    one value of the metric (exact for throughput). Score = geometric mean, over these prompts, of the
+    median of the metric; the best replaces the default (first candidate)
+    only if it beats it by more than `tie_margin`. A family with no admissible
+    candidate stops the freeze: no evaluation starts from an unmeasured setting.
     """
     import analyze  # tokenizer HF : venv MLX requis
 
@@ -772,8 +772,8 @@ def freeze(run_dir):
     rows = [r for r in tune_rows if r["config"].startswith("tune:")]
     values, admissible, only_identity = {}, {}, {}
     for row in rows:
-        # Requête exclue par sa seule identité greedy (statut ok, toutes les
-        # autres preuves vraies) : vraie divergence avec l'AR, pas un défaut.
+        # Request excluded only by its greedy identity (status ok, all the
+        # other proofs true): real divergence from the AR, not a defect.
         family = row["config"].split(":")[1]
         spec = matrix["tuning"][family]
         checks = row.get("proofs") or {}
@@ -803,17 +803,17 @@ def freeze(run_dir):
         for index in range(len(spec["candidates"])):
             config = f"tune:{family}:{index}"
             per_prompt = values.get(config, {})
-            # Toutes les répétitions prévues admissibles (preuves et identité),
-            # et au moins une valeur de la métrique par prompt.
+            # All planned repetitions admissible (proofs and identity),
+            # and at least one metric value per prompt.
             complete = all(admissible.get((config, p), 0) == expected_reps.get((config, p), -1)
                            and per_prompt.get(p) for p in spec["prompts"])
             if complete:
                 scores[index] = analyze.geomean_of_medians(per_prompt)
         if not scores:
-            # Tous les candidats mesurés en entier mais divergents de l'AR : le
-            # réglage est impossible, pas la mesure. Le défaut documenté du
-            # moteur est gardé sans réglage ; en évaluation, chaque requête
-            # reste soumise à l'identité greedy. Tout autre cas arrête le gel.
+            # All candidates fully measured but diverging from the AR: the
+            # tuning is impossible, not the measurement. The engine's documented
+            # default is kept without tuning; in evaluation, each request
+            # stays subject to greedy identity. Any other case stops the freeze.
             planned = {i: sum(n for (c, _), n in expected_reps.items()
                               if c == f"tune:{family}:{i}")
                        for i in range(len(spec["candidates"]))}
@@ -825,8 +825,8 @@ def freeze(run_dir):
                 continue
             report[family] = {"metric": spec["metric"], "scores": {}, "winner": 0,
                               "value": spec["candidates"][0], "default_admissible": False,
-                              "reason": "aucun candidat identique à l'AR : défaut du moteur "
-                                        "conservé sans réglage"}
+                              "reason": "no candidate identical to the AR: engine default "
+                                        "kept without tuning"}
             for config in matrix["configs"].values():
                 if family in config.get("slots", {}):
                     config["slots"][family] = spec["candidates"][0]
@@ -845,12 +845,12 @@ def freeze(run_dir):
     (run_dir / "freeze.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
     if failures:
-        raise SystemExit(f"gel impossible, aucun candidat admissible : {failures}")
+        raise SystemExit(f"freeze impossible, no admissible candidate : {failures}")
     (run_dir / "matrix.frozen.json").write_text(json.dumps(matrix, indent=1))
 
 
 def reuse_freeze(run_dir, old_path):
-    """Reprend les seuls slots écrits par freeze, sur le protocole courant."""
+    """Takes over only the slots written by freeze, on the current protocol."""
     old_path = pathlib.Path(old_path)
     raw = old_path.read_bytes()
     old = json.loads(raw)
@@ -859,17 +859,17 @@ def reuse_freeze(run_dir, old_path):
         slots = {family: value for family, value in config.get("slots", {}).items()
                  if family in old["tuning"]}
         if name not in matrix["configs"]:
-            raise SystemExit(f"configuration gelée disparue : {name}")
+            raise SystemExit(f"frozen configuration gone : {name}")
         for family, value in slots.items():
             if family not in matrix["configs"][name].get("slots", {}) or family not in matrix["tuning"]:
-                raise SystemExit(f"réglage gelé disparu : {name}/{family}")
+                raise SystemExit(f"frozen setting gone : {name}/{family}")
             if not value:
-                raise SystemExit(f"réglage non gelé : {name}/{family}")
+                raise SystemExit(f"unfrozen setting : {name}/{family}")
             matrix["configs"][name]["slots"][family] = value
     matrix["reuse_freeze_sha256"] = hashlib.sha256(raw).hexdigest()
     run_dir = pathlib.Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    # Un gel existant peut déjà être lié à un plan : ne jamais le remplacer.
+    # An existing freeze may already be tied to a plan: never replace it.
     with (run_dir / "matrix.frozen.json").open("x") as out:
         out.write(json.dumps(matrix, indent=1))
 
@@ -883,7 +883,7 @@ def _reuse_freeze_check():
     old["phases"] = {}
     old["cooldown_min_s"] = -1
     for config in old["configs"].values():
-        config["args"] = ["ancien argument à ignorer"]
+        config["args"] = ["old argument to ignore"]
         for family in config.get("slots", {}):
             config["slots"][family] = old["tuning"][family]["candidates"][-1]
     with tempfile.TemporaryDirectory() as tmp:
@@ -902,7 +902,7 @@ def _reuse_freeze_check():
         original = (root / "new/matrix.frozen.json").read_bytes()
         try:
             reuse_freeze(root / "new", source)
-            raise AssertionError("gel existant remplacé")
+            raise AssertionError("existing freeze replaced")
         except FileExistsError:
             pass
         assert (root / "new/matrix.frozen.json").read_bytes() == original
@@ -910,23 +910,23 @@ def _reuse_freeze_check():
         source.write_text(json.dumps(old))
         try:
             reuse_freeze(root / "refused", source)
-            raise AssertionError("configuration disparue acceptée")
+            raise AssertionError("vanished configuration accepted")
         except SystemExit as error:
-            assert "configuration gelée disparue" in str(error)
+            assert "frozen configuration gone" in str(error)
         assert not (root / "refused").exists()
 
 
 def capture(argv):
     try:
         out = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
-        # llama-server --version écrit sur stderr.
+        # llama-server --version writes to stderr.
         return (out.stdout.strip() or out.stderr.strip())
     except (OSError, subprocess.TimeoutExpired) as error:
         return repr(error)
 
 
 def binary(name_or_path):
-    """Chemin résolu et sha256 du binaire réellement exécuté."""
+    """Resolved path and sha256 of the binary actually executed."""
     found = shutil.which(str(name_or_path))
     if not found:
         return {"path": str(name_or_path), "missing": True}
@@ -963,7 +963,7 @@ def environment(run_dir, name):
     path = pathlib.Path(run_dir) / f"env-{name}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        raise SystemExit(f"{path} existe déjà : un environnement n'est jamais écrasé")
+        raise SystemExit(f"{path} already exists: an environment is never overwritten")
     path.write_text(json.dumps(sanitize(info), indent=1))
     print(json.dumps(sanitize(info), indent=1))
 
@@ -1018,7 +1018,7 @@ def _self_check():
 
 
 def _thermal_check():
-    """Capteurs facultatifs, attente réelle et version enregistrée, sans processus réel."""
+    """Optional sensors, real wait and recorded version, without a real process."""
     import contextlib
     import io
     import tempfile
@@ -1052,7 +1052,7 @@ def _thermal_check():
 
 
 def _operations_check():
-    """Horloge, alimentation, collecteur et arrêt testés sans matériel ni moteur."""
+    """Clock, power, collector and shutdown tested without hardware or engine."""
     import contextlib
     import tempfile
     from types import SimpleNamespace
@@ -1066,7 +1066,7 @@ def _operations_check():
                 try:
                     state = require_power(SimpleNamespace(write=lines.append))
                 except SystemExit as error:
-                    assert blocked and "reprise possible" in str(error)
+                    assert blocked and "can be resumed" in str(error)
                 else:
                     assert not blocked and state["on_ac"]
             assert len(lines) == 1 and lines[0]["kind"] == "power"
@@ -1107,7 +1107,7 @@ def _operations_check():
             assert cooldown(matrix)["waited_s"] == 5
         with patch(__name__ + ".thermal", return_value={"throttled": False, "gpu_temp_c": None}):
             assert cooldown(matrix)["waited_s"] == 2
-    for error in (SystemExit("arrêt"), SurvivingEngine("survivant"), RuntimeError("panne")):
+    for error in (SystemExit("stop"), SurvivingEngine("survivor"), RuntimeError("failure")):
         manager = Mock(__enter__=Mock(return_value=None), __exit__=Mock(return_value=False))
         with patch.object(sensors, "Sampler", return_value=manager), patch(__name__ + "._run", side_effect=error):
             try:
@@ -1115,7 +1115,7 @@ def _operations_check():
             except type(error):
                 pass
             else:
-                raise AssertionError("exception avalée")
+                raise AssertionError("exception swallowed")
         manager.__exit__.assert_called_once()
     manager = Mock(__enter__=Mock(return_value=None), __exit__=Mock(return_value=False))
     with (patch.object(sensors, "Sampler", return_value=manager),
@@ -1123,7 +1123,7 @@ def _operations_check():
           patch(__name__ + "._run", side_effect=lambda *_: handler.call_args.args[1](signal.SIGTERM, None))):
         try:
             run("test")
-            raise AssertionError("SIGTERM ignoré")
+            raise AssertionError("SIGTERM ignored")
         except SystemExit as error:
             assert "SIGTERM" in str(error)
     manager.__exit__.assert_called_once()
@@ -1133,9 +1133,9 @@ def _operations_check():
         with patch.object(sensors, "Sampler", return_value=contextlib.nullcontext(None)):
             try:
                 run(tmp)
-                raise AssertionError("nuit vide acceptée")
+                raise AssertionError("empty night accepted")
             except SystemExit as error:
-                assert "plan vide" in str(error)
+                assert "empty plan" in str(error)
 
 
 def _power_run_check():
@@ -1182,9 +1182,9 @@ def _power_run_check():
                   contextlib.redirect_stdout(io.StringIO())):
                 try:
                     run(root)
-                    raise AssertionError("alimentation ignorée")
+                    raise AssertionError("power ignored")
                 except SystemExit as error:
-                    assert "alimentation" in str(error)
+                    assert "power" in str(error)
                 first = read_results(root / "results.jsonl")
                 assert not any(r["kind"] == "entry_done" for r in first)
                 assert sum(r["kind"] == "load" for r in first) == int(fail_at >= 3)
@@ -1208,7 +1208,7 @@ def _power_run_check():
 
 
 def _orphan_check():
-    """Interruption dès le retour du constructeur, et échec de construction."""
+    """Interruption as soon as the constructor returns, and construction failure."""
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
 
@@ -1222,7 +1222,7 @@ def _orphan_check():
 
     def interrupt(frame, event, arg):
         if frame.f_code is run_entry.__code__ and event == "line" and frame.f_locals.get("eng") is eng:
-            raise SystemExit("interruption après construction")
+            raise SystemExit("interruption after construction")
         return interrupt
 
     with (patch(__name__ + ".cooldown"), patch(__name__ + ".wait_idle"),
@@ -1231,23 +1231,23 @@ def _orphan_check():
         try:
             sys.settrace(interrupt)
             run_entry(camp, entry)
-            raise AssertionError("interruption non exercée")
+            raise AssertionError("interruption not exercised")
         except SystemExit as error:
-            assert "interruption après construction" in str(error)
+            assert "interruption after construction" in str(error)
         finally:
             sys.settrace(previous)
         eng.stop.assert_called_once()
         factory.side_effect = OSError("construction impossible")
         try:
             run_entry(camp, entry)
-            raise AssertionError("construction en échec acceptée")
+            raise AssertionError("failed construction accepted")
         except OSError as error:
             assert str(error) == "construction impossible"
         eng.stop.assert_called_once()
 
 
 def _entry_check():
-    """Panne de port rejouée, clôtures définitives et horodatages, moteurs simulés."""
+    """Port failure replayed, final closures and timestamps, simulated engines."""
     import contextlib
     import io
     import tempfile
@@ -1278,7 +1278,7 @@ def _entry_check():
             eng.bind_failed.return_value = case == "bind_failed"
             eng.stop.return_value = True
             eng.alive.return_value = True
-            # Les mesures réelles sont remplacées, jamais Engine ni un sous-processus lancés.
+            # The real measurements are replaced; neither Engine nor a subprocess is ever launched.
             matrix["engines"] = {"test": {}}
             measured = []
 
@@ -1305,7 +1305,7 @@ def _entry_check():
                   patch.object(memwatch, "file_backed", return_value={}),
                   patch.object(time, "time", return_value=123.5),
                   contextlib.redirect_stdout(io.StringIO())):
-                # Matrice minimale valide pour ce plan, indépendante des assertions du dépôt.
+                # Minimal matrix valid for this plan, independent of the repository's assertions.
                 (root / "matrix.frozen.json").write_text(json.dumps(matrix))
                 data = json.loads((root / "plan.json").read_text())
                 data["matrix_sha256"] = sha256_file(root / "matrix.frozen.json")
@@ -1315,9 +1315,9 @@ def _entry_check():
                         run(root)
                     except SystemExit as error:
                         if case in ("port_busy", "bind_failed"):
-                            assert "reprise possible" in str(error)
+                            assert "resume possible" in str(error)
                         else:
-                            assert case in ("load_failed", "timeout", "unsupported") and "nuit vide" in str(error)
+                            assert case in ("load_failed", "timeout", "unsupported") and "empty night" in str(error)
                     else:
                         assert case in ("ok", "probe_error", "probe_timeout")
                 execute()
@@ -1353,7 +1353,7 @@ def _entry_check():
 
 
 def _cli_check():
-    """Les commandes, dont la reprise, n'exécutent aucun auto-test de la matrice courante."""
+    """The commands, resume included, run no self-test of the current matrix."""
     import contextlib
     import io
     from unittest.mock import patch
@@ -1378,7 +1378,7 @@ def _cli_check():
 
 
 def _ingest_failure_check():
-    """Une panne HTTP de preuve conserve la mesure et laisse passer la suivante."""
+    """An HTTP proof failure keeps the measurement and lets the next one through."""
     import contextlib
     import io
     from types import SimpleNamespace
@@ -1390,7 +1390,7 @@ def _ingest_failure_check():
     camp = SimpleNamespace(matrix=matrix, prompts={}, write=lines.append)
     eng = SimpleNamespace(engine="llama", proc=SimpleNamespace(pid=0), port=0)
     request = {"prompt": "p", "nonce": "n", "seed": None}
-    record = {"status": client.OK, "t0_ns": 0, "t_end_ns": 1, "content": "terminé"}
+    record = {"status": client.OK, "t0_ns": 0, "t_end_ns": 1, "content": "done"}
     for error in (OSError("connexion perdue"), http.client.IncompleteRead(b"")):
         for endpoint in (0, 1):
             replies = [(200, {"prompt": "x"})] * endpoint + [error]
@@ -1405,14 +1405,14 @@ def _ingest_failure_check():
                 for _ in range(2):
                     assert run_request(camp, eng, {"sampling": "greedy"}, request,
                                        "measure", {}) == client.OK
-            assert lines[-2]["content"] == "terminé" and lines[-2]["status"] == client.OK
+            assert lines[-2]["content"] == "done" and lines[-2]["status"] == client.OK
             assert lines[-2]["ingest"] == {"kind": "server_reconstruction",
                                            "error": f"{type(error).__name__}: {error}"}
             assert lines[-1]["ingest"]["prompt_tokens"] == 2
 
 
 def _plan_check():
-    """Plan disjoint, appariement des nonces et plans historiques inchangés."""
+    """Disjoint plan, nonce pairing and historical plans unchanged."""
     import contextlib
     import io
     import tempfile
@@ -1430,8 +1430,8 @@ def _plan_check():
         assert sum(p.startswith("chat-") for p in group) == 6
         assert sum(p.startswith("code4k-") for p in group) == 3
         assert sum(p.startswith("prose4k-") for p in group) == 3
-    # Empreintes des entrées avant l'ajout des ensembles et des sondes TTFT.
-    # L'empreinte de la matrice publiée change, pas le contenu de ces entrées.
+    # Fingerprints of the entries before the sets and TTFT probes were added.
+    # The published matrix fingerprint changes, not the content of these entries.
     historical = {
         "validate": "e8e8191d673dfd4f1ad7ac57b8b7829fe622947d96048067a3ed3ea36acad245",
         "tune": "f27e730f3ac4989a2ef56580735f2b6e36d8f659788fb434470e0fd4f5b4d673",
@@ -1476,7 +1476,7 @@ def _plan_check():
                 else:
                     assert "max_tokens" not in r and r["repeat"] == 0
         assert len(set(nonces.values())) == len(nonces)
-        # L'absence des deux champs restitue aussi l'ancien eval-S à cinq blocs.
+        # The absence of both fields also restores the old five-block eval-S.
         legacy = json.loads(json.dumps(matrix))
         legacy["phases"]["eval-S"].pop("prompt_sets")
         legacy["phases"]["eval-S"].pop("ttft_repeats")
@@ -1495,20 +1495,20 @@ def _plan_check():
         assert {e["config"] for e in new_entries if e["phase"] == "eval-L-mlx"} == {
             "sar-ar", "sar-mtp", "sar-dflash", "mlx-ar"}
         assert json.loads((root / "matrix.frozen.json").read_text()) == legacy
-        # Une longueur incohérente est refusée avant toute écriture du plan.
+        # An inconsistent length is refused before any write of the plan.
         spec["prompt_sets"] = sets[:-1]
         (root / "matrix.frozen.json").write_text(json.dumps(matrix))
         last = (root / "plan.json").read_bytes()
         try:
             plan(root, ["eval-S"])
-            raise AssertionError("prompt_sets incohérent accepté")
+            raise AssertionError("inconsistent prompt_sets accepted")
         except ValueError as error:
             assert "prompt_sets" in str(error)
         assert last == (root / "plan.json").read_bytes()
 
 
 def _request_failure_check():
-    """Un refus HTTP conserve le corps de requête et reste enregistrable."""
+    """An HTTP refusal keeps the request body and stays recordable."""
     import contextlib
     import io
     from types import SimpleNamespace
@@ -1539,8 +1539,8 @@ def _request_failure_check():
         assert lines[-1]["body_sha256"] == hashlib.sha256(
             json.dumps(body, sort_keys=True).encode()).hexdigest()
         assert lines[-1]["error_body"] == error_body
-    # Même chemin de mesure et de preuve pour une sonde courte : le marqueur
-    # et le budget réellement envoyé sont conservés dans results.jsonl.
+    # Same measurement and proof path for a short probe: the marker
+    # and the budget actually sent are kept in results.jsonl.
     matrix, _ = load_matrix()
     camp.matrix = matrix
     request.update(ttft_only=True, max_tokens=8)
@@ -1571,9 +1571,9 @@ def _request_failure_check():
 
 
 def _freeze_check():
-    """Gel sur données synthétiques : le candidat 2 bat le défaut et gagne ; le
-    candidat 1, dont une répétition manque, est écarté ; une famille sans
-    candidat admissible arrête le gel sans écrire de matrice gelée."""
+    """Freeze on synthetic data: candidate 2 beats the default and wins;
+    candidate 1, which misses a repetition, is discarded; a family with no
+    admissible candidate stops the freeze without writing a frozen matrix."""
     import contextlib
     import io
     import tempfile
@@ -1609,7 +1609,7 @@ def _freeze_check():
             {"prompt": p, "repeat": r} for p in prompts for r in range(2)]})
         rows += [row(config, p, gap, r) for p in prompts for r in range(2)
                  if not (index == 1 and r == 1 and p == prompts[0])]
-    # Référence AR du réglage : sans elle, aucun candidat spéculatif n'est admissible.
+    # AR reference of the tuning: without it, no speculative candidate is admissible.
     rows += [row("tune-ref:sar-ar", p, 100, r) for p in prompts for r in range(2)]
     expected = {f"{p}|{r:016d}": {"prompt_tokens": 5, "fnv1a64": "f"}
                 for p in prompts for r in range(2)}
@@ -1630,13 +1630,13 @@ def _freeze_check():
             with contextlib.redirect_stdout(io.StringIO()):
                 try:
                     freeze(tmp)
-                    raise AssertionError("gel sans candidat admissible accepté")
+                    raise AssertionError("freeze without an admissible candidate accepted")
                 except SystemExit as error:
-                    assert "aucun candidat admissible" in str(error)
+                    assert "no admissible candidate" in str(error)
             report = json.loads((root / "freeze.json").read_text())
             assert not (root / "matrix.frozen.json").exists()
-            # Des sondes ne peuvent ni compléter les répétitions du plan ni
-            # déplacer le score, même si des métriques leur étaient attachées.
+            # Probes can neither complete the plan's repetitions nor
+            # move the score, even if metrics were attached to them.
             loaded = analyze.load(root)
             short_rows = []
             for p in prompts:
@@ -1650,9 +1650,9 @@ def _freeze_check():
                   contextlib.redirect_stdout(io.StringIO())):
                 try:
                     freeze(tmp)
-                    raise AssertionError("sondes ayant complété un gel impossible")
+                    raise AssertionError("probes completed an impossible freeze")
                 except SystemExit as error:
-                    assert "aucun candidat admissible" in str(error)
+                    assert "no admissible candidate" in str(error)
             assert json.loads((root / "freeze.json").read_text()) == report
     finally:
         analyze.tokenizer, analyze.load_matrix = original
@@ -1671,9 +1671,9 @@ def _freeze_missing_proof_check():
 
 
 def _freeze_identity_check(case):
-    """Une famille dont tous les candidats, mesurés en entier, divergent de l'AR
-    garde le défaut sans arrêter le gel ; les autres familles restent soumises
-    à la règle (ici, données absentes : arrêt)."""
+    """A family whose candidates, all fully measured, diverge from the AR
+    keeps the default without stopping the freeze; the other families stay subject
+    to the rule (here, missing data: stop)."""
     import contextlib
     import io
     import tempfile

@@ -1,27 +1,27 @@
-"""Comparaison A/B CLI, stdlib ; sans argument : auto-tests factices.
+"""A/B comparison CLI, stdlib only; with no argument: dummy self-tests.
 
-Lancer sous le verrou externe, sans l'imbriquer ici :
+Run under the external lock, without nesting it here:
   python3 -I -B tools/gpulock.py run --owner ab --prio 10 -- \
     python3 -I -B bench/ab.py run OUT --a BIN --b BIN --model-dir DIR \
       --prompt-tokens 4096 --max-tokens 256
   python3 -I -B bench/ab.py report OUT [--json]
 
---cooldown S attend S secondes entre deux blocs (jamais dans un bloc), journalisé
-par le champ cooldown_s de la première passe du bloc ; il fait partie du plan.
-Un bloc contient ABBA (ou BAAB) pour chaque prompt. Reprise à configuration
-identique : les blocs interrompus sont rejoués entièrement ; leurs anciennes
-tentatives restent au journal, exclues explicitement du rapport. Les échecs
-d'un bloc terminé restent invalidants. Ne pas modifier les entrées pendant
-la campagne. Le modèle est référencé par son chemin, sans lire ses poids.
+--cooldown S waits S seconds between two blocks (never inside a block), recorded
+in the cooldown_s field of the block's first pass; it is part of the plan.
+A block contains ABBA (or BAAB) for each prompt. Resume with an identical
+configuration: interrupted blocks are replayed entirely; their old attempts
+stay in the journal, explicitly excluded from the report. Failures of a
+completed block stay invalidating. Do not modify the inputs during the
+campaign. The model is referenced by its path, without reading its weights.
 
-IC de Student à 95 % sur les blocs : chaque bloc fournit la moyenne des
-log-ratios de ses prompts, de poids égaux. Au moins quatre blocs complets.
-La conclusion porte sur ces prompts uniquement. Indistinct ne prouve pas
-l'équivalence. La latence de prefill est prompt_tokens / prefill_tok_s,
-jamais un temps au premier token ; sous une seconde, elle est imprécise.
-AR compte n−1 decode_tokens, MTP en compte n : si ces comptes diffèrent,
-decode_tok_s et le prefill (estimé par soustraction en MTP) sont non comparables.
-Utiliser alors --primary tok_s ; l'identité des ids reste exigée.
+95% Student CI over the blocks: each block contributes the mean of the
+log-ratios of its prompts, with equal weights. At least four complete blocks.
+The conclusion covers these prompts only. Indistinct does not prove
+equivalence. Prefill latency is prompt_tokens / prefill_tok_s, never a
+time to first token; under one second it is imprecise.
+AR counts n-1 decode_tokens, MTP counts n: if these counts differ,
+decode_tok_s and prefill (estimated by subtraction in MTP) are not comparable.
+Then use --primary tok_s; id identity is still required.
 """
 
 import argparse
@@ -42,7 +42,7 @@ import sensors  # noqa: E402
 
 METRICS = ("decode_tok_s", "prefill_ms", "tok_s")
 CODES = {"gain": 0, "perte": 1, "indistinct": 2, "invalide": 3}
-# Quantiles t(0,975 ; ddl), indexés à partir d'un degré de liberté.
+# t(0.975; df) quantiles, indexed from one degree of freedom.
 STUDENT_975 = (
     12.7062047364, 4.3026527297, 3.1824463053, 2.7764451052, 2.5705818356,
     2.4469118511, 2.3646242516, 2.3060041352, 2.2621571629, 2.2281388520,
@@ -56,8 +56,8 @@ STUDENT_975 = (
 def student_critical(df):
     if df <= len(STUDENT_975):
         return STUDENT_975[df - 1]
-    # Hors table, inversion numérique de la CDF : l'intégrale de cos^(ddl−1)
-    # se calcule par récurrence, sans approximation normale ni dépendance.
+    # Outside the table, numerical inversion of the CDF: the integral of
+    # cos^(df-1) is computed by recurrence, with no normal approximation or dependency.
     factor = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2)) / math.sqrt(math.pi)
     low, high = 0.0, STUDENT_975[-1]
     for _ in range(50):
@@ -95,7 +95,7 @@ def validate_metrics(values, max_tokens=None):
 
 
 def parse(raw, identity):
-    """Seulement des lignes stderr complètes, ancrées ; aucun texte stdout."""
+    """Only complete, anchored stderr lines; no stdout text."""
     lines = [line[:-1].rstrip("\r") for line in raw.decode("utf-8").splitlines(True)
              if line.endswith("\n")]
     metrics = [line[8:] for line in lines if line.startswith("metrics ")]
@@ -221,22 +221,22 @@ def run(root, config):
     (root / "raw").mkdir(exist_ok=True)
     manifest = root / "plan.json"
     if manifest.exists():
-        # Un plan antérieur à --cooldown n'a pas la clé : absence = 0.
+        # A plan older than --cooldown lacks the key: absent = 0.
         if {"cooldown": 0, **json.loads(manifest.read_text())} != config:
             raise ValueError("reprise refusée : configuration, binaire ou prompt modifié")
     else:
         manifest.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
     rows, _ = journal(root, repair=True)
     active, _ = selected(config, rows)
-    # Reprise : l'attente d'avant le premier bloc rejoué est inconnue, on la refait.
+    # Resume: the wait before the first replayed block is unknown, so it is redone.
     started = bool(active)
     with sensors.Sampler(root / "sensors.jsonl") as sampler:
         for block, order in enumerate(config["orders"]):
             if block in active:
                 continue
             attempt = uuid.uuid4().hex
-            # Pause entre blocs seulement : à l'intérieur d'un bloc l'ABBA
-            # doit rester serré, et wait_idle gère déjà l'intervalle entre passages.
+            # Pause between blocks only: inside a block the ABBA must stay
+            # tight, and wait_idle already handles the interval between passes.
             pause = config["cooldown"] if started else 0
             if pause:
                 print(f"cooldown {pause} s avant le bloc {block}", file=sys.stderr, flush=True)
@@ -246,7 +246,7 @@ def run(root, config):
                 for slot, side in enumerate(order):
                     row = passage(root, config, sampler, block, attempt, prompt, slot, side)
                     if pause and prompt == slot == 0:
-                        row["cooldown_s"] = pause  # attente écoulée juste avant ce bloc
+                        row["cooldown_s"] = pause  # wait elapsed just before this block
                     row["block_done"] = prompt == len(config["prompts"]) - 1 and slot == 3
                     with (root / "results.jsonl").open("a") as stream:
                         stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
@@ -416,14 +416,14 @@ def cli(argv=None):
     launch.add_argument("--primary", choices=METRICS, default="decode_tok_s")
     launch.add_argument("--allow-battery", action="store_true")
     launch.add_argument("--cooldown", type=float, default=0, metavar="SECONDS",
-                        help="pause (s) entre deux blocs ABBA, aucune inférence ne tourne ; 0 = aucune")
+                        help="pause (s) between two ABBA blocks, no inference runs; 0 = none")
     read = sub.add_parser("report")
     read.add_argument("out_dir", type=pathlib.Path)
     read.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as error:
-        if error.code == 0:  # --help est la seule sortie normale du parseur.
+        if error.code == 0:  # --help is the parser's only normal exit.
             return 0
         raise ValueError("arguments invalides") from error
     if args.command == "run":

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""ABBA du routage spéculatif : AR, MTP, DFlash et routage, un worker JSONL.
+"""ABBA of speculative routing: AR, MTP, DFlash and routing, one JSONL worker.
 
-Même protocole que la campagne du 15 novembre (tools/bench_mtp_dflash_pairwise.py
-de perf/mtp-dflash-fusion) : 256 tokens greedy sans EOS, une chauffe par mode
-exclue, ordre direct puis inverse, préfixe froid, MTP sans lookup, drafter u4.
-Construire examples/spec_route_measure.rs en release, lancer sous gpulock avec
-Python -I ; aucun téléchargement ni écriture de poids.
+Same protocol as the November 15 campaign (tools/bench_mtp_dflash_pairwise.py
+from perf/mtp-dflash-fusion): 256 greedy tokens without EOS, one warmup per mode
+excluded, forward then reverse order, cold prefix, MTP without lookup, u4 drafter.
+Build examples/spec_route_measure.rs in release, run under gpulock with
+Python -I; no download and no weight written.
 """
 
 import argparse
@@ -20,8 +20,8 @@ import subprocess
 import time
 
 MODES = ["ar", "mtp", "dflash", "route"]
-# `dflash_off` et `mtp_off` : servis par un second worker dont l'environnement
-# reçoit `--off-env` (par défaut `SARAGOSSA_RUST_SPEC_ROUTE=0`, DFlash seul).
+# `dflash_off` and `mtp_off`: served by a second worker whose environment
+# receives `--off-env` (by default `SARAGOSSA_RUST_SPEC_ROUTE=0`, DFlash only).
 ALL_MODES = MODES + ["dflash_off", "mtp_off"]
 
 
@@ -45,17 +45,17 @@ class Worker:
             stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
         try:
             if self.read() != {"ready": True}:
-                raise RuntimeError("worker non prêt")
+                raise RuntimeError("worker not ready")
         except BaseException:
             self.close()
             raise
 
     def read(self):
         if not select.select([self.process.stdout], [], [], 600)[0]:
-            raise TimeoutError("worker sans réponse depuis 600 secondes")
+            raise TimeoutError("worker unresponsive for 600 seconds")
         line = self.process.stdout.readline()
         if not line:
-            raise RuntimeError(f"worker interrompu : code {self.process.poll()}")
+            raise RuntimeError(f"worker stopped: code {self.process.poll()}")
         return json.loads(line)
 
     def run(self, case, mode, tokens):
@@ -170,17 +170,17 @@ def main():
     parser.add_argument("--modes", nargs="+", choices=ALL_MODES, default=MODES)
     parser.add_argument("--off-env", nargs="+", default=["SARAGOSSA_RUST_SPEC_ROUTE=0"])
     parser.add_argument("--calm-wait", type=float, default=0,
-                        help="avant chaque passage, attendre au plus N s une charge 1 min < 2 sans compilateur")
+                        help="before each pass, wait at most N s for a 1-min load < 2 with no compiler running")
     args = parser.parse_args()
     if args.repeats < 2 or args.repeats % 2:
-        parser.error("repeats doit être pair et >= 2")
+        parser.error("repeats must be even and >= 2")
     if not os.environ.get("GPU_LOCK_HELD"):
-        parser.error("lancer sous gpulock run")
+        parser.error("run under gpulock run")
     cases = json.loads(args.prompts.read_text())
     if args.ids:
         cases = [c for c in cases if c["id"] in args.ids]
         if {c["id"] for c in cases} != set(args.ids):
-            parser.error("ID inconnu")
+            parser.error("unknown ID")
     args.output.mkdir(parents=True, exist_ok=False)
     manifest = dict(created=time.time(), repeats=args.repeats, cases=cases,
                     binary=hashlib.sha256(args.binary.read_bytes()).hexdigest(),

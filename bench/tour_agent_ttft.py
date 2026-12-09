@@ -1,21 +1,21 @@
-"""TTFT d'un tour d'agent : le cache de préfixe de `serve` évite-t-il le prefill ?
+"""TTFT of an agent turn: does the `serve` prefix cache avoid the prefill?
 
-Conversation d'agent de type outil (system, outils, tours assistant/tool).
-Le tour N+1 ajoute un court message tool. Quatre cas, un processus serveur
-par configuration :
-  a  cache froid : serveur neuf, sans SSD, tour N+1 d'emblée ;
-  b  cache RAM chaud : tour N puis tour N+1 dans le même processus ;
-  c  cache SSD : tour N, redémarrage du serveur (même répertoire SSD), tour N+1 ;
-  d  contrôle : un message du milieu modifié, le cache ne doit pas servir
-     (mesuré après b en RAM, et après c sur SSD).
-Les tokens préremplis viennent de la ligne de journal `saragossa serve
-completion` (prompt_tokens, reused_prefix_tokens, prefill_ms).
+Tool-style agent conversation (system, tools, assistant/tool turns).
+Turn N+1 adds a short tool message. Four cases, one server process per
+configuration:
+  a  cold cache: fresh server, no SSD, turn N+1 straight away;
+  b  warm RAM cache: turn N then turn N+1 in the same process;
+  c  SSD cache: turn N, server restart (same SSD directory), turn N+1;
+  d  control: a middle message is modified, the cache must not be used
+     (measured after b in RAM, and after c on SSD).
+The prefilled tokens come from the `saragossa serve completion` log line
+(prompt_tokens, reused_prefix_tokens, prefill_ms).
 
-Usage (le pilote prend gpulock par passe, ne jamais l'appeler sous gpulock) :
+Usage (the driver takes gpulock per pass, never call it under gpulock):
   tour_agent_ttft.py all  OUT --bin BIN --model DIR --lock-tool tools/gpulock.py
   tour_agent_ttft.py pass OUT --bin BIN --model DIR --case cold|ram|ssd --tokens N
-Une passe est jetée et rejouée si loadavg >= 2 ou si le Mac est sur batterie en fin
-de passe ; après deux rejets, abandon : DONE porte `failed: ...` et le rc est non nul.
+A pass is discarded and replayed if loadavg >= 2 or if the Mac is on battery at the
+end of the pass; after two rejections it gives up: DONE carries `failed: ...` and the rc is nonzero.
 """
 
 import argparse
@@ -42,7 +42,7 @@ LOG_RE = re.compile(r"saragossa serve completion .*?prompt_tokens=(\d+) .*?prefi
 
 
 def tool_output(turn, lines):
-    # Texte déterministe et unique par tour, pour qu'aucun préfixe ne coïncide.
+    # Deterministic text, unique per turn, so that no prefix coincides.
     return "\n".join(f"[{turn}.{i}] fn handler_{turn}_{i}(ctx: &Ctx, key: u64) -> Result<{(turn * 31 + i * 17) % 97}> "
                      f"{{ ctx.lookup(key ^ {turn * 7919 + i * 104729}) }}" for i in range(lines))
 
@@ -85,7 +85,7 @@ def quiet(deadline_s=1800):
         if os.getloadavg()[0] < 2 and ac_power():
             return
         time.sleep(15)
-    raise SystemExit("loadavg >= 2 ou batterie : passe jetée")
+    raise SystemExit("loadavg >= 2 or battery: pass discarded")
 
 
 class Server:
@@ -101,14 +101,14 @@ class Server:
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=self.log, env=env)
         for _ in range(900):
             if self.proc.poll() is not None:
-                raise SystemExit(f"serveur arrêté, voir {log}")
+                raise SystemExit(f"server stopped, see {log}")
             try:
                 if client.http_json(HOST, PORT, "GET", "/health", timeout=2)[0] == 200:
                     return
             except OSError:
                 pass
             time.sleep(1)
-        raise SystemExit("serveur non prêt")
+        raise SystemExit("server not ready")
 
     def stop(self):
         self.proc.send_signal(signal.SIGTERM)
@@ -138,10 +138,10 @@ class Server:
 
 
 def calibrate(srv, lines):
-    """Tokens par tour d'outil, mesurés sur deux conversations courtes."""
+    """Tokens per tool turn, measured on two short conversations."""
     sizes = []
     for turns in (2, 6):
-        # Système différent : aucun préfixe partagé avec les cas mesurés.
+        # Different system prompt: no prefix shared with the measured cases.
         msgs = with_new_tool_message(turns, lines, "ok")
         msgs[0]["content"] = "Calibration."
         sizes.append(srv.turn(f"calib{turns}", msgs)["prompt_tokens"])
@@ -162,7 +162,7 @@ def run_pass(args):
         turns = max(2, round((args.tokens - base) / per_turn))
         mid = turns // 2
         hist = lambda edit=None: with_new_tool_message(turns, lines, tail, edit)  # noqa: E731
-        # Tour N : le même historique sans le message tool final.
+        # Turn N: the same history without the final tool message.
         tour_n = hist()[:-2]
         if args.case == "cold":
             results.append(srv.turn("a_cold", hist()))
@@ -188,7 +188,7 @@ MAX_REJECTS = 2
 
 
 def pass_calm(path):
-    """Charge et secteur relus en fin de passe : sinon la mesure est faussée."""
+    """Load and mains power re-read at the end of the pass, otherwise the measurement is skewed."""
     doc = json.loads(path.read_text())
     return doc["loadavg_end"] < 2 and doc["ac"]
 
@@ -198,51 +198,51 @@ EXPECTED = {"cold": ["a_cold"], "ram": ["n_warmup", "b_ram", "d_ram_edit"],
 
 
 def pass_failed(path):
-    """Renvoie la cause d'échec (JSON illisible, tour manquant ou en échec), ou None."""
+    """Return the failure cause (unreadable JSON, missing or failed turn), or None."""
     try:
         doc = json.loads(path.read_text())
         labels = [r["label"] for r in doc["results"]]
         failed = next((r["label"] for r in doc["results"] if r.get("status") != "ok"), None)
         expected = EXPECTED[doc["case"]]
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return f"JSON invalide ({exc})"
+        return f"invalid JSON ({exc})"
     if failed is not None:
-        return f"tour {failed} en échec"
+        return f"turn {failed} failed"
     if labels != expected:
-        return f"tours {labels} au lieu de {expected}"
+        return f"turns {labels} instead of {expected}"
     return None
 
 
 def run_case(args, out, case, tokens):
-    """Joue une passe, la rejoue après au plus MAX_REJECTS rejets ; renvoie l'échec ou None."""
+    """Play a pass, replay it after at most MAX_REJECTS rejections; return the failure or None."""
     path = out / f"{case}-{tokens}.json"
-    # Le verrou est pris ici, par passe ; `pass` ne le rappelle jamais.
+    # The lock is taken here, per pass; `pass` never takes it again.
     cmd = [sys.executable, "-I", "-B", args.lock_tool, "run", "--owner", "parking", "--",
            sys.executable, "-I", "-B", __file__, "pass", str(out), "--bin", args.bin,
            "--model", args.model, "--case", case, "--tokens", str(tokens)]
     for attempt in range(MAX_REJECTS + 1):
         rc = subprocess.run(cmd).returncode
         if rc != 0:
-            return f"{case}-{tokens}: passe rc={rc}"
+            return f"{case}-{tokens}: pass rc={rc}"
         if (cause := pass_failed(path)) is not None:
             return f"{case}-{tokens}: {cause}"
         if pass_calm(path):
             return None
         path.rename(path.with_name(f"{case}-{tokens}.rejet{attempt}.json"))
-        print(f"{case}-{tokens}: passe {attempt} rejetée (charge ou batterie)", file=sys.stderr)
-    return f"{case}-{tokens}: {MAX_REJECTS + 1} passes rejetées (charge ou batterie), abandon"
+        print(f"{case}-{tokens}: pass {attempt} rejected (load or battery)", file=sys.stderr)
+    return f"{case}-{tokens}: {MAX_REJECTS + 1} passes rejected (load or battery), giving up"
 
 
 def run_all(args):
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    # Un ancien DONE ne doit pas survivre à une campagne interrompue.
+    # An old DONE must not survive an interrupted campaign.
     (out / "DONE").unlink(missing_ok=True)
     failure = None
     for tokens in (16000, 32000):
         for case in ("cold", "ram", "ssd"):
             path = out / f"{case}-{tokens}.json"
-            # Une mesure reprise d'un dossier existant passe les mêmes contrôles.
+            # A measurement resumed from an existing directory goes through the same checks.
             done = path.exists() and pass_failed(path) is None and pass_calm(path)
             if failure is None and not done:
                 failure = run_case(args, out, case, tokens)

@@ -1,7 +1,7 @@
-"""Capture E[x²] par canal d'entrée des linéaires de langage via mlx-lm BF16.
+"""Capture E[x²] per input channel of the language linears via mlx-lm BF16.
 
-Sans argument : auto-tests stdlib. --chat enveloppe un extrait sur deux dans
-le chat template ; les autres restent du texte brut. Aucun prompt d'évaluation.
+With no argument: stdlib self-tests. --chat wraps every other excerpt in
+the chat template; the others stay raw text. No evaluation prompt.
 """
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -18,7 +18,7 @@ from opt_quant import validate_weight
 
 
 def reserved_prompts():
-    """PROMPTS de chat_kl.py et ensembles figés sélection/validation (sets/*.json)."""
+    """PROMPTS from chat_kl.py and the frozen selection/validation sets (sets/*.json)."""
     reserved = list(PROMPTS)
     for path in sorted((Path(__file__).resolve().parent / "sets").glob("*.json")):
         reserved += [p["prompt"] for p in json.loads(path.read_text(encoding="utf-8"))["prompts"]]
@@ -26,22 +26,22 @@ def reserved_prompts():
 
 
 def reject_eval_text(text):
-    """Refuse les prompts réservés, y compris casse, espaces et ponctuation modifiés."""
+    """Refuse reserved prompts, including with altered case, spaces and punctuation."""
     def normalize(value):
         return "".join(c for c in unicodedata.normalize("NFKC", value).casefold() if c.isalnum())
     normalized = normalize(text)
     if any(normalize(prompt) in normalized for prompt in reserved_prompts()):
-        raise ValueError("calibration contaminée par un PROMPT réservé (chat_kl.py ou sets/)")
+        raise ValueError("calibration contaminated by a reserved PROMPT (chat_kl.py or sets/)")
 
 
 def calibration_chunks(tokenizer, text, samples=128, length=512, chat=False):
     if samples <= 0 or length <= 0:
-        raise ValueError("samples et length doivent être positifs")
+        raise ValueError("samples and length must be positive")
     reject_eval_text(text)
     ids = tokenizer.encode(text, add_special_tokens=False)
     if len(ids) < samples * length:
-        raise ValueError(f"corpus trop court : {len(ids)} tokens, {samples * length} requis")
-    # Extraits disjoints répartis dans tout le corpus, sans tirage ni répétition.
+        raise ValueError(f"corpus too short: {len(ids)} tokens, {samples * length} required")
+    # Disjoint excerpts spread over the whole corpus, with no sampling or repetition.
     for i in range(samples):
         start = i * (len(ids) - length) // max(samples - 1, 1)
         chunk = ids[start:start + length]
@@ -55,11 +55,11 @@ def calibration_chunks(tokenizer, text, samples=128, length=512, chat=False):
 
 
 def language_modules(model):
-    """Modules quantifiables gs64 ; noms issus de named_modules, sans renommage.
+    """Quantizable gs64 modules; names come from named_modules, without renaming.
 
-    Un modèle multimodal (Qwen) range le langage sous `language_model.` et ses
-    tours vision ailleurs : seul ce préfixe est gardé. Un modèle texte seul
-    (Llama, Mistral) n'a pas ce préfixe : tous ses modules sont du langage.
+    A multimodal model (Qwen) stores the language part under `language_model.` and its
+    vision towers elsewhere: only this prefix is kept. A text-only model
+    (Llama, Mistral) has no such prefix: all its modules are language.
     """
     result = {}
     named = list(model.named_modules())
@@ -73,7 +73,7 @@ def language_modules(model):
             if columns % 64 == 0:
                 result[name] = module
     if not result:
-        raise ValueError("aucun module de langage quantifiable ; vérifier la version de mlx-lm")
+        raise ValueError("no quantizable language module; check the mlx-lm version")
     return result
 
 
@@ -85,13 +85,13 @@ def importance_for(matrix, name, columns, embedding=False):
     if matrix is None:
         return None
     if name not in matrix:
-        # L'embedding reçoit des ids, pas un vecteur d'activations par colonne.
+        # The embedding receives ids, not a per-column activation vector.
         if embedding or name.endswith(".embed_tokens"):
             return None
         raise ValueError(f"imatrix absente : {name}")
     vector = matrix[name]
     if tuple(vector.shape) != (columns,):
-        raise ValueError(f"forme imatrix incorrecte : {name}, attendu ({columns},)")
+        raise ValueError(f"wrong imatrix shape: {name}, expected ({columns},)")
     validate_weight(vector.tolist(), columns)
     return vector
 
@@ -103,11 +103,11 @@ def load_bf16(path):
 
     config = json.loads((path / "config.json").read_text())
     if config.get("quantization") or config.get("quantization_config"):
-        raise ValueError("source quantifiée refusée : utiliser les poids BF16 officiels")
+        raise ValueError("quantized source refused: use the official BF16 weights")
     model, tokenizer = load(str(path))
     model.eval()
     cast = getattr(model, "cast_predicate", lambda _: True)
-    # Les états sensibles (A_log chez Qwen) gardent le dtype prévu par mlx-lm.
+    # Sensitive states (A_log in Qwen) keep the dtype chosen by mlx-lm.
     model.update(tree_map_with_path(
         lambda k, v: v.astype(mx.bfloat16) if cast(k) and mx.issubdtype(v.dtype, mx.floating) else v,
         model.parameters()))
@@ -116,7 +116,7 @@ def load_bf16(path):
 
 @contextmanager
 def capture_calls(modules, observe, with_call_args=False):
-    """Patch temporaire de __call__ sur les classes : Python ignore celui d'une instance."""
+    """Temporary patch of __call__ on the classes: Python ignores the one set on an instance."""
     names = {id(module): name for name, module in modules.items()}
     def hook(original):
         def call(module, x, *args, **kwargs):
@@ -136,9 +136,9 @@ def capture_calls(modules, observe, with_call_args=False):
 
 def capture(model_path, calib, out, samples=128, length=512, chat=False):
     if out.exists() or out.is_symlink():
-        raise FileExistsError(f"destination existante refusée : {out}")
+        raise FileExistsError(f"destination exists, refused: {out}")
     text = calib.read_text(encoding="utf-8")
-    reject_eval_text(text)  # Avant même l'import MLX et le chargement des poids.
+    reject_eval_text(text)  # Before even importing MLX and loading the weights.
     import mlx.core as mx
 
     model, tokenizer = load_bf16(model_path)
@@ -151,8 +151,8 @@ def capture(model_path, calib, out, samples=128, length=512, chat=False):
         if hasattr(modules[name], "scales"):
             columns = modules[name].scales.shape[-1] * modules[name].group_size
         if x.shape[-1] != columns or x.size == 0:
-            raise ValueError(f"entrée incompatible : {name}, {x.shape}")
-        # Réduction f32 avant cumul, sans conserver les activations ni le graphe du forward.
+            raise ValueError(f"incompatible input: {name}, {x.shape}")
+        # f32 reduction before accumulating, without keeping the activations or the forward graph.
         flat = x.astype(mx.float32).reshape(-1, columns)
         value = (flat * flat).sum(0)
         sums[name] = sums[name] + value if name in sums else value
@@ -162,7 +162,7 @@ def capture(model_path, calib, out, samples=128, length=512, chat=False):
     print(f"capture de {len(modules)} modules, {len(chunks)} extraits", flush=True)
     with capture_calls(modules, observe):
         for i, chunk in enumerate(chunks):
-            # Aucun cache partagé : chaque extrait repart d'un état récurrent vierge.
+            # No shared cache: each excerpt starts from a blank recurrent state.
             logits = model(mx.array([chunk]))
             mx.eval(logits)
             del logits
@@ -180,21 +180,21 @@ def capture(model_path, calib, out, samples=128, length=512, chat=False):
         "length": str(length), "chat": str(chat),
         "calib_sha256": hashlib.sha256(text.encode()).hexdigest(),
     })
-    print(f"écrit {out} : {len(result)} vecteurs f32", flush=True)
+    print(f"wrote {out}: {len(result)} f32 vectors", flush=True)
 
 
 def _self_check():
     for prompt in PROMPTS:
         try:
             reject_eval_text("avant\n" + prompt.upper().replace(" ", "\n  ") + "\naprès")
-            raise AssertionError("prompt réservé accepté")
+            raise AssertionError("reserved prompt accepted")
         except ValueError:
             pass
     reject_eval_text("Un corpus indépendant sur la botanique et la mécanique.")
     for prompt in reserved_prompts()[len(PROMPTS):]:
         try:
             reject_eval_text("x " + prompt + " y")
-            raise AssertionError("prompt d'un ensemble figé accepté")
+            raise AssertionError("prompt from a frozen set accepted")
         except ValueError:
             pass
     class Tokenizer:
@@ -210,7 +210,7 @@ def _self_check():
     assert mixed[0] == list("abcd") and "<user>efgh</user>" in "".join(mixed[1])
     try:
         list(calibration_chunks(tok, "abc", 2, 4))
-        raise AssertionError("corpus court accepté")
+        raise AssertionError("short corpus accepted")
     except ValueError:
         pass
     class Linear:
@@ -247,20 +247,20 @@ def _self_check():
             self.names = names
         def named_modules(self):
             return [(n, Lin(64)) for n in self.names] + [("model.norm", object())]
-    # Multimodal : la tour vision est exclue ; texte seul (Mistral) : tout est gardé.
+    # Multimodal: the vision tower is excluded; text-only (Mistral): everything is kept.
     vlm = Model(["language_model.model.layers.0.mlp.down_proj", "vision_tower.blocks.0.qkv"])
     assert list(language_modules(vlm)) == ["language_model.model.layers.0.mlp.down_proj"]
     text = Model(["model.layers.0.mlp.down_proj", "lm_head"])
     assert list(language_modules(text)) == ["model.layers.0.mlp.down_proj", "lm_head"]
     try:
         language_modules(Model([]))
-        raise AssertionError("modèle sans module accepté")
+        raise AssertionError("model without module accepted")
     except ValueError:
         pass
     assert importance_for({}, "language_model.model.embed_tokens", 64) is None
     try:
         importance_for({}, "language_model.lm_head", 64)
-        raise AssertionError("module absent accepté")
+        raise AssertionError("absent module accepted")
     except ValueError:
         pass
     assert "mlx.core" not in sys.modules
@@ -273,14 +273,14 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--calib", type=Path, required=True, help="texte indépendant de chat_kl.py")
+    parser.add_argument("--calib", type=Path, required=True, help="text independent of chat_kl.py")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--length", type=int, default=512)
-    parser.add_argument("--chat", action="store_true", help="un extrait sur deux en chat (L + tokens du template)")
+    parser.add_argument("--chat", action="store_true", help="every other excerpt as chat (L + template tokens)")
     args = parser.parse_args()
     if args.samples <= 0 or args.length <= 0:
-        parser.error("samples et length doivent être positifs")
+        parser.error("samples and length must be positive")
     capture(args.model, args.calib, args.out, args.samples, args.length, args.chat)
 
 

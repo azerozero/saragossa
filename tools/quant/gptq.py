@@ -1,7 +1,7 @@
-"""GPTQ forward seul, affine MLX gs64 à la largeur du template (3/4/5/6/8).
+"""Forward-only GPTQ, MLX affine gs64 at the template width (3/4/5/6/8).
 
-Sans argument : auto-tests stdlib. --mlx-cpu : petits tests numériques CPU.
-Calibration identique à imatrix.py, Hessienne distincte pour chaque expert.
+With no argument: stdlib self-tests. --mlx-cpu: small CPU numerical tests.
+Calibration identical to imatrix.py, separate Hessian for each expert.
 """
 import argparse
 import hashlib
@@ -26,23 +26,23 @@ SUFFIXES = (".weight", ".scales", ".biases")
 
 def validate_options(dampening, block_size):
     if not math.isfinite(dampening) or dampening <= 0:
-        raise ValueError("dampening doit être fini et strictement positif")
+        raise ValueError("dampening must be finite and strictly positive")
     if not isinstance(block_size, int) or block_size <= 0:
-        raise ValueError("block-size doit être un entier positif")
+        raise ValueError("block-size must be a positive integer")
 
 
 def fit(x, hessian, bits=4, dampening=0.01, act_order=False, block_size=128):
-    """GPTQ d'une matrice [sorties, entrées], avec groupes statiques d'origine.
+    """GPTQ of an [outputs, inputs] matrix, with the original static groups.
 
-    La grille LS BF16 est figée avant la permutation. U = chol(H⁻¹), supérieur :
-    e_j = (w_j - q_j) / U_jj, puis W[:,j:] -= e_j U[j,j:]. Les mises à jour
-    hors bloc sont regroupées en GEMM. Aucun g_idx ni permutation à l'inférence.
-    Le meilleur résultat par ligne entre GPTQ et LS (uniforme/diag(H)) est
-    conservé selon l'erreur complète eᵀHe, après emballage et arrondi BF16.
+    The BF16 LS grid is frozen before the permutation. U = chol(H⁻¹), upper:
+    e_j = (w_j - q_j) / U_jj, then W[:,j:] -= e_j U[j,j:]. Updates
+    outside the block are grouped into a GEMM. No g_idx or permutation at inference.
+    The best result per row between GPTQ and LS (uniform/diag(H)) is
+    kept according to the full error eᵀHe, after packing and BF16 rounding.
     """
     validate_options(dampening, block_size)
     if bits not in WIDTHS or x.ndim != 2 or x.shape[-1] % 64 or x.size == 0:
-        raise ValueError("GPTQ exige une matrice non vide affine gs64, 3/4/5/6/8 bits")
+        raise ValueError("GPTQ requires a non-empty affine gs64 matrix, 3/4/5/6/8 bits")
     import mlx.core as mx
 
     rows, columns = x.shape
@@ -50,12 +50,12 @@ def fit(x, hessian, bits=4, dampening=0.01, act_order=False, block_size=128):
     if h.shape != (columns, columns):
         raise ValueError("forme de Hessienne incompatible")
     if not mx.all(mx.isfinite(h)).item() or not mx.all(mx.isfinite(x)).item():
-        raise ValueError("poids ou Hessienne non finis")
+        raise ValueError("weights or Hessian not finite")
     if not mx.allclose(h, h.T, rtol=1e-4, atol=1e-6).item():
         raise ValueError("Hessienne non symétrique")
     diagonal = mx.diag(h)
     if mx.any(diagonal < 0).item() or not mx.any(diagonal > 0).item():
-        raise ValueError("Hessienne sans énergie positive ou diagonale négative")
+        raise ValueError("Hessian without positive energy or with a negative diagonal")
     original = x.astype(mx.float32)
     baseline = opt_quant.fit(x, bits=bits, weight=diagonal)[:3]
 
@@ -73,14 +73,14 @@ def fit(x, hessian, bits=4, dampening=0.01, act_order=False, block_size=128):
         mx.eval(*result)
         return result
 
-    # Même garde contre convert_ls sans imatrix ; la norme de comparaison reste H.
+    # Same guard as convert_ls without imatrix; the comparison norm stays H.
     baseline = choose(baseline, opt_quant.fit(x, bits=bits)[:3])
     _, scales, biases = baseline
     sf, bf = scales.astype(mx.float32), biases.astype(mx.float32)
     perm = mx.argsort(-diagonal) if act_order else mx.arange(columns)
     order = perm.tolist()
     hp = h[perm][:, perm]
-    # Les canaux jamais activés ont une ligne/colonne nulle dans XᵀX.
+    # Channels never activated have a zero row/column in XᵀX.
     dead = mx.diag(hp) == 0
     hp = hp + mx.diag(dead.astype(mx.float32))
     hp = hp + mx.eye(columns) * (dampening * diagonal.mean())
@@ -115,7 +115,7 @@ def fit(x, hessian, bits=4, dampening=0.01, act_order=False, block_size=128):
         if end < columns:
             work[:, end:] = work[:, end:] - errors @ upper[start:end, end:]
             mx.eval(work)
-    # Rétablir l'ordre physique des colonnes avant l'emballage MLX existant.
+    # Restore the physical column order before the existing MLX packing.
     codes = codes[:, mx.argsort(perm)]
     packed = opt_quant.pack_codes(mx, codes, x.shape, bits)
     candidate = (packed, scales, biases)
@@ -134,9 +134,9 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
     _, shards = convert_ls.validate(src, template, dst)
     validate_options(dampening, block_size)
     if samples <= 0 or length <= 0:
-        raise ValueError("samples et length doivent être positifs")
+        raise ValueError("samples and length must be positive")
     if not math.isfinite(hessian_memory_mib) or hessian_memory_mib <= 0:
-        raise ValueError("hessian-memory-mib doit être fini et positif")
+        raise ValueError("hessian-memory-mib must be finite and positive")
     text = calib.read_text(encoding="utf-8")
     imatrix.reject_eval_text(text)
     config = json.loads((template / "config.json").read_text())
@@ -150,17 +150,17 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
         merged.update(mx.load(str(path)))
     names = convert_ls.quantized_names(merged)
     if not names:
-        raise ValueError("template sans module language_model quantifié")
+        raise ValueError("template without a quantized language_model module")
     modules, widths, embeddings = {}, {}, set()
     for name in names:
         if name not in available:
-            raise ValueError(f"module BF16 absent : {name}")
+            raise ValueError(f"BF16 module missing: {name}")
         module = available[name]
         bits = convert_ls.quantization_spec(config, name)
         convert_ls.validate_shapes(merged, name, module.weight.shape, bits)
         for suffix, dtype in zip(SUFFIXES, (mx.uint32, mx.bfloat16, mx.bfloat16)):
             if merged[name + suffix].dtype != dtype:
-                raise ValueError(f"dtype du template incompatible : {name}{suffix}")
+                raise ValueError(f"template dtype incompatible: {name}{suffix}")
         widths[name] = bits
         if imatrix.is_embedding(module):
             embeddings.add(name)
@@ -175,7 +175,7 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
               "block_size": block_size, "hessian_memory_mib": hessian_memory_mib,
               "calibration_passes": len(batches), "modules": {}}
     dst.parent.mkdir(parents=True, exist_ok=True)
-    # Une calibration incomplète ne laisse jamais un checkpoint final partiel.
+    # An incomplete calibration never leaves a partial final checkpoint.
     with tempfile.TemporaryDirectory(prefix=".gptq-", dir=dst.parent) as tmp:
         scratch = Path(tmp)
         output = scratch / "output"
@@ -188,7 +188,7 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
             fitted[key] = path
 
         for i, targets in enumerate(batches):
-            print(f"Hessiennes {i + 1}/{len(batches)} : {len(targets)} matrices", flush=True)
+            print(f"Hessians {i + 1}/{len(batches)}: {len(targets)} matrices", flush=True)
             matrices, counts = collect_hessians(model, modules, chunks, targets)
             for name, expert in targets:
                 key = (name, expert)
@@ -201,7 +201,7 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
                 info = report["modules"].setdefault(name, {"bits": widths[name], "experts": {}})
                 info["experts"][str(expert) if expert is not None else "dense"] = {
                     "rows_observed": counts[key], **metrics}
-                print(f"  quantifié {name} expert={expert}, erreur {metrics['output_error']:.6g}", flush=True)
+                print(f"  quantized {name} expert={expert}, error {metrics['output_error']:.6g}", flush=True)
                 del p, s, b
             del matrices
             mx.clear_cache()
@@ -209,7 +209,7 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
             values = opt_quant.fit(available[name].weight, bits=widths[name])[:3]
             save_piece((name, None), values)
             report["modules"][name] = {"bits": widths[name], "method": "ls_embedding"}
-        # Fusion par module, indépendante de la répartition poids/échelles/biais en shards.
+        # Per-module merge, independent of how weights/scales/biases are split across shards.
         files = {}
         for name in names:
             shape = available[name].weight.shape
@@ -223,7 +223,7 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
             mx.save_safetensors(str(path), values)
             files[name] = path
             del parts, values
-        # Libérer les poids BF16 avant la réécriture des shards du template.
+        # Free the BF16 weights before rewriting the template shards.
         del model, available, modules
         mx.clear_cache()
         for path in shards:
@@ -236,25 +236,25 @@ def convert(src, template, dst, calib, samples=128, length=512, chat=False,
                 for suffix in present:
                     old, new = shard[name + suffix], values[suffix]
                     if old.shape != new.shape or old.dtype != new.dtype:
-                        raise ValueError(f"format incompatible : {name}{suffix}")
+                        raise ValueError(f"incompatible format: {name}{suffix}")
                     shard[name + suffix] = new
             mx.save_safetensors(str(output / path.name), shard, metadata={"format": "mlx"})
-            print(f"écrit {path.name}", flush=True)
+            print(f"wrote {path.name}", flush=True)
         for path in template.iterdir():
             if path.is_file() and path not in shards and path.name not in ("README.md", "gptq.json", "tokenizer.json"):
                 shutil.copy2(path, output / path.name)
-        # Même règle que convert_ls : le tokenizer vient de la source BF16.
+        # Same rule as convert_ls: the tokenizer comes from the BF16 source.
         copy_tokenizer(src, output)
         (output / "gptq.json").write_text(json.dumps(report, indent=2) + "\n")
         (output / "README.md").write_text(
-            "Checkpoint MLX affine gs64 GPTQ, groupes statiques, largeur du template conservée.\n"
-            "Calibration BF16 forward seul ; Hessienne séparée par expert.\n"
-            "Repli LS par ligne selon l'erreur complète sur la calibration ; embeddings LS.\n"
-            "allocation.json décrit l'allocation LS du template ; gptq.json décrit cette conversion.\n")
+            "MLX affine gs64 GPTQ checkpoint, static groups, template width kept.\n"
+            "Forward-only BF16 calibration; separate Hessian per expert.\n"
+            "Per-row LS fallback based on the full error on the calibration; LS embeddings.\n"
+            "allocation.json describes the LS allocation of the template; gptq.json describes this conversion.\n")
         if dst.exists() or dst.is_symlink():
-            raise FileExistsError(f"destination existante refusée : {dst}")
+            raise FileExistsError(f"destination exists, refused: {dst}")
         output.rename(dst)
-    print(f"fini : {len(names)} modules, {dst}", flush=True)
+    print(f"done: {len(names)} modules, {dst}", flush=True)
 
 
 def main():
@@ -266,16 +266,16 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     for option, help_text in (("src", "checkpoint BF16"), ("template", "checkpoint MLX affine gs64"),
-                              ("dst", "destination inexistante"), ("calib", "corpus indépendant")):
+                              ("dst", "destination does not exist"), ("calib", "independent corpus")):
         parser.add_argument("--" + option, type=Path, required=True, help=help_text)
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--length", type=int, default=512)
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("--dampening", type=float, default=0.01, help="fraction de moyenne(diag(H)), > 0")
-    parser.add_argument("--act-order", action="store_true", help="ordre décroissant de diag(H), groupes statiques")
+    parser.add_argument("--act-order", action="store_true", help="decreasing diag(H) order, static groups")
     parser.add_argument("--block-size", type=int, default=128)
     parser.add_argument("--hessian-memory-mib", type=float, default=2048,
-                        help="budget des accumulateurs H ; hors poids et factorisation")
+                        help="budget of the H accumulators; excludes weights and factorization")
     args = parser.parse_args()
     convert(**vars(args))
 

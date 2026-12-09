@@ -1,4 +1,4 @@
-"""Accès borné aux payloads safetensors, sans charger les shards dans MLX."""
+"""Bounded access to safetensors payloads, without loading the shards into MLX."""
 from dataclasses import dataclass, replace
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
@@ -21,13 +21,13 @@ class Tensor:
     half: object = None
 
     def read_rows(self, mx, start, stop):
-        """Copie uniquement le bloc demandé ; le mapping est fermé avant le fit."""
+        """Copies only the requested block; the mapping is closed before the fit."""
         import numpy as np
 
         types = {"BF16": ("<u2", mx.bfloat16), "F16": ("<f2", mx.float16),
                  "F32": ("<f4", mx.float32)}
         if self.dtype not in types:
-            raise ValueError(f"type source non pris en charge : {self.dtype}")
+            raise ValueError(f"unsupported source type: {self.dtype}")
         dtype, target = types[self.dtype]
         mapped = np.memmap(self.path, mode="r", dtype=dtype, offset=self.offset,
                            shape=self.source_shape)
@@ -48,15 +48,15 @@ class Tensor:
 
 
 def split(tensor, sections, axis):
-    """Vue des experts fusionnés ; les données ne sont pas encore lues."""
+    """View of the fused experts; the data is not read yet."""
     if sections != 2 or axis != -2 or tensor.shape[-2] % 2:
-        raise ValueError("forme des experts fusionnés incompatible")
+        raise ValueError("fused experts shape incompatible")
     shape = (*tensor.shape[:-2], tensor.shape[-2] // 2, tensor.shape[-1])
     return tuple(replace(tensor, shape=shape, half=i) for i in range(2))
 
 
 def catalog(paths):
-    """Ne lit que les en-têtes ; refuse doublons, trous et payloads tronqués."""
+    """Reads only the headers; rejects duplicates, gaps and truncated payloads."""
     tensors = {}
     sizes = {"BOOL": 1, "U8": 1, "I8": 1, "U16": 2, "I16": 2,
              "F16": 2, "BF16": 2, "U32": 4, "I32": 4, "F32": 4,
@@ -66,10 +66,10 @@ def catalog(paths):
         with path.open("rb") as handle:
             prefix = handle.read(8)
             if len(prefix) != 8:
-                raise ValueError(f"en-tête safetensors tronqué : {path.name}")
+                raise ValueError(f"truncated safetensors header: {path.name}")
             length = struct.unpack("<Q", prefix)[0]
             if length > min(size - 8, 100_000_000):
-                raise ValueError(f"taille d'en-tête invalide : {path.name}")
+                raise ValueError(f"invalid header size: {path.name}")
             header = json.loads(handle.read(length))
         cursor = 0
         entries = [(k, v) for k, v in header.items() if k != "__metadata__"]
@@ -79,27 +79,27 @@ def catalog(paths):
             if (key in tensors or dtype not in sizes or any(n < 0 for n in shape)
                     or start != cursor or end - start != math.prod(shape) * sizes[dtype]
                     or 8 + length + end > size):
-                raise ValueError(f"payload safetensors invalide : {key} ({path.name})")
+                raise ValueError(f"invalid safetensors payload: {key} ({path.name})")
             tensors[key] = Tensor(path, shape, dtype, 8 + length + start,
                                   end - start, shape)
             cursor = end
         if 8 + length + cursor != size:
-            raise ValueError(f"fin safetensors invalide : {path.name}")
+            raise ValueError(f"invalid safetensors end: {path.name}")
     return tensors
 
 
 def check_space(path, minimum):
-    # La destination peut avoir des parents encore absents : mkdir(parents=True)
-    # les créera après la validation, sur le volume de cet ancêtre existant.
+    # The destination may have parents that do not exist yet: mkdir(parents=True)
+    # will create them after validation, on the volume of this existing ancestor.
     while not path.exists():
         path = path.parent
     free = shutil.disk_usage(path).free
     if free < minimum * 2**30:
-        raise OSError(f"arrêt disque : {free / 2**30:.2f} Gio libres < {minimum} Gio")
+        raise OSError(f"disk stop: {free / 2**30:.2f} GiB free < {minimum} GiB")
 
 
 def copy_shard(source, destination, minimum):
-    # Pas de copie globale en mémoire, ni de clone APFS dont le COW serait différé.
+    # No global in-memory copy, and no APFS clone whose COW would be deferred.
     with source.open("rb") as reader, destination.open("xb") as writer:
         while block := reader.read(8 * 2**20):
             check_space(destination.parent, minimum + len(block) / 2**30)
@@ -107,7 +107,7 @@ def copy_shard(source, destination, minimum):
 
 
 def write_rows(mx, tensor, destination, start, value):
-    """Écrit dans les offsets du template, même si un module traverse les shards."""
+    """Writes at the template offsets, even if a module spans shards."""
     import numpy as np
 
     types = {"U32": (mx.uint32, "<u4"), "BF16": (mx.bfloat16, "<u2"),
@@ -117,7 +117,7 @@ def write_rows(mx, tensor, destination, start, value):
     if (value.dtype != expected or value.ndim != 2
             or value.shape[-1] != tensor.shape[-1]
             or start < 0 or start + value.shape[0] > rows):
-        raise ValueError(f"format de sortie incompatible : {tensor.path.name}")
+        raise ValueError(f"incompatible output format: {tensor.path.name}")
     raw = value.view(mx.uint16) if tensor.dtype == "BF16" else value
     block = np.asarray(raw).astype(dtype, copy=False).tobytes()
     offset = tensor.offset + start * tensor.shape[-1] * np.dtype(dtype).itemsize
@@ -132,7 +132,7 @@ def _init_cpu():
 
 
 def fit_block(job):
-    """Un bloc indépendant, écrit sur des plages disjointes des autres blocs."""
+    """One independent block, written to ranges disjoint from the other blocks."""
     import mlx.core as mx
     import opt_quant
 
@@ -156,7 +156,7 @@ def cpu_pool(workers):
     if workers == 1:
         yield None
         return
-    # Spawn évite d'hériter d'un runtime MLX déjà initialisé par fork.
+    # Spawn avoids inheriting an MLX runtime already initialized by fork.
     with ProcessPoolExecutor(max_workers=workers, initializer=_init_cpu,
                              mp_context=multiprocessing.get_context("spawn")) as pool:
         yield pool
@@ -171,8 +171,8 @@ def fit_blocks(pool, jobs, workers):
         for job in jobs:
             pending.append(pool.submit(fit_block, job))
             if len(pending) == workers:
-                # Consommer dans l'ordre garde le diagnostic reproductible.
-                # Le map d'Executor soumettrait tout le modèle sans cette borne.
+                # Consuming in order keeps the diagnostic reproducible.
+                # Executor's map would submit the whole model without this bound.
                 yield pending.popleft().result()
         while pending:
             yield pending.popleft().result()

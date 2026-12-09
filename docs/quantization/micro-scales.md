@@ -1,68 +1,64 @@
-# Poids MLX à micro-échelles
+# MLX weights with micro-scales
 
-Les projections et embeddings denses acceptent les modes MLX `mxfp4`,
-`nvfp4` et `mxfp8`. Les codes restent empaquetés en U32 et les échelles en U8,
-sans biais affine. Une erreur `UnsupportedQuantization` signale un mode
-inconnu ; un groupe, un dtype ou une forme incompatible est refusé avant
-le chargement des poids.
+Dense projections and embeddings accept the MLX modes `mxfp4`, `nvfp4` and
+`mxfp8`. Codes stay packed in U32 and scales in U8, with no affine bias. An
+`UnsupportedQuantization` error reports an unknown mode; an incompatible
+group, dtype or shape is rejected before the weights are loaded.
 
-| Mode JSON | Code du poids | Échelle | Groupe | Bits |
+| JSON mode | Weight code | Scale | Group | Bits |
 |---|---|---|---:|---:|
 | `mxfp4` | E2M1 | E8M0 | 32 | 4 |
 | `nvfp4` | E2M1 | E4M3 | 16 | 4 |
 | `mxfp8` | E4M3 | E8M0 | 32 | 8 |
 
-La configuration MLX utilise `quantization.mode`, `group_size` et `bits`.
-Les paramètres par chemin de couche prennent priorité sur les paramètres
-communs. Le mode `affine`, et les configurations historiques sans `mode`,
-gardent leur représentation habituelle.
+The MLX configuration uses `quantization.mode`, `group_size` and `bits`.
+Per-layer-path parameters take priority over the shared ones. The `affine`
+mode, and legacy configurations without `mode`, keep their usual
+representation.
 
-Les colonnes sont contiguës : huit nibbles FP4 ou quatre octets FP8 par mot,
-code de poids faible en premier. Les échelles suivent les groupes de colonnes
-de chaque ligne. `MicroQuantizedTensor` fournit la déquantification f32,
-la lecture d'une ligne et le produit CPU de référence. Ce stockage ne passe
-jamais par les kernels affines.
+Columns are contiguous: eight FP4 nibbles or four FP8 bytes per word, least
+significant code first. Scales follow the column groups of each row.
+`MicroQuantizedTensor` provides f32 dequantization, single-row reads and the
+reference CPU product. This storage never goes through the affine kernels.
 
-Le contrat suit les headers de MLX 0.31.2 (`fp4.h`, `fp8.h`,
-`fp_quantized.h`) et le convertisseur mlx-lm 0.31.3. En particulier, le
-header local décode E4M3 `0x7f` en 480 et E8M0 `0xff` en +inf. Le format
-NVFP4 de ce convertisseur n'a pas de facteur global supplémentaire.
-Les représentations GGUF et les couches quantifiant aussi leurs activations
-ne sont pas des alias de ce format.
+The contract follows the MLX 0.31.2 headers (`fp4.h`, `fp8.h`,
+`fp_quantized.h`) and the mlx-lm 0.31.3 converter. In particular, the local
+header decodes E4M3 `0x7f` as 480 and E8M0 `0xff` as +inf. The NVFP4 format
+of this converter has no extra global factor. GGUF representations and
+layers that also quantize their activations are not aliases of this format.
 
-Sur Metal, le QMV conserve les codes compacts. À partir de 16 lignes,
-avec K divisible par 64, le GEMM NAX charge les poids dans une tuile bf16
-64×64 et accumule en f32 ; les activations sont arrondies en bf16.
-Les autres tailles utilisent le QMV par ligne. Les tests GPU sont ignorés
-par défaut et doivent être exécutés sous le verrou GPU du poste.
-Le backend micro actuel exige les primitives NAX du compilateur Metal.
-Les piles d'experts de rang 3 sont refusées ; cette implémentation couvre
-les projections et embeddings de rang 2.
+On Metal, QMV keeps the compact codes. From 16 rows, with K divisible by
+64, the NAX GEMM loads the weights into a 64×64 bf16 tile and accumulates in
+f32; activations are rounded to bf16. Other sizes use the per-row QMV. GPU
+tests are ignored by default and must run under the machine's GPU lock. The
+current micro backend requires the NAX primitives of the Metal compiler.
+Rank-3 expert stacks are rejected; this implementation covers rank-2
+projections and embeddings.
 
-## Vérification locale
+## Local verification
 
-Les tests CPU couvrent les tables de décodage, l'empaquetage, les groupes,
-les lignes et le chargement depuis des shards distincts. Les tests Metal
-`micro_dequant_and_matmul_bit_exact` et `micro_all_scale_bytes_bit_exact`
-comparent exactement les bits sur des vecteurs construits à la main.
-Le test ignoré `micro_bandwidth_and_gemm_probe` affiche les octets de poids
-et d'échelles lus par seconde, ainsi que les TFLOPS et le comparatif u4.
-Les temps comprennent commit/wait, amortis sur plusieurs dispatches.
+The CPU tests cover the decoding tables, packing, groups, rows and loading
+from separate shards. The Metal tests `micro_dequant_and_matmul_bit_exact`
+and `micro_all_scale_bytes_bit_exact` compare bits exactly on hand-built
+vectors. The ignored test `micro_bandwidth_and_gemm_probe` prints the weight
+and scale bytes read per second, plus the TFLOPS and the u4 comparison.
+Timings include commit/wait, amortized over several dispatches.
 
-L'exemple `quant_micro` mesure le corpus KL existant sans modifier ses goldens :
+The `quant_micro` example measures the existing KL corpus without changing
+its goldens:
 
 ```sh
 cargo build --release --example quant_micro
-# Exécuter chaque commande suivante sous le verrou GPU du poste.
+# Run each of the following commands under the machine's GPU lock.
 target/release/examples/quant_micro capture "$BF16_MODEL" "$LOCAL_REFERENCE"
 target/release/examples/quant_micro score "$QUANTIZED_MODEL" "$LOCAL_REFERENCE"
 target/release/examples/quant_micro bench "$QUANTIZED_MODEL" "$LOCAL_BENCH"
 ```
 
-La capture est un artefact local distinct : top-64 et masse restante sur
-huit morceaux de 512 tokens, avec les 256 dernières positions notées.
-Le candidat doit conserver le vocabulaire et les tokens du corpus de la
-référence. La sortie rapporte KL moyenne, p99/max Δp et accord top-1 ;
-aucun seuil des oracles existants n'est modifié. Le benchmark effectue un
-échauffement et trois mesures, pour 1 024 et 4 096 tokens de prompt et
-64 tokens générés, en conservant les IDs pour comparer les backends.
+The capture is a separate local artifact: top-64 and remaining mass over
+eight chunks of 512 tokens, with the last 256 positions scored. The
+candidate must keep the vocabulary and the corpus tokens of the reference.
+The output reports mean KL, p99/max Δp and top-1 agreement; no threshold of
+the existing oracles is changed. The benchmark runs one warm-up and three
+measurements, for prompts of 1,024 and 4,096 tokens and 64 generated
+tokens, keeping the IDs to compare backends.

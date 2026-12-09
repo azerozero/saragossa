@@ -1,4 +1,4 @@
-"""SI-SDR (dB) de chaque estimation contre la référence. Usage : sisdr.py ref.wav est1.wav [...]"""
+"""SI-SDR (dB) of each estimate against the reference. Usage: sisdr.py ref.wav est1.wav [...]"""
 import sys, numpy as np, soundfile as sf
 def sisdr(s, e):
     n = min(len(s), len(e)); s, e = s[:n] - s[:n].mean(), e[:n] - e[:n].mean()

@@ -1,6 +1,6 @@
-# Cache de préfixe persistant de `serve`
+# Persistent prefix cache of `serve`
 
-Activation explicite, sans effet sur un serveur lancé sans répertoire SSD :
+Explicit activation, with no effect on a server started without an SSD directory:
 
 ```sh
 saragossa serve --model qwen="$MODEL" \
@@ -8,143 +8,141 @@ saragossa serve --model qwen="$MODEL" \
   --prefix-cache-ssd-priority-tokens 4096
 ```
 
-`CACHE` est un répertoire **dédié et privé**, créé en mode 0700 s'il est
-absent. Un répertoire existant accessible au groupe ou aux autres est refusé.
-Les variables équivalentes sont `SARAGOSSA_SERVE_PREFIX_SSD_DIR`,
-`SARAGOSSA_SERVE_PREFIX_SSD_GIB` et
-`SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS`. Les options CLI ont priorité.
-Le budget est exprimé en Gio entiers, strictement positifs ; 32 par défaut.
-Un verrou OS exclusif interdit deux serveurs dans le même répertoire et se
-libère après la mort du processus. Ne pas modifier ce répertoire en service.
+`CACHE` is a **dedicated, private** directory, created with mode 0700 if
+absent. An existing directory accessible to the group or others is refused.
+The equivalent variables are `SARAGOSSA_SERVE_PREFIX_SSD_DIR`,
+`SARAGOSSA_SERVE_PREFIX_SSD_GIB` and
+`SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS`. CLI options take priority.
+The budget is expressed in whole, strictly positive GiB; 32 by default.
+An exclusive OS lock forbids two servers in the same directory and is
+released when the process dies. Do not modify this directory while the
+server is running.
 
-Le budget porte sur la somme des tailles logiques des fichiers publiés et en
-cours de publication, hors métadonnées du système de fichiers. Il est global
-au serveur, tous modèles et sessions confondus. Le LRU élimine d'abord les
-entrées ordinaires, puis les entrées prioritaires. Les préfixes d'au plus
-4096 tokens sont prioritaires : servir un prompt système seul permet de
-conserver cette frontière. Zéro désactive cette priorité. Elle ne dépend
-d'aucune valeur de priorité reçue du réseau. Une nouvelle entrée ordinaire
-ne déloge pas une entrée prioritaire pour se faire une place.
+The budget applies to the sum of the logical sizes of published and
+in-publication files, excluding filesystem metadata. It is global to the
+server, all models and sessions combined. The LRU evicts ordinary entries
+first, then priority entries. Prefixes of at most 4096 tokens are priority:
+serving a system prompt alone keeps this boundary. Zero disables this
+priority. It does not depend on any priority value received from the
+network. A new ordinary entry does not evict a priority entry to make room
+for itself.
 
-## Chemins de reprise
+## Resume paths
 
-Le cache AR de `serve` recherche d'abord sa meilleure frontière en RAM, puis
-une frontière plus longue sur SSD. Seules les longueurs présentes dans l'index
-persistant sont sondées. La frontière retenue retourne en RAM et le suffixe
-suit le chemin d'extension existant. Les états nouvellement préremplis ou
-étendus sont proposés à l'écriture immédiatement : leur éviction RAM ou un
-redémarrage n'impose donc pas de refaire le prefill après publication.
-La taille des blocs, le seuil de rentabilité d'extension et les gardes mémoire
-restent ceux du cache existant.
+The AR cache of `serve` first looks for its best boundary in RAM, then a
+longer boundary on SSD. Only the lengths present in the persistent index are
+probed. The retained boundary returns to RAM and the suffix follows the
+existing extension path. Newly prefilled or extended states are offered for
+writing immediately: their RAM eviction or a restart therefore does not
+force a new prefill after publication. The block size, the extension
+break-even threshold and the memory guards stay those of the existing cache.
 
-MTP et DFlash réutilisent les points d'instantané du décodeur : KV du tronc,
-états GatedDeltaNet/conv, dernière ligne cachée, historique MTP committed
-s'il existe et captures DFlash. Leur lookup disque porte sur le prompt exact ;
-leur cache RAM conserve la recherche de préfixe et l'extension existantes.
-Les modes AR, MTP fresh/committed et DFlash ont des clés distinctes.
-Les prompts de warmup et les ablations diagnostiques ne sont pas persistés.
+MTP and DFlash reuse the decoder's snapshot points: trunk KV,
+GatedDeltaNet/conv states, last hidden row, committed MTP history if it
+exists, and DFlash captures. Their disk lookup is on the exact prompt; their
+RAM cache keeps the existing prefix search and extension. The AR, MTP
+fresh/committed and DFlash modes have distinct keys. Warmup prompts and
+diagnostic ablations are not persisted.
 
-Les sessions sont isolées par SHA-256, sans chemin fourni par une requête.
-L'absence de session conserve un espace partagé. Cette isolation concerne
-le tier disque ; elle ne change pas la politique historique du cache RAM MTP.
+Sessions are isolated by SHA-256, with no path supplied by a request. The
+absence of a session keeps a shared space. This isolation applies to the
+disk tier; it does not change the historical policy of the MTP RAM cache.
 
-## Intégrité et publication
+## Integrity and publication
 
-Le format post-prefill version 5 conserve les précisions existantes et ajoute
-le delta RoPE signé et le contexte positionnel des oracles vision internes.
-Le format v4 est refusé ; les transports média restent fermés.
-La clé inclut les tokens exacts, le format KV, les réglages numériques, le
-binaire, la configuration et les sources du modèle. Les sources comprennent
-**tous les octets des shards**, les sidecars, le tokenizer et sa configuration :
-le hachage intégral existant est plus strict qu'un échantillonnage de poids.
-Il est effectué au chargement et exclu des mesures de reload/prefill. Les
-métadonnées des sources sont revérifiées avant l'écriture et la restauration.
-Changer de build ou de réglages numériques crée une autre identité ; les
-anciennes entrées incompatibles avec le build/format sont supprimées au démarrage.
-L'empreinte exclut `SARAGOSSA_SERVE_PREFIX_SSD_*` et leurs alias `RETI_` :
-changer le répertoire, le budget, la priorité ou le staging ne modifie pas l'état.
-Elle exclut également cette liste fermée de suffixes, pour les deux préfixes
-`SARAGOSSA_` et `RETI_` :
+Post-prefill format version 5 keeps the existing precisions and adds the
+signed RoPE delta and the positional context of the internal vision
+oracles. Format v4 is refused; media transports stay closed. The key
+includes the exact tokens, the KV format, the numeric settings, the binary,
+the configuration and the model sources. The sources include **all bytes of
+the shards**, the sidecars, the tokenizer and its configuration: the
+existing full hashing is stricter than weight sampling. It is done at load
+time and excluded from the reload/prefill measurements. The sources'
+metadata is re-checked before writing and restoring. Changing build or
+numeric settings creates another identity; old entries incompatible with the
+build/format are deleted at startup. The fingerprint excludes
+`SARAGOSSA_SERVE_PREFIX_SSD_*` and their `RETI_` aliases: changing the
+directory, the budget, the priority or the staging does not modify the
+state. It also excludes this closed list of suffixes, for both the
+`SARAGOSSA_` and `RETI_` prefixes:
 
-- `SERVE_LOG_PROMPT_FINGERPRINT`, `SERVE_LRU`, `SERVE_MODEL_POOL` ;
-- `SERVE_MAX_CONNECTIONS`, `SERVE_QUEUE`, `SERVE_MAX_INFLIGHT_BYTES` ;
-- `SERVE_OOM_GUARD`, `SERVE_MEMORY_CAP_BYTES`, `SERVE_MEMORY_HEADROOM_BYTES` ;
+- `SERVE_LOG_PROMPT_FINGERPRINT`, `SERVE_LRU`, `SERVE_MODEL_POOL`;
+- `SERVE_MAX_CONNECTIONS`, `SERVE_QUEUE`, `SERVE_MAX_INFLIGHT_BYTES`;
+- `SERVE_OOM_GUARD`, `SERVE_MEMORY_CAP_BYTES`, `SERVE_MEMORY_HEADROOM_BYTES`;
 - `SERVE_PREFIX_CACHE_BYTES`, `SERVE_PREFIX_CACHE_BLOCKS`,
   `SERVE_PREFIX_BLOCKS_PER_SESSION`.
 
-Ces variables règlent le transport, les diagnostics ou l'admission des caches.
-Par prudence, tout autre flag moteur reste dans la clé, notamment les variables
-inconnues, le batching et `SERVE_PREFIX_BLOCK_TOKENS`.
+These variables tune transport, diagnostics or cache admission. To be safe,
+any other engine flag stays in the key, notably unknown variables, batching
+and `SERVE_PREFIX_BLOCK_TOKENS`.
 
-Chaque blob et le manifeste portent un SHA-256. Avant toute allocation de
-blob, le lecteur valide la clé complète, les dimensions par couche, les
-longueurs, les dtypes et le budget géométrique du modèle. Le manifeste est
-limité à 16 Mio ; la taille totale de l'entrée est limitée au budget SSD.
-Les liens sortant du répertoire et les chemins de blobs arbitraires sont
-refusés. Une entrée invalide (format, dimensions, identité, checksum) est
-supprimée et le prefill ordinaire reprend. Une erreur d'E/S en lecture, y compris
-un fichier momentanément inaccessible, conserve au contraire l'entrée et sa
-comptabilisation pour une nouvelle tentative. Les erreurs de ressources Metal
-sont également conservées : elles ne prouvent pas que les octets sont corrompus.
-Cette politique évite de détruire un cache sain lors d'une indisponibilité ;
-aucun état partiellement lu n'est exposé. Le nettoyage de démarrage reste
-conservateur et peut éliminer les entrées impossibles à valider à l'ouverture.
-Les fichiers ne sont pas chiffrés : ils contiennent des états dérivés des
-prompts, à conserver dans un emplacement privé choisi par l'opérateur.
+Each blob and the manifest carry a SHA-256. Before any blob allocation, the
+reader validates the full key, the per-layer dimensions, the lengths, the
+dtypes and the model's geometric budget. The manifest is limited to 16 MiB;
+the total size of the entry is limited to the SSD budget. Links leaving the
+directory and arbitrary blob paths are refused. An invalid entry (format,
+dimensions, identity, checksum) is deleted and the ordinary prefill resumes.
+A read I/O error, including a momentarily inaccessible file, instead keeps
+the entry and its accounting for a new attempt. Metal resource errors are
+also kept: they do not prove that the bytes are corrupted. This policy
+avoids destroying a healthy cache during an unavailability; no partially
+read state is exposed. Startup cleanup stays conservative and may remove
+entries that cannot be validated on open. The files are not encrypted: they
+contain states derived from the prompts, to be kept in a private location
+chosen by the operator.
 
-Un seul instantané est admis entre le début de sa préparation et sa publication.
-Avant toute copie ou blit, le moteur estime les blobs (KV, récurrence, historique
-MTP et captures) et leur mémoire temporaire. Il refuse une estimation dépassant
-le budget SSD, l'espace libre actuel ou le plafond RAM de staging. Par défaut,
-ce dernier vaut **un quart de la RAM physique**, ou un quart de
-`SARAGOSSA_SERVE_MEMORY_CAP_BYTES` si ce budget explicite est inférieur.
-Si seule une de ces valeurs est connue, elle sert de base ; si aucune n'est
-connue, le repli est 512 Mio. Sur une machine de 128 Gio sans budget explicite,
-le plafond est donc **32 Gio** : il admet les instantanés d'environ 5,3 Go à
-32k tokens et 21,2 Go à 128k, avec leurs temporaires. Un seul staging peut
-occuper ce quart ; le reste demeure disponible pour les autres états moteur.
-`SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB` remplace ce calcul (Mio entiers
-strictement positifs), par exemple `SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB=32768`
-fixe 32 Gio. Ce plafond RAM inclut une
-marge conservatrice de 128 Mio pour les manifestes et métadonnées, ainsi que
-les copies temporaires Metal ; le majorant disque réserve 16 Mio de manifeste.
-Une réservation `MemoryGuard` avec les limites de `serve` reste détenue jusqu'à
-la fin du travail du worker. Le plafond de staging ne garantit donc pas
-l'admission si l'empreinte du processus laisse trop peu de mémoire disponible,
-même avec un réglage explicite élevé. **La copie admise reste synchrone**. Le contrôle
-d'espace libre est préventif : une écriture concurrente externe peut encore
-faire échouer la publication.
-Le worker calcule les sommes de contrôle et réalise toutes les écritures de
-blobs, synchronisations et renommages. Il publie un dossier `pending` complet
-par `rename`, après `fsync` des fichiers et dossiers. Un arrêt brutal avant
-publication laisse un temporaire supprimé au redémarrage.
+A single snapshot is admitted between the start of its preparation and its
+publication. Before any copy or blit, the engine estimates the blobs (KV,
+recurrence, MTP history and captures) and their temporary memory. It
+refuses an estimate that exceeds the SSD budget, the current free space or
+the RAM staging cap. By default, the latter is **a quarter of physical
+RAM**, or a quarter of `SARAGOSSA_SERVE_MEMORY_CAP_BYTES` if that explicit
+budget is lower. If only one of these values is known, it serves as the
+base; if neither is known, the fallback is 512 MiB. On a 128 GiB machine
+with no explicit budget, the cap is therefore **32 GiB**: it admits
+snapshots of about 5.3 GB at 32k tokens and 21.2 GB at 128k, with their
+temporaries. A single staging can occupy this quarter; the rest stays
+available for the other engine states.
+`SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB` replaces this computation (whole,
+strictly positive MiB), for example
+`SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB=32768` sets 32 GiB. This RAM cap
+includes a conservative 128 MiB margin for manifests and metadata, as well
+as the temporary Metal copies; the disk upper bound reserves 16 MiB for the
+manifest. A `MemoryGuard` reservation with the limits of `serve` is held
+until the worker finishes. The staging cap therefore does not guarantee
+admission if the process footprint leaves too little available memory, even
+with a high explicit setting. **The admitted copy stays synchronous**. The
+free-space check is preventive: an external concurrent write can still make
+publication fail. The worker computes the checksums and performs all blob
+writes, syncs and renames. It publishes a complete `pending` directory by
+`rename`, after `fsync` of the files and directories. A hard stop before
+publication leaves a temporary that is deleted at restart.
 
-Les refus sont mémorisés avant toute nouvelle copie : au plus 1024 noms
-hachés et raisons, pendant 60 secondes, sans renouveler le délai sur un hit.
-Cela couvre les plafonds, la priorité et les erreurs du worker. Après une
-erreur de publication, l'écrivain reste arrêté jusqu'au redémarrage : aucun
-hit RAM ne prépare alors un nouvel instantané.
+Refusals are remembered before any new copy: at most 1024 hashed names and
+reasons, for 60 seconds, without renewing the delay on a hit. This covers
+the caps, the priority and worker errors. After a publication error, the
+writer stays stopped until restart: no RAM hit then prepares a new
+snapshot.
 
-Une file occupée fait abandonner la nouvelle candidature, sans attendre.
-Pendant la publication, un lookup disque indisponible repart au prefill ;
-aucune attente de l'écrivain n'est imposée au moteur. La persistance est donc
-best effort sous charge. Attendre `prefix_ssd written` avant d'arrêter le
-serveur pour vérifier une reprise à froid. Une erreur disque est journalisée
-et ne fait pas échouer une génération. Le cache complet n'est ni compressé
-ni mappé sans copie à la lecture ; les buffers Metal sont reconstruits par
-le lecteur d'instantané existant.
+A busy queue makes the new candidate give up, without waiting. During
+publication, an unavailable disk lookup falls back to prefill; the engine is
+never made to wait for the writer. Persistence is therefore best effort
+under load. Wait for `prefix_ssd written` before stopping the server to
+verify a cold resume. A disk error is logged and does not make a generation
+fail. The full cache is neither compressed nor mapped without copy on read;
+Metal buffers are rebuilt by the existing snapshot reader.
 
-## Vérification et mesure
+## Verification and measurement
 
-Les tests synthétiques couvrent les bits KV et récurrents, les tokens greedy,
-la reprise dans des processus distincts, les checksums, versions, dtypes,
-modèles incompatibles, tailles hostiles, interruptions, LRU/priorités,
-concurrence et limites d'admission. Les tests existants du format couvrent
-aussi l'historique MTP et les captures DFlash. Le test de reprise AR vérifie
-l'isolation A/B via `load_persistent_prefix`, puis le retour à A.
-L'oracle ignoré `synthetic_metal_bf16_greedy_survives_restart` ne requiert aucun
-poids externe : il compare les identifiants greedy sur Metal après réouverture
-du store et reconstruction du modèle, avec KV bf16 partagé et récurrence GPU.
+The synthetic tests cover KV and recurrent bits, greedy tokens, resuming in
+separate processes, checksums, versions, dtypes, incompatible models,
+hostile sizes, interruptions, LRU/priorities, concurrency and admission
+limits. The existing format tests also cover MTP history and DFlash
+captures. The AR resume test checks the A/B isolation via
+`load_persistent_prefix`, then the return to A. The ignored oracle
+`synthetic_metal_bf16_greedy_survives_restart` requires no external
+weights: it compares greedy ids on Metal after reopening the store and
+rebuilding the model, with shared bf16 KV and GPU recurrence.
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner prefix-ssd-test --prio 10 -- \
@@ -158,14 +156,14 @@ cargo test --all-features serve::args
 cargo build --release --example prefix_ssd
 ```
 
-Mesure à **32768 et 131072 tokens exacts** sur le modèle local choisi, sous le
-verrou GPU du dépôt (aucun téléchargement). Définir `MODEL` sur le répertoire
-Qwen3.8-27B-u4ls local. Le staging par défaut sur 128 Gio couvre ces tailles ;
-sur une machine plus petite ou avec un budget mémoire réduit, ajuster au besoin
-`SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB` selon la mémoire disponible.
-Vérifier `prefix_ssd written` avant d'interpréter une reprise. La garde mémoire
-reste applicable même avec un plafond relevé.
-Le dossier de sortie doit être nouveau :
+Measurement at **32768 and 131072 exact tokens** on the chosen local model,
+under the repo's GPU lock (no download). Set `MODEL` to the local
+Qwen3.8-27B-u4ls directory. The default staging on 128 GiB covers these
+sizes; on a smaller machine or with a reduced memory budget, adjust
+`SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB` as needed for the available
+memory. Check `prefix_ssd written` before interpreting a resume. The memory
+guard still applies even with a raised cap. The output directory must be
+new:
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner prefix-ssd --prio 10 -- \
@@ -177,30 +175,29 @@ python3 -I -B tools/gpulock.py run --owner prefix-ssd --prio 10 -- \
   --model "$MODEL" --mode mtp --output /tmp/prefix-ssd-mtp
 ```
 
-Le script démarre trois processus par longueur : sans SSD, SSD vide, puis
-relecture après redémarrage. Il exige l'égalité exacte des 32 identifiants
-produits et une réutilisation dans la phase chaude. Il conserve les JSON et
-journaux, affiche prefill, prefill avec staging, reload et ratio. Si le binaire
-échoue, le script affiche aussi son journal (stdout et stderr) sur stderr,
-avec la longueur, la phase et le chemin du journal. Les fichiers
-SSD temporaires sont supprimés ensuite. L'oracle MTP désactive un drafter
-DFlash implicite pour mesurer l'historique MTP. Aucun gain sur le vrai modèle
-n'est présumé par les tests synthétiques.
+The script starts three processes per length: no SSD, empty SSD, then
+re-read after restart. It requires exact equality of the 32 ids produced
+and reuse in the warm phase. It keeps the JSON files and logs, and prints
+prefill, prefill with staging, reload and ratio. If the binary fails, the
+script also prints its log (stdout and stderr) on stderr, with the length,
+the phase and the log path. The temporary SSD files are deleted afterwards.
+The MTP oracle disables an implicit DFlash drafter to measure the MTP
+history. The synthetic tests do not presume any gain on the real model.
 
-L'exemple mesure les mêmes APIs de prefill/reprise que `serve`, sans transport
-HTTP ni template chat, avec un prompt synthétique répété. Pour mesurer aussi
-le transport, lancer le serveur avec les options ci-dessus, puis :
+The example measures the same prefill/resume APIs as `serve`, without HTTP
+transport or chat template, with a repeated synthetic prompt. To measure
+the transport as well, start the server with the options above, then:
 
 ```sh
 saragossa bench-serve --model qwen --requests 1 --concurrency 1 \
   --prompt-tokens 32768 --max-tokens 32 --timeout-secs 1800
 ```
 
-Attendre la publication, redémarrer le serveur avec les mêmes options et
-répéter la commande ; recommencer à 131072. Le client HTTP utilise une longueur
-approximative : prendre `prompt_tokens` du journal serveur comme référence.
-Comparer `prefill_ms` et `prefix_ssd hit ... reload_ms`, pas le chargement des
-poids. Le cache de pages de l'OS peut accélérer les relectures : ce protocole
-mesure une reprise serveur, pas un SSD physiquement froid. Pour tester une
-machine après redémarrage OS, conserver un cache opérateur et les mêmes
-réglages/binaire ; ne pas purger les caches système pendant un autre travail.
+Wait for publication, restart the server with the same options and repeat
+the command; start over at 131072. The HTTP client uses an approximate
+length: take `prompt_tokens` from the server log as the reference. Compare
+`prefill_ms` and `prefix_ssd hit ... reload_ms`, not the weight loading. The
+OS page cache can speed up re-reads: this protocol measures a server
+resume, not a physically cold SSD. To test a machine after an OS restart,
+keep an operator cache and the same settings/binary; do not purge system
+caches during other work.

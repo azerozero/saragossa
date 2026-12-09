@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Lance mlx_lm.server (mlx-lm 0.32.2) pour le bench concurrents.
+# Launches mlx_lm.server (mlx-lm 0.32.2) for the competitor bench.
 #
-# Usage : launch_mlx.sh MODE PORT CTX [ARGS...]
-#   MODE : ar (seul mode : mlx-lm 0.32.2 jette les poids mtp.* du checkpoint
-#          et n'a pas de drafter DFlash2)
-#   CTX  : ignoré (le serveur n'a pas de --max-kv-size : KV non borné, sans
-#          rotation).
-#   ARGS : réglages de la grille (--prefill-step-size…).
+# Usage: launch_mlx.sh MODE PORT CTX [ARGS...]
+#   MODE: ar (only mode: mlx-lm 0.32.2 drops the checkpoint's mtp.* weights
+#         and has no DFlash2 drafter)
+#   CTX : ignored (the server has no --max-kv-size: unbounded KV, no
+#         rotation).
+#   ARGS: grid settings (--prefill-step-size...).
 set -euo pipefail
 source "$(dirname "$0")/paths.sh"
 
@@ -15,7 +15,7 @@ port="$2"
 shift 3
 
 if [[ "${mode}" != "ar" ]]; then
-  echo "mlx-lm: mode non supporté: ${mode}" >&2
+  echo "mlx-lm: unsupported mode: ${mode}" >&2
   exit 3
 fi
 

@@ -1,4 +1,4 @@
-"""Oracles audio sans SDK, poids ni réseau."""
+"""Audio oracles with no SDK, weights or network."""
 
 from difflib import SequenceMatcher
 import re
@@ -10,14 +10,14 @@ def words(text):
 
 
 def minimum_seconds(text):
-    # Plancher conservateur : au plus cinq mots par seconde.
+    # Conservative floor: at most five words per second.
     return max(1.0, len(words(text)) / 5.0)
 
 
 def transcription_scores(expected, actual):
     reference, hypothesis = words(expected), words(actual)
     if not reference:
-        raise ValueError("référence WER vide")
+        raise ValueError("empty WER reference")
     row = list(range(len(hypothesis) + 1))
     for i, ref in enumerate(reference, 1):
         next_row = [i]

@@ -1,249 +1,249 @@
-# Bench concurrents — Qwen3.8-27B, batch 1, M5 Max
+# Competitor bench — Qwen3.8-27B, batch 1, M5 Max
 
-Harnais du bench saragossa / llama.cpp / mlx-lm / llmd. Le protocole (v4) fixe
-les règles ; ce dossier les exécute. Python stdlib, plus le venv MLX
-(`tokenizers`, `jinja2`, `transformers`) pour les prompts, le gel et l'analyse.
+Harness for the saragossa / llama.cpp / mlx-lm / llmd bench. Protocol v4 sets
+the rules; this directory runs them. Python stdlib, plus the MLX venv
+(`tokenizers`, `jinja2`, `transformers`) for the prompts, the freeze and the analysis.
 
-Pour comparer directement deux binaires saragossa ou deux jeux de variables,
+To compare two saragossa binaries or two sets of variables directly,
 `python3 -I -B bench/ab.py run OUT --a BIN --b BIN --model-dir DIR
---prompt-tokens 4096 --max-tokens 256` propose des blocs ABBA, les options
-répétables `--env-a K=V` / `--env-b K=V` et une reprise des blocs interrompus.
-Ce comparateur stdlib ne dépend pas de `local.env`. Le lancer sous
-`tools/gpulock.py run` (exemple dans son docstring). `report OUT [--json]`
-relit les résultats sans moteur ; sans argument, seuls des exécutables
-factices sont testés. Les codes 0/1/2/3 signifient gain/perte/indistinct/invalide
-sur `--primary`, par défaut `decode_tok_s`. Les IC exigent quatre blocs ;
-la conclusion porte sur les prompts fournis, sans preuve d'équivalence.
+--prompt-tokens 4096 --max-tokens 256` offers ABBA blocks, the repeatable
+`--env-a K=V` / `--env-b K=V` options and a resume of interrupted blocks.
+This stdlib comparator does not depend on `local.env`. Run it under
+`tools/gpulock.py run` (example in its docstring). `report OUT [--json]`
+rereads the results without an engine; with no argument, only dummy
+executables are tested. Codes 0/1/2/3 mean gain/loss/indistinct/invalid
+on `--primary`, `decode_tok_s` by default. CIs require four blocks;
+the conclusion covers the supplied prompts, with no proof of equivalence.
 
 ```sh
-cp bench/competitors/local.env.example bench/competitors/local.env   # puis renseigner
+cp bench/competitors/local.env.example bench/competitors/local.env   # then fill in
 VENV=models/mlxenv/bin/python
-RUN=/chemin/du/run
+RUN=/path/to/run
 
-bench/competitors/prepare_weights.sh                     # GGUF Q4_0 pur, Q4_K_M, tête MTP Q4_0
-python3 -I bench/competitors/weights_report.py FICHIERS… > "$RUN/weights.json"
+bench/competitors/prepare_weights.sh                     # pure Q4_0 GGUF, Q4_K_M, Q4_0 MTP head
+python3 -I bench/competitors/weights_report.py FILES… > "$RUN/weights.json"
 $VENV -I bench/competitors/prompts.py build "$RUN/prompts"
 
-bench/competitors/night.sh validate "$RUN"   # essai court, puis relecture
-bench/competitors/night.sh 1 "$RUN"          # réglage, freeze, eval-S, eval-M
-bench/competitors/night.sh 2 "$RUN"          # qualité, échantillonné, 256k
+bench/competitors/night.sh validate "$RUN"   # short trial, then reread
+bench/competitors/night.sh 1 "$RUN"          # tuning, freeze, eval-S, eval-M
+bench/competitors/night.sh 2 "$RUN"          # quality, sampled, 256k
 ```
 
-Relancer une nuit interrompue la reprend : les plans déjà tirés sont
-réutilisés, les entrées terminées sautées, un gel écrit n'est pas refait.
-La reprise et l'analyse ignorent avec avertissement une unique dernière ligne
-JSON tronquée de `results.jsonl`, sans fin de ligne. Toute corruption au milieu
-du fichier reste fatale. La reprise retire ce fragment avant d'ajouter des
-résultats ; l'analyse laisse le journal intact.
+Rerunning an interrupted night resumes it: plans already drawn are reused,
+finished entries are skipped, and a written freeze is not redone.
+Resume and analysis ignore, with a warning, a single truncated final JSON line
+of `results.jsonl` that has no line ending. Any corruption in the middle of
+the file stays fatal. Resume removes this fragment before appending results;
+the analysis leaves the journal untouched.
 
-Avant la nuit 1, l'essai de validation fixe `usage_counts_eos` de chaque
-moteur dans `matrix.json` : sans cette convention, aucun débit n'est exact
-et le gel s'arrête.
+Before night 1, the validation trial sets each engine's `usage_counts_eos`
+in `matrix.json`: without this convention, no throughput is exact and the
+freeze stops.
 
-Le gel ne conserve le défaut sans réglage que si toutes les répétitions de
-tous les candidats divergent **de façon prouvée** de leur référence AR
-admissible (`greedy_identity == false`), avec les autres preuves vraies et un
-débit exact disponible. Une identité absente, une référence absente ou non
-admissible, ou un débit approximatif arrête le gel ; ce n'est pas une divergence.
+The freeze keeps the untuned default only if all repeats of all candidates
+diverge **provably** from their admissible AR reference
+(`greedy_identity == false`), with the other proofs true and an exact
+throughput available. A missing identity, a missing or inadmissible
+reference, or an approximate throughput stops the freeze; it is not a divergence.
 
-`eval-S` utilise trois blocs de douze prompts disjoints, soit 36 prompts vus
-une seule fois par configuration : six chats, trois documents Rust 4k et trois
-proses 4k par bloc. `prompt_sets[block]` remplace les prompts de la classe pour
-toutes les configurations du bloc ; sa longueur doit égaler `blocks`. Le
-premier ensemble reste `chat-1..6`, `code4k-1..3`, `prose4k-1..3`. Les autres
-phases, dont `sampled-S` avec les douze prompts historiques de la classe S,
-gardent leurs tirages. Le nombre de générations longues passe de 60 à 36 par
-configuration (×0,6), hors sondes TTFT.
+`eval-S` uses three blocks of twelve disjoint prompts, i.e. 36 prompts seen
+only once per configuration: six chats, three 4k Rust documents and three 4k
+prose texts per block. `prompt_sets[block]` replaces the class's prompts for
+all configurations of the block; its length must equal `blocks`. The first
+set stays `chat-1..6`, `code4k-1..3`, `prose4k-1..3`. The other phases,
+including `sampled-S` with the twelve historical prompts of class S, keep
+their draws. The number of long generations goes from 60 to 36 per
+configuration (×0.6), TTFT probes excluded.
 
-Le champ de phase `ttft_repeats` ajoute deux sondes de huit tokens pour
-chaque document 4k des configurations `sar-ar`, `llq40-ar`, `llkm-ar`, `mlx-ar`
-et `llmd-ar`, soit trois observations TTFT avec la requête longue. Ces requêtes
-`ttft_only` passent après toutes les requêtes longues de l’entrée, mélangées
-entre elles, avec des répétitions et nonces distincts, communs entre AR appariés.
-La médiane TTFT AR mélange requêtes longues et sondes. Un échec de sonde ne
-peut abandonner une génération longue déjà mesurée. Elles
-suivent le même chemin SSE et les mêmes preuves d'entrée, de sortie non vide
-et d'absence de cache. Leur budget propre est vérifié : huit tokens suffisent,
-aucune preuve ne leur impose les 400 tokens des générations normales.
-Elles alimentent uniquement le TTFT 4k, jamais le débit, les latences de
-génération, l'identité greedy ou le gel ; elles ne raccourcissent pas L.
-Les diagnostics d'admissibilité les comptent séparément (`ttft_only`), sans
-les signaler comme générations anormalement courtes ou approximatives.
+The phase field `ttft_repeats` adds two eight-token probes for each 4k
+document of the configurations `sar-ar`, `llq40-ar`, `llkm-ar`, `mlx-ar`
+and `llmd-ar`, i.e. three TTFT observations with the long request. These
+`ttft_only` requests run after all the entry's long requests, shuffled among
+themselves, with distinct repeats and nonces, shared between paired ARs.
+The AR median TTFT mixes long requests and probes. A probe failure cannot
+discard an already measured long generation. They follow the same SSE path
+and the same input, non-empty output and no-cache proofs. Their own budget
+is checked: eight tokens suffice, and no proof requires them to produce the
+400 tokens of normal generations.
+They feed only the 4k TTFT, never throughput, generation latencies, greedy
+identity or the freeze; they do not shorten L.
+The admissibility diagnostics count them separately (`ttft_only`), without
+flagging them as abnormally short or approximate generations.
 
-Le bootstrap apparié reconnaît les prompts imbriqués dans les blocs : il tire
-les blocs avec remise, puis les prompts de chaque bloc tiré, puis leurs clés
-avec remise. Le chemin croisé historique conserve exactement ses tirages.
-Un mélange de prompts propres à un seul bloc et de prompts présents dans
-plusieurs blocs parmi les paires disponibles est refusé explicitement.
-En plan imbriqué, le verdict reste « indistinct » sauf si l’IC exclut 1 et si
-l’écart au ratio 1 atteint 5 %. Avec 3 blocs, la couverture mesurée par Monte
-Carlo est de 92–97 % sans effet bloc, et de 73–82 % si l’effet bloc est
-comparable à l’effet prompt : les tableaux signalent « IC approximatif (3 blocs) ».
-Les paires manquantes ne comptent que les clés prévues pour les deux configurations.
+The paired bootstrap recognizes prompts nested in blocks: it draws the
+blocks with replacement, then the prompts of each drawn block, then their
+keys with replacement. The historical crossed path keeps its draws exactly.
+A mix of prompts specific to a single block and prompts present in several
+blocks among the available pairs is explicitly rejected.
+In a nested plan, the verdict stays "indistinct" unless the CI excludes 1 and
+the gap from ratio 1 reaches 5%. With 3 blocks, the coverage measured by Monte
+Carlo is 92–97% with no block effect, and 73–82% if the block effect is
+comparable to the prompt effect: the tables flag "approximate CI (3 blocks)".
+Missing pairs count only the keys planned for both configurations.
 
-Les nouvelles proses utilisent les rangs admissibles wiki 4 à 9 : le rang 3
-reste réservé au réglage, `wikicat` commence à 10. L'auto-test contrôle cette
-séparation. Les six nouveaux fichiers Rust sont distincts des sources
-existantes et hors de `core/src`, concaténé pour le contexte long ; `build`
-refuse une source Rust trop courte avant de la découper.
+The new prose texts use the admissible wiki ranks 4 to 9: rank 3 stays
+reserved for tuning, `wikicat` starts at 10. The self-test checks this
+separation. The six new Rust files are distinct from the existing sources
+and outside `core/src`, which is concatenated for the long context; `build`
+rejects a Rust source that is too short before cutting it.
 
-Préparer un **nouveau dossier de run** pour ce plan : reconstruire
-`prompts/prompts.json` avec `prompts.py build`, puis régénérer
-`prompts/expected.json` avec `prompts.py expect` pour chaque plan publié,
-sondes courtes comprises. Les empreintes de contenu et d'ids sont calculées
-à partir des sources et des tokenizers locaux ; aucune valeur de remplacement
-n'est fournie si le corpus wikitext est absent. Les SHA-256 publiés du corpus
-restent inchangés. Un ancien run garde ses plans, sa matrice et ses empreintes.
+Prepare a **new run directory** for this plan: rebuild
+`prompts/prompts.json` with `prompts.py build`, then regenerate
+`prompts/expected.json` with `prompts.py expect` for each published plan,
+short probes included. The content and id fingerprints are computed
+from the local sources and tokenizers; no replacement value is supplied if
+the wikitext corpus is missing. The published SHA-256 values of the corpus
+stay unchanged. An old run keeps its plans, matrix and fingerprints.
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `client.py` | une requête SSE chronométrée, HTTP/1.1 sur socket brut, fragments bruts conservés |
-| `campaign.py` | campagne autonome : gel, file entrelacée, portes de charge, reprise, `--dry-run` |
-| `run_matrix.py` | `env`, `plan` (graine publiée), `run` (reprise idempotente), `freeze` (règle de sélection), `reuse-freeze` (réglages sur protocole courant) |
-| `matrix.json` | configurations, grille de réglage, phases, valeurs neutres et convention EOS par moteur |
-| `prompts.py` | prompts neufs à longueur au plus la cible, empreintes attendues (bloquantes) |
-| `launch_*.sh`, `paths.sh`, `config.py` | commande complète de chaque moteur, chemins locaux |
-| `sensors.py` | un collecteur macmon continu, journal brut et agrégats par requête |
-| `budget.py` | temps consommé par phase, journal brut ou gzip, en minutes |
-| `memwatch.py` | `phys_footprint` et maximum à vie (`proc_pid_rusage`), `vmmap`, `vm_stat` |
-| `analyze.py` | admissibilité, comptage par événement, T1/T2/T3, bootstrap apparié |
-| `quality.py`, `quality_llama.sh` | ids du corpus, perplexité au protocole `llama-perplexity`, KL, `llama-bench` |
+| `client.py` | one timed SSE request, HTTP/1.1 over a raw socket, raw fragments kept |
+| `campaign.py` | autonomous campaign: freeze, interleaved queue, load gates, resume, `--dry-run` |
+| `run_matrix.py` | `env`, `plan` (published seed), `run` (idempotent resume), `freeze` (selection rule), `reuse-freeze` (settings on the current protocol) |
+| `matrix.json` | configurations, tuning grid, phases, neutral values and per-engine EOS convention |
+| `prompts.py` | fresh prompts of length at most the target, expected fingerprints (blocking) |
+| `launch_*.sh`, `paths.sh`, `config.py` | full command of each engine, local paths |
+| `sensors.py` | one continuous macmon collector, raw journal and per-request aggregates |
+| `budget.py` | time spent per phase, raw or gzip journal, in minutes |
+| `memwatch.py` | `phys_footprint` and lifetime maximum (`proc_pid_rusage`), `vmmap`, `vm_stat` |
+| `analyze.py` | admissibility, per-event counting, T1/T2/T3, paired bootstrap |
+| `quality.py`, `quality_llama.sh` | corpus ids, perplexity under the `llama-perplexity` protocol, KL, `llama-bench` |
 
-Auto-tests : `client.py`, `run_matrix.py`, `analyze.py`, `results.py`, `memwatch.py` et
-`weights_report.py` lancés sans argument (`python3 -I -B …`) ; `prompts.py`
-vérifie ses vecteurs et ses sources disjointes à chaque lancement, et sans
-argument affiche le résultat de cet auto-test. Ces tests utilisent la stdlib
-et des données synthétiques, sans moteur ni modèle. Les variables de chemins
-de `paths.sh` doivent être définies, même si les fichiers ne sont pas ouverts.
-Les tests de plan comparent les empreintes historiques des cinq autres phases ;
-ceux d'analyse vérifient le résultat et l'état du générateur aléatoire croisés,
-l'effet de bloc imbriqué, le refus du mélange et l'exclusion des sondes du gel.
+Self-tests: `client.py`, `run_matrix.py`, `analyze.py`, `results.py`, `memwatch.py` and
+`weights_report.py` run with no argument (`python3 -I -B …`); `prompts.py`
+checks its vectors and its disjoint sources on every run, and with no
+argument prints the result of this self-test. These tests use the stdlib
+and synthetic data, with no engine or model. The path variables of
+`paths.sh` must be defined, even if the files are not opened.
+The plan tests compare the historical fingerprints of the five other phases;
+the analysis tests check the crossed result and random generator state,
+the nested block effect, the rejection of the mix and the exclusion of probes from the freeze.
 
-La campagne refuse de démarrer ou s’arrête si `pmset` indique la batterie ou
-le mode basse consommation ; elle se reprend après correction. L’alimentation
-est contrôlée avant et après le chargement, avant chaque requête hors
-chronométrage et avant `entry_done`. La reprise rejoue toute l’entrée interrompue
-et marque ses lignes antérieures `superseded`. L’état est enregistré dans
-l’environnement, chaque chargement et la ligne `unload`. Une erreur de lecture
-de `pmset` est consignée sans bloquer. Les nuits `2` et `partial` contrôlent aussi
-l’alimentation avant la qualité et entre ses sous-étapes (ids, PPL/KL,
-llama-bench et PPL MLX). Une infrastructure indisponible (port occupé, échecs
-de bind épuisés) arrête la nuit avec un code non nul. Un plan vide est refusé.
+The campaign refuses to start or stops if `pmset` reports battery or
+low-power mode; it resumes after correction. Power is checked before and
+after loading, before each request outside the timing, and before `entry_done`.
+Resume replays the whole interrupted entry and marks its earlier rows
+`superseded`. The state is recorded in the environment, each load and the
+`unload` row. A `pmset` read error is logged without blocking. Nights `2` and
+`partial` also check power before the quality step and between its sub-steps
+(ids, PPL/KL, llama-bench and MLX PPL). Unavailable infrastructure (busy
+port, bind failures exhausted) stops the night with a nonzero code. An empty
+plan is rejected.
 
-Un seul `macmon pipe -i 1000` accompagne tout `run`, y compris les pauses et
-chargements. `sensors.jsonl` conserve ses lignes brutes ; les mesures et chauffes
-reçoivent températures CPU/GPU début, maximum, fin et moyenne, fréquence GPU
-médiane, activité GPU médiane, puissance système moyenne, usage CPU moyen
-(`cpu_usage_pct` brut de macmon, fraction) et nombre d’échantillons. Seuls les
-échantillons reçus pendant la requête sont agrégés. Capteur absent, arrêté ou
-valeur zéro : champ nul, sans échec de la campagne. Les relevés ponctuels de
-ventilateurs conservent toutefois `rpm: 0` (ventilateur arrêté) ; seule une
-valeur absente devient nulle. Une requête sans échantillon
-a un compteur nul et des métriques nulles. En plan imbriqué sans répétition
-comparable, l’analyse publie la moyenne des températures GPU moyennes et la
-médiane des fréquences GPU médianes des requêtes, par position de bloc.
+A single `macmon pipe -i 1000` accompanies the whole `run`, pauses and
+loads included. `sensors.jsonl` keeps its raw lines; measurements and warmups
+receive start, maximum, end and mean CPU/GPU temperatures, median GPU
+frequency, median GPU activity, mean system power, mean CPU usage
+(macmon's raw `cpu_usage_pct`, a fraction) and the number of samples. Only
+samples received during the request are aggregated. Sensor missing, stopped
+or zero value: null field, with no campaign failure. One-off fan readings
+nevertheless keep `rpm: 0` (fan stopped); only a missing value becomes null.
+A request without samples has a zero counter and zero metrics. In a nested
+plan without a comparable repeat, the analysis publishes the mean of the
+requests' mean GPU temperatures and the median of their median GPU
+frequencies, per block position.
 
-Avant chaque chargement, le GPU doit présenter trois lectures distinctes sous
-`busy_gpu_ratio` (0,2). L’attente est bornée par `busy_wait_max_s` (300 s),
-consignée dans `busy_wait_s` ; à expiration, `machine_busy` vaut vrai et l’entrée
-continue. Sans capteur d’activité utilisable, l’attente est omise.
-`cooldown_mode: fixed` conserve l’attente historique. Le mode optionnel `sensor`
-attend au moins `cooldown_min_s`, puis une température GPU réelle inférieure ou
-égale à `cooldown_target_gpu_c` (45 °C), au plus `cooldown_max_s` depuis le début
-de la pause ; sans température, il reprend le comportement `fixed`. Ces valeurs
-sont dans `matrix.json`. Le mode `sensor` reste à valider sur secteur avant
-activation. `warmup_max_tokens`, facultatif dans une classe, fixe son budget de
-chauffe ; son absence conserve le budget habituel.
+Before each load, the GPU must show three distinct readings under
+`busy_gpu_ratio` (0.2). The wait is bounded by `busy_wait_max_s` (300 s),
+recorded in `busy_wait_s`; on expiry, `machine_busy` is true and the entry
+continues. Without a usable activity sensor, the wait is skipped.
+`cooldown_mode: fixed` keeps the historical wait. The optional `sensor` mode
+waits at least `cooldown_min_s`, then for a real GPU temperature at or below
+`cooldown_target_gpu_c` (45 °C), at most `cooldown_max_s` from the start
+of the pause; without a temperature, it falls back to `fixed` behavior. These values
+are in `matrix.json`. The `sensor` mode still has to be validated on mains power before
+activation. `warmup_max_tokens`, optional in a class, sets its warmup
+budget; when absent, the usual budget is kept.
 
-Pour un checkpoint changé, reprendre les réglages d’un ancien gel dans un
-**nouveau** dossier de run, reconstruire ses prompts et lancer :
+For a changed checkpoint, reuse the settings of an old freeze in a
+**new** run directory, rebuild its prompts and run:
 
 ```sh
-export BENCH_MLX_CKPT=/chemin/vers/le/checkpoint
-python3 -I -B bench/competitors/run_matrix.py reuse-freeze "$RUN" "$ANCIEN_GEL"
-# Reconstruire les prompts du nouveau run avant la nuit.
+export BENCH_MLX_CKPT=/path/to/the/checkpoint
+python3 -I -B bench/competitors/run_matrix.py reuse-freeze "$RUN" "$OLD_FREEZE"
+# Rebuild the new run's prompts before the night.
 bench/competitors/night.sh partial "$RUN"
 python3 -I -B bench/competitors/budget.py "$RUN"
 ```
 
-`BENCH_MLX_CKPT` surcharge le chemin commun aux lanceurs saragossa et MLX, aux
-prompts et à la qualité ; `environment()` enregistre le chemin effectif.
-Sans cette variable, les chemins actuels restent utilisés. `partial` exige
-`matrix.frozen.json` avec `phases.eval-S.prompt_sets` ; un ancien protocole
-est refusé avec le code 2. `reuse-freeze` reprend uniquement les `configs.*.slots`
-renseignés par `freeze`, sur le `matrix.json` courant, et consigne le SHA-256 de
-l’ancien gel dans `reuse_freeze_sha256`. Une configuration ou un slot gelé
-disparu est refusé, comme une destination déjà gelée. Les phases, prompts et
-autres paramètres courants sont conservés. Aucun réglage n’est remesuré.
-La nuit enchaîne qualité, `eval-S`, `sampled-S` et `eval-L-mlx` (sar-ar, sar-mtp, sar-dflash, mlx-ar). Un ancien gel
-sans cette dernière phase reprend les paramètres de sa phase `eval-L` avec ces
-quatre configurations. Les auto-tests de `run_matrix.py` et `analyze.py` précèdent
-toute étape de `night.sh`.
+`BENCH_MLX_CKPT` overrides the path shared by the saragossa and MLX launchers, the
+prompts and the quality step; `environment()` records the effective path.
+Without this variable, the current paths are used. `partial` requires
+`matrix.frozen.json` with `phases.eval-S.prompt_sets`; an old protocol
+is rejected with code 2. `reuse-freeze` takes only the `configs.*.slots`
+filled in by `freeze`, on the current `matrix.json`, and records the SHA-256 of
+the old freeze in `reuse_freeze_sha256`. A vanished configuration or frozen
+slot is rejected, as is a destination that is already frozen. The current phases,
+prompts and other parameters are kept. No setting is remeasured.
+The night chains quality, `eval-S`, `sampled-S` and `eval-L-mlx` (sar-ar, sar-mtp, sar-dflash, mlx-ar). An old freeze
+without this last phase takes the parameters of its `eval-L` phase for these
+four configurations. The self-tests of `run_matrix.py` and `analyze.py` precede
+every step of `night.sh`.
 
-`budget.py` additionne pauses (attente d’occupation comprise), chargements,
-chauffes, sondes TTFT et de cache, prefill et génération des requêtes longues.
-Une requête sans événement de sortie compte toute sa durée en prefill et zéro
-en génération. Il compte toutes les tentatives réellement effectuées, même
-remplacées à la reprise ; le total exclut les coûts sans durée enregistrée, notamment les arrêts
-et les preuves HTTP.
+`budget.py` adds up pauses (busy wait included), loads, warmups, TTFT and
+cache probes, prefill and generation of the long requests.
+A request without an output event counts its whole duration as prefill and zero
+as generation. It counts all attempts actually made, even those
+replaced at resume; the total excludes costs with no recorded duration, notably stops
+and HTTP proofs.
 
-Les outils `tools/quant/opt_quant.py` et `tools/quant/convert_ls.py` ajustent la
-quantification u4 gs64 depuis un BF16 avec un checkpoint u4 comme template :
-`VENV_PY -I -B tools/quant/convert_ls.py --src BF16 --template U4 --dst NOUVEAU`.
-La destination doit être inexistante ; toutes les clés BF16 sont vérifiées
-avant sa création. Sans argument, leurs auto-tests utilisent la stdlib ; l’oracle scalaire couvre l’ajustement partagé et les échelles
-négatives, sans valider l’exécution tensorielle MLX ni lancer de conversion.
-`sensors.py`, `budget.py` et `night_checks.py` ont également un auto-test sans
-argument ; les lanceurs sont vérifiés sur des copies avec exécutables factices.
+The tools `tools/quant/opt_quant.py` and `tools/quant/convert_ls.py` tune the
+u4 gs64 quantization from a BF16 with a u4 checkpoint as template:
+`VENV_PY -I -B tools/quant/convert_ls.py --src BF16 --template U4 --dst NEW`.
+The destination must not exist; all BF16 keys are checked
+before it is created. With no argument, their self-tests use the stdlib; the scalar oracle covers the shared tuning and negative
+scales, without validating MLX tensor execution or running a conversion.
+`sensors.py`, `budget.py` and `night_checks.py` also have a self-test with no
+argument; the launchers are checked on copies with dummy executables.
 
-## Campagne autonome (une commande, une nuit)
+## Autonomous campaign (one command, one night)
 
-`campaign.py` enchaîne seul toute une campagne de publication et n'écrit que
-des données brutes ; l'analyse se fait ensuite, hors de la nuit. Stdlib seule
-(`python3 -I`), sauf la découpe des prompts, faite une fois avec le venv mlx-lm.
+`campaign.py` chains a whole publication campaign on its own and writes only
+raw data; the analysis happens afterwards, outside the night. Stdlib only
+(`python3 -I`), except the prompt cutting, done once with the mlx-lm venv.
 
 ```sh
-export BENCH_SCRATCH=/chemin/du/scratch   # contient ext-engines/, gpu.lock, build.lock
+export BENCH_SCRATCH=/path/to/scratch   # contains ext-engines/, gpu.lock, build.lock
 python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit" --dry-run
 python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 ```
 
-- **Lancement** : compile `origin/main` dans le worktree détaché
-  `.claude/worktrees/campagne-bin` sous `build.lock` (`--saragossa-bin` pour
-  un binaire existant), découpe les prompts de longueur cible 512/4096/16384 tokens (template et nonce
-  compris ; la longueur effective vaut 16 383 pour la cible 16 384), calcule les SHA-256 des poids, puis écrit
-  `freeze.json` : plan figé, commits, versions, source et réglages de chaque
-  moteur, binaires, matériel, macOS. `--reps` (3), `--models`, `--configs` et
-  `--lengths` restreignent la campagne.
-- **Ordre** : par modèle (cache de pages chaud), les configurations passent en
-  round-robin, ordre inversé à chaque répétition (ABBA). Tous les concurrents
-  passent avant saragossa, compilé à son premier tour (`--saragossa-commit`
-  note le commit d'un binaire fourni). Une entrée = un
-  chargement, une chauffe non comptée, une requête de 256 tokens par longueur.
-- **Portes** : la campagne tient `tools/gpulock.py` du début à la fin (priorité 2), sans laisser d’autre travail GPU s’intercaler, et crée `bench-en-cours` ; avant chaque
-  requête, loadavg < 2 et aucun autre processus > 50 % CPU, sinon attente sans
-  limite. Thermique (`pmset`, macmon) et pression mémoire sont notées.
-  Refroidissement entre entrées : 45 s, puis GPU ≤ 50 °C, au plus 5 min.
-- **Watchdog** : délai de chargement (40 min), délai absolu par requête
-  (30 min), `SIGALRM` de secours. Seuls les serveurs lancés par la campagne et
-  leurs descendants sont arrêtés, y compris sur SIGINT/SIGTERM/SIGHUP.
-- **Reprise** : relancer la même commande. `journal.jsonl` est append-only ;
-  une entrée close (`entry_done`) est sautée, une entrée interrompue est
-  rejouée avec un nouvel `attempt`. Deux échecs de chargement d'une même
-  configuration sautent ses répétitions restantes.
-- **Données** : `RUN_DIR/freeze.json`, `journal.jsonl` (chargements, chauffes,
-  mesures avec événements SSE horodatés, preuves d'intégrité, portes),
-  `prompts/<modèle>.json`, `logs/` (sortie des serveurs), puis `summary.json`
-  (mesures OK/échouées, aucune conclusion) et `DONE`.
-- **`--dry-run`** (quelques secondes) : moteurs lançables (`--version`), poids
-  présents, prompts découpés, port libre, plan et durée estimée dans
-  `freeze-dryrun.json`. Un format absent est noté « non supporté » et sauté.
+- **Startup**: builds `origin/main` in the detached worktree
+  `.claude/worktrees/campagne-bin` under `build.lock` (`--saragossa-bin` for
+  an existing binary), cuts the prompts of target length 512/4096/16384 tokens (template and nonce
+  included; the effective length is 16,383 for the 16,384 target), computes the SHA-256 of the weights, then writes
+  `freeze.json`: frozen plan, commits, versions, source and settings of each
+  engine, binaries, hardware, macOS. `--reps` (3), `--models`, `--configs` and
+  `--lengths` restrict the campaign.
+- **Order**: per model (warm page cache), configurations go round-robin,
+  with the order reversed at each repeat (ABBA). All competitors
+  go before saragossa, built at its first turn (`--saragossa-commit`
+  records the commit of a supplied binary). One entry = one
+  load, one uncounted warmup, one 256-token request per length.
+- **Gates**: the campaign holds `tools/gpulock.py` from start to finish (priority 2), without letting any other GPU work interleave, and creates `bench-en-cours`; before each
+  request, loadavg < 2 and no other process above 50% CPU, otherwise an unbounded wait.
+  Thermal state (`pmset`, macmon) and memory pressure are recorded.
+  Cooldown between entries: 45 s, then GPU ≤ 50 °C, at most 5 min.
+- **Watchdog**: load timeout (40 min), absolute per-request timeout
+  (30 min), `SIGALRM` as a safety net. Only servers launched by the campaign and
+  their descendants are stopped, including on SIGINT/SIGTERM/SIGHUP.
+- **Resume**: rerun the same command. `journal.jsonl` is append-only;
+  a closed entry (`entry_done`) is skipped, an interrupted entry is
+  replayed with a new `attempt`. Two load failures of the same
+  configuration skip its remaining repeats.
+- **Data**: `RUN_DIR/freeze.json`, `journal.jsonl` (loads, warmups,
+  measurements with timestamped SSE events, integrity proofs, gates),
+  `prompts/<model>.json`, `logs/` (server output), then `summary.json`
+  (measurements OK/failed, no conclusion) and `DONE`.
+- **`--dry-run`** (a few seconds): launchable engines (`--version`), weights
+  present, prompts cut, free port, plan and estimated duration in
+  `freeze-dryrun.json`. A missing format is noted as "unsupported" and skipped.
 
-Moteurs (dans `$BENCH_SCRATCH/ext-engines/<moteur>/`, versions officielles) :
-llama.cpp b12359 (= 1.0.0), mlx-lm 0.32.2 (venv dédié, `mlx-ar`), mlx-vlm 0.8.0
-(venv dédié, `mlx-mtp` et `mlx-dflash` : drafters préparés dans
-`ext-engines/mlx-vlm/drafters/` par `mlx_vlm.convert` et `mlx_vlm.split_mtp`,
-recette dans `SOURCES`), llmd 20261114.0,
-Ollama 0.40.16 (`ollama serve` lancé et arrêté par la campagne, modèles créés
-depuis les GGUF locaux dans un `OLLAMA_MODELS` isolé), mistral.rs 0.9.5.
-La source de chaque réglage est écrite dans `freeze.json`.
+Engines (in `$BENCH_SCRATCH/ext-engines/<engine>/`, official versions):
+llama.cpp b12359 (= 1.0.0), mlx-lm 0.32.2 (dedicated venv, `mlx-ar`), mlx-vlm 0.8.0
+(dedicated venv, `mlx-mtp` and `mlx-dflash`: drafters prepared in
+`ext-engines/mlx-vlm/drafters/` by `mlx_vlm.convert` and `mlx_vlm.split_mtp`,
+recipe in `SOURCES`), llmd 20261114.0,
+Ollama 0.40.16 (`ollama serve` started and stopped by the campaign, models created
+from the local GGUFs in an isolated `OLLAMA_MODELS`), mistral.rs 0.9.5.
+The source of each setting is written in `freeze.json`.

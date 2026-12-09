@@ -1,7 +1,7 @@
-"""Calibration irréversible des logits image Qwen dense, sans encodeur ni réseau.
+"""Irreversible calibration of the dense Qwen image logits, without encoder or network.
 
-Charge une couche à la fois, exécute le prefill puis 16 pas imposés avec le
-cache Transformers. La calibration est publiée avant toute comparaison Rust.
+Loads one layer at a time, runs the prefill then 16 forced steps with the
+Transformers cache. The calibration is published before any Rust comparison.
 """
 import argparse
 import gc
@@ -27,8 +27,8 @@ def main():
     args = parser.parse_args()
     output = args.fixtures / "llm-calibration.json"
     if output.exists():
-        raise RuntimeError("calibration déjà figée ; recalibrage interdit")
-    # Le timeout du verrou borne seulement la file : borner aussi le ticket actif.
+        raise RuntimeError("calibration already frozen; recalibration forbidden")
+    # The lock timeout only bounds the queue: also bound the active ticket.
     if args.device == "mps":
         signal.alarm(1740)
     import numpy as np
@@ -47,7 +47,7 @@ def main():
     environment["llm_script_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     raw = json.loads((args.model / "config.json").read_bytes())
     if raw["model_type"] != "qwen3_5":
-        raise ValueError("calibration dense BF16 seulement ; quantifié exige une référence déquantifiée distincte")
+        raise ValueError("dense BF16 calibration only; a quantized model requires a separate dequantized reference")
     config = Qwen3_5TextConfig(**raw["text_config"])
     config._attn_implementation = "eager"
     mapping = json.loads((args.model / "model.safetensors.index.json").read_bytes())["weight_map"]
@@ -64,7 +64,7 @@ def main():
         with safe_open(args.model / mapping[name], framework="pt", device="cpu") as shard:
             value = shard.get_tensor(name)
         if value.dtype != torch.bfloat16:
-            raise ValueError(f"poids non BF16 : {name}")
+            raise ValueError(f"non-BF16 weights: {name}")
         if name not in weight_hashes:
             weight_hashes[name] = hashlib.sha256(value.view(torch.uint8).numpy().tobytes()).hexdigest()
         return value.to(device=device, dtype=dtype)
@@ -77,7 +77,7 @@ def main():
     @torch.inference_mode()
     def capture(dtype):
         started = time.monotonic()
-        # Embedding CPU : seuls les rangs utiles sont envoyés sur le GPU.
+        # CPU embedding: only the needed rows are sent to the GPU.
         embedding = tensor(prefix + "embed_tokens.weight", dtype, "cpu")
         hidden, positions = [], []
         for case in cases:
@@ -126,8 +126,8 @@ def main():
         norm = load(norm, prefix + "norm.", dtype)
         final = [norm(h[:, len(c["input_ids"]) - 1:]) for h, c in zip(hidden, cases)]
         del hidden, norm
-        # La tête f32 dépasse 4 Gio : borner chaque transfert MPS, sans
-        # tronquer le vocabulaire ni changer la somme sur hidden_size.
+        # The f32 head exceeds 4 GiB: bound each MPS transfer, without
+        # truncating the vocabulary or changing the sum over hidden_size.
         head = tensor("lm_head.weight", dtype, "cpu")
         pieces = [[] for _ in final]
         for start in range(0, config.vocab_size, 32768):

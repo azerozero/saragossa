@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests de la recopie de `tokenizer.json`, stdlib seule.
+"""Tests of the `tokenizer.json` copy, stdlib only.
 
     python3 -I -B test_tokenizer_sidecar.py
 """
@@ -28,7 +28,7 @@ def fails(call, needle):
     except SystemExit as error:
         assert needle in str(error), error
         return
-    raise AssertionError(f"échec attendu : {needle}")
+    raise AssertionError(f"expected failure: {needle}")
 
 
 def main():
@@ -40,10 +40,10 @@ def main():
         assert pretokenizer_regexes(src / "tokenizer.json") == [QWEN35]
         copy_tokenizer(src, dst)
         assert (dst / "tokenizer.json").read_bytes() == (src / "tokenizer.json").read_bytes()
-        # Réécriture façon `Qwen2Tokenizer.save_pretrained` : regex Qwen2.
+        # Rewrite in the style of `Qwen2Tokenizer.save_pretrained`: Qwen2 regex.
         (dst / "tokenizer.json").write_text(json.dumps(spec(QWEN2)))
         fails(lambda: check_tokenizer(src, dst), "regex du pré-tokenizer réécrite")
-        # Même regex mais fichier reformaté : refusé aussi.
+        # Same regex but reformatted file: also rejected.
         (dst / "tokenizer.json").write_text(json.dumps(spec(QWEN35)))
         fails(lambda: check_tokenizer(src, dst), "octet à octet")
         (dst / "tokenizer.json").unlink()

@@ -1,11 +1,11 @@
-# Qwen3.8-Flash-Next : conversion FP8 → MLX affine « q4e8 »
+# Qwen3.8-Flash-Next: FP8 to MLX affine "q4e8" conversion
 
-Étape 0 du portage `qwen4_exp`. Elle produit une sortie au format MLX, mais le
-loader ne la charge pas encore : il refuse `output_gate_type=sigmoid`, et
-l'hyper-connection, QSA et le PLE ne sont pas portés. Cette étape valide les
-tenseurs, pas l'inférence.
+Step 0 of the `qwen4_exp` port. It produces output in MLX format, but the
+loader does not load it yet: it rejects `output_gate_type=sigmoid`, and the
+hyper-connection, QSA and PLE are not ported. This step validates the
+tensors, not inference.
 
-## Commande
+## Command
 
 ```bash
 saragossa convert-qwen4exp \
@@ -16,169 +16,168 @@ saragossa convert-qwen4exp \
   --converter-commit "$(git rev-parse HEAD)"
 ```
 
-La source et la destination doivent être deux dossiers distincts, y compris à
-travers un lien symbolique.
+The source and destination must be two distinct folders, including through a
+symbolic link.
 
-Options :
+Options:
 
-- `--plan` produit l'inventaire et le plan sans rien écrire ;
-- `--only <unité,…>` traite seulement les unités listées (pilote, sans
-  finalisation) ;
-- `--verify` impose une vérification sha256 complète des shards déjà
-  terminés.
+- `--plan` produces the inventory and the plan without writing anything;
+- `--only <unit,...>` processes only the listed units (pilot, no
+  finalization);
+- `--verify` forces a full sha256 check of the shards already completed.
 
-**Reprise.**
+**Resume.**
 
-- Un shard terminé est sauté sur sa taille. La finalisation rehache tous les
-  fichiers ; un shard divergent est retiré du journal, et la commande échoue
-  pour qu'une relance le réécrive.
-- Les segments n-gram sont toujours rehachés, même sans `--verify`. Un fichier
-  absent, tronqué ou altéré entraîne la recopie des segments touchés.
-- La reprise est refusée si la révision source, l'index, la config, la
-  version des règles ou les paramètres numériques changent.
-- Le sha du binaire et le commit du convertisseur sont consignés au
-  manifeste, mais ne bloquent pas la reprise.
+- A completed shard is skipped based on its size. Finalization rehashes all
+  files; a diverging shard is removed from the journal, and the command fails
+  so that a rerun rewrites it.
+- The n-gram segments are always rehashed, even without `--verify`. A missing,
+  truncated or altered file causes the affected segments to be copied again.
+- Resume is refused if the source revision, the index, the config, the rules
+  version or the numeric parameters change.
+- The binary sha and the converter commit are recorded in the manifest, but
+  do not block resume.
 
-## Format de sortie
+## Output format
 
-| tenseurs | format |
+| tensors | format |
 |---|---|
-| experts routés, tronc et MTP (75 264 matrices FP8) | u4 gs64, `switch_mlp.{gate,up,down}_proj` empilés `[512, rows, packed]` |
-| matrices denses (525) | u8 gs64 |
-| `lm_head` | u6 gs64, flux de bits : `.weight U32 [248320,480]`, scales et biais `[248320,40]` |
-| routeurs, gates, `block_inject`, `in_proj_a/b`, normes, conv, `A_log`, `dt_bias` (570) | copie à l'octet |
-| buffers I64 du hachage n-gram (3) | I64, copie à l'octet |
-| `ngram_embedding.weight_scale` (1) | scalaire BF16, copie à l'octet, repris dans `ngram/meta.json` |
-| table n-gram (128 shards) | `ngram/ngram_e4m3.bin`, `[320 001 536, 160]` E4M3FN compact |
-| vision (333) | exclue |
+| routed experts, trunk and MTP (75 264 FP8 matrices) | u4 gs64, `switch_mlp.{gate,up,down}_proj` stacked `[512, rows, packed]` |
+| dense matrices (525) | u8 gs64 |
+| `lm_head` | u6 gs64, bit stream: `.weight U32 [248320,480]`, scales and biases `[248320,40]` |
+| routers, gates, `block_inject`, `in_proj_a/b`, norms, conv, `A_log`, `dt_bias` (570) | byte copy |
+| n-gram hash I64 buffers (3) | I64, byte copy |
+| `ngram_embedding.weight_scale` (1) | BF16 scalar, byte copy, carried over into `ngram/meta.json` |
+| n-gram table (128 shards) | `ngram/ngram_e4m3.bin`, `[320 001 536, 160]` compact E4M3FN |
+| vision (333) | excluded |
 
-Le décodage des experts FP8 suit `w = e4m3 × weight_scale_inv`, avec une
-échelle bf16 par bloc de 128×128.
+FP8 expert decoding follows `w = e4m3 × weight_scale_inv`, with one bf16 scale
+per 128×128 block.
 
-Les codes valent `round((w − b) / s)`, calculés en f64 contre la scale `s` et
-le biais `b` déjà arrondis en bf16 :
+The codes are `round((w − b) / s)`, computed in f64 against the scale `s` and
+the bias `b` already rounded to bf16:
 
-- le biais est arrondi vers −∞ et la scale vers +∞, pour qu'aucun code ne soit
-  écrêté ;
-- l'étendue du groupe est calculée en f64 ;
-- un groupe dont la restitution sortirait de f32 est une erreur.
+- the bias is rounded toward −∞ and the scale toward +∞, so that no code is
+  clipped;
+- the group range is computed in f64;
+- a group whose reconstruction would fall outside f32 is an error.
 
-Les normes sont copiées à l'octet, mais deux conventions de lecture coexistent
-(voir le manifeste) :
+The norms are copied byte for byte, but two reading conventions coexist (see
+the manifest):
 
-- `Qwen4ExpTextRMSNorm` lit un gain `1 + w` : `hc_norm`, `q/k_norm`, normes de
-  l'indexeur et du PLE, `mtp.pre_fc_norm_*` ;
-- `linear_attn.norm` (`Qwen4ExpTextRMSNormGated`) lit un gain `w` direct.
+- `Qwen4ExpTextRMSNorm` reads a `1 + w` gain: `hc_norm`, `q/k_norm`, the
+  indexer and PLE norms, `mtp.pre_fc_norm_*`;
+- `linear_attn.norm` (`Qwen4ExpTextRMSNormGated`) reads a direct `w` gain.
 
-La couche PLE est lue dans `ple_layer_ids`.
+The PLE layer is read from `ple_layer_ids`.
 
-La table n-gram se lit avec `w = f32(e4m3) × weight_scale`, une échelle
-per-tensor unique valant `0x3951`, soit ≈ 1,99e-4. Les paramètres de hachage
-(seed 1234, multiplicateurs, nombres premiers des têtes, offsets) sont
-recalculés et comparés aux buffers du checkpoint.
+The n-gram table is read with `w = f32(e4m3) × weight_scale`, a single
+per-tensor scale equal to `0x3951`, that is ≈ 1.99e-4. The hashing parameters
+(seed 1234, multipliers, head primes, offsets) are recomputed and compared to
+the checkpoint buffers.
 
-## Conversion mesurée
+## Measured conversion
 
-Mesures faites sur M5 Max 128 Gio, le 5 nov. 2026, avec les règles
-`qwen4_exp-q4e8-v2`.
+Measurements made on an M5 Max 128 GiB, on 5 Nov 2026, with the
+`qwen4_exp-q4e8-v2` rules.
 
-- **Durée totale** : 720 s, relecture finale et sha256 de chaque fichier
-  compris. Une reprise complète sans `--verify` saute les 146 unités en 380 s :
-  elle rehache les 128 segments n-gram et tous les fichiers à la
-  finalisation, et retrouve des sha identiques.
-- **Pic de mémoire** : 515 Mo, mesuré par `/usr/bin/time -l` (`peak memory
-  footprint`). L'échantillonnage interne, fait blocs vivants, donne la même
-  valeur. Les lectures sont bornées, sans mmap de la source.
-- **Taille** : 125,83 Go, soit 117 Gio sur disque.
+- **Total time**: 720 s, including the final re-read and the sha256 of each
+  file. A full resume without `--verify` skips the 146 units in 380 s: it
+  rehashes the 128 n-gram segments and all files at finalization, and finds
+  identical shas.
+- **Peak memory**: 515 MB, measured by `/usr/bin/time -l` (`peak memory
+  footprint`). Internal sampling, done with live blocks, gives the same
+  value. Reads are bounded, with no mmap of the source.
+- **Size**: 125.83 GB, or 117 GiB on disk.
 
-| catégorie | octets |
+| category | bytes |
 |---|---|
-| experts u4 (tronc) | 67 947 724 800 |
-| experts u4 (MTP) | 1 415 577 600 |
-| denses u8 (tronc) | 4 498 227 200 |
-| denses u8 (MTP) | 94 699 520 |
-| lm_head u6 | 516 505 600 |
+| u4 experts (trunk) | 67 947 724 800 |
+| u4 experts (MTP) | 1 415 577 600 |
+| u8 dense (trunk) | 4 498 227 200 |
+| u8 dense (MTP) | 94 699 520 |
+| u6 lm_head | 516 505 600 |
 | copies | 159 626 778 |
-| table n-gram E4M3 | 51 200 245 760 |
+| E4M3 n-gram table | 51 200 245 760 |
 
-Erreur relative `‖W−dq(q(W))‖/‖W‖` des tenseurs, calculée avec les
-paramètres bf16 sérialisés :
+Relative error `‖W−dq(q(W))‖/‖W‖` of the tensors, computed with the
+serialized bf16 parameters:
 
-| tenseurs | erreur relative |
+| tensors | relative error |
 |---|---|
-| experts u4, par pile de 512 | 0,0903 à 0,0973 ; pire expert 0,1308 (`layers.5…gate_proj`) |
-| denses u8 | 0,0053 à 0,0087 |
-| lm_head u6 | 0,0223 |
+| u4 experts, per stack of 512 | 0.0903 to 0.0973; worst expert 0.1308 (`layers.5…gate_proj`) |
+| u8 dense | 0.0053 to 0.0087 |
+| u6 lm_head | 0.0223 |
 
-## Qualité contre la référence FP8
+## Quality against the FP8 reference
 
-**Version mesurée.** Cette mesure porte sur la sortie `q4e8-v1`, où les codes
-étaient arrondis par produit avec l'inverse de la scale. La v2 arrondit par
-division : quelques codes changent dans chaque matrice, mais les scales et les
-biais restent identiques. Un écart de qualité mesurable n'est pas attendu, et
-la mesure n'a pas été refaite.
+**Version measured.** This measurement covers the `q4e8-v1` output, where the
+codes were rounded by multiplying with the inverse of the scale. v2 rounds by
+division: a few codes change in each matrix, but the scales and biases stay
+identical. A measurable quality difference is not expected, and the
+measurement was not redone.
 
-**Dispositif.** La référence est le checkpoint FP8 déquantifié. Le passage se
-fait couche par couche, en f32 sur CPU, avec les modules transformers 5.20.2
-de `qwen4_exp` en attention `sdpa`.
+**Setup.** The reference is the dequantized FP8 checkpoint. The pass runs
+layer by layer, in f32 on CPU, with the transformers 5.20.2 modules of
+`qwen4_exp` using `sdpa` attention.
 
-- Le MoE est recalculé expert par expert, avec le routage propre à chaque
+- The MoE is recomputed expert by expert, with the routing specific to each
   pipeline.
-- La table n-gram est identique dans les deux pipelines.
+- The n-gram table is identical in both pipelines.
 
-**Validation préalable.** Le chemin découpé est comparé aux couches
-officielles 0 à 3, aux longueurs 64, 2047, 2048, 2049 et 2052. L'écart relatif
-mesuré est inférieur ou égal à 2,5e-8.
+**Prior validation.** The split path is compared to the official layers 0 to
+3, at lengths 64, 2047, 2048, 2049 and 2052. The measured relative gap is at
+most 2.5e-8.
 
-**Corpus.** 8 × 512 tokens (code ×3, français ×2, anglais ×2, appels
-d'outils), plus 6 000 tokens de contexte long. Les 16 premières positions de
-chaque séquence sont exclues. Total : 9 943 positions évaluées.
+**Corpus.** 8 × 512 tokens (code ×3, French ×2, English ×2, tool calls),
+plus 6 000 tokens of long context. The first 16 positions of each sequence
+are excluded. Total: 9 943 positions evaluated.
 
-| mesure | valeur | porte provisoire |
+| measure | value | provisional gate |
 |---|---|---|
-| KL(Ref‖Q) moyen | 0,0446 | ≤ 0,05 |
-| KL médian (blocs de 64) | 0,0366 | |
-| ΔNLL (nat/token) | +0,0135, IC95 [+0,0056 ; +0,0212] | ≤ 0,015 |
-| top-1 identique | 91,7 % | |
+| mean KL(Ref‖Q) | 0.0446 | ≤ 0.05 |
+| median KL (blocks of 64) | 0.0366 | |
+| ΔNLL (nat/token) | +0.0135, CI95 [+0.0056 ; +0.0212] | ≤ 0.015 |
+| identical top-1 | 91.7 % | |
 
-Sur les séquences courtes seules, le KL vaut 0,0486 et le ΔNLL +0,0152.
+On the short sequences alone, the KL is 0.0486 and the ΔNLL +0.0152.
 
-Résultats par domaine :
+Results by domain:
 
-| domaine | KL | ΔNLL | top-1 |
+| domain | KL | ΔNLL | top-1 |
 |---|---|---|---|
-| code (×3) | 0,023 / 0,023 / 0,050 | +0,002 / −0,011 / +0,007 | 93,5 / 96,2 / 93,9 % |
-| français (×2) | 0,038 / 0,047 | +0,028 / +0,037 | 91,9 / 86,7 % |
-| anglais (×2) | 0,136 / 0,067 | +0,079 / −0,019 | 90,3 / 92,3 % |
-| outils | 0,006 | −0,001 | 98,2 % |
-| contexte long 6k | 0,042 | +0,012 | 90,9 % |
+| code (×3) | 0.023 / 0.023 / 0.050 | +0.002 / −0.011 / +0.007 | 93.5 / 96.2 / 93.9 % |
+| French (×2) | 0.038 / 0.047 | +0.028 / +0.037 | 91.9 / 86.7 % |
+| English (×2) | 0.136 / 0.067 | +0.079 / −0.019 | 90.3 / 92.3 % |
+| tools | 0.006 | −0.001 | 98.2 % |
+| 6k long context | 0.042 | +0.012 | 90.9 % |
 
-**Ablation locale** (poids Q sur l'entrée de la référence) :
+**Local ablation** (Q weights on the reference input):
 
-- erreur de sortie de couche : médiane 2,2 %, maximum 4,3 % ;
-- branche attention ou DeltaNet : 0,7 % à 1,3 % ;
-- routage top-10 identique : médiane 98,0 %, minimum 94,7 %.
+- layer output error: median 2.2 %, maximum 4.3 %;
+- attention or DeltaNet branch: 0.7 % to 1.3 %;
+- identical top-10 routing: median 98.0 %, minimum 94.7 %.
 
-**Lecture.** Les deux moyennes passent les portes provisoires, de justesse.
-L'IC du ΔNLL chevauche le seuil, et les séquences courtes seules le dépassent
-légèrement. La dégradation est du même ordre que le mixte 4/8 de pipenetwork
-(+0,0128 sur wikitext-2).
+**Reading.** Both means pass the provisional gates, narrowly. The ΔNLL CI
+overlaps the threshold, and the short sequences alone slightly exceed it. The
+degradation is of the same order as pipenetwork's mixed 4/8 (+0.0128 on
+wikitext-2).
 
-La perte se concentre sur la prose, en particulier un texte anglais à KL 0,136.
-Le code et les appels d'outils sont quasi intacts.
+The loss is concentrated on prose, in particular an English text at KL 0.136.
+Code and tool calls are almost intact.
 
-Pistes, à tester une variable à la fois : calibration de type imatrix ou refit
-WLS des experts, et lm_head en u8.
+Leads, to test one variable at a time: imatrix-style calibration or WLS refit
+of the experts, and lm_head in u8.
 
-## Changement de comportement des loaders FP8
+## Behavior change in the FP8 loaders
 
-Le décodeur E4M3 partagé (`safetensor.rs`) refuse désormais les octets `0x7f`
-et `0xff`. Ce sont les seuls NaN d'E4M3FN ; ils étaient auparavant décodés en
-±480. Les échelles FP8 non finies sont aussi refusées.
+The shared E4M3 decoder (`safetensor.rs`) now rejects the bytes `0x7f` and
+`0xff`. These are the only NaNs of E4M3FN; they used to be decoded as ±480.
+Non-finite FP8 scales are also rejected.
 
-Un checkpoint FP8 qui contient ces valeurs, auparavant chargé en silence avec
-des poids faux, échoue maintenant au chargement avec une erreur explicite.
+An FP8 checkpoint that contains these values, previously loaded silently with
+wrong weights, now fails at load time with an explicit error.
 
-La forme des échelles par blocs est contrôlée par un cœur unique
-(`check_fp8_block_scale_shape`), pour le loader comme pour le convertisseur.
-Une échelle scalaire reste acceptée dans le loader.
+The shape of the block scales is checked by a single core
+(`check_fp8_block_scale_shape`), for the loader as well as for the converter.
+A scalar scale is still accepted in the loader.

@@ -1,4 +1,4 @@
-"""Chemins du bench, lus dans `paths.sh` (seule source, local.env compris)."""
+"""Bench paths, read from `paths.sh` (single source, local.env included)."""
 
 import functools
 import pathlib
@@ -23,7 +23,7 @@ def path(key):
 
 
 def sanitize(value):
-    """Remplace le dossier personnel par `~` dans tout ce qui sera publié."""
+    """Replace the home directory with `~` in everything that gets published."""
     home = str(pathlib.Path.home())
     if isinstance(value, str):
         return value.replace(home, "~")

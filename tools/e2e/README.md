@@ -1,86 +1,85 @@
-# Conformité de `saragossa serve`
+# `saragossa serve` conformance
 
-Cette suite lance un serveur local et exerce ses interfaces avec les SDK officiels
-OpenAI et Anthropic. Les contrats portent sur le JSON reçu avant toute coercition
-du SDK, le décodage SDK, le contenu minimal et les flux SSE. Aucun téléchargement,
-aucune dépendance Rust supplémentaire, aucune écriture dans les modèles.
+This suite starts a local server and exercises its interfaces with the official
+OpenAI and Anthropic SDKs. The contracts cover the JSON received before any SDK
+coercion, SDK decoding, minimal content and SSE streams. There are no downloads,
+no extra Rust dependencies and no writes to the models.
 
-Les commandes d'inférence ci-dessous sont à exécuter sous le verrou GPU de
-l'opérateur. La suite ne prend pas elle-même ce verrou. `--list` et les tests des
-validateurs n'exécutent ni serveur ni modèle, et n'utilisent pas le GPU.
+Run the inference commands below under the operator's GPU lock. The suite does
+not take this lock itself. `--list` and the validator tests start no server and
+no model, and do not use the GPU.
 
-## Fichiers
+## Files
 
 ```text
 tools/e2e/
-├── .gitignore           # rapports locaux exclus du dépôt
+├── .gitignore           # local reports excluded from the repository
 ├── README.md
-├── contracts.py         # schémas, usage, outils et machines d'état SSE
-├── launcher.py          # chemins locaux, flags et cycle de vie du serveur
-├── matrix.py            # cas SDK et capacités explicites
-├── run.py               # CLI, sélection et rapports JSON/Markdown
-├── test_contracts.py    # unittest, fixtures en mémoire, aucun serveur
-├── test_sdk.py          # signatures installées et transport SDK en mémoire
-└── transport.py         # SDK officiels et sondes HTTP/SSE stdlib
+├── contracts.py         # schemas, usage, tools and SSE state machines
+├── launcher.py          # local paths, flags and server lifecycle
+├── matrix.py            # SDK cases and explicit capabilities
+├── run.py               # CLI, selection and JSON/Markdown reports
+├── test_contracts.py    # unittest, in-memory fixtures, no server
+├── test_sdk.py          # installed signatures and in-memory SDK transport
+└── transport.py         # official SDKs and stdlib HTTP/SSE probes
 ```
 
-Python 3.10 ou plus récent. Dans un environnement Python choisi par l'opérateur :
+Python 3.10 or newer. In a Python environment chosen by the operator:
 
 ```sh
 pip install openai==3.49.0 anthropic==2.8.0
 ```
 
-Le runner ne lance jamais `pip`. Il refuse une autre version des SDK, désactive
-leurs retries et les proxies hérités pour les connexions locales. `unittest`
-fournit le runner minimal stdlib ; pytest n'est pas requis.
+The runner never runs `pip`. It rejects any other SDK version and disables SDK
+retries and inherited proxies for local connections. `unittest` provides the
+minimal stdlib runner; pytest is not required.
 
-Les signatures réelles de ces versions sont vérifiées par `inspect.signature`
-dans `test_sdk.py`, y compris les variantes `with_raw_response` et
-`with_streaming_response` : models.list, chat.completions.create,
-messages.create, embeddings.create, audio.speech.create et
-audio.transcriptions.create. Anthropic 2.8.0 n'accepte plus `temperature` comme
-argument Python de `messages.create`. Le harnais le transmet dans
-`extra_body={"temperature": 0}` pour conserver la même requête JSON que la sonde
-HTTP brute, sans modifier le corps d'origine. Cela couvre les réponses simples,
-les outils, les erreurs de modèle inconnu et le streaming.
+The real signatures of these versions are checked with `inspect.signature` in
+`test_sdk.py`, including the `with_raw_response` and `with_streaming_response`
+variants: models.list, chat.completions.create, messages.create,
+embeddings.create, audio.speech.create and audio.transcriptions.create.
+Anthropic 2.8.0 no longer accepts `temperature` as a Python argument of
+`messages.create`. The harness passes it in `extra_body={"temperature": 0}` to
+keep the same JSON request as the raw HTTP probe, without modifying the original
+body. This covers simple responses, tools, unknown-model errors and streaming.
 
-Le serveur exige `Authorization: Bearer` pour les deux API. Le client Anthropic
-est donc construit avec `auth_token`, option officielle du SDK, plutôt qu'avec
-`api_key` qui émettrait uniquement `x-api-key`. Le cas `auth_x_api_key_only`
-vérifie explicitement le refus 401 de cette dernière méthode et le signale comme
-non supporté attendu.
+The server requires `Authorization: Bearer` for both APIs. The Anthropic client
+is therefore built with `auth_token`, the SDK's official option, rather than
+`api_key`, which would emit only `x-api-key`. The `auth_x_api_key_only` case
+explicitly checks that the latter method is refused with 401 and reports it as
+expected unsupported.
 
-## Lancement par modèle
+## Running per model
 
-Depuis la racine du dépôt, définir `SARAGOSSA_BIN` avec le chemin du binaire local
-déjà construit et les variables ci-dessous avec des chemins locaux existants.
-Aucune variable ne doit contenir un identifiant de dépôt distant. Les LLM sont
-enregistrés par un alias explicite `ID=DIR`, ce qui évite le résolveur Hugging Face.
+From the repository root, set `SARAGOSSA_BIN` to the path of the already built
+local binary, and the variables below to existing local paths. No variable may
+contain a remote repository identifier. LLMs are registered through an explicit
+`ID=DIR` alias, which avoids the Hugging Face resolver.
 
-| Cible | Modèle | Variable de chemin |
+| Target | Model | Path variable |
 |---|---|---|
 | `qwen38` | Qwen3.8-27B u4ls | `E2E_QWEN38_MODEL` |
 | `qwen36_moe` | Qwen3.6-35B-A3B MoE | `E2E_QWEN36_MOE_MODEL` |
 | `gemma3` | Gemma 3 4B | `E2E_GEMMA3_MODEL` |
 | `gemma4` | Gemma 4 26B | `E2E_GEMMA4_MODEL` |
-| `e5` | Embedder E5, dimension 384 | `E2E_E5_MODEL` |
+| `e5` | E5 embedder, dimension 384 | `E2E_E5_MODEL` |
 | `whisper` | Whisper | `E2E_WHISPER_MODEL` |
 | `qwen3_tts` | Qwen3-TTS | `E2E_QWEN3_TTS_MODEL` |
-| `audio` | Qwen3-TTS + Whisper, aller-retour complet | les deux variables audio ci-dessus |
+| `audio` | Qwen3-TTS + Whisper, full round trip | both audio variables above |
 
-Les noms de cibles sont des profils de campagne ; ils ne prouvent ni la taille
-ni la quantification des poids fournis. L'opérateur sélectionne les checkpoints.
-Seul `config.json` du LLM est lu par le runner pour détecter `model_type=flint`,
-condition actuelle du support des outils OpenAI.
+Target names are campaign profiles; they prove neither the size nor the
+quantization of the weights supplied. The operator selects the checkpoints. The
+runner reads only the LLM's `config.json`, to detect `model_type=flint`, the
+current condition for OpenAI tool support.
 
-**Blocage serveur actuel des profils sans LLM :** les options exactes sont
-`--embed-model DIR`, `--stt-model DIR` et `--tts-model DIR`
-(`src/serve/args.rs:112`, `:115`, `:118`). Le parsing les accepte sans `--model`,
-mais le sélecteur appelé ensuite exige encore un LLM : voir les écarts confirmés
-ci-dessous. Ces profils restent lancés avec leurs seules options dédiées et
-échouent explicitement avec diagnostic ; aucun LLM factice ni chargement
-supplémentaire ne masque ce défaut. Ne pas interpréter cet échec de démarrage
-comme un résultat sur la qualité des embeddings ou de l'audio.
+**Current server blocker for profiles without an LLM:** the exact options are
+`--embed-model DIR`, `--stt-model DIR` and `--tts-model DIR`
+(`src/serve/args.rs:112`, `:115`, `:118`). Parsing accepts them without
+`--model`, but the selector called afterwards still requires an LLM: see the
+confirmed gaps below. These profiles are still launched with only their dedicated
+options and fail explicitly with a diagnostic; no dummy LLM or extra loading
+hides this defect. Do not read this startup failure as a result about embedding
+or audio quality.
 
 ```sh
 python -I tools/e2e/run.py --binary "$SARAGOSSA_BIN" --target qwen38 --report-dir tools/e2e/reports/qwen38
@@ -93,71 +92,71 @@ python -I tools/e2e/run.py --binary "$SARAGOSSA_BIN" --target qwen3_tts --report
 python -I tools/e2e/run.py --binary "$SARAGOSSA_BIN" --target audio --report-dir tools/e2e/reports/audio
 ```
 
-Le profil Whisper seul exige aussi `E2E_AUDIO_WAV` (fichier WAV local) et
-`E2E_AUDIO_TEXT` (transcription de référence). Le profil `audio` génère lui-même le
-WAV à partir d'une phrase française fixe puis le transmet à Whisper, sans écrire
-l'audio sur disque. Il vérifie les réponses JSON et texte ainsi que la similarité
-des mots : ratio `SequenceMatcher` sur les mots Unicode minuscules, seuil 0,60,
-configurable avec `--word-similarity`. Ce score est enregistré dans le JSON.
+The Whisper-only profile also requires `E2E_AUDIO_WAV` (a local WAV file) and
+`E2E_AUDIO_TEXT` (the reference transcription). The `audio` profile generates the
+WAV itself from a fixed French sentence and passes it to Whisper, without writing
+the audio to disk. It checks the JSON and text responses as well as word
+similarity: `SequenceMatcher` ratio on lowercase Unicode words, threshold 0.60,
+configurable with `--word-similarity`. This score is recorded in the JSON.
 
-Un processus neuf est lancé sur un port libre de `127.0.0.1`, avec une socket Unix
-temporaire et une clé API aléatoire de test. Le runner attend `/health`, confirme
-l'accès authentifié à `/v1/models`, exécute les cas séquentiellement et arrête tout
-le groupe de processus par TERM puis KILL après dix secondes si nécessaire.
-Le nettoyage s'applique aussi aux erreurs et aux interruptions Ctrl-C/SIGTERM.
-Le port est réservé puis libéré avant lancement ; une collision fait échouer le
-lancement plutôt que de choisir un autre serveur. Le contrôle authentifié avec
-la clé aléatoire évite de tester un serveur étranger.
+A fresh process is started on a free `127.0.0.1` port, with a temporary Unix
+socket and a random test API key. The runner waits for `/health`, confirms
+authenticated access to `/v1/models`, runs the cases sequentially, and stops the
+whole process group with TERM, then KILL after ten seconds if needed. Cleanup
+also applies to errors and to Ctrl-C/SIGTERM interruptions. The port is reserved
+then released before launch; a collision makes the launch fail rather than pick
+another server. The authenticated check with the random key avoids testing a
+foreign server.
 
-Délais par défaut : 60 s pour le démarrage, 600 s par opération réseau, ajustables
-avec `--startup-timeout` et `--request-timeout`. Le chargement est paresseux :
-`/health` ne garantit pas que les poids sont déjà chargés. Le premier appel peut
-donc utiliser tout le délai de requête. Le budget par cas est 256 tokens, sauf le
-test `max_tokens=1`, et le plafond du serveur est 1024.
+Default timeouts: 60 s for startup, 600 s per network operation, adjustable with
+`--startup-timeout` and `--request-timeout`. Loading is lazy: `/health` does not
+guarantee that the weights are already loaded. The first call may therefore use
+the whole request timeout. The per-case budget is 256 tokens, except for the
+`max_tokens=1` test, and the server cap is 1024.
 
-## AR, MTP et DFlash
+## AR, MTP and DFlash
 
-Le mode par défaut est AR. Les variables héritées `SARAGOSSA_*` et `RETI_*` sont
-retirées de l'environnement enfant pour éviter une activation implicite du MTP,
-d'un drafter, d'un mode acceptance ou d'un preset expérimental. Les chemins des
-modèles restent inchangés. Les variables offline Hugging Face sont activées.
+The default mode is AR. Inherited `SARAGOSSA_*` and `RETI_*` variables are
+removed from the child environment to avoid implicit activation of MTP, a
+drafter, an acceptance mode or an experimental preset. Model paths are left
+unchanged. The Hugging Face offline variables are enabled.
 
-| Mode | Flags transmis au serveur | Prérequis |
+| Mode | Flags passed to the server | Prerequisites |
 |---|---|---|
-| AR | `SARAGOSSA_RUST_MTP_DECODE=0`, aucun drafter | tous profils |
-| MTP | `SARAGOSSA_RUST_MTP_DECODE=1`, `SARAGOSSA_RUST_MTP_MAX_DRAFT=2`, `SARAGOSSA_RUST_MTP_SIDECAR` | tête locale explicite, backend Metal |
-| DFlash | flags MTP + `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` | tête MTP, drafter compatible, build `metal,devtools` |
+| AR | `SARAGOSSA_RUST_MTP_DECODE=0`, aucun drafter | all profiles |
+| MTP | `SARAGOSSA_RUST_MTP_DECODE=1`, `SARAGOSSA_RUST_MTP_MAX_DRAFT=2`, `SARAGOSSA_RUST_MTP_SIDECAR` | explicit local head, Metal backend |
+| DFlash | flags MTP + `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` | MTP head, compatible drafter, `metal,devtools` build |
 
-Définir les variables correspondant au profil :
+Set the variables matching the profile:
 
 - `E2E_QWEN38_MTP_SIDECAR`, `E2E_QWEN38_DFLASH_DIR` ;
 - `E2E_QWEN36_MOE_MTP_SIDECAR`, `E2E_QWEN36_MOE_DFLASH_DIR`.
 
-Les sidecars sont des fichiers locaux, les drafters des répertoires locaux. Le
-sidecar explicite est requis pour rendre les campagnes reproductibles ; il est
-également une condition du MTP MoE dans `src/serve/mtp.rs`.
+Sidecars are local files and drafters are local directories. The explicit
+sidecar is required to make campaigns reproducible; it is also a condition of
+MoE MTP in `src/serve/mtp.rs`.
 
 ```sh
 python -I tools/e2e/run.py --binary "$SARAGOSSA_BIN" --target qwen38 --modes ar,mtp,dflash --report-dir tools/e2e/reports/qwen38-modes
 python -I tools/e2e/run.py --binary "$SARAGOSSA_BIN" --target qwen36_moe --modes ar,mtp,dflash --report-dir tools/e2e/reports/qwen36-modes
 ```
 
-La matrice complète tourne en AR. MTP et DFlash rejouent le sous-ensemble chat :
-simple, stream, stream avec usage OpenAI, max_tokens, stop/stop_sequences et
-seed + température zéro OpenAI. Les requêtes sont non contraintes, à température
-zéro. Les autres profils portent un statut de mode non supporté attendu.
-Un sidecar/drafter manquant pour un mode explicitement demandé est un **échec de
-configuration**, pas un skip.
+The full matrix runs in AR. MTP and DFlash replay the chat subset: simple,
+stream, stream with OpenAI usage, max_tokens, stop/stop_sequences and OpenAI
+seed + zero temperature. Requests are unconstrained, at zero temperature. The
+other profiles carry an expected-unsupported mode status. A missing
+sidecar/drafter for an explicitly requested mode is a **configuration failure**,
+not a skip.
 
-`mode_verified` contrôle les lignes d'activation MTP/DFlash et le `decode_path`
-des complétions : AR accepte `ar`/`batch`, les modes spéculatifs exigent `mtp`.
-DFlash utilise le chemin serveur nommé `mtp` : son activation est prouvée par le
-journal de chargement du drafter, sans prétendre mesurer son taux d'acceptation
-ni distinguer chaque pas DFlash d'un éventuel repli interne MTP.
+`mode_verified` checks the MTP/DFlash activation lines and the `decode_path` of
+completions: AR accepts `ar`/`batch`, speculative modes require `mtp`. DFlash
+uses the server path named `mtp`: its activation is proven by the drafter's load
+log, without claiming to measure its acceptance rate or to distinguish each
+DFlash step from a possible internal MTP fallback.
 
-## Cas et contrats
+## Cases and contracts
 
-Inventaire exact, sans SDK ni poids ni exécution serveur :
+Exact inventory, with no SDK, weights or server execution:
 
 ```sh
 python -I tools/e2e/run.py --target qwen38 --list
@@ -165,124 +164,124 @@ python -I tools/e2e/run.py --target audio --list
 python -I tools/e2e/run.py --target qwen38 --modes ar,mtp,dflash --list
 ```
 
-| Endpoint | Options/cas | Vérifications |
+| Endpoint | Options/cases | Checks |
 |---|---|---|
-| `/v1/models` | `list` | object=list, registre exact, IDs uniques, object=model, created entier, owned_by non vide ; registre LLM vide attendu sur profils audio/E5 |
-| `/v1/chat/completions` | `simple`, `system`, `multi_turn` | id, object, created, model, choice index=0, rôle, content, finish_reason ; Bonjour, instruction SAPHIR, mémoire ORCHIDEE |
-| même endpoint | `max_tokens`, `stop`, `seed_temperature_zero` | usage entier cohérent, budget, finish_reason=length ; stop issu d'une réponse de référence et retiré ; deux réponses et usages identiques à seed=42/température 0 |
-| même endpoint | `stream`, `stream_usage` | SSE UTF-8, chunks JSON, id/created stables, delta.role initial, contenu, finish_reason final, `[DONE]` unique/final ; usage final et choices vide si demandé |
-| même endpoint | `n_rejected` | n=2 doit échouer HTTP 400 avec erreur explicite ; acceptation silencieuse = ÉCHEC |
-| même endpoint | `json_object`, `json_schema` | objet JSON parsable pour `json_object` ; clés required et enums imposés pour `json_schema`, en greedy et échantillonné |
-| même endpoint | `tools_auto`, `tools_none`, `tools_required`, `tools_named` | sélection selon capacité ; required/nommé doivent être refusés sur flint |
-| même endpoint | `tools_roundtrip`, `tools_stream` | id unique, type=function, nom, arguments JSON/Paris ; résultat corrélé par tool_call_id, réponse contenant 17 ; assemblage des fragments indexés |
-| `/v1/messages` | `simple`, `system`, `multi_turn`, `max_tokens`, `stop_sequences` | type=message, rôle, modèle, blocs, input/output_tokens, stop_reason, stop_sequence corrélée ; mêmes contrôles de contenu |
-| même endpoint | `stream` | message_start, blocs start/delta/stop indexés et ordonnés, message_delta, message_stop unique/final ; event SSE = type JSON ; usage final |
-| même endpoint | `tools_auto`, `tools_any`, `tools_tool`, `tools_none` | auto via prompt ; choix contraints/none déclarés non supportés |
-| même endpoint | `tools_roundtrip`, `tools_stream_order` | tool_use id/name/input, tool_result corrélé puis réponse finale ; fragments input_json_delta reconstitués et ordre des blocs vérifié |
-| `/v1/embeddings` | `single_dimensions_l2_float`, `list_dimensions_l2_float` | liste/index/ordre/modèle, 384 nombres finis, norme L2 à 1 ± 0,001 |
-| même endpoint | `dimensions_override`, `encoding_base64`, `usage` | limitations explicites du protocole actuel |
-| `/v1/audio/speech` | `wav`, `format_mp3/opus/aac/flac/pcm` | MIME audio/wav, WAV mono PCM16 non vide, non silencieux, non tronqué ; autres formats marqués non supportés |
-| `/v1/audio/transcriptions` | `roundtrip_json/text` ou `fixture_json/text` | texte minimal, MIME, décodage SDK, similarité de mots ; aller-retour TTS→STT sur profil audio |
-| même endpoint | `format_verbose_json/srt/vtt` | limitations explicites |
-| chat + messages | `auth_missing`, `auth_invalid`, `model_unknown`, `body_invalid`, `body_type`, `body_excessive` | HTTP 401/404/400, enveloppe et type d'erreur de chaque API, message non vide |
-| `/v1/messages` | `auth_x_api_key_only` | x-api-key seul refusé 401 ; enveloppe Anthropic, non supporté attendu |
-| embeddings/speech/transcriptions non configurés | `model_not_loaded` | HTTP 400 et message explicite, fichier WAV valide pour la sonde STT |
-| processus serveur | `mode_verified`, `lifecycle`, `interrupted` | preuve du mode demandé, erreurs de lancement/arrêt, interruption |
+| `/v1/models` | `list` | object=list, exact registry, unique IDs, object=model, integer created, non-empty owned_by; empty LLM registry expected on audio/E5 profiles |
+| `/v1/chat/completions` | `simple`, `system`, `multi_turn` | id, object, created, model, choice index=0, role, content, finish_reason; Bonjour, SAPHIR instruction, ORCHIDEE memory |
+| same endpoint | `max_tokens`, `stop`, `seed_temperature_zero` | consistent integer usage, budget, finish_reason=length; stop taken from a reference response and removed; two identical responses and usages at seed=42/temperature 0 |
+| same endpoint | `stream`, `stream_usage` | UTF-8 SSE, JSON chunks, stable id/created, initial delta.role, content, final finish_reason, single final `[DONE]`; final usage and empty choices if requested |
+| same endpoint | `n_rejected` | n=2 must fail with HTTP 400 and an explicit error; silent acceptance = FAIL |
+| same endpoint | `json_object`, `json_schema` | parsable JSON object for `json_object`; required keys and enums enforced for `json_schema`, greedy and sampled |
+| same endpoint | `tools_auto`, `tools_none`, `tools_required`, `tools_named` | selection by capability; required/named must be refused on flint |
+| same endpoint | `tools_roundtrip`, `tools_stream` | unique id, type=function, name, JSON/Paris arguments; result correlated by tool_call_id, response containing 17; assembly of indexed fragments |
+| `/v1/messages` | `simple`, `system`, `multi_turn`, `max_tokens`, `stop_sequences` | type=message, role, model, blocks, input/output_tokens, stop_reason, correlated stop_sequence; same content checks |
+| same endpoint | `stream` | message_start, indexed and ordered start/delta/stop blocks, message_delta, single final message_stop; SSE event = JSON type; final usage |
+| same endpoint | `tools_auto`, `tools_any`, `tools_tool`, `tools_none` | auto via prompt; constrained choices/none declared unsupported |
+| same endpoint | `tools_roundtrip`, `tools_stream_order` | tool_use id/name/input, correlated tool_result then final response; input_json_delta fragments reassembled and block order checked |
+| `/v1/embeddings` | `single_dimensions_l2_float`, `list_dimensions_l2_float` | list/index/order/model, 384 finite numbers, L2 norm at 1 ± 0.001 |
+| same endpoint | `dimensions_override`, `encoding_base64`, `usage` | explicit limitations of the current protocol |
+| `/v1/audio/speech` | `wav`, `format_mp3/opus/aac/flac/pcm` | audio/wav MIME, non-empty mono PCM16 WAV, not silent, not truncated; other formats marked unsupported |
+| `/v1/audio/transcriptions` | `roundtrip_json/text` or `fixture_json/text` | minimal text, MIME, SDK decoding, word similarity; TTS→STT round trip on the audio profile |
+| same endpoint | `format_verbose_json/srt/vtt` | explicit limitations |
+| chat + messages | `auth_missing`, `auth_invalid`, `model_unknown`, `body_invalid`, `body_type`, `body_excessive` | HTTP 401/404/400, error envelope and type of each API, non-empty message |
+| `/v1/messages` | `auth_x_api_key_only` | x-api-key alone refused with 401; Anthropic envelope, expected unsupported |
+| unconfigured embeddings/speech/transcriptions | `model_not_loaded` | HTTP 400 and explicit message, valid WAV file for the STT probe |
+| server process | `mode_verified`, `lifecycle`, `interrupted` | proof of the requested mode, launch/stop errors, interruption |
 
-Pour un stream, une requête stdlib contrôle les trames brutes, puis une seconde
-requête identique contrôle l'itérateur officiel du SDK. Cela permet de vérifier
-`[DONE]`, masqué par le SDK OpenAI. Les deux réponses sont validées séparément.
-Les champs additionnels des réponses restent autorisés pour les extensions ;
-les champs requis, leurs types exacts et les valeurs protocolaires sont contrôlés.
+For a stream, a stdlib request checks the raw frames, then a second identical
+request checks the SDK's official iterator. This makes it possible to verify
+`[DONE]`, which the OpenAI SDK hides. The two responses are validated separately.
+Additional response fields remain allowed for extensions; required fields, their
+exact types and protocol values are checked.
 
-La sonde de taille annonce 16 MiB + 1 via `Content-Length` et attend le refus avant
-envoi du corps. Le contrat actuel de `http.rs` est **400**, pas 413. Le schéma
-Anthropic reste exigé sur `/v1/messages`, y compris pour ce refus précoce.
+The size probe announces 16 MiB + 1 via `Content-Length` and waits for the
+refusal before sending the body. The current contract of `http.rs` is **400**,
+not 413. The Anthropic schema is still required on `/v1/messages`, including for
+this early refusal.
 
-## Capacités et écarts connus
+## Capabilities and known gaps
 
-Les décisions suivantes viennent du code local, et doivent être revues lorsqu'une
-PR modifie une capacité. Elles ne sont jamais inférées d'une exception réseau.
+The following decisions come from the local code and must be reviewed whenever a
+PR changes a capability. They are never inferred from a network exception.
 
-- [protocol.rs](../../src/serve/protocol.rs) : `json_object` disponible,
-  `json_schema` contraint les clés required et les enums.
-- [http.rs](../../src/serve/http.rs) : le parser d'outils OpenAI est réservé à
-  `model_type=flint`. Les familles Qwen et Gemma ignorent `tools/tool_choice`.
-  Leurs cas d'outils OpenAI sont donc explicitement non exécutés/non supportés,
-  avec la raison dans chaque ligne. Sur flint, auto/none, aller-retour et streaming
-  sont exercés ; required/nommé sont testés comme refus HTTP 400.
-- [anthropic.rs](../../src/serve/anthropic.rs) : outils rendus dans le prompt et
-  parser XML/JSON disponibles ; `tool_choice` n'est pas désérialisé. Auto vérifie
-  la sélection implicite, any/tool/none sont non supportés. L'absence de tool_use
-  sur la consigne explicite du test auto est un échec de contenu.
-- [embeddings.rs](../../src/serve/embeddings.rs) : sortie float, dimension fixe,
-  pas de `usage`, pas de sélection du modèle par le champ `model`. Les contrôles
-  de vecteurs restent actifs ; l'absence de la capacité usage a sa propre ligne.
-- [audio.rs](../../src/serve/audio.rs) : WAV en synthèse, JSON/text en
-  transcription. `response_format` TTS est ignoré. Le PCM existe seulement via
-  l'extension locale `stream=true`, hors du contrat de format SDK testé ici.
+- [protocol.rs](../../src/serve/protocol.rs): `json_object` is available,
+  `json_schema` constrains required keys and enums.
+- [http.rs](../../src/serve/http.rs): the OpenAI tool parser is reserved for
+  `model_type=flint`. The Qwen and Gemma families ignore `tools/tool_choice`.
+  Their OpenAI tool cases are therefore explicitly not executed/unsupported,
+  with the reason on each row. On flint, auto/none, round trip and streaming are
+  exercised; required/named are tested as HTTP 400 refusals.
+- [anthropic.rs](../../src/serve/anthropic.rs): tools rendered in the prompt and an
+  XML/JSON parser are available; `tool_choice` is not deserialized. Auto checks
+  implicit selection; any/tool/none are unsupported. A missing tool_use on the
+  explicit instruction of the auto test is a content failure.
+- [embeddings.rs](../../src/serve/embeddings.rs): float output, fixed dimension,
+  no `usage`, no model selection through the `model` field. Vector checks stay
+  active; the missing usage capability has its own row.
+- [audio.rs](../../src/serve/audio.rs): WAV for synthesis, JSON/text for
+  transcription. TTS `response_format` is ignored. PCM exists only through the
+  local `stream=true` extension, outside the SDK format contract tested here.
 
-### Premier passage réel : harnais et serveur
+### First real pass: harness and server
 
-Les références fichier:ligne ci-dessous correspondent au code serveur de la
-révision `228a335`. Les corrections du harnais ne modifient aucun fichier Rust.
+The file:line references below match the server code at revision `228a335`. The
+harness fixes modify no Rust file.
 
-**Défauts du harnais corrigés :** le `TypeError` sur `temperature` survenait avant
-l'envoi de la requête Anthropic ; ce n'était pas un refus du serveur. La perte du
-journal temporaire rendait aussi les arrêts avant `/health` inexploitables.
-`server_diagnostics` conserve maintenant les dernières lignes des deux sorties.
+**Harness defects fixed:** the `TypeError` on `temperature` occurred before the
+Anthropic request was sent; it was not a server refusal. Losing the temporary log
+also made stops before `/health` unusable. `server_diagnostics` now keeps the
+last lines of both outputs.
 
-**Défauts serveur confirmés par le code et cohérents avec les rapports :**
+**Server defects confirmed by the code and consistent with the reports:**
 
-| Cas | Défaut et preuve locale | Contrôle conservé |
+| Case | Defect and local evidence | Check kept |
 |---|---|---|
-| `/v1/messages`, `body_excessive` | `src/serve/http.rs:761` refuse le corps dans `read_head`. `src/serve/dispatch.rs:362` passe par `read_or_reject` (`src/serve/http.rs:137`), qui appelle `send_error` (`src/serve/http.rs:597`) sans information de route. L'enveloppe ne possède pas le champ racine `type: "error"` exigé par Anthropic. | `champ absent: type` reste un ÉCHEC. |
-| Chat SSE, `stream` / `stream_usage` | `src/serve/protocol.rs:695`, `:755`, `:771` recalculent `created_now()` pour les chunks d'usage, de fin et de contenu/rôle. `with_id` (`:677`) stabilise seulement l'identifiant. Un flux qui traverse une seconde peut donc changer de `created`, contrairement au contrat OpenAI. | Identifiant et timestamp restent contrôlés séparément ; le diagnostic précise désormais lequel varie. Le rapport Gemma3 seul ne distinguait pas les deux. |
-| Chat, `n_rejected` | `src/serve/protocol.rs:16` ne désérialise pas `n`, et la réponse construit une seule choice (`:568`). `n=2` est accepté silencieusement avec une seule sortie. | ÉCHEC si le refus HTTP 400 explicite exigé par la campagne n'a pas lieu. |
-| `e5`, `whisper`, `qwen3_tts`, `audio` seuls | `src/main.rs:109` délègue à `serve`; `src/serve/mod.rs:62` appelle systématiquement `select_if_missing`. `src/serve/model_selection.rs:14` ne teste que `args.models`, ignore les modèles auxiliaires puis refuse stdin non-TTY (`:18`). | ÉCHEC de cycle de vie ; commande, code de sortie et fin de journal dans les deux rapports. |
+| `/v1/messages`, `body_excessive` | `src/serve/http.rs:761` refuses the body in `read_head`. `src/serve/dispatch.rs:362` goes through `read_or_reject` (`src/serve/http.rs:137`), which calls `send_error` (`src/serve/http.rs:597`) without route information. The envelope lacks the root field `type: "error"` required by Anthropic. | `missing field: type` remains a FAIL. |
+| Chat SSE, `stream` / `stream_usage` | `src/serve/protocol.rs:695`, `:755`, `:771` recompute `created_now()` for the usage, final and content/role chunks. `with_id` (`:677`) stabilizes only the identifier. A stream that crosses a second boundary can therefore change `created`, contrary to the OpenAI contract. | Identifier and timestamp are still checked separately; the diagnostic now says which one varies. The Gemma3 report alone did not distinguish them. |
+| Chat, `n_rejected` | `src/serve/protocol.rs:16` does not deserialize `n`, and the response builds a single choice (`:568`). `n=2` is silently accepted with a single output. | FAIL if the explicit HTTP 400 refusal required by the campaign does not happen. |
+| `e5`, `whisper`, `qwen3_tts`, `audio` alone | `src/main.rs:109` delegates to `serve`; `src/serve/mod.rs:62` always calls `select_if_missing`. `src/serve/model_selection.rs:14` tests only `args.models`, ignores auxiliary models, then refuses a non-TTY stdin (`:18`). | Lifecycle FAIL; command, exit code and log tail in both reports. |
 
-Le premier passage n'a pas conservé le stderr des quatre démarrages auxiliaires :
-le code prouve ce blocage, mais la prochaine campagne devra confirmer le message
-effectif du binaire utilisé. Les assertions d'enveloppe et de stabilité SSE sont
-couvertes par des fixtures négatives locales et ne sont pas assouplies.
+The first pass did not keep the stderr of the four auxiliary startups: the code
+proves this blocker, but the next campaign must confirm the actual message of the
+binary used. The envelope and SSE stability assertions are covered by local
+negative fixtures and have not been relaxed.
 
-L'échec Gemma3 `json_object` (« objet JSON/contenu attendu ») venait du
-contenu : le 4B répondait `{}`, objet JSON valide. `json_object` impose une forme
-JSON, pas un contenu (grammaire `src/guided/json.rs`), donc le test ne vérifie plus
-que la forme. Le cas fonctionnel `json_schema` impose maintenant `city` et
-`greeting`, avec enums, malgré une consigne demandant `{}`. Il est exécuté en
-greedy et échantillonné sur les routes OpenAI et Anthropic (`output_config.format`).
+The Gemma3 `json_object` failure ("JSON object/content expected") came from the
+content: the 4B answered `{}`, a valid JSON object. `json_object` enforces a JSON
+shape, not content (grammar in `src/guided/json.rs`), so the test now checks only
+the shape. The functional `json_schema` case now requires `city` and `greeting`,
+with enums, despite an instruction asking for `{}`. It runs greedy and sampled on
+the OpenAI and Anthropic routes (`output_config.format`).
 
-## Rapports et codes de sortie
+## Reports and exit codes
 
-Chaque répertoire de sortie reçoit `report.json` et `report.md`, réécrits après
-chaque cas et à la fermeture. Le JSON versionné contient révision Git, versions
-SDK exigées et vérifiées, dates, sélection, résultats et durées. Chaque ligne
-indique endpoint × option × modèle × mode, statut, `executed` et détail.
-Le champ additionnel `server_diagnostics` contient, pour chaque mode lancé,
-`command` (liste d'arguments expurgée), `ready` (health et accès authentifié
-confirmés), `returncode` (après nettoyage, donc éventuellement le signal TERM
-envoyé par le harnais) et `log_tail` (stdout/stderr fusionnés, au plus 40 lignes
-issues des derniers 8 Kio). Il est rempli avant suppression du journal, même
-après sortie précoce, timeout, erreur de lancement ou interruption, puis rendu
-aussi dans le Markdown.
+Each output directory receives `report.json` and `report.md`, rewritten after
+each case and at close. The versioned JSON contains the Git revision, required
+and verified SDK versions, dates, selection, results and durations. Each row
+gives endpoint × option × model × mode, status, `executed` and detail. The
+additional `server_diagnostics` field contains, for each mode launched,
+`command` (redacted argument list), `ready` (health and authenticated access
+confirmed), `returncode` (after cleanup, so possibly the TERM signal sent by the
+harness) and `log_tail` (merged stdout/stderr, at most 40 lines from the last
+8 KiB). It is filled before the log is deleted, even after an early exit,
+timeout, launch error or interruption, and is also rendered in the Markdown.
 
-- **OK** : assertions exécutées et satisfaites.
-- **ÉCHEC** : assertion, SDK, transport, timeout, configuration ou processus en
-  défaut. Un échec ne masque pas les suivants.
-- **NON SUPPORTÉ attendu** : capacité absente ou endpoint hors du profil choisi.
-  `executed=false` désigne une décision statique ; `executed=true` désigne un
-  refus attendu effectivement vérifié. Un refus incorrect devient ÉCHEC.
+- **OK**: assertions executed and satisfied.
+- **FAIL**: assertion, SDK, transport, timeout, configuration or process at
+  fault. A failure does not mask the following ones.
+- **UNSUPPORTED (expected)**: capability absent or endpoint outside the chosen
+  profile. `executed=false` denotes a static decision; `executed=true` denotes an
+  expected refusal that was actually verified. An incorrect refusal becomes FAIL.
 
-Sortie 0 si aucun échec, 1 si au moins un échec/interruption, 2 pour une CLI
-invalide. Un résultat vert avec des lignes non supportées ne signifie pas une
-compatibilité complète. Les résultats des cas n'enregistrent pas le texte généré.
-Les diagnostics masquent la clé de test, les chemins configurés et les chemins
-absolus des caches locaux découverts par le sélecteur. Le journal serveur
-temporaire est supprimé à la fermeture ; seule sa fin expurgée persiste dans les
-rapports locaux. Ne pas publier de diagnostics locaux bruts.
+Exit code 0 if there is no failure, 1 if there is at least one failure or
+interruption, 2 for an invalid CLI. A green result with unsupported rows does not
+mean full compatibility. Case results do not record the generated text.
+Diagnostics mask the test key, the configured paths and the absolute paths of
+local caches discovered by the selector. The temporary server log is deleted at
+close; only its redacted tail persists in the local reports. Do not publish raw
+local diagnostics.
 
-## Validation sans inférence et CI légère
+## Validation without inference and lightweight CI
 
 ```sh
 python -I tools/e2e/test_contracts.py
@@ -290,44 +289,42 @@ python -I tools/e2e/test_sdk.py
 python -I tools/e2e/run.py --target qwen38 --suite smoke --list
 ```
 
-Les tests stdlib injectent des réponses en mémoire, y compris des flux tronqués,
-des usages faux, des erreurs de type, des arguments outils invalides et des
-événements désordonnés. Ils vérifient aussi le classement des résultats, la
-suppression des flags hérités, l'arrêt forcé et la détection d'un repli de mode.
-Ils couvrent les options de chaque profil auxiliaire et la conservation des
-diagnostics de sortie précoce, timeout et échec de création du processus.
-Si les SDK sont installés, leurs classes officielles décodent les fixtures et
-leurs clients sont construits/fermés sans réseau. `test_sdk.py` lie les paramètres
-aux signatures des méthodes installées et utilise le transport en mémoire
-`httpx2.MockTransport`, déjà fourni par les dépendances de ces SDK, pour vérifier
-le JSON Anthropic émis et son itérateur SSE. Sinon les contrôles SDK sont
-signalés comme ignorés. Ces tests sont utilisables dans une CI CPU sans installer
-de dépendance ; ils ne constituent pas une preuve de conformité du serveur.
+The stdlib tests inject in-memory responses, including truncated streams, wrong
+usages, type errors, invalid tool arguments and out-of-order events. They also
+check result classification, removal of inherited flags, forced shutdown and
+detection of a mode fallback. They cover the options of each auxiliary profile
+and the retention of diagnostics for early exit, timeout and process creation
+failure. If the SDKs are installed, their official classes decode the fixtures
+and their clients are built and closed without a network. `test_sdk.py` binds the
+parameters to the installed method signatures and uses the in-memory transport
+`httpx2.MockTransport`, already provided by these SDKs' dependencies, to check
+the Anthropic JSON emitted and its SSE iterator. Otherwise the SDK checks are
+reported as skipped. These tests can run in a CPU CI without installing any
+dependency; they are not proof of server conformance.
 
-`--suite smoke` sélectionne les mêmes objets de cas que la matrice complète :
-models, simple/max_tokens/stream des deux API, stream_usage, JSON, n et erreurs,
-ainsi que les endpoints non configurés. Elle peut être lancée sous verrou sur un
-modèle réel, mais **aucun profil synthétique chargeable par `serve` n'est livré
-actuellement**.
+`--suite smoke` selects the same case objects as the full matrix: models,
+simple/max_tokens/stream of both APIs, stream_usage, JSON, n and errors, plus the
+unconfigured endpoints. It can be run under the lock on a real model, but **no
+synthetic profile loadable by `serve` is currently shipped**.
 
-Le mini-modèle de [state/json_tests.rs](../../src/serve/state/json_tests.rs)
-construit directement un `LoadedModel` avec `CausalDecoder::from_tensors` et un
-catalogue safetensors vide ; son répertoire temporaire n'est pas un checkpoint
-chargeable par la CLI. Les mocks Anthropic/audio sont également internes aux
-tests Rust. Aucun de ces tests n'expose un serveur HTTP autonome.
+The mini-model in [state/json_tests.rs](../../src/serve/state/json_tests.rs)
+directly builds a `LoadedModel` with `CausalDecoder::from_tensors` and an empty
+safetensors catalog; its temporary directory is not a checkpoint loadable by the
+CLI. The Anthropic/audio mocks are also internal to the Rust tests. None of these
+tests exposes a standalone HTTP server.
 
-Pour ajouter la véritable CI de bout en bout synthétique plus tard :
+To add a true synthetic end-to-end CI later:
 
-1. Exporter la fixture CPU existante vers un checkpoint local complet (config,
-   tokenizer, safetensors contenant les tenseurs requis), dans un répertoire
-   temporaire du runner CI, sans poids téléchargés.
-2. Ajouter un profil `synthetic` explicitement `--backend cpu`, avec les capacités
-   de ce tokenizer et des attentes de contenu déterministes adaptées ; réutiliser
-   `Matrix` et les validateurs, sans serveur Python qui simulerait `serve`.
-3. Exposer ce profil à `--suite smoke`, puis lancer le binaire de production avec
-   cette fixture. Les tests de transport, schéma, usage, SSE et erreurs restent
-   identiques ; les assertions sémantiques nécessitent des sorties synthétiques
-   maîtrisées (le vocabulaire actuel `{}`, `<pad>`, `<eos>` ne peut produire Bonjour).
-4. Publier les deux rapports comme artefacts de CI et faire échouer le job sur le
-   code retour non nul. Conserver la campagne de modèles réels sous verrou GPU
-   pour les outils, la sémantique, l'audio et les modes spéculatifs.
+1. Export the existing CPU fixture to a complete local checkpoint (config,
+   tokenizer, safetensors containing the required tensors), in a temporary
+   directory of the CI runner, with no downloaded weights.
+2. Add a `synthetic` profile with an explicit `--backend cpu`, with this
+   tokenizer's capabilities and suitable deterministic content expectations;
+   reuse `Matrix` and the validators, with no Python server simulating `serve`.
+3. Expose this profile to `--suite smoke`, then launch the production binary with
+   this fixture. The transport, schema, usage, SSE and error tests stay
+   identical; semantic assertions need controlled synthetic outputs (the current
+   vocabulary `{}`, `<pad>`, `<eos>` cannot produce Bonjour).
+4. Publish both reports as CI artifacts and fail the job on a non-zero return
+   code. Keep the real-model campaign under the GPU lock for tools, semantics,
+   audio and speculative modes.

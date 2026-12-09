@@ -1,194 +1,196 @@
-# Vision Qwen : contrat de portage, étape 0
+# Qwen vision: porting contract, step 0
 
-Base : `bdc2dadc3cbc6351d23aa4ec672beb9ebd5e8580`. La vision n'est pas
-implémentée de bout en bout dans le moteur. Ce document fige les poids, la
-référence et les portes nécessaires au portage. Le [prétraitement CPU
-image](vision-preprocess.md) est disponible sur entrée RGB déjà décodée ;
-il ne constitue pas une parité de l'encodeur ViT Rust. Résultats : [étape 0](vision-stage0.md),
-[embeddings fournis au LLM](vision-llm.md) et [étape 3](vision-stage3.md).
+Base: `bdc2dadc3cbc6351d23aa4ec672beb9ebd5e8580`. Vision is not implemented
+end to end in the engine. This document freezes the weights, the reference and
+the gates needed for the port. The [CPU image
+preprocessing](vision-preprocess.md) is available on already decoded RGB input;
+it is not a parity of the Rust ViT encoder. Results: [step 0](vision-stage0.md),
+[embeddings supplied to the LLM](vision-llm.md) and [step 3](vision-stage3.md).
 
-## Inventaire vérifié
+## Verified inventory
 
-Le [manifeste exhaustif](../tests/fixtures/vision/manifest.json) contient les
-noms originaux et canoniques, formes, dtypes, shards, offsets et SHA256 de
-**chaque payload vision**, ainsi que les SHA256 des headers, des configurations,
-des tokenizers et des processeurs. Tous les headers des safetensors à la racine
-sont parcourus, indépendamment de l'index HF. Les poids texte ne sont pas
-chargés ni hachés : leur identité complète devra accompagner les logits.
+The [exhaustive manifest](../tests/fixtures/vision/manifest.json) contains the
+original and canonical names, shapes, dtypes, shards, offsets and SHA256 of
+**every vision payload**, as well as the SHA256 of the headers, configurations,
+tokenizers and processors. All root safetensors headers are walked,
+independently of the HF index. The text weights are neither loaded nor hashed:
+their full identity must accompany the logits.
 
-| Checkpoint | Type effectif | ViT profondeur / largeur / MLP | Têtes / dimension | Projection | Tenseurs identifiés |
+| Checkpoint | Effective type | ViT depth / width / MLP | Heads / dimension | Projection | Identified tensors |
 |---|---|---|---|---|---|
 | Qwen3.8-27B-BF16 | qwen3_5 | 27 / 1152 / 4304 | 16 / 72 | 5120 | 333 / 333 |
 | Qwen3.6-35B-A3B-4bit | qwen3_5_moe | 27 / 1152 / 4304 | 16 / 72 | 2048 | 333 / 333 |
 | THX-02 | thx02 → backbone qwen3_5 | 24 / 1024 / 4096 | 16 / 64 | 2560 | 297 / 297 |
 | d3-flash | qwen3_5 | 27 / 1152 / 4304 | 16 / 72 | 4096 | 333 / 333 |
 
-Les **1 296 tenseurs sont BF16**, y compris le ViT du checkpoint Qwen3.6
-quantifié. Le contrat attend `12 × depth + 9` tenseurs. Aucun tenseur vision
-inconnu, manquant ou dupliqué n'est toléré dans un encodeur présent.
+All **1,296 tensors are BF16**, including the ViT of the quantized Qwen3.6
+checkpoint. The contract expects `12 × depth + 9` tensors. No unknown, missing
+or duplicated vision tensor is tolerated in a present encoder.
 
-- Qwen3.8 : préfixe `model.visual.` ; THX/d3 : `visual.`.
-- Qwen3.6 : `vision_tower.` ; convolution MLX `[out,T,H,W,in]` à transposer
-  en `[out,in,T,H,W]` avant le calcul de référence. Les autres convolutions
-  sont déjà HF `[out,3,2,16,16]`.
-- Toutes les matrices linéaires sont `[out,in]`, QKV fusionné dans cet ordre.
-- Position apprise `[2304,hidden]`, soit 48 × 48 ; aucun DeepStack.
-- Ne pas confondre la version Transformers déclarée dans un checkpoint avec
-  celle qui produit la référence. Les deux figurent au manifeste.
+- Qwen3.8: prefix `model.visual.`; THX/d3: `visual.`.
+- Qwen3.6: `vision_tower.`; the MLX convolution `[out,T,H,W,in]` must be
+  transposed to `[out,in,T,H,W]` before the reference computation. The other
+  convolutions are already HF `[out,3,2,16,16]`.
+- All linear matrices are `[out,in]`, with QKV fused in that order.
+- Learned position `[2304,hidden]`, that is 48 × 48; no DeepStack.
+- Do not confuse the Transformers version declared in a checkpoint with the
+  one that produces the reference. Both appear in the manifest.
 
-Les profils connus sont validés par le chargeur Rust, avec formes, BF16,
-tailles de payload, préfixes et présence exhaustive. Une configuration vision
-peut subsister dans un export **texte seul sans aucun tenseur vision** ; ce cas
-ne rend pas la vision disponible. La validation porte sur les headers, sans
-allouer les poids. Les tests utilisent les quatre inventaires réels et des
-mutations négatives (tenseur manquant, forme, dtype, préfixe ou nom inconnu).
+The known profiles are validated by the Rust loader, with shapes, BF16, payload
+sizes, prefixes and exhaustive presence. A vision configuration can remain in
+a **text-only** export **with no vision tensor at all**; this case does not
+make vision available. Validation works on the headers, without allocating the
+weights. The tests use the four real inventories and negative mutations
+(missing tensor, shape, dtype, prefix or unknown name).
 
-## Prétraitement image
+## Image preprocessing
 
 RGB uint8, `patch_size=16`, `temporal_patch_size=2`, `merge_size=2`.
-Ne jamais reprendre le défaut générique 14. Bornes : 65 536 à 16 777 216
-pixels pour Qwen3.8/3.6 ; maximum 1 638 400 pour THX et d3. Le fichier
-processeur de d3 annonce un maximum plus élevé : son contrat runtime local
-impose 1 638 400. Le SHA de ce fichier source est conservé, sans l'exécuter.
+Never reuse the generic default of 14. Bounds: 65,536 to 16,777,216
+pixels for Qwen3.8/3.6; maximum 1,638,400 for THX and d3. The d3 processor
+file announces a higher maximum: its local runtime contract imposes 1,638,400.
+The SHA of this source file is kept, without running it.
 
-`smart_resize` arrondit d'abord H/32 et W/32 au **demi pair**, comme Python,
-puis multiplie par 32. Au-dessus du maximum, employer `floor` après réduction
-proportionnelle, avec chaque dimension au moins 32 ; sous le minimum, employer
-`ceil` après agrandissement proportionnel. Un ratio supérieur à 200 est refusé.
-Le backend de référence est torchvision, bicubique **antialiasé**.
+`smart_resize` first rounds H/32 and W/32 to the nearest integer, **ties to
+even**, as Python does, then multiplies by 32. Above the maximum, use `floor`
+after proportional reduction, with each dimension at least 32; below the
+minimum, use `ceil` after proportional enlargement. A ratio above 200 is
+rejected. The reference backend is torchvision, **antialiased** bicubic.
 
-Deux portes distinctes :
+Two distinct gates:
 
-1. Sans resize, dimensions multiples de 32 et dans les bornes : max-abs ≤ 1e-6
-   sur les pixels normalisés et les patchs. Normalisation mathématique
-   `(pixel/255 - 0.5)/0.5` ; le processeur 5.8.1 la fusionne en
-   `(pixel - 127.5)/127.5` en f32.
-2. Avec resize : au plus **un niveau uint8**, soit ≤ 1/255 après conversion
-   de la sortie uint8 vers [0,1]. Cela ne signifie pas 1/255 d'un niveau entier.
-   Ne pas appliquer la première porte aux images redimensionnées.
+1. Without resize, dimensions that are multiples of 32 and within bounds:
+   max-abs ≤ 1e-6 on the normalized pixels and the patches. Mathematical
+   normalization `(pixel/255 - 0.5)/0.5`; processor 5.8.1 fuses it into
+   `(pixel - 127.5)/127.5` in f32.
+2. With resize: at most **one uint8 level**, that is ≤ 1/255 after converting
+   the uint8 output to [0,1]. This does not mean 1/255 of a whole level.
+   Do not apply the first gate to resized images.
 
-L'image est dupliquée sur T=2. L'ordre des lignes avant le ViT est
-`[bloc_h,bloc_w,intra_h,intra_w]` ; chaque ligne contient
-`[C,T,patch_h,patch_w]`, soit 1 536 valeurs. La grille est `[1,H/16,W/16]`.
-Quatre lignes voisines regroupées 2×2 produisent une ligne LLM.
+The image is duplicated over T=2. The row order before the ViT is
+`[block_h,block_w,intra_h,intra_w]`; each row contains
+`[C,T,patch_h,patch_w]`, that is 1,536 values. The grid is `[1,H/16,W/16]`.
+Four neighboring rows grouped 2×2 produce one LLM row.
 
-## Encodeur et positions spatiales
+## Encoder and spatial positions
 
-Conv3D biaisée de noyau et stride `(2,16,16)`, équivalente à une projection
-des patchs aplatis. Addition de la table apprise interpolée bilinéairement.
-Les indices et poids de `fast_pos_embed_interpolate` sont **exportés depuis
-la fonction Python installée, par grille**. Une dérivation naïve de
-`torch.linspace` en Rust diffère de 1 ulp : l'encodeur Rust reproduit la
-moitié haute calculée par FMA (voir plus bas). Les tables sont `[4,H×W]`,
-avant la permutation 2×2 ; ordre des voisins : bas d'indice h/w, h/w+1,
-h+1/w, h+1/w+1. Somme dans l'ordre Python puis permutation des lignes.
-Pour une capture BF16 future, les poids d'interpolation sont convertis au
-dtype de la table apprise par Python ; les fixtures actuelles sont f32.
+Biased Conv3D with kernel and stride `(2,16,16)`, equivalent to a projection
+of the flattened patches. Addition of the learned table, bilinearly
+interpolated. The indices and weights of `fast_pos_embed_interpolate` are
+**exported from the installed Python function, per grid**. A naive derivation
+of `torch.linspace` in Rust differs by 1 ulp: the Rust encoder reproduces the
+upper half computed by FMA (see below). The tables are `[4,H×W]`, before the
+2×2 permutation; neighbor order: low h/w index, h/w+1, h+1/w, h+1/w+1. Sum in
+the Python order, then permute the rows. For a future BF16 capture, the
+interpolation weights are converted by Python to the dtype of the learned
+table; the current fixtures are f32.
 
-**RoPE du ViT** : `head_dim = hidden/heads`, dimension du générateur
-`head_dim/2`, θ=10 000. Fréquences `theta^(-arange(0,dim,2)/dim)`.
-La concaténation des fréquences h puis w donne `emb` de largeur `head_dim/2`
-(moitié h, moitié w), puis `cat(emb,emb)` de largeur `head_dim`.
-Appliquer `q*cos + rotate_half(q)*sin`, idem k ; `rotate_half([a,b])=[-b,a]`.
-Ce n'est pas une rotation par paires adjacentes. Positions dans l'ordre 2×2
-des patchs ; conversion de q/k en f32 pendant la rotation, retour au dtype.
+**ViT RoPE**: `head_dim = hidden/heads`, generator dimension `head_dim/2`,
+θ=10,000. Frequencies `theta^(-arange(0,dim,2)/dim)`.
+Concatenating the h then w frequencies gives `emb` of width `head_dim/2`
+(h half, w half), then `cat(emb,emb)` of width `head_dim`.
+Apply `q*cos + rotate_half(q)*sin`, same for k; `rotate_half([a,b])=[-b,a]`.
+This is not a rotation by adjacent pairs. Positions in the 2×2 order of the
+patches; q/k are converted to f32 during the rotation, then back to the dtype.
 
-Attention complète **non causale**, sans fenêtre, séparée par grille
-temporelle via `cu_seqlens`. LayerNorm avec biais, epsilon 1e-6. MLP biaisé,
-GELU-tanh. Merger : LayerNorm **avant** regroupement, concaténation 4×hidden,
-projection 4×hidden → 4×hidden, GELU **exacte**, projection → largeur LLM.
-La table apprise, le patch embed et le merger font partie de l'identité vision.
+**Non-causal** full attention, no window, separated per temporal grid through
+`cu_seqlens`. LayerNorm with bias, epsilon 1e-6. Biased MLP, GELU-tanh.
+Merger: LayerNorm **before** grouping, 4×hidden concatenation, projection
+4×hidden → 4×hidden, **exact** GELU, projection → LLM width.
+The learned table, the patch embed and the merger are part of the vision
+identity.
 
-## Encodeur CPU f32 et seuil figé
+## f32 CPU encoder and frozen threshold
 
-`saragossa::vision::encoder::VisionEncoder` charge la tour vision BF16 promue
-en f32 (≈ 4 octets par paramètre, 1,8 Go pour 27 × 1152) et
-`encode(&PreprocessedImage)` rend les embeddings après merger,
-`[H/16 × W/16 / 4, largeur LLM]`. Images seulement (T=1) ; aucun Metal.
-Les tables d'interpolation sont recalculées en Rust en reproduisant
-`torch.linspace` f32 de PyTorch 2.12 sur CPU arm64 : la moitié haute
-`47 − step × k` y est fusionnée (FMA, un arrondi). La formule non fusionnée
-diverge d'un ulp dès 15 patchs de côté. Les tests exigent l'égalité bit à bit
-avec les trois tables exportées et avec l'empreinte de torch pour n = 2..1024.
+`saragossa::vision::encoder::VisionEncoder` loads the BF16 vision tower
+promoted to f32 (about 4 bytes per parameter, 1.8 GB for 27 × 1152) and
+`encode(&PreprocessedImage)` returns the embeddings after the merger,
+`[H/16 × W/16 / 4, LLM width]`. Images only (T=1); no Metal.
+The interpolation tables are recomputed in Rust by reproducing PyTorch 2.12's
+f32 `torch.linspace` on arm64 CPU: the upper half `47 − step × k` is fused
+there (FMA, a single rounding). The unfused formula diverges by one ulp from
+15 patches per side. The tests require bit-for-bit equality with the three
+exported tables and with torch's fingerprint for n = 2..1024.
 
-Seuil **figé avant la première comparaison** aux vrais poids, par image :
-`‖rust − ref‖₂ / ‖ref‖₂ ≤ 1e-4` et `max|rust − ref| ≤ 1e-3 × max|ref|`.
-Il couvre l'ordre des réductions f32 et l'`erf` approchée (1,2e-7) ; il ne
-sera jamais élargi après coup. Le test ignoré `vit_matches_transformers_embeddings`
-(`SARAGOSSA_VISION_VIT_DIR`) identifie d'abord le checkpoint des fixtures par
-le SHA256 de chaque payload et refuse la comparaison si un seul diffère.
+Threshold **frozen before the first comparison** against real weights, per
+image: `‖rust − ref‖₂ / ‖ref‖₂ ≤ 1e-4` and `max|rust − ref| ≤ 1e-3 × max|ref|`.
+It covers the order of f32 reductions and the approximate `erf` (1.2e-7); it
+will never be widened after the fact. The ignored test
+`vit_matches_transformers_embeddings` (`SARAGOSSA_VISION_VIT_DIR`) first
+identifies the fixtures' checkpoint by the SHA256 of each payload and refuses
+the comparison if a single one differs.
 
-## Injection et M-RoPE LLM
+## Injection and LLM M-RoPE
 
-Remplacer les embeddings de `<|image_pad|>` / `<|video_pad|>` en conservant
-les délimiteurs et l'ordre des médias. Le nombre de placeholders doit être
-exactement `T×H×W/4` ; aucun remplissage ou retrait silencieux.
-Conserver `mm_token_type_ids` : texte 0, image 1, vidéo 2.
+Replace the embeddings of `<|image_pad|>` / `<|video_pad|>` while keeping the
+delimiters and the media order. The number of placeholders must be exactly
+`T×H×W/4`; no silent padding or trimming.
+Keep `mm_token_type_ids`: text 0, image 1, video 2.
 
-M-RoPE ne concerne que les couches **full-attention, une sur quatre**.
-Les couches linéaires n'appliquent pas RoPE. Positions `[3,batch,seq]` :
-texte identique sur t/h/w ; image `(t,h,w)` sur la grille fusionnée, décalée
-du curseur courant ; le texte suivant reprend après la coordonnée maximale.
-Sections entrelacées `[11,11,10]`, θ=1e7, fraction rotative 0,25 du head_dim
-texte 256. Le prefill doit accepter des **positions par ligne** : son
-`position_offset` scalaire actuel ne peut pas représenter une image.
+M-RoPE only concerns the **full-attention layers, one in four**.
+The linear layers do not apply RoPE. Positions `[3,batch,seq]`:
+text identical on t/h/w; image `(t,h,w)` on the merged grid, shifted by the
+current cursor; the following text resumes after the maximum coordinate.
+Interleaved sections `[11,11,10]`, θ=1e7, rotary fraction 0.25 of the text
+head_dim 256. The prefill must accept **per-row positions**: its current scalar
+`position_offset` cannot represent an image.
 
-En decode, les trois axes valent `pos + rope_delta`, avec
-`rope_delta=max(position_ids)+1-longueur_non_pad`. Un seul entier suffit par
-requête pour MTP, DFlash, lots et instantanés. Le delta peut être **négatif**.
-L'adresse KV suit le nombre de tokens, jamais la position RoPE.
+In decode, the three axes equal `pos + rope_delta`, with
+`rope_delta=max(position_ids)+1-non_pad_length`. A single integer per request
+is enough for MTP, DFlash, batches and snapshots. The delta can be
+**negative**. The KV address follows the token count, never the RoPE position.
 
-L'étape 3 dépend de l'étape 0, **pas de l'encodeur Metal de l'étape 2** :
-les embeddings Python exportés sont directement injectables. Six préfixes
-par modèle incluent trois cas multi-images ; leurs tokens, spans, positions,
-deltas et 16 tokens de decode imposés sont fournis. Ils n'incluent pas encore
-les logits ni les seuils BF16. Il faut mesurer l'oracle LLM sur le vocabulaire
-entier, en préfill complet/fractionné puis decode forcé.
+Step 3 depends on step 0, **not on the Metal encoder of step 2**: the exported
+Python embeddings can be injected directly. Six prefixes per model include
+three multi-image cases; their tokens, spans, positions, deltas and 16 forced
+decode tokens are provided. They do not yet include the logits or the BF16
+thresholds. The LLM oracle must be measured over the whole vocabulary, in full
+and chunked prefill, then forced decode.
 
-Calibrer les golden BF16 **une seule fois par modèle**, avant comparaison Rust,
-sur les mêmes poids et préfixes que la référence f32 : RMS/max-abs des logits,
-max-abs des probabilités ; seuils figés à exactement 2× le bruit observé.
-Versionner ces seuils avec le SHA de Transformers et l'identité des poids.
-Pour Qwen3.6, déquantifier les mêmes poids texte pour isoler le bruit BF16 de
-l'erreur de quantification. Aucun recalibrage pour faire passer Rust.
-Les embeddings f32 de cette étape ne prétendent pas calibrer ces logits.
+Calibrate the BF16 goldens **only once per model**, before the Rust comparison,
+on the same weights and prefixes as the f32 reference: RMS/max-abs of the
+logits, max-abs of the probabilities; thresholds frozen at exactly 2× the
+observed noise. Version these thresholds with the Transformers SHA and the
+weight identity. For Qwen3.6, dequantize the same text weights to isolate the
+BF16 noise from the quantization error. No recalibration to make Rust pass.
+The f32 embeddings of this step do not claim to calibrate these logits.
 
-Lever l'interdiction MTP/DFlash dès l'étape 3 après test A/B **avec image**,
-acceptation, rejet et rollback ; il n'est pas nécessaire d'attendre l'étape 5.
-Qualifier séparément lots, annulation, éviction et réutilisation des slots.
+Lift the MTP/DFlash ban from step 3 on, after an A/B test **with an image**,
+acceptance, rejection and rollback; there is no need to wait for step 5.
+Qualify batches, cancellation, eviction and slot reuse separately.
 
-## Cache et instantanés
+## Cache and snapshots
 
-`BlockHash::chain` accepte le hash du **contenu du média et des paramètres
-de traitement** au bloc où commence `<|image_pad|>`. Le producteur inclut
-ordre, grilles, timestamps, versions et identité des poids vision. Deux images
-différentes avec les mêmes placeholders provoquent un cache miss ; une image
-identique permet un hit à une frontière sûre.
+`BlockHash::chain` accepts the hash of the **media content and of the
+processing parameters** at the block where `<|image_pad|>` starts. The producer
+includes order, grids, timestamps, versions and the identity of the vision
+weights. Two different images with the same placeholders cause a cache miss;
+an identical image allows a hit at a safe boundary.
 
-Le manifeste d'instantané **v5** conserve `rope_delta`, les positions par ligne,
-les KV et les états récurrents. La reprise avant/après un bloc image est testée ;
-les frontières internes sont refusées. Pour THX/d3 non causaux,
-mettre en cache les embeddings vision, pas un préfixe KV causal.
-Le [chemin LLM interne](vision-llm.md) est découplé du ViT ; le transport
-média reste fermé.
+The **v5** snapshot manifest keeps `rope_delta`, the per-row positions, the KVs
+and the recurrent states. Resuming before/after an image block is tested;
+internal boundaries are rejected. For non-causal THX/d3, cache the vision
+embeddings, not a causal KV prefix.
+The [internal LLM path](vision-llm.md) is decoupled from the ViT; the media
+transport remains closed.
 
-## Vidéo et décision
+## Video and decision
 
-La vidéo reste hors exécution de l'étape 0. Contrat à porter : échantillonnage
-uniforme `linspace(...).round()` au demi pair, 2 fps, bornes 4–768 frames,
-bornes effectives de disponibilité, répétition de la dernière frame si besoin.
-Budget resize sur T×H×W : 4 096–25 165 824. Timestamp moyen par paire,
-rendu `<x.x seconds>`, suivi d'un bloc vision. Chaque bloc vaut T=1 pour
-M-RoPE ; le temps absolu appartient au texte. MVP : 16 frames / 2 048 tokens
-vision. Contrat d3 spécifique : 2 fps, 32 frames, 200 704 pixels/frame.
-THX lit ses marqueurs joints, d3 le dernier token par question ; préserver
-masques non causaux, calibration et ordre des options.
+Video stays out of step 0's execution. Contract to port: uniform sampling
+`linspace(...).round()` with round half to even, 2 fps, bounds of 4-768 frames,
+effective availability bounds, repetition of the last frame if needed.
+Resize budget on T×H×W: 4,096-25,165,824. Mean timestamp per pair,
+rendered `<x.x seconds>`, followed by a vision block. Each block counts as T=1
+for M-RoPE; absolute time belongs to the text. MVP: 16 frames / 2,048 vision
+tokens. d3-specific contract: 2 fps, 32 frames, 200,704 pixels/frame.
+THX reads its joint markers, d3 the last token per question; preserve the
+non-causal masks, calibration and option order.
 
-## Référence reproductible et limites de l'étape 0
+## Reproducible reference and limits of step 0
 
-[vision.py](../tools/goldens/vision.py) s'exécute uniquement avec `-I -B`, sans
-pip. Définir `REF_PYTHON` vers l'interpréteur de référence existant,
-`MODEL_ROOT` vers le dossier local en lecture seule. Exemple depuis le dépôt :
+[vision.py](../tools/goldens/vision.py) runs only with `-I -B`, without pip.
+Set `REF_PYTHON` to the existing reference interpreter and `MODEL_ROOT` to the
+local read-only folder. Example from the repository:
 
 ```sh
 "$REF_PYTHON" -I -B tools/goldens/vision.py inventory \
@@ -198,34 +200,34 @@ pip. Définir `REF_PYTHON` vers l'interpréteur de référence existant,
 "$REF_PYTHON" -I -B tools/goldens/test_vision.py
 ```
 
-PyTorch 2.12.0, Transformers 5.8.1, CPU eager f32, quatre threads,
-algorithmes déterministes. Les SHA256 des sources installées et leur empreinte
-agrégée sont versionnés ; le wheel ne fournit pas de SHA Git, signalé par
-`transformers_git_sha: null`. Ne pas présenter le SHA256 de contenu comme un
-identifiant de commit amont. Le script de capture est lui-même empreinté.
+PyTorch 2.12.0, Transformers 5.8.1, CPU eager f32, four threads,
+deterministic algorithms. The SHA256 of the installed sources and their
+aggregate fingerprint are versioned; the wheel provides no Git SHA, flagged by
+`transformers_git_sha: null`. Do not present the content SHA256 as an upstream
+commit identifier. The capture script is itself fingerprinted.
 
-L'environnement de la capture initiale ne contenait pas torchvision. Les trois
-images déterministes 256×256, 224×320 et 320×224 ne nécessitent aucun resize. La normalisation
-fusionnée et la permutation du processeur sont reproduites explicitement ;
-les tests contrôlent les pixels, la duplication temporelle et l'ordre des
-patchs indépendamment. Cette capture initiale n'exécute aucune porte de resize.
-Les fixtures du [prétraitement CPU](vision-preprocess.md) ajoutent séparément
-les références PIL et torchvision et les portes de resize de l'étape 1.
-Le bicubique Rust égale torchvision (0 niveau uint8) ; PIL, informatif,
-s'en écarte de 2 niveaux (voir le rapport de prétraitement).
+The initial capture environment did not contain torchvision. The three
+deterministic images 256×256, 224×320 and 320×224 need no resize. The processor's
+fused normalization and permutation are reproduced explicitly; the tests check
+the pixels, the temporal duplication and the patch order independently. This
+initial capture runs no resize gate. The fixtures of the [CPU
+preprocessing](vision-preprocess.md) separately add the PIL and torchvision
+references and the resize gates of step 1. The Rust bicubic equals torchvision
+(0 uint8 levels); PIL, informative, differs from it by 2 levels (see the
+preprocessing report).
 
-Les 12 embeddings sont calculés par le modèle vision installé, avec les vrais
-poids BF16 promus f32 et chargés un par un ; aucun LLM complet, aucun code
-présent dans un checkpoint n'est instancié ou exécuté. Les tables sont capturées
-dans les variables locales de la fonction installée ; leur rejeu est vérifié
-bit pour bit. Images, patchs et sorties sont des `.bin` little-endian avec
-formes/dtypes/SHA256 dans des JSON. Aucun poids n'est copié au dépôt.
+The 12 embeddings are computed by the installed vision model, with the real
+BF16 weights promoted to f32 and loaded one by one; no full LLM and no code
+present in a checkpoint is instantiated or run. The tables are captured in the
+local variables of the installed function; their replay is verified bit for
+bit. Images, patches and outputs are little-endian `.bin` files with
+shapes/dtypes/SHA256 in JSON files. No weights are copied into the repository.
 
-`VISION=0` est le défaut : chargement texte conservé, poids vision reconnus
-et vérifiés sans consommation. `VISION=1` refuse explicitement le chargement
-car la vision n'est pas implémentée ; une valeur invalide est refusée.
-Les encodeurs de prompt de `ModelAssets` refusent image_pad/video_pad, et
-l'API refuse les blocs image/vidéo avant chargement plutôt que de les ignorer.
-La primitive bas niveau sur ids/embeddings reste une API textuelle : elle
-n'interprète pas les médias. Le flag `VISION` entre dans l'empreinte runtime
-des instantanés.
+`VISION=0` is the default: text loading is kept, vision weights are recognized
+and verified without being consumed. `VISION=1` explicitly refuses loading
+because vision is not implemented; an invalid value is rejected.
+The prompt encoders of `ModelAssets` reject image_pad/video_pad, and the API
+rejects image/video blocks before loading rather than ignoring them.
+The low-level primitive on ids/embeddings remains a text API: it does not
+interpret media. The `VISION` flag is part of the runtime fingerprint of the
+snapshots.

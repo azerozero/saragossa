@@ -1,333 +1,332 @@
-# Qualification du prefill Gemma 4
+# Gemma 4 prefill qualification
 
-## Décision appliquée : résident par défaut jusqu'à 4100 tokens
+## Decision applied: resident by default up to 4100 tokens
 
-**Cas (c)** : à 4100 tokens, résident **et** per-op échouent contre MLX f32
-au même garde top-1 : **126/128 contre 127/128 pour MLX bf16**. Leurs KL et
-p99 passent. Les deux chemins passent les trois gardes à 1024 et 2048 tokens.
-Le résident n'introduit donc aucune régression de verdict par rapport au
-per-op sur ces trois mesures. **L'échec à 4100 est préexistant, commun au
-per-op et au résident, et doit être traité séparément.** Le per-op ne peut
-pas servir d'oracle de vérité pour qualifier le résident.
-Le seuil de bruit court n'est pas applicable à la qualification longue ;
-même avec le bruit recalibré sur le prompt long, le top-1 échoue à 4100.
-Cela ne démontre pas un défaut propre au résident et ne justifie aucun
-relâchement du garde top-1.
+**Case (c)**: at 4100 tokens, resident **and** per-op both fail against MLX
+f32 on the same top-1 guard: **126/128 against 127/128 for MLX bf16**. Their
+KL and p99 pass. Both paths pass the three guards at 1024 and 2048 tokens.
+Resident therefore introduces no verdict regression relative to per-op on
+these three measurements. **The failure at 4100 is pre-existing, shared by
+per-op and resident, and must be handled separately.** Per-op cannot serve as
+a ground-truth oracle to qualify resident.
+The short noise threshold does not apply to the long qualification; even with
+the noise recalibrated on the long prompt, top-1 fails at 4100. This does not
+show a defect specific to resident and does not justify relaxing the top-1
+guard.
 
-Sur décision du mainteneur, `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4` est
-**ON par défaut jusqu'à 4100 tokens inclus**, enveloppe chat comprise ;
-**au-delà, le dispatch utilise le per-op**. Le kill-switch `=0` rétablit le
-per-op à toute longueur. Ce plafond correspond à la longueur effectivement
-exécutée ; il n'est **pas une qualification numérique**, ni une garantie sur
-tous les prompts plus courts. Aucun seuil n'est relâché et aucun golden
-n'est régénéré pour cette activation.
-La surcharge positive `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS`
-reste disponible ; zéro, valeur invalide ou absente conservent 4100.
-Le refus avant embedding/allocation et la propagation des erreurs après
-admission restent inchangés.
+On the maintainer's decision, `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4` is
+**ON by default up to 4100 tokens inclusive**, chat envelope included;
+**beyond that, dispatch uses per-op**. The `=0` kill-switch restores per-op at
+any length. This cap matches the length actually exercised; it is **not a
+numerical qualification**, nor a guarantee on all shorter prompts. No
+threshold is relaxed and no golden is regenerated for this activation.
+The positive override `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS`
+stays available; zero, an invalid value or an unset variable keep 4100.
+The refusal before embedding/allocation and the error propagation after
+admission are unchanged.
 
-| Tokens chat | Chemin | KL moyen | Ratio KL | p99 Δp | Ratio p99 | same_top | Verdict |
+| Chat tokens | Path | Mean KL | KL ratio | p99 Δp | p99 ratio | same_top | Verdict |
 |---:|---|---:|---:|---:|---:|---:|---|
 | 1024 | per-op | 0.000230716059 | 0.095434 | 0.023367565224 | 0.307056 | 127/128 (99.21875 %) | OK |
-| 1024 | résident | 0.000188774714 | 0.078086 | 0.020021204803 | 0.263084 | 128/128 (100.00000 %) | OK |
+| 1024 | resident | 0.000188774714 | 0.078086 | 0.020021204803 | 0.263084 | 128/128 (100.00000 %) | OK |
 | 2048 | per-op | 0.000970578525 | 0.380340 | 0.054804076179 | 0.560845 | 127/128 (99.21875 %) | OK |
-| 2048 | résident | 0.001238943176 | 0.485504 | 0.055583954085 | 0.568826 | 127/128 (99.21875 %) | OK |
-| 4100 | per-op | 0.000906119148 | 0.299575 | 0.044342982916 | 0.568522 | 126/128 (98.43750 %) | **ÉCHEC top-1** |
-| 4100 | résident | 0.000942595969 | 0.311635 | 0.044431076360 | 0.569652 | 126/128 (98.43750 %) | **ÉCHEC top-1** |
+| 2048 | resident | 0.001238943176 | 0.485504 | 0.055583954085 | 0.568826 | 127/128 (99.21875 %) | OK |
+| 4100 | per-op | 0.000906119148 | 0.299575 | 0.044342982916 | 0.568522 | 126/128 (98.43750 %) | **top-1 FAIL** |
+| 4100 | resident | 0.000942595969 | 0.311635 | 0.044431076360 | 0.569652 | 126/128 (98.43750 %) | **top-1 FAIL** |
 
-Ratios calculés contre le bruit bf16 **de la même longueur**, limite 1,5.
-Chaque ligne note 128 positions. Le decode per-op est commun aux deux chemins,
-après un prefill forcé sans repli. Le résident à 4100 a produit exactement
-cinq dispatches `(4100, 512)` de `causal_attention_prefill_long_d512_f32` ;
-le per-op n'en produit aucun. Les mismatches à 4100 se trouvent aux positions
-76 et 82 (indices à partir de zéro), dans les deux chemins.
+Ratios are computed against the bf16 noise **of the same length**, limit 1.5.
+Each row scores 128 positions. Per-op decode is shared by both paths, after a
+forced prefill without fallback. Resident at 4100 produced exactly five
+`(4100, 512)` dispatches of `causal_attention_prefill_long_d512_f32`; per-op
+produces none. The mismatches at 4100 are at positions 76 and 82 (zero-based
+indices), in both paths.
 
-La campagne réelle termine avec **4 succès et 2 échecs numériques conservés**
-(code 101), en 1123,10 s hors capture MLX. Les tests ignorés à 4100 continuent
-donc d'échouer lorsqu'on les lance explicitement ; aucune assertion n'a été
-supprimée et aucun golden n'a été ajusté aux sorties de saragossa.
+The real campaign ends with **4 successes and 2 numerical failures kept**
+(code 101), in 1123.10 s excluding the MLX capture. The ignored tests at 4100
+therefore still fail when run explicitly; no assertion was removed and no
+golden was adjusted to saragossa's outputs.
 
-Lors de la précédente décision OFF avec plafond d'opt-in, `cargo fmt --all --
+At the earlier OFF decision with an opt-in cap, `cargo fmt --all --
 --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
-`cargo build` et la compilation release des tests passent. Les trois tests
-actifs des références KL, le test du parsing de la borne et les cinq tests
-Python des versions de capture passent également. Ces contrôles ne masquent
-pas les deux échecs numériques ignorés à 4100.
-Sous verrou GPU, les deux tests d'admission à 4100/refus à 4101 avant
-embedding et de propagation des erreurs passent aussi, sans surcharge
-de la borne par l'environnement.
+`cargo build` and the release compilation of the tests pass. The three active
+tests of the KL references, the bound-parsing test and the five Python tests
+of the capture versions also pass. These checks do not hide the two ignored
+numerical failures at 4100.
+Under the GPU lock, the two tests for admission at 4100/refusal at 4101
+before embedding and for error propagation also pass, without any
+environment override of the bound.
 
-Le test CPU `gemma4_prefill_default_dispatch_and_kill_switch` vérifie le
-défaut ON, l'activation explicite et le kill-switch dans des processus
-isolés : admission jusqu'à 4100 inclus, refus dès 4101. Il exerce le prédicat
-utilisé par le dispatch avant embedding/allocation, sans initialiser Metal.
-Le test `gemma4_prefill_max_tokens_defaults_and_override` conserve la
-vérification du plafond par défaut et de sa surcharge. Les vérifications
-de cette activation restent sur CPU ; la campagne GPU ci-dessus n'est pas
-relancée.
+The CPU test `gemma4_prefill_default_dispatch_and_kill_switch` checks the
+default ON, the explicit activation and the kill-switch in isolated
+processes: admission up to 4100 inclusive, refusal from 4101. It exercises the
+predicate used by dispatch before embedding/allocation, without initializing
+Metal. The test `gemma4_prefill_max_tokens_defaults_and_override` keeps the
+check of the default cap and its override. The checks for this activation
+stay on the CPU; the GPU campaign above is not rerun.
 
-## Référence indépendante longue du 2026-11-14
+## Independent long reference of 2026-11-14
 
-La comparaison résident/per-op historique ne fait pas du per-op une vérité
-numérique. Ses échecs non monotones ne justifient pas une borne à 3000 tokens.
-La qualification longue utilise désormais **mlx-lm float32 sur les mêmes
-poids q4a8-ls**, avec un bruit bf16 mesuré séparément à chaque longueur.
+The historical resident/per-op comparison does not make per-op a numerical
+truth. Its non-monotonic failures do not justify a bound at 3000 tokens.
+The long qualification now uses **mlx-lm float32 on the same q4a8-ls
+weights**, with a bf16 noise measured separately at each length.
 
-Le script `tools/goldens/gemma4_long.py` construit trois prompts chat de
-**1024, 2048 et 4100 tokens, enveloppe comprise** : demande d'analyse littéraire
-et préfixes réels, non répétés, de « A Scandal in Bohemia », corpus public
-déjà utilisé par `kld.py`. Il effectue un prefill entier, puis conserve les
-128 premières positions de la continuation greedy f32. MLX bf16, saragossa
-per-op et saragossa résident rejouent exactement cette continuation.
+The script `tools/goldens/gemma4_long.py` builds three chat prompts of
+**1024, 2048 and 4100 tokens, envelope included**: a literary analysis
+request and real, non-repeated prefixes of "A Scandal in Bohemia", a public
+corpus already used by `kld.py`. It runs a whole prefill, then keeps the
+first 128 positions of the f32 greedy continuation. MLX bf16, saragossa
+per-op and saragossa resident replay exactly this continuation.
 
-Les métriques sont celles de `src/golden/kld.rs` : normalisation f64, partition
-top-64 de référence + masse restante, KL moyen et p99 des Δp maximaux par
-position (indice 125 sur 128). Le gate reste **KL et p99 <= 1,5 × bruit bf16**,
-avec **same_top >= bf16**, sans relâcher aucun seuil ni remplacer les goldens
-courts. Le dénominateur est le bruit long correspondant, pas le bruit court.
+The metrics are those of `src/golden/kld.rs`: f64 normalization, top-64
+reference partition + remaining mass, mean KL and p99 of the maximum Δp per
+position (index 125 of 128). The gate stays **KL and p99 <= 1.5 × bf16
+noise**, with **same_top >= bf16**, without relaxing any threshold or
+replacing the short goldens. The denominator is the matching long noise, not
+the short noise.
 
-| Tokens chat | KL moyen MLX bf16/f32 | p99 Δp MLX bf16/f32 | same_top bf16 | Limite KL | Limite p99 Δp |
+| Chat tokens | MLX bf16/f32 mean KL | MLX bf16/f32 p99 Δp | bf16 same_top | KL limit | p99 Δp limit |
 |---:|---:|---:|---:|---:|---:|
 | 1024 | 0.002417533340 | 0.076102004155 | 125/128 (97.65625 %) | 0.003626300009 | 0.114153006232 |
 | 2048 | 0.002551869460 | 0.097716918224 | 127/128 (99.21875 %) | 0.003827804190 | 0.146575377336 |
 | 4100 | 0.003024680852 | 0.077996916379 | 127/128 (99.21875 %) | 0.004537021278 | 0.116995374569 |
 
-Capture et reproduction indépendante `--verify` exécutées sous verrou GPU,
-propriétaire `g4ref`, priorité 5, sur Apple M5 Max, 128 Gio. Versions vérifiées :
+Capture and independent `--verify` reproduction were run under the GPU lock,
+owner `g4ref`, priority 5, on an Apple M5 Max, 128 GiB. Versions checked:
 mlx 0.32.4, mlx-lm 0.32.2, transformers 5.22.2, tokenizers 0.23.3,
-Jinja2 3.1.6 et NumPy 2.5.4. Les trois payloads f32, les tokens, les métriques
-bf16 et la provenance se reproduisent **exactement**.
+Jinja2 3.1.6 and NumPy 2.5.4. The three f32 payloads, the tokens, the bf16
+metrics and the provenance reproduce **exactly**.
 
-Le modèle conserve **90 modules 4 bits et 236 modules 8 bits**, poids packés
-uint32 : 13 813 448 704 octets. Les paramètres flottants passent de
-1 578 428 476 octets bf16 à 3 156 856 952 octets f32, soit 15,80 Gio de
-paramètres au total. Logits et caches f32 sont vérifiés pendant l'exécution.
-Le pic MLX mesuré est **25 082 660 676 octets (23,36 Gio)**, sous le plafond
-de 64 Gio et avec un cache allocateur de 2 Gio. Le modèle f32 est libéré avant
-le chargement bf16. Aucune déquantification complète des poids n'est utilisée.
+The model keeps **90 4-bit modules and 236 8-bit modules**, packed uint32
+weights: 13,813,448,704 bytes. The floating-point parameters go from
+1,578,428,476 bytes in bf16 to 3,156,856,952 bytes in f32, i.e. 15.80 GiB of
+parameters in total. f32 logits and caches are checked during the run.
+The measured MLX peak is **25,082,660,676 bytes (23.36 GiB)**, under the 64
+GiB cap and with a 2 GiB allocator cache. The f32 model is freed before the
+bf16 load. No full dequantization of the weights is used.
 
-Les couples `.bin`/`.json` `tests/fixtures/goldens/kld/gemma4_long_*` portent
-les SHA256 des poids safetensors, des configurations, du tokenizer et du
-corpus. Rust vérifie les poids en flux avant chaque comparaison. Les six
-tests `golden::kld::external_kld_gemma4_long_*_{per_op,resident}` sont ignorés
-par défaut ; les contrôles de structure et de continuation greedy restent
-actifs sans modèle. Les commandes de capture, de reproduction et de mesure
-sont dans [tools/goldens/README.md](../../tools/goldens/README.md#chat-long-gemma-4-q4a8-ls).
+The `.bin`/`.json` pairs `tests/fixtures/goldens/kld/gemma4_long_*` carry the
+SHA256 of the safetensors weights, the configurations, the tokenizer and the
+corpus. Rust checks the weights in a stream before each comparison. The six
+tests `golden::kld::external_kld_gemma4_long_*_{per_op,resident}` are ignored
+by default; the structure and greedy continuation checks stay active without
+a model. The capture, reproduction and measurement commands are in
+[tools/goldens/README.md](../../tools/goldens/README.md#chat-long-gemma-4-q4a8-ls).
 
-## Historique : décision précédente et oracle interne
+## History: previous decision and internal oracle
 
-**Les sections suivantes décrivent l'état antérieur à la qualification MLX
-longue. Leurs verdicts résident/per-op ne constituent pas un gate externe,
-et la borne empirique de 3000 ne constitue pas une preuve de qualité.**
+**The following sections describe the state before the long MLX
+qualification. Their resident/per-op verdicts are not an external gate, and
+the empirical bound of 3000 is not a proof of quality.**
 
-### Décision précédente du 2026-11-14
+### Previous decision of 2026-11-14
 
-Le prefill résident Gemma 4 est **activé par défaut**, sur décision du
-mainteneur. `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0` rétablit le per-op.
-L'attention du prefill per-op est calculée en f32 sur CPU, celle du résident
-sur GPU : les deux chemins ont des arrondis valides mais différents.
-Les **deux chemins** sont qualifiés sur le corpus KL externe court, avec
-les seuils et la provenance inchangés. Un oracle long distinct compare le
-résident au per-op ; il ne constitue pas une référence MLX longue.
+Gemma 4 resident prefill is **enabled by default**, on the maintainer's
+decision. `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0` restores per-op.
+Per-op prefill attention is computed in f32 on the CPU, resident on the GPU:
+the two paths have valid but different rounding.
+**Both paths** are qualified on the short external KL corpus, with the
+thresholds and provenance unchanged. A separate long oracle compares resident
+against per-op; it is not a long MLX reference.
 
-Le résident est éligible jusqu'à **3000 tokens au total**, enveloppe chat
-comprise. `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS` remplace cette
-borne par une valeur positive explicite ; zéro, valeur invalide ou absente
-conservent 3000. Au-delà, le résident renvoie `Ok(None)` avant l'embedding
-et les allocations : l'appelant utilise son repli per-op habituel, sans
-changement de `main`. `SARAGOSSA_RUST_TRACE_PREFILL=1` affiche ce refus.
-Le d512 ne supporte pas le prolongement résident par morceaux :
-`SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK` ne borne donc pas sa mémoire.
+Resident is eligible up to **3000 tokens in total**, chat envelope included.
+`SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS` replaces this bound with
+an explicit positive value; zero, an invalid value or an unset variable keep
+3000. Beyond it, resident returns `Ok(None)` before the embedding and the
+allocations: the caller uses its usual per-op fallback, with no change from
+`main`. `SARAGOSSA_RUST_TRACE_PREFILL=1` prints this refusal.
+The d512 does not support chunked resident continuation:
+`SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK` therefore does not bound its memory.
 
-**Ce plafond ne constitue pas une qualification uniforme des prompts courts.**
-Les points 256, 512 et 3000 passent, mais 64 et 128 échouent sur le top-1,
-et 1024 et 2048 échouent sur les trois gardes dans l'oracle interne. Ces échecs restent documentés et reproductibles ; le
-kill-switch Gemma 4 continue de permettre le per-op à toute longueur.
-Aucun seuil ni golden n'est modifié.
+**This cap is not a uniform qualification of short prompts.**
+The points 256, 512 and 3000 pass, but 64 and 128 fail on top-1, and 1024 and
+2048 fail on all three guards in the internal oracle. These failures remain
+documented and reproducible; the Gemma 4 kill-switch still allows per-op at
+any length. No threshold or golden is modified.
 
-Mesures de qualification ; les A/B longs et le decode portent sur
-200 tokens greedy :
+Qualification measurements; the long A/Bs and the decode cover 200 greedy
+tokens:
 
-| Contrôle | Résultat (2026-11-14) |
+| Check | Result (2026-11-14) |
 |---|---|
-| Prefill q4a8-ls, corpus 1k (1037 tokens chat) | Première divergence au token 161 (index 160) |
-| Prefill q4a8-ls, corpus 4k (4109 tokens chat) | Première divergence au token 62 (index 61), sans repli |
-| Decode seul, même cache et état de prefill | Identique sur 200 tokens |
-| Prompt français court 4bit, 28 tokens chat | Identique sur 32 tokens générés (budget historique) |
-| Prompt court q4a8-ls, 45 tokens chat (vérifié le 2026-11-14) | Première divergence au token 4 (index 3) sur 200 tokens |
-| Oracle chat KL, snapshot 4bit, per-op | Ratio KL 0,11 ; ratio p99 Δp 0,36 ; top-1 99,61 % |
-| Oracle chat KL, snapshot 4bit, résident | Ratio KL 0,09 ; ratio p99 Δp 0,34 ; top-1 99,61 % (bf16 : 98,83 %) |
-| Oracle long per-op/résident, snapshot 4bit, 4109 tokens, 128 positions | **ÉCHEC** : KL 0,0035143076 (ratio 2,535884) ; p99 Δp 0,1014514138 (ratio 1,451535) ; top-1 98,4375 % |
+| q4a8-ls prefill, 1k corpus (1037 chat tokens) | First divergence at token 161 (index 160) |
+| q4a8-ls prefill, 4k corpus (4109 chat tokens) | First divergence at token 62 (index 61), no fallback |
+| Decode alone, same cache and prefill state | Identical over 200 tokens |
+| Short French prompt 4bit, 28 chat tokens | Identical over 32 generated tokens (historical budget) |
+| Short q4a8-ls prompt, 45 chat tokens (checked on 2026-11-14) | First divergence at token 4 (index 3) over 200 tokens |
+| KL chat oracle, 4bit snapshot, per-op | KL ratio 0.11; p99 Δp ratio 0.36; top-1 99.61 % |
+| KL chat oracle, 4bit snapshot, resident | KL ratio 0.09; p99 Δp ratio 0.34; top-1 99.61 % (bf16: 98.83 %) |
+| Long per-op/resident oracle, 4bit snapshot, 4109 tokens, 128 positions | **FAIL**: KL 0.0035143076 (ratio 2.535884); p99 Δp 0.1014514138 (ratio 1.451535); top-1 98.4375 % |
 
-Le passage initial de l'oracle long sous verrou a confirmé cinq dispatches
-`causal_attention_prefill_long_d512_f32` à 4109 tokens. Le KL dépasse la
-limite 0,0020787474 (ratio maximal 1,5) ; le p99 reste sous 0,1048387415.
-Le top-1 est également sous le garde bf16 de 98,828125 %. **La qualification
-longue n'est donc pas acquise**. Le test reste ignoré en CI ordinaire et
-échoue lorsqu'on le lance explicitement sur ce checkpoint. Aucun seuil
-n'a été ajusté. L'ancien plafond 4096 limitait les allocations ; il ne prouvait
-pas la qualité numérique de cette plage. Les mesures supplémentaires et la
-réduction du plafond sont détaillées ci-dessous.
+The initial run of the long oracle under the lock confirmed five
+`causal_attention_prefill_long_d512_f32` dispatches at 4109 tokens. The KL
+exceeds the limit 0.0020787474 (maximum ratio 1.5); the p99 stays under
+0.1048387415. Top-1 is also below the bf16 guard of 98.828125 %. **Long
+qualification is therefore not achieved.** The test stays ignored in ordinary
+CI and fails when run explicitly on this checkpoint. No threshold was
+adjusted. The old cap of 4096 limited allocations; it did not prove the
+numerical quality of that range. The additional measurements and the cap
+reduction are detailed below.
 
-Les tests `gemma4_prefill_reference_kld_per_op` et
-`gemma4_prefill_reference_kld_resident` partagent le calcul et les seuils de
-`golden::kld::external_kld_gemma4` : KL moyen et p99 Δp au plus 1,5 fois le
-bruit bf16, top-1 au moins égal à celui de la référence bf16. Leurs morceaux
-de 216–224 tokens, dont 128 positions notées en decode forcé, donnent des
-**prefills de 88–96 tokens seulement**. Ils couvrent le kernel court, ni mid
-(>256), ni long d512 (>2048). Ils exigent les poids locaux, vérifient leur
-SHA et refusent un chemin résident indisponible. Ils ne remplacent donc pas
-la couverture longue des anciennes assertions d'identité 1k/4k.
+The tests `gemma4_prefill_reference_kld_per_op` and
+`gemma4_prefill_reference_kld_resident` share the computation and thresholds
+of `golden::kld::external_kld_gemma4`: mean KL and p99 Δp at most 1.5 times
+the bf16 noise, top-1 at least equal to that of the bf16 reference. Their
+chunks of 216–224 tokens, of which 128 positions scored in forced decode,
+give **prefills of only 88–96 tokens**. They cover the short kernel, neither
+mid (>256) nor long d512 (>2048). They require the local weights, check their
+SHA and refuse an unavailable resident path. They therefore do not replace
+the long coverage of the old 1k/4k identity assertions.
 
-`gemma4_prefill_long_per_op_kld_resident` utilise un prompt de 4096 tokens
-de corpus avant enveloppe chat (~4100 au total). Il enregistre en mémoire
-128 distributions du chemin per-op (attention CPU f32), puis rejoue les
-mêmes tokens après le prefill résident, sans repli. Le decode per-op est
-commun aux deux parcours afin de comparer l'effet du prefill et de son KV.
-C'est l'équivalent interne d'un record/compare, avec les métriques du golden :
-partition top-64 + reste, KL moyen et p99 des écarts maximaux de probabilité
-par position. Les limites sont `MAX_NOISE_RATIO` (1,5) fois
-`mlx_bf16_noise.mean_kl` et `mlx_bf16_noise.p99_delta_p` du payload JSON
-`tests/fixtures/goldens/kld/gemma4_meta.bin`, authentifié par
-`gemma4_meta.json` via le chargeur golden ; le même garde top-1 est conservé.
-Ce test accepte le checkpoint local indiqué par `SARAGOSSA_GEMMA4_DIR` :
-la référence per-op et le candidat partagent les mêmes poids. Il ne compare
-pas ces poids au golden MLX. Une trace locale au thread, enregistrée après
-le dispatch et également affichable sous trace, doit prouver l'exécution de
-`causal_attention_prefill_long_d512_f32` à la longueur entière du prompt.
-Les tests par longueur ci-dessous couvrent aussi le chemin mid sur poids
-réels, avec les mêmes gardes.
-Aucun seuil ni golden n'est modifié.
+`gemma4_prefill_long_per_op_kld_resident` uses a prompt of 4096 corpus tokens
+before the chat envelope (~4100 in total). It records in memory 128
+distributions of the per-op path (f32 CPU attention), then replays the same
+tokens after the resident prefill, without fallback. Per-op decode is shared
+by both runs so as to compare the effect of the prefill and of its KV. It is
+the internal equivalent of a record/compare, with the golden's metrics:
+top-64 + remainder partition, mean KL and p99 of the maximum probability gaps
+per position. The limits are `MAX_NOISE_RATIO` (1.5) times
+`mlx_bf16_noise.mean_kl` and `mlx_bf16_noise.p99_delta_p` of the JSON payload
+`tests/fixtures/goldens/kld/gemma4_meta.bin`, authenticated by
+`gemma4_meta.json` through the golden loader; the same top-1 guard is kept.
+This test accepts the local checkpoint given by `SARAGOSSA_GEMMA4_DIR`: the
+per-op reference and the candidate share the same weights. It does not
+compare these weights to the MLX golden. A thread-local trace, recorded after
+the dispatch and also printable under trace, must prove that
+`causal_attention_prefill_long_d512_f32` ran at the full prompt length.
+The per-length tests below also cover the mid path on real weights, with the
+same guards.
+No threshold or golden is modified.
 
-Les diagnostics `gemma4_prefill_ab_1k/4k` conservent la comparaison des
-200 tokens et affichent la première divergence ; leur succès ne qualifie
-pas la qualité. L'identité stricte reste testée pour le decode seul sur
-200 tokens. Pour le prompt court (32 tokens de corpus, 45 avec l'enveloppe
-chat), une tentative d'identité stricte sur 200 tokens échoue au token 4.
-Le test `gemma4_prefill_ab_short` en conserve le diagnostic sur les
-200 tokens, sans seuil de tolérance numérique.
-L'oracle historique
+The diagnostics `gemma4_prefill_ab_1k/4k` keep the comparison of the 200
+tokens and print the first divergence; their success does not qualify
+quality. Strict identity is still tested for decode alone over 200 tokens. For
+the short prompt (32 corpus tokens, 45 with the chat envelope), an attempt at
+strict identity over 200 tokens fails at token 4. The test
+`gemma4_prefill_ab_short` keeps its diagnostic over the 200 tokens, with no
+numerical tolerance threshold.
+The historical oracle
 `qwen_loader::gemma4_tests::gemma4_resident_prefill_tokens_match_per_op`
-conserve, lui, son assertion d'identité stricte sur le prompt français
-« Explique en français, en deux phrases, pourquoi le ciel est bleu. »
-avec son budget inchangé de 32 tokens générés (identité vérifiée sur les
-32 tokens pour un prompt de 28 tokens) ; il vérifie désormais aussi
-que le prompt, enveloppe chat comprise, reste sous 64 tokens.
+keeps its strict identity assertion on the French prompt
+"Explique en français, en deux phrases, pourquoi le ciel est bleu."
+with its unchanged budget of 32 generated tokens (identity checked over the
+32 tokens for a prompt of 28 tokens); it now also checks that the prompt,
+chat envelope included, stays under 64 tokens.
 
-Le kernel causal long couvre les têtes globales d512 : chaque thread
-accumule deux colonnes indépendantes. Cette variante est séparée du kernel
-historique d128/d256. Elle matérialise le score et le poids en f32 comme le
-kernel mid pour éviter les contractions de fast-math à ces frontières ;
-leur égalité en bits est testée à 256 et 257 tokens. Les oracles CPU
-conservent le seuil de 5e-4 aux longueurs 2048, 2049 et 4109.
-Toute erreur d'exécution résidente Gemma 4, y compris d512, remonte à
-l'appelant ; elle ne relance pas silencieusement le per-op. Le test
-`gemma4_resident_prefill_propagates_execution_error` injecte une incohérence
-et vérifie aussi le dispatch qui pourrait déclencher ce repli.
-`gemma4_resident_prefill_token_limit_before_embedding` vérifie l'admission
-à la borne, le refus juste au-delà avant embedding, puis le repli per-op.
-`gemma4_prefill_max_tokens_defaults_and_override` couvrait le défaut 3000 de l'époque (4100 aujourd'hui) et
-le parsing de la surcharge.
+The long causal kernel covers the global d512 heads: each thread accumulates
+two independent columns. This variant is separate from the historical d128/
+d256 kernel. It materializes the score and the weight in f32 like the mid
+kernel to avoid fast-math contractions at these boundaries; their bit
+equality is tested at 256 and 257 tokens. The CPU oracles keep the 5e-4
+threshold at lengths 2048, 2049 and 4109.
+Any Gemma 4 resident execution error, d512 included, is reported to the
+caller; it does not silently rerun per-op. The test
+`gemma4_resident_prefill_propagates_execution_error` injects an inconsistency
+and also checks the dispatch that could trigger this fallback.
+`gemma4_resident_prefill_token_limit_before_embedding` checks admission at
+the bound, the refusal just beyond it before embedding, then the per-op
+fallback.
+`gemma4_prefill_max_tokens_defaults_and_override` covered the default 3000 of
+the time (4100 today) and the parsing of the override.
 
-### Diagnostic historique par longueur et par variante
+### Historical diagnostic by length and by variant
 
-Mesures sur le snapshot `mlx-community/gemma-4-26b-a4b-it-4bit`
-`efbeee6e582ebfd06abc9d65e90839c4b5d2116b`, sous verrou GPU, le
-2026-11-14. Les SHA de configuration et de tokenisation correspondent au
-manifeste du golden. Les longueurs indiquées incluent les 13 tokens de
-l'enveloppe chat ; les tests vérifient leur longueur exacte. Le nouveau
-point 1024 diffère donc du diagnostic greedy historique à 1037 tokens.
-L'oracle à 4109 conserve exactement le prompt du test long initial.
+Measurements on the snapshot `mlx-community/gemma-4-26b-a4b-it-4bit`
+`efbeee6e582ebfd06abc9d65e90839c4b5d2116b`, under the GPU lock, on
+2026-11-14. The configuration and tokenization SHAs match the golden's
+manifest. The lengths shown include the 13 tokens of the chat envelope; the
+tests check their exact length. The new 1024 point therefore differs from the
+historical greedy diagnostic at 1037 tokens. The 4109 oracle keeps exactly the
+prompt of the initial long test.
 
-Chaque oracle note 128 positions après le prefill, rejoue les tokens du
-per-op, et conserve le decode per-op des deux côtés. Les seuils sont
-inchangés : KL moyen <= 0,002078747419919901 ; p99 delta de probabilité
-<= 0,10483874146608464 ; top-1 >= 98,828125 %. La calibration vient du
-payload authentifié `kld/gemma4_meta`, sans remplacement de golden.
+Each oracle scores 128 positions after the prefill, replays the per-op tokens,
+and keeps the per-op decode on both sides. The thresholds are unchanged: mean
+KL <= 0.002078747419919901; p99 probability delta <= 0.10483874146608464;
+top-1 >= 98.828125 %. The calibration comes from the authenticated payload
+`kld/gemma4_meta`, without replacing a golden.
 
-Pour les ablations de 4109 tokens, une seule référence per-op est enregistrée
-et réutilisée entre candidats, avec les bits f64 des logprobabilités,
-les ids top-64 et les tokens forcés conservés. Le prompt et les flags de
-la référence sont contrôlés avant relecture. Ce transport temporaire de
-diagnostic ne fait pas partie du test livré : celui-ci recalcule toujours
-sa référence. Le cas GEMM f32 des deux côtés possède sa propre référence.
+For the 4109-token ablations, a single per-op reference is recorded and
+reused across candidates, with the f64 bits of the log-probabilities, the
+top-64 ids and the forced tokens kept. The prompt and the reference flags are
+checked before the replay. This temporary diagnostic transport is not part of
+the shipped test: the latter always recomputes its reference. The f32 GEMM
+case on both sides has its own reference.
 
-- Mid étendu : seul le corps de `causal_attention_prefill_long_d512_f32`
-  est remplacé par celui du mid via `SARAGOSSA_RUST_KERNELS_PATH`, avec
-  `scores[4128]` et le garde correspondant. Les autres sources sont identiques.
-- KV f32 : `SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0`.
-- Découpage demandé : `SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=1024`,
-  en conservant `SARAGOSSA_RUST_PREFILL_CHUNK=0` pour la référence.
-- GEMM f32 candidat : portée stricte limitée au prefill candidat, sans
-  changer la référence ni le decode.
-- GEMM f32 des deux côtés : `SARAGOSSA_RUST_QMM_NA=0`,
-  `SARAGOSSA_RUST_QMM_NA_FUSED_TILED=0` et
-  `SARAGOSSA_RUST_QMM_NA_GS128=0` ; le decode mono-ligne reste en f32.
-- Globales per-op : cinq couches globales d512 en per-op, 25 couches
-  glissantes résidentes ; contrôle entièrement résident soumis lui aussi
-  couche par couche.
+- Extended mid: only the body of `causal_attention_prefill_long_d512_f32` is
+  replaced by that of mid through `SARAGOSSA_RUST_KERNELS_PATH`, with
+  `scores[4128]` and the matching guard. The other sources are identical.
+- f32 KV: `SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0`.
+- Requested chunking: `SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=1024`, keeping
+  `SARAGOSSA_RUST_PREFILL_CHUNK=0` for the reference.
+- f32 GEMM candidate: strict scope limited to the candidate prefill, without
+  changing the reference or the decode.
+- f32 GEMM on both sides: `SARAGOSSA_RUST_QMM_NA=0`,
+  `SARAGOSSA_RUST_QMM_NA_FUSED_TILED=0` and
+  `SARAGOSSA_RUST_QMM_NA_GS128=0`; single-row decode stays in f32.
+- Per-op globals: five d512 global layers in per-op, 25 resident sliding
+  layers; the fully resident control is also submitted layer by layer.
 
-| Longueur totale / variante | KL moyen | Ratio KL | Ratio p99 Δp | Top-1 | Résultat |
+| Total length / variant | Mean KL | KL ratio | p99 Δp ratio | Top-1 | Result |
 |---|---:|---:|---:|---:|---|
-| 64 | 0.0006723507 | 0.485160 | 0.684431 | 98.4375 % | ÉCHEC |
-| 128 | 0.0011947210 | 0.862097 | 0.445878 | 98.4375 % | ÉCHEC |
+| 64 | 0.0006723507 | 0.485160 | 0.684431 | 98.4375 % | FAIL |
+| 128 | 0.0011947210 | 0.862097 | 0.445878 | 98.4375 % | FAIL |
 | 256 | 0.0006214619 | 0.448440 | 0.528758 | 100.0000 % | OK |
 | 512 | 0.0007905451 | 0.570448 | 0.711504 | 99.2188 % | OK |
-| 1024 | 0.0084968743 | 6.131246 | 2.613435 | 98.4375 % | ÉCHEC |
-| 1024, GEMM f32 candidat seul | 0.0037073627 | 2.675190 | 1.903402 | 98.4375 % | ÉCHEC |
-| 2048 | 0.0041084255 | 2.964592 | 1.574993 | 96.0938 % | ÉCHEC |
+| 1024 | 0.0084968743 | 6.131246 | 2.613435 | 98.4375 % | FAIL |
+| 1024, f32 GEMM candidate only | 0.0037073627 | 2.675190 | 1.903402 | 98.4375 % | FAIL |
+| 2048 | 0.0041084255 | 2.964592 | 1.574993 | 96.0938 % | FAIL |
 | 3000 | 0.0014868029 | 1.072860 | 0.896341 | 99.2188 % | OK |
-| 4109 | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | ÉCHEC |
-| 4109, mid étendu | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | ÉCHEC |
-| 4109, KV bf16 désactivé | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | ÉCHEC |
-| 4109, découpage demandé à 1024 | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | ÉCHEC |
-| 4109, contrôle par couche | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | ÉCHEC |
-| 4109, globales d512 per-op | 0.0028323905 | 2.043820 | 1.258485 | 98.4375 % | ÉCHEC |
-| 4109, GEMM f32 candidat seul | 0.0080728107 | 5.825246 | 3.119315 | 96.8750 % | ÉCHEC |
-| 4109, GEMM f32 des deux côtés | 0.0000296535 | 0.021398 | 0.102223 | 100.0000 % | OK, référence modifiée |
+| 4109 | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | FAIL |
+| 4109, extended mid | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | FAIL |
+| 4109, KV bf16 disabled | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | FAIL |
+| 4109, requested chunking at 1024 | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | FAIL |
+| 4109, per-layer control | 0.0035143076 | 2.535884 | 1.451535 | 98.4375 % | FAIL |
+| 4109, per-op d512 globals | 0.0028323905 | 2.043820 | 1.258485 | 98.4375 % | FAIL |
+| 4109, f32 GEMM candidate only | 0.0080728107 | 5.825246 | 3.119315 | 96.8750 % | FAIL |
+| 4109, f32 GEMM on both sides | 0.0000296535 | 0.021398 | 0.102223 | 100.0000 % | OK, modified reference |
 
-Les ratios ne sont pas monotones en longueur : chaque longueur termine le
-corpus à un autre endroit et détermine sa propre continuation forcée.
-Les échecs à 64 et 128 portent uniquement sur le top-1 (126/128).
-Le succès à 256, 512 ou 3000 ne qualifie donc pas uniformément tous les prompts
-plus courts. Aucune tolérance supplémentaire n'est appliquée à ces cas.
-Le mid étendu et le contrôle par couche reproduisent exactement les
-métriques du résident standard à 4109. Le passage des seules cinq couches
-globales en per-op réduit le KL, mais échoue encore sur KL et top-1 : ces
-couches ne suffisent donc pas à expliquer ou corriger la dérive.
-Le succès du GEMM f32 des deux côtés
-est un diagnostic distinct : référence **et continuation** changent ; il
-ne suffit pas à qualifier un candidat contre la référence standard.
-Avec cette référence inchangée, le passage du seul candidat en f32 aggrave
-les trois métriques : ce changement n'est pas retenu comme correctif.
-À 1024, il réduit le KL mais échoue encore aux trois gardes.
+The ratios are not monotonic in length: each length ends the corpus at a
+different place and determines its own forced continuation. The failures at
+64 and 128 concern top-1 only (126/128). The success at 256, 512 or 3000
+therefore does not uniformly qualify all shorter prompts. No additional
+tolerance is applied to these cases.
+The extended mid and the per-layer control reproduce exactly the metrics of
+the standard resident at 4109. Moving only the five global layers to per-op
+reduces the KL, but still fails on KL and top-1: these layers therefore do not
+suffice to explain or fix the drift.
+The success of the f32 GEMM on both sides is a separate diagnostic: reference
+**and continuation** change; it does not suffice to qualify a candidate
+against the standard reference.
+With this reference unchanged, moving only the candidate to f32 worsens all
+three metrics: this change is not kept as a fix.
+At 1024, it reduces the KL but still fails all three guards.
 
-Les traces du défaut, du KV bf16 désactivé et du découpage demandé indiquent
-`rows=4109 chunk_rows=4109 chunks=1 kv_bf16_store=false` : ces deux flags
-ne modifient pas le parcours effectif. Le stockage bf16 ne s'applique qu'au
-prefill découpé, que d512 refuse actuellement. Ils ne peuvent donc pas
-être la cause de cet échec. Le kernel long accumule déjà en f32 ; sa
-substitution par le mid étendu ne corrige rien.
+The traces of the default, of KV bf16 disabled and of the requested chunking
+show `rows=4109 chunk_rows=4109 chunks=1 kv_bf16_store=false`: these two
+flags do not change the effective path. bf16 storage only applies to chunked
+prefill, which d512 currently refuses. They therefore cannot be the cause of
+this failure. The long kernel already accumulates in f32; replacing it with
+the extended mid fixes nothing.
 
-La cause précise n'est pas isolée à un opérateur. Les mesures montrent une
-sensibilité au parcours GEMM/aux arrondis du prefill complet, présente aussi
-avant le seuil long de 2048, et non une croissance monotone avec la longueur.
-Aucun correctif local testé ne satisfait l'oracle avec sa référence inchangée.
-Le plafond est donc ramené à 3000, le plus grand point passant mesuré dans
-cette série ; le défaut et le parsing de sa surcharge sont testés. L'oracle
-long reste ignoré avec son échec connu, ainsi que les points courts en échec.
+The precise cause is not isolated to one operator. The measurements show a
+sensitivity to the GEMM path/to the rounding of the full prefill, also present
+before the long threshold of 2048, and not a monotonic growth with length. No
+local fix tested satisfies the oracle with its reference unchanged. The cap is
+therefore brought down to 3000, the largest passing point measured in this
+series; the default and the parsing of its override are tested. The long
+oracle stays ignored with its known failure, as do the failing short points.
 
-### Validation historique sous verrou GPU, sans benchmark
+### Historical validation under the GPU lock, no benchmark
 
-Après changement du défaut à 3000, un rejeu sans surcharge de borne et avec
-référence recalculée reproduit exactement les métriques du point 3000.
-Les 12 tests ciblés de flags, admission/refus à 3000/3001, propagation
-d'erreur, kernels Gemma et garde KL passent également sous verrou.
-`cargo fmt --all -- --check`, Clippy tous targets/features avec
-`-D warnings`, `cargo build` et la compilation release des tests passent.
-Les échecs numériques ignorés du tableau restent des limites connues.
+After changing the default to 3000, a replay without a bound override and
+with the reference recomputed reproduces exactly the metrics of the 3000
+point. The 12 targeted tests for flags, admission/refusal at 3000/3001, error
+propagation, Gemma kernels and the KL guard also pass under the lock.
+`cargo fmt --all -- --check`, Clippy on all targets/features with
+`-D warnings`, `cargo build` and the release compilation of the tests pass.
+The ignored numerical failures in the table remain known limits.
 
-Compiler avant de prendre le verrou :
+Build before taking the lock:
 
 ```sh
 cargo fmt --all -- --check
@@ -336,10 +335,10 @@ cargo build
 cargo test --release --lib --no-run
 ```
 
-Pour KL, définir `SARAGOSSA_GEMMA4_DIR` vers le snapshot **4bit de référence**
-identifié dans `tests/fixtures/goldens/kld/gemma4.json`. Le q4a8-ls n'a pas la
-même provenance : ne pas contourner le contrôle SHA pour l'utiliser ici.
-Ces deux tests qualifient uniquement les prefills courts :
+For KL, set `SARAGOSSA_GEMMA4_DIR` to the **reference 4bit** snapshot
+identified in `tests/fixtures/goldens/kld/gemma4.json`. The q4a8-ls does not
+have the same provenance: do not bypass the SHA check to use it here.
+These two tests qualify short prefills only:
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner gemma4-kl --prio 10 -- \
@@ -350,11 +349,11 @@ python3 -I -B tools/gpulock.py run --owner gemma4-kl --prio 10 -- \
   -- --ignored --nocapture --test-threads=1
 ```
 
-L'oracle long s'exécute une seule fois, sans benchmark. La borne est relevée
-explicitement à 4128 pour laisser passer l'enveloppe chat ; cela ne modifie
-pas le défaut 3000 de l'époque. Le test échoue si son prompt sort de [4096, 4128] ou si
-le kernel long d512 n'est pas dispatché. Définir `SARAGOSSA_GEMMA4_DIR` vers
-les poids à qualifier (par exemple le même snapshot 4bit) :
+The long oracle runs once, without a benchmark. The bound is explicitly raised
+to 4128 to let the chat envelope through; this does not change the default
+3000 of the time. The test fails if its prompt falls outside [4096, 4128] or
+if the long d512 kernel is not dispatched. Set `SARAGOSSA_GEMMA4_DIR` to the
+weights to qualify (for example the same 4bit snapshot):
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner g4fix --prio 5 -- \
@@ -366,25 +365,25 @@ python3 -I -B tools/gpulock.py run --owner g4fix --prio 5 -- \
   -- --ignored --exact --nocapture --test-threads=1
 ```
 
-Pour reproduire la série par longueur, reprendre la commande longue en
-remplaçant son filtre par
+To reproduce the per-length series, reuse the long command, replacing its
+filter with
 `decoder::tests::gemma4_oracles::gemma4_prefill_per_op_kld_resident_N`,
-avec `N` dans `64 128 256 512 1024 2048 3000`. Conserver la surcharge
-à 4128 pour les diagnostics au-delà de 3000. Pour vérifier le défaut livré
-(4100), voir la section de la décision courante. Les échecs numériques de la
-table sont attendus ; ne pas les confondre avec un refus d'admission.
+with `N` in `64 128 256 512 1024 2048 3000`. Keep the override at 4128 for
+the diagnostics beyond 3000. To check the shipped default (4100), see the
+section on the current decision. The numerical failures in the table are
+expected; do not confuse them with an admission refusal.
 
-Les ablations persistantes utilisent la même commande longue, en ajoutant
-un seul réglage à la fois : `SARAGOSSA_GEMMA4_ORACLE_GEMM_F32=1`,
-`SARAGOSSA_GEMMA4_ORACLE_GLOBAL_PER_OP=1` (ou `control`), ou
-`SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0`. Pour le découpage, remplacer
-`SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=0` par `1024`. Les flags
-`SARAGOSSA_GEMMA4_ORACLE_*` ne concernent que les tests ; aucune sélection
-de couches ni surcharge GEMM supplémentaire n'est livrée en production.
-La variante mid étendue est une substitution locale de source Metal
-décrite plus haut, sans modification des kernels livrés.
+The persistent ablations use the same long command, adding a single setting at
+a time: `SARAGOSSA_GEMMA4_ORACLE_GEMM_F32=1`,
+`SARAGOSSA_GEMMA4_ORACLE_GLOBAL_PER_OP=1` (or `control`), or
+`SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0`. For chunking, replace
+`SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=0` with `1024`. The
+`SARAGOSSA_GEMMA4_ORACLE_*` flags only concern tests; no layer selection or
+extra GEMM override ships in production.
+The extended mid variant is a local substitution of Metal source described
+above, without modifying the shipped kernels.
 
-L'oracle externe reste également utilisable dans deux processus distincts :
+The external oracle can also be used in two separate processes:
 
 ```sh
 for resident in 0 1; do
@@ -397,8 +396,8 @@ for resident in 0 1; do
 done
 ```
 
-L'identité du prompt français court utilise également le snapshot 4bit
-historique (résolu dans le cache HF local) :
+The identity of the short French prompt also uses the historical 4bit
+snapshot (resolved in the local HF cache):
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner gemma4-short --prio 10 -- \
@@ -409,14 +408,14 @@ python3 -I -B tools/gpulock.py run --owner gemma4-short --prio 10 -- \
   -- --ignored --exact --nocapture --test-threads=1
 ```
 
-Définir ensuite `SARAGOSSA_GEMMA4_DIR` vers le checkpoint **q4a8-ls** local
-pour l'identité et les diagnostics A/B. Les tests exécutent chaque prefill
-une fois, sans instantané ni cache de préfixe, puis exactement 200 tokens
-sans arrêt anticipé sur EOS. Les prompts longs sont construits à partir du
-corpus KL versionné, tronqué à 1024/4096 tokens avant l'enveloppe chat.
-Le decode est comparé séparément au per-op à partir du même cache et du
-même état final de prefill. Les filtres séparent les deux provenances : ne
-pas lancer tout le module avec un unique checkpoint q4a8-ls.
+Then set `SARAGOSSA_GEMMA4_DIR` to the local **q4a8-ls** checkpoint for the
+identity and the A/B diagnostics. The tests run each prefill once, without a
+snapshot or prefix cache, then exactly 200 tokens without early stop on EOS.
+The long prompts are built from the versioned KL corpus, truncated to
+1024/4096 tokens before the chat envelope. Decode is compared separately to
+per-op from the same cache and the same final prefill state. The filters
+separate the two provenances: do not run the whole module with a single
+q4a8-ls checkpoint.
 
 ```sh
 for test in gemma4_decode_identity_200 gemma4_prefill_ab_short \
@@ -438,5 +437,5 @@ python3 -I -B tools/gpulock.py run --owner gemma4-error --prio 10 -- \
   -- --nocapture --test-threads=1
 ```
 
-Ces commandes vérifient la qualité, l'identité ciblée et les chemins
-exécutés ; elles ne lancent aucun benchmark.
+These commands check quality, targeted identity and the paths executed; they
+run no benchmark.

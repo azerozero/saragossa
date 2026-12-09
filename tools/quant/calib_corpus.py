@@ -1,18 +1,18 @@
-"""Corpus de calibration imatrix publiable, règle déterministe.
+"""Publishable imatrix calibration corpus, deterministic rule.
 
   python3 -I -B calib_corpus.py --no-robots DIR --aya DIR --out corpus.txt
 
-Entrées : pages JSON de datasets-server (`/rows`, 100 lignes par page) des
-splits **train** de HuggingFaceH4/no_robots (pages aux offsets 0, 100, …) et
-CohereLabs/aya_dataset (offsets 0, 10 000, …, 190 000). Les ensembles de
-sélection et de validation viennent des splits test : `imatrix.py` refuse
-de toute façon un corpus qui en contient un prompt.
+Inputs: JSON pages from datasets-server (`/rows`, 100 rows per page) of the
+**train** splits of HuggingFaceH4/no_robots (pages at offsets 0, 100, …) and
+CohereLabs/aya_dataset (offsets 0, 10,000, …, 190,000). The selection and
+validation sets come from the test splits: `imatrix.py` rejects
+in any case a corpus containing one of their prompts.
 
-Règle : lignes dans l'ordre des offsets ; une ligne no_robots = ses messages
-séparés par une ligne vide ; une ligne aya = question puis réponse. Les deux
-flux sont entrelacés à raison de NR_PER_AYA lignes no_robots par ligne aya
-jusqu'à épuisement d'aya, puis no_robots est tronqué à NR_ROWS lignes. Sans
-argument : auto-test stdlib.
+Rule: rows in offset order; a no_robots row = its messages
+separated by a blank line; an aya row = question then answer. The two
+streams are interleaved at NR_PER_AYA no_robots rows per aya row
+until aya runs out, then no_robots is truncated to NR_ROWS rows. With no
+argument: stdlib self-test.
 """
 import argparse
 import hashlib
@@ -63,12 +63,12 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.out.exists():
-        raise SystemExit(f"destination existante refusée : {args.out}")
+        raise SystemExit(f"destination exists, refused: {args.out}")
     text = build(list(_rows(args.no_robots)), list(_rows(args.aya)))
     from imatrix import reject_eval_text
     reject_eval_text(text)
     args.out.write_text(text, encoding="utf-8")
-    print(args.out, len(text), "caractères, sha256", hashlib.sha256(text.encode()).hexdigest())
+    print(args.out, len(text), "characters, sha256", hashlib.sha256(text.encode()).hexdigest())
 
 
 if __name__ == "__main__":

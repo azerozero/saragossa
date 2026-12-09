@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Capture CPU sans poids : smart_resize installé, resize et normalisation.
+"""CPU capture without weights: installed smart_resize, resize and normalization.
 
-Exécuter avec l'interpréteur existant, -I -B ; aucune installation implicite.
+Run with the existing interpreter, -I -B; no implicit installation.
 """
 
 import argparse
@@ -20,8 +20,8 @@ def digest(data):
 
 
 def load_smart_resize():
-    # Exécuter seulement cette fonction pure : importer le module entier exige
-    # torchvision même quand la référence de repli PIL est choisie.
+    # Run only this pure function: importing the whole module requires
+    # torchvision even when the PIL fallback reference is chosen.
     package = importlib.util.find_spec("transformers")
     source = Path(package.origin).parent / "models/qwen2_vl/image_processing_qwen2_vl.py"
     data = source.read_bytes()
@@ -92,7 +92,7 @@ def capture(output):
         data = resized.tobytes()
         filename = name + "-rgb.bin"
         (output / filename).write_bytes(data)
-        # Oracle indépendant du parcours Rust, identique à la permutation HF.
+        # Oracle independent of the Rust traversal, identical to the HF permutation.
         pixels = torch.from_numpy(resized.copy()).permute(2, 0, 1).float()
         pixels = (pixels - 127.5) / 127.5
         frames = pixels.unsqueeze(0).repeat(2, 1, 1, 1)
@@ -102,8 +102,8 @@ def capture(output):
                         "profile": profile, "resized": [rh, rw], "file": filename,
                         "sha256": digest(data), "grid_thw": [1, rh // 16, rw // 16],
                         "patches_sha256": digest(patches.numpy().astype("<f4").tobytes())})
-    # 256 niveaux f32 suffisent à contrôler chaque valeur des fixtures sans
-    # stocker six copies flottantes de chaque image.
+    # 256 f32 levels are enough to check each fixture value without
+    # store six float copies of each image.
     levels = ((torch.arange(256, dtype=torch.float32) - 127.5) / 127.5).numpy()
     (output / "normalized-f32.bin").write_bytes(levels.astype("<f4").tobytes())
     boundary_cases = []
@@ -146,12 +146,12 @@ def capture(output):
                        "sha256": digest(data)})
     manifest["filter_probes"] = probes
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"{len(records)} fixtures, référence {manifest['backend']}, sortie {output}")
+    print(f"{len(records)} fixtures, reference {manifest['backend']}, output {output}")
 
 
 if __name__ == "__main__":
     if not sys.flags.isolated or not sys.dont_write_bytecode:
-        raise SystemExit("Exécuter avec -I -B")
+        raise SystemExit("Run with -I -B")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     capture(parser.parse_args().output)

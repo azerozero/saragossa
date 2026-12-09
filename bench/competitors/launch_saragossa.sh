@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Lance saragossa serve pour le bench concurrents.
+# Launch saragossa serve for the competitor bench.
 #
-# Usage : launch_saragossa.sh MODE PORT CTX [ARGS...]
+# Usage: launch_saragossa.sh MODE PORT CTX [ARGS...]
 #   MODE : ar | mtp | dflash
-#   CTX  : ignoré (saragossa dimensionne le KV par requête), gardé pour
-#          l'interface commune des lanceurs.
-# Réglages de la grille passés par l'environnement, s'ils sont définis :
+#   CTX  : ignored (saragossa sizes the KV per request), kept for
+#          the launchers' common interface.
+# Grid settings passed through the environment, if set:
 #   SARAGOSSA_RUST_MTP_MAX_DRAFT (MTP), SARAGOSSA_RUST_DFLASH_TREE (DFlash).
 set -euo pipefail
 source "$(dirname "$0")/paths.sh"
@@ -14,8 +14,8 @@ mode="$1"
 port="$2"
 shift 3
 
-# Les deux caches de préfixe sont coupés : celui de serve (AR) et celui du
-# décodeur (MTP, DFlash).
+# Both prefix caches are disabled: the serve one (AR) and the decoder's
+# (MTP, DFlash).
 export SARAGOSSA_SERVE_PREFIX_CACHE=0
 export SARAGOSSA_SERVE_LOG_PROMPT_FINGERPRINT=1
 export SARAGOSSA_RUST_PREFIX_CACHE=0
@@ -31,12 +31,12 @@ case "${mode}" in
     unset SARAGOSSA_RUST_DFLASH_DRAFT_DIR
     ;;
   dflash)
-    # Le drafter passe par le chemin MTP : il exige la tête chargée.
+    # The drafter goes through the MTP path: it requires the head to be loaded.
     export SARAGOSSA_RUST_MTP_DECODE=1
     export SARAGOSSA_RUST_DFLASH_DRAFT_DIR="${DFLASH_DIR}"
     ;;
   *)
-    echo "mode inconnu: ${mode}" >&2
+    echo "unknown mode: ${mode}" >&2
     exit 2
     ;;
 esac

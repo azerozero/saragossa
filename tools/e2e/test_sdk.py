@@ -17,7 +17,7 @@ from transport import Clients
 
 
 @unittest.skipUnless(importlib.util.find_spec("openai") and importlib.util.find_spec("anthropic"),
-                     "SDK officiels non installés; aucune installation automatique")
+                     "official SDKs not installed; no automatic installation")
 class SDK(unittest.TestCase):
     def setUp(self):
         import httpx2

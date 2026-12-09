@@ -1,72 +1,72 @@
-# QMV u5/u6 et prefill NAX
+# QMV u5/u6 and NAX prefill
 
-Les kernels alignés u5/u6 calculent quatre sorties par SIMD, huit par
-threadgroup. Chaque lane lit 32 codes quand K est multiple de 1024, sinon
-16 codes quand K est multiple de 512. Les mots emballés sont chargés par
-vecteurs `packed_uint4` ou `packed_ushort4` ; l'offset packed reste aligné
-sur 4 octets. Les activations servent aux quatre sorties et scale/bias sont
-lus une fois par groupe de 64, puis partagés par shuffle.
+The aligned u5/u6 kernels compute four outputs per SIMD group, eight per
+threadgroup. Each lane reads 32 codes when K is a multiple of 1024, otherwise
+16 codes when K is a multiple of 512. The packed words are loaded as
+`packed_uint4` or `packed_ushort4` vectors; the packed offset stays aligned to
+4 bytes. The activations serve all four outputs and scale/bias are read once
+per group of 64, then shared by shuffle.
 
-Le chemin aligné exige N multiple de 8 et K multiple de 512. Les autres
-formes gs64 conservent le kernel scalaire borné. L'affine est appliquée après
-les produits, comme dans l'u4 aligné : cette association change les arrondis
-f32. Les comparaisons au générique utilisent l'epsilon absolu `1e-3` des
-oracles u4 align64. Les bornes CPU existantes restent inchangées. Les offsets
-et l'identité mono/lot restent testés bit à bit. En vérification greedy
-stricte, l'opt-in u6 batché est écarté : son ordre scalaire ne reproduit pas
-les bits du nouveau qmv aligné.
+The aligned path requires N to be a multiple of 8 and K a multiple of 512. The
+other gs64 shapes keep the bounded scalar kernel. The affine is applied after
+the products, as in the aligned u4: this association changes the f32 roundings.
+Comparisons against the generic kernel use the absolute epsilon `1e-3` of the
+u4 align64 oracles. The existing CPU bounds are unchanged. Offsets and mono/batch
+identity are still tested bit for bit. Under strict greedy verification, the
+batched u6 opt-in is dropped: its scalar order does not reproduce the bits of
+the new aligned qmv.
 
-`SARAGOSSA_RUST_QMV_U5=0` désactive les kernels QMV u5 aligné et tail au
-profit du générique, comme `SARAGOSSA_RUST_QMV_U6=0` pour u6. Les deux
-flags sont ON par défaut et lus au premier usage. Le prefill NA conserve
-son interrupteur indépendant `SARAGOSSA_RUST_QMM_NA`.
+`SARAGOSSA_RUST_QMV_U5=0` disables the aligned and tail QMV u5 kernels in
+favor of the generic one, as `SARAGOSSA_RUST_QMV_U6=0` does for u6. Both flags
+are ON by default and read at first use. The NA prefill keeps its independent
+switch `SARAGOSSA_RUST_QMM_NA`.
 
 ## Prefill
 
-Le sélecteur owned utilise `QmmNaDequant` pour u5/u6 gs64 à partir de
-`SARAGOSSA_RUST_QMM_NA_MIN_BATCH` (32 par défaut), avec K multiple de 512,
-si la pipeline NAX est disponible et `SARAGOSSA_RUST_QMM_NA` actif.
-La vérification stricte exclut ce chemin. Le talker et le code_predictor
-TTS l'excluent aussi par une portée thread-local, sauf opt-in
-`SARAGOSSA_TTS_QMM_NA_DEQUANT=1` (défaut OFF). Le LLM conserve sa sélection
-par défaut. L'opt-in
-`SARAGOSSA_RUST_QMM_U6=1` conserve la priorité du qmm u6 batché.
+The owned selector uses `QmmNaDequant` for u5/u6 gs64 from
+`SARAGOSSA_RUST_QMM_NA_MIN_BATCH` (32 by default), with K a multiple of 512,
+if the NAX pipeline is available and `SARAGOSSA_RUST_QMM_NA` is active.
+Strict verification excludes this path. The TTS talker and code_predictor also
+exclude it through a thread-local scope, unless opted in with
+`SARAGOSSA_TTS_QMM_NA_DEQUANT=1` (default OFF). The LLM keeps its default
+selection. The opt-in
+`SARAGOSSA_RUST_QMM_U6=1` keeps the priority of the batched u6 qmm.
 
-Comme pour l'ancien chemin u8, le poids est déquantifié en bf16 transposé,
-les activations sont arrondies en bf16 et le GEMM accumule en f32.
-`private_bf16_buffer` utilise le cache scratch, indexé par
-`(label, len, element, namespace)` : le poids transposé occupe `2*N*K`
-octets par taille distincte (`N*K`) et namespace, et les activations `2*M*K`
-octets par taille distincte (`M*K`). Les appels de même clé réutilisent
-l'allocation et réécrivent son contenu ; les tailles différentes s'accumulent.
-Les références `owned_buffers` ne sont donc pas seules à retenir ces buffers :
-la fin du command buffer ne libère pas le cache dense scratch.
+As with the old u8 path, the weight is dequantized to transposed bf16,
+the activations are rounded to bf16 and the GEMM accumulates in f32.
+`private_bf16_buffer` uses the scratch cache, indexed by
+`(label, len, element, namespace)`: the transposed weight takes `2*N*K`
+bytes per distinct size (`N*K`) and namespace, and the activations `2*M*K`
+bytes per distinct size (`M*K`). Calls with the same key reuse the allocation
+and rewrite its contents; different sizes accumulate.
+The `owned_buffers` references are therefore not the only ones holding these
+buffers: the end of the command buffer does not free the dense scratch cache.
 
-Les entrées restent dans le cache jusqu'à `release_scratch_namespace` : à
-la sortie du scope, elles deviennent purgeables, puis le cache est réduit
-par éviction LRU à `SARAGOSSA_RUST_SCRATCH_CAP_GB` (4 Gio par défaut).
-Les entrées non évincées peuvent rester en cache après cette sortie. Ce
-mécanisme commun s'applique déjà à u5/u6 comme à u8 ; le plafond n'est pas
-une borne du pic pendant l'encodage. Sans sortie de scope, le cache reste
-retenu jusqu'à la destruction de l'exécuteur.
-La tête `lm_head` 248320×5120 demande ainsi 2 542 796 800 octets, soit
-environ 2,54 Go pour le seul poids transposé, si elle emprunte ce chemin
-owned avec M ≥ 32 au seuil par défaut. Les encodeurs résidents sans scratch
-et l'API Tensor autonome gardent leurs routes historiques, comme pour u8.
+Entries stay in the cache until `release_scratch_namespace`: on scope exit,
+they become purgeable, then the cache is reduced by LRU eviction to
+`SARAGOSSA_RUST_SCRATCH_CAP_GB` (4 GiB by default).
+Entries that are not evicted can stay in the cache after this exit. This
+shared mechanism already applies to u5/u6 as to u8; the cap is not a bound on
+the peak during encoding. Without a scope exit, the cache stays held until the
+executor is destroyed.
+The `lm_head` 248320×5120 thus needs 2,542,796,800 bytes, about 2.54 GB for
+the transposed weight alone, if it takes this owned path with M ≥ 32 at the
+default threshold. The resident encoders without scratch and the standalone
+Tensor API keep their historical routes, as for u8.
 
-## Oracles TTS u6 à poids réels
+## TTS u6 oracles with real weights
 
-`src/tts/tests/golden.rs` contient cinq tests ignorés contre les fixtures
-MLX figées : logits et audio VoiceDesign, entrées ICL, premier code cb0 et
-audio du clone Base. Ils chargent les snapshots HF
-`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit` et
-`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-6bit`. La mesure sur poids réels
-montre un échec du premier code cb0 du clone avec `QmmNaDequant` u6,
-alors que les cinq goldens passent avec `SARAGOSSA_RUST_QMM_NA=0`.
-L'arrondi bf16 avant GEMM est donc opt-in pour TTS ; les QMV vectorisés
-restent actifs et aucun golden ni tolérance n'est modifié.
+`src/tts/tests/golden.rs` contains five ignored tests against the frozen MLX
+fixtures: VoiceDesign logits and audio, ICL inputs, first cb0 code and audio
+of the Base clone. They load the HF snapshots
+`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit` and
+`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-6bit`. The measurement on real weights
+shows a failure of the clone's first cb0 code with `QmmNaDequant` u6,
+while all five goldens pass with `SARAGOSSA_RUST_QMM_NA=0`.
+The bf16 rounding before GEMM is therefore opt-in for TTS; the vectorized QMVs
+stay active and no golden or tolerance is modified.
 
-Depuis la racine du dépôt, lancer les cinq oracles (aucun benchmark) :
+From the repository root, run the five oracles (no benchmark):
 
 ```sh
 rtk proxy env -u SARAGOSSA_TTS_QMM_NA_DEQUANT -u RETI_TTS_QMM_NA_DEQUANT \
@@ -77,37 +77,38 @@ rtk proxy env -u SARAGOSSA_TTS_QMM_NA_DEQUANT -u RETI_TTS_QMM_NA_DEQUANT \
   -- --ignored --nocapture --test-threads=1
 ```
 
-Pour reproduire la dérive avec NA, ajouter `SARAGOSSA_TTS_QMM_NA_DEQUANT=1`
-avant `cargo`. La résolution utilise le cache HF configuré ;
-`SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR` et `SARAGOSSA_QWEN3_TTS_BASE_DIR`
-permettent de désigner explicitement un snapshot. Le mode
-`SARAGOSSA_REQUIRE_REAL_MODELS=1` fait échouer les préconditions manquantes
-au lieu de sauter silencieusement les tests. Aucun golden talker
-CustomVoice dédié n'est présent. Ces tests ne vérifient pas le dispatch
-NAX : une réussite sans pipeline NAX disponible ne qualifie que le repli.
-Ajouter `SARAGOSSA_RUST_TRACE_DISPATCH_PATH=1` pour vérifier dans la sortie
-les dispatches `dequant_u6_to_bf16_t_gs64` et `gemm_nax` du prefill en opt-in.
+To reproduce the drift with NA, add `SARAGOSSA_TTS_QMM_NA_DEQUANT=1`
+before `cargo`. Resolution uses the configured HF cache;
+`SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR` and `SARAGOSSA_QWEN3_TTS_BASE_DIR`
+let you name a snapshot explicitly. The mode
+`SARAGOSSA_REQUIRE_REAL_MODELS=1` makes missing preconditions fail
+instead of silently skipping the tests. No dedicated CustomVoice talker golden
+is present. These tests do not check the NAX dispatch: a pass without an
+available NAX pipeline only qualifies the fallback.
+Add `SARAGOSSA_RUST_TRACE_DISPATCH_PATH=1` to check in the output
+the `dequant_u6_to_bf16_t_gs64` and `gemm_nax` dispatches of the opt-in prefill.
 
-## Sonde courte du 14 novembre 2026
+## Short probe of 14 November 2026
 
-Apple M5 Max, `qmv_aligned_bandwidth_probe`, M=1, poids synthétiques sans modèle.
-Deux warmups puis sept mesures A/B scalaire/aligné, ordre alterné, 32 dispatches
-par command buffer. Temps `commit`/`wait` inclus ; débit calculé sur les octets
-packed uniquement, hors scales/biases. Durée totale : 7,92 s. Ce contrôle
-local n'est pas une qualification de débit soutenu ni un benchmark d'inférence.
+Apple M5 Max, `qmv_aligned_bandwidth_probe`, M=1, synthetic weights, no model.
+Two warmups then seven A/B scalar/aligned measurements, alternating order, 32
+dispatches per command buffer. `commit`/`wait` time included; throughput
+computed on the packed bytes only, excluding scales/biases. Total duration:
+7.92 s. This local check is not a sustained-throughput qualification nor an
+inference benchmark.
 
-| Bits | N × K | Scalaire, Go/s | Aligné, Go/s | Médiane alignée, ms | p95 aligné, ms |
+| Bits | N × K | Scalar, GB/s | Aligned, GB/s | Aligned median, ms | Aligned p95, ms |
 |---|---|---:|---:|---:|---:|
-| 5 | 5120 × 17408 | 109 | 426 | 0,131 | 0,136 |
-| 5 | 17408 × 5120 | 141 | 433 | 0,129 | 0,133 |
-| 5 | 248320 × 5120 | 153 | 458 | 1,735 | 1,802 |
-| 6 | 5120 × 17408 | 123 | 425 | 0,157 | 0,163 |
-| 6 | 17408 × 5120 | 157 | 442 | 0,151 | 0,158 |
-| 6 | 248320 × 5120 | 155 | 418 | 2,283 | 2,335 |
+| 5 | 5120 × 17408 | 109 | 426 | 0.131 | 0.136 |
+| 5 | 17408 × 5120 | 141 | 433 | 0.129 | 0.133 |
+| 5 | 248320 × 5120 | 153 | 458 | 1.735 | 1.802 |
+| 6 | 5120 × 17408 | 123 | 425 | 0.157 | 0.163 |
+| 6 | 17408 × 5120 | 157 | 442 | 0.151 | 0.158 |
+| 6 | 248320 × 5120 | 155 | 418 | 2.283 | 2.335 |
 
-Le seuil de 400 Go/s est atteint sur ces six médianes locales. Rejouer sur
-GPU au repos pour confirmer la marge et comparer au profil initial avec le
-même protocole :
+The 400 GB/s threshold is reached on these six local medians. Replay on an
+idle GPU to confirm the margin and compare against the initial profile with
+the same protocol:
 
 ```sh
 cargo test --lib qmv_aligned_bandwidth_probe -- --ignored --nocapture --test-threads=1
@@ -117,9 +118,9 @@ cargo test --lib affine_offsets_fast_kernels_bit_exact -- --ignored --test-threa
 cargo test --lib affine_qmm_u6_matches_qmv_bitwise_and_routes -- --ignored --test-threads=1
 ```
 
-Pour le prefill, mesurer M=32 et M=524 aux trois formes : temps total de la
-déquantification, conversion des activations et GEMM, pic mémoire, puis latence
-du prefill réel. Comparer le u6 par défaut à `SARAGOSSA_RUST_QMM_U6=1` ; aucun
-vainqueur entre ces deux chemins n'est établi par la sonde M=1. Les oracles
-prefill couvrent des N impairs, M=32/33/524, l'arrondi bf16 et les offsets,
-sans charger les grandes matrices d'un modèle.
+For the prefill, measure M=32 and M=524 on the three shapes: total time of the
+dequantization, activation conversion and GEMM, memory peak, then real prefill
+latency. Compare the default u6 with `SARAGOSSA_RUST_QMM_U6=1`; no winner
+between these two paths is established by the M=1 probe. The prefill oracles
+cover odd N, M=32/33/524, bf16 rounding and offsets, without loading the large
+matrices of a model.

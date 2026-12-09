@@ -1,62 +1,62 @@
-# Features de compilation
+# Compile-time features
 
-Le cœur LLM (chargement, tokenizer, génération et caches) est toujours compilé.
-Toutes les features ci-dessous sont dans `default` : une compilation habituelle
-conserve les capacités et les défauts existants. Les modules restent à leur
-emplacement ; les gardes portent sur leurs entrées et leurs dépendances.
+The LLM core (loading, tokenizer, generation and caches) is always compiled.
+All the features below are in `default`: a usual build keeps the existing
+capabilities and defaults. Modules stay where they are; the guards apply to
+their entry points and their dependencies.
 
-| Feature | Périmètre | Dépendances optionnelles directes |
+| Feature | Scope | Direct optional dependencies |
 |---|---|---|
-| `metal` | Backend GPU Apple Silicon | `dep:metal` (macOS) |
-| `devtools` | Diagnostics, conversion, oracles et draft DFlash | Aucune |
-| `stt` | Whisper, transcription et sessions incrémentales | `dep:flate2`, `dep:rustfft`, `dep:hound` |
-| `tts` | Talker Qwen3, codec, Mimi, clonage et voix | `dep:rustfft`, `dep:hound` |
-| `diar` | Nemotron-3-Diarization, commande `diarize` et route `/v1/audio/diarization` | `dep:rustfft`, `dep:hound` |
-| `vision` | Prétraitement RGB CPU, entrées internes image/embeddings et oracles M-RoPE | Aucune |
-| `denoise` | DeepFilterNet3 CPU, commande `enhance` et route `/v1/audio/enhance` | `dep:rustfft`, `dep:hound` |
-| `embed` | Embedder texte e5-small | Aucune |
-| `serve` | Serveur HTTP/Unix et commandes `serve`, `bench-serve` | Aucune |
-| `decision` | Têtes de décision, classifieurs, routes `/v1/decide` et `/v1/systemone` | Aucune |
-| `ws` | WebSocket de `serve` : `/v1/realtime` et `/v1/audio/enhance/ws` | `dep:sha1_smol`, `dep:base64` |
+| `metal` | Apple Silicon GPU backend | `dep:metal` (macOS) |
+| `devtools` | Diagnostics, conversion, oracles and DFlash draft | None |
+| `stt` | Whisper, transcription and incremental sessions | `dep:flate2`, `dep:rustfft`, `dep:hound` |
+| `tts` | Qwen3 talker, codec, Mimi, cloning and voices | `dep:rustfft`, `dep:hound` |
+| `diar` | Nemotron-3-Diarization, `diarize` command and `/v1/audio/diarization` route | `dep:rustfft`, `dep:hound` |
+| `vision` | CPU RGB preprocessing, internal image/embedding entry points and M-RoPE oracles | None |
+| `denoise` | CPU DeepFilterNet3, `enhance` command and `/v1/audio/enhance` route | `dep:rustfft`, `dep:hound` |
+| `embed` | e5-small text embedder | None |
+| `serve` | HTTP/Unix server and the `serve`, `bench-serve` commands | None |
+| `decision` | Decision heads, classifiers, `/v1/decide` and `/v1/systemone` routes | None |
+| `ws` | `serve` WebSocket: `/v1/realtime` and `/v1/audio/enhance/ws` | `dep:sha1_smol`, `dep:base64` |
 
-Deux features restent hors `default`, pour le débruitage en flux de
-[voice-isolation.md](voice-isolation.md) : `h2` (listener HTTP/2 h2c) et
-`webtransport` (HTTP/3 WebTransport, Rust 1.88 ou plus). `/v1/realtime` exige
-aussi `stt` et `tts`.
+Two features stay out of `default`, for the streaming denoising described in
+[voice-isolation.md](voice-isolation.md): `h2` (HTTP/2 h2c listener) and
+`webtransport` (HTTP/3 WebTransport, Rust 1.88 or later). `/v1/realtime` also
+requires `stt` and `tts`.
 
-Le classifieur spéculatif sur embeddings nécessite `decision` **et** `embed`.
-Sans lui, le routage heuristique du cœur LLM reste disponible. `serve` n'active
-aucune modalité implicitement. Une route STT/TTS/diarisation/débruitage/embeddings non
-compilée répond HTTP **501** avec la feature à activer, y compris pour un corps invalide ; une
-modalité compilée mais non configurée garde son erreur **400** habituelle.
-Les commandes absentes n'apparaissent pas dans l'aide CLI.
-Sans `denoise`, `enhance` est absent et `serve --enhance-model` est refusé,
-comme les options STT/TTS/embeddings. La route `POST /v1/audio/enhance`
-répond alors **501** avant de décoder le corps. Avec `denoise`, les poids DFN3
-sont chargés à la demande depuis `--enhance-model FILE` ; une route non
-configurée conserve son erreur **400**.
+The speculative embedding classifier requires `decision` **and** `embed`.
+Without it, the LLM core's heuristic routing stays available. `serve` enables
+no modality implicitly. An STT/TTS/diarization/denoising/embeddings route that
+is not compiled answers HTTP **501** with the feature to enable, even for an
+invalid body; a modality that is compiled but not configured keeps its usual
+**400** error.
+Absent commands do not appear in the CLI help.
+Without `denoise`, `enhance` is absent and `serve --enhance-model` is
+rejected, like the STT/TTS/embeddings options. The `POST /v1/audio/enhance`
+route then answers **501** before decoding the body. With `denoise`, the DFN3
+weights are loaded on demand from `--enhance-model FILE`; a route that is not
+configured keeps its **400** error.
 
-`diar` n'active ni `stt`, ni `tts`, ni `metal`. Sans elle, `diarize` et
-`serve --diar-model` sont refusés ; la route répond **501**. Avec elle,
-`serve --diar-model DIR` charge les poids à la demande. La commande hors ligne
-accepte `--cpu` pour fonctionner sans Metal.
+`diar` enables neither `stt`, nor `tts`, nor `metal`. Without it, `diarize`
+and `serve --diar-model` are rejected; the route answers **501**. With it,
+`serve --diar-model DIR` loads the weights on demand. The offline command
+accepts `--cpu` to run without Metal.
 
-`denoise` n'active ni `stt`, ni `tts`, ni `metal` : le moteur DFN3 et son
-rééchantillonnage fonctionnent sur CPU. L'entrée WAV est convertie en mono
-48 kHz et la sortie reste à 48 kHz. Le rééchantillonnage est partagé avec
-TTS et les fixtures STT, sans dépendance entre ces modalités.
+`denoise` enables neither `stt`, nor `tts`, nor `metal`: the DFN3 engine and
+its resampling run on the CPU. WAV input is converted to mono 48 kHz and the
+output stays at 48 kHz. Resampling is shared with TTS and the STT fixtures,
+with no dependency between these modalities.
 
-`vision` ne livre pas de transport image public ni d'encodeur complet : les
-requêtes média restent refusées : HTTP **501** sans la feature, **400** avec
-elle tant que le transport n'est pas livré. Les options CLI image/vidéo restent
-refusées. Les validations des en-têtes
-multimodaux et les métadonnées de cache restent dans le cœur pour charger les
-modèles texte et reconnaître les snapshots sans réinterpréter leur format.
-Les pipelines Metal génériques restent partagés entre modalités.
+`vision` ships neither a public image transport nor a full encoder: media
+requests are still rejected: HTTP **501** without the feature, **400** with it
+until the transport ships. The image/video CLI options are still rejected.
+The multimodal header validations and the cache metadata stay in the core so
+that text models load and snapshots are recognized without reinterpreting
+their format. The generic Metal pipelines stay shared across modalities.
 
-## Binaires minimaux
+## Minimal binaries
 
-LLM seul, avec CLI et Metal, sans serveur ni outils de développement :
+LLM only, with CLI and Metal, without server or development tools:
 
 ```sh
 CARGO_BUILD_JOBS=2 taskpolicy -b cargo build --release --no-default-features --features metal
@@ -64,33 +64,33 @@ CARGO_BUILD_JOBS=2 taskpolicy -b cargo build --release --no-default-features --f
 ./target/release/saragossa run ./models/llm --backend metal
 ```
 
-STT comme seule modalité supplémentaire, exposée par le serveur ; le cœur LLM
-reste compilé mais aucun modèle LLM n'est chargé :
+STT as the only extra modality, exposed by the server; the LLM core is still
+compiled but no LLM model is loaded:
 
 ```sh
 CARGO_BUILD_JOBS=2 taskpolicy -b cargo build --release --no-default-features --features metal,stt,serve
 ./target/release/saragossa serve --stt-model ./models/whisper
 ```
 
-Pour intégrer seulement la bibliothèque STT : `--no-default-features --features
-metal,stt`. Pour un moteur CPU, omettre `metal`. L'absence de `devtools` ne
-supprime plus le binaire. Les poids des exemples doivent être présents localement.
+To embed only the STT library: `--no-default-features --features
+metal,stt`. For a CPU engine, omit `metal`. Dropping `devtools` no longer
+removes the binary. The weights used in the examples must be present locally.
 
-Débruitage seul sur CPU, avec la CLI et le serveur :
+CPU-only denoising, with the CLI and the server:
 
 ```sh
 CARGO_BUILD_JOBS=2 taskpolicy -b cargo build --release --no-default-features --features denoise,serve
-./target/release/saragossa enhance --model ./models/dfn3.safetensors --input bruit.wav --output propre.wav
+./target/release/saragossa enhance --model ./models/dfn3.safetensors --input noisy.wav --output clean.wav
 ./target/release/saragossa serve --enhance-model ./models/dfn3.safetensors
 ```
 
-## Vérification des combinaisons
+## Checking the combinations
 
-Le job macOS `feature-check` partitionne `cargo hack check --each-feature`
-en conservant Metal, vérifie toutes les features sauf une et exécute Clippy
-sur le LLM minimal. Les exemples et tests métier déclarent leurs prérequis.
-Sans cargo-hack installé, utiliser la boucle locale suivante, sans installer
-d'outil ni télécharger de dépendance :
+The macOS `feature-check` job partitions `cargo hack check --each-feature`
+while keeping Metal, checks every feature but one, and runs Clippy on the
+minimal LLM. The examples and domain tests declare their prerequisites.
+Without cargo-hack installed, use the following local loop, which installs no
+tool and downloads no dependency:
 
 ```bash
 set -euo pipefail
@@ -107,6 +107,6 @@ for feature in "${features[@]}"; do
 done
 ```
 
-Les features choisissent le code compilé ; les
-[profils TOML](design/configuration.md) règlent ensuite le serveur et ne
-réactivent jamais une modalité absente du binaire.
+Features choose the compiled code; the
+[TOML profiles](design/configuration.md) then tune the server and never
+re-enable a modality that is absent from the binary.

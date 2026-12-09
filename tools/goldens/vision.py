@@ -1,8 +1,8 @@
-"""Oracle vision local : inventaire strict et embeddings eager CPU f32.
+"""Local vision oracle: strict inventory and eager CPU f32 embeddings.
 
-Exécuter avec l'interpréteur de référence en -I -B. Aucun AutoModel,
-trust_remote_code, téléchargement, import ou écriture depuis les checkpoints.
-Les poids BF16 sont lus un tenseur à la fois, seul le ViT devient résident.
+Run with the reference interpreter using -I -B. No AutoModel,
+trust_remote_code, download, import or write from the checkpoints.
+BF16 weights are read one tensor at a time; only the ViT becomes resident.
 """
 
 import argparse
@@ -37,7 +37,7 @@ def digest(data):
 
 
 def hash_records(hashes):
-    """Sépare les chemins des empreintes pour éviter les faux secrets JSON."""
+    """Keep paths apart from digests to avoid false JSON secrets."""
     return [{"path": path, "sha256": sha256} for path, sha256 in hashes.items()]
 
 
@@ -50,14 +50,14 @@ def unique_object(pairs):
     out = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"clé JSON dupliquée : {key}")
+            raise ValueError(f"duplicate JSON key: {key}")
         out[key] = value
     return out
 
 
 def read_json(path):
     if path.stat().st_size > 16 * 1024 * 1024:
-        raise ValueError(f"JSON trop grand : {path.name}")
+        raise ValueError(f"JSON too large: {path.name}")
     return json.loads(path.read_bytes(), object_pairs_hook=unique_object)
 
 
@@ -71,7 +71,7 @@ def environment():
         except importlib.metadata.PackageNotFoundError:
             versions[package] = None
     if versions["transformers"] != "5.8.1" or versions["torch"] != "2.12.0":
-        raise RuntimeError("oracle figé pour transformers 5.8.1 / torch 2.12.0")
+        raise RuntimeError("oracle pinned to transformers 5.8.1 / torch 2.12.0")
     root = Path(transformers.__file__).parent
     sources = hash_records({name: digest((root / name).read_bytes()) for name in SOURCES})
     return {
@@ -97,13 +97,13 @@ def expected_shapes(config, mlx=False):
     profile = (config["depth"], h, mid, out)
     if profile not in ((27, 1152, 4304, 5120), (27, 1152, 4304, 2048),
                        (24, 1024, 4096, 2560), (27, 1152, 4304, 4096)):
-        raise ValueError(f"profil vision inconnu : {profile}")
+        raise ValueError(f"unknown vision profile: {profile}")
     for key, value in {"patch_size": 16, "temporal_patch_size": 2,
                        "spatial_merge_size": 2, "in_channels": 3, "num_heads": 16,
                        "num_position_embeddings": 2304, "deepstack_visual_indexes": [],
                        "hidden_act": "gelu_pytorch_tanh"}.items():
         if config.get(key) != value:
-            raise ValueError(f"configuration vision incompatible : {key}")
+            raise ValueError(f"incompatible vision configuration: {key}")
     shapes = {"patch_embed.proj.weight": [h, 2, 16, 16, 3] if mlx else [h, 3, 2, 16, 16],
               "patch_embed.proj.bias": [h], "pos_embed.weight": [2304, h],
               "merger.norm.weight": [h], "merger.norm.bias": [h],
@@ -129,64 +129,64 @@ def inspect_model(path):
         with shard.open("rb") as stream:
             prefix_bytes = stream.read(8)
             if len(prefix_bytes) != 8:
-                raise ValueError("header tronqué")
+                raise ValueError("truncated header")
             length = struct.unpack("<Q", prefix_bytes)[0]
             if not 0 < length <= 128 * 1024 * 1024:
-                raise ValueError("taille header invalide")
+                raise ValueError("invalid header size")
             encoded = stream.read(length)
             if len(encoded) != length:
-                raise ValueError("header tronqué")
+                raise ValueError("truncated header")
             header = json.loads(encoded, object_pairs_hook=unique_object)
             headers[shard.name] = {"header_sha256": digest(encoded), "size_bytes": shard.stat().st_size}
             for name, entry in sorted(header.items()):
                 if name == "__metadata__":
                     continue
-                # Tous les noms sont inspectés, y compris ceux hors index HF.
+                # Every name is inspected, including those outside the HF index.
                 if name in all_keys:
-                    raise ValueError(f"tenseur dupliqué : {name}")
+                    raise ValueError(f"duplicate tensor: {name}")
                 all_keys.add(name)
                 match = canonical(name)
                 if match is None:
                     if any(part in name.lower() for part in ("vision", "visual", "image", "deepstack")):
-                        raise ValueError(f"tenseur multimodal non classé : {name}")
+                        raise ValueError(f"unclassified multimodal tensor: {name}")
                     continue
                 prefix, key = match
                 prefixes.add(prefix)
                 if key in seen or key not in expected or entry["shape"] != expected[key] or entry["dtype"] != "BF16":
-                    raise ValueError(f"tenseur vision incompatible : {name}")
+                    raise ValueError(f"incompatible vision tensor: {name}")
                 seen.add(key)
                 start, end = entry["data_offsets"]
                 count = math.prod(entry["shape"]) * 2
                 if start < 0 or end - start != count or 8 + length + end > shard.stat().st_size:
-                    raise ValueError(f"offsets invalides : {name}")
+                    raise ValueError(f"invalid offsets: {name}")
                 stream.seek(8 + length + start)
                 payload_hash = hashlib.sha256()
                 remaining = count
                 while remaining:
                     chunk = stream.read(min(4 * 1024 * 1024, remaining))
                     if not chunk:
-                        raise ValueError("payload tronqué")
+                        raise ValueError("truncated payload")
                     payload_hash.update(chunk)
                     remaining -= len(chunk)
                 tensors.append({"name": name, "canonical_name": key, "shard": shard.name,
                                 "shape": entry["shape"], "dtype": entry["dtype"],
                                 "data_offsets": [start, end], "sha256": payload_hash.hexdigest()})
     if seen != expected.keys() or len(prefixes) != 1:
-        raise ValueError(f"inventaire incomplet : {sorted(expected.keys() - seen)}")
+        raise ValueError(f"incomplete inventory: {sorted(expected.keys() - seen)}")
     processors = {p.name: {"sha256": digest(p.read_bytes()), "config": read_json(p)}
                   for p in sorted(path.glob("*processor*.json"))}
     if not processors:
-        raise ValueError("processeur absent")
+        raise ValueError("processor missing")
     processor_file = processors.get("processor_config.json")
     image_processor = (processor_file["config"]["image_processor"] if processor_file
                        else processors["preprocessor_config.json"]["config"])
     for key, value in {"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
                        "image_mean": [0.5] * 3, "image_std": [0.5] * 3}.items():
         if image_processor.get(key) != value:
-            raise ValueError(f"processeur image incompatible : {key}")
+            raise ValueError(f"incompatible image processor: {key}")
     if image_processor["size"] != {"shortest_edge": 65536,
                                     "longest_edge": 1638400 if path.name == "THX-02" else 16777216}:
-        raise ValueError("bornes du processeur image incompatibles")
+        raise ValueError("incompatible image processor bounds")
     return {
         "checkpoint": path.name, "model_type": config["model_type"], "vision_config": vision,
         "text_rope": config["text_config"]["rope_parameters"],
@@ -218,7 +218,7 @@ def synthetic_images():
 
 
 def patches_without_resize(rgb):
-    """Chemin sans resize du processeur 5.8.1, normalisation fusionnée.
+    """Path without the processor 5.8.1 resize, fused normalization.
 
     Pas de substitution PIL au backend torchvision absent. Le layout est
     [bloc_h,bloc_w,intra_h,intra_w,C,T,patch_h,patch_w].
@@ -227,7 +227,7 @@ def patches_without_resize(rgb):
 
     h, w, _ = rgb.shape
     if h % 32 or w % 32 or not 65536 <= h * w <= 1638400:
-        raise ValueError("fixture hors porte sans redimensionnement")
+        raise ValueError("fixture outside the no-resize gate")
     pixels = (torch.from_numpy(rgb.copy()).permute(2, 0, 1).float() - 127.5) / 127.5
     patches = pixels.reshape(3, h // 32, 2, 16, w // 32, 2, 16)
     patches = patches.permute(1, 4, 2, 5, 0, 3, 6)
@@ -253,7 +253,7 @@ def save_tensor(directory, name, value, shared=False):
     path = directory / f"{name}.bin"
     if shared and path.exists():
         if path.read_bytes() != payload:
-            raise ValueError(f"table partagée différente : {path.name}")
+            raise ValueError(f"different shared table: {path.name}")
     else:
         path.write_bytes(payload)
     return {"file": path.name, **metadata}
@@ -268,7 +268,7 @@ def save_table(output, name, value):
 
 
 def interpolation_tables(model, grid):
-    """Capture les variables exactes de la fonction installée, sans linspace recodé."""
+    """Capture the exact variables of the installed function, without a reimplemented linspace."""
     captured = {}
     target = model.fast_pos_embed_interpolate.__func__.__code__
 
@@ -284,14 +284,14 @@ def interpolation_tables(model, grid):
     finally:
         sys.setprofile(previous)
     if set(captured) != {"idx_tensor", "weight_tensor"}:
-        raise RuntimeError("fonction d'interpolation modifiée : capture refusée")
-    # Rejouer les tables exportées et vérifier l'ordre 2x2, bit pour bit.
+        raise RuntimeError("interpolation function modified: capture refused")
+    # Replay the exported tables and check the 2x2 order, bit for bit.
     lookup = model.pos_embed(captured["idx_tensor"]) * captured["weight_tensor"][:, :, None]
     summed = lookup[0] + lookup[1] + lookup[2] + lookup[3]
     t, h, w = grid[0].tolist()
     replay = summed.repeat(t, 1).view(t, h // 2, 2, w // 2, 2, -1).permute(0, 1, 3, 2, 4, 5).flatten(0, 4)
     if not replay.equal(interpolated):
-        raise RuntimeError("rejeu d'interpolation différent de Transformers")
+        raise RuntimeError("interpolation replay differs from Transformers")
     return captured
 
 
@@ -308,7 +308,7 @@ def capture(path, manifest, output):
     config._attn_implementation = "eager"
     with torch.device("meta"):
         model = Qwen3_5VisionModel(config)
-    # Charger seulement le ViT, sans allouer un décodeur ni du code de checkpoint.
+    # Load only the ViT, without allocating a decoder or checkpoint code.
     state = {}
     for shard_name in sorted({t["shard"] for t in manifest["tensors"]}):
         with safe_open(path / shard_name, framework="pt", device="cpu") as source:
@@ -316,15 +316,15 @@ def capture(path, manifest, output):
                 if entry["shard"] != shard_name:
                     continue
                 weight = source.get_tensor(entry["name"])
-                # Vérifie les octets réellement consommés, pas seulement l'ancien manifeste.
+                # Check the bytes actually consumed, not only the old manifest.
                 if digest(weight.view(torch.uint8).numpy().tobytes()) != entry["sha256"]:
-                    raise ValueError("poids modifié depuis l'inventaire")
+                    raise ValueError("weight modified since the inventory")
                 if entry["canonical_name"] == "patch_embed.proj.weight" and manifest["conv_layout"] == "OTHWI":
                     weight = weight.permute(0, 4, 1, 2, 3).contiguous()
                 state[entry["canonical_name"]] = weight.float()
     model.load_state_dict(state, strict=True, assign=True)
     del state
-    # Buffer non persistant créé sur meta : reconstruire via la classe installée.
+    # Non-persistent buffer created on meta: rebuild through the installed class.
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionRotaryEmbedding
     model.rotary_pos_emb = Qwen3_5VisionRotaryEmbedding(config.hidden_size // config.num_heads // 2)
     model.eval()
@@ -337,7 +337,7 @@ def capture(path, manifest, output):
             tables = interpolation_tables(model, grid)
             result = model(patches, grid_thw=grid).pooler_output
             if not torch.isfinite(result).all():
-                raise ValueError("embeddings non finis")
+                raise ValueError("non-finite embeddings")
             payloads = {"embeddings": save_tensor(directory, label + "-embeddings", result),
                         "interpolation_indices": save_table(output, label + "-indices", tables["idx_tensor"]),
                         "interpolation_weights": save_table(output, label + "-weights", tables["weight_tensor"])}
@@ -354,7 +354,7 @@ def capture(path, manifest, output):
 
 
 def capture_positions(path, directory, records):
-    """Six préfixes et 16 positions de decode, sans instancier le LLM."""
+    """Six prefixes and 16 decode positions, without instantiating the LLM."""
     import torch
     from tokenizers import Tokenizer
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
@@ -373,7 +373,7 @@ def capture_positions(path, directory, records):
             start, pad, end = [tokenizer.token_to_id(t) for t in
                                ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>")]
             if any(t is None for t in (start, pad, end)):
-                raise ValueError("marqueurs vision absents")
+                raise ValueError("vision markers missing")
             ids.append(start)
             types.append(0)
             count = images[label]["placeholder_count"]
@@ -409,10 +409,10 @@ def main():
     parser.add_argument("--model", choices=MODELS)
     args = parser.parse_args()
     if not sys.flags.isolated or not sys.dont_write_bytecode:
-        raise RuntimeError("exécuter en -I -B")
+        raise RuntimeError("run with -I -B")
     root, output = args.model_root.resolve(strict=True), args.output.resolve()
     if output.is_relative_to(root) or "ai_model" in output.parts or "models" in output.parts:
-        raise ValueError("sortie interdite dans un répertoire de poids")
+        raise ValueError("output not allowed inside a weights directory")
     output.mkdir(parents=True, exist_ok=True)
     env = environment()
     if args.action == "inventory":
@@ -422,7 +422,7 @@ def main():
     else:
         manifest = read_json(output / "manifest.json")
         if manifest["environment"] != env:
-            raise ValueError("environnement modifié depuis l'inventaire")
+            raise ValueError("environment modified since the inventory")
         shared = output / "images"
         shared.mkdir(exist_ok=True)
         images = []

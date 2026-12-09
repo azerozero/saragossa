@@ -1,13 +1,13 @@
-"""Mémoire d'un processus macOS par `proc_pid_rusage` (libproc), stdlib seule.
+"""Memory of a macOS process via `proc_pid_rusage` (libproc), stdlib only.
 
-`phys_footprint` est le champ que rapportent `footprint` et le moniteur
-d'activité : mémoire anonyme et compressée du processus, buffers Metal
-privés compris, pages de fichiers mappées propres exclues. Le noyau tient
-aussi `lifetime_max_phys_footprint`, le vrai maximum depuis le lancement :
-pas de pic manqué entre deux échantillons.
+`phys_footprint` is the field reported by `footprint` and Activity
+Monitor: anonymous and compressed memory of the process, private Metal
+buffers included, clean mapped file pages excluded. The kernel also keeps
+`lifetime_max_phys_footprint`, the true maximum since launch: no peak is
+missed between two samples.
 
-La mémoire résidente adossée à un fichier (poids mmapés par llama.cpp et
-MLX) se lit à part, une fois, par `vmmap -summary` (voir `file_backed`).
+File-backed resident memory (weights mmapped by llama.cpp and MLX) is read
+separately, once, with `vmmap -summary` (see `file_backed`).
 """
 
 import ctypes
@@ -67,10 +67,10 @@ _libproc.proc_pid_rusage.restype = ctypes.c_int
 
 
 def rusage(pid):
-    """phys_footprint courant, maximum à vie et résident, en octets.
+    """Current phys_footprint, lifetime maximum and resident size, in bytes.
 
-    None si le processus n'existe plus (ESRCH) ; `{"error": "EPERM"}` (ou autre
-    code) si la lecture est refusée : les deux cas ne se confondent pas.
+    None if the process no longer exists (ESRCH); `{"error": "EPERM"}` (or another
+    code) if the read is denied: the two cases are not conflated.
     """
     info = RusageInfoV4()
     if _libproc.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
@@ -86,7 +86,7 @@ def rusage(pid):
 
 
 class Sampler:
-    """Échantillonne phys_footprint toutes les `period` s dans un thread."""
+    """Samples phys_footprint every `period` seconds in a thread."""
 
     def __init__(self, pid, period=0.2):
         self.pid = pid
@@ -112,7 +112,7 @@ class Sampler:
 
 
 def file_backed(pid):
-    """Résident adossé à des fichiers selon `vmmap -summary` (lent : hors mesure de débit)."""
+    """File-backed resident memory according to `vmmap -summary` (slow: outside throughput measurement)."""
     try:
         out = subprocess.run(["vmmap", "-summary", str(pid)], capture_output=True, text=True,
                              check=False, timeout=120).stdout
@@ -126,7 +126,7 @@ def file_backed(pid):
 
 
 def system_memory():
-    """Pression, compression et swap du système (vm_stat, sysctl)."""
+    """System pressure, compression and swap (vm_stat, sysctl)."""
     vm = subprocess.run(["vm_stat"], capture_output=True, text=True, check=False).stdout
     page = int(re.search(r"page size of (\d+)", vm).group(1)) if "page size" in vm else 16384
     fields = {}
@@ -148,7 +148,7 @@ def system_memory():
 
 
 def collector_overhead(pid, n=1000):
-    """Coût moyen d'un appel `rusage`, en microsecondes (mesuré une fois)."""
+    """Mean cost of one `rusage` call, in microseconds (measured once)."""
     start = time.perf_counter_ns()
     for _ in range(n):
         rusage(pid)
@@ -169,8 +169,8 @@ if __name__ == "__main__":
     _file_backed_check()
     me = rusage(os.getpid())
     assert me is not None and me["phys_footprint"] > 0
-    # PID inexistant (au-delà de kern.maxproc) : disparition, pas refus.
+    # Nonexistent PID (beyond kern.maxproc): process gone, not denied.
     assert rusage(99_999_999) is None
     assert me["lifetime_max_phys_footprint"] >= me["phys_footprint"]
-    print(me, f"{collector_overhead(os.getpid()):.1f} µs/appel", system_memory())
-    print("memwatch: auto-test ok")
+    print(me, f"{collector_overhead(os.getpid()):.1f} µs/call", system_memory())
+    print("memwatch: self-test ok")

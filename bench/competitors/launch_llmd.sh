@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Lance llmd (ZML, brew 20261029) pour le bench concurrents.
+# Launches llmd (ZML, brew 20261029) for the competitor bench.
 #
-# Usage : launch_llmd.sh MODE PORT CTX [ARGS...]
-#   MODE : ar | native (tête MTP bf16 du checkpoint NVFP4)
-#   CTX  : --max-context-len (128000 par défaut chez llmd : toujours explicite)
-#   ARGS : réglages de la grille (--token-batch-size, --prefill-chunk-size,
+# Usage: launch_llmd.sh MODE PORT CTX [ARGS...]
+#   MODE : ar | native (bf16 MTP head of the NVFP4 checkpoint)
+#   CTX  : --max-context-len (llmd defaults to 128000: always set it explicitly)
+#   ARGS : grid settings (--token-batch-size, --prefill-chunk-size,
 #          --gpu-memory-fraction, --cache-memory-fraction, --topk,
-#          --speculative-draft-count), ajoutés après la base.
+#          --speculative-draft-count), appended after the base.
 #
-# llmd ne lit pas le MLX : checkpoint NVFP4 nvidia (MLP NVFP4 g16, attention
-# FP8, embeddings bf16). Son chat_template.jinja local force
-# enable_thinking=false en tête (copie d'origine : chat_template.jinja.orig).
+# llmd does not read MLX: nvidia NVFP4 checkpoint (MLP NVFP4 g16, attention
+# FP8, bf16 embeddings). Its local chat_template.jinja forces
+# enable_thinking=false at the top (original copy: chat_template.jinja.orig).
 set -euo pipefail
 source "$(dirname "$0")/paths.sh"
 
@@ -27,7 +27,7 @@ args=(
 case "${mode}" in
   ar) ;;
   native) args+=(--speculative-drafter-model=native) ;;
-  *) echo "mode inconnu: ${mode}" >&2; exit 2 ;;
+  *) echo "unknown mode: ${mode}" >&2; exit 2 ;;
 esac
 
 run_engine llmd "${args[@]}" "$@"

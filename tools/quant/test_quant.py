@@ -1,4 +1,4 @@
-"""Auto-tests stdlib ; --mlx-cpu ajoute de petits tenseurs MLX, sans modèle externe."""
+"""Stdlib self-tests; --mlx-cpu adds small MLX tensors, with no external model."""
 import json
 from pathlib import Path
 import sys
@@ -17,7 +17,7 @@ def stdlib_checks():
     for module in (opt_quant, imatrix, convert_ls, sensitivity):
         module._self_check()
     mixed_quant.main([])
-    # Import et aide restent accessibles sans MLX, y compris sous python -I.
+    # Import and help stay available without MLX, including under python -I.
     assert "mlx.core" not in sys.modules
     dense = mixed_quant.parse_args(["--input", "src", "--output", "dst", "--target-bpw", "4.8"])
     assert dense.high_bits == 6 and dense.force_high == mixed_quant.DENSE_FORCE_HIGH
@@ -35,9 +35,9 @@ def stdlib_checks():
                                        "--imatrix-blend"])
         try:
             mixed_quant.validate(args)
-            raise AssertionError("blend sans allocation calibrée accepté")
+            raise AssertionError("blend without calibrated allocation accepted")
         except SystemExit as error:
-            assert "exigent --target-bpw" in str(error)
+            assert "require --target-bpw" in str(error)
         matrix = root / "imatrix.safetensors"
         matrix.touch()
         cli = ["--input", str(root), "--output", str(root / "out"),
@@ -49,35 +49,35 @@ def stdlib_checks():
         for extra in (["--low-bits", "4"], ["--base-bits", "8"], ["--target-bpw", "nan"]):
             try:
                 mixed_quant.validate(mixed_quant.parse_args(cli + extra))
-                raise AssertionError("options contradictoires acceptées")
+                raise AssertionError("contradictory options accepted")
             except SystemExit:
                 pass
         try:
             mixed_quant.validate(mixed_quant.parse_args(
                 ["--input", str(root), "--output", str(root / "out"), "--base-bits", "3"]))
-            raise AssertionError("base calibrée sans target-bpw acceptée")
+            raise AssertionError("calibrated base without target-bpw accepted")
         except SystemExit as error:
-            assert "exige --target-bpw" in str(error)
-    # Des scores identiques gardent une allocation reproductible quel que soit l'ordre d'entrée.
+            assert "requires --target-bpw" in str(error)
+    # Identical scores keep a reproducible allocation whatever the input order.
     scores = {n: {3: 40, 4: 20, 5: 19, 6: 3, 8: 1} for n in ("b", "a", "c")}
     sizes = {"b": 128, "a": 64, "c": 256}
     a = sensitivity.allocate(scores, sizes, 448, 0, 5.1)
     b = sensitivity.allocate(dict(reversed(list(scores.items()))), sizes, 448, 0, 5.1)
     assert a == b and a[1] <= 5.1
-    # Les petits modules peuvent utiliser le budget restant après un gros module trop coûteux.
+    # Small modules can use the remaining budget after a large module that costs too much.
     assert a[0]["a"] == 8
     a = sensitivity.allocate(scores, sizes, 448, 0, 4.2, base_bits=3)
     b = sensitivity.allocate(dict(reversed(list(scores.items()))), sizes, 448, 0, 4.2, base_bits=3)
     assert a == b and a[1] <= 4.2 and 3 in a[0].values()
-    # Une importance mal dimensionnée ne doit pas devenir silencieusement uniforme.
+    # A wrongly sized importance must not silently become uniform.
     class Vector:
         shape = (1, 64)
     try:
         imatrix.importance_for({"projection": Vector()}, "projection", 64)
-        raise AssertionError("forme 2D acceptée")
+        raise AssertionError("2D shape accepted")
     except ValueError:
         pass
-    print("test_quant: auto-tests stdlib ok")
+    print("test_quant: stdlib self-tests ok")
 
 
 def mlx_checks():
@@ -94,10 +94,10 @@ def mlx_checks():
         packed = opt_quant.pack_codes(mx, q, (1, 128), bits)
         back = mx.dequantize(packed, mx.ones((1, 2)), mx.zeros((1, 2)), group_size=64, bits=bits)
         assert mx.array_equal(back.reshape(-1), q).item()
-        # Les mots doivent aussi être identiques à ceux du quantificateur MLX.
+        # The words must also be identical to those of the MLX quantizer.
         q0, s0, b0 = mx.quantize(x, group_size=64, bits=bits)
-        # Les codes MLX précèdent l'arrondi BF16 des paramètres : les relire
-        # depuis la grille restaurée, sans refaire l'arrondi des poids source.
+        # MLX codes precede the BF16 rounding of the parameters: read them back
+        # from the restored grid, without redoing the rounding of the source weights.
         wf = mx.dequantize(q0, s0.astype(mx.float32), b0.astype(mx.float32),
                            group_size=64, bits=bits).reshape(6, 2, 64)
         codes = opt_quant._codes(mx, wf, s0.astype(mx.float32).reshape(6, 2, 1),
@@ -114,8 +114,8 @@ def mlx_checks():
         error = (importance * (restored - x.astype(mx.float32)) ** 2).sum()
         expected = mx.sqrt(error / (6 * importance.sum())).item()
         assert abs(new.item() - expected) < 1e-6 and new.item() <= old.item() * 1.001
-        # Deux groupes par ligne : sigma² doit utiliser la ligne entière,
-        # et chaque expert doit garder sa propre moyenne.
+        # Two groups per row: sigma² must use the whole row,
+        # and each expert must keep its own mean.
         p, s, b, old, new = opt_quant.fit(x, bits=bits, weight=importance, imatrix_blend=True)
         restored = mx.dequantize(p, s.astype(mx.float32), b.astype(mx.float32), group_size=64, bits=bits)
         xf = x.astype(mx.float32)
@@ -154,7 +154,7 @@ def mlx_checks():
         def __call__(self, ids):
             return self.language_model(ids)
 
-    # Capture réelle et conversion complète : mêmes fichiers/config que la recette 27B.
+    # Real capture and full conversion: same files/config as the 27B recipe.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         model = Tiny()
@@ -220,12 +220,12 @@ def mlx_checks():
             assert json.loads((template / "allocation.json").read_text()) == json.loads(json.dumps(report))
             try:
                 convert_ls.convert(source, template, destination)
-                raise AssertionError("template calibré sans imatrix accepté")
+                raise AssertionError("calibrated template without imatrix accepted")
             except ValueError as error:
                 assert "exige --imatrix" in str(error) and not destination.exists()
             try:
                 convert_ls.convert(source, template, destination, matrix_file, not blend)
-                raise AssertionError("mode différent du rapport accepté")
+                raise AssertionError("mode different from the report accepted")
             except ValueError as error:
                 assert "mode du template" in str(error) and not destination.exists()
             convert_ls.convert(source, template, destination, matrix_file, blend, min_free_gib=0)
@@ -239,8 +239,8 @@ def mlx_checks():
                                          imatrix_blend=blend and name != embed)
                 for suffix, value in zip((".weight", ".scales", ".biases"), expected[:3]):
                     assert mx.array_equal(result[name + suffix], value).item()
-        # Score poids sans corpus : size · ‖ΔW‖²/‖W‖² du fit uniforme, template
-        # rempli sans imatrix ; un template imatrix exige --uniform-fit explicite.
+        # Weight score without corpus: size · ‖ΔW‖²/‖W‖² of the uniform fit, template
+        # filled without imatrix; an imatrix template requires an explicit --uniform-fit.
         _, weights = sensitivity.scan(model, None, "lm_head", 5.0, 6, base_bits=3)
         assert weights["allocation"] == "weights" and weights["actual_bpw"] <= 5.0
         for name, module in imatrix.language_modules(model).items():
@@ -252,7 +252,7 @@ def mlx_checks():
                 expected = w.size * error / (w * w).sum().item()
                 assert abs(weights["scores"][name][bits] - expected) < 1e-4 * max(expected, 1)
         template, destination = root / "template-weights", root / "destination-weights"
-        # quantize_model modifie son modèle en place : instance jetable, comme plus haut.
+        # quantize_model modifies its model in place: throwaway instance, as above.
         with patch.object(imatrix, "load_bf16", return_value=(Tiny(), Tokenizer())):
             assert mixed_quant.main(["--input", str(source), "--output", str(template), "--target-bpw", "5.0",
                                      "--base-bits", "3", "--force-high", "lm_head"]) == 0
@@ -261,7 +261,7 @@ def mlx_checks():
         imx_template = root / "template-3-4.2-False"
         try:
             convert_ls.convert(source, imx_template, root / "uniform", uniform_fit=False)
-            raise AssertionError("template imatrix sans --uniform-fit accepté")
+            raise AssertionError("imatrix template without --uniform-fit accepted")
         except ValueError:
             pass
         convert_ls.convert(source, imx_template, root / "uniform", uniform_fit=True, min_free_gib=0)
@@ -269,13 +269,13 @@ def mlx_checks():
         expected = opt_quant.fit(original[head + ".weight"], bits=json.loads(
             (imx_template / "allocation.json").read_text())["assignment"][head])
         assert mx.array_equal(result[head + ".weight"], expected[0]).item()
-        # Répéter le vocabulaire conserve son erreur moyenne ; 272 lignes
-        # franchissent la frontière des blocs de 256 du scan.
+        # Repeating the vocabulary keeps its mean error; 272 rows
+        # cross the 256-row block boundary of the scan.
         model.language_model.model.embed_tokens.weight = mx.tile(original[embed + ".weight"], (17, 1))
         _, repeated = sensitivity.scan(model, matrix, "", 4.5, 6)
         for bits in sensitivity.WIDTHS:
             assert abs(repeated["scores"][embed][bits] - report["scores"][embed][bits]) < 1e-5
-    print("test_quant: MLX CPU, capture, fit 3/4/5/6/8 brut et blend, embedding, template et conversion ok")
+    print("test_quant: MLX CPU, capture, raw and blend 3/4/5/6/8 fit, embedding, template and conversion ok")
 
 
 if __name__ == "__main__":
@@ -283,4 +283,4 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--mlx-cpu"]:
         mlx_checks()
     elif sys.argv[1:]:
-        raise SystemExit("seul argument accepté : --mlx-cpu")
+        raise SystemExit("only accepted argument: --mlx-cpu")

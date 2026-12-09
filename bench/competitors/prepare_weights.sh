@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Prépare les GGUF llama.cpp du bench concurrents, sans GPU (CPU et disque).
+# Prepares the llama.cpp GGUFs for the competitor bench, without GPU (CPU and disk).
 #
-# Entrées : BF16 officiel ggml-org (tronc et tête MTP) et drafter DFlash2 BF16
-# z-lab. Sorties dans $OUT : Q4_0 pur et Q4_K_M (recette standard, sans
-# imatrix) du tronc, Q4_0 pur de la tête MTP, journaux et sha256.
+# Inputs: official ggml-org BF16 (trunk and MTP head) and z-lab BF16 DFlash2
+# drafter. Outputs in $OUT: pure Q4_0 and Q4_K_M (standard recipe, no imatrix)
+# of the trunk, pure Q4_0 of the MTP head, logs and sha256.
 #
-# Usage : prepare_weights.sh [--check-only]
-#   --check-only : sha256 des entrées seulement, sans quantifier.
+# Usage: prepare_weights.sh [--check-only]
+#   --check-only: sha256 of the inputs only, no quantization.
 set -euo pipefail
 source "$(dirname "$0")/paths.sh"
 
@@ -20,7 +20,7 @@ mtp_bf16="${GGUF_MTP_BF16}"
 mkdir -p "${OUT}"
 cd "${OUT}"
 
-# Les sha256 des entrées sont calculés en parallèle : 60 Go de lecture.
+# Input sha256 sums are computed in parallel: 60 GB of reads.
 sha_inputs() {
   local file
   for file in "${trunk_bf16}" "${mtp_bf16}" "${DFLASH_GGUF}"; do
@@ -36,16 +36,16 @@ fi
 
 "${QUANTIZE}" --version 2>&1 | tee quantize-version.txt || true
 
-# Tronc, budget nominal proche du MLX u4 gs64 : tous les tenseurs quantifiables
-# en Q4_0 (bloc 32, échelle f16), embeddings et tête de sortie compris.
+# Trunk, nominal budget close to MLX u4 gs64: all quantizable tensors in
+# Q4_0 (block 32, f16 scale), embeddings and output head included.
 "${QUANTIZE}" --pure "${trunk_bf16}" Qwen3.8-27B-Q4_0-pure.gguf Q4_0 \
   2>&1 | tee quantize-Q4_0-pure.log
 
-# Tronc, recette communautaire standard (mélange k-quants), sans imatrix.
+# Trunk, standard community recipe (k-quant mix), no imatrix.
 "${QUANTIZE}" "${trunk_bf16}" Qwen3.8-27B-Q4_K_M.gguf Q4_K_M \
   2>&1 | tee quantize-Q4_K_M.log
 
-# Tête MTP : même précision nominale que mtp.safetensors (u4 affine gs64).
+# MTP head: same nominal precision as mtp.safetensors (u4 affine gs64).
 "${QUANTIZE}" --pure "${mtp_bf16}" mtp-Qwen3.8-27B-Q4_0-pure.gguf Q4_0 \
   2>&1 | tee quantize-mtp-Q4_0-pure.log
 

@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Enchaîne une nuit de campagne (protocole v5, §12). Machine libre, secteur.
+# Runs one campaign night (protocol v5, section 12). Machine idle, on mains power.
 #
-# Usage : night.sh validate|1|2|partial RUN_DIR
-#   validate : essai de validation (prompts de réglage 4k et sondes EOS)
-#   1        : réglage, gel des réglages (freeze), puis eval-S et eval-M
-#   2        : qualité (ids du corpus, PPL, KL, llama-bench), échantillonné
-#              exploratoire, 256k
-#   partial  : qualité, eval-S, sampled-S, eval-L-mlx, à partir d’un gel existant
-# RUN_DIR doit contenir prompts/prompts.json (prompts.py build).
+# Usage: night.sh validate|1|2|partial RUN_DIR
+#   validate : validation trial (4k tuning prompts and EOS probes)
+#   1        : tuning, settings freeze, then eval-S and eval-M
+#   2        : quality (corpus ids, PPL, KL, llama-bench), exploratory
+#              sampled run, 256k
+#   partial  : quality, eval-S, sampled-S, eval-L-mlx, from an existing freeze
+# RUN_DIR must contain prompts/prompts.json (prompts.py build).
 #
-# Reprise : relancer la même nuit reprend l'étape interrompue. Un plan déjà tiré
-# (plan-<phases>.json) n'est jamais retiré : il est réutilisé tel quel, et
-# `run` saute les entrées terminées. Un gel déjà écrit n'est pas refait.
-# Toute étape en échec (empreintes en désaccord, gel impossible, moteur
-# survivant) arrête la nuit : rien n'est mesuré sur une base non validée.
+# Resume: rerunning the same night resumes the interrupted step. A plan that
+# was already drawn (plan-<phases>.json) is never redrawn: it is reused as is,
+# and `run` skips finished entries. A freeze that was already written is not
+# redone. Any failing step (mismatched fingerprints, impossible freeze,
+# surviving engine) stops the night: nothing is measured on an unvalidated base.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "${here}/paths.sh"
@@ -21,8 +21,9 @@ source "${here}/paths.sh"
 night="$1"
 run="$2"
 
-# Environnement maîtrisé pour tout ce que la nuit lance (Python, moteurs de la
-# phase qualité) : rien n'est hérité de l'environnement ambiant hors de cette liste.
+# Controlled environment for everything the night launches (Python, engines of
+# the quality phase): nothing is inherited from the ambient environment beyond
+# this list.
 clean=(env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${TMPDIR:-/tmp}" USER="${USER:-}"
   LANG=en_US.UTF-8 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
   MODELS="${MODELS}" AI_MODEL="${AI_MODEL}" RUST_SRC="${RUST_SRC}" CORPUS_DIR="${CORPUS_DIR}"
@@ -92,7 +93,7 @@ case "${night}" in
     phase_run sampled-S eval-L
     ;;
   *)
-    echo "nuit inconnue: ${night}" >&2
+    echo "unknown night: ${night}" >&2
     exit 2
     ;;
 esac
