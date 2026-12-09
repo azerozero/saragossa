@@ -79,6 +79,7 @@ pub(crate) fn encode_hc_mix(
         dims,
         &[h],
         x,
+        None,
     )
 }
 
@@ -86,6 +87,14 @@ pub(crate) fn encode_hc_mix(
 /// `scratches[r]` and writes `x` at row `r` (`[rows, hidden]`). Each phase is
 /// encoded for every row before one barrier, with the single-row kernels, so
 /// each row keeps the single-row bits.
+/// Contiguous low-rank and up-projection rows (`[rows, lowrank]`,
+/// `[rows, width]`): the up projection then reads its weights once for all
+/// rows instead of once per row.
+pub(crate) struct UpRows<'a> {
+    pub(crate) low: &'a BufferRef,
+    pub(crate) up: &'a BufferRef,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "encodage Metal : pipelines, poids, scratch et buffers explicites"
@@ -99,6 +108,7 @@ pub(crate) fn encode_hc_mix_rows(
     dims: HcDims,
     h: &[&BufferRef],
     x: &BufferRef,
+    up_rows: Option<UpRows<'_>>,
 ) -> Result<()> {
     if scratches.len() != h.len() {
         return Err(crate::InferError::Shape(format!(
@@ -174,7 +184,8 @@ pub(crate) fn encode_hc_mix_rows(
         };
     }
     post_dispatch_barrier(encoder);
-    for scratch in scratches {
+    let low_bytes = (dims.lowrank * std::mem::size_of::<f32>()) as u64;
+    for (r, scratch) in scratches.iter().enumerate() {
         if let Some(inject) = &weights.inject {
             // Injection : 4 lignes trop courtes pour un GEMV ; tranches en parallèle,
             // sommes partielles réduites dans `encode_hc_combine`.
@@ -196,7 +207,10 @@ pub(crate) fn encode_hc_mix_rows(
             &scratch.down_partial
         };
         encoder.set_buffer(0, Some(partial), 0);
-        encoder.set_buffer(1, Some(&scratch.low), 0);
+        match &up_rows {
+            Some(rows) => encoder.set_buffer(1, Some(rows.low), r as u64 * low_bytes),
+            None => encoder.set_buffer(1, Some(&scratch.low), 0),
+        }
         set_value(encoder, 2, &(dims.lowrank as u32));
         set_value(encoder, 3, &(dims.hc as f32));
         set_value(encoder, 4, &(down_chunks as u32));
@@ -204,24 +218,44 @@ pub(crate) fn encode_hc_mix_rows(
     }
     post_dispatch_barrier(encoder);
 
-    for scratch in scratches {
-        executor.encode_matmul_weight_buffers(
-            encoder,
-            &scratch.low,
-            1,
-            dims.lowrank,
-            &weights.up,
-            &scratch.up,
-            true,
-        )?;
+    match &up_rows {
+        // One weight pass for all rows.
+        Some(rows) => {
+            executor.encode_matmul_weight_buffers(
+                encoder,
+                rows.low,
+                scratches.len(),
+                dims.lowrank,
+                &weights.up,
+                rows.up,
+                true,
+            )?;
+        }
+        None => {
+            for scratch in scratches {
+                executor.encode_matmul_weight_buffers(
+                    encoder,
+                    &scratch.low,
+                    1,
+                    dims.lowrank,
+                    &weights.up,
+                    &scratch.up,
+                    true,
+                )?;
+            }
+        }
     }
     post_dispatch_barrier(encoder);
 
     let row_bytes = (dims.hidden * std::mem::size_of::<f32>()) as u64;
+    let width_bytes = (width * std::mem::size_of::<f32>()) as u64;
     for (r, scratch) in scratches.iter().enumerate() {
         encoder.set_compute_pipeline_state(&kernels.hc_mix);
         encoder.set_buffer(0, Some(&scratch.normed), 0);
-        encoder.set_buffer(1, Some(&scratch.up), 0);
+        match &up_rows {
+            Some(rows) => encoder.set_buffer(1, Some(rows.up), r as u64 * width_bytes),
+            None => encoder.set_buffer(1, Some(&scratch.up), 0),
+        }
         encoder.set_buffer(2, Some(x), r as u64 * row_bytes);
         set_value(encoder, 3, &[dims.hidden as u32, dims.hc as u32]);
         dispatch_1d(encoder, dims.hidden);

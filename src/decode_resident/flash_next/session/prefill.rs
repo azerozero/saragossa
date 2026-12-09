@@ -1,14 +1,17 @@
 //! Row prefill of the Flash-Next trunk: `rows` prompt tokens per command
-//! buffer. The MoE and the DeltaNet run as row batches (weights read once per
-//! chunk); hyper-connections, PLE and QSA stay per row, through the decode
-//! kernels, with their inputs and outputs copied to and from the row buffers.
+//! buffer. The MoE, the DeltaNet and the QSA projections run as row batches
+//! (weights read once per chunk); hyper-connection phases are encoded for all
+//! rows between the same barriers; PLE and the causal QSA core stay per row,
+//! through the decode kernels.
 //! No head is computed: the last prompt token goes through [`FlashNextSession::step`].
 
 use metal::{Buffer, BufferRef, MTLResourceOptions};
 
-use super::super::attention::{encode_qsa, QsaSparse};
+use super::super::attention::{
+    encode_qsa_core, encode_qsa_output, encode_qsa_projections, QsaSparse,
+};
 use super::super::encoders::{Brick, Encoders};
-use super::super::hc::{encode_hc_combine_rows, encode_hc_mix_rows, HcScratch};
+use super::super::hc::{encode_hc_combine_rows, encode_hc_mix_rows, HcScratch, UpRows};
 use super::super::ple::{encode_ple, stage_rows};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState};
@@ -39,6 +42,10 @@ struct RowBuffers {
     /// encoded between the same barriers; the injection is read by the
     /// combine after the batched branch).
     hc: Vec<HcScratch>,
+    /// Low-rank and up-projection rows shared by the hyper-connections
+    /// (`[rows, lowrank]`, `[rows, width]`), for one up pass per chunk.
+    hc_low: Buffer,
+    hc_up: Buffer,
     /// PLE bytes of each row.
     ple_bytes: Vec<Buffer>,
     /// Branch inputs and outputs `[rows, hidden]`.
@@ -47,6 +54,9 @@ struct RowBuffers {
     /// Zero residual `[rows, hidden]` for the row MoE (its output is the
     /// branch alone, as in the decode step).
     zero: Buffer,
+    /// QSA projections of all rows (`q|gate`, k, v, indexer qk), then the
+    /// gated attention of each row before the batched `o_proj`.
+    qsa: [Buffer; 5],
 }
 
 impl FlashNextSession {
@@ -70,6 +80,8 @@ impl FlashNextSession {
                     ),
                 })
                 .collect(),
+            hc_low: zeros(&self.executor, rows * c.hc_lowrank),
+            hc_up: zeros(&self.executor, rows * width),
             ple_bytes: (0..rows)
                 .map(|_| {
                     self.executor
@@ -80,7 +92,22 @@ impl FlashNextSession {
             x: zeros(&self.executor, rows * c.hidden),
             branch: zeros(&self.executor, rows * c.hidden),
             zero: zeros(&self.executor, rows * c.hidden),
+            qsa: self
+                .qsa_row_scratch()
+                .map(|b| zeros(&self.executor, rows * b.length() as usize / 4)),
         }
+    }
+
+    /// Per-row QSA buffers, in the order of [`RowBuffers::qsa`]: `q|gate`,
+    /// k, v, indexer qk and the gated attention.
+    fn qsa_row_scratch(&self) -> [Buffer; 5] {
+        [
+            self.qsa_scratch.q_gate.clone(),
+            self.qsa_scratch.k_raw.clone(),
+            self.qsa_scratch.v.clone(),
+            self.indexer_scratch.qk.clone(),
+            self.qsa_scratch.gated.clone(),
+        ]
     }
 
     /// Feeds `tokens` as context, like [`Self::replay`] on each of them, in
@@ -234,7 +261,7 @@ impl FlashNextSession {
     ) -> Result<()> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
-        let row_bytes = (hidden * std::mem::size_of::<f32>()) as u64;
+        let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
         for index in 0..self.weights.layers.len() {
@@ -274,6 +301,10 @@ impl FlashNextSession {
                 self.hc_dims,
                 &h,
                 &buffers.x,
+                Some(UpRows {
+                    low: &buffers.hc_low,
+                    up: &buffers.hc_up,
+                }),
             )?;
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
@@ -299,17 +330,34 @@ impl FlashNextSession {
                     let indexer = w.indexer.as_ref().ok_or_else(|| {
                         InferError::Config(format!("layer {index}: QSA indexer missing"))
                     })?;
+                    // Projections and o_proj read their weights once for
+                    // all rows; the causal core stays per row, at its own
+                    // position, on the decode scratch (one copy in and out).
+                    let [q_gate, k, v, qk, gated] = &buffers.qsa;
+                    encode_qsa_projections(
+                        &self.executor,
+                        encoder,
+                        w,
+                        self.qsa_dims,
+                        &buffers.x,
+                        rows,
+                        [q_gate, k, v],
+                        Some((&indexer.qk_proj, qk)),
+                    )?;
                     for r in 0..rows {
-                        self.executor.encode_copy_with_offsets(
-                            encoder,
-                            &buffers.x,
-                            r as u64 * row_bytes,
-                            &self.x,
-                            0,
-                            hidden,
-                        )?;
+                        for (rows_buffer, one) in [q_gate, k, v, qk].into_iter().zip(&row_scratch) {
+                            let len = one.length() as usize / 4;
+                            self.executor.encode_copy_with_offsets(
+                                encoder,
+                                rows_buffer,
+                                (r * len * 4) as u64,
+                                one,
+                                0,
+                                len,
+                            )?;
+                        }
                         post_dispatch_barrier(encoder);
-                        encode_qsa(
+                        encode_qsa_core(
                             &self.arena,
                             &self.kernels,
                             &self.executor,
@@ -328,20 +376,28 @@ impl FlashNextSession {
                                 forced: None,
                             }),
                             base + r,
-                            &self.x,
-                            &self.branch,
                         )?;
                         post_dispatch_barrier(encoder);
+                        let len = row_scratch[4].length() as usize / 4;
                         self.executor.encode_copy_with_offsets(
                             encoder,
-                            &self.branch,
+                            &row_scratch[4],
                             0,
-                            &buffers.branch,
-                            r as u64 * row_bytes,
-                            hidden,
+                            gated,
+                            (r * len * 4) as u64,
+                            len,
                         )?;
                         post_dispatch_barrier(encoder);
                     }
+                    encode_qsa_output(
+                        &self.executor,
+                        encoder,
+                        w,
+                        self.qsa_dims,
+                        gated,
+                        rows,
+                        &buffers.branch,
+                    )?;
                 }
                 _ => {
                     return Err(InferError::Config(format!(
@@ -369,6 +425,10 @@ impl FlashNextSession {
                 self.hc_dims,
                 &h,
                 &buffers.x,
+                Some(UpRows {
+                    low: &buffers.hc_low,
+                    up: &buffers.hc_up,
+                }),
             )?;
             let encoder = encoders.at(Brick::Moe)?;
             self.executor.encode_moe_shared_buffers_verify_rows(
