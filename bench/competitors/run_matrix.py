@@ -746,7 +746,7 @@ def freeze(run_dir):
     """Apply the selection rule to the **admissible** measurements of the `tune` phase.
 
     Per family: a candidate is kept if, for each prompt of its family, it has
-    all the admissible repetitions of the plan (proofs and, for a
+    all the plan repetitions, each admissible (proofs and, for a
     speculative one, greedy identity with the AR reference `tune-ref:*`) and at least
     one value of the metric (exact for throughput). Score = geometric mean, over these prompts, of the
     median of the metric; the best replaces the default (first candidate)

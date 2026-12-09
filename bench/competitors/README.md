@@ -138,7 +138,7 @@ frequency, median GPU activity, mean system power, mean CPU usage
 samples received during the request are aggregated. Sensor missing, stopped
 or zero value: null field, with no campaign failure. One-off fan readings
 nevertheless keep `rpm: 0` (fan stopped); only a missing value becomes null.
-A request without samples has a null counter and null metrics. In a nested
+A request without samples has a zero counter and zero metrics. In a nested
 plan without a comparable repeat, the analysis publishes the mean of the
 requests' mean GPU temperatures and the median of their median GPU
 frequencies, per block position.

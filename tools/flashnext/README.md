@@ -20,7 +20,7 @@ These versions are pinned: they produce the frozen goldens and shas.
 | transformers (module `qwen4_exp`) | 5.20.2 |
 | safetensors | 0.8.0 |
 | numpy | 2.5.4 |
-| tokenizers | trained by transformers |
+| tokenizers | installed as a dependency of transformers |
 
 Install in a throwaway virtual environment, outside the repository. Always run
 Python with `-I`:

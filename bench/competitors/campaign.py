@@ -172,7 +172,7 @@ def configs(model, w, eng, port=PORT):
                 + ([w["mtp_sidecar"]] if mode != "ar" and w["mtp_sidecar"] else [])}
     for mode in ("ar", "mtp", "dflash"):
         out[f"sar-{mode}"] = sar(mode)
-    for depth in (3, 4):     # general verifier (outside the merged D2)
+    for depth in (3, 4):     # general verifier (outside the fused D2)
         out[f"sar-mtp{depth}"] = sar("mtp", depth)
 
     if w["gguf"]:

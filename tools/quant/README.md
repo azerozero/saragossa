@@ -96,7 +96,7 @@ The top-64 KL is measured in mlx-lm against the f32 reference `kld/mistral7b` ov
 - **Finding.** The LS u4 from `convert` gives 0.188, against 0.175 for `mlx_lm.convert` q4, at the same 4.50 bpw.
 - **Probable cause.** Moving only the module `layers.1.mlp.down_proj` to 8 bits drops the KL from 0.188 to 0.156: this module carries a large share of the gap. In this module, input column 7310 is a super-activation: its E[x²] is 2290, against about 2e-5 elsewhere, and it carries 89% of the module's E[x²]·δ² error (0.325 out of 0.365, against 0.089 for MLX). Its weights are near zero. The link between this weighted error and the KL is not measured directly.
 - **Hypothesis explaining the MLX advantage.** Its grid contains an exact zero (bias = q0·s), and 3921 of these 4096 weights come back exactly to 0. Our LS moves the bias: only 680 come back to 0, and the others pick up noise that the super-activation could amplify.
-- **Exact edge for super-weights is not enough.** Forcing the exact edge for groups above 50× the row median (9 groups of the module) leaves the KL at 0.1883 and the module's weighted error unchanged. This experiment is kept out of tree.
+- **Exact edge for super-weights is not enough.** Forcing the exact edge for groups above 50× the row median (9 groups of the module) leaves the KL at 0.1883 and the module's weighted error unchanged. This experiment is kept off main.
 - **Recipes**, with `--bits-for` and `--imatrix` from the `feat/convert-imatrix` branch:
 
   | recipe | bpw | KL |
