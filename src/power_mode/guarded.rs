@@ -33,6 +33,14 @@ impl Guarded {
         }
     }
 
+    /// The previous sample expired before this one could be published, so the
+    /// admission gate was closed meanwhile: require the normal cooling interval
+    /// and a low-share restart, as for an acquisition gap.
+    pub fn reset_after_stale_publication(&mut self) {
+        self.paused = true;
+        self.cool_since = None;
+    }
+
     pub fn push(
         &mut self,
         config: PowerConfig,
@@ -182,6 +190,21 @@ mod tests {
         assert!(step(&mut g, 105, 58.0, ThermalState::Nominal).paused);
         assert!(step(&mut g, 106, 50.0, ThermalState::Nominal).paused);
         let resumed = step(&mut g, 108, 50.0, ThermalState::Nominal);
+        assert!(!resumed.paused);
+        assert!(resumed.share <= MIN_SHARE + 1);
+    }
+
+    #[test]
+    fn stale_publication_requires_cooling_interval() {
+        let mut g = Guarded::new();
+        for sec in 0..100 {
+            step(&mut g, sec, 40.0, ThermalState::Nominal);
+        }
+        // Acquired 1 s after the previous sample but published after it expired.
+        g.reset_after_stale_publication();
+        assert!(step(&mut g, 100, 40.0, ThermalState::Nominal).paused);
+        assert!(step(&mut g, 101, 40.0, ThermalState::Nominal).paused);
+        let resumed = step(&mut g, 102, 40.0, ThermalState::Nominal);
         assert!(!resumed.paused);
         assert!(resumed.share <= MIN_SHARE + 1);
     }

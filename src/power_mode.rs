@@ -465,6 +465,7 @@ mod sensors {
         let start = std::time::Instant::now();
         let mut regulator = super::guarded::Guarded::new();
         let mut previous = None;
+        let mut last_sampled = None;
         loop {
             let sampled = std::time::Instant::now();
             let max_temp = smc.as_ref().and_then(|smc| {
@@ -476,9 +477,17 @@ mod sensors {
             });
             let watts = smc.as_ref().and_then(|s| s.reading().watts);
             let state = thermal_state();
+            // The gate closes 3 s after the previous acquisition; if that
+            // already happened, this reading must not reopen it directly.
+            if last_sampled
+                .is_some_and(|last: std::time::Instant| last.elapsed() > Duration::from_secs(3))
+            {
+                regulator.reset_after_stale_publication();
+            }
             let decision = regulator.push(config, sampled - start, max_temp, watts, state);
             saragossa::runtime_flags::set_power_share(decision.share);
             saragossa::thermal_guard::publish(decision.paused, sampled);
+            last_sampled = Some(sampled);
             if previous != Some(decision) {
                 eprintln!("saragossa power guarded: paused={} share={} target={} GPU_max={max_temp:?} state={state:?}", decision.paused, decision.share, config.temp_c);
                 previous = Some(decision);

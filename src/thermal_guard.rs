@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 struct State {
     paused: bool,
     sampled: Option<Instant>,
+    /// Callers blocked in `wait_timeout`, so tests can publish only once a
+    /// waiter has released the mutex.
+    #[cfg(test)]
+    waiting: usize,
 }
 
 struct Gate {
@@ -27,6 +31,8 @@ impl Gate {
             state: Mutex::new(State {
                 paused: true,
                 sampled: None,
+                #[cfg(test)]
+                waiting: 0,
             }),
             changed: Condvar::new(),
         }
@@ -73,11 +79,19 @@ impl Gate {
                 return Ok(submit());
             }
             let remaining = timeout.saturating_sub(started.elapsed());
+            #[cfg(test)]
+            {
+                state.waiting += 1;
+            }
             let (next, _) = self
                 .changed
                 .wait_timeout(state, remaining)
                 .map_err(|_| paused_error())?;
             state = next;
+            #[cfg(test)]
+            {
+                state.waiting -= 1;
+            }
         }
     }
 }
@@ -168,13 +182,11 @@ mod tests {
         gate.arm();
         let calls = AtomicUsize::new(0);
         assert!(gate
-            .submit(Duration::ZERO, AGE, || calls
-                .fetch_add(1, Ordering::Relaxed))
+            .submit(WAIT, AGE, || calls.fetch_add(1, Ordering::Relaxed))
             .is_err());
         gate.publish(true, Instant::now());
         assert!(gate
-            .submit(Duration::ZERO, AGE, || calls
-                .fetch_add(1, Ordering::Relaxed))
+            .submit(WAIT, AGE, || calls.fetch_add(1, Ordering::Relaxed))
             .is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
@@ -198,8 +210,12 @@ mod tests {
         std::thread::scope(|scope| {
             let started = Instant::now();
             let work = scope.spawn(|| gate.submit(Duration::from_secs(5), AGE, || 42));
-            // Let the waiter block first; only the notification can wake it in time.
-            std::thread::sleep(Duration::from_millis(100));
+            // Publish only once the waiter is inside `wait_timeout` (it counted
+            // itself under the mutex, which the wait then released): only the
+            // notification can wake it before its 5 s budget.
+            while gate.state.lock().expect("invariant: test mutex").waiting == 0 {
+                std::thread::yield_now();
+            }
             gate.publish(false, Instant::now());
             assert_eq!(
                 work.join()
@@ -249,13 +265,13 @@ mod tests {
     fn refused_submission_does_not_poison_next_request() {
         let gate = Gate::new();
         gate.arm();
-        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
+        assert!(gate.submit(WAIT, AGE, || unreachable!()).is_err());
         gate.publish(false, Instant::now());
         assert_eq!(
             gate.submit(WAIT, AGE, || 23).expect("invariant: gate open"),
             23
         );
         gate.publish(true, Instant::now());
-        assert!(gate.submit(Duration::ZERO, AGE, || unreachable!()).is_err());
+        assert!(gate.submit(WAIT, AGE, || unreachable!()).is_err());
     }
 }
