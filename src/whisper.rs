@@ -1,24 +1,24 @@
-//! Frontend et encodeur Whisper portés dans le noyau `saragossa`.
+//! Whisper frontend and encoder ported into the `saragossa` core.
 //!
-//! Ce module couvre le frontend encodeur: conv1d mel, positions apprises,
-//! self-attention non causale et FFN GELU. Les couches linéaires passent par
-//! [`Linear::forward_with_runtime`], donc les matmuls denses réutilisent le
-//! backend Metal existant quand un [`ForwardRuntime::metal`] est fourni.
+//! This module covers the encoder frontend: mel conv1d, learned positions,
+//! non-causal self-attention and GELU FFN. Linear layers go through
+//! [`Linear::forward_with_runtime`], so dense matmuls reuse the existing Metal
+//! backend when a [`ForwardRuntime::metal`] is provided.
 //!
-//! [`WhisperModel::transcribe`] couvre le fichier entier par segments contigus
-//! d'au plus 30 s. La coupe minimise l'énergie sur 20 ms, évaluée tous les 10 ms
-//! entre 29 et 30 s ; les textes `notimestamps` sont joints par un espace.
-//! Jusqu'à 30 s incluses, le chemin d'encodage/décodage est inchangé. Si un
-//! segment épuise le budget du décodeur (448 positions sur les modèles usuels)
-//! sans EOT, toute la transcription échoue explicitement : sans timestamps,
-//! une reprise sur le texte partiel ne permettrait pas de garantir l'absence
-//! de mots perdus. Le frontend log-mel seul conserve sa fenêtre fixe de 30 s.
+//! [`WhisperModel::transcribe`] covers the whole file in contiguous segments of
+//! at most 30 s. The cut minimizes the energy over 20 ms, evaluated every 10 ms
+//! between 29 and 30 s; `notimestamps` texts are joined by a space.
+//! Up to 30 s inclusive, the encode/decode path is unchanged. If a segment
+//! exhausts the decoder budget (448 positions on the usual models) without an
+//! EOT, the whole transcription fails explicitly: without timestamps, resuming
+//! from the partial text could not guarantee that no words are lost. The
+//! log-mel frontend alone keeps its fixed 30 s window.
 //!
-//! [`WhisperModel::transcribe_verbose`] décode les mêmes fenêtres avec les
-//! tokens `<|t.tt|>` ; [`WhisperModel::transcribe_with_deltas`] émet le texte
-//! token par token ; [`WhisperStream`] accepte le PCM par morceaux.
-//! [`WhisperModel::translate`] et [`WhisperModel::translate_verbose`] posent
-//! `<|translate|>` à la place de `<|transcribe|>` : texte rendu en anglais.
+//! [`WhisperModel::transcribe_verbose`] decodes the same windows with the
+//! `<|t.tt|>` tokens; [`WhisperModel::transcribe_with_deltas`] emits the text
+//! token by token; [`WhisperStream`] accepts PCM in chunks.
+//! [`WhisperModel::translate`] and [`WhisperModel::translate_verbose`] set
+//! `<|translate|>` in place of `<|transcribe|>`: the text comes out in English.
 
 mod decoder;
 mod segments;
@@ -53,7 +53,7 @@ const N_FRAMES: usize = N_SAMPLES / HOP;
 const MEL_FILTERS_80: &[u8] = include_bytes!("../assets/melfilters.bytes");
 const MEL_FILTERS_128: &[u8] = include_bytes!("../assets/melfilters128.bytes");
 
-/// Sous-ensemble utile du `config.json` Whisper HF.
+/// Useful subset of the HF Whisper `config.json`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct WhisperConfig {
     pub d_model: usize,
@@ -67,11 +67,11 @@ pub struct WhisperConfig {
 }
 
 impl WhisperConfig {
-    /// Charge la configuration Whisper depuis `config.json`.
+    /// Loads the Whisper configuration from `config.json`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le fichier est absent, invalide ou incohérent.
+    /// Returns an error if the file is missing, invalid or inconsistent.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = std::fs::File::open(path).map_err(|source| InferError::Io {
@@ -89,7 +89,7 @@ impl WhisperConfig {
     fn validate(&self) -> Result<()> {
         if self.d_model == 0 || self.encoder_attention_heads == 0 || self.encoder_layers == 0 {
             return Err(InferError::Config(format!(
-                "config Whisper invalide: d_model={} heads={} layers={}",
+                "invalid Whisper config: d_model={} heads={} layers={}",
                 self.d_model, self.encoder_attention_heads, self.encoder_layers
             )));
         }
@@ -99,7 +99,7 @@ impl WhisperConfig {
             || self.vocab_size == 0
         {
             return Err(InferError::Config(format!(
-                "config decodeur Whisper invalide: heads={} layers={} max_target_positions={} vocab_size={}",
+                "invalid Whisper decoder config: heads={} layers={} max_target_positions={} vocab_size={}",
                 self.decoder_attention_heads,
                 self.decoder_layers,
                 self.max_target_positions,
@@ -108,19 +108,19 @@ impl WhisperConfig {
         }
         if !self.d_model.is_multiple_of(self.encoder_attention_heads) {
             return Err(InferError::Config(format!(
-                "d_model={} non divisible par encoder_attention_heads={}",
+                "d_model={} not divisible by encoder_attention_heads={}",
                 self.d_model, self.encoder_attention_heads
             )));
         }
         if !self.d_model.is_multiple_of(self.decoder_attention_heads) {
             return Err(InferError::Config(format!(
-                "d_model={} non divisible par decoder_attention_heads={}",
+                "d_model={} not divisible by decoder_attention_heads={}",
                 self.d_model, self.decoder_attention_heads
             )));
         }
         if !matches!(self.num_mel_bins, 80 | 128) {
             return Err(InferError::Config(format!(
-                "num_mel_bins={} non supporte (80 ou 128 attendus)",
+                "num_mel_bins={} unsupported (80 or 128 expected)",
                 self.num_mel_bins
             )));
         }
@@ -143,28 +143,28 @@ pub(super) struct WhisperSelfAttention {
 }
 
 impl WhisperSelfAttention {
-    /// Projette la requête `q_proj·x`. `forward_batched` : batch>1 (prefill cross,
-    /// encodeur) → GEMM tuilé ; batch==1 (decode token) → qmv byte-identique.
+    /// Projects the query `q_proj·x`. `forward_batched`: batch>1 (cross prefill,
+    /// encoder) → tiled GEMM; batch==1 (token decode) → byte-identical qmv.
     pub(super) fn project_q(&self, x: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         self.q_proj.forward_batched(x, runtime)
     }
 
-    /// Projette la clé `k_proj·x`.
+    /// Projects the key `k_proj·x`.
     pub(super) fn project_k(&self, x: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         self.k_proj.forward_batched(x, runtime)
     }
 
-    /// Projette la valeur `v_proj·x`.
+    /// Projects the value `v_proj·x`.
     pub(super) fn project_v(&self, x: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         self.v_proj.forward_batched(x, runtime)
     }
 
-    /// Applique la projection de sortie `out_proj·ctx`.
+    /// Applies the output projection `out_proj·ctx`.
     pub(super) fn project_out(&self, x: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         self.out_proj.forward_batched(x, runtime)
     }
 
-    /// Accès aux couches linéaires (résolution des buffers GPU résidents).
+    /// Access to the linear layers (resolution of the resident GPU buffers).
     pub(super) fn linears(&self) -> (&Linear, &Linear, &Linear, &Linear) {
         (&self.q_proj, &self.k_proj, &self.v_proj, &self.out_proj)
     }
@@ -179,7 +179,7 @@ struct WhisperEncoderLayer {
     fc2: Linear,
 }
 
-/// Encodeur audio Whisper.
+/// Whisper audio encoder.
 #[derive(Clone, Debug)]
 pub struct WhisperEncoder {
     config: WhisperConfig,
@@ -193,14 +193,14 @@ pub struct WhisperEncoder {
 }
 
 impl WhisperEncoder {
-    /// Charge l'encodeur depuis un dossier HF local.
+    /// Loads the encoder from a local HF directory.
     ///
-    /// Le chargeur accepte `model.safetensors` et `weights.safetensors`, comme le
-    /// port mlx-rs existant.
+    /// The loader accepts `model.safetensors` and `weights.safetensors`, like the
+    /// existing mlx-rs port.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la config ou les poids nécessaires sont absents.
+    /// Returns an error if the config or the required weights are missing.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let model_dir = model_dir.as_ref();
         let config = WhisperConfig::from_file(model_dir.join("config.json"))?;
@@ -208,12 +208,12 @@ impl WhisperEncoder {
         Self::from_tensors(config, load_float_tensors(weights)?)
     }
 
-    /// Construit l'encodeur depuis les tenseurs HF déjà chargés.
+    /// Builds the encoder from the already loaded HF tensors.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un poids obligatoire manque ou si une forme est
-    /// incompatible avec la configuration.
+    /// Returns an error if a required weight is missing or if a shape is
+    /// incompatible with the configuration.
     pub fn from_tensors(
         config: WhisperConfig,
         mut tensors: HashMap<String, Tensor>,
@@ -265,22 +265,22 @@ impl WhisperEncoder {
         Ok(encoder)
     }
 
-    /// Encode un mel-spectrogramme Whisper `[num_mel_bins, frames]`.
+    /// Encodes a Whisper mel spectrogram `[num_mel_bins, frames]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions sont invalides ou si une operation
-    /// interne échoue.
+    /// Returns an error if the dimensions are invalid or if an internal
+    /// operation fails.
     pub fn encode_mel(&self, mel: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         let [mel_bins, _frames] = mel.shape() else {
             return Err(InferError::Dimension(format!(
-                "mel Whisper attendu [n_mels, frames], reçu {:?}",
+                "Whisper mel expected [n_mels, frames], got {:?}",
                 mel.shape()
             )));
         };
         if *mel_bins != self.config.num_mel_bins {
             return Err(InferError::Dimension(format!(
-                "mel bins={} incompatible avec config {}",
+                "mel bins={} incompatible with config {}",
                 mel_bins, self.config.num_mel_bins
             )));
         }
@@ -288,9 +288,9 @@ impl WhisperEncoder {
         let timing = crate::runtime_flags::env_var_os("SARAGOSSA_STT_TIMING").is_some();
         let tc = std::time::Instant::now();
 
-        // Frontend conv : RÉSIDENT (GPU, im2col + GEMM tuilé, un command buffer) par
-        // défaut sur Metal ; `SARAGOSSA_STT_CONV_PEROP=1` rebascule CPU rayon. Conv en
-        // GEMM ⇒ drift ~1e-6 vs CPU (vérifié au golden).
+        // Conv frontend: RESIDENT (GPU, im2col + tiled GEMM, one command buffer) by
+        // default on Metal; `SARAGOSSA_STT_CONV_PEROP=1` switches back to rayon CPU.
+        // Conv as GEMM ⇒ drift ~1e-6 vs CPU (checked against the golden).
         #[cfg(gpu_metal)]
         let h_resident: Option<Tensor> = match runtime.metal_executor() {
             Some(metal)
@@ -319,10 +319,10 @@ impl WhisperEncoder {
             eprintln!("[enc] conv1+conv2: {} ms", tc.elapsed().as_millis());
         }
 
-        // Chemin RÉSIDENT (défaut sur Metal) : les couches dans un command buffer,
-        // zéro readback (vs ~7 syncs/couche). Mêmes GEMM/attention f32 ⇒
-        // byte-identique ; seuls LayerNorm/GELU/add migrent GPU (drift ~1e-7,
-        // vérifié au golden). `SARAGOSSA_STT_ENCODER_PEROP=1` rebascule sur le per-op.
+        // RESIDENT path (default on Metal): the layers in one command buffer,
+        // zero readback (vs ~7 syncs/layer). Same f32 GEMM/attention ⇒
+        // byte-identical; only LayerNorm/GELU/add move to the GPU (drift ~1e-7,
+        // checked against the golden). `SARAGOSSA_STT_ENCODER_PEROP=1` switches back to per-op.
         #[cfg(gpu_metal)]
         if let Some(metal) = runtime.metal_executor() {
             if crate::runtime_flags::env_var_os("SARAGOSSA_STT_ENCODER_PEROP").is_none() {
@@ -330,7 +330,7 @@ impl WhisperEncoder {
                 let tr = std::time::Instant::now();
                 let out = metal.encode_whisper_encoder(&h, &enc)?;
                 if timing {
-                    eprintln!("[enc] résident 32 couches: {} ms", tr.elapsed().as_millis());
+                    eprintln!("[enc] resident 32 layers: {} ms", tr.elapsed().as_millis());
                 }
                 return Ok(out);
             }
@@ -364,9 +364,9 @@ impl WhisperEncoder {
         self.layer_norm.forward(&h)
     }
 
-    /// Prépare les poids GPU (mémoïsés) de l'encodeur résident depuis les `Linear`/
-    /// `WhisperLayerNorm` chargés. Les buffers sont mémoïsés par adresse → un seul
-    /// upload, réutilisés entre énoncés.
+    /// Prepares the (memoized) GPU weights of the resident encoder from the loaded
+    /// `Linear`/`WhisperLayerNorm`. Buffers are memoized by address → a single
+    /// upload, reused across utterances.
     #[cfg(gpu_metal)]
     fn build_resident(
         &self,
@@ -376,8 +376,8 @@ impl WhisperEncoder {
             WhisperResidentEncoder, WhisperResidentLayer, WhisperResidentNorm, WhisperResidentProj,
         };
         let na = crate::metal_backend::whisper_bf16_gemm_enabled();
-        // NOTE: sous NA, l'encodage ne lit que `weight_na` ; la copie f32 GPU
-        // (~2,5 Go pour large-v3-turbo) n'est pas construite.
+        // NOTE: under NA, encoding reads only `weight_na`; the f32 GPU copy
+        // (~2.5 GB for large-v3-turbo) is not built.
         let f32_weight = !metal.whisper_encoder_na_available();
         let proj = |linear: &Linear| -> Result<WhisperResidentProj> {
             let tensor = match linear.weight() {
@@ -387,7 +387,7 @@ impl WhisperEncoder {
                 | crate::LinearWeight::DenseBf16(_)
                 | crate::LinearWeight::DenseShared(_) => {
                     return Err(InferError::Config(
-                        "encodeur résident: projection non dense".to_string(),
+                        "resident encoder: non-dense projection".to_string(),
                     ));
                 }
             };
@@ -396,7 +396,7 @@ impl WhisperEncoder {
             } else {
                 None
             };
-            // Poids transposé bf16 (rhs^T) pour le matmul2d NA, construit une fois.
+            // Transposed bf16 weight (rhs^T) for the NA matmul2d, built once.
             let weight_na = if na {
                 Some(metal.cached_rhs_t_bf16(tensor)?)
             } else {
@@ -451,8 +451,8 @@ impl WhisperEncoder {
         })
     }
 
-    /// Prépare les poids GPU (mémoïsés) du frontend conv mel résident. conv1/conv2
-    /// `[out,in,k]` sont relus tels quels comme `[out, in·k]` pour le GEMM.
+    /// Prepares the (memoized) GPU weights of the resident mel conv frontend.
+    /// conv1/conv2 `[out,in,k]` are reread as-is as `[out, in·k]` for the GEMM.
     #[cfg(gpu_metal)]
     fn build_conv_weights(
         &self,
@@ -462,7 +462,7 @@ impl WhisperEncoder {
             [out, input, k] => (*out, *input, *k),
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "conv1_weight attendu rang 3, reçu {shape:?}"
+                    "conv1_weight expected rank 3, got {shape:?}"
                 )));
             }
         };
@@ -470,13 +470,13 @@ impl WhisperEncoder {
             [out, input, k] => (*out, *input, *k),
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "conv2_weight attendu rang 3, reçu {shape:?}"
+                    "conv2_weight expected rank 3, got {shape:?}"
                 )));
             }
         };
         if conv1_out != self.config.d_model || conv1_in != self.config.num_mel_bins {
             return Err(InferError::Dimension(format!(
-                "conv1_weight [{conv1_out},{conv1_in},{kernel}] incompatible avec d_model={} num_mel_bins={}",
+                "conv1_weight [{conv1_out},{conv1_in},{kernel}] incompatible with d_model={} num_mel_bins={}",
                 self.config.d_model, self.config.num_mel_bins
             )));
         }
@@ -485,7 +485,7 @@ impl WhisperEncoder {
             || conv2_kernel != kernel
         {
             return Err(InferError::Dimension(format!(
-                "conv2_weight [{conv2_out},{conv2_in},{conv2_kernel}] incompatible avec d_model={} kernel={kernel}",
+                "conv2_weight [{conv2_out},{conv2_in},{conv2_kernel}] incompatible with d_model={} kernel={kernel}",
                 self.config.d_model
             )));
         }
@@ -494,10 +494,10 @@ impl WhisperEncoder {
             .num_mel_bins
             .checked_mul(kernel)
             .ok_or_else(|| {
-                InferError::Dimension("conv1_weight: num_mel_bins*kernel déborde".to_string())
+                InferError::Dimension("conv1_weight: num_mel_bins*kernel overflows".to_string())
             })?;
         let conv2_k = self.config.d_model.checked_mul(kernel).ok_or_else(|| {
-            InferError::Dimension("conv2_weight: d_model*kernel déborde".to_string())
+            InferError::Dimension("conv2_weight: d_model*kernel overflows".to_string())
         })?;
         let na = crate::metal_backend::whisper_bf16_gemm_enabled();
         let conv1_weight_na = if na {
@@ -536,11 +536,11 @@ impl WhisperEncoder {
         })
     }
 
-    /// Encode un signal PCM mono 16 kHz en features audio Whisper.
+    /// Encodes a mono 16 kHz PCM signal into Whisper audio features.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le frontend mel ou l'encodeur échoue.
+    /// Returns an error if the mel frontend or the encoder fails.
     pub fn encode_samples(&self, samples: &[f32], runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         let timing = crate::runtime_flags::env_var_os("SARAGOSSA_STT_TIMING").is_some();
         let t_mel = std::time::Instant::now();
@@ -559,9 +559,9 @@ impl WhisperEncoder {
         Ok(encoded)
     }
 
-    /// Comme [`Self::encode_samples`], features laissées sur le GPU pour le KV
-    /// cross du décodeur résident. `None` si un repli per-op (conv ou encodeur)
-    /// est demandé : l'appelant reprend alors le chemin hôte.
+    /// Like [`Self::encode_samples`], with the features left on the GPU for the
+    /// resident decoder's cross KV. `None` if a per-op fallback (conv or encoder)
+    /// is requested: the caller then takes the host path.
     #[cfg(gpu_metal)]
     pub(super) fn encode_samples_resident(
         &self,
@@ -585,18 +585,18 @@ impl WhisperEncoder {
         let enc = self.build_resident(metal)?;
         let features = metal.encode_whisper_features_resident(&nlc, &conv, &enc)?;
         if timing {
-            eprintln!("[stt] encode résident: {} us", t_enc.elapsed().as_micros());
+            eprintln!("[stt] resident encode: {} us", t_enc.elapsed().as_micros());
         }
         Ok(Some(features))
     }
 
-    /// Calcule le log-mel Whisper `[num_mel_bins, 3000]` depuis du PCM mono
-    /// 16 kHz. Le signal est pad/tronqué à 30 secondes comme l'implémentation
-    /// Whisper de référence.
+    /// Computes the Whisper log-mel `[num_mel_bins, 3000]` from mono 16 kHz PCM.
+    /// The signal is padded/truncated to 30 seconds like the reference Whisper
+    /// implementation.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les assets mel ou la forme de sortie sont invalides.
+    /// Returns an error if the mel assets or the output shape are invalid.
     pub fn log_mel_spectrogram(&self, samples: &[f32]) -> Result<Tensor> {
         log_mel_spectrogram(samples, self.config.num_mel_bins)
     }
@@ -626,13 +626,13 @@ impl WhisperEncoder {
         )?;
         let [_, pos_dim] = self.positions.shape() else {
             return Err(InferError::Dimension(format!(
-                "model.encoder.embed_positions.weight attendu rang 2, reçu {:?}",
+                "model.encoder.embed_positions.weight expected rank 2, got {:?}",
                 self.positions.shape()
             )));
         };
         if *pos_dim != self.config.d_model {
             return Err(InferError::Dimension(format!(
-                "positions dim={} incompatible avec d_model={}",
+                "positions dim={} incompatible with d_model={}",
                 pos_dim, self.config.d_model
             )));
         }
@@ -640,17 +640,17 @@ impl WhisperEncoder {
     }
 }
 
-/// Calcule le log-mel Whisper `[num_mel_bins, 3000]` depuis du PCM mono 16 kHz.
+/// Computes the Whisper log-mel `[num_mel_bins, 3000]` from mono 16 kHz PCM.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `num_mel_bins` n'est pas supporté.
+/// Returns an error if `num_mel_bins` is not supported.
 pub fn log_mel_spectrogram(samples: &[f32], num_mel_bins: usize) -> Result<Tensor> {
     let serial = crate::runtime_flags::stt_mel_serial();
     log_mel_impl(samples, num_mel_bins, !serial)
 }
 
-/// Corps du log-mel ; `parallel` répartit les trames sur rayon.
+/// Log-mel body; `parallel` spreads the frames over rayon.
 fn log_mel_impl(samples: &[f32], num_mel_bins: usize, parallel: bool) -> Result<Tensor> {
     use rustfft::num_complex::Complex;
 
@@ -674,12 +674,12 @@ fn log_mel_impl(samples: &[f32], num_mel_bins: usize, parallel: bool) -> Result<
     }
 
     let fft = fft_400();
-    // Lu une fois : la lecture d'environnement prend un verrou global et coûtait
-    // 3000 appels par fenêtre.
+    // Read once: reading the environment takes a global lock and used to cost
+    // 3000 calls per window.
     let dense = crate::runtime_flags::env_var_os("SARAGOSSA_STT_DENSE_MEL").is_some();
-    // Chaque trame est une FFT et une projection indépendantes, sans
-    // accumulation entre trames : le calcul parallèle reste identique au bit au
-    // calcul séquentiel. `SARAGOSSA_STT_MEL_SERIAL=1` garde la boucle séquentielle.
+    // Each frame is an independent FFT and projection, with no accumulation
+    // across frames: the parallel computation stays bit-identical to the
+    // sequential one. `SARAGOSSA_STT_MEL_SERIAL=1` keeps the sequential loop.
     let frame_mel = |frame: usize, out: &mut [f32]| {
         let mut buf = [Complex::new(0.0_f32, 0.0_f32); N_FFT];
         let start = frame * HOP;
@@ -707,7 +707,7 @@ fn log_mel_impl(samples: &[f32], num_mel_bins: usize, parallel: bool) -> Result<
             *slot = acc;
         }
     };
-    // Disposition trame-majeure `[frames, bins]`, transposée ensuite.
+    // Frame-major layout `[frames, bins]`, transposed afterwards.
     let mut by_frame = vec![0.0_f32; num_mel_bins * N_FRAMES];
     if !parallel {
         for (frame, out) in by_frame.chunks_mut(num_mel_bins).enumerate() {
@@ -770,7 +770,7 @@ fn mel_filter_bank(num_mel_bins: usize) -> Result<&'static MelFilterBank> {
         128 => MEL_FILTERS_128_CACHE.get_or_init(|| parse_sparse_mel_filters(MEL_FILTERS_128, 128)),
         _ => {
             return Err(InferError::Config(format!(
-                "num_mel_bins={num_mel_bins} non supporte pour Whisper"
+                "num_mel_bins={num_mel_bins} unsupported for Whisper"
             )));
         }
     };
@@ -778,14 +778,14 @@ fn mel_filter_bank(num_mel_bins: usize) -> Result<&'static MelFilterBank> {
     let actual = filters.ranges.len();
     if actual != expected {
         return Err(InferError::Shape(format!(
-            "filterbank mel {num_mel_bins} lignes={actual}, attendu {expected}"
+            "mel filterbank {num_mel_bins} rows={actual}, expected {expected}"
         )));
     }
     let expected_weights = num_mel_bins * N_FREQS;
     let actual_weights = filters.dense.len();
     if actual_weights != expected_weights {
         return Err(InferError::Shape(format!(
-            "filterbank mel {num_mel_bins} poids={actual_weights}, attendu {expected_weights}"
+            "mel filterbank {num_mel_bins} weights={actual_weights}, expected {expected_weights}"
         )));
     }
     Ok(filters)
@@ -852,7 +852,7 @@ fn whisper_weights_path(model_dir: &Path) -> Result<PathBuf> {
     }
     Err(InferError::MissingArtifact {
         path: model_dir.to_path_buf(),
-        what: "model.safetensors ou weights.safetensors",
+        what: "model.safetensors or weights.safetensors",
     })
 }
 
@@ -886,7 +886,7 @@ fn validate_conv_weight(weight: &Tensor, out_dim: usize, in_dim: usize, key: &st
     match weight.shape() {
         [out, input, kernel] if *out == out_dim && *input == in_dim && *kernel > 0 => Ok(()),
         shape => Err(InferError::Dimension(format!(
-            "{key} attendu [{out_dim},{in_dim},k>0], reçu {shape:?}"
+            "{key} expected [{out_dim},{in_dim},k>0], got {shape:?}"
         ))),
     }
 }
@@ -896,18 +896,18 @@ fn validate_vector(tensor: &Tensor, dim: usize, key: &str) -> Result<()> {
         [n] if *n == dim => Ok(()),
         [1, n] if *n == dim => Ok(()),
         shape => Err(InferError::Dimension(format!(
-            "{key} attendu [{dim}] ou [1,{dim}], reçu {shape:?}"
+            "{key} expected [{dim}] or [1,{dim}], got {shape:?}"
         ))),
     }
 }
 
-/// Transpose le mel `[num_mel_bins, frames]` (channels-major) en `[frames,
-/// num_mel_bins]` (frames-major) pour le frontend conv résident.
+/// Transposes the mel `[num_mel_bins, frames]` (channels-major) into `[frames,
+/// num_mel_bins]` (frames-major) for the resident conv frontend.
 #[cfg(gpu_metal)]
 fn transpose_mel_to_nlc(mel: &Tensor) -> Result<Tensor> {
     let [channels, frames] = mel.shape() else {
         return Err(InferError::Dimension(format!(
-            "mel attendu [channels, frames], reçu {:?}",
+            "mel expected [channels, frames], got {:?}",
             mel.shape()
         )));
     };
@@ -931,7 +931,7 @@ fn conv1d_mel_hf(
 ) -> Result<Tensor> {
     let [in_channels, frames] = mel.shape() else {
         return Err(InferError::Dimension(format!(
-            "mel attendu [channels, frames], reçu {:?}",
+            "mel expected [channels, frames], got {:?}",
             mel.shape()
         )));
     };
@@ -982,7 +982,7 @@ fn conv1d_hf_impl(
 ) -> Result<Tensor> {
     let [out_channels, weight_in, kernel] = weight_out_in_k.shape() else {
         return Err(InferError::Dimension(format!(
-            "conv1d weight attendu [out,in,k], reçu {:?}",
+            "conv1d weight expected [out,in,k], got {:?}",
             weight_out_in_k.shape()
         )));
     };
@@ -993,17 +993,18 @@ fn conv1d_hf_impl(
     }
     validate_vector(bias, *out_channels, "conv1d bias")?;
     if stride == 0 {
-        return Err(InferError::Dimension("conv1d stride nul".to_string()));
+        return Err(InferError::Dimension("conv1d stride is zero".to_string()));
     }
     let padded = frames + 2 * padding;
-    let out_frames = padded.checked_sub(*kernel).ok_or_else(|| {
-        InferError::Dimension("conv1d kernel plus large que l'entrée".to_string())
-    })? / stride
+    let out_frames = padded
+        .checked_sub(*kernel)
+        .ok_or_else(|| InferError::Dimension("conv1d kernel wider than the input".to_string()))?
+        / stride
         + 1;
-    // Parallélisé par frame de sortie (chaque sortie est une réduction
-    // indépendante, MÊME ordre d'accumulation k→in_ch ⇒ byte-identique au
-    // séquentiel). conv2 (1280×3×1280 MAC/frame) dominait l'encodeur en CPU
-    // mono-thread (~7,4 GMAC).
+    // Parallelized per output frame (each output is an independent reduction,
+    // SAME accumulation order k→in_ch ⇒ byte-identical to the sequential
+    // version). conv2 (1280×3×1280 MAC/frame) dominated the encoder on
+    // single-threaded CPU (~7.4 GMAC).
     let (out_channels, kernel) = (*out_channels, *kernel);
     let bias = bias.data();
     let weight = weight_out_in_k.data();
@@ -1035,13 +1036,13 @@ fn add_position_embeddings(x: &Tensor, positions: &Tensor) -> Result<Tensor> {
     let (seq, dim) = x.as_matrix()?;
     let [pos_seq, pos_dim] = positions.shape() else {
         return Err(InferError::Dimension(format!(
-            "positions attendues rang 2, reçu {:?}",
+            "positions expected rank 2, got {:?}",
             positions.shape()
         )));
     };
     if *pos_dim != dim || *pos_seq < seq {
         return Err(InferError::Dimension(format!(
-            "positions shape={:?} incompatible avec x=[{seq},{dim}]",
+            "positions shape={:?} incompatible with x=[{seq},{dim}]",
             positions.shape()
         )));
     }

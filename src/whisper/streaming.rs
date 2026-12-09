@@ -1,38 +1,38 @@
-//! Transcription Whisper en flux : deltas de texte et entrée audio incrémentale.
+//! Streaming Whisper transcription: text deltas and incremental audio input.
 //!
-//! [`WhisperStream`] reçoit le PCM par morceaux. L'audio courant forme une
-//! fenêtre d'au plus 30 s : chaque morceau relance l'encodeur résident sur la
-//! fenêtre (Whisper n'a pas d'encodeur causal), et la stabilisation suit
-//! LocalAgreement-2 (whisper_streaming) : les mots communs aux deux dernières
-//! hypothèses deviennent `committed`, le reste est `partial`.
+//! [`WhisperStream`] receives PCM in chunks. The current audio forms a window
+//! of at most 30 s: each chunk reruns the resident encoder on the window
+//! (Whisper has no causal encoder), and stabilization follows LocalAgreement-2
+//! (whisper_streaming): the words shared by the last two hypotheses become
+//! `committed`, the rest is `partial`.
 //!
-//! La fenêtre se ferme dès que la coupe batch est connue, c'est-à-dire quand
-//! 30 s + 10 ms d'audio sont présents : [`super::segments::audio_segments`] ne
-//! lit rien au-delà. Le texte final est donc celui du batch sur le même PCM, et
-//! la latence finale ne dépend que de la dernière fenêtre ouverte.
+//! The window closes as soon as the batch cut is known, that is when 30 s +
+//! 10 ms of audio are present: [`super::segments::audio_segments`] reads
+//! nothing beyond that. The final text is therefore the batch text on the same
+//! PCM, and the final latency depends only on the last open window.
 //!
-//! Une session est bornée en mémoire et en calcul (voir [`StreamLimit`]) :
-//! morceaux d'au plus 30 s, 30 min d'audio, un nombre fini de morceaux et
-//! d'inférences. Un morceau qui apporte moins de 250 ms depuis la dernière
-//! hypothèse ne relance pas l'inférence.
+//! A session is bounded in memory and compute (see [`StreamLimit`]): chunks of
+//! at most 30 s, 30 min of audio, a finite number of chunks and inferences. A
+//! chunk that adds less than 250 ms since the last hypothesis does not rerun
+//! inference.
 
 use super::{segments::audio_segments, HOP, N_SAMPLES, SAMPLE_RATE};
 use crate::{InferError, Result};
 
-/// Plus grand morceau accepté : une fenêtre Whisper.
+/// Largest accepted chunk: one Whisper window.
 pub const MAX_CHUNK_SAMPLES: usize = N_SAMPLES;
-/// Audio total par session : 30 min, soit au plus 62 fenêtres closes.
+/// Total audio per session: 30 min, i.e. at most 62 closed windows.
 pub const MAX_SESSION_SAMPLES: usize = 30 * 60 * SAMPLE_RATE;
-/// Audio nouveau minimal avant une nouvelle hypothèse partielle.
+/// Minimum new audio before a new partial hypothesis.
 pub const MIN_PARTIAL_SAMPLES: usize = SAMPLE_RATE / 4;
-/// Morceaux par session : un toutes les 100 ms sur la durée maximale.
+/// Chunks per session: one every 100 ms over the maximum duration.
 pub const MAX_SESSION_CHUNKS: usize = MAX_SESSION_SAMPLES / (SAMPLE_RATE / 10);
-/// Inférences par session : partiels espacés de 250 ms, fermetures et final.
+/// Inferences per session: partials spaced 250 ms apart, closings and the final.
 pub const MAX_SESSION_INFERENCES: usize = MAX_SESSION_SAMPLES / MIN_PARTIAL_SAMPLES + 128;
-/// Capacité gardée par la fenêtre après une fermeture (deux fenêtres).
+/// Capacity kept by the window after a closing (two windows).
 const RETAINED_WINDOW_SAMPLES: usize = 2 * N_SAMPLES;
 
-/// Admission refusée avant tout calcul.
+/// Admission refused before any computation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamLimit {
     ChunkTooLarge,
@@ -45,25 +45,25 @@ impl StreamLimit {
     #[must_use]
     pub fn message(self) -> &'static str {
         match self {
-            Self::ChunkTooLarge => "morceau audio > 30 s",
-            Self::SessionTooLong => "session STT > 30 min d'audio",
-            Self::TooManyChunks => "quota de morceaux de la session épuisé",
-            Self::ComputeBudget => "budget d'inférence de la session épuisé",
+            Self::ChunkTooLarge => "audio chunk > 30 s",
+            Self::SessionTooLong => "STT session > 30 min of audio",
+            Self::TooManyChunks => "session chunk quota exhausted",
+            Self::ComputeBudget => "session inference budget exhausted",
         }
     }
 }
 
-/// Transforme les décodages successifs d'un préfixe en deltas append-only.
+/// Turns successive decodings of a prefix into append-only deltas.
 ///
-/// Les blancs finaux et un UTF-8 incomplet (`U+FFFD`) attendent le token
-/// suivant, pour que la concaténation des deltas égale le texte final rogné.
+/// Trailing whitespace and incomplete UTF-8 (`U+FFFD`) wait for the next
+/// token, so that the concatenation of the deltas equals the trimmed final text.
 pub(super) struct TextDeltas {
     emitted: String,
     separator: bool,
 }
 
 impl TextDeltas {
-    /// `separator` préfixe le premier delta d'un espace (fenêtre non initiale).
+    /// `separator` prefixes the first delta with a space (non-initial window).
     pub(super) fn new(separator: bool) -> Self {
         Self {
             emitted: String::new(),
@@ -87,12 +87,12 @@ impl TextDeltas {
         Some(delta)
     }
 
-    /// Émet le reste du texte final, `U+FFFD` final compris : après le dernier
-    /// token, plus rien ne complétera le caractère, et la concaténation des
-    /// deltas doit égaler le texte rendu.
+    /// Emits the rest of the final text, trailing `U+FFFD` included: after the
+    /// last token nothing will complete the character, and the concatenation of
+    /// the deltas must equal the returned text.
     ///
-    /// Le décodage ByteLevel d'un préfixe ne change que par un `U+FFFD` final,
-    /// retenu par [`Self::update`] : le texte émis reste un préfixe du final.
+    /// The ByteLevel decoding of a prefix only changes by a trailing `U+FFFD`,
+    /// held back by [`Self::update`]: the emitted text stays a prefix of the final one.
     pub(super) fn finish(&mut self, decoded: &str) -> Option<String> {
         let visible = decoded.trim();
         let rest = visible.strip_prefix(self.emitted.as_str())?;
@@ -108,25 +108,25 @@ impl TextDeltas {
     }
 }
 
-/// État visible après un morceau audio.
+/// State visible after an audio chunk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WhisperStreamUpdate {
-    /// Texte stabilisé : fenêtres closes, puis accord LocalAgreement-2.
+    /// Stabilized text: closed windows, then the LocalAgreement-2 agreement.
     pub committed: String,
-    /// Suite de la dernière hypothèse, encore susceptible de changer.
+    /// Remainder of the last hypothesis, still liable to change.
     pub partial: String,
 }
 
-/// Session STT à entrée incrémentale (PCM mono 16 kHz).
+/// STT session with incremental input (mono 16 kHz PCM).
 #[derive(Debug, Default)]
 pub struct WhisperStream {
     window: Vec<f32>,
     closed: Vec<String>,
     committed: Vec<String>,
     previous: Vec<String>,
-    /// Hypothèse calculée sur exactement `window.len()` échantillons.
+    /// Hypothesis computed on exactly `window.len()` samples.
     last: Option<(usize, String)>,
-    /// Dernier état rendu ; son `partial` resert quand l'inférence est sautée.
+    /// Last returned state; its `partial` is served again when inference is skipped.
     last_update: WhisperStreamUpdate,
     received: usize,
     chunks: usize,
@@ -139,23 +139,23 @@ impl WhisperStream {
         Self::default()
     }
 
-    /// Échantillons reçus depuis l'ouverture de la session.
+    /// Samples received since the session was opened.
     #[must_use]
     pub fn received_samples(&self) -> usize {
         self.received
     }
 
-    /// Inférences consommées depuis l'ouverture.
+    /// Inferences consumed since opening.
     #[must_use]
     pub fn inferences(&self) -> usize {
         self.inferences
     }
 
-    /// Vérifie qu'un morceau de `samples` échantillons peut être accepté.
+    /// Checks that a chunk of `samples` samples can be accepted.
     ///
     /// # Errors
     ///
-    /// Renvoie la limite atteinte ; la session reste inchangée.
+    /// Returns the limit that was hit; the session is left unchanged.
     pub fn admit(&self, samples: usize) -> std::result::Result<(), StreamLimit> {
         if samples > MAX_CHUNK_SAMPLES {
             return Err(StreamLimit::ChunkTooLarge);
@@ -166,24 +166,24 @@ impl WhisperStream {
         if self.chunks >= MAX_SESSION_CHUNKS {
             return Err(StreamLimit::TooManyChunks);
         }
-        // Pire cas d'un morceau : deux fermetures et une hypothèse ou le final.
+        // Worst case for a chunk: two closings and one hypothesis or the final.
         if self.inferences + 3 > MAX_SESSION_INFERENCES {
             return Err(StreamLimit::ComputeBudget);
         }
         Ok(())
     }
 
-    /// Ajoute un morceau, ferme les fenêtres complètes et met à jour l'hypothèse.
+    /// Adds a chunk, closes the complete windows and updates the hypothesis.
     ///
-    /// Moins de 250 ms d'audio nouveau (morceau vide compris) renvoie le
-    /// dernier état sans inférence.
+    /// Less than 250 ms of new audio (empty chunk included) returns the last
+    /// state without running inference.
     ///
-    /// `transcribe` est la transcription batch d'au plus 30 s.
+    /// `transcribe` is the batch transcription of at most 30 s.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le morceau dépasse une limite de session
-    /// ([`Self::admit`]), ou propage l'échec de `transcribe`.
+    /// Returns an error if the chunk exceeds a session limit
+    /// ([`Self::admit`]), or propagates the failure of `transcribe`.
     pub fn push(
         &mut self,
         chunk: &[f32],
@@ -195,7 +195,7 @@ impl WhisperStream {
             None => self.window.len(),
         };
         if fresh < MIN_PARTIAL_SAMPLES {
-            // Une fermeture a pu compléter `committed` sans nouvelle hypothèse.
+            // A closing may have completed `committed` without a new hypothesis.
             let partial = match self.last {
                 Some(_) => std::mem::take(&mut self.last_update.partial),
                 None => String::new(),
@@ -232,7 +232,7 @@ impl WhisperStream {
         self.last_update.clone()
     }
 
-    /// Ajoute le PCM et transcrit chaque fenêtre dont la coupe batch est connue.
+    /// Adds the PCM and transcribes each window whose batch cut is known.
     fn append(
         &mut self,
         chunk: &[f32],
@@ -253,7 +253,7 @@ impl WhisperStream {
                 self.closed.push(text);
             }
             self.window.drain(..cut);
-            // `drain` garde la capacité : un pic ne doit pas rester alloué.
+            // `drain` keeps the capacity: a peak must not stay allocated.
             self.window.shrink_to(RETAINED_WINDOW_SAMPLES);
             self.committed.clear();
             self.previous.clear();
@@ -262,15 +262,15 @@ impl WhisperStream {
         Ok(())
     }
 
-    /// Ajoute un dernier morceau (éventuellement vide), termine la session et
-    /// renvoie le texte final, identique au batch sur tout le PCM reçu.
+    /// Adds a last chunk (possibly empty), ends the session and returns the
+    /// final text, identical to the batch text over all the PCM received.
     ///
-    /// Sans audio depuis le dernier [`Self::push`], l'hypothèse déjà décodée
-    /// sur la même fenêtre est réutilisée : le decode greedy est déterministe.
+    /// With no audio since the last [`Self::push`], the hypothesis already
+    /// decoded on the same window is reused: greedy decoding is deterministic.
     ///
     /// # Errors
     ///
-    /// Propage l'échec de `transcribe`.
+    /// Propagates the failure of `transcribe`.
     pub fn finish(
         mut self,
         chunk: &[f32],
@@ -311,7 +311,7 @@ mod tests {
         ];
         let out: String = steps.iter().filter_map(|s| deltas.update(s)).collect();
         assert_eq!(out, "Bonjour à tous.");
-        // Un texte final terminé par un octet invalide reste émis en entier.
+        // A final text ending in an invalid byte is still emitted in full.
         let mut broken = TextDeltas::new(false);
         let mut out: String = [" Ça", " Ça va \u{FFFD}"]
             .iter()
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(next.update(" Suite.").as_deref(), Some("."));
     }
 
-    /// Transcription factice : un mot par seconde d'audio, `w<seconde absolue>`.
+    /// Fake transcription: one word per second of audio, `w<absolute second>`.
     fn fake(samples: &[f32]) -> Result<String> {
         let base = samples.first().map_or(0, |&s| s as usize);
         Ok((0..samples.len() / 16_000)
@@ -337,7 +337,7 @@ mod tests {
             .join(" "))
     }
 
-    /// PCM dont chaque échantillon vaut sa seconde absolue (énergie croissante).
+    /// PCM where each sample equals its absolute second (increasing energy).
     fn pcm(seconds: usize) -> Vec<f32> {
         (0..seconds * 16_000).map(|i| (i / 16_000) as f32).collect()
     }
@@ -366,7 +366,7 @@ mod tests {
             (second.committed.as_str(), second.partial.as_str()),
             ("a b", "c")
         );
-        // Une hypothèse qui contredit l'accord ne retire rien du texte stabilisé.
+        // A hypothesis that contradicts the agreement removes nothing from the stabilized text.
         let third = stream.push(&[0.0; MIN_PARTIAL_SAMPLES], &mut transcribe)?;
         assert_eq!(
             (third.committed.as_str(), third.partial.as_str()),
@@ -393,12 +393,12 @@ mod tests {
             let before = calls.get();
             assert_eq!(stream.received_samples(), samples.len());
             assert_eq!(stream.finish(&[], &mut counted)?, expected);
-            // Un dernier morceau < 250 ms saute l'hypothèse : le final la recalcule.
+            // A last chunk < 250 ms skips the hypothesis: the final recomputes it.
             let tail = samples.len() % chunk;
             if chunk >= MIN_PARTIAL_SAMPLES && (tail == 0 || tail >= MIN_PARTIAL_SAMPLES) {
-                assert_eq!(calls.get(), before, "dernière hypothèse réutilisée");
+                assert_eq!(calls.get(), before, "last hypothesis reused");
             }
-            // Partiels espacés d'au moins 250 ms, plus fermetures et final.
+            // Partials spaced at least 250 ms apart, plus closings and the final.
             assert!(calls.get() <= samples.len() / MIN_PARTIAL_SAMPLES + 4);
         }
         Ok(())
@@ -416,18 +416,14 @@ mod tests {
             stream.push(&[], &mut counted)?,
             WhisperStreamUpdate::default()
         );
-        assert_eq!(calls.get(), 0, "fenêtre vide : aucune inférence");
+        assert_eq!(calls.get(), 0, "empty window: no inference");
         let first = stream.push(&[0.0; MIN_PARTIAL_SAMPLES], &mut counted)?;
         assert_eq!(calls.get(), 1);
         for _ in 0..3 {
             assert_eq!(stream.push(&[], &mut counted)?, first);
             assert_eq!(stream.push(&[0.0; 100], &mut counted)?, first);
         }
-        assert_eq!(
-            calls.get(),
-            1,
-            "morceaux vides ou < 250 ms : pas d'inférence"
-        );
+        assert_eq!(calls.get(), 1, "empty or < 250 ms chunks: no inference");
         stream.push(&[0.0; MIN_PARTIAL_SAMPLES], &mut counted)?;
         assert_eq!((calls.get(), stream.inferences()), (2, 2));
         Ok(())
@@ -436,7 +432,7 @@ mod tests {
     #[test]
     fn admission_limits_reject_before_any_change() {
         let mut stream = WhisperStream::new();
-        let mut never = |_: &[f32]| -> Result<String> { panic!("aucune inférence attendue") };
+        let mut never = |_: &[f32]| -> Result<String> { panic!("no inference expected") };
         assert_eq!(stream.admit(MAX_CHUNK_SAMPLES), Ok(()));
         assert_eq!(
             stream.admit(MAX_CHUNK_SAMPLES + 1),
@@ -472,7 +468,7 @@ mod tests {
 
     #[test]
     fn finish_after_window_overflow_splits_like_batch() -> Result<()> {
-        // 30 s + 5 ms : la coupe batch dépasse la fenêtre de partial.
+        // 30 s + 5 ms: the batch cut goes past the partial window.
         let samples: Vec<f32> = pcm(31)[..N_SAMPLES + 80].to_vec();
         let mut stream = WhisperStream::new();
         stream.push(&samples[..1600], &mut fake)?;

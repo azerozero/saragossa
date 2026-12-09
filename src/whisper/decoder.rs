@@ -1,4 +1,4 @@
-//! Décodeur Whisper CPU, avec cross-attention sur les features audio.
+//! CPU Whisper decoder, with cross-attention over the audio features.
 
 use super::streaming::TextDeltas;
 use super::timestamps::{
@@ -21,12 +21,12 @@ const NO_TIMESTAMPS_TOKEN: &str = "<|notimestamps|>";
 const TRANSLATE_TOKEN: &str = "<|translate|>";
 const FIRST_TIMESTAMP_TOKEN: &str = "<|0.00|>";
 /// `<|nospeech|>` depuis large-v3, `<|nocaptions|>` avant.
-/// Seuils par défaut d'openai-whisper (`no_speech_threshold`, `logprob_threshold`).
+/// Default openai-whisper thresholds (`no_speech_threshold`, `logprob_threshold`).
 const NO_SPEECH_THRESHOLD: f32 = 0.6;
 const LOGPROB_THRESHOLD: f64 = -1.0;
 const NO_SPEECH_TOKENS: [&str; 2] = ["<|nospeech|>", "<|nocaptions|>"];
 
-/// Reçoit chaque morceau de texte décodé.
+/// Receives each decoded piece of text.
 type DeltaSink<'a> = dyn FnMut(&str) -> Result<()> + 'a;
 
 #[cfg(test)]
@@ -44,7 +44,7 @@ struct WhisperDecoderLayer {
     fc2: Linear,
 }
 
-/// Décodeur texte Whisper avec cross-attention audio.
+/// Whisper text decoder with audio cross-attention.
 #[derive(Clone, Debug)]
 pub struct WhisperDecoder {
     config: WhisperConfig,
@@ -54,16 +54,16 @@ pub struct WhisperDecoder {
     layer_norm: WhisperLayerNorm,
 }
 
-/// Tâche Whisper du préfixe : texte dans la langue parlée, ou en anglais.
+/// Whisper task of the prefix: text in the spoken language, or in English.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhisperTask {
-    /// `<|transcribe|>` : texte dans la langue source.
+    /// `<|transcribe|>`: text in the source language.
     Transcribe,
-    /// `<|translate|>` : texte traduit en anglais (modèles multilingues).
+    /// `<|translate|>`: text translated into English (multilingual models).
     Translate,
 }
 
-/// Pipeline STT Whisper complet, du PCM vers le texte.
+/// Complete Whisper STT pipeline, from PCM to text.
 #[derive(Clone, Debug)]
 pub struct WhisperModel {
     encoder: WhisperEncoder,
@@ -71,23 +71,23 @@ pub struct WhisperModel {
     tokenizer: RustTokenizer,
     sot_token: u32,
     transcribe_token: u32,
-    /// Absent des modèles anglais seuls (`.en`) : la traduction est refusée.
+    /// Absent from English-only models (`.en`): translation is refused.
     translate_token: Option<u32>,
     eot_token: u32,
     no_timestamps_token: u32,
-    /// `<|0.00|>` : absent, `verbose_json` est refusé.
+    /// `<|0.00|>`: when absent, `verbose_json` is refused.
     timestamp_begin: Option<u32>,
     no_speech_token: Option<u32>,
-    /// Tokens de langue, de SOT exclu à `<|translate|>` exclu.
+    /// Language tokens, from SOT exclusive to `<|translate|>` exclusive.
     language_tokens: std::ops::Range<u32>,
 }
 
-/// Verdict openai : sans parole si `no_speech_prob > 0,6` et logprob moyen <= -1,0.
+/// OpenAI verdict: no speech if `no_speech_prob > 0.6` and mean logprob <= -1.0.
 fn silence_verdict(no_speech_prob: f32, avg_logprob: f64) -> bool {
     no_speech_prob > NO_SPEECH_THRESHOLD && avg_logprob <= LOGPROB_THRESHOLD
 }
 
-/// État du decode RÉSIDENT (poids GPU + KV résident) lié à une génération.
+/// State of the RESIDENT decode (GPU weights + resident KV) tied to one generation.
 #[cfg(gpu_metal)]
 struct ResidentDecode<'a> {
     metal: &'a crate::MetalExecutor,
@@ -95,8 +95,8 @@ struct ResidentDecode<'a> {
     kv: crate::metal_backend::WhisperDecodeKv,
 }
 
-/// Features encodeur : tenseur hôte, ou buffer resté sur le GPU depuis
-/// l'encodeur résident ([`super::WhisperEncoder::encode_samples_resident`]).
+/// Encoder features: host tensor, or buffer left on the GPU since
+/// the resident encoder ([`super::WhisperEncoder::encode_samples_resident`]).
 #[derive(Clone, Copy)]
 enum AudioFeatures<'a> {
     Host(&'a Tensor),
@@ -111,11 +111,11 @@ enum DecodeStep {
 }
 
 impl WhisperDecoder {
-    /// Charge le décodeur depuis un dossier HF local.
+    /// Loads the decoder from a local HF directory.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la config ou les poids nécessaires sont absents.
+    /// Returns an error if the config or the required weights are missing.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let model_dir = model_dir.as_ref();
         let config = WhisperConfig::from_file(model_dir.join("config.json"))?;
@@ -172,19 +172,19 @@ impl WhisperDecoder {
         Ok(decoder)
     }
 
-    /// Décode greedily depuis un préfixe de tokens et des features audio.
+    /// Decodes greedily from a token prefix and audio features.
     ///
-    /// Decode **incrémental** : le KV self-attn est mis en cache et grandit d'une
-    /// ligne par token ; le KV cross-attn (encodeur figé) est **précalculé une
-    /// fois**. Chaque pas ne traite que le nouveau token (single-query), ce qui
-    /// supprime le coût O(n²) et la re-projection des 1500 frames par token de
-    /// l'ancien `forward_tokens(&context)`. Byte-identique : mêmes matmuls,
-    /// LayerNorm, GELU, attention (mêmes valeurs, simplement hoistées), même head.
+    /// **Incremental** decode: the self-attn KV is cached and grows by one
+    /// row per token; the cross-attn KV (frozen encoder) is **precomputed
+    /// once**. Each step only processes the new token (single-query), which
+    /// removes the O(n²) cost and the re-projection of the 1500 frames per token of
+    /// the old `forward_tokens(&context)`. Byte-identical: same matmuls,
+    /// LayerNorm, GELU, attention (same values, merely hoisted), same head.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions ou les projections échouent, ou si
-    /// le budget de tokens/positions est épuisé sans token de fin (EOT).
+    /// Returns an error if the dimensions or the projections fail, or if
+    /// the token/position budget is exhausted without an end token (EOT).
     pub fn generate_greedy(
         &self,
         audio_features: &Tensor,
@@ -203,10 +203,10 @@ impl WhisperDecoder {
         )
     }
 
-    /// Boucle greedy commune. Avec `rules`, les logits complets sont relus à
-    /// chaque pas (y compris après SOT) pour les timestamps et les logprobs ;
-    /// sans règles, le chemin résident garde l'argmax GPU. `on_token` reçoit
-    /// les tokens générés après chaque ajout.
+    /// Shared greedy loop. With `rules`, the full logits are read back at
+    /// every step (including after SOT) for timestamps and logprobs;
+    /// without rules, the resident path keeps the GPU argmax. `on_token` receives
+    /// the generated tokens after each addition.
     fn generate(
         &self,
         features: AudioFeatures<'_>,
@@ -217,13 +217,13 @@ impl WhisperDecoder {
         on_token: &mut dyn FnMut(&[u32]) -> Result<()>,
     ) -> Result<Vec<u32>> {
         let want_sot = rules.is_some();
-        // Le mode `Probe` ne relit que les logits du SOT : l'argmax GPU continue.
+        // `Probe` mode only reads back the SOT logits: the GPU argmax carries on.
         let want_logits = rules.as_deref().is_some_and(|r| r.mode != RulesMode::Probe);
         if prompt_tokens.is_empty() {
-            return Err(InferError::Config("préfixe Whisper vide".to_string()));
+            return Err(InferError::Config("empty Whisper prefix".to_string()));
         }
-        // Backend decode : RÉSIDENT (GPU, un command buffer/token, zéro readback)
-        // par défaut sur Metal ; `SARAGOSSA_STT_DECODER_PEROP=1` rebascule per-op.
+        // Decode backend: RESIDENT (GPU, one command buffer/token, zero readback)
+        // by default on Metal; `SARAGOSSA_STT_DECODER_PEROP=1` switches back to per-op.
         #[cfg(gpu_metal)]
         let mut resident: Option<ResidentDecode<'_>> = match runtime.metal_executor() {
             Some(metal)
@@ -257,7 +257,7 @@ impl WhisperDecoder {
             #[cfg(gpu_metal)]
             (true, AudioFeatures::Resident(_)) => {
                 return Err(InferError::Config(
-                    "features Whisper résidentes sans décodeur résident".to_string(),
+                    "resident Whisper features without a resident decoder".to_string(),
                 ));
             }
             (false, _) => Vec::new(),
@@ -303,8 +303,8 @@ impl WhisperDecoder {
             }
         };
 
-        // Prefill : on alimente le préfixe token par token (le KV self s'accumule) ;
-        // les logits après le dernier token du préfixe prédisent le 1er token généré.
+        // Prefill: the prefix is fed token by token (the self KV accumulates);
+        // the logits after the last prefix token predict the first generated token.
         let mut next_from_resident = None;
         let mut logits = None;
         for (position, &token) in prompt_tokens.iter().enumerate() {
@@ -327,10 +327,10 @@ impl WhisperDecoder {
             }
         }
         if next_from_resident.is_none() && logits.is_none() {
-            return Err(InferError::Config("préfixe Whisper vide".to_string()));
+            return Err(InferError::Config("empty Whisper prefix".to_string()));
         }
 
-        // Mode `Probe` : seuls les logits du SOT comptaient.
+        // `Probe` mode: only the SOT logits mattered.
         if rules.as_deref().is_some_and(|r| r.mode == RulesMode::Probe) {
             return Ok(Vec::new());
         }
@@ -342,7 +342,7 @@ impl WhisperDecoder {
                 Some(token) => token,
                 None => {
                     let logits = logits.take().ok_or_else(|| {
-                        InferError::Config("decode Whisper sans logits".to_string())
+                        InferError::Config("Whisper decode without logits".to_string())
                     })?;
                     match rules.as_deref_mut().filter(|r| r.mode != RulesMode::Probe) {
                         Some(rules) => rules.select(logits.into_data(), &generated),
@@ -368,16 +368,16 @@ impl WhisperDecoder {
                 DecodeStep::Logits(value) => logits = Some(value),
             }
         }
-        // Sans timestamps, reprendre le décodage au bon instant n'est pas sûr :
-        // mieux vaut refuser le résultat partiel que perdre des mots en silence.
+        // Without timestamps, resuming decoding at the right moment is not safe:
+        // better to reject the partial result than to silently lose words.
         Err(InferError::Dimension(format!(
-            "transcription Whisper incomplète: limite atteinte sans EOT (positions={}, budget_tokens={budget})",
+            "incomplete Whisper transcription: limit reached without EOT (positions={}, budget_tokens={budget})",
             self.config.max_target_positions
         )))
     }
 
-    /// Précalcule le KV cross-attn de chaque couche depuis les features encodeur
-    /// (figées pour l'énoncé) — une seule fois, au lieu d'à chaque token.
+    /// Precomputes the cross-attn KV of each layer from the encoder features
+    /// (frozen for the utterance), once instead of at every token.
     fn precompute_cross_kv(
         &self,
         audio_features: &Tensor,
@@ -385,7 +385,7 @@ impl WhisperDecoder {
     ) -> Result<Vec<LayerCrossKv>> {
         let [frames, _dim] = audio_features.shape() else {
             return Err(InferError::Dimension(format!(
-                "features audio attendues rang 2, reçu {:?}",
+                "audio features expected rank 2, got {:?}",
                 audio_features.shape()
             )));
         };
@@ -403,7 +403,7 @@ impl WhisperDecoder {
             .collect()
     }
 
-    /// Prépare les poids GPU (mémoïsés) du décodeur résident.
+    /// Prepares the (memoized) GPU weights of the resident decoder.
     #[cfg(gpu_metal)]
     fn build_resident_decoder(
         &self,
@@ -421,7 +421,7 @@ impl WhisperDecoder {
                 | crate::LinearWeight::DenseBf16(_)
                 | crate::LinearWeight::DenseShared(_) => {
                     return Err(InferError::Config(
-                        "décodeur résident: projection non dense".to_string(),
+                        "resident decoder: non-dense projection".to_string(),
                     ));
                 }
             };
@@ -481,7 +481,7 @@ impl WhisperDecoder {
             .unwrap_or(0);
         let [vocab, in_dim] = self.token_embeddings.shape() else {
             return Err(InferError::Dimension(format!(
-                "lm_head Whisper attendu rang 2, reçu {:?}",
+                "lm_head Whisper expected rank 2, got {:?}",
                 self.token_embeddings.shape()
             )));
         };
@@ -509,9 +509,9 @@ impl WhisperDecoder {
         })
     }
 
-    /// Traite UN token à `position` : embed + 4 couches (self-attn KV-caché,
-    /// cross-attn sur KV statique, FFN) + head. Append la K/V self du token dans
-    /// `self_kv`. Renvoie les logits `[1, vocab]`.
+    /// Processes ONE token at `position`: embed + 4 layers (cached-KV self-attn,
+    /// cross-attn over static KV, FFN) + head. Appends the token's self K/V to
+    /// `self_kv`. Returns the `[1, vocab]` logits.
     fn forward_step(
         &self,
         token: u32,
@@ -555,13 +555,13 @@ impl WhisperDecoder {
     fn embed_tokens_at(&self, tokens: &[u32], offset: usize) -> Result<Tensor> {
         let [vocab, dim] = self.token_embeddings.shape() else {
             return Err(InferError::Dimension(format!(
-                "model.decoder.embed_tokens.weight attendu rang 2, reçu {:?}",
+                "model.decoder.embed_tokens.weight expected rank 2, got {:?}",
                 self.token_embeddings.shape()
             )));
         };
         let [pos_count, pos_dim] = self.positions.shape() else {
             return Err(InferError::Dimension(format!(
-                "model.decoder.embed_positions.weight attendu rang 2, reçu {:?}",
+                "model.decoder.embed_positions.weight expected rank 2, got {:?}",
                 self.positions.shape()
             )));
         };
@@ -596,9 +596,9 @@ impl WhisperDecoder {
     fn decoder_head(&self, h: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         let h = self.layer_norm.forward(h)?;
         let last = Tensor::row(h.last_row()?.to_vec())?;
-        // Head = embeddings liés (biasless). Sur Metal, le matmul vocab (51866×1280)
-        // part sur GPU (buffer poids mémoïsé par ptr) au lieu du matmul CPU 66 M
-        // MAC/token ; l'argmax reste CPU sur les logits relus (~207 ko).
+        // Head = tied embeddings (biasless). On Metal, the vocab matmul (51866×1280)
+        // goes to the GPU (weight buffer memoized by ptr) instead of the 66 M
+        // MAC/token CPU matmul; the argmax stays on the CPU over the read-back logits (~207 kB).
         #[cfg(gpu_metal)]
         if let Some(metal) = runtime.metal_executor() {
             return metal.matmul_rhs_t_dense(&last, &self.token_embeddings);
@@ -613,7 +613,7 @@ impl WhisperDecoder {
             [vocab, dim] if *vocab == self.config.vocab_size && *dim == self.config.d_model => {}
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "model.decoder.embed_tokens.weight attendu [{},{}], reçu {shape:?}",
+                    "model.decoder.embed_tokens.weight expected [{},{}], got {shape:?}",
                     self.config.vocab_size, self.config.d_model
                 )));
             }
@@ -624,7 +624,7 @@ impl WhisperDecoder {
                     && *dim == self.config.d_model => {}
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "model.decoder.embed_positions.weight attendu [>={},{}], reçu {shape:?}",
+                    "model.decoder.embed_positions.weight expected [>={},{}], got {shape:?}",
                     self.config.max_target_positions, self.config.d_model
                 )));
             }
@@ -643,11 +643,11 @@ impl WhisperDecoder {
 }
 
 impl WhisperModel {
-    /// Charge le pipeline Whisper complet depuis un dossier HF local.
+    /// Loads the complete Whisper pipeline from a local HF directory.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un artefact, un poids ou un token spécial manque.
+    /// Returns an error if an artifact, a weight or a special token is missing.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let model_dir = model_dir.as_ref();
         let config = WhisperConfig::from_file(model_dir.join("config.json"))?;
@@ -680,13 +680,13 @@ impl WhisperModel {
         })
     }
 
-    /// Transcrit tout le PCM f32 mono 16 kHz, par segments d'au plus 30 secondes
-    /// coupés au minimum d'énergie local. Chaque segment garde `notimestamps`.
+    /// Transcribes all of the mono 16 kHz f32 PCM, in segments of at most 30 seconds
+    /// cut at a local energy minimum. Each segment keeps `notimestamps`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'encodage, le décodage ou le tokenizer échoue,
-    /// notamment si un segment épuise les positions du décodeur sans EOT.
+    /// Returns an error if encoding, decoding or the tokenizer fails,
+    /// notably if a segment exhausts the decoder positions without an EOT.
     pub fn transcribe(
         &self,
         samples: &[f32],
@@ -696,20 +696,20 @@ impl WhisperModel {
         self.transcribe_inner(samples, lang, WhisperTask::Transcribe, runtime, None)
     }
 
-    /// `false` pour un modèle anglais seul (`*.en`), sans `<|translate|>`.
+    /// `false` for an English-only model (`*.en`), which has no `<|translate|>`.
     #[must_use]
     pub fn can_translate(&self) -> bool {
         self.translate_token.is_some()
     }
 
-    /// Comme [`Self::transcribe`] avec la tâche `<|translate|>` : le texte
-    /// rendu est en anglais. `lang` désigne la langue SOURCE (`auto` : aucun
-    /// token de langue, comme la transcription).
+    /// Like [`Self::transcribe`] with the `<|translate|>` task: the returned
+    /// text is in English. `lang` is the SOURCE language (`auto`: no
+    /// language token, as in transcription).
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::transcribe`], plus un refus si le tokenizer
-    /// n'a pas `<|translate|>` (modèle anglais seul).
+    /// Same errors as [`Self::transcribe`], plus a refusal if the tokenizer
+    /// has no `<|translate|>` (English-only model).
     pub fn translate(
         &self,
         samples: &[f32],
@@ -719,12 +719,12 @@ impl WhisperModel {
         self.transcribe_inner(samples, lang, WhisperTask::Translate, runtime, None)
     }
 
-    /// Comme [`Self::transcribe`], en appelant `on_delta` dès qu'un morceau de
-    /// texte est décodé. La concaténation des deltas égale le texte renvoyé.
+    /// Like [`Self::transcribe`], calling `on_delta` as soon as a piece of
+    /// text is decoded. The concatenation of the deltas equals the returned text.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::transcribe`], plus celles de `on_delta`.
+    /// Same errors as [`Self::transcribe`], plus those of `on_delta`.
     pub fn transcribe_with_deltas(
         &self,
         samples: &[f32],
@@ -793,9 +793,9 @@ impl WhisperModel {
         on_delta: Option<&mut DeltaSink<'_>>,
         separator: bool,
     ) -> Result<(String, String)> {
-        // Features gardées sur le GPU jusqu'au KV cross (identiques au bit :
-        // seules des copies f32 disparaissent). `SARAGOSSA_STT_FEATURES_HOST=1`
-        // rétablit le readback ; les replis per-op le rétablissent aussi.
+        // Features kept on the GPU up to the cross KV (bit-identical:
+        // only f32 copies disappear). `SARAGOSSA_STT_FEATURES_HOST=1`
+        // restores the readback; the per-op fallbacks restore it too.
         #[cfg(gpu_metal)]
         if let Some(metal) = runtime.metal_executor() {
             if !crate::runtime_flags::stt_features_host()
@@ -832,14 +832,14 @@ impl WhisperModel {
         Ok(audio_features)
     }
 
-    /// Transcrit depuis des features audio Whisper déjà encodées.
+    /// Transcribes from already encoded Whisper audio features.
     ///
-    /// Le chemin ANE de `reti` injecte ici les hidden states de l'encodeur
-    /// CoreML, tandis que `transcribe` conserve l'encodage saragossa existant.
+    /// The ANE path of `reti` injects the hidden states of the CoreML
+    /// encoder here, while `transcribe` keeps the existing saragossa encoding.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le décodage ou le tokenizer échoue.
+    /// Returns an error if decoding or the tokenizer fails.
     pub fn transcribe_with_features(
         &self,
         audio_features: &Tensor,
@@ -860,7 +860,7 @@ impl WhisperModel {
             WhisperTask::Transcribe => self.transcribe_token,
             WhisperTask::Translate => self.translate_token.ok_or_else(|| {
                 InferError::Config(format!(
-                    "tokenizer Whisper sans {TRANSLATE_TOKEN} : modèle anglais seul, traduction indisponible"
+                    "Whisper tokenizer has no {TRANSLATE_TOKEN}: English-only model, translation unavailable"
                 ))
             })?,
         };
@@ -880,15 +880,15 @@ impl WhisperModel {
         self.decoder.config.max_target_positions.min(448)
     }
 
-    /// Règle d'openai-whisper : fenêtre sans parole si `no_speech_prob` (logits du
-    /// SOT) dépasse 0,6 ET que le logprob moyen du décodage greedy ne dépasse pas
-    /// -1,0. Sans cela, whisper-tiny hallucine « ... » sur du silence. Le sondage
-    /// du SOT est peu coûteux ; le décodage complet n'a lieu que si la fenêtre
-    /// est suspecte, donc la parole garde le chemin résident inchangé.
+    /// openai-whisper rule: a window has no speech if `no_speech_prob` (SOT
+    /// logits) exceeds 0.6 AND the mean logprob of the greedy decode does not exceed
+    /// -1.0. Without it, whisper-tiny hallucinates "..." on silence. Probing
+    /// the SOT is cheap; the full decode only happens if the window
+    /// is suspect, so speech keeps the resident path unchanged.
     ///
-    /// NOTE: le logprob est calculé sans `suppress_tokens` ni `suppress_blank`,
-    /// donc avec un petit écart par rapport à openai près du seuil. Le token de
-    /// langue n'est jamais compté : il fait partie du préfixe, même en mode auto.
+    /// NOTE: the logprob is computed without `suppress_tokens` or `suppress_blank`,
+    /// so it differs slightly from openai near the threshold. The language
+    /// token is never counted: it is part of the prefix, even in auto mode.
     fn is_silence(
         &self,
         features: AudioFeatures<'_>,
@@ -921,14 +921,14 @@ impl WhisperModel {
             Some(&mut plain),
             &mut |_| Ok(()),
         )?;
-        // `generated` exclut l'EOT mais `select` en a cumulé le logprob : +1.
+        // `generated` excludes the EOT but `select` accumulated its logprob: +1.
         Ok(silence_verdict(
             probe.no_speech_prob,
             plain.sum_logprob / (generated.len() + 1) as f64,
         ))
     }
 
-    /// Langue la plus probable après le SOT, comme la détection d'openai-whisper.
+    /// Most probable language after the SOT, like openai-whisper's detection.
     fn detect_language(
         &self,
         features: AudioFeatures<'_>,
@@ -958,10 +958,10 @@ impl WhisperModel {
     ) -> Result<(String, String)> {
         let timing = crate::runtime_flags::env_var_os("SARAGOSSA_STT_TIMING").is_some();
         let mut prompt = self.prompt(lang, task, false)?;
-        // Sans token de langue, `<|translate|>` suit directement le SOT, hors
-        // distribution : whisper-tiny traduit alors du bruit. La langue lue sur
-        // les logits du SOT (sondage d'un seul pas) est posée dans le préfixe.
-        // La transcription garde son préfixe `auto` historique (goldens).
+        // Without a language token, `<|translate|>` directly follows the SOT, out of
+        // distribution: whisper-tiny then translates noise. The language read from
+        // the SOT logits (a single-step probe) is placed in the prefix.
+        // Transcription keeps its historical `auto` prefix (goldens).
         if task == WhisperTask::Translate && lang == "auto" {
             if let Some(language) = self.detect_language(features, runtime)? {
                 prompt.insert(1, language);
@@ -982,8 +982,8 @@ impl WhisperModel {
                 &mut |_| Ok(()),
             )?,
             Some(on_delta) => {
-                // Redécoder le préfixe à chaque token (≤ 448) reste négligeable
-                // devant un pas GPU et suit exactement le décodage final.
+                // Re-decoding the prefix at every token (≤ 448) stays negligible
+                // next to a GPU step and follows the final decoding exactly.
                 let mut deltas = TextDeltas::new(separator);
                 let generated = self.decoder.generate(
                     features,
@@ -1000,7 +1000,7 @@ impl WhisperModel {
                     },
                 )?;
                 let text = decode_generated_tokens(&self.tokenizer, &generated)?;
-                // Le reste retenu (blancs, `U+FFFD` final) part avec le dernier token.
+                // The held-back remainder (whitespace, trailing `U+FFFD`) goes out with the last token.
                 if let Some(delta) = deltas.finish(&text) {
                     on_delta(&delta)?;
                 }
@@ -1018,16 +1018,16 @@ impl WhisperModel {
         Ok((text.trim().to_string(), effective_lang))
     }
 
-    /// Transcription horodatée (`verbose_json`) : mêmes fenêtres de 30 s que
-    /// [`Self::transcribe`], décodées avec les tokens `<|t.tt|>`.
+    /// Timestamped transcription (`verbose_json`): same 30 s windows as
+    /// [`Self::transcribe`], decoded with the `<|t.tt|>` tokens.
     ///
-    /// Le décodage horodaté diffère du mode `notimestamps` : son texte peut
-    /// s'écarter légèrement de [`Self::transcribe`].
+    /// Timestamped decoding differs from `notimestamps` mode: its text may
+    /// deviate slightly from [`Self::transcribe`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tokenizer n'a pas de timestamps, ou si
-    /// l'encodage, le décodage ou le tokenizer échoue.
+    /// Returns an error if the tokenizer has no timestamps, or if
+    /// encoding, decoding or the tokenizer fails.
     pub fn transcribe_verbose(
         &self,
         samples: &[f32],
@@ -1037,12 +1037,12 @@ impl WhisperModel {
         self.verbose(samples, lang, WhisperTask::Transcribe, runtime)
     }
 
-    /// Comme [`Self::transcribe_verbose`] avec la tâche `<|translate|>` :
-    /// segments horodatés en anglais, `language` reste la langue source.
+    /// Like [`Self::transcribe_verbose`] with the `<|translate|>` task:
+    /// timestamped segments in English, `language` stays the source language.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::transcribe_verbose`] et [`Self::translate`].
+    /// Same errors as [`Self::transcribe_verbose`] and [`Self::translate`].
     pub fn translate_verbose(
         &self,
         samples: &[f32],
@@ -1060,7 +1060,7 @@ impl WhisperModel {
         runtime: ForwardRuntime<'_>,
     ) -> Result<WhisperTranscript> {
         let ts_begin = self.timestamp_begin.ok_or_else(|| {
-            InferError::Config(format!("tokenizer Whisper sans {FIRST_TIMESTAMP_TOKEN}"))
+            InferError::Config(format!("Whisper tokenizer has no {FIRST_TIMESTAMP_TOKEN}"))
         })?;
         let prompt = self.prompt(lang, task, true)?;
         let mut segments: Vec<WhisperSegment> = Vec::new();
@@ -1079,7 +1079,7 @@ impl WhisperModel {
                 self.no_speech_token,
                 self.language_tokens.clone(),
             );
-            // Même préfixe que `decode_text` : traduire `auto` exige la langue.
+            // Same prefix as `decode_text`: translating `auto` requires the language.
             let mut window_prompt = prompt.clone();
             if task == WhisperTask::Translate && lang == "auto" {
                 if let Some(language) =
@@ -1149,8 +1149,8 @@ impl WhisperModel {
     }
 }
 
-/// KV self-attn d'UNE couche, en cache CPU, append-only (grandit d'une ligne par
-/// token décodé). Remplace la re-projection de tout le contexte à chaque pas.
+/// Self-attn KV of ONE layer, in CPU cache, append-only (grows by one row per
+/// decoded token). Replaces re-projecting the whole context at every step.
 struct LayerSelfKv {
     k: Vec<f32>,
     v: Vec<f32>,
@@ -1171,7 +1171,7 @@ impl LayerSelfKv {
     fn append(&mut self, k_row: &[f32], v_row: &[f32]) -> Result<()> {
         if k_row.len() != self.dim || v_row.len() != self.dim {
             return Err(InferError::Dimension(format!(
-                "append KV self: attendu {}, reçu k={} v={}",
+                "self KV append: expected {}, got k={} v={}",
                 self.dim,
                 k_row.len(),
                 v_row.len()
@@ -1184,18 +1184,18 @@ impl LayerSelfKv {
     }
 }
 
-/// KV cross-attn d'UNE couche, précalculé une fois sur les features encodeur.
+/// Cross-attn KV of ONE layer, precomputed once on the encoder features.
 struct LayerCrossKv {
     k: Vec<f32>,
     v: Vec<f32>,
     frames: usize,
 }
 
-/// Attention multi-têtes single-query (le token courant attend tout le KV caché).
-/// Miroir exact de `multi_head_attention` (whisper.rs) pour `q_seq = 1`, sans
-/// masque (le cache ne contient que des positions ≤ courante en self, toutes les
-/// frames en cross) : softmax stable, `scale = 1/sqrt(head_dim)`, mêmes ordres
-/// d'accumulation → byte-identique à la dernière ligne de l'ancien chemin.
+/// Single-query multi-head attention (the current token attends to the whole cached KV).
+/// Exact mirror of `multi_head_attention` (whisper.rs) for `q_seq = 1`, without
+/// a mask (the cache only holds positions ≤ current in self, all the
+/// frames in cross): stable softmax, `scale = 1/sqrt(head_dim)`, same
+/// accumulation orders → byte-identical to the last row of the old path.
 fn single_query_attention(
     q: &[f32],
     k: &[f32],
@@ -1211,10 +1211,10 @@ fn single_query_attention(
     }
     let expected = kv_seq
         .checked_mul(dim)
-        .ok_or_else(|| InferError::Dimension("single-query attention kv déborde".to_string()))?;
+        .ok_or_else(|| InferError::Dimension("single-query attention kv overflows".to_string()))?;
     if k.len() != expected || v.len() != expected {
         return Err(InferError::Dimension(format!(
-            "single-query attention k={} v={} attendu {expected}",
+            "single-query attention k={} v={} expected {expected}",
             k.len(),
             v.len()
         )));
@@ -1323,7 +1323,7 @@ mod tests {
         let audio = Tensor::from_vec(vec![1, 2], vec![0.0, 0.0]).expect("invariant: audio");
         let err = decoder
             .generate_greedy(&audio, &[], 1, 0, ForwardRuntime::cpu())
-            .expect_err("invariant: préfixe vide rejeté");
+            .expect_err("invariant: empty prefix rejected");
         assert!(matches!(err, InferError::Config(_)));
     }
 
@@ -1337,8 +1337,8 @@ mod tests {
         for budget in [0, 1, 448] {
             let err = decoder
                 .generate_greedy(&audio, &[0, 0, 0, 0], budget, 2, ForwardRuntime::cpu())
-                .expect_err("invariant: sans EOT le résultat est incomplet");
-            assert!(err.to_string().contains("limite atteinte sans EOT"));
+                .expect_err("invariant: without EOT the result is incomplete");
+            assert!(err.to_string().contains("limit reached without EOT"));
         }
         assert!(decoder
             .generate_greedy(&audio, &[0], 448, 0, ForwardRuntime::cpu())?
@@ -1347,10 +1347,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "inférence: snapshot Whisper local et Metal requis"]
+    #[ignore = "inference: local Whisper snapshot and Metal required"]
     fn long_audio_matches_concatenated_segments() -> Result<()> {
         let model_dir = local_whisper_tiny_dir()
-            .ok_or_else(|| InferError::Config("snapshot Whisper local requis".to_string()))?;
+            .ok_or_else(|| InferError::Config("local Whisper snapshot required".to_string()))?;
         let (_, samples) = crate::golden::read_f32("whisper_samples16k")?;
         assert!(samples.len() <= super::super::N_SAMPLES);
         let model = WhisperModel::from_model_dir(model_dir)?;
@@ -1376,13 +1376,13 @@ mod tests {
         Ok(())
     }
 
-    /// Transcription metal-rs ≡ golden mlx-rs figé (sans mlx-rs ; charge whisper-tiny
-    /// pour l'inférence metal-rs sur l'entrée PCM16k golden). Égalité exacte texte+lang.
+    /// metal-rs transcription ≡ frozen mlx-rs golden (no mlx-rs; loads whisper-tiny
+    /// for metal-rs inference on the golden 16 kHz PCM input). Exact text+lang equality.
     #[test]
-    #[ignore = "golden: charge whisper-tiny (cache HF) pour la transcription metal-rs"]
+    #[ignore = "golden: loads whisper-tiny (HF cache) for metal-rs transcription"]
     fn golden_transcribe_matches_fixture() -> Result<()> {
         let Some(model_dir) = local_whisper_tiny_dir() else {
-            eprintln!("skip: snapshot openai/whisper-tiny absent du cache HF");
+            eprintln!("skip: openai/whisper-tiny snapshot missing from the HF cache");
             return Ok(());
         };
         let (_, samples) = crate::golden::read_f32("whisper_samples16k")?;
@@ -1420,7 +1420,7 @@ mod tests {
     #[cfg(gpu_metal)]
     fn live_runtime() -> ForwardRuntime<'static> {
         let metal = Box::leak(Box::new(
-            crate::MetalExecutor::new().expect("invariant: Metal disponible pour le test live"),
+            crate::MetalExecutor::new().expect("invariant: Metal is available for the live test"),
         ));
         ForwardRuntime::metal(metal)
     }
