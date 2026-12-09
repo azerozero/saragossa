@@ -1,12 +1,12 @@
-//! Lecture « lettres » : chaque option reçoit un label (`A`, `B`…) et la
-//! décision lit, au dernier token du prompt, les logits de la tête LM pour
-//! ces seuls labels ; une température par type de question les étalonne.
+//! "Letters" reading: each option gets a label (`A`, `B`...) and the
+//! decision reads, at the last prompt token, the LM head logits for
+//! those labels only; one temperature per question type calibrates them.
 //!
-//! Seul le rendu H2O-Lightning-4B (h2oai, Apache-2.0) est pris en charge. La
-//! lecture (dernier token, modes bidirectionnel et causal, cache de préfixe
-//! causal) et l'étalonnage (lignes de labels, `softmax(z / T)`) ne dépendent
-//! pas du prompt ; Sieve-31B ou openjev y ajouteront leur rendu et leurs
-//! lignes (cf. `docs/decision-models.md`).
+//! Only the H2O-Lightning-4B rendering (h2oai, Apache-2.0) is supported. The
+//! reading (last token, bidirectional and causal modes, causal prefix
+//! cache) and the calibration (label rows, `softmax(z / T)`) do not depend
+//! on the prompt; Sieve-31B or openjev will add their rendering and their
+//! rows (see `docs/decision-models.md`).
 
 use super::{
     calibrated_readout, describe, invalid, load_headless, neutralize, read_json, special_tokens,
@@ -20,21 +20,21 @@ use std::path::Path;
 const TOKENIZER_CONTRACT_SHA256: &str =
     "7eb96aaea6b7dbb495f0840b42f18014ca5a697697305f76f39d46cae890ccb2";
 const LABEL_ROWS_FORMAT: &str = "lightning-label-rows-1";
-/// Regex de `Qwen2Tokenizer`, avec laquelle H2O et d3 ont été entraînés ;
-/// elle diverge de [`QWEN35_REGEX`] sur les marques combinantes.
+/// Regex of `Qwen2Tokenizer`, with which H2O and d3 were trained;
+/// it differs from [`QWEN35_REGEX`] on combining marks.
 use crate::tokenizer::QWEN2_REGEX;
-/// Le chemin de décision non causal est validé jusqu'à 2048 tokens.
+/// The non-causal decision path is validated up to 2048 tokens.
 const MAX_BIDIRECTIONAL_TOKENS: usize = 2048;
-/// `MAX_LEN` du `serve.sh` H2O (état de 32 000 tokens plus la question).
+/// `MAX_LEN` of the H2O `serve.sh` (32,000-token state plus the question).
 const MAX_CAUSAL_TOKENS: usize = 40_960;
 const CHATML_GENERATION: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
-/// Masque des couches d'attention complète ; les gated-delta restent causales.
+/// Mask of the full-attention layers; the gated-delta ones stay causal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionMode {
-    /// Chaque position voit tout le prompt (« two-way »), sans cache de préfixe.
+    /// Each position sees the whole prompt ("two-way"), without a prefix cache.
     Bidirectional,
-    /// Masque causal (« one-way ») : le KV d'un préfixe commun est réutilisable.
+    /// Causal mask ("one-way"): the KV of a common prefix is reusable.
     Causal,
 }
 
@@ -47,7 +47,7 @@ impl AttentionMode {
                 "causal" | "one-way" | "one_way" | "oneway" => Ok(Self::Causal),
                 _ => Err(invalid("attention_mode : bidirectional ou causal")),
             },
-            Some(None) => Err(invalid("attention_mode : chaîne attendue")),
+            Some(None) => Err(invalid("attention_mode: string expected")),
         }
     }
 
@@ -66,7 +66,7 @@ enum Kind {
     Score,
 }
 
-/// Températures par type et plancher oui/non (`commit_noul`) d'un mode.
+/// Per-type temperatures and yes/no floor (`commit_noul`) of a mode.
 #[derive(Clone, Copy, Debug)]
 struct Calibration {
     choice: f32,
@@ -83,15 +83,15 @@ impl Calibration {
                 Value::Object(_) => None,
                 value => value.as_f64(),
             }
-            .ok_or_else(|| invalid("température par type : choice, noul et score"))?;
+            .ok_or_else(|| invalid("temperature per type: choice, noul and score"))?;
             if !(0.05..=20.0).contains(&t) {
-                return Err(invalid("température hors de [0,05, 20]"));
+                return Err(invalid("temperature outside [0.05, 20]"));
             }
             Ok(t as f32)
         };
         let noul_floor = floor.as_f64().unwrap_or(f64::NAN);
         if !(noul_floor == 0.0 || (noul_floor > 0.5 && noul_floor < 1.0)) {
-            return Err(invalid("noul_floor : 0 ou dans ]0,5, 1["));
+            return Err(invalid("noul_floor: 0 or in ]0.5, 1["));
         }
         Ok(Self {
             choice: get("choice")?,
@@ -110,7 +110,7 @@ impl Calibration {
     }
 }
 
-/// Options d'une question : noms rendus et descriptions, dans l'ordre.
+/// Options of a question: rendered names and descriptions, in order.
 #[derive(Debug, PartialEq)]
 struct Options {
     kind: Kind,
@@ -118,7 +118,7 @@ struct Options {
     descriptions: Vec<String>,
 }
 
-/// Séquence d'une question, lue au dernier token.
+/// Sequence of one question, read at the last token.
 #[derive(Debug)]
 pub struct LetterRead {
     pub text: String,
@@ -127,11 +127,11 @@ pub struct LetterRead {
     count: usize,
 }
 
-/// Modèle de décision à lecture de lettres (H2O-Lightning-4B).
+/// Decision model with letters reading (H2O-Lightning-4B).
 pub struct LetterModel {
     decoder: CausalDecoder,
     tokenizer: RustTokenizer,
-    /// Lignes `[labels, hidden]` f32 de la tête LM, dans l'ordre des labels.
+    /// `[labels, hidden]` f32 rows of the LM head, in label order.
     rows: Tensor,
     labels: Vec<String>,
     escapes: Vec<String>,
@@ -144,12 +144,12 @@ pub struct LetterModel {
 }
 
 impl LetterModel {
-    /// Charge un dossier H2O-Lightning (`serve_config.json`,
-    /// `label_rows.lightning`, tokenizer et safetensors texte). Aucun code du
-    /// checkpoint n'est exécuté.
+    /// Loads an H2O-Lightning directory (`serve_config.json`,
+    /// `label_rows.lightning`, tokenizer and text safetensors). No checkpoint
+    /// code is executed.
     ///
     /// # Errors
-    /// Refuse toute variante de prompt, de tokenizer ou de lignes non vérifiée.
+    /// Rejects any prompt, tokenizer or row variant that is not verified.
     pub fn load(path: impl AsRef<Path>, metal: bool) -> Result<Self> {
         let path = path.as_ref();
         let serve = read_json(&path.join("serve_config.json"))?;
@@ -164,7 +164,7 @@ impl LetterModel {
             ));
         }
         let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let prefill = text(&prompt["prefill"]).ok_or_else(|| invalid("prefill absent"))?;
+        let prefill = text(&prompt["prefill"]).ok_or_else(|| invalid("prefill missing"))?;
         let default_instructions = text(&prompt["default_instructions"])
             .unwrap_or_else(|| "Answer the question below.".into());
         let max_options = serve["max_options"].as_u64().unwrap_or(u64::MAX);
@@ -175,7 +175,7 @@ impl LetterModel {
             .collect();
         let two_way = serve["two_way"]
             .as_object()
-            .ok_or_else(|| invalid("bloc two_way absent"))?;
+            .ok_or_else(|| invalid("two_way block missing"))?;
         let default_mode = AttentionMode::parse(
             Some(two_way.get("default").unwrap_or(&json!("bidirectional"))),
             AttentionMode::Bidirectional,
@@ -189,12 +189,14 @@ impl LetterModel {
             .get("label_rows")
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains(".."))
-            .ok_or_else(|| invalid("two_way.label_rows : nom de fichier du dossier requis"))?;
+            .ok_or_else(|| {
+                invalid("two_way.label_rows: file name inside the directory required")
+            })?;
         let (rows, ids) = label_rows(&path.join(rows_name), &labels)?;
         let tokenizer = h2o_tokenizer(path)?;
         for (label, &id) in labels.iter().zip(&ids) {
             if tokenizer.encode(&format!(" {label}"))? != [id] {
-                return Err(invalid(format!("label {label:?} : token {id} attendu")));
+                return Err(invalid(format!("label {label:?}: token {id} expected")));
             }
         }
         let escapes = special_tokens(path, &[])?;
@@ -234,18 +236,18 @@ impl LetterModel {
         neutralize(text, &self.escapes)
     }
 
-    /// Mode demandé par une requête (`attention_mode`), sinon celui du modèle.
+    /// Mode requested by a request (`attention_mode`), otherwise the model's.
     ///
     /// # Errors
-    /// Refuse un mode inconnu.
+    /// Rejects an unknown mode.
     pub fn mode(&self, request: &Value) -> Result<AttentionMode> {
         AttentionMode::parse(request.get("attention_mode"), self.default_mode)
     }
 
-    /// Une séquence par question, dans l'ordre JSON (`Contract.question_prompt`).
+    /// One sequence per question, in JSON order (`Contract.question_prompt`).
     ///
     /// # Errors
-    /// Refuse une requête hors contrat, une question invalide ou trop longue.
+    /// Rejects an out-of-contract request, an invalid question or one that is too long.
     pub fn encode(&self, request: &Value) -> Result<Vec<LetterRead>> {
         let (state, questions) = envelope(request)?;
         let limit = match self.mode(request)? {
@@ -281,7 +283,7 @@ impl LetterModel {
                     .collect();
                 if tokens.len() > limit {
                     return Err(invalid(format!(
-                        "{} tokens, maximum {limit} dans ce mode, sans troncature",
+                        "{} tokens, maximum {limit} in this mode, no truncation",
                         tokens.len()
                     )));
                 }
@@ -295,10 +297,10 @@ impl LetterModel {
             .collect()
     }
 
-    /// Hidden normés au dernier token de chaque séquence. En causal avec
-    /// `share_prefix`, le préfixe commun ([`Self::exact_prefix`]) est préfillé
-    /// une fois et chaque lecture prolonge une copie de son état (KV et
-    /// récurrence gated-delta) : mêmes bits qu'un prefill complet.
+    /// Hidden states normalized at the last token of each sequence. In causal mode with
+    /// `share_prefix`, the common prefix ([`Self::exact_prefix`]) is prefilled
+    /// once and each reading extends a copy of its state (KV and gated-delta
+    /// recurrence): same bits as a full prefill.
     fn last_hidden(
         &self,
         reads: &[&[usize]],
@@ -306,7 +308,7 @@ impl LetterModel {
         share_prefix: bool,
     ) -> Result<Vec<Vec<f32>>> {
         if reads.iter().any(|t| t.is_empty()) {
-            return Err(invalid("séquence vide"));
+            return Err(invalid("empty sequence"));
         }
         match mode {
             AttentionMode::Bidirectional => {
@@ -314,7 +316,7 @@ impl LetterModel {
                 let mut out = Vec::with_capacity(reads.len());
                 let mut start = 0;
                 while start < reads.len() {
-                    // Lectures empaquetées par prefills d'au plus `limit` tokens.
+                    // Readings packed into prefills of at most `limit` tokens.
                     let mut end = start + 1;
                     let mut total = reads[start].len();
                     while end < reads.len() && total + reads[end].len() <= limit {
@@ -368,16 +370,16 @@ impl LetterModel {
         }
     }
 
-    /// Préfixe partageable sans changer un bit : le prolongement résident
-    /// refait alors les calculs d'un prefill complet, quel que soit
-    /// l'alignement du préfixe ou le découpage en morceaux (mesuré sur H2O,
-    /// préfixes de 3879 à 7910 tokens). Deux conditions : le prolongement doit
-    /// passer par le prefill résident (sous `prefix_extend_resident_min_tokens`,
-    /// 32, il retombe sur l'extension en lignes, qui diffère), et
-    /// chaque passe (préfixe, suffixes) doit compter au moins
-    /// `DENSE_BF16_GEMM_MIN_BATCH` lignes, sous lesquelles les projections
-    /// passent du GEMM bf16 au qmv (63 lignes : écart 4,8e-3 sur le hidden).
-    /// 0 : pas de partage (CPU, prolongement non résident, suffixes courts).
+    /// Prefix shareable without changing a bit: the resident extension then
+    /// redoes the computations of a full prefill, whatever the prefix
+    /// alignment or chunking (measured on H2O, prefixes of 3879 to 7910
+    /// tokens). Two conditions: the extension must go through the resident
+    /// prefill (below `prefix_extend_resident_min_tokens`, 32, it falls back
+    /// to the row-wise extension, which differs), and
+    /// each pass (prefix, suffixes) must have at least
+    /// `DENSE_BF16_GEMM_MIN_BATCH` rows, below which the projections
+    /// switch from bf16 GEMM to qmv (63 rows: 4.8e-3 gap on the hidden state).
+    /// 0: no sharing (CPU, non-resident extension, short suffixes).
     fn exact_prefix(&self, reads: &[&[usize]]) -> usize {
         let longest = reads.iter().map(|t| t.len()).max().unwrap_or(0);
         if reads.len() < 2 || !self.decoder.prefix_extend_as_cheap_as_cold(longest) {
@@ -391,10 +393,10 @@ impl LetterModel {
         bounded_prefix(reads, rows)
     }
 
-    /// Probabilités étalonnées de chaque lecture (oracles et mesures).
+    /// Calibrated probabilities of each reading (oracles and measurements).
     ///
     /// # Errors
-    /// Propage les erreurs du prefill et du readout.
+    /// Propagates the errors of the prefill and of the readout.
     pub fn probabilities(
         &self,
         reads: &[LetterRead],
@@ -420,11 +422,11 @@ impl LetterModel {
             .collect()
     }
 
-    /// Réponses au format du shim H2O (`format_answer`), avec le mode lu.
-    /// En causal, les questions partagent le cache du préfixe commun.
+    /// Answers in the H2O shim format (`format_answer`), with the mode read.
+    /// In causal mode, the questions share the common prefix cache.
     ///
     /// # Errors
-    /// Refuse la requête entière si une question est invalide (422 du shim).
+    /// Rejects the whole request if a question is invalid (422 in the shim).
     pub fn decide(&self, request: &Value) -> Result<Value> {
         let mode = self.mode(request)?;
         let reads = self.encode(request)?;
@@ -466,26 +468,28 @@ impl LetterModel {
 fn envelope(request: &Value) -> Result<(&Value, &Map<String, Value>)> {
     let object = request
         .as_object()
-        .ok_or_else(|| invalid("requête objet requise"))?;
+        .ok_or_else(|| invalid("request object required"))?;
     if object
         .keys()
         .any(|k| !["state", "questions", "attention_mode"].contains(&k.as_str()))
     {
         return Err(invalid(
-            "seuls state, questions et attention_mode sont supportés (texte, sans images ni box)",
+            "only state, questions and attention_mode are supported (text only, no images or box)",
         ));
     }
-    let state = object.get("state").ok_or_else(|| invalid("state requis"))?;
+    let state = object
+        .get("state")
+        .ok_or_else(|| invalid("state required"))?;
     let questions = object
         .get("questions")
         .and_then(Value::as_object)
         .filter(|q| !q.is_empty())
-        .ok_or_else(|| invalid("questions doit être un objet non vide"))?;
+        .ok_or_else(|| invalid("questions must be a non-empty object"))?;
     Ok((state, questions))
 }
 
-/// Lignes `W` f32 et `token_ids` d'un fichier `lightning-label-rows-1`
-/// (safetensors renommé), restreintes aux labels du contrat.
+/// `W` f32 rows and `token_ids` of a `lightning-label-rows-1` file
+/// (renamed safetensors), restricted to the contract labels.
 fn label_rows(path: &Path, labels: &[String]) -> Result<(Tensor, Vec<u32>)> {
     let bytes = std::fs::read(path).map_err(|source| InferError::Io {
         path: path.into(),
@@ -499,12 +503,12 @@ fn label_rows(path: &Path, labels: &[String]) -> Result<(Tensor, Vec<u32>)> {
     let meta = metadata
         .metadata()
         .as_ref()
-        .ok_or_else(|| invalid("lignes de labels sans métadonnées"))?;
+        .ok_or_else(|| invalid("label rows without metadata"))?;
     if meta.get("format").map(String::as_str) != Some(LABEL_ROWS_FORMAT)
         || meta.get("softcap").map(String::as_str) != Some("none")
     {
         return Err(invalid(
-            "lignes de labels : format lightning-label-rows-1 sans softcap requis",
+            "label rows: lightning-label-rows-1 format without softcap required",
         ));
     }
     let groups: Vec<(String, Vec<i64>)> = meta
@@ -524,9 +528,9 @@ fn label_rows(path: &Path, labels: &[String]) -> Result<(Tensor, Vec<u32>)> {
         .map(|b| i64::from_le_bytes(b.try_into().unwrap_or_default()))
         .collect();
     let [rows, hidden] = weight.shape() else {
-        return Err(invalid("W : matrice attendue"));
+        return Err(invalid("W: matrix expected"));
     };
-    // Un token par label, dans l'ordre des labels du contrat.
+    // One token per label, in the order of the contract labels.
     if weight.dtype() != safetensors::Dtype::F32
         || *rows != ids.len()
         || groups.len() != ids.len()
@@ -540,9 +544,7 @@ fn label_rows(path: &Path, labels: &[String]) -> Result<(Tensor, Vec<u32>)> {
             .zip(labels)
             .any(|((label, _), want)| label != want)
     {
-        return Err(invalid(
-            "lignes de labels incompatibles avec les labels du contrat",
-        ));
+        return Err(invalid("label rows incompatible with the contract labels"));
     }
     let data: Vec<f32> = weight
         .data()
@@ -555,72 +557,71 @@ fn label_rows(path: &Path, labels: &[String]) -> Result<(Tensor, Vec<u32>)> {
     }
     let ids = ids[..labels.len()]
         .iter()
-        .map(|&id| u32::try_from(id).map_err(|_| invalid("token de label invalide")))
+        .map(|&id| u32::try_from(id).map_err(|_| invalid("invalid label token")))
         .collect::<Result<_>>()?;
     Ok((Tensor::from_vec(vec![labels.len(), *hidden], data)?, ids))
 }
 
-/// Tokenizer d'entraînement : `Qwen2Tokenizer` découpe avec la regex Qwen2,
-/// pas avec celle de `tokenizer.json`. Les sondes de `tokenizer_contract.json`
-/// doivent toutes passer.
+/// Training tokenizer: `Qwen2Tokenizer` splits with the Qwen2 regex,
+/// not with the one in `tokenizer.json`. The probes of `tokenizer_contract.json`
+/// must all pass.
 fn h2o_tokenizer(path: &Path) -> Result<RustTokenizer> {
     let contract_path = path.join("tokenizer_contract.json");
     let raw = std::fs::read(&contract_path).map_err(|source| InferError::Io {
         path: contract_path.clone(),
         source,
     })?;
-    // Contrat publié avec H2O-Lightning (`TOKENIZER_CONTRACT_SHA256` du shim).
+    // Contract published with H2O-Lightning (`TOKENIZER_CONTRACT_SHA256` of the shim).
     let digest: String = <sha2::Sha256 as sha2::Digest>::digest(&raw)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     if digest != TOKENIZER_CONTRACT_SHA256 {
-        return Err(invalid("tokenizer_contract.json différent de celui publié"));
+        return Err(invalid(
+            "tokenizer_contract.json differs from the published one",
+        ));
     }
     let contract: Value = serde_json::from_slice(&raw).map_err(|source| InferError::Json {
         path: contract_path,
         source,
     })?;
     if contract["actual_served_tokenizer_class"] != "Qwen2Tokenizer" {
-        return Err(invalid("tokenizer servi Qwen2Tokenizer requis"));
+        return Err(invalid("served Qwen2Tokenizer tokenizer required"));
     }
     let tokenizer = qwen2_tokenizer(path)?;
     let probes = contract["probes"]
         .as_array()
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| invalid("sondes du tokenizer absentes"))?;
+        .ok_or_else(|| invalid("tokenizer probes missing"))?;
     for probe in probes {
         let expected: Vec<u32> = serde_json::from_value(probe["token_ids"].clone())
             .map_err(|e| invalid(e.to_string()))?;
         let text = probe["text"]
             .as_str()
-            .ok_or_else(|| invalid("sonde sans texte"))?;
+            .ok_or_else(|| invalid("probe without text"))?;
         if tokenizer.encode(text)? != expected {
-            return Err(invalid(format!(
-                "sonde {} du tokenizer différente",
-                probe["id"]
-            )));
+            return Err(invalid(format!("tokenizer probe {} differs", probe["id"])));
         }
     }
     Ok(tokenizer)
 }
 
-/// `tokenizer.json` d'un dossier Qwen3.5 relu avec la regex de
-/// `Qwen2Tokenizer`, que transformers 5.x (avant 5.18) impose à la place de
-/// celle du fichier ; les modèles entraînés sous cette classe en dépendent.
+/// `tokenizer.json` of a Qwen3.5 directory re-read with the regex of
+/// `Qwen2Tokenizer`, which transformers 5.x (before 5.18) imposes in place of
+/// the file's own; models trained under this class depend on it.
 pub(super) fn qwen2_tokenizer(path: &Path) -> Result<RustTokenizer> {
     let file = path.join("tokenizer.json");
     let mut spec = read_json(&file)?;
     let regex = spec
         .pointer_mut("/pre_tokenizer/pretokenizers/0/pattern/Regex")
         .filter(|regex| *regex == QWEN35_REGEX)
-        .ok_or_else(|| invalid("pré-tokenizer Qwen3.5 attendu dans tokenizer.json"))?;
+        .ok_or_else(|| invalid("Qwen3.5 pre-tokenizer expected in tokenizer.json"))?;
     *regex = json!(QWEN2_REGEX);
     RustTokenizer::from_json(&file, &spec.to_string())
 }
 
-/// Préfixe commun laissant au moins `rows` tokens à chaque lecture et en
-/// comptant lui-même au moins `rows`, sinon 0.
+/// Common prefix leaving at least `rows` tokens to each reading and itself
+/// having at least `rows`, otherwise 0.
 fn bounded_prefix(reads: &[&[usize]], rows: usize) -> usize {
     let shortest = reads.iter().map(|t| t.len()).min().unwrap_or(0);
     let shared = common_prefix(reads).min(shortest.saturating_sub(rows));
@@ -631,7 +632,7 @@ fn bounded_prefix(reads: &[&[usize]], rows: usize) -> usize {
     }
 }
 
-/// Préfixe de tokens commun, en laissant au moins un token à chaque lecture.
+/// Common token prefix, leaving at least one token to each reading.
 fn common_prefix(reads: &[&[usize]]) -> usize {
     let Some(first) = reads.first() else {
         return 0;
@@ -646,7 +647,7 @@ fn common_prefix(reads: &[&[usize]]) -> usize {
         .unwrap_or(limit)
 }
 
-/// `json.dumps(value, indent=1)` de Python : ASCII échappé en `\uXXXX`.
+/// Python's `json.dumps(value, indent=1)`: ASCII escaped as `\uXXXX`.
 fn python_indent1(value: &Value) -> Result<String> {
     let mut out = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
@@ -666,7 +667,7 @@ fn python_indent1(value: &Value) -> Result<String> {
     Ok(ascii)
 }
 
-/// `options_of` du shim.
+/// `options_of` of the shim.
 fn options(question: &Value, max: usize) -> Result<Options> {
     let criteria = question.get("criteria");
     let kind = match question.get("type").map(Value::as_str) {
@@ -675,10 +676,10 @@ fn options(question: &Value, max: usize) -> Result<Options> {
         Some(Some("score")) => Kind::Score,
         Some(Some("box")) => {
             return Err(invalid(
-                "box : génération guidée, hors périmètre de la lecture de lettres",
+                "box: guided generation, outside the scope of letters reading",
             ))
         }
-        _ => return Err(invalid("type attendu : choice, noul ou score")),
+        _ => return Err(invalid("type expected: choice, noul or score")),
     };
     let (names, descriptions): (Vec<String>, Vec<String>) = match kind {
         Kind::Noul => {
@@ -686,7 +687,7 @@ fn options(question: &Value, max: usize) -> Result<Options> {
             let criteria = match criteria.filter(|v| truthy(v)) {
                 None => &empty,
                 Some(Value::Object(c)) => c,
-                Some(_) => return Err(invalid("noul : critères objet true/false requis")),
+                Some(_) => return Err(invalid("noul: true/false criteria object required")),
             };
             let side = |key: &str, alias: &str, default: &str| match criteria
                 .get(key)
@@ -708,7 +709,7 @@ fn options(question: &Value, max: usize) -> Result<Options> {
             let levels = criteria
                 .and_then(Value::as_array)
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| invalid("score : liste ordonnée de niveaux requise"))?;
+                .ok_or_else(|| invalid("score: ordered list of levels required"))?;
             (
                 (0..levels.len()).map(|i| i.to_string()).collect(),
                 levels.iter().map(describe).collect(),
@@ -718,7 +719,7 @@ fn options(question: &Value, max: usize) -> Result<Options> {
             let criteria = criteria
                 .and_then(Value::as_object)
                 .filter(|c| !c.is_empty())
-                .ok_or_else(|| invalid("choice : critères objet option -> description requis"))?;
+                .ok_or_else(|| invalid("choice: criteria object option -> description required"))?;
             (
                 criteria.keys().cloned().collect(),
                 criteria
@@ -730,7 +731,7 @@ fn options(question: &Value, max: usize) -> Result<Options> {
     };
     if names.len() > max {
         return Err(invalid(format!(
-            "{} options, {max} labels au plus",
+            "{} options, at most {max} labels",
             names.len()
         )));
     }
@@ -741,7 +742,7 @@ fn options(question: &Value, max: usize) -> Result<Options> {
     })
 }
 
-/// Message utilisateur du layout `plain` pour un état déjà rendu.
+/// User message of the `plain` layout for an already rendered state.
 fn user_turn(
     state: &str,
     question: &Value,
@@ -772,7 +773,7 @@ fn user_turn(
     ))
 }
 
-/// Seuil oui/non optionnel (`threshold`, sinon `noul_threshold`) dans [0, 1].
+/// Optional yes/no threshold (`threshold`, otherwise `noul_threshold`) in [0, 1].
 fn threshold(question: &Value) -> Option<f64> {
     if question.get("type").and_then(Value::as_str) != Some("noul") {
         return None;
@@ -784,7 +785,7 @@ fn threshold(question: &Value) -> Option<f64> {
         .filter(|t| (0.0..=1.0).contains(t))
 }
 
-/// `format_answer` du shim sur une distribution déjà étalonnée.
+/// `format_answer` of the shim on an already calibrated distribution.
 fn answer(options: &Options, p: &[f32], floor: f64, threshold: Option<f64>) -> Value {
     let p: Vec<f64> = p.iter().map(|&x| f64::from(x)).collect();
     let probabilities = |names: &[String]| -> Map<String, Value> {
@@ -798,7 +799,7 @@ fn answer(options: &Options, p: &[f32], floor: f64, threshold: Option<f64>) -> V
     match options.kind {
         Kind::Noul => {
             let yes = p.first().copied().unwrap_or(0.0);
-            // `commit_noul` : sous le plancher, la probabilité y est ramenée.
+            // `commit_noul`: below the floor, the probability is brought back to it.
             let yes = if floor == 0.0 || yes.max(1.0 - yes) >= floor {
                 yes
             } else if yes >= 0.5 {

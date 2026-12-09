@@ -1,9 +1,9 @@
-//! Clef / Clef-Flash (Cloudflare, Apache-2.0) : backbone Qwen3.5 causal et
-//! `JointSchemaHead`, réponses au format SystemOne (`/v1/systemone`).
+//! Clef / Clef-Flash (Cloudflare, Apache-2.0): causal Qwen3.5 backbone and
+//! `JointSchemaHead`, answers in the SystemOne format (`/v1/systemone`).
 //!
-//! Port de `joint_schema_model.py` (texte seul) : prompt `STATE:` /
-//! `SCHEMA FIELDS:` tokenisé morceau par morceau comme `encode_record`, hidden
-//! normalisés de toutes les positions, puis tête jointe f32 sur CPU.
+//! Port of `joint_schema_model.py` (text only): `STATE:` /
+//! `SCHEMA FIELDS:` prompt tokenized piece by piece like `encode_record`, hidden
+//! states normalized at all positions, then the joint head in f32 on the CPU.
 
 use super::{canonical, invalid, load_headless, neutralize, read_json, special_tokens};
 use crate::qwen_loader::{read_shard_header, ShardTensorEntry};
@@ -13,11 +13,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const SYSTEM: &str = "Read the complete state and schema. Decide every field jointly. Each answer must be exactly one of that field's allowed options.";
-/// `encode_record(max_length=16384)` : l'état est tronqué pour tenir.
+/// `encode_record(max_length=16384)`: the state is truncated to fit.
 const MAX_LENGTH: usize = 16_384;
 const LN_EPS: f32 = 1e-5;
 
-/// Champ encodé : positions de l'instruction et de chaque option.
+/// Encoded field: positions of the instruction and of each option.
 #[derive(Debug, Clone)]
 pub struct ClefQuestion {
     pub id: String,
@@ -59,7 +59,7 @@ impl Norm {
     }
 }
 
-/// `torch.nn.MultiheadAttention` (batch_first, sans masque).
+/// `torch.nn.MultiheadAttention` (batch_first, no mask).
 struct Attention {
     q: Linear,
     k: Linear,
@@ -150,7 +150,7 @@ struct JointHead {
     gate: f32,
 }
 
-/// Lignes de la tête de sortie (`get_output_embeddings`), lues à la demande.
+/// Rows of the output head (`get_output_embeddings`), read on demand.
 struct Lexicon {
     file: std::fs::File,
     start: u64,
@@ -163,7 +163,7 @@ impl Lexicon {
         let bytes = self.entry.dtype.bitsize() / 8;
         let len = self.width * bytes;
         if id >= self.entry.shape[0] {
-            return Err(invalid("token hors de la tête de sortie"));
+            return Err(invalid("token outside the output head"));
         }
         let offset = self.start + (self.entry.data_offsets[0] + id * len) as u64;
         crate::safetensor::read_dense_f32_at(&self.file, offset, len, self.entry.dtype, "lm_head")
@@ -222,7 +222,7 @@ impl JointHead {
             return Err(invalid("joint_head_config incomplet"));
         };
         if get("hidden_size") != Some(hidden) || heads == 0 || width % heads != 0 {
-            return Err(invalid("joint_head_config incompatible avec le backbone"));
+            return Err(invalid("joint_head_config incompatible with the backbone"));
         }
         let mut t = crate::safetensor::load_float_tensors(path.join("joint_head.safetensors"))?;
         Self::build(&mut t, width, heads, get("routing_layers"), get("layers"))
@@ -238,11 +238,11 @@ impl JointHead {
         let linear = |t: &mut HashMap<String, Tensor>, k: &str, bias: bool| -> Result<Linear> {
             let weight = t
                 .remove(&format!("{k}.weight"))
-                .ok_or_else(|| invalid(format!("{k}.weight absent")))?;
+                .ok_or_else(|| invalid(format!("{k}.weight missing")))?;
             let bias = if bias {
                 Some(
                     t.remove(&format!("{k}.bias"))
-                        .ok_or_else(|| invalid(format!("{k}.bias absent")))?,
+                        .ok_or_else(|| invalid(format!("{k}.bias missing")))?,
                 )
             } else {
                 None
@@ -253,18 +253,18 @@ impl JointHead {
             let l = linear(t, k, true)?;
             Ok(Norm {
                 weight: l.weight,
-                bias: l.bias.ok_or_else(|| invalid("biais de norme absent"))?,
+                bias: l.bias.ok_or_else(|| invalid("norm bias missing"))?,
             })
         };
         let attention = |t: &mut HashMap<String, Tensor>, k: &str| -> Result<Attention> {
             let w = t
                 .remove(&format!("{k}.in_proj_weight"))
-                .ok_or_else(|| invalid(format!("{k}.in_proj_weight absent")))?;
+                .ok_or_else(|| invalid(format!("{k}.in_proj_weight missing")))?;
             let b = t
                 .remove(&format!("{k}.in_proj_bias"))
-                .ok_or_else(|| invalid(format!("{k}.in_proj_bias absent")))?;
+                .ok_or_else(|| invalid(format!("{k}.in_proj_bias missing")))?;
             if w.shape() != [3 * width, width] || b.shape() != [3 * width] {
-                return Err(invalid(format!("{k} : projection d'entrée inattendue")));
+                return Err(invalid(format!("{k}: unexpected input projection")));
             }
             let part = |i: usize| -> Result<Linear> {
                 Ok(Linear {
@@ -289,7 +289,7 @@ impl JointHead {
         let scalar = |t: &mut HashMap<String, Tensor>, k: &str| -> Result<f32> {
             t.remove(k)
                 .and_then(|v| v.data().first().copied())
-                .ok_or_else(|| invalid(format!("{k} absent")))
+                .ok_or_else(|| invalid(format!("{k} missing")))
         };
         let (Some(routing), Some(layers)) = (routing, layers) else {
             return Err(invalid("joint_head_config incomplet"));
@@ -336,7 +336,7 @@ impl JointHead {
             option_lexical: linear(t, "option_lexical_projection", false)?,
             type_embedding: t
                 .remove("type_embedding.weight")
-                .ok_or_else(|| invalid("type_embedding absent"))?,
+                .ok_or_else(|| invalid("type_embedding missing"))?,
             evidence,
             summary_norm: norm(t, "option_summary_norm")?,
             layers: decoder_layers,
@@ -349,12 +349,12 @@ impl JointHead {
             gate: 1.0 / (1.0 + (-scalar(t, "residual_gate")?).exp()),
         };
         if !t.is_empty() || head.type_embedding.shape() != [3, width] {
-            return Err(invalid("tête jointe : tenseurs inattendus"));
+            return Err(invalid("joint head: unexpected tensors"));
         }
         Ok(head)
     }
 
-    /// `JointSchemaHead.forward` pour un enregistrement.
+    /// `JointSchemaHead.forward` for one record.
     fn forward(
         &self,
         hidden: &Tensor,
@@ -499,12 +499,12 @@ impl JointHead {
 }
 
 impl ClefModel {
-    /// Charge un dossier Clef local (`joint_head.safetensors` présent).
-    /// Aucun code du checkpoint n'est exécuté.
+    /// Loads a local Clef directory (`joint_head.safetensors` present).
+    /// No checkpoint code is executed.
     pub fn load(path: impl AsRef<Path>, metal: bool) -> Result<Self> {
         let path = path.as_ref();
         if read_json(&path.join("tokenizer_config.json"))?["tokenizer_class"] != "Qwen2Tokenizer" {
-            return Err(invalid("tokenizer Clef Qwen2Tokenizer requis"));
+            return Err(invalid("Clef Qwen2Tokenizer tokenizer required"));
         }
         let tokenizer = super::runtime_tokenizer(path)?;
         let escapes = special_tokens(path, &[])?;
@@ -526,18 +526,18 @@ impl ClefModel {
         let (name, shard) = ["lm_head.weight", "model.language_model.embed_tokens.weight"]
             .into_iter()
             .find_map(|k| map[k].as_str().map(|s| (k, s)))
-            .ok_or_else(|| invalid("tête de sortie absente de l'index"))?;
+            .ok_or_else(|| invalid("output head missing from the index"))?;
         if shard.contains('/') || shard.contains("..") {
-            return Err(invalid("nom de shard invalide"));
+            return Err(invalid("invalid shard name"));
         }
         let header = read_shard_header(&path.join(shard))?;
         let entry = header
             .tensors
             .get(name)
             .cloned()
-            .ok_or_else(|| invalid("tête de sortie absente du shard"))?;
+            .ok_or_else(|| invalid("output head missing from the shard"))?;
         if entry.shape.len() != 2 || entry.shape[1] != width {
-            return Err(invalid("tête de sortie de forme inattendue"));
+            return Err(invalid("output head has an unexpected shape"));
         }
         entry.payload_len(name)?;
         let file = std::fs::File::open(&header.path).map_err(|source| crate::InferError::Io {
@@ -561,12 +561,12 @@ impl ClefModel {
             .collect())
     }
 
-    /// `render` puis neutralisation des tokens spéciaux du contenu.
+    /// `render`, then neutralization of the special tokens in the content.
     fn render(&self, value: &Value) -> Result<Vec<usize>> {
         self.tokens(&neutralize(&canonical(value), &self.escapes))
     }
 
-    /// `encode_record` (texte seul, `max_length` 16 384, état tronqué).
+    /// `encode_record` (text only, `max_length` 16 384, truncated state).
     pub fn encode(&self, request: &Value) -> Result<ClefEncoded> {
         let questions = validate(request)?;
         let mut schema = self.tokens("\n\nSCHEMA FIELDS:\n")?;
@@ -624,7 +624,7 @@ impl ClefModel {
         let fixed = prefix.len() + schema.len() + suffix.len();
         if fixed > MAX_LENGTH {
             return Err(invalid(format!(
-                "le schéma demande {fixed} tokens avant l'état, maximum {MAX_LENGTH}"
+                "the schema needs {fixed} tokens before the state, maximum {MAX_LENGTH}"
             )));
         }
         state.truncate(MAX_LENGTH - fixed);
@@ -642,19 +642,19 @@ impl ClefModel {
         })
     }
 
-    /// Logits de la tête jointe pour une requête encodée.
+    /// Logits of the joint head for an encoded request.
     pub fn logits(&self, encoded: &ClefEncoded) -> Result<Vec<Vec<f32>>> {
         let hidden = self.decoder.decision_hidden_causal(&encoded.tokens)?;
-        // ponytail: tête jointe f32 sur CPU (~1,3 s à 300 tokens, 4 threads) ;
-        // projections sur GPU si la latence compte.
+        // ponytail: joint head in f32 on the CPU (~1.3 s at 300 tokens, 4 threads);
+        // projections on the GPU if latency matters.
         self.head.forward(&hidden, encoded, &self.lexicon)
     }
 
-    /// `systemone` : corps de requête `/v1/systemone` → corps de réponse.
+    /// `systemone`: `/v1/systemone` request body -> response body.
     pub fn systemone(&self, request: &Value) -> Result<Value> {
         let model = request["model"]
             .as_str()
-            .ok_or_else(|| invalid("model et state requis"))?;
+            .ok_or_else(|| invalid("model and state required"))?;
         let encoded = self.encode(request)?;
         let logits = self.logits(&encoded)?;
         let mut answers = Map::new();
@@ -673,37 +673,39 @@ impl ClefModel {
     }
 }
 
-/// Validations de `systemone` (le type JSON des critères en plus).
+/// Validations of `systemone` (plus the JSON type of the criteria).
 fn validate(request: &Value) -> Result<&Map<String, Value>> {
     if request.get("state").is_none() {
-        return Err(invalid("model et state requis"));
+        return Err(invalid("model and state required"));
     }
     for key in ["images", "videos", "media_kwargs"] {
         if request.get(key).is_some() {
             return Err(invalid(
-                "Clef : texte seul, images et vidéos non prises en charge",
+                "Clef: text only, images and videos are not supported",
             ));
         }
     }
     let questions = request["questions"]
         .as_object()
         .filter(|q| !q.is_empty())
-        .ok_or_else(|| invalid("au moins une question requise"))?;
+        .ok_or_else(|| invalid("at least one question required"))?;
     for (id, question) in questions {
         let kind = question["type"].as_str().unwrap_or_default();
         if !["noul", "choice", "score"].contains(&kind) {
-            return Err(invalid(format!("{id}: type noul, choice ou score requis")));
+            return Err(invalid(format!(
+                "{id}: type noul, choice or score required"
+            )));
         }
         if kind != "noul" && !super::truthy(&question["criteria"]) {
-            return Err(invalid(format!("{id}: criteria ne doit pas être vide")));
+            return Err(invalid(format!("{id}: criteria must not be empty")));
         }
         options(question)?;
     }
     Ok(questions)
 }
 
-/// `question_options` : `noul` vrai puis faux, `choice` trié par clé,
-/// `score` indexé depuis 0.
+/// `question_options`: `noul` true then false, `choice` sorted by key,
+/// `score` indexed from 0.
 fn options(question: &Value) -> Result<Vec<(String, Value)>> {
     match question["type"].as_str() {
         Some("noul") => {
@@ -720,7 +722,7 @@ fn options(question: &Value) -> Result<Vec<(String, Value)>> {
                 Value::Null => {}
                 Value::Object(o) => c.extend(o.clone()),
                 v if !super::truthy(v) => {}
-                _ => return Err(invalid("noul : criteria objet attendu")),
+                _ => return Err(invalid("noul: criteria object expected")),
             }
             Ok(["true", "false"]
                 .into_iter()
@@ -730,7 +732,7 @@ fn options(question: &Value) -> Result<Vec<(String, Value)>> {
         Some("choice") => {
             let mut o: Vec<(String, Value)> = question["criteria"]
                 .as_object()
-                .ok_or_else(|| invalid("choice : criteria objet attendu"))?
+                .ok_or_else(|| invalid("choice: criteria object expected"))?
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -739,7 +741,7 @@ fn options(question: &Value) -> Result<Vec<(String, Value)>> {
         }
         _ => Ok(question["criteria"]
             .as_array()
-            .ok_or_else(|| invalid("score : criteria liste attendue"))?
+            .ok_or_else(|| invalid("score: criteria list expected"))?
             .iter()
             .enumerate()
             .map(|(i, v)| (i.to_string(), v.clone()))
@@ -747,7 +749,7 @@ fn options(question: &Value) -> Result<Vec<(String, Value)>> {
     }
 }
 
-/// `round(x, 4)` de Python : arrondi décimal exact.
+/// Python's `round(x, 4)`: exact decimal rounding.
 fn round4(x: f64) -> Value {
     format!("{x:.4}")
         .parse::<f64>()
@@ -759,14 +761,14 @@ fn answer(question: &Value, p: &HashMap<&str, f64>) -> Result<Value> {
     let get = |k: &str| {
         p.get(k)
             .copied()
-            .ok_or_else(|| invalid("probabilité d'option absente"))
+            .ok_or_else(|| invalid("option probability missing"))
     };
     match question["type"].as_str() {
         Some("noul") => Ok(json!({"type":"noul","noul":round4(get("true")?)})),
         Some("choice") => {
             let keys: Vec<&String> = question["criteria"]
                 .as_object()
-                .ok_or_else(|| invalid("choice sans critères"))?
+                .ok_or_else(|| invalid("choice without criteria"))?
                 .keys()
                 .collect();
             let mut best = keys[0];
@@ -787,7 +789,7 @@ fn answer(question: &Value, p: &HashMap<&str, f64>) -> Result<Value> {
         _ => {
             let levels = question["criteria"]
                 .as_array()
-                .ok_or_else(|| invalid("score sans critères"))?;
+                .ok_or_else(|| invalid("score without criteria"))?;
             let mut score = 0.0;
             let mut top = f64::NEG_INFINITY;
             let mut legend = Map::new();
