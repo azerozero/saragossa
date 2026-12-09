@@ -1,38 +1,38 @@
-//! Décodage horodaté Whisper : règles de timestamps et segments `verbose_json`.
+//! Timestamped Whisper decoding: timestamp rules and `verbose_json` segments.
 //!
-//! Les règles reprennent `ApplyTimestampRules` de l'implémentation OpenAI :
-//! un timestamp ouvre le texte (au plus 1 s), les timestamps vont par paires
-//! croissantes, et la masse des timestamps l'emporte sur le meilleur token texte.
-//! Les tokens spéciaux entre EOT et `<|0.00|>` restent supprimés.
+//! The rules follow `ApplyTimestampRules` from the OpenAI implementation:
+//! a timestamp opens the text (at most 1 s), timestamps come in increasing
+//! pairs, and the timestamp mass wins over the best text token.
+//! Special tokens between EOT and `<|0.00|>` stay suppressed.
 
 use serde::Serialize;
 
-/// Tokens `<|t.tt|>` par seconde (pas de 20 ms) ; diviser évite `120 × 0,02 ≠ 2,4`.
+/// `<|t.tt|>` tokens per second (20 ms step); dividing avoids `120 × 0.02 ≠ 2.4`.
 const TIMESTAMPS_PER_SECOND: f32 = 50.0;
-/// Premier timestamp autorisé au plus à 1 s (`max_initial_timestamp`).
+/// The first timestamp is allowed at 1 s at most (`max_initial_timestamp`).
 const MAX_INITIAL_TIMESTAMP_INDEX: u32 = 50;
 
-/// Segment horodaté au format `verbose_json` d'OpenAI.
+/// Timestamped segment in OpenAI `verbose_json` format.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WhisperSegment {
     pub id: usize,
-    /// Début de la fenêtre de 30 s, en trames mel de 10 ms.
+    /// Start of the 30 s window, in 10 ms mel frames.
     pub seek: usize,
     pub start: f32,
     pub end: f32,
     pub text: String,
     pub tokens: Vec<u32>,
     pub temperature: f32,
-    /// Moyenne des logprobs de la fenêtre, EOT compris, comme OpenAI.
+    /// Mean logprob of the window, EOT included, as in OpenAI.
     pub avg_logprob: f32,
-    /// Octets UTF-8 du texte de la fenêtre sur sa taille zlib : une valeur
-    /// haute signale une boucle de répétition.
+    /// UTF-8 bytes of the window text over its zlib size: a high value
+    /// signals a repetition loop.
     pub compression_ratio: f32,
-    /// Probabilité de `<|nospeech|>` après `<|startoftranscript|>`.
+    /// Probability of `<|nospeech|>` after `<|startoftranscript|>`.
     pub no_speech_prob: f32,
 }
 
-/// Transcription horodatée complète.
+/// Complete timestamped transcription.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WhisperTranscript {
     pub text: String,
@@ -41,18 +41,18 @@ pub struct WhisperTranscript {
     pub segments: Vec<WhisperSegment>,
 }
 
-/// Comment `TimestampRules` pilote le décodage d'une fenêtre.
+/// How `TimestampRules` drives the decoding of a window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RulesMode {
-    /// Contraintes de timestamps OpenAI (`verbose_json`).
+    /// OpenAI timestamp constraints (`verbose_json`).
     Timestamps,
-    /// Lit seulement les logits du SOT ; le décodage reste l'argmax résident.
+    /// Reads only the SOT logits; decoding stays the resident argmax.
     Probe,
-    /// Argmax sur les logits complets, sans règle, avec cumul des logprobs.
+    /// Argmax over the full logits, without rules, accumulating logprobs.
     Plain,
 }
 
-/// Contraintes de timestamps et accumulateurs d'une fenêtre.
+/// Timestamp constraints and accumulators for one window.
 pub(super) struct TimestampRules {
     pub(super) mode: RulesMode,
     eot: u32,
@@ -83,7 +83,7 @@ impl TimestampRules {
         }
     }
 
-    /// Règles sans timestamps : seuls `no_speech_prob` et `sum_logprob` servent.
+    /// Rules without timestamps: only `no_speech_prob` and `sum_logprob` are used.
     pub(super) fn scoring(eot: u32, nospeech: Option<u32>, mode: RulesMode) -> Self {
         Self {
             mode,
@@ -91,7 +91,7 @@ impl TimestampRules {
         }
     }
 
-    /// Lit les logits après `<|startoftranscript|>` : langue et absence de parole.
+    /// Reads the logits after `<|startoftranscript|>`: language and absence of speech.
     pub(super) fn observe_sot(&mut self, logits: &[f32]) {
         let probs = log_softmax(logits);
         if let Some(prob) = self.nospeech.and_then(|id| probs.get(id as usize)) {
@@ -104,12 +104,12 @@ impl TimestampRules {
             .max_by(|&a, &b| probs[a as usize].total_cmp(&probs[b as usize]));
     }
 
-    /// Applique les règles, choisit le token greedy et cumule son logprob.
+    /// Applies the rules, picks the greedy token and accumulates its logprob.
     pub(super) fn select(&mut self, mut logits: Vec<f32>, generated: &[u32]) -> u32 {
         if self.mode == RulesMode::Plain {
             let next = argmax_index(&logits);
             self.sum_logprob += f64::from(log_softmax(&logits)[next]);
-            // invariant: `next < vocab` et le vocab Whisper tient en u32.
+            // invariant: `next < vocab` and the Whisper vocab fits in u32.
             return next as u32;
         }
         let vocab = logits.len();
@@ -127,7 +127,7 @@ impl TimestampRules {
             }
         }
         if let Some(&previous) = generated.iter().rev().find(|token| is_ts(token)) {
-            // Un timestamp fermant peut se répéter pour ouvrir le segment suivant.
+            // A closing timestamp may repeat to open the next segment.
             let floor = if last && !penultimate {
                 previous
             } else {
@@ -151,16 +151,16 @@ impl TimestampRules {
         }
         let next = argmax_index(&logits);
         self.sum_logprob += f64::from(logprobs[next]);
-        // invariant: `next < vocab` et le vocab Whisper tient en u32.
+        // invariant: `next < vocab` and the Whisper vocab fits in u32.
         next as u32
     }
 }
 
-/// Découpe les tokens d'une fenêtre en `(début, fin, tokens texte)`.
+/// Splits the tokens of a window into `(start, end, text tokens)`.
 ///
-/// Un texte sans timestamp ouvrant démarre à la dernière fin connue ; un texte
-/// non fermé se termine à la fin de la fenêtre. Les temps sont bornés à la
-/// durée réelle, Whisper voyant un audio complété à 30 s.
+/// Text with no opening timestamp starts at the last known end; unclosed text
+/// ends at the end of the window. Times are clamped to the real duration,
+/// since Whisper sees audio padded to 30 s.
 pub(super) fn parse_segments(
     tokens: &[u32],
     eot: u32,
@@ -196,7 +196,7 @@ pub(super) fn parse_segments(
     segments
 }
 
-/// Ratio de compression zlib d'OpenAI : `len(texte) / len(zlib(texte))`.
+/// OpenAI zlib compression ratio: `len(text) / len(zlib(text))`.
 pub(super) fn compression_ratio(text: &str) -> f32 {
     use std::io::Write;
     let bytes = text.as_bytes();
@@ -204,7 +204,7 @@ pub(super) fn compression_ratio(text: &str) -> f32 {
         return 0.0;
     }
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    // Écrire dans un `Vec` n'échoue pas ; sinon le ratio neutre vaut 1.
+    // Writing to a `Vec` cannot fail; otherwise the neutral ratio is 1.
     let compressed = encoder
         .write_all(bytes)
         .and_then(|()| encoder.finish())
@@ -286,12 +286,12 @@ mod tests {
                 (1.8, 4.0, vec![3])
             ]
         );
-        // Sans timestamp, tout le texte couvre la fenêtre ; les spéciaux sont omis.
+        // Without timestamps, all the text covers the window; special tokens are omitted.
         assert_eq!(
             parse_segments(&[1, EOT + 1, 2], EOT, TS, 3.0),
             vec![(0.0, 3.0, vec![1, 2])]
         );
-        // Un timestamp au-delà de l'audio réel est borné.
+        // A timestamp beyond the real audio is clamped.
         assert_eq!(
             parse_segments(&[TS, 1, TS + 1000], EOT, TS, 3.0),
             vec![(0.0, 3.0, vec![1])]
@@ -306,24 +306,24 @@ mod tests {
             rules.select(logits_favoring(TS as usize + 30), &[]),
             TS + 30
         );
-        // Au-delà d'une seconde, le premier timestamp est interdit.
+        // Beyond one second, the first timestamp is forbidden.
         assert_eq!(rules.select(logits_favoring(TS as usize + 80), &[]), TS);
     }
 
     #[test]
     fn timestamps_pair_up_and_never_go_back() {
         let mut rules = rules();
-        // Après texte, un timestamp plus ancien que le dernier est interdit.
+        // After text, a timestamp older than the last one is forbidden.
         let mut logits = logits_favoring(1);
         logits[TS as usize + 3] = 20.0;
         assert_eq!(rules.select(logits, &[TS + 5, 1]), 1);
-        // Timestamp seul (fermant) : texte interdit, répétition permise.
+        // Lone (closing) timestamp: text forbidden, repetition allowed.
         let next = rules.select(logits_favoring(2), &[TS, 1, TS + 7]);
         assert!(next == EOT || next >= TS + 7);
-        // Paire complète : le token suivant est du texte.
+        // Complete pair: the next token is text.
         let next = rules.select(logits_favoring(TS as usize + 30), &[TS, 1, TS + 7, TS + 7]);
         assert!(next < TS);
-        // Les spéciaux (langue, nospeech) ne sortent jamais.
+        // Special tokens (language, nospeech) never come out.
         let mut logits = logits_favoring(14);
         logits[1] = 8.0;
         assert_eq!(rules.select(logits, &[TS, 1]), 1);
@@ -355,7 +355,7 @@ mod tests {
         let mut rules = TimestampRules::scoring(3, Some(12), RulesMode::Plain);
         let mut logits = vec![0.0; VOCAB];
         logits[7] = 4.0;
-        // Un token au-delà de l'EOT resterait supprimé en mode timestamps.
+        // A token beyond the EOT would stay suppressed in timestamps mode.
         assert_eq!(rules.select(logits, &[]), 7);
         assert!((rules.sum_logprob + 1.157).abs() < 0.01);
     }

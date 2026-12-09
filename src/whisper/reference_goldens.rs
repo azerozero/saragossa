@@ -31,7 +31,7 @@ fn check_audio(stem: &str) -> TestResult {
     Ok(())
 }
 
-/// Preuve de filiation du PCM historique, sans recapture ni modèle.
+/// Provenance proof for the historical PCM, with no recapture and no model.
 #[test]
 fn external_whisper_audio_matches_attributed_voice() -> TestResult {
     let wav = std::fs::read(
@@ -48,7 +48,7 @@ fn external_whisper_audio_matches_attributed_voice() -> TestResult {
     let samples = reader
         .samples::<i16>()
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    // Le PCM capturé utilise un échantillon sur deux, sans filtre polyphase.
+    // The captured PCM takes every second sample, with no polyphase filter.
     let pcm: Vec<u8> = samples
         .iter()
         .step_by(2)
@@ -60,7 +60,7 @@ fn external_whisper_audio_matches_attributed_voice() -> TestResult {
         crate::hex(Sha256::digest(&original)),
         "1722dd7a13d6814fcd919d628c567f440929590393c49333d1b30842a7e0566e"
     );
-    assert_eq!(pcm, original, "le PCM doit provenir de la voix attribuée");
+    assert_eq!(pcm, original, "the PCM must come from the attributed voice");
     Ok(())
 }
 
@@ -105,7 +105,7 @@ fn compare(name: &str, env: &str) -> TestResult {
     prefix.push(
         model
             .language_token(&fixture.language)
-            .ok_or("langue absente")?,
+            .ok_or("language missing")?,
     );
     prefix.extend([model.transcribe_token, model.no_timestamps_token]);
     assert_eq!(prefix, fixture.prefix);
@@ -115,25 +115,25 @@ fn compare(name: &str, env: &str) -> TestResult {
             .generate_greedy(&features, &prefix, 128, model.eot_token, runtime)?;
     let text = model.tokenizer.decode(&tokens, true)?.trim().to_string();
     eprintln!(
-        "{name}: Rust={text:?} tokens={tokens:?}; référence={:?} tokens={:?}",
+        "{name}: Rust={text:?} tokens={tokens:?}; reference={:?} tokens={:?}",
         fixture.text, fixture.tokens
     );
-    eprintln!("{name}: horodatages non comparables: transcribe utilise notimestamps et ne retourne pas de segments temporels (tolérance cible 0.02s)");
+    eprintln!("{name}: timestamps not comparable: transcribe uses notimestamps and returns no time segments (target tolerance 0.02s)");
     assert!(
         text == fixture.text && tokens == fixture.tokens,
-        "{name}: texte ou tokens divergents (voir diagnostic)"
+        "{name}: text or tokens diverge (see diagnostics)"
     );
     Ok(())
 }
 
 #[test]
-#[ignore = "CPU réel: SARAGOSSA_WHISPER_TINY_DIR"]
+#[ignore = "real CPU: SARAGOSSA_WHISPER_TINY_DIR"]
 fn external_whisper_tiny_matches_transformers() -> TestResult {
     compare("whisper_tiny", "SARAGOSSA_WHISPER_TINY_DIR")
 }
 
 #[test]
-#[ignore = "CPU réel: SARAGOSSA_WHISPER_SMALL_DIR"]
+#[ignore = "real CPU: SARAGOSSA_WHISPER_SMALL_DIR"]
 fn external_whisper_small_matches_transformers() -> TestResult {
     compare("whisper_small", "SARAGOSSA_WHISPER_SMALL_DIR")
 }

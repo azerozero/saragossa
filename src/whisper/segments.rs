@@ -1,7 +1,7 @@
 use super::{HOP, N_SAMPLES, SAMPLE_RATE};
 use std::ops::Range;
 
-/// Partition sans perte ni recouvrement du PCM 16 kHz, limitée à 30 s.
+/// Lossless, non-overlapping partition of 16 kHz PCM, each piece capped at 30 s.
 pub(super) fn audio_segments(samples: &[f32]) -> Vec<Range<usize>> {
     let mut segments = Vec::new();
     let mut start = 0;
@@ -9,14 +9,14 @@ pub(super) fn audio_segments(samples: &[f32]) -> Vec<Range<usize>> {
         let limit = start + N_SAMPLES;
         let mut end = limit;
         let mut minimum = f64::INFINITY;
-        // Une fenêtre de 20 ms évite de confondre un passage par zéro avec une
-        // pause. Chercher seulement en amont garantit la limite de l'encodeur.
+        // A 20 ms window avoids mistaking a zero crossing for a pause. Searching
+        // only upstream of the limit guarantees the encoder bound.
         for boundary in ((limit - SAMPLE_RATE)..=limit).step_by(HOP) {
             let window = &samples[boundary - HOP..(boundary + HOP).min(samples.len())];
             let energy =
                 window.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / window.len() as f64;
-            // En cas d'égalité, garder la coupe la plus tardive : le silence
-            // uniforme ne doit pas multiplier les segments inutilement.
+            // On ties, keep the latest cut: uniform silence must not multiply
+            // segments needlessly.
             if energy <= minimum {
                 minimum = energy;
                 end = boundary;
@@ -71,7 +71,7 @@ mod tests {
             let mut samples = vec![0.5; 2 * N_SAMPLES];
             let pause = N_SAMPLES - SAMPLE_RATE / 2;
             samples[pause - 2 * HOP..pause + 2 * HOP].fill(quiet);
-            // Un zéro isolé plus tard ne doit pas gagner contre une vraie pause.
+            // An isolated zero later on must not win against a real pause.
             samples[N_SAMPLES - HOP] = 0.0;
             let segments = audio_segments(&samples);
             assert_eq!(segments[0].end, pause + HOP);

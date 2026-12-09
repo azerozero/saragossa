@@ -4,20 +4,21 @@ use std::path::PathBuf;
 #[test]
 fn conv1d_mel_matches_manual_padding_stride() {
     let mel =
-        Tensor::from_vec(vec![1, 4], vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: mel valide");
-    let weight =
-        Tensor::from_vec(vec![1, 1, 3], vec![1.0, 10.0, 100.0]).expect("invariant: poids valide");
-    let bias = Tensor::from_vec(vec![1], vec![0.5]).expect("invariant: biais valide");
-    let out = conv1d_mel_hf(&mel, &weight, &bias, 2, 1).expect("invariant: conv valide");
+        Tensor::from_vec(vec![1, 4], vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: mel is valid");
+    let weight = Tensor::from_vec(vec![1, 1, 3], vec![1.0, 10.0, 100.0])
+        .expect("invariant: weight is valid");
+    let bias = Tensor::from_vec(vec![1], vec![0.5]).expect("invariant: bias is valid");
+    let out = conv1d_mel_hf(&mel, &weight, &bias, 2, 1).expect("invariant: conv is valid");
     assert_eq!(out.shape(), &[2, 1]);
     assert_eq!(out.data(), &[210.5, 432.5]);
 }
 
 #[test]
 fn non_causal_attention_identity_values() {
-    let q = Tensor::from_vec(vec![2, 2], vec![10.0, 0.0, 0.0, 10.0]).expect("invariant: q valide");
+    let q =
+        Tensor::from_vec(vec![2, 2], vec![10.0, 0.0, 0.0, 10.0]).expect("invariant: q is valid");
     let k = q.clone();
-    let v = Tensor::from_vec(vec![2, 2], vec![1.0, 2.0, 4.0, 8.0]).expect("invariant: v valide");
+    let v = Tensor::from_vec(vec![2, 2], vec![1.0, 2.0, 4.0, 8.0]).expect("invariant: v is valid");
     let out =
         multi_head_attention(&q, &k, &v, 1, false, ForwardRuntime::cpu()).expect("invariant: attn");
     assert!((out.data()[0] - 1.0).abs() < 1.0e-5);
@@ -28,20 +29,21 @@ fn non_causal_attention_identity_values() {
 
 #[test]
 fn causal_attention_masks_future_values() {
-    let q = Tensor::from_vec(vec![2, 1], vec![1.0, 1.0]).expect("invariant: q valide");
-    let k = Tensor::from_vec(vec![2, 1], vec![1.0, 1.0]).expect("invariant: k valide");
-    let v = Tensor::from_vec(vec![2, 1], vec![3.0, 30.0]).expect("invariant: v valide");
+    let q = Tensor::from_vec(vec![2, 1], vec![1.0, 1.0]).expect("invariant: q is valid");
+    let k = Tensor::from_vec(vec![2, 1], vec![1.0, 1.0]).expect("invariant: k is valid");
+    let v = Tensor::from_vec(vec![2, 1], vec![3.0, 30.0]).expect("invariant: v is valid");
     let out = multi_head_attention(&q, &k, &v, 1, true, ForwardRuntime::cpu())
-        .expect("invariant: attn causale");
+        .expect("invariant: causal attn");
     assert!((out.data()[0] - 3.0).abs() < 1.0e-5);
     assert!(out.data()[1] > 3.0);
 }
 
 #[test]
 fn cross_attention_accepts_distinct_lengths() {
-    let q = Tensor::from_vec(vec![1, 2], vec![1.0, 0.0]).expect("invariant: q valide");
-    let k = Tensor::from_vec(vec![2, 2], vec![4.0, 0.0, 0.0, 4.0]).expect("invariant: k valide");
-    let v = Tensor::from_vec(vec![2, 2], vec![10.0, 0.0, 0.0, 20.0]).expect("invariant: v valide");
+    let q = Tensor::from_vec(vec![1, 2], vec![1.0, 0.0]).expect("invariant: q is valid");
+    let k = Tensor::from_vec(vec![2, 2], vec![4.0, 0.0, 0.0, 4.0]).expect("invariant: k is valid");
+    let v =
+        Tensor::from_vec(vec![2, 2], vec![10.0, 0.0, 0.0, 20.0]).expect("invariant: v is valid");
     let out = multi_head_attention(&q, &k, &v, 1, false, ForwardRuntime::cpu())
         .expect("invariant: cross-attn");
     assert_eq!(out.shape(), &[1, 2]);
@@ -63,11 +65,11 @@ fn rejects_invalid_config_heads() {
     assert!(cfg.validate().is_err());
 }
 
-/// Frontend mel metal-rs ≡ golden mlx-rs figé (sans mlx-rs, sans modèle : DSP pur
-/// sur l'entrée PCM16k golden). Mêmes tolérances que `live_log_mel_*`.
-// NOTE: golden capturé sur Apple Silicon (aarch64) ; sur x86 les arrondis de la FFT
-// et de libm diffèrent (écart mesuré en CI Linux/Windows) : pas de tolérance
-// élargie, le test reste limité à l'architecture de capture.
+/// metal-rs mel frontend ≡ frozen mlx-rs golden (no mlx-rs, no model: pure DSP
+/// on the golden 16 kHz PCM input). Same tolerances as `live_log_mel_*`.
+// NOTE: the golden was captured on Apple Silicon (aarch64); on x86 the FFT and
+// libm rounding differ (gap measured on Linux/Windows CI), so the tolerance is
+// not widened and the test stays limited to the capture architecture.
 #[test]
 #[cfg(target_arch = "aarch64")]
 fn golden_log_mel_matches_fixture() -> Result<()> {
@@ -78,15 +80,12 @@ fn golden_log_mel_matches_fixture() -> Result<()> {
     let mel = log_mel_spectrogram(&samples, n_mels)?;
     assert_eq!(mel.shape(), &[n_mels, frames]);
     let (max_abs, mean_abs) = drift(mel.data(), &ref_mel);
-    assert!(
-        mean_abs < 1.0e-6,
-        "drift mel moyen trop élevé: {mean_abs:.6e}"
-    );
-    assert!(max_abs < 1.0e-5, "drift mel max trop élevé: {max_abs:.6e}");
+    assert!(mean_abs < 1.0e-6, "mean mel drift too high: {mean_abs:.6e}");
+    assert!(max_abs < 1.0e-5, "max mel drift too high: {max_abs:.6e}");
     Ok(())
 }
 
-/// Le log-mel parallèle par trames reste identique au bit au calcul séquentiel.
+/// The frame-parallel log-mel stays bit-identical to the sequential computation.
 #[test]
 fn log_mel_parallel_matches_serial_bitwise() -> Result<()> {
     let samples: Vec<f32> = (0..N_SAMPLES / 3)
@@ -101,13 +100,13 @@ fn log_mel_parallel_matches_serial_bitwise() -> Result<()> {
     Ok(())
 }
 
-/// Encodeur Whisper metal-rs ≡ golden mlx-rs figé (sans mlx-rs ; charge le snapshot
-/// whisper-tiny local pour l'inférence metal-rs). Mêmes tolérances que `live_encoder_*`.
+/// metal-rs Whisper encoder ≡ frozen mlx-rs golden (no mlx-rs; loads the local
+/// whisper-tiny snapshot for metal-rs inference). Same tolerances as `live_encoder_*`.
 #[test]
-#[ignore = "golden: charge whisper-tiny (cache HF) pour l'inférence Metal metal-rs"]
+#[ignore = "golden: loads whisper-tiny (HF cache) for metal-rs Metal inference"]
 fn golden_encoder_matches_fixture() -> Result<()> {
     let Some(model_dir) = local_whisper_tiny_dir() else {
-        eprintln!("skip: snapshot openai/whisper-tiny absent du cache HF");
+        eprintln!("skip: openai/whisper-tiny snapshot missing from the HF cache");
         return Ok(());
     };
     let (in_shape, mel_prefix) = crate::golden::read_f32("whisper_encoder_input_mel")?;
@@ -130,32 +129,32 @@ fn golden_encoder_matches_fixture() -> Result<()> {
         let (metal_max_abs, metal_mean_abs) = drift(got_metal.data(), &ref_data);
         assert!(
             metal_mean_abs < 2.0e-2,
-            "drift moyen Metal trop élevé: {metal_mean_abs:.6e}"
+            "mean Metal drift too high: {metal_mean_abs:.6e}"
         );
         assert!(
             metal_max_abs < 3.0e-1,
-            "drift max Metal trop élevé: {metal_max_abs:.6e}"
+            "max Metal drift too high: {metal_max_abs:.6e}"
         );
     }
-    assert!(mean_abs < 1.0e-2, "drift moyen trop élevé: {mean_abs:.6e}");
-    assert!(max_abs < 2.0e-1, "drift max trop élevé: {max_abs:.6e}");
+    assert!(mean_abs < 1.0e-2, "mean drift too high: {mean_abs:.6e}");
+    assert!(max_abs < 2.0e-1, "max drift too high: {max_abs:.6e}");
     Ok(())
 }
 
-/// Features résidentes (sans readback intermédiaire) contre le chemin hôte
-/// `SARAGOSSA_STT_FEATURES_HOST=1` : identiques au bit sur whisper-tiny.
+/// Resident features (no intermediate readback) against the host path
+/// `SARAGOSSA_STT_FEATURES_HOST=1`: bit-identical on whisper-tiny.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "inférence: whisper-tiny local et verrou GPU requis"]
+#[ignore = "inference: local whisper-tiny and GPU lock required"]
 fn resident_features_match_host_path_bitwise() -> Result<()> {
     let Some(model_dir) = local_whisper_tiny_dir() else {
         return Err(crate::InferError::Config(
-            "snapshot whisper-tiny requis".into(),
+            "whisper-tiny snapshot required".into(),
         ));
     };
     let encoder = WhisperEncoder::from_model_dir(model_dir)?;
     let metal = crate::MetalExecutor::new()?;
-    // Signal déterministe de 5 s à 16 kHz : somme de deux sinus.
+    // Deterministic 5 s signal at 16 kHz: sum of two sines.
     let samples: Vec<f32> = (0..80_000)
         .map(|i| {
             let t = i as f32 / 16_000.0;
@@ -166,7 +165,7 @@ fn resident_features_match_host_path_bitwise() -> Result<()> {
     let host = encoder.encode_samples(&samples, ForwardRuntime::metal(&metal))?;
     let resident = encoder
         .encode_samples_resident(&samples, &metal)?
-        .ok_or_else(|| crate::InferError::Config("chemin résident indisponible".into()))?;
+        .ok_or_else(|| crate::InferError::Config("resident path unavailable".into()))?;
     let (rows, cols) = host.as_matrix()?;
     assert_eq!((resident.rows, resident.cols), (rows, cols));
     let got = crate::metal_backend::read_f32_buffer(&resident.buffer, rows * cols)?;
@@ -174,7 +173,7 @@ fn resident_features_match_host_path_bitwise() -> Result<()> {
     for (index, (a, b)) in got.iter().zip(host.data()).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "feature {index}");
     }
-    // Sous NA, l'encodeur résident ne garde pas de copie f32 GPU des projections.
+    // With NA, the resident encoder keeps no f32 GPU copy of the projections.
     let enc = encoder.build_resident(&metal)?;
     let na = metal.whisper_encoder_na_available();
     assert!(enc
@@ -201,7 +200,7 @@ fn local_whisper_tiny_dir() -> Option<PathBuf> {
                 path.join("config.json").is_file() && path.join("model.safetensors").is_file()
             })
     });
-    crate::test_support::require_real_model(snapshot, "snapshot openai/whisper-tiny")
+    crate::test_support::require_real_model(snapshot, "openai/whisper-tiny snapshot")
 }
 
 fn drift(left: &[f32], right: &[f32]) -> (f32, f32) {
