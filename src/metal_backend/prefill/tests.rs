@@ -76,7 +76,7 @@ fn deterministic_affine_weight(
 ) -> Result<AffineQuantizedTensor> {
     const BITS: usize = 8;
     const VALUES_PER_WORD: usize = 32 / BITS;
-    if cols % VALUES_PER_WORD != 0 {
+    if !cols.is_multiple_of(VALUES_PER_WORD) {
         return Err(InferError::Dimension(format!(
             "fixture affine cols={cols} non multiple de {VALUES_PER_WORD}"
         )));

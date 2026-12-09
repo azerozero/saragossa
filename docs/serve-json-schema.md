@@ -92,10 +92,10 @@ Custom `stop` sequences are rejected because they could cut a required value.
 
 [llguidance](https://github.com/guidance-ai/llguidance) supplies the schema compiler
 and token-trie mask engine. Its MIT license is compatible with the engine's
-Apache-2.0 license and allowed by `deny.toml`. Version 1.9.1 declares Rust 1.87;
-the selected **llguidance 1.2.0 and toktrie 1.2.0 are pinned exactly** and have
-been compiled with Rust 1.85. Raising either version requires repeating that
-check. Earlier 1.0.0 also compiled in the compatibility probe.
+Apache-2.0 license and allowed by `deny.toml`. **llguidance 1.9.1 and toktrie
+1.9.1 are pinned exactly** and together; version 1.9.1 declares Rust 1.87, below
+the crate's Rust 1.88 minimum. Raising either version requires checking both the
+declared Rust version and the shared toktrie types.
 
 Default features are disabled: no Lark parser, referencing resolver, rayon
 integration, ahash feature or optional JSON Schema validator. Besides llguidance

@@ -141,13 +141,16 @@ fn validate_config(cfg: &ModelConfig) -> Result<()> {
             cfg.vocab_size
         )));
     }
-    if cfg.hidden_size % cfg.num_attention_heads != 0 && cfg.head_dim.is_none() {
+    if !cfg.hidden_size.is_multiple_of(cfg.num_attention_heads) && cfg.head_dim.is_none() {
         return Err(InferError::Config(format!(
             "hidden_size {} non divisible par num_attention_heads {} sans head_dim explicite",
             cfg.hidden_size, cfg.num_attention_heads
         )));
     }
-    if cfg.num_attention_heads % cfg.num_key_value_heads != 0 {
+    if !cfg
+        .num_attention_heads
+        .is_multiple_of(cfg.num_key_value_heads)
+    {
         return Err(InferError::Config(format!(
             "num_attention_heads {} non multiple de num_key_value_heads {}",
             cfg.num_attention_heads, cfg.num_key_value_heads

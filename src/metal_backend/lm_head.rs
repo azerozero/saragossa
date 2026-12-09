@@ -396,7 +396,7 @@ impl MetalExecutor {
             if fast_argmax_qmv_enabled()
                 && *bits == FAST_QMV_BITS
                 && *group_size == FAST_QMV_GROUP_SIZE
-                && in_dim % 512 == 0
+                && in_dim.is_multiple_of(512)
                 && self.linear_weight_in_dim(lm_head) == in_dim
             {
                 self.encode_lm_head_argmax_fast_buffers_with_offsets(
@@ -618,7 +618,7 @@ impl MetalExecutor {
             if fast_argmax_qmv_enabled()
                 && *bits == FAST_QMV_BITS
                 && *group_size == FAST_QMV_GROUP_SIZE
-                && in_dim % 512 == 0
+                && in_dim.is_multiple_of(512)
                 && self.linear_weight_in_dim(lm_head) == in_dim
             {
                 self.encode_lm_head_argmax_fast_buffers_with_offsets(
@@ -1006,7 +1006,7 @@ impl MetalExecutor {
         if !fast_argmax_qmv_enabled()
             || *bits != FAST_QMV_BITS
             || *group_size != FAST_QMV_GROUP_SIZE
-            || in_dim % 512 != 0
+            || !in_dim.is_multiple_of(512)
             || self.linear_weight_in_dim(lm_head) != in_dim
         {
             return Err(InferError::Metal(
@@ -1435,7 +1435,7 @@ impl MetalExecutor {
         // Le dernier bloc de 256 doit garder au moins `top_k` logits : sinon le
         // chemin historique répète des indices, que le balayage ne reproduit pas.
         let scan = crate::runtime_flags::sampler_topk_scan_enabled()
-            && (count % 256 == 0 || count % 256 >= top_k)
+            && (count.is_multiple_of(256) || count % 256 >= top_k)
             && scan_groups <= SAMPLER_SCAN_MAX_GROUPS
             && self
                 .sample_topk_scan_blocks_f32

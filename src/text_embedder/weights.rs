@@ -85,7 +85,7 @@ impl BertWeights {
         let tok_type0 = tok_type[..h].to_vec();
         let ln_emb = layer_norm(&st, "embeddings.LayerNorm", h)?;
 
-        if heads == 0 || h % heads != 0 {
+        if heads == 0 || !h.is_multiple_of(heads) {
             return Err(TextEmbedError::Weights(format!(
                 "num_attention_heads={heads} ne divise pas hidden_size={h}"
             )));

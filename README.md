@@ -4,7 +4,7 @@
 [![release](https://img.shields.io/github/v/release/azerozero/saragossa)](https://github.com/azerozero/saragossa/releases)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![platform](https://img.shields.io/badge/platform-Apple%20Silicon-black)
-![rust](https://img.shields.io/badge/rust-1.85%2B-orange)
+![rust](https://img.shields.io/badge/rust-1.88%2B-orange)
 ![runtime](https://img.shields.io/badge/runtime-no%20Python-success)
 
 **Pure-Rust Metal inference engine for Apple Silicon.** Raw `metal-rs` kernels,
@@ -411,7 +411,7 @@ scalar `enum`, `items`, `additionalProperties`; `title`, `description`, `default
 are annotations. The root must have `type: "object"`. Other keywords are rejected,
 including `$ref`, `$defs`, combinators, bounds, `pattern` and `format`.
 See [schema output and dependency decision](docs/serve-json-schema.md) for limits,
-tokenizer handling and the Rust 1.85 version pin.
+tokenizer handling and the Rust 1.88 version pin.
 
 JSON limits: the automaton guarantees JSON grammar (surrogate pairs `𐀀`
 included) but not a number's magnitude beyond `f64`; in non-streaming mode, an

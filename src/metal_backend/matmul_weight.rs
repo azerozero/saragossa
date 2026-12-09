@@ -761,7 +761,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "fast packed_cols")?,
             checked_u32(groups, "fast groups")?,
         ];
-        let (pipeline, kernel_name) = if out_dim % 8 == 0 {
+        let (pipeline, kernel_name) = if out_dim.is_multiple_of(8) {
             (
                 &self.affine_qmv_fast_aligned_u4_gs64_f32,
                 "affine_qmv_fast_aligned_u4_gs64_f32",
@@ -1037,14 +1037,14 @@ impl MetalExecutor {
                 64
             };
             let (pipeline, profile_label, kernel_name) = if weight.bits == FAST_QMV_U3_BITS
-                && weight.in_dim % 512 == 0
+                && weight.in_dim.is_multiple_of(512)
             {
                 (
                     &self.affine_gather_qmv_fast_u3_gs64_f32,
                     "gather_qmv_u3_gs64",
                     "affine_gather_qmv_fast_u3_gs64_f32",
                 )
-            } else if weight.bits == FAST_QMV_BITS && weight.in_dim % 512 == 0 {
+            } else if weight.bits == FAST_QMV_BITS && weight.in_dim.is_multiple_of(512) {
                 (
                     &self.affine_gather_qmv_fast_u4_gs64_f32,
                     "gather_qmv_u4_gs64",

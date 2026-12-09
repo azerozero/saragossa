@@ -150,7 +150,7 @@ impl LinearAttentionConfig {
                 self.conv_kernel_dim
             )));
         }
-        if self.num_value_heads % self.num_key_heads != 0 {
+        if !self.num_value_heads.is_multiple_of(self.num_key_heads) {
             return Err(InferError::Dimension(format!(
                 "linear-attn value_heads {} non divisible par key_heads {}",
                 self.num_value_heads, self.num_key_heads

@@ -31,7 +31,7 @@ impl CausalDecoder {
         {
             return false;
         }
-        if self.final_norm.data().len() % 512 != 0 {
+        if !self.final_norm.data().len().is_multiple_of(512) {
             return false;
         }
         if !metal.qmm2_eligible_weight(&arena.lm_head) {

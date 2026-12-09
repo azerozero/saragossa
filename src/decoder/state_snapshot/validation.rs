@@ -37,7 +37,11 @@ impl Budget {
 impl Rows {
     fn validate(&self, tokens: usize, dim: usize, budget: &mut Budget) -> Result<()> {
         let expected = product(&[tokens, dim])?;
-        if dim == 0 || self.len != expected || self.base > expected || self.base % dim != 0 {
+        if dim == 0
+            || self.len != expected
+            || self.base > expected
+            || !self.base.is_multiple_of(dim)
+        {
             return Err(invalid("géométrie KV différente du modèle/prompt"));
         }
         budget.allow(expected)?;

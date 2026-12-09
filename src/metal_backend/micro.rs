@@ -135,7 +135,7 @@ impl MetalExecutor {
         if in_dim != weight.in_dim || batch == 0 {
             return Err(InferError::Dimension("matmul micro incompatible".into()));
         }
-        let use_gemm = batch >= 16 && in_dim % 64 == 0;
+        let use_gemm = batch >= 16 && in_dim.is_multiple_of(64);
         if use_gemm {
             let bf16 =
                 self.new_bf16_buffer(checked_len(batch, in_dim, "micro lhs")?, "micro_lhs_bf16")?;
@@ -155,7 +155,7 @@ impl MetalExecutor {
         in_dim: usize,
         weight: &MicroWeightBuffers,
     ) -> Result<usize> {
-        if in_dim != weight.in_dim || batch < 16 || in_dim % 64 != 0 {
+        if in_dim != weight.in_dim || batch < 16 || !in_dim.is_multiple_of(64) {
             return Err(InferError::Dimension("GEMM micro bf16 incompatible".into()));
         }
         self.encode_micro_dispatch(encoder, lhs_bf16, output, batch, in_dim, weight, true)
@@ -237,8 +237,8 @@ impl MetalExecutor {
             && super::flags::prefill_fused_mlp_micro_enabled()
             && super::flags::metal_fast_math_enabled()
             && batch >= 16
-            && in_dim % 64 == 0
-            && inter_dim % 64 == 0
+            && in_dim.is_multiple_of(64)
+            && inter_dim.is_multiple_of(64)
             && gate.mode == up.mode
             && gate.mode == down.mode
             && [gate, up]

@@ -254,7 +254,7 @@ impl DecodeResidentState {
             ));
         }
         // R4 : la GQA exige q_heads multiple de kv_heads (kv_group = q_heads/kv_heads).
-        if q_heads % kv_heads != 0 {
+        if !q_heads.is_multiple_of(kv_heads) {
             return Err(InferError::Config(format!(
                 "GQA invalide: q_heads={q_heads} non multiple de kv_heads={kv_heads}"
             )));
@@ -1650,7 +1650,7 @@ impl FullAttentionMetalState {
             && flash_sdpa_enabled()
             && matches!(self.head_dim, 128 | 256)
             && gqa > 1
-            && self.q_heads % self.kv_heads == 0
+            && self.q_heads.is_multiple_of(self.kv_heads)
             && len_bound >= sdpa_2pass_min_len()
         {
             return self.encode_attention_decode_2pass(
@@ -1672,7 +1672,7 @@ impl FullAttentionMetalState {
             && self.base == 0
             && flash_sdpa_enabled()
             && self.head_dim <= 256
-            && self.head_dim % 32 == 0;
+            && self.head_dim.is_multiple_of(32);
         let pipeline = match (self.keys.element(), use_flash, self.head_dim == 256) {
             (GpuElement::F32, true, true) => &self.attention_flash_d256,
             (GpuElement::F32, true, false) => &self.attention_flash,
@@ -1746,7 +1746,7 @@ impl FullAttentionMetalState {
         let two_pass = sdpa_2pass_enabled()
             && self.head_dim == 128
             && gqa > 1
-            && self.q_heads % self.kv_heads == 0
+            && self.q_heads.is_multiple_of(self.kv_heads)
             && u64::try_from(32 * gqa).is_ok_and(|threads| threads <= pass1_threads);
         if two_pass && window_start == 0 {
             return self.encode_attention_decode_2pass(

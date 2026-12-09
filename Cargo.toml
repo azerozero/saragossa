@@ -10,7 +10,7 @@ license = "Apache-2.0"
 # stays disabled by `publish = false` in release-plz.toml.
 publish = true
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 build = "build.rs"
 # `tools/` holds auxiliary Python utilities (quantization, quality
 # measurement): useful in the repository, useless to whoever builds the crate.
@@ -98,13 +98,13 @@ http = { version = "1", optional = true }
 sha1_smol = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 
-# Last llguidance line compatible with Rust 1.85; keep toktrie aligned.
+# llguidance and toktrie are pinned together; keep them aligned.
 [dependencies.llguidance]
-version = "=1.2.0"
+version = "=1.9.1"
 default-features = false
 
 [dependencies.toktrie]
-version = "=1.2.0"
+version = "=1.9.1"
 
 [target.'cfg(unix)'.dependencies]
 # SIGHUP handling in `serve` (profile reload).
@@ -139,3 +139,9 @@ required-features = ["decision"]
 [[example]]
 name = "letters_bench"
 required-features = ["decision"]
+
+[lints.clippy]
+# NOTE: Clippy 1.100 suggests `as_chunks` once the MSRV reaches 1.88. The
+# rewrite changes the iterated item type in hot CPU loops; adopt it per module
+# with a measured change, not as part of a toolchain bump.
+chunks_exact_to_as_chunks = "allow"

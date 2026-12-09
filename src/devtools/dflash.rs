@@ -263,7 +263,7 @@ impl DFlashDraftLayer {
 
 impl DFlashConv {
     fn groups(&self, hidden: usize) -> Result<usize> {
-        if self.group_size == 0 || hidden % self.group_size != 0 {
+        if self.group_size == 0 || !hidden.is_multiple_of(self.group_size) {
             return Err(InferError::Dimension(format!(
                 "draft DFlash conv group_size={} ne divise pas hidden={hidden}",
                 self.group_size
@@ -759,7 +759,7 @@ pub fn load_dflash_draft_for_target(
     let conv_group_size = v2(raw.dflash_config.conv_group_size, "conv_group_size")?;
     let selector_rank = v2(raw.dflash_config.selector_rank, "selector_rank")?;
     let selector_top_k = v2(raw.dflash_config.selector_top_k, "selector_top_k")?;
-    if is_v2 && raw.hidden_size % conv_group_size != 0 {
+    if is_v2 && !raw.hidden_size.is_multiple_of(conv_group_size) {
         return Err(InferError::Config(format!(
             "draft DFlash 2 conv_group_size={conv_group_size} ne divise pas hidden_size={}",
             raw.hidden_size
@@ -812,7 +812,10 @@ pub fn load_dflash_draft_for_target(
             raw.num_key_value_heads, raw.num_attention_heads
         )));
     }
-    if raw.num_attention_heads % raw.num_key_value_heads != 0 {
+    if !raw
+        .num_attention_heads
+        .is_multiple_of(raw.num_key_value_heads)
+    {
         return Err(InferError::Config(format!(
             "draft DFlash num_attention_heads={} non divisible par num_key_value_heads={}",
             raw.num_attention_heads, raw.num_key_value_heads
@@ -1210,7 +1213,7 @@ fn apply_rope_heads(
     position_offset: usize,
 ) -> Result<Tensor> {
     let (rows, cols) = x.as_matrix()?;
-    if heads == 0 || head_dim == 0 || cols != heads * head_dim || head_dim % 2 != 0 {
+    if heads == 0 || head_dim == 0 || cols != heads * head_dim || !head_dim.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
             "draft RoPE invalide x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()

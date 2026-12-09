@@ -317,7 +317,10 @@ impl CausalDecoder {
                 return Some(format!("couche {index}: head_dim absent"));
             };
             let kv_heads = self.plan.layers[index].resident.kv_heads;
-            if head_dim == 0 || kv_heads == 0 || self.config.num_attention_heads % kv_heads != 0 {
+            if head_dim == 0
+                || kv_heads == 0
+                || !self.config.num_attention_heads.is_multiple_of(kv_heads)
+            {
                 return Some(format!(
                     "couche {index}: GQA invalide q_heads={} kv_heads={kv_heads} head_dim={head_dim}",
                     self.config.num_attention_heads
@@ -417,7 +420,7 @@ impl CausalDecoder {
             }
             let head_dim = self.plan.layers[index].resident.head_dim()?;
             let kv_heads = self.plan.layers[index].resident.kv_heads;
-            if head_dim == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+            if head_dim == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
                 continue;
             }
             let kv_dim = kv_heads.checked_mul(head_dim).ok_or_else(|| {
@@ -561,7 +564,7 @@ impl CausalDecoder {
             if self.plan.layers[index].resident_full {
                 let head_dim = self.plan.layers[index].resident.head_dim()?;
                 let kv_heads = self.plan.layers[index].resident.kv_heads;
-                if head_dim == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+                if head_dim == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
                     return Ok(false);
                 }
                 let kv_dim = kv_heads.checked_mul(head_dim).ok_or_else(|| {

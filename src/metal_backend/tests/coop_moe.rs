@@ -1685,7 +1685,7 @@ fn moe_routed_coop_tiled_matches_16x32() -> Result<()> {
             2 + t % 3,
             5 + t % 2,
             if t < 64 { 8 } else { 9 },
-            if t % 5 == 0 { 10 } else { 11 },
+            if t.is_multiple_of(5) { 10 } else { 11 },
         ]
     };
     let single = |_t: usize| vec![3];

@@ -616,7 +616,7 @@ fn gemma_tail_affine_weight(
 ) -> Result<crate::AffineQuantizedTensor> {
     let bits = 8_usize;
     let values_per_word = 32 / bits;
-    if cols % values_per_word != 0 {
+    if !cols.is_multiple_of(values_per_word) {
         return Err(InferError::Dimension(format!(
             "fixture affine cols={cols} non multiple de {values_per_word}"
         )));

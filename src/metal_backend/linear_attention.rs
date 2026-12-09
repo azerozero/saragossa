@@ -385,7 +385,7 @@ impl MetalExecutor {
             || spec.key_head_dim == 0
             || spec.value_head_dim == 0
             || spec.conv_kernel_dim < 2
-            || spec.num_value_heads % spec.num_key_heads != 0
+            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
         {
             return Err(InferError::Dimension(format!(
                 "linear-attn résident Metal dims invalides: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
@@ -564,7 +564,7 @@ impl MetalExecutor {
             || spec.key_head_dim == 0
             || spec.value_head_dim == 0
             || spec.conv_kernel_dim < 2
-            || spec.num_value_heads % spec.num_key_heads != 0
+            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
         {
             return Err(InferError::Dimension(format!(
                 "linear-attn résident Metal dims invalides: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
@@ -1064,7 +1064,7 @@ impl MetalExecutor {
             || spec.key_head_dim == 0
             || spec.value_head_dim == 0
             || spec.conv_kernel_dim < 2
-            || spec.num_value_heads % spec.num_key_heads != 0
+            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
         {
             return Err(InferError::Dimension(format!(
                 "linear-attn résident Metal dims invalides: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
@@ -3556,7 +3556,7 @@ impl MetalExecutor {
             && linear_delta_dk128_enabled()
             && !self.kernel_profile.linear_inv_delta
             && spec.key_head_dim == 128
-            && spec.value_head_dim % 4 == 0;
+            && spec.value_head_dim.is_multiple_of(4);
         let valid = state.as_ref().is_some_and(|state| {
             state.conv_len == conv_len
                 && state.ssm_len == ssm_len

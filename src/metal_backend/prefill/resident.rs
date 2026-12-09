@@ -1580,7 +1580,7 @@ impl MetalExecutor {
         // `tail` lignes : un préfixe aligné repris du cache retrouve les
         // frontières et les noyaux du prefill à froid.
         let mut chunk = balanced.next_multiple_of(align);
-        while chunk < rows && rows % chunk != 0 && rows % chunk < tail {
+        while chunk < rows && !rows.is_multiple_of(chunk) && rows % chunk < tail {
             chunk += align;
         }
         chunk.min(rows)

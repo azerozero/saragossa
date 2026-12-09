@@ -149,7 +149,7 @@ impl MetalExecutor {
                     && ((fast_affine_qmv_enabled(*out_dim)
                         && *bits == FAST_QMV_BITS
                         && *group_size == FAST_QMV_GROUP_SIZE
-                        && in_dim % 512 == 0)
+                        && in_dim.is_multiple_of(512))
                         || (epilogue
                             && can_use_fast_affine_qmv_u3_buffers(
                                 1,

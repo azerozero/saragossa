@@ -34,7 +34,7 @@ impl DenseSharedTensor {
         if Some(bytes) != usize::try_from(buffer.length()).ok()
             || buffer.storage_mode() != metal::MTLStorageMode::Shared
             || buffer.contents().is_null()
-            || buffer.contents().addr() % align_of::<f32>() != 0
+            || !buffer.contents().addr().is_multiple_of(align_of::<f32>())
         {
             return Err(InferError::Shape("buffer f32 partagé incompatible".into()));
         }

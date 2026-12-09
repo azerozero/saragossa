@@ -1204,7 +1204,7 @@ fn single_query_attention(
     heads: usize,
 ) -> Result<Vec<f32>> {
     let dim = q.len();
-    if heads == 0 || dim % heads != 0 {
+    if heads == 0 || !dim.is_multiple_of(heads) {
         return Err(InferError::Dimension(format!(
             "single-query attention dim={dim} heads={heads}"
         )));

@@ -106,13 +106,13 @@ impl WhisperConfig {
                 self.vocab_size
             )));
         }
-        if self.d_model % self.encoder_attention_heads != 0 {
+        if !self.d_model.is_multiple_of(self.encoder_attention_heads) {
             return Err(InferError::Config(format!(
                 "d_model={} non divisible par encoder_attention_heads={}",
                 self.d_model, self.encoder_attention_heads
             )));
         }
-        if self.d_model % self.decoder_attention_heads != 0 {
+        if !self.d_model.is_multiple_of(self.decoder_attention_heads) {
             return Err(InferError::Config(format!(
                 "d_model={} non divisible par decoder_attention_heads={}",
                 self.d_model, self.decoder_attention_heads

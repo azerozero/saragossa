@@ -174,13 +174,13 @@ impl DFlashResident {
         capacity: usize,
     ) -> Result<Self> {
         let info = &draft.info;
-        if info.head_dim == 0 || info.head_dim % 32 != 0 || info.head_dim > 256 {
+        if info.head_dim == 0 || !info.head_dim.is_multiple_of(32) || info.head_dim > 256 {
             return Err(InferError::Config(format!(
                 "drafter résident: head_dim={} hors des kernels en lignes (multiple de 32, ≤ 256)",
                 info.head_dim
             )));
         }
-        if info.conv_kernel_size > 0 && info.hidden_size % info.conv_group_size != 0 {
+        if info.conv_kernel_size > 0 && !info.hidden_size.is_multiple_of(info.conv_group_size) {
             return Err(InferError::Config(format!(
                 "drafter résident: conv_group_size={} ne divise pas hidden={}",
                 info.conv_group_size, info.hidden_size

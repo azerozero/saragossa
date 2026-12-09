@@ -279,7 +279,7 @@ impl MetalExecutor {
         out_dim: usize,
         group_size: usize,
     ) -> Result<()> {
-        if out_dim % 64 != 0 {
+        if !out_dim.is_multiple_of(64) {
             return Err(InferError::Dimension(format!(
                 "qmm na fused-tiled attend out_dim%64=0, reçu batch={batch} out_dim={out_dim}"
             )));
@@ -361,7 +361,7 @@ impl MetalExecutor {
         // les poids k/v d'un Qwen dense ouvrent), le bf16×3/×4 lit le lhs f32 directement : pas
         // de conversion bf16 préalable.
         if in_dim.min(out_dim) < QMM_NA_U4_DEFAULT_MIN_DIM {
-            if out_dim % 64 != 0 {
+            if !out_dim.is_multiple_of(64) {
                 return Err(InferError::Dimension(format!(
                     "qmm na tiled u4 x3 attend out_dim%64=0, reçu out_dim={out_dim}"
                 )));
@@ -884,7 +884,7 @@ impl MetalExecutor {
         profile_label: &'static str,
         bits: usize,
     ) -> Result<()> {
-        if out_dim % 64 != 0 {
+        if !out_dim.is_multiple_of(64) {
             return Err(InferError::Dimension(format!(
                 "qmm na fused-tiled u4 attend out_dim%64=0, reçu batch={batch} out_dim={out_dim}"
             )));
@@ -990,7 +990,7 @@ impl MetalExecutor {
         out_dim: usize,
         group_size: usize,
     ) -> Result<()> {
-        if out_dim % 32 != 0 {
+        if !out_dim.is_multiple_of(32) {
             return Err(InferError::Dimension(format!(
                 "qmm na qb attend out_dim%32=0, reçu batch={batch} out_dim={out_dim}"
             )));
@@ -1386,7 +1386,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "qmv u5 packed_cols")?,
             checked_u32(groups, "qmv u5 groups")?,
         ];
-        let aligned = out_dim % 8 == 0 && in_dim % 512 == 0;
+        let aligned = out_dim.is_multiple_of(8) && in_dim.is_multiple_of(512);
         if aligned && qmv_rows_enabled() && batch >= 3 {
             return self.encode_affine_qmv_rows_buffers(
                 encoder,
@@ -1471,7 +1471,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "qmv u6 packed_cols")?,
             checked_u32(groups, "qmv u6 groups")?,
         ];
-        let aligned = out_dim % 8 == 0 && in_dim % 512 == 0;
+        let aligned = out_dim.is_multiple_of(8) && in_dim.is_multiple_of(512);
         if aligned && qmv_rows_enabled() && batch >= 3 {
             return self.encode_affine_qmv_rows_buffers(
                 encoder,
@@ -1790,7 +1790,7 @@ impl MetalExecutor {
         let can_use_u4 = fast_affine_qmv_enabled(*out_dim)
             && *bits == FAST_QMV_BITS
             && *group_size == FAST_QMV_GROUP_SIZE
-            && in_dim % 512 == 0;
+            && in_dim.is_multiple_of(512);
         let can_use_u8 =
             can_use_fast_affine_qmv_u8_buffers(1, in_dim, *out_dim, *group_size, *bits);
         if !can_use_u4 && !can_use_u8 {
@@ -2033,7 +2033,7 @@ impl MetalExecutor {
         dim: usize,
         eps: f32,
     ) -> Result<()> {
-        if dim % 512 != 0 {
+        if !dim.is_multiple_of(512) {
             return Err(InferError::Dimension(format!(
                 "rms_norm_simd exige dim % 512 == 0, reçu {dim}"
             )));
@@ -2074,7 +2074,7 @@ impl MetalExecutor {
         dim: usize,
         eps: f32,
     ) -> Result<()> {
-        if dim % 256 != 0 {
+        if !dim.is_multiple_of(256) {
             return Err(InferError::Dimension(format!(
                 "rms_norm_simd_u3 exige dim % 256 == 0, reçu {dim}"
             )));

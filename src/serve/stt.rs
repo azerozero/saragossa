@@ -486,7 +486,7 @@ fn serve_stream_chunk<S: Write>(
 }
 
 fn pcm_s16le_to_f32(body: &[u8]) -> ServeResult<Vec<f32>> {
-    if body.len() % 2 != 0 {
+    if !body.len().is_multiple_of(2) {
         return Err(ServeError::Http(
             "PCM s16le attendu: nombre d'octets impair".to_string(),
         ));

@@ -220,21 +220,21 @@ jobs:
   msrv:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
-    name: MSRV 1.85
+    name: MSRV 1.88
     runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust 1.85 toolchain
+      - name: Rust 1.88 toolchain
         run: |
-          rustup toolchain install 1.85 --profile minimal
-          rustc +1.85 --version
+          rustup toolchain install 1.88 --profile minimal
+          rustc +1.88 --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: msrv-1.85-macos
+          shared-key: msrv-1.88-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build with MSRV
-        run: cargo +1.85 build --locked
+        run: cargo +1.88 build --locked
 
   gitleaks:
     name: Gitleaks

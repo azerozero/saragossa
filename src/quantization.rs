@@ -820,8 +820,8 @@ impl AffineQuantizedTensor {
 
     fn dot_row(&self, input_row: &[f32], row: usize) -> f32 {
         match self.bits {
-            4 if self.group_size % 8 == 0 => return self.dot_row_u4(input_row, row),
-            8 if self.group_size % 4 == 0 => return self.dot_row_u8(input_row, row),
+            4 if self.group_size.is_multiple_of(8) => return self.dot_row_u4(input_row, row),
+            8 if self.group_size.is_multiple_of(4) => return self.dot_row_u8(input_row, row),
             _ => {}
         }
         let groups = self.shape[1] / self.group_size;
@@ -949,13 +949,18 @@ pub(crate) fn affine_layout(
     group_size: usize,
     bits: usize,
 ) -> Result<(usize, usize)> {
-    if group_size == 0 || cols % group_size != 0 || bits == 0 || bits > 16 || 32 % bits != 0 {
+    if group_size == 0
+        || !cols.is_multiple_of(group_size)
+        || bits == 0
+        || bits > 16
+        || 32 % bits != 0
+    {
         return Err(InferError::Config(format!(
             "quantification affine impossible: shape=[{rows}, {cols}], group_size={group_size}, bits={bits}"
         )));
     }
     let lanes = 32 / bits;
-    if group_size % lanes != 0 {
+    if !group_size.is_multiple_of(lanes) {
         return Err(InferError::Config(format!(
             "quantification affine: group_size={group_size} non multiple de {lanes} codes par u32"
         )));
@@ -1086,8 +1091,8 @@ pub(crate) fn quantize_affine_bitstream_bf16(
     if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8)
         || group_size == 0
         || cols == 0
-        || cols % group_size != 0
-        || (cols * bits) % 32 != 0
+        || !cols.is_multiple_of(group_size)
+        || !(cols * bits).is_multiple_of(32)
     {
         return Err(InferError::Config(format!(
             "quantification affine bitstream impossible: cols={cols}, group_size={group_size}, bits={bits}"
@@ -1276,7 +1281,7 @@ fn affine_params(
         )));
     }
     let cols = cols_times_bits / bits;
-    if cols % group_size != 0 {
+    if !cols.is_multiple_of(group_size) {
         return Err(InferError::Shape(format!(
             "cols={cols} non divisible par group_size={group_size}"
         )));

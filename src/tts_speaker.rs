@@ -119,7 +119,7 @@ impl TtsSpeakerEncoder {
         kernel: usize,
         dilation: usize,
     ) -> Result<Ncl> {
-        if scale == 0 || x.channels % scale != 0 {
+        if scale == 0 || !x.channels.is_multiple_of(scale) {
             return Err(InferError::Dimension(format!(
                 "Res2Net split invalide channels={} scale={scale}",
                 x.channels

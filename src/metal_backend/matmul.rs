@@ -444,7 +444,7 @@ impl MetalExecutor {
             crate::runtime_flags::dense_bf16_la_ba_gemm_enabled()
                 && crate::runtime_flags::dense_bf16_gemm_enabled()
                 && rows >= dense_bf16_gemm_min_batch()
-                && in_dim % 64 == 0
+                && in_dim.is_multiple_of(64)
         }) else {
             return Ok(None);
         };
@@ -534,7 +534,8 @@ impl MetalExecutor {
             checked_u32(in_dim, "bf16 qmv in_dim")?,
         ];
         // Le noyau à blocs de 256 garde l'ordre d'accumulation du qmv par ligne.
-        let stage = in_dim % 256 == 0 && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
+        let stage =
+            in_dim.is_multiple_of(256) && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
         // Plusieurs lignes (vérification MTP/DFlash) : le bloc de poids est lu une
         // fois pour R ≤ 16 lignes au lieu d'une, même arithmétique par ligne.
         let rows = (stage && batch > 1 && crate::runtime_flags::dense_bf16_qmv_rows_enabled())
@@ -1664,14 +1665,14 @@ fn dense_bf16_gemm_min_batch() -> usize {
 pub(super) fn uses_dense_bf16_gemm_x1(batch: usize, in_dim: usize, out_dim: usize) -> bool {
     (crate::runtime_flags::decision_gemm_bf16_enabled()
         || crate::runtime_flags::dense_bf16_gemm_x1_enabled())
-        && out_dim % 128 == 0
+        && out_dim.is_multiple_of(128)
         && can_use_dense_bf16_gemm(batch, in_dim, out_dim)
 }
 
 fn can_use_dense_bf16_gemm(batch: usize, in_dim: usize, out_dim: usize) -> bool {
     batch >= dense_bf16_gemm_min_batch()
-        && in_dim % 64 == 0
-        && out_dim % 64 == 0
+        && in_dim.is_multiple_of(64)
+        && out_dim.is_multiple_of(64)
         && crate::runtime_flags::dense_bf16_gemm_enabled()
 }
 

@@ -183,8 +183,8 @@ impl DiarizationConfig {
     fn validate(&self) -> Result<()> {
         if self.hidden_size == 0
             || self.heads == 0
-            || self.hidden_size % self.heads != 0
-            || (self.hidden_size / self.heads) % 2 != 0
+            || !self.hidden_size.is_multiple_of(self.heads)
+            || !(self.hidden_size / self.heads).is_multiple_of(2)
             || self.subsampling == 0
             || self.num_mel_bins == 0
             || self.head_hidden == 0
