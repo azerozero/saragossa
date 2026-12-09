@@ -51,8 +51,8 @@ pixels for Qwen3.8/3.6; maximum 1,638,400 for THX and d3. The d3 processor
 file announces a higher maximum: its local runtime contract imposes 1,638,400.
 The SHA of this source file is kept, without running it.
 
-`smart_resize` first rounds H/32 and W/32 to the **even half** (round half to
-even), as Python does, then multiplies by 32. Above the maximum, use `floor`
+`smart_resize` first rounds H/32 and W/32 to the nearest integer, **ties to
+even**, as Python does, then multiplies by 32. Above the maximum, use `floor`
 after proportional reduction, with each dimension at least 32; below the
 minimum, use `ceil` after proportional enlargement. A ratio above 200 is
 rejected. The reference backend is torchvision, **antialiased** bicubic.

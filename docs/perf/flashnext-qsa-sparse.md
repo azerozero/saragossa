@@ -63,7 +63,7 @@ The generic arena kernel (`rms_norm_rope_heads_decode_f32`) computes
 This kernel also serves the resident Qwen paths. This branch does not touch
 it; a separate effort will measure its effect beyond 32k.
 `flash_next_rope_decode_matches_cpu_at_long_positions` keeps the old kernel
-as a witness.
+as a control.
 
 ## Session
 
@@ -94,7 +94,7 @@ as a witness.
 |---|---|---|
 | radix top-512, massive-tie cases | `select_for_query` | identical |
 | sparse QSA layer, budget 64, 200 tokens (133 sparse steps) | CPU `qsa` | ≤ 1e-5; a step whose selection is justified by a near-tie skips the output comparison (none in this test) |
-| RoPE at 5, 2051, 32k, 131k, 262k, d128 and d256 | `rms_norm_1p` + `rope_in_place` | gate 1e-5, measured ≤ 1.2e-7; the arena kernel, as witness, exceeds 1e-4 |
+| RoPE at 5, 2051, 32k, 131k, 262k, d128 and d256 | `rms_norm_1p` + `rope_in_place` | gate 1e-5, measured ≤ 1.2e-7; the arena kernel, as control, exceeds 1e-4 |
 
 ### QSA near-tie rule
 

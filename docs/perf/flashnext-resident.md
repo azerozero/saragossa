@@ -102,7 +102,7 @@ diverge in the native chain. The gate is therefore twofold.
      top-10 threshold, is at most 1e-6.
    - The GPU only swaps the pair at the threshold there (k-th ↔ (k+1)-th CPU
      expert).
-   - Beyond it, the native pass is a published witness.
+   - Beyond it, the native pass is a published control.
 2. **Forced-routing pass.** At points with a probability margin ≤ threshold,
    the GPU MoE receives the CPU's experts. This goes through
    `force_next_topk`, compiled and enabled only under `cfg(test)`.
@@ -134,9 +134,9 @@ Probability margin points:
 | forced ≤ 1e-6 | 64 | 1.4e-5 | 1.0e-8 | 0 | 0 | 0 |
 | forced ≤ 1e-6 | 256 | 7.0e-5 | 1.0e-8 | 0 | 0 | 0 |
 | forced ≤ 1e-6 | 2051 | 9.1e-4 | 1.0e-8 | 0 | 0 | 0: **green** |
-| native (witness) | 64 | 1.4e-5 | 1.0e-8 | 0 | 0 | — |
-| native (witness) | 256 | 2.1e-1 | 1.35e-1 | 1 | 167 | — |
-| native (witness) | 2051 | 1.25 | 1.35e-1 | 26 | 1962 | — |
+| native (control) | 64 | 1.4e-5 | 1.0e-8 | 0 | 0 | — |
+| native (control) | 256 | 2.1e-1 | 1.35e-1 | 1 | 167 | — |
+| native (control) | 2051 | 1.25 | 1.35e-1 | 26 | 1962 | — |
 | early mutation (token 38, layer 18, margin 8.6e-3) | 46 | 9.4e-2 | 4.2e-3 | — | — | red, as expected |
 | late mutation (token 132, layer 22, margin 8.9e-3) | 140 | 1.48e-1 | 1.22e-1 | — | — | red, as expected |
 
@@ -145,10 +145,10 @@ Probability margin points:
 - **Native pass: green check.** It stays under 1e-3, with identical argmax,
   up to the first flip, at **token 89, layer 15**. The margin there is
   **2.1e-7**, and the swap is exactly the pair at the threshold.
-- **Beyond that flip, witness only.** There are 12,480 differing routing
+- **Beyond that flip, control only.** There are 12,480 differing routing
   points, 5998 of them limited to the pair at the threshold. Their inputs are
   already contaminated: the gap goes through the DeltaNet recurrent state and
-  the KV of the following layers, then grows with depth. This witness proves
+  the KV of the following layers, then grows with depth. This control proves
   nothing beyond the check above. The correctness of that zone rests on the
   forced pass.
 - **Forced pass ≤ 1e-6, gap per layer over 2051 tokens.** It stays around 1e-5

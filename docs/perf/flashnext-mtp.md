@@ -260,7 +260,7 @@ work, which has no amortization for lack of a row-wise kernel):
 - **weight matmuls**: strict ρ(R) measured per shape, on distinct weights
   read from DRAM;
 - **hc Down**: single-row time of the production split-K, multiplied by the
-  ρ(R) of the generic matmul of the same shape (witness: there is no row-wise
+  ρ(R) of the generic matmul of the same shape (reference: there is no row-wise
   split-K);
 - **routed experts**: union of the distinct experts, each read once.
   Factor = `Σ_m N_m · ρ_expert(m) / 10`, where:

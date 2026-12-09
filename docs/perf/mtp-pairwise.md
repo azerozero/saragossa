@@ -1025,7 +1025,7 @@ The three rounds of each case go the same way. Verification per turn: 65-66 ms
 (tree, 9 rows) against 67-68 ms (full-block chain) at 4k, 67-71 against 72 ms at
 32k. The MTP arm is not coupled by seed to the other two (it consumes randomness for
 its drafts, the acceptance and the residual): its texts differ, those of C and T
-follow the AR. With top-k 20, sampled MTP goes through the pairwise distribution
+follow the AR. With top-k 20, sampled MTP goes through the (token, probability) pair distribution
 (CPU sort of the vocabulary per row) and barely exceeds AR (~32 tok/s, not
 remeasured here): part of the T/M gap comes from this path.
 

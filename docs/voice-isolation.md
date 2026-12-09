@@ -70,7 +70,7 @@ convolutions causal in time, BatchNorm folded in evaluation, `eps = 1e-5`):
 | `df_fc_emb` | grouped linear (32 groups) 3 072 → 512, ReLU, added to flattened `e3` `[F][C]` |
 | `enc.emb_gru` | grouped linear 512 → 256 (16 groups, ReLU), GRU 256, linear 256 → 512 (ReLU) |
 | `lsnr_fc` | `sigmoid(W·emb) · 50 − 15` (local SNR, not used for the output) |
-| `erb_dec` | 2-layer GRU (same envelope), then U-Net: `convt3(conv3p(e3) + emb)`, `convt2(conv2p(e2) + ·)`, `convt1(conv1p(e1) + ·)`, `conv0_out(conv0p(e0) + ·)`; `convt1/2` are depthwise 1×3 stride 2 transposed convolutions (padding 1, output_padding 1) + 1×1; `conv0_out` ends with a sigmoid |
+| `erb_dec` | 2-layer GRU (same wrapper), then U-Net: `convt3(conv3p(e3) + emb)`, `convt2(conv2p(e2) + ·)`, `convt1(conv1p(e1) + ·)`, `conv0_out(conv0p(e0) + ·)`; `convt1/2` are depthwise 1×3 stride 2 transposed convolutions (padding 1, output_padding 1) + 1×1; `conv0_out` ends with a sigmoid |
 | mask | 32 ERB gains expanded to 481 bins by the 0/1 matrix `erb_inv_fb` |
 | `df_dec` | grouped linear 512 → 256 (8 groups, ReLU), 2-layer GRU, plus `df_skip` (512 → 256); `tanh(df_out)` gives 96 × 10 values, to which `df_convp` is added (5×1 conv in 2 groups on `c0`, + 1×1, BN, ReLU) |
 | deep filtering | for the first 96 bins: `Y[τ, f] = Σₙ X[τ − 2 + n, f] · C[n, τ, f]`, n = 0..4, complex product without conjugation |
