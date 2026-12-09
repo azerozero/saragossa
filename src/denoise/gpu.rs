@@ -1,25 +1,25 @@
-//! Réseau DeepFilterNet3 en lot sur GPU Metal, pour le débruitage hors ligne.
+//! Batched DeepFilterNet3 network on the Metal GPU, for offline denoising.
 //!
-//! Les entrées de tout le fichier sont connues d'avance : convolutions et
-//! linéaires traitent toutes les trames d'un morceau en un dispatch, et chaque
-//! GRU parcourt sa boucle temporelle dans un seul noyau persistant (un
-//! threadgroup, état caché en mémoire threadgroup). En flux, un hop coûte
-//! ~35 dispatchs dépendants et le GPU ne gagne rien (`gpu_probe`).
+//! The inputs of the whole file are known in advance: convolutions and
+//! linears process all the frames of a chunk in one dispatch, and each GRU
+//! runs its time loop in a single persistent kernel (one threadgroup, hidden
+//! state in threadgroup memory). When streaming, one hop costs ~35 dependent
+//! dispatches and the GPU gains nothing (`gpu_probe`).
 //!
-//! Identité au bit avec [`Math::Common`](super::layers::Math) sur CPU : chaque
-//! sortie est calculée par un seul thread, dans l'ordre de sommation du CPU
-//! (huit accumulateurs de `layers::dot`, boucles de `Conv::forward`), sans
-//! fast-math ni contraction FMA, et `exact_math` remplace la libm des deux côtés.
+//! Bit-identical to [`Math::Common`](super::layers::Math) on the CPU: each
+//! output is computed by a single thread, in the CPU summation order (the
+//! eight accumulators of `layers::dot`, the loops of `Conv::forward`), without
+//! fast-math or FMA contraction, and `exact_math` replaces libm on both sides.
 //!
-//! NOTE: deux hypothèses ne sont garanties que par la mesure, pas par la
-//! spécification MSL : la division `/` hors fast-math est correctement arrondie
-//! comme sur CPU, et aucun sous-normal n'apparaît (le GPU pourrait les vider à
-//! zéro ; `exact_math` borne ses exposants pour cela, mais un produit
-//! activation × poids minuscule reste possible). Le test synthétique et
-//! `dfn3_gpu_long_file_bit_exact_and_speed` (293 s, identique au bit) les
-//! vérifient ; une dérive y apparaîtrait comme une différence de bits.
+//! NOTE: two assumptions are guaranteed only by measurement, not by the MSL
+//! specification: the `/` division outside fast-math is correctly rounded
+//! as on the CPU, and no subnormal appears (the GPU could flush them to
+//! zero; `exact_math` bounds its exponents for that reason, but a tiny
+//! activation × weight product remains possible). The synthetic test and
+//! `dfn3_gpu_long_file_bit_exact_and_speed` (293 s, bit-identical) check
+//! them; any drift would show up there as a bit difference.
 //!
-//! Le LSNR n'est pas calculé : `DfStream::last_lsnr` reste à 0 sur ce chemin.
+//! The LSNR is not computed: `DfStream::last_lsnr` stays at 0 on this path.
 
 use std::sync::OnceLock;
 
@@ -37,11 +37,11 @@ use crate::metal_backend::{
 };
 use crate::{InferError, Result};
 
-/// Pas de réseau par command buffer : borne la mémoire (~100 Mo pour `c0`).
-/// Les tests passent des frontières de morceau sur un clip court.
+/// Network steps per command buffer: bounds memory (~100 MB for `c0`).
+/// The tests cross chunk boundaries on a short clip.
 const CHUNK: usize = if cfg!(test) { 64 } else { 4096 };
-/// Pas de contexte recalculés en tête de morceau : 4 trames de `c0` pour
-/// `df_convp` (kt = 5), chacune sur 2 trames de spectre de plus (kt = 3).
+/// Context steps recomputed at the head of a chunk: 4 frames of `c0` for
+/// `df_convp` (kt = 5), each on 2 more spectrum frames (kt = 3).
 const PREFIX: usize = 6;
 const GATES: usize = 3 * HIDDEN;
 
@@ -86,7 +86,7 @@ kernel void dfn_conv(
     for (int cl = 0; cl < cig; ++cl) {
         const int ci = g * cig + cl;
         for (int dt = 0; dt < kt; ++dt) {
-            // Trame nulle : le CPU y ajoute des produits nuls, sans effet.
+            // Zero frame: the CPU adds zero products there, which has no effect.
             const int tau = t - kt + 1 + dt;
             if (tau < zb) { continue; }
             device const float* xr = x + (tau * cin + ci) * fin;
@@ -177,7 +177,7 @@ kernel void dfn_to_fc(
     y[t * c * f + fi * c + ci] = x[t * c * f + idx];
 }
 
-// a += b (mode 0) ou a += max(b, 0) (mode 1). p = [n, rows, mode]
+// a += b (mode 0) or a += max(b, 0) (mode 1). p = [n, rows, mode]
 kernel void dfn_add(
     device float* a [[buffer(0)]], device const float* b [[buffer(1)]],
     constant int* p [[buffer(2)]], uint2 gid [[thread_position_in_grid]]
@@ -204,8 +204,8 @@ kernel void dfn_coefs(
     c[t * nf * oc + idx] = dfx_tanh(c[t * nf * oc + idx]) + path[t * nf * oc + o * nf + f];
 }
 
-// Boucle temporelle complète d'un GRU (n = 256) par threadgroup de 3n threads ;
-// le threadgroup s traite la séquence s. gi inclut b_ih ; whh transposé [n][3n].
+// Full time loop of a GRU (n = 256) per threadgroup of 3n threads;
+// threadgroup s processes sequence s. gi includes b_ih; whh transposed [n][3n].
 // p = [rows]
 kernel void dfn_gru(
     device const float* gi0 [[buffer(0)]], device const float* w0 [[buffer(1)]],
@@ -259,7 +259,7 @@ struct Pipelines {
     gru: ComputePipelineState,
 }
 
-/// Activation `[lignes][width]` ; `row0` décale toutes les liaisons d'un encodage.
+/// Activation `[rows][width]`; `row0` offsets all the bindings of an encoding.
 struct Buf {
     buffer: Buffer,
     width: usize,
@@ -312,19 +312,19 @@ struct Ctx<'a> {
     df_out: GLin,
 }
 
-/// GPU et noyaux compilés une fois par processus.
+/// GPU and kernels, compiled once per process.
 fn library() -> Result<(Device, Library)> {
     static CACHE: OnceLock<std::result::Result<(Device, Library), String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let device = Device::system_default().ok_or("aucun GPU Metal")?;
+            let device = Device::system_default().ok_or("no Metal GPU")?;
             let source = format!(
                 "#include <metal_stdlib>\nusing namespace metal;\n{}\n{KERNELS}",
                 super::exact_math::MSL
             );
-            // Le cache garde le message seul : `InferError` n'est pas `Clone`.
+            // The cache keeps only the message: `InferError` is not `Clone`.
             let library =
-                compile_library(&device, &source, false, "noyaux DFN3").map_err(|e| match e {
+                compile_library(&device, &source, false, "DFN3 kernels").map_err(|e| match e {
                     InferError::Metal(message) => message,
                     other => other.to_string(),
                 })?;
@@ -350,7 +350,7 @@ impl<'a> Ctx<'a> {
         };
         if p.gru.max_total_threads_per_threadgroup() < GATES as u64 {
             return Err(InferError::Metal(format!(
-                "dfn_gru: {} threads par threadgroup, {GATES} requis",
+                "dfn_gru: {} threads per threadgroup, {GATES} required",
                 p.gru.max_total_threads_per_threadgroup()
             )));
         }
@@ -394,14 +394,14 @@ impl<'a> Ctx<'a> {
                 b_hh: shared_f32_buffer(&device, &g.b_hh)?,
             })
         };
-        // Forme attendue par l'encodage de `run` : nombre de couches, sortie linéaire.
+        // Shape expected by the encoding of `run`: number of layers, linear output.
         let squeezed = |s: &SqueezedGru, layers: usize, out: bool| -> Result<GSqueezed> {
             if s.layers.len() != layers
                 || s.lin_out.is_some() != out
                 || s.layers.iter().any(|l| l.hidden != HIDDEN)
             {
                 return Err(InferError::Shape(format!(
-                    "GRU DFN3 inattendu : {layers} couche(s) de {HIDDEN}, sortie {out} attendues"
+                    "unexpected DFN3 GRU: {layers} layer(s) of {HIDDEN}, output {out} expected"
                 )));
             }
             Ok(GSqueezed {
@@ -432,7 +432,7 @@ impl<'a> Ctx<'a> {
 
     fn act(&self, rows: usize, width: usize) -> Result<Buf> {
         let bytes = u64::try_from(rows * width * 4)
-            .map_err(|_| InferError::Metal("activation DFN3 hors u64".into()))?;
+            .map_err(|_| InferError::Metal("DFN3 activation out of u64 range".into()))?;
         Ok(Buf {
             buffer: checked_buffer(&self.device, bytes, MTLResourceOptions::StorageModeShared)?,
             width,
@@ -440,10 +440,10 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Couche GRU, entrées `gi`, sorties `hs`, état porté d'un morceau à l'autre.
+/// GRU layer, inputs `gi`, outputs `hs`, state carried from one chunk to the next.
 type Seq<'s> = (&'s GGru, &'s Buf, &'s Buf, &'s Buffer);
 
-/// Encodeur à décalage de lignes : toutes les activations sont liées à partir de `row0`.
+/// Row-offset encoder: all activations are bound starting at `row0`.
 struct Enc<'e> {
     enc: &'e ComputeCommandEncoderRef,
     row0: usize,
@@ -469,7 +469,7 @@ impl Enc<'_> {
         );
     }
 
-    /// `Conv::forward` sur toutes les lignes ; `tmp` reçoit la conv avant la 1×1.
+    /// `Conv::forward` over all rows; `tmp` receives the conv before the 1×1.
     #[allow(clippy::too_many_arguments)]
     fn conv(&self, p: &Pipelines, c: &GConv, x: &Buf, tmp: &Buf, y: &Buf, fin: usize, zb: i32) {
         let s = c.src;
@@ -537,10 +537,10 @@ impl Enc<'_> {
         self.grid(&p.add, a.width);
     }
 
-    /// Une séquence GRU, ou deux côte à côte (un threadgroup chacune).
+    /// One GRU sequence, or two side by side (one threadgroup each).
     fn gru(&self, p: &Pipelines, first: Seq, second: Option<Seq>) {
         self.enc.set_compute_pipeline_state(&p.gru);
-        // Sans seconde séquence, ses liaisons répètent la première (threadgroup absent).
+        // Without a second sequence, its bindings repeat the first one (threadgroup absent).
         for (slot, (g, gi, hs, st)) in [first, second.unwrap_or(first)].into_iter().enumerate() {
             let base = 5 * slot as u64;
             self.bind(base, gi);
@@ -557,11 +557,11 @@ impl Enc<'_> {
     }
 }
 
-/// Sorties du réseau pour les `erb.len() / NB_ERB` pas : masques et coefficients DF.
+/// Network outputs for the `erb.len() / NB_ERB` steps: masks and DF coefficients.
 pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
     let steps = erb.len() / NB_ERB;
     if cplx.len() != steps * 2 * NB_DF {
-        return Err(InferError::Dimension("features DFN3 incohérentes".into()));
+        return Err(InferError::Dimension("inconsistent DFN3 features".into()));
     }
     let ctx = Ctx::new(net)?;
     let c = &ctx;
@@ -593,7 +593,7 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
     let mut start = 0;
     while start < steps {
         let tc = CHUNK.min(steps - start);
-        // Ligne locale j ↔ pas global start − PREFIX + j ; pas négatifs nuls.
+        // Local row j ↔ global step start − PREFIX + j; negative steps are zero.
         let fill = |src: &[f32], width: usize| {
             let mut v = vec![0.0_f32; (tc + PREFIX) * width];
             let lo = start.saturating_sub(PREFIX);
@@ -606,7 +606,7 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
         let cb = c.queue.new_command_buffer();
         let raw = cb.new_compute_command_encoder();
         let p = &c.p;
-        // Encodeur : toutes les lignes, contexte compris.
+        // Encoder: all rows, context included.
         let all = Enc {
             enc: raw,
             row0: 0,
@@ -618,7 +618,7 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
         all.conv(p, &c.erb_conv[3], &e2, &tmp, &e3, NB_ERB / 4, 0);
         all.conv(p, &c.df_conv0, &specx, &tmp, &c0, NB_DF, 0);
         all.conv(p, &c.df_conv1, &c0, &tmp, &c1, NB_DF, 0);
-        // Pas utiles seulement.
+        // Useful steps only.
         let e = Enc {
             enc: raw,
             row0: PREFIX,
@@ -634,7 +634,7 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
         if let Some(lo) = &c.enc.lin_out {
             e.linear(p, lo, &hs, &emb, true);
         }
-        // Décodeurs ERB et DF : leurs GRU tournent côte à côte.
+        // ERB and DF decoders: their GRUs run side by side.
         e.linear(p, &c.erb.lin_in, &emb, &h_in, true);
         e.linear(p, &c.df.lin_in, &emb, &h_in2, true);
         e.linear(p, &c.erb.layers[0].ih, &h_in, &gi, false);
@@ -668,11 +668,11 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
         e.conv(p, &c.convp[0], &e0, &tmp, &t32, NB_ERB, 0);
         e.add(p, &t32, &x32, false);
         e.conv(p, &c.conv0_out, &t32, &tmp, &mask, NB_ERB, 0);
-        // Décodeur DF.
+        // DF decoder.
         e.linear(p, &c.df_skip, &emb, &skip, false);
         e.add(p, &hs3, &skip, false);
         e.linear(p, &c.df_out, &hs3, &coefs, false);
-        // c0 aux pas globaux négatifs vaut zéro (historique CPU vierge).
+        // c0 at negative global steps is zero (blank CPU history).
         let zb = -(start.min(PREFIX) as i32);
         e.conv(p, &c.df_convp, &c0, &tmp, &path, NB_DF, zb);
         e.bind(0, &coefs);
@@ -697,7 +697,7 @@ pub(super) fn run(net: &Network, erb: &[f32], cplx: &[f32]) -> Result<(Vec<f32>,
     Ok((out_mask, out_coefs))
 }
 
-/// Sonde : µs GPU par pas de la boucle GRU persistante, `seqs` séquences côte à côte.
+/// Probe: GPU µs per step of the persistent GRU loop, `seqs` sequences side by side.
 #[cfg(test)]
 pub(super) fn gru_probe(net: &Network, steps: usize, seqs: usize) -> Result<f64> {
     let ctx = Ctx::new(net)?;

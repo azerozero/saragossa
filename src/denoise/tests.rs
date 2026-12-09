@@ -26,26 +26,26 @@ fn stft_round_trip_is_identity_after_one_hop() {
         synthesis.process(&spec, &mut hop);
         out.extend_from_slice(&hop);
     }
-    // Reconstruction parfaite retardée de N − H : Σ w² = 1 à 50 % de recouvrement.
+    // Perfect reconstruction delayed by N − H: Σ w² = 1 at 50 % overlap.
     let delay = FFT_SIZE - HOP_SIZE;
     let err = signal[..signal.len() - delay]
         .iter()
         .zip(&out[delay..])
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(err < 1e-5, "erreur de reconstruction {err}");
+    assert!(err < 1e-5, "reconstruction error {err}");
 }
 
-/// Oracle contre la référence PyTorch officielle (`tools/voice/dfn3_ref.py`).
+/// Oracle against the official PyTorch reference (`tools/voice/dfn3_ref.py`).
 ///
-/// Tolérances figées avant la première comparaison : f32 partout, mais ordres
-/// de sommation différents (8 accumulateurs contre BLAS) sur des produits de
-/// 3 072 termes et cinq GRU récurrents sur ~300 trames. L'erreur relative
-/// attendue est de l'ordre de 1e-5 ; une erreur de disposition des poids donne
-/// au mieux −20 dB. Seuils : features ≤ 1e-4 en absolu, masque ≤ 1e-3, sortie
-/// audio ≥ 60 dB de SNR contre la référence et ≤ 1e-3 en écart absolu.
+/// Tolerances fixed before the first comparison: f32 throughout, but different
+/// summation orders (8 accumulators versus BLAS) over products of 3,072 terms
+/// and five recurrent GRUs over ~300 frames. The expected relative error is
+/// around 1e-5; a weight layout error gives at best −20 dB. Thresholds:
+/// features ≤ 1e-4 absolute, mask ≤ 1e-3, audio output ≥ 60 dB SNR against
+/// the reference and ≤ 1e-3 absolute difference.
 #[test]
-#[ignore = "requiert SARAGOSSA_DFN3_DIR (dfn3.safetensors + golden.safetensors)"]
+#[ignore = "requires SARAGOSSA_DFN3_DIR (dfn3.safetensors + golden.safetensors)"]
 fn dfn3_matches_pytorch_reference() {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_DFN3_DIR") else {
         return;
@@ -55,7 +55,7 @@ fn dfn3_matches_pytorch_reference() {
     let audio = golden["audio"].data();
     let want = golden["out"].data();
 
-    // Features : rejoue l'analyse sur le signal paddé comme la référence.
+    // Features: replays the analysis on the padded signal like the reference.
     let mut planner = FftPlanner::new();
     let mut analysis = Analysis::new(&mut planner, &model.window);
     let mut features = dsp::FeatureState::new(model.widths.clone());
@@ -78,7 +78,7 @@ fn dfn3_matches_pytorch_reference() {
         }
     }
 
-    // Masque : pas réseau par pas réseau.
+    // Mask: network step by network step.
     let ref_mask = golden["mask"].data();
     let mut stream = model.stream();
     let mut mask_err = 0.0_f32;
@@ -111,17 +111,17 @@ fn dfn3_matches_pytorch_reference() {
         "dfn3 oracle: feat {feat_err:.2e} mask {mask_err:.2e} out {max_abs:.2e} SNR {snr:.1} dB"
     );
     assert!(feat_err <= 1e-4, "features {feat_err}");
-    assert!(mask_err <= 1e-3, "masque {mask_err}");
+    assert!(mask_err <= 1e-3, "mask {mask_err}");
     assert!(
         max_abs <= 1e-3 && snr >= 60.0,
-        "sortie {max_abs} / {snr} dB"
+        "output {max_abs} / {snr} dB"
     );
 }
 
-/// Latence CPU par hop de 10 ms (p50/p99/max) sur le clip doré, un seul thread.
-/// `SARAGOSSA_DFN3_MODEL` choisit le fichier de poids du dossier (variante faible latence).
+/// CPU latency per 10 ms hop (p50/p99/max) on the golden clip, single thread.
+/// `SARAGOSSA_DFN3_MODEL` selects the weights file in the directory (low-latency variant).
 #[test]
-#[ignore = "mesure ; requiert SARAGOSSA_DFN3_DIR"]
+#[ignore = "measurement; requires SARAGOSSA_DFN3_DIR"]
 fn dfn3_hop_latency() {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_DFN3_DIR") else {
         return;
@@ -211,14 +211,14 @@ fn config_reads_low_latency_metadata_and_defaults_to_std() {
     }
 }
 
-/// Oracle onnxruntime de DeepFilterNet3_ll (`tools/voice/dfn3_onnx_ref.py`).
+/// onnxruntime oracle of DeepFilterNet3_ll (`tools/voice/dfn3_onnx_ref.py`).
 ///
-/// Tolérances figées avant la première comparaison, celles de l'oracle
-/// PyTorch standard : masque et coefficients ≤ 1e-3, LSNR ≤ 1e-2 dB. Les
-/// features du golden sont rejouées telles quelles : sans anticipation, le
-/// pas τ lit la trame τ.
+/// Tolerances fixed before the first comparison, those of the standard
+/// PyTorch oracle: mask and coefficients ≤ 1e-3, LSNR ≤ 1e-2 dB. The golden
+/// features are replayed as they are: with no lookahead, step τ reads
+/// frame τ.
 #[test]
-#[ignore = "requiert SARAGOSSA_DFN3_LL_DIR (dfn3_ll.safetensors + golden_ll.safetensors)"]
+#[ignore = "requires SARAGOSSA_DFN3_LL_DIR (dfn3_ll.safetensors + golden_ll.safetensors)"]
 fn dfn3_ll_matches_onnxruntime() {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_DFN3_LL_DIR") else {
         return;
@@ -253,8 +253,8 @@ fn dfn3_ll_matches_onnxruntime() {
         }
         lsnr_err = lsnr_err.max((step.lsnr - lsnr[t]).abs());
     }
-    eprintln!("dfn3_ll oracle ORT: masque {mask_err:.2e} coefs {coef_err:.2e} lsnr {lsnr_err:.2e}");
-    assert!(mask_err <= 1e-3, "masque {mask_err}");
+    eprintln!("dfn3_ll oracle ORT: mask {mask_err:.2e} coefs {coef_err:.2e} lsnr {lsnr_err:.2e}");
+    assert!(mask_err <= 1e-3, "mask {mask_err}");
     assert!(coef_err <= 1e-3, "coefficients {coef_err}");
     assert!(lsnr_err <= 1e-2, "lsnr {lsnr_err}");
 }
@@ -277,7 +277,7 @@ fn enhance_preserves_partial_hops_and_matches_streaming() {
         let output = model.enhance(&input).unwrap();
         assert_eq!(output.len(), len);
         assert!(output.iter().all(|x| x.is_finite()));
-        // Oracle par flux : conserve le hop partiel et vide explicitement le retard.
+        // Streaming oracle: keeps the partial hop and explicitly drains the delay.
         let mut stream = model.stream();
         let mut reference = Vec::new();
         let mut hop = [0.0; HOP_SIZE];
@@ -299,7 +299,7 @@ fn enhance_preserves_partial_hops_and_matches_streaming() {
         if len > HOP_SIZE {
             assert!(
                 output.last().unwrap().abs() > 0.01,
-                "fin de signal perdue: {len}"
+                "end of signal lost: {len}"
             );
         }
     }
@@ -312,7 +312,7 @@ fn arbitrary_chunks_are_bit_exact_against_historical_batch() {
         let input: Vec<f32> = (0..len)
             .map(|i| ((i * 7919 % 997) as f32 - 498.0) / 997.0)
             .collect();
-        // Oracle indépendant : ancien batch, padding et compensation explicites.
+        // Independent oracle: old batch, with explicit padding and compensation.
         let mut padded = input.clone();
         padded.resize((len + FFT_SIZE).div_ceil(HOP_SIZE) * HOP_SIZE, 0.0);
         let mut raw = model.stream();
@@ -368,13 +368,13 @@ fn enhance_resampling_preserves_validation_without_tts() {
     assert!(converted.iter().all(|value| value.is_finite()));
 }
 
-/// Le mode multi-cœur exact parallélise tout sauf la récurrence des GRU :
-/// la sortie doit être identique bit à bit au chemin trame par trame, sur
-/// plusieurs blocs et un bloc final partiel.
+/// The exact multi-core mode parallelizes everything except the GRU
+/// recurrence: the output must be bit-identical to the frame-by-frame path,
+/// over several blocks and a partial final block.
 #[test]
 fn multicore_stream_is_bit_exact() {
     let model = synthetic::recurrent_model();
-    // 6,5 s : deux blocs entiers de 2,56 s et un reste.
+    // 6.5 s: two whole 2.56 s blocks and a remainder.
     let input: Vec<f32> = (0..6_u64 * 48_000 + 24_000)
         .map(|i| ((i * 7919 % 997) as f32 - 498.0) / 997.0 * 0.5)
         .collect();
@@ -399,7 +399,7 @@ fn gpu_enhance_is_bit_exact_against_cpu_common_math() {
         return;
     }
     let model = synthetic::recurrent_model();
-    // ~200 pas : traverse trois frontières de morceau GPU (64 pas en test).
+    // ~200 steps: crosses three GPU chunk boundaries (64 steps in test).
     let input: Vec<f32> = (0..200 * HOP_SIZE + 17)
         .map(|i| ((i * 7919 % 997) as f32 - 498.0) / 997.0 * 0.5)
         .collect();
@@ -410,22 +410,22 @@ fn gpu_enhance_is_bit_exact_against_cpu_common_math() {
     assert_eq!(bits(&gpu), bits(&cpu));
 }
 
-/// Sonde de l'étape 1 : boucle GRU persistante, µs par pas (hidden 256).
+/// Step 1 probe: persistent GRU loop, µs per step (hidden 256).
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "mesure GPU ; lancer sous le verrou GPU"]
+#[ignore = "GPU measurement; run under the GPU lock"]
 fn dfn3_gpu_gru_step_probe() {
     let model = synthetic::recurrent_model();
     for seqs in [1, 2] {
         let us = super::gpu::gru_probe(&model.net, 29_300, seqs).unwrap();
-        eprintln!("dfn3 GRU persistant, {seqs} séquence(s) : {us:.2} µs/pas");
+        eprintln!("dfn3 persistent GRU, {seqs} sequence(s): {us:.2} µs/step");
     }
 }
 
-/// Vitesse et identité sur un clip long réel : CPU historique, CPU commun, GPU.
+/// Speed and identity on a real long clip: historical CPU, common CPU, GPU.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "requiert SARAGOSSA_DFN3_DIR et SARAGOSSA_DFN3_LONG_WAV ; GPU sous verrou"]
+#[ignore = "requires SARAGOSSA_DFN3_DIR and SARAGOSSA_DFN3_LONG_WAV; GPU under lock"]
 fn dfn3_gpu_long_file_bit_exact_and_speed() {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_DFN3_DIR") else {
         return;
@@ -434,7 +434,7 @@ fn dfn3_gpu_long_file_bit_exact_and_speed() {
         std::env::var("SARAGOSSA_DFN3_LONG_WAV").ok(),
         "SARAGOSSA_DFN3_LONG_WAV",
     ) else {
-        eprintln!("skip: SARAGOSSA_DFN3_LONG_WAV absent");
+        eprintln!("skip: SARAGOSSA_DFN3_LONG_WAV missing");
         return;
     };
     let model = DeepFilterNet3::load(dir.join("dfn3.safetensors")).unwrap();
@@ -470,12 +470,12 @@ fn dfn3_gpu_long_file_bit_exact_and_speed() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     eprintln!(
-        "dfn3 {:.1} s : GPU {t_gpu:.2} s, CPU commun {t_common:.2} s, CPU libm {t_libm:.2} s ; \
-         GPU = commun sur {same}/{} échantillons ; commun vs libm : {differ} échantillons différents, SNR {:.1} dB, max {max_abs:.2e}",
+        "dfn3 {:.1} s: GPU {t_gpu:.2} s, CPU common {t_common:.2} s, CPU libm {t_libm:.2} s; \
+         GPU = common on {same}/{} samples; common vs libm: {differ} samples differ, SNR {:.1} dB, max {max_abs:.2e}",
         audio.len() as f64 / f64::from(SAMPLE_RATE),
         gpu.len(),
         10.0 * (signal / error.max(1e-30)).log10()
     );
     assert_eq!(gpu.len(), common.len());
-    assert_eq!(same, gpu.len(), "GPU différent du CPU commun");
+    assert_eq!(same, gpu.len(), "GPU differs from the common CPU");
 }

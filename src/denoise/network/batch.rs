@@ -1,12 +1,12 @@
-//! Pas du réseau sur un bloc de trames, multi-cœur et identique bit à bit à
-//! [`Network::step`] trame par trame.
+//! Network step over a block of frames, multi-core and bit-identical to
+//! [`Network::step`] frame by frame.
 //!
-//! Seuls les GRU portent un état d'une trame à l'autre. L'encodeur (convolutions
-//! causales sur des fenêtres d'entrée connues), les portes d'entrée des GRU et
-//! les décodeurs se calculent donc pour toutes les trames en parallèle ; la
-//! partie récurrente des GRU reste séquentielle. Chaque trame exécute les mêmes
-//! fonctions sur les mêmes entrées que le chemin trame par trame : seul l'ordre
-//! entre trames indépendantes change.
+//! Only the GRUs carry state from one frame to the next. The encoder (causal
+//! convolutions over known input windows), the GRU input gates and the
+//! decoders can therefore be computed for all frames in parallel; the
+//! recurrent part of the GRUs stays sequential. Each frame runs the same
+//! functions on the same inputs as the frame-by-frame path: only the order
+//! between independent frames changes.
 
 use std::thread;
 
@@ -14,8 +14,8 @@ use super::{ConvHist, Encoded, NetState, Network, StepOut};
 use crate::denoise::dsp::{NB_DF, NB_ERB};
 
 impl Network {
-    /// Équivalent de `k` appels à [`Network::step`], `erb` et `cplx` concaténant
-    /// les `k` trames d'entrée.
+    /// Equivalent to `k` calls to [`Network::step`], with `erb` and `cplx`
+    /// concatenating the `k` input frames.
     pub(crate) fn step_batch(
         &self,
         st: &mut NetState,
@@ -24,11 +24,11 @@ impl Network {
         threads: usize,
     ) -> Vec<StepOut> {
         let (k, math) = (erb.len() / NB_ERB, st.math);
-        // Les convolutions internes à noyau temporel > 1 porteraient un état
-        // d'une trame à l'autre : ce chemin ne couvre que DFN3 standard.
+        // Internal convolutions with a temporal kernel > 1 would carry state
+        // from one frame to the next: this path only covers standard DFN3.
         debug_assert!(
             self.is_std(),
-            "invariant: pas multi-cœur réservé à DFN3 standard"
+            "invariant: multi-core step is reserved for standard DFN3"
         );
         if k == 0 {
             return Vec::new();
@@ -63,7 +63,7 @@ impl Network {
                 self.df_gru.input_gates(&emb[t]),
             )
         });
-        // Les deux GRU de décodeur ne dépendent que de `emb` : un cœur chacun.
+        // The two decoder GRUs depend only on `emb`: one core each.
         let (h_erb, h_df) = (&mut st.h_erb, &mut st.h_df);
         let (d, c) = thread::scope(|scope| {
             let df = scope.spawn(|| {
@@ -109,7 +109,7 @@ impl Network {
     }
 }
 
-/// Fenêtres causales : `hist[1..]` (les `kt − 1` trames passées) suivies des nouvelles trames.
+/// Causal windows: `hist[1..]` (the `kt − 1` past frames) followed by the new frames.
 fn window_source<'a>(hist: &'a [Vec<f32>], frames: &'a [f32], len: usize) -> Vec<&'a [f32]> {
     hist[1..]
         .iter()
@@ -118,7 +118,7 @@ fn window_source<'a>(hist: &'a [Vec<f32>], frames: &'a [f32], len: usize) -> Vec
         .collect()
 }
 
-/// Laisse dans `hist` les `kt` dernières trames, comme `k` appels à `push`.
+/// Leaves the last `kt` frames in `hist`, like `k` calls to `push`.
 fn slide(hist: &mut Vec<Vec<f32>>, frames: &[f32], len: usize) {
     let kt = hist.len();
     let tail: Vec<Vec<f32>> = window_source(hist, frames, len)
@@ -131,7 +131,7 @@ fn slide(hist: &mut Vec<Vec<f32>>, frames: &[f32], len: usize) {
     *hist = tail;
 }
 
-/// `(0..n).map(f)` réparti en tranches contiguës sur `threads` cœurs.
+/// `(0..n).map(f)` split into contiguous slices across `threads` cores.
 fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let chunk = n.div_ceil(threads.max(1)).max(1);
     let f = &f;
@@ -144,7 +144,7 @@ fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> 
     })
 }
 
-/// Relance dans l'appelant la panique d'un fil de calcul.
+/// Re-raises a compute thread's panic in the caller.
 fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
     handle
         .join()

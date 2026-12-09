@@ -1,8 +1,8 @@
-//! Filtre polyphase du batch TTS, avec historique et phase bornés.
+//! Polyphase filter for the TTS batch, with bounded history and phase.
 use crate::{InferError, Result};
 use std::collections::VecDeque;
 
-/// Rééchantillonneur mono FIR conservant sa phase entre morceaux.
+/// Mono FIR resampler that keeps its phase across chunks.
 pub struct StreamResampler {
     taps: Vec<f64>,
     samples: VecDeque<f32>,
@@ -13,10 +13,10 @@ pub struct StreamResampler {
 }
 
 impl StreamResampler {
-    /// Construit le même filtre Kaiser que `crate::denoise::resample`.
+    /// Builds the same Kaiser filter as `crate::denoise::resample`.
     ///
     /// # Errors
-    /// Refuse une fréquence hors de la plage WAV.
+    /// Rejects a rate outside the WAV range.
     pub fn new(from: u32, to: u32) -> Result<Self> {
         for rate in [from, to] {
             crate::wire_audio::validate_wav_limits(rate, 1, 0).map_err(InferError::Audio)?;
@@ -39,13 +39,13 @@ impl StreamResampler {
         })
     }
 
-    /// Rend la sortie disponible, en attendant l'anticipation du FIR.
+    /// Returns the available output, while waiting for the FIR lookahead.
     ///
     /// # Errors
-    /// Refuse un appel après la fin du flux.
+    /// Rejects a call after the end of the stream.
     pub fn push(&mut self, input: &[f32]) -> Result<Vec<f32>> {
         if self.finished {
-            return Err(InferError::Config("rééchantillonneur clos".into()));
+            return Err(InferError::Config("resampler closed".into()));
         }
         if self.up == self.down {
             return Ok(input.to_vec());
@@ -60,7 +60,7 @@ impl StreamResampler {
         Ok(out)
     }
 
-    /// Complète le filtre avec des zéros ; la longueur reste ceil(n × to/from).
+    /// Flushes the filter with zeros; the length stays ceil(n × to/from).
     pub fn finish(&mut self) -> Vec<f32> {
         if self.finished {
             return Vec::new();

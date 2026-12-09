@@ -1,25 +1,25 @@
-//! `exp`, sigmoïde et `tanh` déterministes, communs au CPU et au GPU.
+//! Deterministic `exp`, sigmoid and `tanh`, shared by the CPU and the GPU.
 //!
-//! La libm d'Apple et les fonctions Metal n'arrondissent pas pareil ; seules
-//! les opérations IEEE de base (+, −, ×, ÷, arrondi à l'entier pair) donnent le
-//! même résultat au bit près des deux côtés. Les fonctions ci-dessous n'utilisent
-//! qu'elles, dans le même ordre que leur jumelle MSL [`MSL`], compilée sans
-//! fast-math ni contraction FMA. Les bornes ±80 évitent tout sous-normal, que le
-//! GPU pourrait vider à zéro.
+//! Apple's libm and the Metal functions do not round the same way; only the
+//! basic IEEE operations (+, −, ×, ÷, round to nearest even) give a
+//! bit-identical result on both sides. The functions below use only those,
+//! in the same order as their MSL twin [`MSL`], compiled without fast-math or
+//! FMA contraction. The ±80 bounds avoid any subnormal, which the GPU could
+//! flush to zero.
 
 const LOG2E: f32 = std::f32::consts::LOG2_E;
-// Cody-Waite : `n · LN2_HI` est exact pour |n| < 2⁸.
+// Cody-Waite: `n · LN2_HI` is exact for |n| < 2⁸.
 const LN2_HI: f32 = f32::from_bits(0x3f31_7200);
 const LN2_LO: f32 = f32::from_bits(0x35bf_be8e);
 
-/// `eˣ` avec `x` borné à ±80 ; erreur de quelques ulp.
+/// `eˣ` with `x` clamped to ±80; error of a few ulp.
 pub(crate) fn exp(x: f32) -> f32 {
-    // Identique au ternaire MSL pour tout x, NaN compris.
+    // Same as the MSL ternary for every x, NaN included.
     let x = x.clamp(-80.0, 80.0);
     let n = (x * LOG2E).round_ties_even();
     let r = x - n * LN2_HI;
     let r = r - n * LN2_LO;
-    // Taylor d'ordre 7 sur |r| ≤ ln2/2 : reste < 1 ulp.
+    // Order-7 Taylor on |r| ≤ ln2/2: remainder < 1 ulp.
     let mut p = 1.0 / 5040.0;
     p = p * r + 1.0 / 720.0;
     p = p * r + 1.0 / 120.0;
@@ -45,7 +45,7 @@ pub(crate) fn tanh(x: f32) -> f32 {
     }
 }
 
-/// Jumelle MSL des fonctions ci-dessus, à inclure dans une source Metal.
+/// MSL twin of the functions above, to be included in a Metal source.
 #[cfg(gpu_metal)]
 pub(crate) const MSL: &str = r"
 static inline float dfx_exp(float x) {

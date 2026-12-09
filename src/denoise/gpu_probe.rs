@@ -1,12 +1,12 @@
-//! Sonde de latence GPU par hop : même graphe de dépendances que DeepFilterNet3.
+//! Per-hop GPU latency probe: same dependency graph as DeepFilterNet3.
 //!
-//! Ce n'est pas un port Metal du modèle : chaque couche est remplacée par un
-//! produit matrice-vecteur de même nombre de MAC, enchaîné en série dans un
-//! command buffer par hop. La mesure borne par en dessous le coût d'un port
-//! GPU réel (dispatch, attente et exécution d'environ 40 noyaux dépendants).
+//! This is not a Metal port of the model: each layer is replaced by a
+//! matrix-vector product with the same MAC count, chained serially in one
+//! command buffer per hop. The measurement is a lower bound on the cost of a
+//! real GPU port (dispatch, wait and execution of about 40 dependent kernels).
 //!
-//! NOTE: l'attente passe par `commit_and_wait` (statut vérifié, part GPU) :
-//! à part GPU 100 %, le surcoût par command buffer est de quelques lectures.
+//! NOTE: the wait goes through `commit_and_wait` (status checked, GPU share):
+//! at a 100 % GPU share, the per-command-buffer overhead is a few reads.
 
 use metal::{Device, MTLResourceOptions, MTLSize};
 
@@ -16,13 +16,13 @@ use crate::metal_backend::{
 };
 use crate::Result;
 
-/// (lignes, colonnes) des produits équivalents d'un pas DFN3, dans l'ordre du graphe.
+/// (rows, columns) of the equivalent products of one DFN3 step, in graph order.
 const LAYERS: &[(u64, u64)] = &[
     (2048, 9),  // erb_conv0
     (1024, 67), // erb_conv1 (dw + 1×1)
     (512, 67),  // erb_conv2
     (512, 67),  // erb_conv3
-    (6144, 9),  // df_conv0 groupée
+    (6144, 9),  // df_conv0 grouped
     (6144, 64), // df_conv0 1×1
     (3072, 67), // df_conv1
     (512, 96),  // df_fc_emb
@@ -50,9 +50,9 @@ const LAYERS: &[(u64, u64)] = &[
     (768, 256), // df GRU l1 hh
     (256, 32),  // df_skip
     (960, 16),  // df_out
-    (960, 160), // df_convp groupée
+    (960, 160), // df_convp grouped
     (960, 10),  // df_convp 1×1
-    (481, 32),  // masque ERB + filtre profond
+    (481, 32),  // ERB mask + deep filter
 ];
 
 const SRC: &str = r"
@@ -75,10 +75,10 @@ fn stats(mut v: Vec<f64>) -> (f64, f64) {
 }
 
 #[test]
-#[ignore = "mesure GPU ; lancer sous le verrou GPU"]
+#[ignore = "GPU measurement; run under the GPU lock"]
 fn dfn3_gpu_hop_latency_probe() -> Result<()> {
-    let device = Device::system_default().expect("invariant: GPU Metal présent");
-    let lib = compile_library(&device, SRC, true, "sonde DFN3")?;
+    let device = Device::system_default().expect("invariant: Metal GPU present");
+    let lib = compile_library(&device, SRC, true, "DFN3 probe")?;
     let pso = pipeline(&lib, &device, "matvec")?;
     let queue = device.new_command_queue();
     let shared = MTLResourceOptions::StorageModeShared;
@@ -122,8 +122,8 @@ fn dfn3_gpu_hop_latency_probe() -> Result<()> {
     }
     let ((e50, e99), (w50, w99), (g50, g99)) = (stats(empty), stats(wall), stats(gpu));
     eprintln!(
-        "dfn3 GPU sonde ({} noyaux, {:.2} MMAC/hop) : CB vide p50 {e50:.0} µs p99 {e99:.0} ; \
-         hop mur p50 {w50:.0} µs p99 {w99:.0} ; temps GPU p50 {g50:.0} µs p99 {g99:.0}",
+        "dfn3 GPU probe ({} kernels, {:.2} MMAC/hop): empty CB p50 {e50:.0} µs p99 {e99:.0}; \
+         hop wall p50 {w50:.0} µs p99 {w99:.0}; GPU time p50 {g50:.0} µs p99 {g99:.0}",
         LAYERS.len(),
         macs as f64 / 1e6
     );

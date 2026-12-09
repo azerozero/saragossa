@@ -1,32 +1,32 @@
-//! STFT, iSTFT et features ERB de DeepFilterNet3, portés de `libDF/src/lib.rs`.
+//! STFT, iSTFT and ERB features of DeepFilterNet3, ported from `libDF/src/lib.rs`.
 //!
-//! Le STFT de libDF est « temps réel » : chaque trame concatène les `N - H`
-//! derniers échantillons et le nouveau hop de `H` échantillons, sans centrage.
-//! La normalisation `1 / (N² / 2H)` est appliquée en analyse seulement ; la
-//! synthèse est une iFFT non normalisée, fenêtrée puis sommée par overlap-add.
+//! The libDF STFT is "real time": each frame concatenates the last `N - H`
+//! samples and the new hop of `H` samples, without centering. The
+//! `1 / (N² / 2H)` normalization is applied in analysis only; synthesis is
+//! an unnormalized iFFT, windowed and then summed by overlap-add.
 
 use std::sync::Arc;
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
-/// Fréquence d'échantillonnage du modèle.
+/// Model sample rate.
 pub const SAMPLE_RATE: u32 = 48_000;
-/// Taille de FFT et de fenêtre (20 ms).
+/// FFT and window size (20 ms).
 pub const FFT_SIZE: usize = 960;
-/// Pas d'analyse (10 ms).
+/// Analysis hop (10 ms).
 pub const HOP_SIZE: usize = 480;
-/// Nombre de bins de fréquence.
+/// Number of frequency bins.
 pub const FREQ_BINS: usize = FFT_SIZE / 2 + 1;
-/// Nombre de bandes ERB.
+/// Number of ERB bands.
 pub const NB_ERB: usize = 32;
-/// Nombre de bins basses fréquences filtrés par deep filtering.
+/// Number of low-frequency bins filtered by deep filtering.
 pub const NB_DF: usize = 96;
-/// Coefficient du lissage exponentiel des normalisations : `round(exp(-H/sr/τ), 3)` avec τ = 1 s.
+/// Exponential smoothing coefficient of the normalizations: `round(exp(-H/sr/τ), 3)` with τ = 1 s.
 const NORM_ALPHA: f32 = 0.99;
 const MIN_NB_ERB_FREQS: usize = 2;
 
-/// Fenêtre de Vorbis `sin(π/2 · sin²(π(n + ½)/N))`, de somme des carrés constante à 50 %.
+/// Vorbis window `sin(π/2 · sin²(π(n + ½)/N))`, whose squares sum to a constant at 50 % overlap.
 pub(crate) fn vorbis_window() -> Vec<f32> {
     let half = (FFT_SIZE / 2) as f64;
     (0..FFT_SIZE)
@@ -45,7 +45,7 @@ fn erb2freq(n_erb: f32) -> f32 {
     24.7 * 9.265 * ((n_erb / 9.265).exp() - 1.0)
 }
 
-/// Largeurs des bandes ERB, en bins, calculées comme `libDF::erb_fb`.
+/// ERB band widths, in bins, computed like `libDF::erb_fb`.
 pub(crate) fn erb_widths() -> Vec<usize> {
     let freq_width = SAMPLE_RATE as f32 / FFT_SIZE as f32;
     let erb_low = freq2erb(0.0);
@@ -65,14 +65,14 @@ pub(crate) fn erb_widths() -> Vec<usize> {
         *width = nb.max(0) as usize;
         prev = fb;
     }
-    // libDF ajoute le bin de Nyquist à la dernière bande puis retire l'excédent.
+    // libDF adds the Nyquist bin to the last band, then removes the excess.
     widths[NB_ERB - 1] += 1;
     let total: usize = widths.iter().sum();
     widths[NB_ERB - 1] = widths[NB_ERB - 1].saturating_sub(total.saturating_sub(FREQ_BINS));
     widths
 }
 
-/// Analyse STFT incrémentale : un hop de `HOP_SIZE` échantillons donne une trame.
+/// Incremental STFT analysis: one hop of `HOP_SIZE` samples yields one frame.
 pub(crate) struct Analysis {
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
@@ -90,7 +90,7 @@ impl Analysis {
         }
     }
 
-    /// Ecrit les `FREQ_BINS` bins de la trame courante dans `out`.
+    /// Writes the `FREQ_BINS` bins of the current frame into `out`.
     pub(crate) fn process(&mut self, hop: &[f32], out: &mut [Complex32]) {
         let split = FFT_SIZE - HOP_SIZE;
         for (i, slot) in self.buf.iter_mut().enumerate() {
@@ -110,7 +110,7 @@ impl Analysis {
     }
 }
 
-/// Synthèse iSTFT incrémentale par overlap-add.
+/// Incremental iSTFT synthesis by overlap-add.
 pub(crate) struct Synthesis {
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
@@ -128,10 +128,10 @@ impl Synthesis {
         }
     }
 
-    /// Reconstruit `HOP_SIZE` échantillons depuis le demi-spectre `spec`.
+    /// Reconstructs `HOP_SIZE` samples from the half-spectrum `spec`.
     pub(crate) fn process(&mut self, spec: &[Complex32], out: &mut [f32]) {
-        // Spectre hermitien : la partie imaginaire du DC et de Nyquist ne change
-        // pas la partie réelle de la sortie, comme le `c2r` de realfft.
+        // Hermitian spectrum: the imaginary part of DC and Nyquist does not change
+        // the real part of the output, like realfft's `c2r`.
         self.buf[..FREQ_BINS].copy_from_slice(spec);
         for (k, &c) in spec
             .iter()
@@ -151,7 +151,7 @@ impl Synthesis {
     }
 }
 
-/// Normalisations exponentielles des features d'entrée (`band_mean_norm_erb`, `band_unit_norm`).
+/// Exponential normalizations of the input features (`band_mean_norm_erb`, `band_unit_norm`).
 pub(crate) struct FeatureState {
     widths: Vec<usize>,
     mean: Vec<f32>,
@@ -172,7 +172,7 @@ impl FeatureState {
         }
     }
 
-    /// Calcule `erb[NB_ERB]` (dB normalisés) et `cplx[2][NB_DF]` (plans réel puis imaginaire).
+    /// Computes `erb[NB_ERB]` (normalized dB) and `cplx[2][NB_DF]` (real plane, then imaginary plane).
     pub(crate) fn process(&mut self, spec: &[Complex32], erb: &mut [f32], cplx: &mut [f32]) {
         let mut start = 0;
         for (band, &width) in self.widths.iter().enumerate() {

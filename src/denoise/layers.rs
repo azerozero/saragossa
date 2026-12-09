@@ -1,15 +1,15 @@
-//! Couches CPU f32 de DeepFilterNet3, exécutées une trame à la fois.
+//! DeepFilterNet3 f32 CPU layers, run one frame at a time.
 //!
-//! Toutes les convolutions du modèle sont causales en temps (stride temporel 1)
-//! : une trame de sortie dépend des `kt` dernières trames d'entrée, conservées
-//! par l'appelant. Les activations d'une trame sont rangées `[canal][fréquence]`,
-//! comme une tranche `[C, F]` du tenseur PyTorch `[B, C, T, F]`.
+//! All the model's convolutions are causal in time (temporal stride 1): an
+//! output frame depends on the last `kt` input frames, which the caller keeps.
+//! The activations of a frame are laid out `[channel][frequency]`, like a
+//! `[C, F]` slice of the PyTorch `[B, C, T, F]` tensor.
 
 use std::collections::HashMap;
 
 use crate::{InferError, Result, Tensor};
 
-/// Produit scalaire à huit accumulateurs, que LLVM vectorise en NEON.
+/// Dot product with eight accumulators, which LLVM vectorizes to NEON.
 #[inline]
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0_f32; 8];
@@ -32,12 +32,12 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// Fonctions transcendantes : libm (défaut historique) ou variante commune au GPU.
+/// Transcendental functions: libm (historical default) or the variant shared with the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Math {
     #[default]
     Libm,
-    /// [`super::exact_math`], reproduite au bit près par le chemin Metal.
+    /// [`super::exact_math`], reproduced bit for bit by the Metal path.
     Common,
 }
 
@@ -59,7 +59,7 @@ impl Math {
     }
 }
 
-/// Activation de sortie d'un bloc `Conv2dNormAct`.
+/// Output activation of a `Conv2dNormAct` block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
     Relu,
@@ -79,14 +79,14 @@ pub(crate) fn take_shape(
     let t = take(w, name)?;
     if t.shape() != shape {
         return Err(InferError::Shape(format!(
-            "{name}: attendu {shape:?}, trouvé {:?}",
+            "{name}: expected {shape:?}, found {:?}",
             t.shape()
         )));
     }
     Ok(t.into_data())
 }
 
-/// Description statique d'un bloc `Conv2dNormAct` / `ConvTranspose2dNormAct`.
+/// Static description of a `Conv2dNormAct` / `ConvTranspose2dNormAct`.
 pub(crate) struct ConvSpec {
     pub prefix: &'static str,
     pub cin: usize,
@@ -96,14 +96,14 @@ pub(crate) struct ConvSpec {
     pub kf: usize,
     pub fstride: usize,
     pub transposed: bool,
-    /// Index Sequential de la convolution principale (1 si un `ConstantPad2d` précède).
+    /// Sequential index of the main convolution (1 if a `ConstantPad2d` precedes it).
     pub conv_idx: usize,
-    /// Une convolution 1×1 suit la convolution groupée (`separable`).
+    /// A 1×1 convolution follows the grouped convolution (`separable`).
     pub pointwise: bool,
     pub act: Act,
 }
 
-/// Bloc conv + 1×1 éventuelle + BatchNorm (repliée) + activation.
+/// Conv block + optional 1×1 + BatchNorm (folded) + activation.
 pub(crate) struct Conv {
     pub(super) cin: usize,
     pub(super) cout: usize,
@@ -112,9 +112,9 @@ pub(crate) struct Conv {
     pub(super) kf: usize,
     pub(super) fstride: usize,
     pub(super) transposed: bool,
-    /// Conv : `[cout][cin/g][kt][kf]`. Transposée : `[cin][cout/g][kf]` (kt = 1).
+    /// Conv: `[cout][cin/g][kt][kf]`. Transposed: `[cin][cout/g][kf]` (kt = 1).
     pub(super) weight: Vec<f32>,
-    /// 1×1 `[cout][cout]` avec la BatchNorm repliée, sinon vide.
+    /// 1×1 `[cout][cout]` with the BatchNorm folded in, otherwise empty.
     pub(super) pointwise: Vec<f32>,
     pub(super) scale: Vec<f32>,
     pub(super) bias: Vec<f32>,
@@ -140,7 +140,7 @@ impl Conv {
             take_shape(w, &format!("{p}.{idx}.{n}"), &[s.cout])
         };
         if !w.contains_key(&format!("{p}.{idx}.running_mean")) {
-            // BatchNorm déjà repliée dans la convolution (export ONNX) : biais seul.
+            // BatchNorm already folded into the convolution (ONNX export): bias only.
             return Ok(Self {
                 cin: s.cin,
                 cout: s.cout,
@@ -159,7 +159,7 @@ impl Conv {
         let (gamma, beta) = (bn(w, "weight")?, bn(w, "bias")?);
         let (mean, var) = (bn(w, "running_mean")?, bn(w, "running_var")?);
         w.remove(&format!("{p}.{idx}.num_batches_tracked"));
-        // BatchNorm2d en évaluation, eps PyTorch par défaut 1e-5.
+        // BatchNorm2d in eval mode, PyTorch default eps 1e-5.
         let scale: Vec<f32> = gamma
             .iter()
             .zip(&var)
@@ -191,18 +191,18 @@ impl Conv {
         self.kt
     }
 
-    /// Nombre de bins de sortie pour `fin` bins d'entrée.
+    /// Number of output bins for `fin` input bins.
     pub(crate) fn fout(&self, fin: usize) -> usize {
         let pad = self.kf / 2;
         if self.transposed {
-            // padding = kf/2, output_padding = kf/2, dilatation 1.
+            // padding = kf/2, output_padding = kf/2, dilation 1.
             (fin - 1) * self.fstride + self.kf - 2 * pad + pad
         } else {
             (fin + 2 * pad - self.kf) / self.fstride + 1
         }
     }
 
-    /// `hist[dt]` = trame `t - kt + 1 + dt`, chacune `[cin][fin]`. Ecrit `[cout][fout]`.
+    /// `hist[dt]` = frame `t - kt + 1 + dt`, each `[cin][fin]`. Writes `[cout][fout]`.
     pub(crate) fn forward(&self, hist: &[&[f32]], fin: usize, out: &mut Vec<f32>, math: Math) {
         let fout = self.fout(fin);
         let mut y = vec![0.0_f32; self.cout * fout];
@@ -276,12 +276,12 @@ impl Conv {
     }
 }
 
-/// `GroupedLinearEinsum` : `y[g·H/G + h] = Σ_i x[g·I/G + i] · W[g][i][h]`.
+/// `GroupedLinearEinsum`: `y[g·H/G + h] = Σ_i x[g·I/G + i] · W[g][i][h]`.
 pub(crate) struct GroupedLinear {
     pub(super) groups: usize,
     pub(super) ig: usize,
     pub(super) hg: usize,
-    /// Transposé à `[g][h][i]` pour des produits scalaires contigus.
+    /// Transposed to `[g][h][i]` for contiguous dot products.
     pub(super) weight: Vec<f32>,
 }
 
@@ -322,7 +322,7 @@ impl GroupedLinear {
     }
 }
 
-/// Couche `nn.GRU` PyTorch (portes r, z, n), un pas à la fois.
+/// PyTorch `nn.GRU` layer (r, z, n gates), one step at a time.
 pub(crate) struct Gru {
     pub(super) hidden: usize,
     pub(super) w_ih: Vec<f32>,
@@ -349,12 +349,12 @@ impl Gru {
         })
     }
 
-    /// Met à jour `h` en place à partir de l'entrée `x`.
+    /// Updates `h` in place from the input `x`.
     pub(crate) fn step(&self, x: &[f32], h: &mut [f32], math: Math) {
         self.recur(&self.input_gates(x), h, math);
     }
 
-    /// Portes d'entrée `W_ih · x + b_ih`, indépendantes de l'état : calculables d'avance.
+    /// Input gates `W_ih · x + b_ih`, independent of the state: can be computed ahead of time.
     pub(crate) fn input_gates(&self, x: &[f32]) -> Vec<f32> {
         let ni = x.len();
         (0..3 * self.hidden)
@@ -362,7 +362,7 @@ impl Gru {
             .collect()
     }
 
-    /// Partie récurrente du pas, à portes d'entrée `gi` déjà calculées.
+    /// Recurrent part of the step, with the input gates `gi` already computed.
     pub(crate) fn recur(&self, gi: &[f32], h: &mut [f32], math: Math) {
         let n = self.hidden;
         let gh: Vec<f32> = (0..3 * n)

@@ -1,4 +1,4 @@
-//! Graphe DeepFilterNet3 (`df/deepfilternet3.py`) : encodeur, décodeur ERB et décodeur DF.
+//! DeepFilterNet3 graph (`df/deepfilternet3.py`): encoder, ERB decoder and DF decoder.
 
 use std::collections::HashMap;
 
@@ -10,36 +10,36 @@ mod batch;
 
 pub(super) const CH: usize = 64;
 pub(super) const EMB: usize = CH * NB_ERB / 4; // 512
-/// Largeur des GRU de DFN3 standard, seule portée sur GPU.
+/// Width of the standard DFN3 GRUs, the only one ported to the GPU.
 pub(super) const HIDDEN: usize = 256;
 const DF_ORDER: usize = 5;
 pub(super) const DF_OUT_CH: usize = 2 * DF_ORDER;
 const LSNR_MIN: f32 = -15.0;
 const LSNR_MAX: f32 = 35.0;
 
-/// Hyperparamètres d'une variante DFN3 (`config.ini`) qui changent le graphe.
+/// Hyperparameters of a DFN3 variant (`config.ini`) that change the graph.
 ///
-/// Lus dans les métadonnées safetensors écrites par
-/// `tools/voice/convert_dfn3_onnx.py` ; un fichier sans métadonnées (checkpoint
-/// converti par `convert_dfn3.py`) est le DFN3 standard.
+/// Read from the safetensors metadata written by
+/// `tools/voice/convert_dfn3_onnx.py`; a file without metadata (a checkpoint
+/// converted by `convert_dfn3.py`) is the standard DFN3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
-    /// `emb_hidden_dim` = `df_hidden_dim` : largeur des trois GRU.
+    /// `emb_hidden_dim` = `df_hidden_dim`: width of the three GRUs.
     pub hidden: usize,
-    /// `emb_num_layers − 1` : couches du GRU du décodeur ERB.
+    /// `emb_num_layers − 1`: layers of the ERB decoder GRU.
     pub erb_layers: usize,
-    /// `df_num_layers` : couches du GRU du décodeur DF.
+    /// `df_num_layers`: layers of the DF decoder GRU.
     pub df_layers: usize,
-    /// `conv_kernel[0]` : noyau temporel des convolutions internes.
+    /// `conv_kernel[0]`: temporal kernel of the internal convolutions.
     pub conv_kt: usize,
-    /// `enc_linear_groups` : groupes de `df_fc_emb`.
+    /// `enc_linear_groups`: groups of `df_fc_emb`.
     pub enc_groups: usize,
-    /// `conv_lookahead` = `df_lookahead`, en trames.
+    /// `conv_lookahead` = `df_lookahead`, in frames.
     pub lookahead: usize,
 }
 
 impl Config {
-    /// DeepFilterNet3 publié (`DeepFilterNet3/config.ini`).
+    /// Published DeepFilterNet3 (`DeepFilterNet3/config.ini`).
     pub(crate) const STD: Self = Self {
         hidden: HIDDEN,
         erb_layers: 2,
@@ -49,7 +49,7 @@ impl Config {
         lookahead: 2,
     };
 
-    /// Lit la variante dans les métadonnées ; refuse ce que le port ne couvre pas.
+    /// Reads the variant from the metadata; rejects what the port does not cover.
     pub(crate) fn from_metadata(meta: &HashMap<String, String>) -> Result<Self> {
         if !meta.contains_key("conv_lookahead") {
             return Ok(Self::STD);
@@ -57,11 +57,11 @@ impl Config {
         let list = |key: &str| -> Result<Vec<usize>> {
             let raw = meta
                 .get(key)
-                .ok_or_else(|| InferError::Config(format!("métadonnée DFN3 absente : {key}")))?;
+                .ok_or_else(|| InferError::Config(format!("DFN3 metadata missing: {key}")))?;
             raw.split(',')
                 .map(|v| {
                     v.trim().parse().map_err(|_| {
-                        InferError::Config(format!("métadonnée DFN3 {key} invalide : {raw}"))
+                        InferError::Config(format!("invalid DFN3 metadata {key}: {raw}"))
                     })
                 })
                 .collect()
@@ -70,11 +70,11 @@ impl Config {
             match list(key)?.as_slice() {
                 [v] => Ok(*v),
                 _ => Err(InferError::Config(format!(
-                    "métadonnée DFN3 {key} : une valeur attendue"
+                    "DFN3 metadata {key}: one value expected"
                 ))),
             }
         };
-        // Constantes du port (STFT, bandes, convolutions d'entrée) : refusées si elles changent.
+        // Port constants (STFT, bands, input convolutions): rejected if they change.
         let fixed: [(&str, &[usize]); 11] = [
             ("sr", &[48_000]),
             ("fft_size", &[super::dsp::FFT_SIZE]),
@@ -91,7 +91,7 @@ impl Config {
         for (key, want) in fixed {
             if list(key)? != want {
                 return Err(InferError::Config(format!(
-                    "variante DFN3 non prise en charge : {key} = {:?}",
+                    "unsupported DFN3 variant: {key} = {:?}",
                     meta.get(key)
                 )));
             }
@@ -101,13 +101,13 @@ impl Config {
         let kernel = list("conv_kernel")?;
         let (Some(&conv_kt), Some(&3)) = (kernel.first(), kernel.get(1)) else {
             return Err(InferError::Config(format!(
-                "conv_kernel DFN3 inattendu : {kernel:?}"
+                "unexpected DFN3 conv_kernel: {kernel:?}"
             )));
         };
         if hidden != df_hidden || lookahead != df_lookahead || lookahead >= DF_ORDER || conv_kt == 0
         {
             return Err(InferError::Config(format!(
-                "variante DFN3 non prise en charge : hidden {hidden}/{df_hidden}, \
+                "unsupported DFN3 variant: hidden {hidden}/{df_hidden}, \
                  lookahead {lookahead}/{df_lookahead}, conv_kernel {kernel:?}"
             )));
         }
@@ -144,14 +144,14 @@ const fn spec(
         kf,
         fstride,
         transposed,
-        // Un `ConstantPad2d` causal précède la conv dès que kt > 1.
+        // A causal `ConstantPad2d` precedes the conv as soon as kt > 1.
         conv_idx: if kt > 1 { 1 } else { 0 },
         pointwise,
         act,
     }
 }
 
-/// Une couche récurrente `SqueezedGRU_S` : linéaire groupée, GRU, linéaire groupée optionnelle.
+/// A recurrent `SqueezedGRU_S` layer: grouped linear, GRU, optional grouped linear.
 pub(super) struct SqueezedGru {
     pub(super) lin_in: GroupedLinear,
     pub(super) layers: Vec<Gru>,
@@ -202,7 +202,7 @@ impl SqueezedGru {
         self.layers[0].hidden
     }
 
-    /// `linear_in`, ReLU puis portes d'entrée de la première couche : sans état.
+    /// `linear_in`, ReLU, then the input gates of the first layer: stateless.
     fn input_gates(&self, x: &[f32]) -> Vec<f32> {
         let mut a = vec![0.0; self.hidden()];
         self.lin_in.forward(x, &mut a);
@@ -210,7 +210,7 @@ impl SqueezedGru {
         self.layers[0].input_gates(&a)
     }
 
-    /// Reste du pas, récurrent, à partir des portes de [`Self::input_gates`].
+    /// Rest of the step, recurrent, from the gates of [`Self::input_gates`].
     fn recur(&self, gi0: &[f32], h: &mut [Vec<f32>], out: &mut Vec<f32>, math: Math) {
         let mut a = vec![0.0; self.hidden()];
         for (l, (layer, state)) in self.layers.iter().zip(h.iter_mut()).enumerate() {
@@ -232,7 +232,7 @@ impl SqueezedGru {
     }
 }
 
-/// Poids DeepFilterNet3 chargés et repliés pour l'inférence CPU.
+/// DeepFilterNet3 weights loaded and folded for CPU inference.
 pub struct Network {
     pub(super) erb_conv: [Conv; 4],
     pub(super) df_conv0: Conv,
@@ -248,14 +248,14 @@ pub struct Network {
     pub(super) df_gru: SqueezedGru,
     pub(super) df_skip: GroupedLinear,
     pub(super) df_out: GroupedLinear,
-    /// `[NB_ERB][481]`, matrice inverse 0/1 du masque ERB.
+    /// `[NB_ERB][481]`, 0/1 inverse matrix of the ERB mask.
     pub(crate) erb_inv: Vec<f32>,
-    /// `[481][NB_ERB]`, banque ERB normalisée (sert à vérifier les largeurs).
+    /// `[481][NB_ERB]`, normalized ERB bank (used to check the widths).
     pub(crate) erb_fb: Vec<f32>,
     pub(crate) config: Config,
 }
 
-/// État récurrent et historiques temporels d'un flux.
+/// Recurrent state and temporal histories of a stream.
 pub(crate) struct NetState {
     erb_hist: Vec<Vec<f32>>,
     spec_hist: Vec<Vec<f32>>,
@@ -263,24 +263,24 @@ pub(crate) struct NetState {
     h_enc: Vec<Vec<f32>>,
     h_erb: Vec<Vec<f32>>,
     h_df: Vec<Vec<f32>>,
-    /// Entrées passées des convolutions internes à noyau temporel > 1 (variante
-    /// faible latence) ; vides en DFN3 standard.
+    /// Past inputs of the internal convolutions with a temporal kernel > 1
+    /// (low-latency variant); empty in standard DFN3.
     conv_hist: ConvHist,
     pub(crate) math: Math,
 }
 
-/// Fenêtres causales des convolutions internes, indexées par les constantes `H_*`.
+/// Causal windows of the internal convolutions, indexed by the `H_*` constants.
 #[derive(Default)]
 pub(crate) struct ConvHist([Vec<Vec<f32>>; 6]);
 
-/// Emplacements de [`ConvHist`] : entrées de `erb_conv1..3`, `df_conv1`, `convt3`, `conv0_out`.
+/// Slots of [`ConvHist`]: inputs of `erb_conv1..3`, `df_conv1`, `convt3`, `conv0_out`.
 const H_ERB1: usize = 0;
 const H_DF1: usize = 3;
 const H_CONVT3: usize = 4;
 const H_OUT: usize = 5;
 
 impl ConvHist {
-    /// Applique `conv` à la trame `x` précédée de ses `kt − 1` entrées passées.
+    /// Applies `conv` to the frame `x` preceded by its `kt − 1` past inputs.
     fn forward(
         &mut self,
         slot: usize,
@@ -303,11 +303,11 @@ impl ConvHist {
     }
 }
 
-/// Sorties d'un pas du réseau.
+/// Outputs of one network step.
 pub(crate) struct StepOut {
-    /// Gains ERB `[NB_ERB]`.
+    /// ERB gains `[NB_ERB]`.
     pub mask: Vec<f32>,
-    /// Coefficients DF `[NB_DF][DF_ORDER][2]`.
+    /// DF coefficients `[NB_DF][DF_ORDER][2]`.
     pub coefs: Vec<f32>,
     pub lsnr: f32,
 }
@@ -418,7 +418,7 @@ impl Network {
         let df_skip = GroupedLinear::load(w, "df_dec.df_skip.weight", EMB, hidden, 16)?;
         let df_out =
             GroupedLinear::load(w, "df_dec.df_out.0.weight", hidden, NB_DF * DF_OUT_CH, 16)?;
-        // L'export ONNX n'embarque pas la banque ERB : elle se déduit des largeurs libDF.
+        // The ONNX export does not ship the ERB bank: it is derived from the libDF widths.
         let (erb_inv, erb_fb) = if w.contains_key("erb_fb") {
             (
                 take_shape(w, "mask.erb_inv_fb", &[NB_ERB, freq_bins])?,
@@ -427,12 +427,12 @@ impl Network {
         } else {
             erb_banks(&super::dsp::erb_widths(), freq_bins)
         };
-        // df_fc_a et la tête de LSNR du décodeur DF ne servent pas à la sortie.
+        // df_fc_a and the LSNR head of the DF decoder do not contribute to the output.
         w.remove("df_dec.df_fc_a.0.weight");
         w.remove("df_dec.df_fc_a.0.bias");
         if let Some(name) = w.keys().next() {
             return Err(InferError::Config(format!(
-                "poids DeepFilterNet3 inattendu: {name}"
+                "unexpected DeepFilterNet3 weight: {name}"
             )));
         }
         Ok(Self {
@@ -456,7 +456,7 @@ impl Network {
         })
     }
 
-    /// Variante standard : seule celle-ci a un chemin GPU et un pas multi-cœur.
+    /// Standard variant: only this one has a GPU path and a multi-core step.
     pub(crate) fn is_std(&self) -> bool {
         self.config == Config::STD
     }
@@ -479,7 +479,7 @@ impl Network {
         }
     }
 
-    /// Un pas du réseau sur les features décalées `s[τ] = feat[τ + conv_lookahead]`.
+    /// One network step on the shifted features `s[τ] = feat[τ + conv_lookahead]`.
     pub(crate) fn step(&self, st: &mut NetState, erb: &[f32], cplx: &[f32]) -> StepOut {
         let math = st.math;
         push(&mut st.erb_hist, erb);
@@ -507,8 +507,8 @@ impl Network {
         )
     }
 
-    /// Encodeur sans état récurrent : `erb` et `spec` sont les fenêtres causales des convolutions.
-    /// `ch` ne sert qu'aux convolutions internes à noyau temporel > 1.
+    /// Encoder without recurrent state: `erb` and `spec` are the causal windows of the convolutions.
+    /// `ch` is only used by the internal convolutions with a temporal kernel > 1.
     fn encode(&self, erb: &[&[f32]], spec: &[&[f32]], ch: &mut ConvHist, math: Math) -> Encoded {
         let (mut e0, mut e1, mut e2, mut e3) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         self.erb_conv[0].forward(erb, NB_ERB, &mut e0, math);
@@ -533,7 +533,7 @@ impl Network {
         self.df_conv0.forward(spec, NB_DF, &mut c0, math);
         ch.forward(H_DF1, &self.df_conv1, &c0, NB_DF, &mut c1, math);
 
-        // [C][F] → [F][C] aplati, comme `permute(0, 2, 3, 1).flatten(2)`.
+        // [C][F] → [F][C] flattened, like `permute(0, 2, 3, 1).flatten(2)`.
         let cemb_in = to_fc(&c1, CH, NB_DF / 2);
         let mut cemb = vec![0.0; EMB];
         self.df_fc_emb.forward(&cemb_in, &mut cemb);
@@ -541,7 +541,7 @@ impl Network {
         for (e, c) in emb_in.iter_mut().zip(&cemb) {
             *e += c.max(0.0);
         }
-        // Branches latérales du U-Net ERB : ne dépendent que de l'encodeur.
+        // Lateral branches of the ERB U-Net: they depend only on the encoder.
         let f8 = NB_ERB / 4;
         let mut skips: [Vec<f32>; 4] = Default::default();
         self.convp[0].forward(&[&e0], NB_ERB, &mut skips[0], math);
@@ -555,7 +555,7 @@ impl Network {
         }
     }
 
-    /// Décodeurs après les GRU : `c0` est la fenêtre causale de `df_convp`.
+    /// Decoders after the GRUs: `c0` is the causal window of `df_convp`.
     fn decode(
         &self,
         enc: &Encoded,
@@ -567,7 +567,7 @@ impl Network {
     ) -> StepOut {
         let lsnr = math.sigmoid(self.lsnr_fc.forward(emb)) * (LSNR_MAX - LSNR_MIN) + LSNR_MIN;
 
-        // Décodeur ERB (U-Net) → masque [NB_ERB].
+        // ERB decoder (U-Net) → mask [NB_ERB].
         let f8 = NB_ERB / 4;
         let mut x = from_fc(d, CH, f8);
         let mut tmp = Vec::new();
@@ -585,7 +585,7 @@ impl Network {
         let mut mask = Vec::new();
         ch.forward(H_OUT, &self.conv0_out, &tmp, NB_ERB, &mut mask, math);
 
-        // Décodeur DF → coefficients complexes [NB_DF][ordre][2].
+        // DF decoder → complex coefficients [NB_DF][order][2].
         let mut c = c.to_vec();
         let mut skip = vec![0.0; c.len()];
         self.df_skip.forward(emb, &mut skip);
@@ -604,17 +604,17 @@ impl Network {
     }
 }
 
-/// Sorties de l'encodeur d'une trame, avant le GRU.
+/// Encoder outputs for one frame, before the GRU.
 struct Encoded {
-    /// Portes d'entrée de la première couche du GRU d'encodeur.
+    /// Input gates of the first layer of the encoder GRU.
     gates: Vec<f32>,
-    /// `convp[i]` appliquée à la sortie `i` de l'encodeur ERB.
+    /// `convp[i]` applied to output `i` of the ERB encoder.
     skips: [Vec<f32>; 4],
-    /// Sortie de `df_conv0`, entrée de `df_convp`.
+    /// Output of `df_conv0`, input of `df_convp`.
     c0: Vec<f32>,
 }
 
-/// Banques ERB `[NB_ERB][bins]` (inverse 0/1) et `[bins][NB_ERB]` (moyenne), comme libDF.
+/// ERB banks `[NB_ERB][bins]` (0/1 inverse) and `[bins][NB_ERB]` (mean), like libDF.
 fn erb_banks(widths: &[usize], bins: usize) -> (Vec<f32>, Vec<f32>) {
     let (mut inv, mut fb) = (vec![0.0; NB_ERB * bins], vec![0.0; bins * NB_ERB]);
     let mut start = 0;
@@ -663,5 +663,5 @@ fn from_fc(x: &[f32], c: usize, f: usize) -> Vec<f32> {
     y
 }
 
-/// `DF_ORDER` exposé au filtrage.
+/// `DF_ORDER` exposed to the filtering.
 pub(crate) const ORDER: usize = DF_ORDER;
