@@ -1,4 +1,4 @@
-//! Transport JSON local des décisions texte.
+//! Local JSON transport for text decisions.
 use crate::{cli_error, CliResult};
 use saragossa::decision::DecisionModel;
 use std::io::Write;
@@ -6,7 +6,7 @@ use std::io::Write;
 pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|a| a == "--help" || a == "-h") {
-        println!("saragossa decide --model-dir DOSSIER [--cpu]\nRequêtes JSON {{state,questions[,tta][,joint]}} sur stdin (multiligne ou JSON Lines) ; une réponse par ligne.\nFormats THX-02 et d3-code-readout-v1 détectés via decision_config.json ; texte seul, 2048 tokens par séquence, sans thinker.\nTHX-02 suit runtime.plan : facettes lues ensemble, sinon une lecture par question ; tta (défaut 1, 1 à 8) lit chaque choice dans plusieurs ordres d'options (moyenne géométrique) ; joint=true force une lecture jointe de toutes les questions, sans tta.");
+        println!("saragossa decide --model-dir DIR [--cpu]\nJSON requests {{state,questions[,tta][,joint]}} on stdin (multi-line or JSON Lines); one response per line.\nTHX-02 and d3-code-readout-v1 formats are detected via decision_config.json; text only, 2048 tokens per sequence, no thinker.\nTHX-02 follows runtime.plan: facets are read together, otherwise one reading per question; tta (default 1, 1 to 8) reads each choice in several option orders (geometric mean); joint=true forces a joint reading of all questions, without tta.");
         return Ok(());
     }
     let mut path = None;
@@ -16,14 +16,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
             "--model-dir" => {
                 path = Some(
                     args.next()
-                        .ok_or_else(|| cli_error("--model-dir exige un chemin"))?,
+                        .ok_or_else(|| cli_error("--model-dir needs a path"))?,
                 )
             }
             "--cpu" => metal = false,
-            _ => return Err(cli_error(format!("argument decide inconnu : {arg}"))),
+            _ => return Err(cli_error(format!("unknown decide argument: {arg}"))),
         }
     }
-    let path = path.ok_or_else(|| cli_error("--model-dir requis"))?;
+    let path = path.ok_or_else(|| cli_error("--model-dir required"))?;
     let model = DecisionModel::load(path, metal)?;
     let mut output = std::io::stdout().lock();
     let stream = serde_json::Deserializer::from_reader(std::io::stdin().lock())

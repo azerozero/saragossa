@@ -90,26 +90,26 @@ fn d3_answer_semantics_and_validation() -> Result<()> {
     Ok(())
 }
 
-/// Compare saragossa à une référence f32 figée : prompts, tokens, positions,
-/// probabilités et, si la référence les fournit, champs non numériques des
-/// réponses. Renvoie l'écart absolu maximal.
+/// Compares saragossa to a frozen f32 reference: prompts, tokens, positions,
+/// probabilities and, if the reference provides them, the non-numeric fields of
+/// the answers. Returns the maximum absolute gap.
 fn real_weight_oracle(env: &str, fixtures: &str, frozen: f64) -> Result<f64> {
     let path =
-        crate::runtime_flags::env_var_os(env).ok_or_else(|| invalid(format!("{env} requis")))?;
+        crate::runtime_flags::env_var_os(env).ok_or_else(|| invalid(format!("{env} required")))?;
     let model = DecisionModel::load(std::path::PathBuf::from(path), true)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixtures);
     let reference = read_json(&root.join("reference-f32.json"))?;
     let tolerance = read_json(&root.join("tolerance.json"))?["max_abs_probability"]
         .as_f64()
-        .ok_or_else(|| invalid("tolérance bf16 mesurée requise"))?;
-    // Seuil établi sur la référence avant la première comparaison Rust.
+        .ok_or_else(|| invalid("measured bf16 tolerance required"))?;
+    // Threshold set on the reference before the first Rust comparison.
     assert!((tolerance - frozen).abs() < 1e-12);
     let mut records = reference["records"]
         .as_array()
-        .ok_or_else(|| invalid("référence vide"))?
+        .ok_or_else(|| invalid("empty reference"))?
         .clone();
-    // Sondes à marques combinantes (dévanagari, arabe vocalisé), générées à
-    // part : elles discriminent la regex Qwen2 de celle de Qwen3.5.
+    // Probes with combining marks (Devanagari, vocalized Arabic), generated
+    // separately: they tell the Qwen2 regex apart from the Qwen3.5 one.
     let marks = root.join("reference-marks.json");
     if marks.exists() {
         records.extend(read_json(&marks)?["records"].as_array().cloned().unwrap());
@@ -128,7 +128,7 @@ fn real_weight_oracle(env: &str, fixtures: &str, frozen: f64) -> Result<f64> {
         }
     };
     for record in records {
-        // THX : une séquence au niveau du record ; d3 : une par question.
+        // THX: one sequence at the record level; d3: one per question.
         let sequences = record["sequences"]
             .as_array()
             .cloned()
@@ -146,7 +146,7 @@ fn real_weight_oracle(env: &str, fixtures: &str, frozen: f64) -> Result<f64> {
         }
         compare(&actual, &record["probabilities"]);
         if let Some(answers) = record["answers"].as_object() {
-            // Référence THX : `Decider.decide`, lecture jointe forcée.
+            // THX reference: `Decider.decide`, joint reading forced.
             let mut request = record["request"].clone();
             if model.marker_id.is_some() && model.separator_id.is_none() {
                 request["joint"] = json!(true);
@@ -164,7 +164,7 @@ fn real_weight_oracle(env: &str, fixtures: &str, frozen: f64) -> Result<f64> {
     let long = read_json(&root.join("reference-long.json"))?;
     for record in long
         .as_array()
-        .ok_or_else(|| invalid("oracle long absent"))?
+        .ok_or_else(|| invalid("long oracle missing"))?
     {
         let tokens: Vec<usize> = serde_json::from_value(record["tokens"].clone()).unwrap();
         let markers: Vec<usize> = record
@@ -182,13 +182,13 @@ fn real_weight_oracle(env: &str, fixtures: &str, frozen: f64) -> Result<f64> {
     eprintln!("decision oracle {fixtures} max_abs={maximum:.9} tolerance={tolerance:.9}");
     assert!(
         maximum <= tolerance,
-        "écart {maximum} > bruit bf16 admis {tolerance}"
+        "gap {maximum} > accepted bf16 noise {tolerance}"
     );
     Ok(maximum)
 }
 
 #[test]
-#[ignore = "poids THX-02 locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local THX-02 weights, f32 reference and GPU lock required"]
 fn decision_real_weight_oracle() -> Result<()> {
     real_weight_oracle(
         "SARAGOSSA_DECISION_MODEL",
@@ -199,7 +199,7 @@ fn decision_real_weight_oracle() -> Result<()> {
 }
 
 #[test]
-#[ignore = "poids d3-flash locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local d3-flash weights, f32 reference and GPU lock required"]
 fn decision_d3_real_weight_oracle() -> Result<()> {
     real_weight_oracle(
         "SARAGOSSA_DECISION_D3_MODEL",
@@ -210,7 +210,7 @@ fn decision_d3_real_weight_oracle() -> Result<()> {
 }
 
 #[test]
-#[ignore = "poids d3-mini locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local d3-mini weights, f32 reference and GPU lock required"]
 fn decision_d3_mini_real_weight_oracle() -> Result<()> {
     real_weight_oracle(
         "SARAGOSSA_DECISION_D3_MINI_MODEL",
@@ -222,7 +222,7 @@ fn decision_d3_mini_real_weight_oracle() -> Result<()> {
 
 #[test]
 fn tta_plan_matches_reference_engine() -> Result<()> {
-    // engine.orders(3, 4), orders(2, 4) (inverse = décalage), orders(4, 1).
+    // engine.orders(3, 4), orders(2, 4) (reverse = shift), orders(4, 1).
     assert_eq!(orders(3, 4), [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]]);
     assert_eq!(orders(2, 4), [[0, 1], [1, 0]]);
     assert_eq!(orders(4, 1), [[0, 1, 2, 3]]);
@@ -259,20 +259,20 @@ fn tta_plan_matches_reference_engine() -> Result<()> {
     Ok(())
 }
 
-/// TTA=4 contre `runtime.plan` piloté par la référence f32 : tokens de chaque
-/// lecture, probabilités moyennées, champs non numériques ; puis lectures
-/// empaquetées contre lectures séparées.
+/// TTA=4 against `runtime.plan` driven by the f32 reference: tokens of each
+/// reading, averaged probabilities, non-numeric fields; then packed
+/// readings against separate readings.
 #[test]
-#[ignore = "poids THX-02 locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local THX-02 weights, f32 reference and GPU lock required"]
 fn decision_tta_real_weight_oracle() -> Result<()> {
     let path = crate::runtime_flags::env_var_os("SARAGOSSA_DECISION_MODEL")
-        .ok_or_else(|| invalid("SARAGOSSA_DECISION_MODEL requis"))?;
+        .ok_or_else(|| invalid("SARAGOSSA_DECISION_MODEL required"))?;
     let model = DecisionModel::load(std::path::PathBuf::from(path), true)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decision/tta");
     let tolerance = read_json(&root.join("tolerance.json"))?["max_abs_probability"]
         .as_f64()
-        .ok_or_else(|| invalid("tolérance bf16 mesurée requise"))?;
-    // Seuil figé sur la référence avant la première comparaison Rust.
+        .ok_or_else(|| invalid("measured bf16 tolerance required"))?;
+    // Threshold frozen on the reference before the first Rust comparison.
     assert!((tolerance - 0.016_482_946_049_255_46).abs() < 1e-12);
     let reference = read_json(&root.join("reference-f32.json"))?;
     let (mut maximum, mut packing) = (0.0_f64, 0_usize);
@@ -290,7 +290,7 @@ fn decision_tta_real_weight_oracle() -> Result<()> {
         if joint {
             assert_eq!(json!([model.encode(&request)?[0].tokens]), json!(expected));
         } else {
-            // tta=1 : les seules lectures dans l'ordre d'origine.
+            // tta=1: only the readings in the original order.
             let identity: Vec<&Vec<usize>> = reads
                 .iter()
                 .filter(|r| {
@@ -319,7 +319,7 @@ fn decision_tta_real_weight_oracle() -> Result<()> {
             )?;
             for (read, p) in reads.iter().zip(&packed) {
                 let alone = model.probabilities(&read.2.tokens, &read.2.markers, &read.2.counts)?;
-                // Empaquetage exact : mêmes bits que la lecture seule.
+                // Exact packing: same bits as the single reading.
                 for (a, b) in alone[0].iter().zip(&p[0]) {
                     assert_eq!(a.to_bits(), b.to_bits(), "empaquetage {a} != {b}");
                     packing += 1;
@@ -357,14 +357,14 @@ fn decision_tta_real_weight_oracle() -> Result<()> {
     eprintln!("decision tta oracle max_abs={maximum:.9} packed_bit_equal={packing} tolerance={tolerance:.9}");
     assert!(
         maximum <= tolerance,
-        "écart {maximum} > bruit bf16 admis {tolerance}"
+        "gap {maximum} > accepted bf16 noise {tolerance}"
     );
-    assert!(packing > 0, "aucune lecture empaquetée comparée");
+    assert!(packing > 0, "no packed reading compared");
     Ok(())
 }
 
 #[test]
-#[ignore = "poids pplx-decider-flash-v1.2 locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local pplx-decider-flash-v1.2 weights, f32 reference and GPU lock required"]
 fn decision_pplx_flash_v12_real_weight_oracle() -> Result<()> {
     real_weight_oracle(
         "SARAGOSSA_DECISION_PPLX_FLASH_MODEL",
@@ -375,7 +375,7 @@ fn decision_pplx_flash_v12_real_weight_oracle() -> Result<()> {
 }
 
 #[test]
-#[ignore = "poids pplx-decider-flash-v1.3 locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local pplx-decider-flash-v1.3 weights, f32 reference and GPU lock required"]
 fn decision_pplx_flash_v13_real_weight_oracle() -> Result<()> {
     real_weight_oracle(
         "SARAGOSSA_DECISION_PPLX_FLASH_V13_MODEL",

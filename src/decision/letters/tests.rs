@@ -105,10 +105,10 @@ fn letter_answers_and_modes_follow_shim() -> Result<()> {
     Ok(())
 }
 
-/// Écart maximal entre lectures et référence, après contrôle des formes.
+/// Maximum gap between readings and reference, after checking the shapes.
 fn drift(actual: &[Vec<f32>], expected: &Value) -> f64 {
     let expected: Vec<Vec<f32>> =
-        serde_json::from_value(expected.clone()).expect("invariant: probabilités de référence");
+        serde_json::from_value(expected.clone()).expect("invariant: reference probabilities");
     assert_eq!(actual.len(), expected.len());
     let mut maximum = 0.0_f64;
     for (a, b) in actual.iter().zip(&expected) {
@@ -121,19 +121,19 @@ fn drift(actual: &[Vec<f32>], expected: &Value) -> f64 {
     maximum
 }
 
-/// Référence f32 Transformers (deux modes), cas longs bidirectionnels, puis
-/// cache de préfixe causal contre prefills complets sur un état de 4000 tokens.
+/// Transformers f32 reference (two modes), long bidirectional cases, then
+/// causal prefix cache against full prefills on a 4000-token state.
 #[test]
-#[ignore = "poids H2O-Lightning-4B locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local H2O-Lightning-4B weights, f32 reference and GPU lock required"]
 fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
     let path = crate::runtime_flags::env_var_os("SARAGOSSA_DECISION_H2O_MODEL")
-        .ok_or_else(|| invalid("SARAGOSSA_DECISION_H2O_MODEL requis"))?;
+        .ok_or_else(|| invalid("SARAGOSSA_DECISION_H2O_MODEL required"))?;
     let model = LetterModel::load(std::path::PathBuf::from(path), true)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decision/h2o");
     let tolerance = read_json(&root.join("tolerance.json"))?["max_abs_probability"]
         .as_f64()
-        .ok_or_else(|| invalid("tolérance bf16 mesurée requise"))?;
-    // Seuil figé sur la référence avant la première comparaison Rust.
+        .ok_or_else(|| invalid("measured bf16 tolerance required"))?;
+    // Threshold frozen on the reference before the first Rust comparison.
     assert!((tolerance - FROZEN_TOLERANCE).abs() < 1e-12);
     let reference = read_json(&root.join("reference-f32.json"))?;
     let mut maximum = 0.0_f64;
@@ -143,7 +143,7 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
         let reads = model.encode(request)?;
         let sequences = record["sequences"]
             .as_array()
-            .expect("invariant: séquences");
+            .expect("invariant: sequences");
         assert_eq!(reads.len(), sequences.len());
         for (read, sequence) in reads.iter().zip(sequences) {
             assert_eq!(
@@ -158,8 +158,8 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
         ));
         let ours = model.decide(request)?;
         assert_eq!(ours["attention_mode"], mode.name());
-        for (key, expected) in record["answers"].as_object().expect("invariant: réponses") {
-            for (field, value) in expected.as_object().expect("invariant: réponse") {
+        for (key, expected) in record["answers"].as_object().expect("invariant: answers") {
+            for (field, value) in expected.as_object().expect("invariant: answer") {
                 if !value.is_number() && field != "probabilities" {
                     assert_eq!(&ours["answers"][key][field], value, "{key}.{field}");
                 }
@@ -184,7 +184,7 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
     request["attention_mode"] = json!("causal");
     let reads = model.encode(&request)?;
     let prefix: Vec<usize> =
-        serde_json::from_value(cache["prefix_tokens"].clone()).expect("invariant: préfixe");
+        serde_json::from_value(cache["prefix_tokens"].clone()).expect("invariant: prefix");
     let suffixes = cache["suffixes"].as_array().expect("invariant: suffixes");
     let reads = &reads[..suffixes.len()];
     for (read, suffix) in reads.iter().zip(suffixes) {
@@ -209,16 +209,18 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
     );
     assert!(
         maximum.max(cache_drift).max(cold_drift) <= tolerance,
-        "écart > bruit bf16 admis {tolerance}"
+        "gap > accepted bf16 noise {tolerance}"
     );
     assert_eq!(
         equal, total,
-        "cache de préfixe : écart {gap} avec les prefills complets"
+        "prefix cache: gap {gap} against the full prefills"
     );
-    // Plusieurs morceaux de prefill (état > 4096 tokens), puis deux questions
-    // identiques : préfixe commun borné pour garder 64 lignes de suffixe.
+    // Several prefill chunks (state > 4096 tokens), then two identical
+    // questions: common prefix bounded to keep 64 suffix rows.
     let mut long = request.clone();
-    let state = cache["request"]["state"].as_str().expect("invariant: état");
+    let state = cache["request"]["state"]
+        .as_str()
+        .expect("invariant: state");
     long["state"] = json!(format!("{state}\n{state}"));
     long["questions"] = json!(cache["request"]["questions"]
         .as_object()
@@ -237,7 +239,7 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
         let shortest = tokens.iter().map(|t| t.len()).min().unwrap_or(0);
         assert!(
             shared >= minimum && shortest - shared >= 64,
-            "{name} : préfixe {shared}"
+            "{name}: prefix {shared}"
         );
         let a = model.probabilities(&reads, AttentionMode::Causal, true)?;
         let b = model.probabilities(&reads, AttentionMode::Causal, false)?;
@@ -245,7 +247,7 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
         assert_eq!(
             bits(&a),
             bits(&b),
-            "{name} : cache de préfixe différent au bit"
+            "{name}: prefix cache differs at the bit level"
         );
         eprintln!("letters h2o {name}: prefix {shared}, tokens {shortest}, bit-equal");
     }

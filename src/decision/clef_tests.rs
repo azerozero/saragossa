@@ -13,7 +13,7 @@ fn options_and_answers_follow_reference() -> Result<()> {
     );
     assert!(validate(&json!({"state":"","questions":{"q":{"type":"x"}}})).is_err());
     assert!(validate(&json!({"questions":{"q":{"type":"noul"}}})).is_err());
-    // round(x, 4) de Python, sur la valeur binaire exacte.
+    // Python's round(x, 4), on the exact binary value.
     for (x, r) in [
         (0.12345, 0.1235),
         (0.99996, 1.0),
@@ -22,7 +22,7 @@ fn options_and_answers_follow_reference() -> Result<()> {
     ] {
         assert_eq!(round4(x), json!(r), "{x}");
     }
-    // Premier maximum dans l'ordre de la requête, pas dans l'ordre trié.
+    // First maximum in request order, not in sorted order.
     let p: HashMap<&str, f64> = [("zeta", 0.4), ("alpha", 0.4), ("Beta", 0.2)].into();
     let a = answer(&choice, &p)?;
     assert_eq!(a["choice"], "zeta");
@@ -39,27 +39,27 @@ fn options_and_answers_follow_reference() -> Result<()> {
     Ok(())
 }
 
-/// Oracle f32 de `joint_schema_model.py` (MPS) : tokens, intervalles,
-/// probabilités et réponses SystemOne.
+/// f32 oracle of `joint_schema_model.py` (MPS): tokens, spans,
+/// probabilities and SystemOne answers.
 #[test]
-#[ignore = "poids Clef locaux, référence f32 et verrou GPU requis"]
+#[ignore = "local Clef weights, f32 reference and GPU lock required"]
 fn decision_clef_flash_real_weight_oracle() -> Result<()> {
     let path = crate::runtime_flags::env_var_os("SARAGOSSA_DECISION_CLEF_MODEL")
-        .ok_or_else(|| invalid("SARAGOSSA_DECISION_CLEF_MODEL requis"))?;
+        .ok_or_else(|| invalid("SARAGOSSA_DECISION_CLEF_MODEL required"))?;
     let model = ClefModel::load(std::path::PathBuf::from(path), true)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decision/clef-flash");
     let tolerance = read_json(&root.join("tolerance.json"))?["max_abs_probability"]
         .as_f64()
-        .ok_or_else(|| invalid("tolérance requise"))?;
-    // Seuil établi sur la référence avant la première comparaison Rust.
+        .ok_or_else(|| invalid("tolerance required"))?;
+    // Threshold set on the reference before the first Rust comparison.
     assert!((tolerance - 0.009_040_998_054_504_394).abs() < 1e-12);
     let reference = read_json(&root.join("reference-f32.json"))?;
     let mut maximum = 0.0_f64;
     let mut skipped = 0;
     for record in reference["records"].as_array().into_iter().flatten() {
         let request = &record["request"];
-        // Écart assumé : saragossa neutralise les tokens spéciaux littéraux du
-        // contenu, la référence Clef non ; ces requêtes divergent par conception.
+        // Accepted gap: saragossa neutralizes literal special tokens in the
+        // content, the Clef reference does not; these requests diverge by design.
         let text = request.to_string();
         if model.escapes.iter().any(|t| text.contains(t.as_str())) {
             skipped += 1;
@@ -115,15 +115,15 @@ fn decision_clef_flash_real_weight_oracle() -> Result<()> {
         }
     }
     eprintln!(
-        "decision clef-flash max_abs={maximum:.9} tolerance={tolerance:.9} neutralisées={skipped}"
+        "decision clef-flash max_abs={maximum:.9} tolerance={tolerance:.9} neutralized={skipped}"
     );
     assert!(
         skipped <= 1,
-        "une seule requête à token spécial littéral attendue"
+        "exactly one request with a literal special token expected"
     );
     assert!(
         maximum <= tolerance,
-        "écart {maximum} > bruit bf16 admis {tolerance}"
+        "gap {maximum} > accepted bf16 noise {tolerance}"
     );
     Ok(())
 }
