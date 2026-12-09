@@ -483,9 +483,12 @@ fn olala_session_chunked_prefill_matches_cpu_reference_synthetic() {
 }
 
 fn real_reference() -> OlalaReference {
-    OlalaReference::new(
-        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids"),
-    )
+    let ckpt = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids");
+    // Measurement tests follow SARAGOSSA_OLALA_QUANT like the chat loader.
+    OlalaReference::new(match crate::runtime_flags::olala_quant_bits() {
+        Some(bits) => ckpt.with_quant_bits(bits).expect("invariant: quant width"),
+        None => ckpt,
+    })
 }
 
 #[test]
@@ -1044,6 +1047,11 @@ fn olala_session_decode_throughput_real() {
             next = gpu.next_token(&[next], None).expect("invariant: decode");
         }
         let elapsed = started.elapsed().as_secs_f64();
+        eprintln!(
+            "metal allocated {} bytes, resident estimate {} bytes",
+            metal::Device::system_default().map_or(0, |d| d.current_allocated_size()),
+            crate::qwen_loader::olala::resident_bytes(reference.checkpoint()),
+        );
         eprintln!(
             "contexte {context} : prefill {:.1} tok/s ({:.2} s), decode {:.2} tok/s \
              ({:.2} ms/token, {decode} tokens)",
