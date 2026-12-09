@@ -1,15 +1,15 @@
-//! Adaptation des morceaux arbitraires aux hops DFN3, sans historique audio.
+//! Adapts arbitrary chunks to DFN3 hops, without audio history.
 use super::{DeepFilterNet3, DfStream, FFT_SIZE, HOP_SIZE};
 use crate::{InferError, Result};
 
-/// Flux mono 48 kHz, compensé du retard, indépendant du découpage des appels.
-/// Seul le vecteur rendu dépend de la taille du morceau fourni par l'appelant.
+/// Mono 48 kHz stream, delay-compensated, independent of how calls are split.
+/// Only the returned vector depends on the chunk size supplied by the caller.
 pub struct DenoiseStream<'a> {
     buffered: Buffered<DfStream<'a>>,
 }
 
 impl<'a> DenoiseStream<'a> {
-    /// Ouvre un état GRU/STFT indépendant, partageant les poids du modèle.
+    /// Opens an independent GRU/STFT state that shares the model weights.
     #[must_use]
     pub fn new(model: &'a DeepFilterNet3) -> Self {
         Self::from_stream(model.stream())
@@ -21,13 +21,13 @@ impl<'a> DenoiseStream<'a> {
         }
     }
 
-    /// Comme [`Self::new`], le réseau tournant sur `threads` cœurs par blocs de
-    /// hops. La sortie reste identique bit à bit au chemin mono-cœur ; seule la
-    /// latence change, un bloc n'étant rendu qu'une fois complet.
+    /// Like [`Self::new`], with the network running on `threads` cores in blocks
+    /// of hops. The output stays bit-identical to the single-core path; only the
+    /// latency changes, since a block is returned only once complete.
     #[must_use]
     pub fn with_threads(model: &'a DeepFilterNet3, threads: usize) -> Self {
         let mut stream = model.stream();
-        // Variante faible latence : convolutions internes à état, pas multi-cœur non porté.
+        // Low-latency variant: stateful internal convolutions, multi-core step not ported.
         stream.threads = if model.net.is_std() {
             threads.max(1)
         } else {
@@ -38,45 +38,45 @@ impl<'a> DenoiseStream<'a> {
 
     #[cfg_attr(
         not(gpu_metal),
-        allow(dead_code, reason = "seul le chemin Metal relit le flux")
+        allow(dead_code, reason = "only the Metal path reads the stream back")
     )]
     pub(crate) fn stream_mut(&mut self) -> &mut DfStream<'a> {
         &mut self.buffered.processor
     }
 
-    /// Fournit un morceau et restitue immédiatement les échantillons disponibles.
+    /// Feeds a chunk and immediately returns the samples that are available.
     ///
     /// # Errors
-    /// Refuse un appel après `finish` et propage les erreurs du modèle.
+    /// Rejects a call after `finish` and propagates model errors.
     pub fn push(&mut self, samples: &[f32]) -> Result<Vec<f32>> {
         self.buffered.push(samples)
     }
 
-    /// Vide le retard une seule fois, sans ajouter d'échantillons au signal.
-    /// Les appels suivants rendent un vecteur vide.
+    /// Drains the delay once, without adding samples to the signal.
+    /// Later calls return an empty vector.
     ///
     /// # Errors
-    /// Propage les erreurs du modèle.
+    /// Propagates model errors.
     pub fn finish(&mut self) -> Result<Vec<f32>> {
         self.buffered.finish()
     }
 }
 
-/// Hops traités d'un bloc en mode multi-cœur : 2,56 s de signal.
+/// Hops processed per block in multi-core mode: 2.56 s of signal.
 const BLOCK_HOPS: usize = 256;
 
 trait Hops {
     fn hop(&mut self, input: &[f32], output: &mut [f32]) -> Result<()>;
     fn tail(&mut self) -> Vec<f32>;
-    /// Échantillons de retard à retirer en tête de sortie.
+    /// Delay samples to drop from the head of the output.
     fn delay(&self) -> usize {
         DfStream::DELAY_SAMPLES
     }
-    /// Nombre de hops entiers que [`Self::hops`] veut traiter d'un coup (1 : hop par hop).
+    /// Number of whole hops that [`Self::hops`] wants to process at once (1: hop by hop).
     fn block(&self) -> usize {
         1
     }
-    /// Plusieurs hops consécutifs, même résultat que `hop` sur chacun.
+    /// Several consecutive hops, same result as `hop` on each.
     fn hops(&mut self, input: &[f32], output: &mut [f32]) -> Result<()> {
         let mut pairs = input
             .chunks_exact(HOP_SIZE)
@@ -115,9 +115,9 @@ impl Hops for DfStream<'_> {
 
 struct Buffered<P> {
     processor: P,
-    /// Un bloc de `processor.block()` hops ; `used` premiers échantillons valides.
+    /// A block of `processor.block()` hops; the first `used` samples are valid.
     pending: Vec<f32>,
-    /// Sorties de `run`, réutilisées d'un appel à l'autre.
+    /// Outputs of `run`, reused from one call to the next.
     hops: Vec<f32>,
     used: usize,
     skip: usize,
@@ -146,7 +146,7 @@ impl<P: Hops> Buffered<P> {
         self.owed -= count;
     }
 
-    /// Traite des hops entiers et restitue chacun dans l'ordre.
+    /// Processes whole hops and returns each one in order.
     fn run(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let mut hops = std::mem::take(&mut self.hops);
         hops.resize(input.len(), 0.0);
@@ -162,7 +162,7 @@ impl<P: Hops> Buffered<P> {
 
     fn push(&mut self, mut input: &[f32]) -> Result<Vec<f32>> {
         if self.finished {
-            return Err(InferError::Config("flux de débruitage clos".into()));
+            return Err(InferError::Config("denoise stream closed".into()));
         }
         let mut out = Vec::new();
         while !input.is_empty() {
@@ -188,7 +188,7 @@ impl<P: Hops> Buffered<P> {
         }
         self.finished = true;
         let mut out = Vec::new();
-        // Même padding que le batch historique : ceil((n + FFT_SIZE) / HOP).
+        // Same padding as the historical batch: ceil((n + FFT_SIZE) / HOP).
         let hops = FFT_SIZE / HOP_SIZE + self.used.div_ceil(HOP_SIZE);
         let mut rest = self.pending[..self.used].to_vec();
         rest.resize(hops * HOP_SIZE, 0.0);
@@ -217,8 +217,8 @@ mod tests {
 
     #[test]
     fn one_hour_keeps_fixed_buffer_and_bounded_debt() {
-        // Même adaptateur de production, noyau substitué pour ne pas exécuter
-        // 360 000 inférences : les états GRU/STFT sont de taille fixe.
+        // Same production adapter, with the kernel swapped out so it does not run
+        // 360,000 inferences: the GRU/STFT states have a fixed size.
         let mut stream = Buffered::new(Identity);
         let chunk = [0.125; 4800];
         let mut produced = 0;

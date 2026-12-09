@@ -1,9 +1,9 @@
-//! WAV incrémental : PCM 16/24/32 et f32, RIFF/RF64, longueur inconnue.
+//! Incremental WAV: PCM 16/24/32 and f32, RIFF/RF64, unknown length.
 use crate::wire_audio::{validate_wav_limits, AudioParseError, Result};
 use std::io::{self, BufReader, Read};
 
 const HEADER_LIMIT: u64 = 64 * 1024;
-/// Nombre maximal de trames mono décodées par lecture.
+/// Maximum number of mono frames decoded per read.
 pub const CHUNK_SAMPLES: usize = 480;
 
 fn invalid(message: impl ToString) -> AudioParseError {
@@ -24,7 +24,7 @@ fn u64le(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-/// Lecteur WAV à mémoire constante ; ne lit jamais le signal entier.
+/// Constant-memory WAV reader; never reads the whole signal.
 pub struct WavStream<R> {
     reader: BufReader<R>,
     rate: u32,
@@ -36,16 +36,16 @@ pub struct WavStream<R> {
 }
 
 impl<R: Read> WavStream<R> {
-    /// Lit et valide l'en-tête avant d'exposer les échantillons.
+    /// Reads and validates the header before exposing samples.
     ///
     /// # Errors
-    /// Refuse les formats, tailles, fréquences et alignements incohérents.
+    /// Rejects inconsistent formats, sizes, rates and alignments.
     pub fn new(reader: R) -> Result<Self> {
         let mut reader = BufReader::with_capacity(8192, reader);
         let header = read::<12>(&mut reader)?;
         let rf64 = &header[..4] == b"RF64";
         if (!rf64 && &header[..4] != b"RIFF") || &header[8..] != b"WAVE" {
-            return Err(invalid("en-tête RIFF/WAVE requis"));
+            return Err(invalid("RIFF/WAVE header required"));
         }
         let riff = u32le(&header[4..]);
         let mut riff_end = (riff != u32::MAX).then_some(u64::from(riff) + 8);
@@ -54,13 +54,14 @@ impl<R: Read> WavStream<R> {
         let mut position = 12_u64;
         loop {
             if position + 8 > HEADER_LIMIT {
-                return Err(invalid("en-tête WAV trop grand"));
+                return Err(invalid("WAV header too large"));
             }
             let chunk = read::<8>(&mut reader)?;
             let size = u32le(&chunk[4..]);
             position += 8;
             if &chunk[..4] == b"data" {
-                let (rate, channels, bits, float) = spec.ok_or_else(|| invalid("WAV sans fmt"))?;
+                let (rate, channels, bits, float) =
+                    spec.ok_or_else(|| invalid("WAV without fmt"))?;
                 let length = if size == u32::MAX {
                     data64
                 } else {
@@ -72,17 +73,15 @@ impl<R: Read> WavStream<R> {
                         || riff_end
                             .is_some_and(|end| position > end || n > end.saturating_sub(position))
                     {
-                        return Err(invalid("taille data WAV incohérente"));
+                        return Err(invalid("inconsistent WAV data size"));
                     }
                 }
                 if length.is_none() && riff_end.is_some() {
-                    return Err(invalid(
-                        "longueur data inconnue dans un RIFF de taille connue",
-                    ));
+                    return Err(invalid("unknown data length in a RIFF of known size"));
                 }
                 let trailing = riff_end.zip(length).map(|(end, n)| end - position - n);
                 if rf64 && data64.is_none() {
-                    return Err(invalid("RF64 sans ds64"));
+                    return Err(invalid("RF64 without ds64"));
                 }
                 return Ok(Self {
                     reader,
@@ -98,12 +97,12 @@ impl<R: Read> WavStream<R> {
             if position + padded > HEADER_LIMIT
                 || riff_end.is_some_and(|end| position + padded > end)
             {
-                return Err(invalid("en-tête WAV trop grand ou tronqué"));
+                return Err(invalid("WAV header too large or truncated"));
             }
             match &chunk[..4] {
                 b"fmt " => {
                     if spec.is_some() || !(16..=40).contains(&size) {
-                        return Err(invalid("fmt WAV invalide"));
+                        return Err(invalid("invalid WAV fmt"));
                     }
                     let mut fmt = [0_u8; 40];
                     reader
@@ -122,30 +121,30 @@ impl<R: Read> WavStream<R> {
                             || u16le(&fmt[18..]) != bits
                             || fmt[26..40] != GUID_SUFFIX
                         {
-                            return Err(invalid("WAV extensible non supporté"));
+                            return Err(invalid("extensible WAV not supported"));
                         }
                         format = u16le(&fmt[24..]);
                     }
                     if !matches!((format, bits), (1, 16 | 24 | 32) | (3, 32)) {
-                        return Err(invalid("format WAV attendu : PCM 16/24/32 ou float32"));
+                        return Err(invalid("expected WAV format: PCM 16/24/32 or float32"));
                     }
                     let align = u32::from(channels) * u32::from(bits / 8);
                     if u32::from(u16le(&fmt[12..])) != align
                         || u64::from(u32le(&fmt[8..])) != u64::from(rate) * u64::from(align)
                     {
-                        return Err(invalid("alignement ou débit WAV incohérent"));
+                        return Err(invalid("inconsistent WAV alignment or byte rate"));
                     }
                     spec = Some((rate, channels, bits, format == 3));
                 }
                 b"ds64" if rf64 => {
                     if size < 28 || data64.is_some() {
-                        return Err(invalid("ds64 invalide"));
+                        return Err(invalid("invalid ds64"));
                     }
                     let ds = read::<28>(&mut reader)?;
                     riff_end = Some(
                         u64le(&ds)
                             .checked_add(8)
-                            .ok_or_else(|| invalid("taille RF64 débordée"))?,
+                            .ok_or_else(|| invalid("RF64 size overflow"))?,
                     );
                     data64 = Some(u64le(&ds[8..]));
                     discard(&mut reader, u64::from(size - 28))?;
@@ -159,35 +158,35 @@ impl<R: Read> WavStream<R> {
         }
     }
 
-    /// Fréquence d'entrée validée.
+    /// Validated input sample rate.
     pub fn sample_rate(&self) -> u32 {
         self.rate
     }
-    /// Transport sous-jacent pour les écritures duplex.
+    /// Underlying transport for duplex writes.
     pub fn get_mut(&mut self) -> &mut R {
         self.reader.get_mut()
     }
 
-    /// Consomme les chunks annexes jusqu'à la fin du corps, sans accumulation.
+    /// Consumes trailing chunks up to the end of the body, without accumulating them.
     ///
     /// # Errors
-    /// Propage les erreurs de transport.
+    /// Propagates transport errors.
     pub fn finish_input(&mut self) -> io::Result<()> {
         let trailing = io::copy(&mut self.reader, &mut io::sink())?;
         if self.trailing.is_some_and(|expected| trailing < expected) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "WAV tronqué après data",
+                "WAV truncated after data",
             ));
         }
         self.trailing = None;
         Ok(())
     }
 
-    /// Décode au plus 480 trames, moyennées en mono.
+    /// Decodes at most 480 frames, averaged to mono.
     ///
     /// # Errors
-    /// Refuse une fin prématurée, un échantillon non fini ou une erreur d'E/S.
+    /// Rejects a premature end, a non-finite sample or an I/O error.
     pub fn read_chunk(&mut self) -> Result<Vec<f32>> {
         let mut out = Vec::with_capacity(CHUNK_SAMPLES);
         let bytes = usize::from(self.bits / 8);
@@ -204,7 +203,7 @@ impl<R: Read> WavStream<R> {
                         self.remaining = Some(0);
                         return Ok(out);
                     }
-                    return Err(invalid("WAV tronqué dans les échantillons"));
+                    return Err(invalid("WAV truncated inside the samples"));
                 }
                 self.reader
                     .read_exact(&mut raw[1..bytes])
@@ -223,13 +222,13 @@ impl<R: Read> WavStream<R> {
                     value as f32 / ((1_u64 << (self.bits - 1)) - 1) as f32
                 };
                 if !value.is_finite() {
-                    return Err(invalid("échantillon WAV non fini"));
+                    return Err(invalid("non-finite WAV sample"));
                 }
                 sum += value;
             }
             let sample = sum / f32::from(self.channels);
             if !sample.is_finite() {
-                return Err(invalid("moyenne WAV non finie"));
+                return Err(invalid("non-finite WAV mean"));
             }
             out.push(sample);
         }
@@ -247,19 +246,19 @@ fn discard(reader: &mut impl Read, mut n: u64) -> Result<()> {
     Ok(())
 }
 
-/// En-tête mono float32 48 kHz de 80 octets. `None` utilise les longueurs
-/// RIFF/data 0xffffffff des flux non seekable ; au-delà de 4 Gio, RF64/ds64.
+/// 80-byte mono float32 48 kHz header. `None` uses the 0xffffffff RIFF/data
+/// lengths of non-seekable streams; beyond 4 GiB, RF64/ds64.
 ///
 /// # Errors
-/// Refuse un compteur dont la taille en octets déborde u64.
+/// Rejects a counter whose size in bytes overflows u64.
 pub fn output_header(samples: Option<u64>) -> io::Result<Vec<u8>> {
     header(samples, 4, 3)
 }
 
-/// En-tête WAV mono PCM16 48 kHz de longueur inconnue pour les réponses HTTP.
+/// Mono PCM16 48 kHz WAV header of unknown length for HTTP responses.
 ///
 /// # Errors
-/// Propage une erreur de construction de l'en-tête.
+/// Propagates a header construction error.
 pub fn pcm16_stream_header() -> io::Result<Vec<u8>> {
     header(None, 2, 1)
 }
@@ -269,7 +268,7 @@ fn header(samples: Option<u64>, sample_bytes: u16, format: u16) -> io::Result<Ve
         .map(|n| {
             n.checked_mul(u64::from(sample_bytes))
                 .filter(|n| *n <= u64::MAX - 72)
-                .ok_or_else(|| io::Error::other("taille WAV débordée"))
+                .ok_or_else(|| io::Error::other("WAV size overflow"))
         })
         .transpose()?;
     let rf64 = data.is_some_and(|n| n > u64::from(u32::MAX) - 72);

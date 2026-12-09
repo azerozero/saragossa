@@ -1,4 +1,4 @@
-//! Modèles synthétiques utilisés par l'oracle historique.
+//! Synthetic models used by the historical oracle.
 use super::*;
 #[path = "../../../tests/support/dfn3_weights.rs"]
 mod fixture;

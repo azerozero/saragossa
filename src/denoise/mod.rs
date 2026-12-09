@@ -1,15 +1,15 @@
-//! Débruitage temps réel DeepFilterNet3 (48 kHz, pas de 10 ms), sur CPU.
+//! Real-time DeepFilterNet3 denoising (48 kHz, 10 ms hop), on CPU.
 //!
-//! Port Rust du modèle de Schröter et al. (2023), poids officiels
-//! `Rikorose/DeepFilterNet` sous double licence MIT / Apache-2.0. Voir
-//! `docs/voice-isolation.md` pour la spécification et les mesures.
+//! Rust port of the model by Schröter et al. (2023), with the official
+//! `Rikorose/DeepFilterNet` weights under the MIT / Apache-2.0 dual license.
+//! See `docs/voice-isolation.md` for the specification and the measurements.
 //!
-//! Le flux est causal avec une anticipation de deux trames : chaque hop de
-//! 480 échantillons fourni à [`DfStream::process_hop`] restitue le hop retardé
-//! de [`DfStream::DELAY_SAMPLES`] échantillons (30 ms, plus le tamponnage d'un hop).
-//! La variante faible latence `DeepFilterNet3_ll` (sans anticipation, 10 ms de
-//! retard) est choisie par les métadonnées du modèle chargé, voir
-//! `tools/voice/convert_dfn3_onnx.py` et [`DfStream::delay_samples`].
+//! The stream is causal with a two-frame lookahead: each 480-sample hop fed to
+//! [`DfStream::process_hop`] returns the hop delayed by
+//! [`DfStream::DELAY_SAMPLES`] samples (30 ms, plus one hop of buffering).
+//! The low-latency variant `DeepFilterNet3_ll` (no lookahead, 10 ms delay) is
+//! selected by the metadata of the loaded model, see
+//! `tools/voice/convert_dfn3_onnx.py` and [`DfStream::delay_samples`].
 
 mod dsp;
 mod exact_math;
@@ -40,14 +40,14 @@ use network::{Config, NetState, Network, ORDER};
 
 use crate::{InferError, Result};
 
-/// Anticipation (`conv_lookahead` = `df_lookahead`) de DFN3 standard, en trames.
+/// Lookahead (`conv_lookahead` = `df_lookahead`) of standard DFN3, in frames.
 #[cfg(test)]
 const CONV_LOOKAHEAD: usize = Config::STD.lookahead;
 
-/// Décode un WAV complet ; préférer [`wav::WavStream`] pour les fichiers longs.
+/// Decodes a whole WAV; prefer [`wav::WavStream`] for long files.
 ///
 /// # Errors
-/// Refuse les en-têtes et les échantillons invalides.
+/// Rejects invalid headers and samples.
 pub fn decode_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     let mut reader = wav::WavStream::new(std::io::Cursor::new(bytes)).map_err(InferError::Audio)?;
     let rate = reader.sample_rate();
@@ -65,7 +65,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     Ok((output, rate))
 }
 
-/// Modèle DeepFilterNet3 chargé.
+/// Loaded DeepFilterNet3 model.
 pub struct DeepFilterNet3 {
     net: Network,
     widths: Vec<usize>,
@@ -73,14 +73,14 @@ pub struct DeepFilterNet3 {
 }
 
 impl DeepFilterNet3 {
-    /// Charge `dfn3.safetensors` (state dict officiel converti par `tools/voice/convert_dfn3.py`),
-    /// ou une variante exportée en ONNX convertie par `tools/voice/convert_dfn3_onnx.py`
-    /// (DeepFilterNet3_ll), reconnue à ses métadonnées.
+    /// Loads `dfn3.safetensors` (official state dict converted by `tools/voice/convert_dfn3.py`),
+    /// or an ONNX-exported variant converted by `tools/voice/convert_dfn3_onnx.py`
+    /// (DeepFilterNet3_ll), recognized by its metadata.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un poids manque, a une forme inattendue, ou si la
-    /// banque ERB du checkpoint ne correspond pas à celle de libDF.
+    /// Returns an error if a weight is missing, has an unexpected shape, or if the
+    /// checkpoint's ERB bank does not match the libDF one.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let config = Config::from_metadata(&crate::safetensor::load_metadata(path)?)?;
@@ -100,7 +100,7 @@ impl DeepFilterNet3 {
                 };
                 if !ok {
                     return Err(InferError::Config(format!(
-                        "banque ERB DeepFilterNet3 incohérente (bande {band}, bin {f})"
+                        "inconsistent DeepFilterNet3 ERB bank (band {band}, bin {f})"
                     )));
                 }
             }
@@ -113,11 +113,11 @@ impl DeepFilterNet3 {
         })
     }
 
-    /// Débruite un signal mono 48 kHz complet, sans retard : équivalent de `df.enhance(pad=True)`.
+    /// Denoises a whole mono 48 kHz signal, without delay: equivalent to `df.enhance(pad=True)`.
     ///
     /// # Errors
     ///
-    /// Propage les erreurs du traitement des trames.
+    /// Propagates frame processing errors.
     pub fn enhance(&self, audio: &[f32]) -> Result<Vec<f32>> {
         let mut stream = DenoiseStream::new(self);
         let mut out = stream.push(audio)?;
@@ -125,22 +125,22 @@ impl DeepFilterNet3 {
         Ok(out)
     }
 
-    /// Comme [`Self::enhance`], avec le réseau en lot sur GPU Metal (hors ligne).
+    /// Like [`Self::enhance`], with the network batched on the Metal GPU (offline).
     ///
-    /// Sortie identique au bit à [`Self::enhance_common`] : `exp`, `tanh` et la
-    /// sigmoïde y suivent `exact_math` au lieu de la libm, ce qui l'écarte de
-    /// quelques ulp de [`Self::enhance`].
+    /// Output is bit-identical to [`Self::enhance_common`]: `exp`, `tanh` and the
+    /// sigmoid follow `exact_math` instead of libm, which puts it a few ulp
+    /// away from [`Self::enhance`].
     ///
     /// # Errors
-    /// Erreurs Metal (pas de GPU, compilation, exécution).
+    /// Metal errors (no GPU, compilation, execution).
     #[cfg(gpu_metal)]
     pub fn enhance_gpu(&self, audio: &[f32]) -> Result<Vec<f32>> {
         if !self.net.is_std() {
             return Err(InferError::Config(
-                "chemin GPU DFN3 réservé au modèle standard (variante faible latence : CPU)".into(),
+                "DFN3 GPU path is limited to the standard model (low-latency variant: CPU)".into(),
             ));
         }
-        // Passe 1 : features de chaque pas, sans réseau ; mêmes trames que le flux.
+        // Pass 1: features of each step, without the network; same frames as the stream.
         let mut record = self.stream();
         record.steps = Steps::Record(Vec::new(), Vec::new());
         let mut stream = DenoiseStream::from_stream(record);
@@ -149,10 +149,10 @@ impl DeepFilterNet3 {
         let Steps::Record(erb, cplx) =
             std::mem::replace(&mut stream.stream_mut().steps, Steps::Live)
         else {
-            return Err(InferError::Config("enregistrement DFN3 perdu".into()));
+            return Err(InferError::Config("DFN3 recording lost".into()));
         };
         let (mask, coefs) = gpu::run(&self.net, &erb, &cplx)?;
-        // Passe 2 : mêmes trames, sorties du réseau rejouées.
+        // Pass 2: same frames, network outputs replayed.
         let mut replay = self.stream();
         replay.steps = Steps::Replay {
             mask,
@@ -165,10 +165,10 @@ impl DeepFilterNet3 {
         Ok(out)
     }
 
-    /// [`Self::enhance`] en variante `Math::Common` : référence CPU du chemin GPU.
+    /// [`Self::enhance`] in the `Math::Common` variant: CPU reference of the GPU path.
     ///
     /// # Errors
-    /// Propage les erreurs du traitement des trames.
+    /// Propagates frame processing errors.
     pub fn enhance_common(&self, audio: &[f32]) -> Result<Vec<f32>> {
         let mut inner = self.stream();
         inner.state.math = Math::Common;
@@ -178,11 +178,11 @@ impl DeepFilterNet3 {
         Ok(out)
     }
 
-    /// [`Self::enhance`] en variante `Math::Libm` (historique, défaut),
-    /// indépendamment de `SARAGOSSA_DENOISE_COMMON`.
+    /// [`Self::enhance`] in the `Math::Libm` variant (historical, default),
+    /// regardless of `SARAGOSSA_DENOISE_COMMON`.
     ///
     /// # Errors
-    /// Propage les erreurs du traitement des trames.
+    /// Propagates frame processing errors.
     pub fn enhance_libm(&self, audio: &[f32]) -> Result<Vec<f32>> {
         let mut inner = self.stream();
         inner.state.math = Math::Libm;
@@ -192,7 +192,7 @@ impl DeepFilterNet3 {
         Ok(out)
     }
 
-    /// Ouvre un flux temps réel.
+    /// Opens a real-time stream.
     #[must_use]
     pub fn stream(&self) -> DfStream<'_> {
         let mut planner = FftPlanner::new();
@@ -212,17 +212,17 @@ impl DeepFilterNet3 {
     }
 }
 
-/// Origine des sorties du réseau d'un flux.
+/// Source of a stream's network outputs.
 #[cfg_attr(
     not(gpu_metal),
-    allow(dead_code, reason = "seul le chemin Metal enregistre et rejoue")
+    allow(dead_code, reason = "only the Metal path records and replays")
 )]
 enum Steps {
-    /// Réseau CPU pas à pas.
+    /// CPU network, step by step.
     Live,
-    /// Collecte les features `[pas][NB_ERB]` et `[pas][2·NB_DF]` sans calculer le réseau.
+    /// Collects the features `[step][NB_ERB]` and `[step][2·NB_DF]` without running the network.
     Record(Vec<f32>, Vec<f32>),
-    /// Rejoue des sorties calculées en lot : masques `[pas][NB_ERB]`, coefficients `[pas][NB_DF·2·ORDER]`.
+    /// Replays outputs computed in a batch: masks `[step][NB_ERB]`, coefficients `[step][NB_DF·2·ORDER]`.
     Replay {
         mask: Vec<f32>,
         coefs: Vec<f32>,
@@ -230,51 +230,51 @@ enum Steps {
     },
 }
 
-/// Flux DeepFilterNet3 : un hop de 10 ms en entrée, un hop retardé en sortie.
+/// DeepFilterNet3 stream: one 10 ms hop in, one delayed hop out.
 pub struct DfStream<'a> {
     model: &'a DeepFilterNet3,
     analysis: Analysis,
     synthesis: Synthesis,
     features: FeatureState,
     state: NetState,
-    /// Spectres `t - 4 ..= t`, soit `τ − 4 + la ..= τ + la` pour la trame de sortie τ = t − la.
+    /// Spectra `t - 4 ..= t`, i.e. `τ − 4 + la ..= τ + la` for the output frame τ = t − la.
     spec_ring: Vec<Vec<Complex32>>,
-    /// Anticipation `la` du modèle, en trames (2 en standard, 0 en faible latence).
+    /// Model lookahead `la`, in frames (2 in standard, 0 in low latency).
     lookahead: usize,
     frames: usize,
     last_lsnr: f32,
     steps: Steps,
-    /// Cœurs de [`DfStream::process_hops`] ; 1 garde le chemin trame par trame.
+    /// Cores of [`DfStream::process_hops`]; 1 keeps the frame-by-frame path.
     threads: usize,
 }
 
 impl DfStream<'_> {
-    /// Retard entrée → sortie de DFN3 standard : `N − H` (STFT) + deux trames d'anticipation.
+    /// Input → output delay of standard DFN3: `N − H` (STFT) + two lookahead frames.
     pub const DELAY_SAMPLES: usize = FFT_SIZE - HOP_SIZE + 2 * HOP_SIZE;
 
-    /// Retard entrée → sortie du modèle chargé : `N − H` + `la` trames d'anticipation
-    /// (30 ms en standard, 10 ms en faible latence), plus le hop en remplissage.
+    /// Input → output delay of the loaded model: `N − H` + `la` lookahead frames
+    /// (30 ms in standard, 10 ms in low latency), plus the hop being filled.
     #[must_use]
     pub fn delay_samples(&self) -> usize {
         FFT_SIZE - HOP_SIZE + self.lookahead * HOP_SIZE
     }
 
-    /// SNR local estimé (dB) de la dernière trame produite ; 0 sur le chemin
-    /// GPU (`DeepFilterNet3::enhance_gpu`), qui ne calcule pas le LSNR.
+    /// Estimated local SNR (dB) of the last frame produced; 0 on the GPU path
+    /// (`DeepFilterNet3::enhance_gpu`), which does not compute the LSNR.
     #[must_use]
     pub fn last_lsnr(&self) -> f32 {
         self.last_lsnr
     }
 
-    /// Traite un hop de `HOP_SIZE` échantillons et écrit le hop de sortie.
+    /// Processes one hop of `HOP_SIZE` samples and writes the output hop.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `input` ou `output` n'ont pas `HOP_SIZE` échantillons.
+    /// Returns an error if `input` or `output` does not have `HOP_SIZE` samples.
     pub fn process_hop(&mut self, input: &[f32], output: &mut [f32]) -> Result<()> {
         if input.len() != HOP_SIZE || output.len() != HOP_SIZE {
             return Err(InferError::Dimension(format!(
-                "hop DeepFilterNet3 de {HOP_SIZE} échantillons attendu, reçu {} → {}",
+                "DeepFilterNet3 hop of {HOP_SIZE} samples expected, got {} → {}",
                 input.len(),
                 output.len()
             )));
@@ -286,7 +286,7 @@ impl DfStream<'_> {
             self.features.process(slot, &mut erb, &mut cplx);
         }
         self.frames = (self.frames + 1).min(self.lookahead + 1);
-        // `pad_feat` ignore les `la` premières trames de features.
+        // `pad_feat` skips the first `la` feature frames.
         if self.frames <= self.lookahead {
             output.fill(0.0);
             return Ok(());
@@ -295,7 +295,7 @@ impl DfStream<'_> {
         Ok(())
     }
 
-    /// Vide l'anticipation en fin de signal (features et spectres nuls, comme le padding PyTorch).
+    /// Drains the lookahead at the end of the signal (zero features and spectra, like PyTorch padding).
     #[must_use]
     pub fn finish(&mut self) -> Vec<f32> {
         let mut out = vec![0.0; self.lookahead * HOP_SIZE];
@@ -328,12 +328,11 @@ impl DfStream<'_> {
                 let (i, width) = (*next, NB_DF * 2 * ORDER);
                 *next += 1;
                 (
-                    mask.get(i * NB_ERB..(i + 1) * NB_ERB).expect(
-                        "invariant: le rejeu suit les trames de l'enregistrement, même audio",
-                    ),
-                    coefs.get(i * width..(i + 1) * width).expect(
-                        "invariant: le rejeu suit les trames de l'enregistrement, même audio",
-                    ),
+                    mask.get(i * NB_ERB..(i + 1) * NB_ERB)
+                        .expect("invariant: replay follows the recorded frames, same audio"),
+                    coefs
+                        .get(i * width..(i + 1) * width)
+                        .expect("invariant: replay follows the recorded frames, same audio"),
                 )
             }
         };
@@ -346,9 +345,9 @@ impl DfStream<'_> {
         );
     }
 
-    /// Comme `process_hop` sur chaque hop de `input`, le réseau tournant sur
-    /// `threads` cœurs (voir `network::batch`). Sortie identique bit à bit.
-    /// L'enregistrement et le rejeu du chemin GPU restent hop par hop.
+    /// Like `process_hop` on each hop of `input`, with the network running on
+    /// `threads` cores (see `network::batch`). Output is bit-identical.
+    /// Recording and replay on the GPU path stay hop by hop.
     fn process_hops(&mut self, input: &[f32], output: &mut [f32]) -> Result<()> {
         if !matches!(self.steps, Steps::Live) {
             let mut pairs = input
@@ -396,7 +395,7 @@ impl DfStream<'_> {
     }
 }
 
-/// Applique masque ERB et filtre profond au spectre central de `ring`, puis synthétise le hop.
+/// Applies the ERB mask and deep filter to the central spectrum of `ring`, then synthesizes the hop.
 fn render(
     net: &Network,
     synthesis: &mut Synthesis,
