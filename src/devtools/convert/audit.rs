@@ -1,30 +1,30 @@
-//! Audit d'erreur par colonne d'entrée (`--audit-report`) et signature « poids
-//! seuls » des colonnes à |w| anormalement petit.
+//! Per-input-column error audit (`--audit-report`) and "weights only"
+//! signature of columns with abnormally small |w|.
 //!
-//! Avec une imatrix, l'erreur d'une colonne j est `E[x_j²]·Σ_lignes δ²` : une
-//! colonne qui en porte plus de [`HOT_SHARE`] est signalée (Mistral-7B v0.3,
-//! `layers.1.mlp.down_proj`, colonne 7310 : 89 % de l'erreur du module). Sans
-//! imatrix, la signature est la colonne dont |w| moyen est inférieur à
-//! [`SMALL_RATIO`] fois la médiane des colonnes (7310 : 0,07).
+//! With an imatrix, the error of column j is `E[x_j²]·Σ_rows δ²`: a
+//! column carrying more than [`HOT_SHARE`] of it is flagged (Mistral-7B v0.3,
+//! `layers.1.mlp.down_proj`, column 7310: 89 % of the module error). Without an
+//! imatrix, the signature is a column whose mean |w| is below
+//! [`SMALL_RATIO`] times the median of the columns (7310: 0.07).
 
 use serde::Serialize;
 
 use super::imatrix::read_code;
 use crate::quantization::bf16_value;
 
-/// Part de l'erreur d'un tenseur au-delà de laquelle une colonne est signalée.
+/// Share of a tensor's error above which a column is flagged.
 pub(crate) const HOT_SHARE: f64 = 0.1;
-/// Colonne « petite » : |w| moyen sous cette fraction de la médiane des colonnes.
+/// "Small" column: mean |w| below this fraction of the median of the columns.
 pub(crate) const SMALL_RATIO: f64 = 0.1;
-/// Au-delà de ce nombre de petites colonnes, c'est un sous-espace mort (q/k des
-/// couches 0-1 de Mistral : ~1000 colonnes, `E[x²]` ≈ 1e-10), pas une
-/// super-activation isolée : pas d'importance fictive.
-// ponytail: seuil fixe, à remplacer par une imatrix quand un corpus existe.
+/// Above this number of small columns, it is a dead subspace (q/k of
+/// layers 0-1 of Mistral: ~1000 columns, `E[x²]` ≈ 1e-10), not an
+/// isolated super-activation: no proxy importance.
+// ponytail: fixed threshold, to be replaced by an imatrix once a corpus exists.
 const MAX_SMALL: usize = 16;
-/// Lignes minimales d'un bloc pour une moyenne par colonne stable.
+/// Minimum rows in a block for a stable per-column mean.
 const MIN_ROWS: usize = 256;
-/// Importance fictive d'une petite colonne sans imatrix (1 ailleurs) : le fit
-/// de ses groupes privilégie une restitution proche de son poids quasi nul.
+/// Proxy importance of a small column without an imatrix (1 elsewhere): the fit
+/// of its groups favors a reconstruction close to its near-zero weight.
 const PROXY: f64 = 1.0e4;
 
 fn abs_sums(data: &[f32], cols: usize, out: &mut [f64]) {
@@ -35,8 +35,8 @@ fn abs_sums(data: &[f32], cols: usize, out: &mut [f64]) {
     }
 }
 
-/// Petites colonnes `(colonne, |w| moyen / médiane)`, de la plus petite à la
-/// plus grande ; médiane haute des moyennes par colonne.
+/// Small columns `(column, mean |w| / median)`, from smallest to
+/// largest; upper median of the per-column means.
 pub(crate) fn small_columns(abs_sum: &[f64]) -> Vec<(usize, f64)> {
     let mut sorted = abs_sum.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -54,9 +54,9 @@ pub(crate) fn small_columns(abs_sum: &[f64]) -> Vec<(usize, f64)> {
     small
 }
 
-/// Importance fictive d'un bloc `[rows, cols]` sans imatrix : [`PROXY`] sur
-/// ses petites colonnes, 1 ailleurs ; `None` sans petite colonne, avec un
-/// sous-espace mort ou trop peu de lignes (groupes inchangés).
+/// Proxy importance of a `[rows, cols]` block without an imatrix: [`PROXY`] on
+/// its small columns, 1 elsewhere; `None` with no small column, with a
+/// dead subspace or too few rows (groups unchanged).
 pub(crate) fn proxy_importance(data: &[f32], cols: usize) -> Option<Vec<f64>> {
     if data.len() / cols < MIN_ROWS {
         return None;
@@ -79,31 +79,31 @@ pub(crate) struct HotColumn {
     pub(crate) col: usize,
     pub(crate) share: f64,
     pub(crate) error: f64,
-    /// `E[x²]` de la colonne (imatrix).
+    /// `E[x²]` of the column (imatrix).
     pub(crate) importance: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SmallColumn {
     pub(crate) col: usize,
-    /// |w| moyen de la colonne / médiane des colonnes.
+    /// Mean |w| of the column / median of the columns.
     pub(crate) ratio: f64,
 }
 
-/// Entrée du rapport pour un tenseur qui a au moins une colonne signalée.
+/// Report entry for a tensor with at least one flagged column.
 #[derive(Debug, Serialize)]
 pub(crate) struct TensorAudit {
     pub(crate) tensor: String,
     pub(crate) bits: usize,
-    /// Erreur totale `Σ_j a_j·Σ δ²` (a = imatrix, sinon 1).
+    /// Total error `Σ_j a_j·Σ δ²` (a = imatrix, otherwise 1).
     pub(crate) error: f64,
     pub(crate) hot_columns: Vec<HotColumn>,
-    /// Les [`MAX_SMALL`] plus petites ; `small_count` les compte toutes.
+    /// The [`MAX_SMALL`] smallest; `small_count` counts all of them.
     pub(crate) small_columns: Vec<SmallColumn>,
     pub(crate) small_count: usize,
 }
 
-/// Accumulateur par colonne d'un tenseur quantifié bloc de lignes par bloc.
+/// Per-column accumulator of a tensor quantized block of rows by block of rows.
 pub(crate) struct ColumnAudit {
     cols: usize,
     bits: usize,
@@ -121,7 +121,7 @@ impl ColumnAudit {
         }
     }
 
-    /// Ajoute un bloc `data` `[rows, cols]` et sa sortie affine gs64.
+    /// Adds a `[rows, cols]` block `data` and its gs64 affine output.
     pub(crate) fn add(
         &mut self,
         data: &[f32],
@@ -146,7 +146,7 @@ impl ColumnAudit {
         }
     }
 
-    /// Entrée du rapport, `None` si aucune colonne n'est signalée.
+    /// Report entry, `None` if no column is flagged.
     pub(crate) fn finish(self, tensor: &str, importance: Option<&[f64]>) -> Option<TensorAudit> {
         let total: f64 = self.error.iter().sum();
         let hot_columns: Vec<HotColumn> = self
@@ -188,7 +188,7 @@ mod tests {
 
     const ROWS: usize = 512;
     const COLS: usize = 256;
-    /// Colonne à poids quasi nuls (super-activation de Mistral, en réduit).
+    /// Column with near-zero weights (Mistral super-activation, scaled down).
     const HOT: usize = 78;
 
     fn tensor() -> Vec<f32> {
@@ -220,13 +220,13 @@ mod tests {
         } else {
             quantize_affine_wls_bf16(data, COLS, 64, 4, weight, &mut p, &mut s, &mut b)
         }
-        .expect("invariant: entrée valide");
+        .expect("invariant: valid input");
         (p, s, b)
     }
 
     fn audit(data: &[f32], out: &Out, weight: Option<&[f64]>) -> (Vec<f64>, Option<TensorAudit>) {
         let mut columns = ColumnAudit::new(COLS, 4);
-        // Deux blocs de lignes, comme `write_shard`.
+        // Two row blocks, like `write_shard`.
         let half = ROWS / 2;
         for (r, rows) in [(0, half), (half, half)] {
             let (g0, g1) = (r * COLS / 64, (r + rows) * COLS / 64);
@@ -242,25 +242,25 @@ mod tests {
         (error, columns.finish("t", weight))
     }
 
-    /// Avec imatrix, la colonne quasi nulle concentre l'erreur pondérée du fit
-    /// non pondéré et est signalée ; la signature poids seuls la trouve aussi.
+    /// With an imatrix, the near-zero column concentrates the weighted error of the
+    /// unweighted fit and is flagged; the weights-only signature finds it too.
     #[test]
     fn audit_flags_hot_and_small_column() {
         let data = tensor();
         let weight = importance();
         let plain = quantize(&data, None, true);
         let (_, report) = audit(&data, &plain, Some(&weight));
-        let report = report.expect("invariant: colonne signalée");
+        let report = report.expect("invariant: column flagged");
         assert_eq!(report.hot_columns.len(), 1, "{report:?}");
         assert_eq!(report.hot_columns[0].col, HOT);
         assert_eq!(report.hot_columns[0].importance, Some(2290.0));
         assert_eq!(report.small_count, 1, "{report:?}");
         assert_eq!(report.small_columns[0].col, HOT);
         let (_, unweighted) = audit(&data, &plain, None);
-        let unweighted = unweighted.expect("invariant: signature poids seuls");
+        let unweighted = unweighted.expect("invariant: weights-only signature");
         assert!(unweighted.hot_columns.is_empty());
         assert_eq!(unweighted.small_columns[0].col, HOT);
-        // Tenseur ordinaire : rien à signaler.
+        // Ordinary tensor: nothing to report.
         let normal: Vec<f32> = (0..ROWS * COLS)
             .map(|i| ((i as f32 * 0.37).sin() * 3.0).powi(3))
             .collect();
@@ -270,15 +270,15 @@ mod tests {
         assert!(proxy_importance(&normal, COLS).is_none());
     }
 
-    /// La grille à zéro réduit l'erreur pondérée de la colonne chaude, avec
-    /// l'imatrix comme avec l'importance fictive de la signature poids seuls.
+    /// The zero-point grid reduces the weighted error of the hot column, with
+    /// the imatrix as well as with the proxy importance of the weights-only signature.
     #[test]
     fn zero_grid_cuts_hot_column_error() {
         let data = tensor();
         let weight = importance();
         let (plain, _) = audit(&data, &quantize(&data, None, true), Some(&weight));
         let (fitted, _) = audit(&data, &quantize(&data, Some(&weight), false), Some(&weight));
-        let proxy = proxy_importance(&data, COLS).expect("invariant: petite colonne");
+        let proxy = proxy_importance(&data, COLS).expect("invariant: small column");
         assert_eq!(proxy.iter().filter(|&&a| a != 1.0).count(), 1);
         assert_eq!(proxy[HOT], PROXY);
         let (blind, _) = audit(&data, &quantize(&data, Some(&proxy), false), Some(&weight));
@@ -296,7 +296,7 @@ mod tests {
             plain[HOT]
         );
         assert!(total(&fitted) < total(&plain) && total(&blind) < total(&plain));
-        // Trop peu de lignes : pas d'importance fictive.
+        // Too few rows: no proxy importance.
         assert!(proxy_importance(&data[..COLS * 64], COLS).is_none());
     }
 }

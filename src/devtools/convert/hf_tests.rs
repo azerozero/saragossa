@@ -1,4 +1,4 @@
-//! Tests synthétiques de `saragossa convert` (aucun poids réel, CPU seul).
+//! Synthetic tests for `saragossa convert` (no real weights, CPU only).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -54,8 +54,8 @@ fn write_source(dir: &Path) {
     write_source_with(dir, false, "mtp.");
 }
 
-/// `split_mtp` déplace `mtp.norm.weight` dans le premier shard ; `mtp`
-/// remplace le préfixe `mtp.` (alias `language_model.mtp.`).
+/// `split_mtp` moves `mtp.norm.weight` into the first shard; `mtp`
+/// replaces the `mtp.` prefix (alias `language_model.mtp.`).
 fn write_source_with(dir: &Path, split_mtp: bool, mtp: &str) {
     let mut weight_map = serde_json::Map::new();
     for (shard, file) in SHARDS.iter().enumerate() {
@@ -88,30 +88,30 @@ fn write_source_with(dir: &Path, split_mtp: bool, mtp: &str) {
             (
                 name.clone(),
                 TensorView::new(Dtype::BF16, shape.clone(), bytes)
-                    .expect("invariant: vue BF16 valide"),
+                    .expect("invariant: valid BF16 view"),
             )
         });
-        serialize_to_file(views, None, &dir.join(file)).expect("invariant: shard écrit");
+        serialize_to_file(views, None, &dir.join(file)).expect("invariant: shard written");
     }
     let index = serde_json::json!({ "metadata": {}, "weight_map": weight_map });
     std::fs::write(dir.join("model.safetensors.index.json"), index.to_string())
-        .expect("invariant: index écrit");
+        .expect("invariant: index written");
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_5"}"#)
-        .expect("invariant: config écrite");
+        .expect("invariant: config written");
     std::fs::write(dir.join("tokenizer.json"), "{\"pre_tokenizer\":null}\n")
-        .expect("invariant: tokenizer écrit");
+        .expect("invariant: tokenizer written");
 }
 
-/// Bascule le bit de poids faible de chaque valeur bf16 (valeurs finies,
-/// en-tête et taille intacts) : mêmes noms et formes, autres poids.
+/// Flips the least significant bit of every bf16 value (finite values,
+/// header and size intact): same names and shapes, different weights.
 fn perturb_data(path: &Path) {
-    let mut bytes = std::fs::read(path).expect("invariant: shard source");
-    let header = u64::from_le_bytes(bytes[..8].try_into().expect("invariant: en-tête"));
-    let start = 8 + usize::try_from(header).expect("invariant: en-tête borné");
+    let mut bytes = std::fs::read(path).expect("invariant: source shard");
+    let header = u64::from_le_bytes(bytes[..8].try_into().expect("invariant: header"));
+    let start = 8 + usize::try_from(header).expect("invariant: bounded header");
     for low in bytes[start..].iter_mut().step_by(2) {
         *low ^= 1;
     }
-    std::fs::write(path, bytes).expect("invariant: shard réécrit");
+    std::fs::write(path, bytes).expect("invariant: shard rewritten");
 }
 
 fn options(src: &Path, dst: &Path) -> HfConvertOptions {
@@ -129,17 +129,17 @@ fn options(src: &Path, dst: &Path) -> HfConvertOptions {
     }
 }
 
-/// Tous les fichiers de sortie (journal compris), par nom.
+/// All output files (journal included), by name.
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     for sub in [dir.to_path_buf(), dir.join(".convert")] {
-        for entry in std::fs::read_dir(&sub).expect("invariant: sortie lisible") {
-            let path = entry.expect("invariant: entrée").path();
+        for entry in std::fs::read_dir(&sub).expect("invariant: readable output") {
+            let path = entry.expect("invariant: entry").path();
             if path.is_file() {
-                let name = path.strip_prefix(dir).expect("invariant: préfixe");
+                let name = path.strip_prefix(dir).expect("invariant: prefix");
                 out.insert(
                     name.display().to_string(),
-                    std::fs::read(&path).expect("invariant: fichier lisible"),
+                    std::fs::read(&path).expect("invariant: readable file"),
                 );
             }
         }
@@ -148,9 +148,9 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn tensor_bytes(dir: &Path, file: &str, name: &str) -> (Dtype, Vec<usize>, Vec<u8>) {
-    let bytes = std::fs::read(dir.join(file)).expect("invariant: shard lisible");
-    let st = SafeTensors::deserialize(&bytes).expect("invariant: shard valide");
-    let view = st.tensor(name).expect("invariant: tenseur présent");
+    let bytes = std::fs::read(dir.join(file)).expect("invariant: readable shard");
+    let st = SafeTensors::deserialize(&bytes).expect("invariant: valid shard");
+    let view = st.tensor(name).expect("invariant: tensor present");
     (view.dtype(), view.shape().to_vec(), view.data().to_vec())
 }
 
@@ -161,7 +161,7 @@ fn config(dir: &Path) -> serde_json::Value {
 
 #[test]
 fn minmax_is_bit_identical_to_bitstream_and_deterministic() {
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     write_source(&src);
@@ -170,12 +170,12 @@ fn minmax_is_bit_identical_to_bitstream_and_deterministic() {
         let dst = root.path().join(name);
         let mut opts = options(&src, &dst);
         opts.minmax = true;
-        let report = convert_hf(&opts).expect("invariant: conversion min-max");
+        let report = convert_hf(&opts).expect("invariant: min-max conversion");
         assert_eq!(report.quantized, BTreeMap::from([(4, 5)]));
         assert_eq!(report.copied, 5);
         runs.push(snapshot(&dst));
     }
-    assert_eq!(runs[0], runs[1], "sortie non déterministe");
+    assert_eq!(runs[0], runs[1], "non-deterministic output");
     let dst = root.path().join("a");
     for (seed, (shard, name, shape)) in tensors().into_iter().enumerate() {
         let file = SHARDS[shard];
@@ -199,7 +199,7 @@ fn minmax_is_bit_identical_to_bitstream_and_deterministic() {
         let mut scales = vec![0_u16; rows * cols / 64];
         let mut biases = vec![0_u16; rows * cols / 64];
         quantize_affine_bitstream_bf16(&data, cols, 64, 4, &mut packed, &mut scales, &mut biases)
-            .expect("invariant: référence min-max");
+            .expect("invariant: min-max reference");
         let base = name.trim_end_matches(".weight");
         let get = |suffix: &str| tensor_bytes(&dst, file, &format!("{base}.{suffix}")).2;
         assert_eq!(
@@ -218,7 +218,7 @@ fn minmax_is_bit_identical_to_bitstream_and_deterministic() {
             "{name}"
         );
     }
-    // Tête MTP restée dans le shard source, tokenizer recopié à l'octet.
+    // MTP head left in the source shard, tokenizer copied byte for byte.
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dst.join("model.safetensors.index.json")).expect("invariant: index"),
     )
@@ -237,18 +237,18 @@ fn minmax_is_bit_identical_to_bitstream_and_deterministic() {
 
 #[test]
 fn least_squares_lowers_error_and_honours_keep_lists_and_resume() {
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     write_source(&src);
     let rel_err = |dst: &Path| -> BTreeMap<String, f64> {
         let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dst.join("convert_manifest.json")).expect("invariant: manifeste"),
+            &std::fs::read(dst.join("convert_manifest.json")).expect("invariant: manifest"),
         )
-        .expect("invariant: manifeste JSON");
+        .expect("invariant: manifest JSON");
         manifest["tensors"]
             .as_array()
-            .expect("invariant: tenseurs")
+            .expect("invariant: tensors")
             .iter()
             .filter_map(|t| Some((t["source"].as_str()?.to_string(), t["rel_err"].as_f64()?)))
             .collect()
@@ -258,7 +258,7 @@ fn least_squares_lowers_error_and_honours_keep_lists_and_resume() {
     opts.minmax = true;
     convert_hf(&opts).expect("invariant: min-max");
     let ls = root.path().join("ls");
-    convert_hf(&options(&src, &ls)).expect("invariant: moindres carrés");
+    convert_hf(&options(&src, &ls)).expect("invariant: least squares");
     let (before, after) = (rel_err(&minmax), rel_err(&ls));
     assert_eq!(before.len(), 5);
     for (name, err) in &after {
@@ -269,7 +269,7 @@ fn least_squares_lowers_error_and_honours_keep_lists_and_resume() {
     let mut opts = options(&src, &mixed);
     opts.keep_8bit = vec!["mlp.up_proj".to_string()];
     opts.keep_bf16 = vec!["lm_head".to_string()];
-    let report = convert_hf(&opts).expect("invariant: mixte");
+    let report = convert_hf(&opts).expect("invariant: mixed");
     assert_eq!(report.quantized, BTreeMap::from([(4, 3), (8, 1)]));
     let up = "model.language_model.layers.0.mlp.up_proj";
     assert_eq!(
@@ -284,27 +284,27 @@ fn least_squares_lowers_error_and_honours_keep_lists_and_resume() {
     assert_eq!(quant[up]["bits"].as_u64(), Some(8));
     assert_eq!(quant["lm_head"], false);
 
-    let again = convert_hf(&opts).expect("invariant: reprise");
+    let again = convert_hf(&opts).expect("invariant: resume");
     assert_eq!(again.units_resumed.len(), 2);
     assert!(again.units_written.is_empty());
     opts.bits = 8;
     assert!(
         convert_hf(&opts).is_err(),
-        "reprise avec d'autres options acceptée"
+        "resume with other options accepted"
     );
 }
 
 #[test]
 fn mtp_head_is_regrouped_and_stays_u4() {
     for prefix in ["mtp.", "language_model.mtp."] {
-        let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let root = tempfile::tempdir().expect("invariant: temporary directory");
         let src = root.path().join("src");
         std::fs::create_dir(&src).expect("invariant: src");
         write_source_with(&src, true, prefix);
         let dst = root.path().join("u8");
         let mut opts = options(&src, &dst);
         opts.bits = 8;
-        convert_hf(&opts).expect("invariant: conversion u8");
+        convert_hf(&opts).expect("invariant: u8 conversion");
         let index: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dst.join("model.safetensors.index.json")).expect("invariant: index"),
         )
@@ -315,7 +315,7 @@ fn mtp_head_is_regrouped_and_stays_u4() {
         let mtp: Vec<_> = map.iter().filter(|(k, _)| k.starts_with(prefix)).collect();
         assert_eq!(mtp.len(), 7, "{prefix}: {mtp:?}");
         assert!(mtp.iter().all(|(_, file)| *file == SHARDS[1]), "{mtp:?}");
-        // u4 : 256 colonnes → 32 mots ; le tronc suit --bits 8 (128 → 32 mots).
+        // u4: 256 columns → 32 words; the trunk follows --bits 8 (128 → 32 words).
         let fc = format!("{prefix}fc");
         assert_eq!(
             tensor_bytes(&dst, SHARDS[1], &format!("{fc}.weight")).1,
@@ -327,27 +327,27 @@ fn mtp_head_is_regrouped_and_stays_u4() {
 
         let mut opts = options(&src, &root.path().join("refus"));
         opts.keep_8bit = vec![prefix.to_string()];
-        let error = convert_hf(&opts).expect_err("tête MTP 8 bits acceptée");
+        let error = convert_hf(&opts).expect_err("8-bit MTP head accepted");
         assert!(error.to_string().contains("MTP"), "{error}");
     }
 }
 
 #[test]
 fn resume_refuses_rewritten_source_weights() {
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     write_source(&src);
     let dst = root.path().join("dst");
-    convert_hf(&options(&src, &dst)).expect("invariant: première conversion");
-    // Mêmes noms, formes, index et config : seules les valeurs changent.
-    // Mêmes octets d'en-tête et mêmes dates : seul le contenu trahit le changement.
+    convert_hf(&options(&src, &dst)).expect("invariant: first conversion");
+    // Same names, shapes, index and config: only the values change.
+    // Same header bytes and same dates: only the content gives the change away.
     let dates: Vec<_> = SHARDS
         .iter()
         .map(|file| {
             std::fs::metadata(src.join(file))
                 .and_then(|m| m.modified())
-                .expect("invariant: date source")
+                .expect("invariant: source date")
         })
         .collect();
     for (file, date) in SHARDS.iter().zip(dates) {
@@ -356,13 +356,13 @@ fn resume_refuses_rewritten_source_weights() {
             .write(true)
             .open(src.join(file))
             .and_then(|f| f.set_modified(date))
-            .expect("invariant: date restaurée");
+            .expect("invariant: date restored");
     }
-    let error = convert_hf(&options(&src, &dst)).expect_err("reprise sur d'autres poids acceptée");
-    assert!(error.to_string().contains("shards source"), "{error}");
+    let error = convert_hf(&options(&src, &dst)).expect_err("resume on other weights accepted");
+    assert!(error.to_string().contains("source shards"), "{error}");
 }
 
-/// Imatrix fixture : un vecteur par linéaire quantifié hors embedding et MTP.
+/// Imatrix fixture: one vector per quantized linear, excluding embedding and MTP.
 fn write_imatrix(path: &Path, value: impl Fn(usize) -> f32) {
     let vectors: Vec<(&str, Vec<u8>)> = [
         "language_model.model.layers.0.mlp.up_proj",
@@ -378,18 +378,18 @@ fn write_imatrix(path: &Path, value: impl Fn(usize) -> f32) {
         .iter()
         .map(|(name, bytes)| {
             let view =
-                TensorView::new(Dtype::F32, vec![128], bytes).expect("invariant: vecteur valide");
+                TensorView::new(Dtype::F32, vec![128], bytes).expect("invariant: valid vector");
             (*name, view)
         })
         .collect();
-    serialize_to_file(views, None, path).expect("invariant: imatrix écrite");
+    serialize_to_file(views, None, path).expect("invariant: imatrix written");
 }
 
-/// Imatrix uniforme : shards identiques à l'octet au fit non pondéré ; imatrix
-/// non uniforme : autres codes ; `--bits-for` produit du u5 déclaré dans la config.
+/// Uniform imatrix: shards byte-identical to the unweighted fit; non-uniform
+/// imatrix: other codes; `--bits-for` produces u5 declared in the config.
 #[test]
 fn imatrix_uniform_is_identity_and_bits_for_overrides() {
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     write_source(&src);
@@ -400,18 +400,18 @@ fn imatrix_uniform_is_identity_and_bits_for_overrides() {
             .collect()
     };
     let plain = root.path().join("plain");
-    convert_hf(&options(&src, &plain)).expect("invariant: sans imatrix");
+    convert_hf(&options(&src, &plain)).expect("invariant: no imatrix");
 
     let ones = root.path().join("ones.safetensors");
     write_imatrix(&ones, |_| 1.0);
     let uniform = root.path().join("uniform");
     let mut opts = options(&src, &uniform);
     opts.imatrix = Some(ones);
-    convert_hf(&opts).expect("invariant: imatrix uniforme");
+    convert_hf(&opts).expect("invariant: uniform imatrix");
     assert_eq!(shards(&uniform), shards(&plain));
 
     let skewed = root.path().join("skewed.safetensors");
-    // Importance variable dans chaque groupe (constante par groupe = même optimum).
+    // Importance varying within each group (constant per group = same optimum).
     write_imatrix(&skewed, |j| if j % 3 == 0 { 100.0 } else { 0.01 });
     let weighted = root.path().join("weighted");
     let mut opts = options(&src, &weighted);
@@ -419,10 +419,10 @@ fn imatrix_uniform_is_identity_and_bits_for_overrides() {
     opts.bits_for = vec![("mlp.up_proj".to_string(), 5)];
     let report = root.path().join("audit.json");
     opts.audit_report = Some(report.clone());
-    convert_hf(&opts).expect("invariant: imatrix pondérée");
+    convert_hf(&opts).expect("invariant: weighted imatrix");
     let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&report).expect("invariant: rapport écrit"))
-            .expect("invariant: rapport JSON");
+        serde_json::from_slice(&std::fs::read(&report).expect("invariant: report written"))
+            .expect("invariant: report JSON");
     assert_eq!(report["weighted"], true);
     assert!(report["tensors"].is_array());
     let up = "model.language_model.layers.0.mlp.up_proj";
@@ -440,8 +440,8 @@ fn imatrix_uniform_is_identity_and_bits_for_overrides() {
     };
     assert_ne!(lm_head(&weighted), lm_head(&plain));
 
-    // Un rapport dans la source ou la sortie est refusé avant toute écriture.
-    let before = std::fs::read(src.join(SHARDS[0])).expect("invariant: shard source");
+    // A report inside the source or the output is rejected before any write.
+    let before = std::fs::read(src.join(SHARDS[0])).expect("invariant: source shard");
     for report in [
         src.join(SHARDS[0]),
         weighted.join("model.safetensors.index.json"),
@@ -451,54 +451,57 @@ fn imatrix_uniform_is_identity_and_bits_for_overrides() {
         opts.audit_report = Some(report.clone());
         assert!(
             convert_hf(&opts).is_err(),
-            "rapport accepté : {}",
+            "report accepted: {}",
             report.display()
         );
     }
-    // Lien sortant de la source : `rename` remplacerait le lien lui-même.
+    // Link leaving the source: `rename` would replace the link itself.
     #[cfg(unix)]
     {
         let outside = root.path().join("outside.json");
-        std::fs::write(&outside, "{}").expect("invariant: cible extérieure");
+        std::fs::write(&outside, "{}").expect("invariant: outside target");
         let link = src.join("linked.json");
-        std::os::unix::fs::symlink(&outside, &link).expect("invariant: lien");
+        std::os::unix::fs::symlink(&outside, &link).expect("invariant: link");
         let mut opts = options(&src, &weighted);
         opts.audit_report = Some(link);
-        assert!(convert_hf(&opts).is_err(), "lien de la source accepté");
-        // Temporaire extérieur liant vers un shard source.
+        assert!(convert_hf(&opts).is_err(), "link from the source accepted");
+        // Outside temporary file linking to a source shard.
         std::os::unix::fs::symlink(src.join(SHARDS[0]), root.path().join("trap.tmp-write"))
-            .expect("invariant: lien");
+            .expect("invariant: link");
         let mut opts = options(&src, &weighted);
         opts.audit_report = Some(root.path().join("trap.json"));
         assert!(
             convert_hf(&opts).is_err(),
-            "temporaire lié à la source accepté"
+            "temporary file linked to the source accepted"
         );
     }
     assert_eq!(
-        std::fs::read(src.join(SHARDS[0])).expect("invariant: shard source"),
+        std::fs::read(src.join(SHARDS[0])).expect("invariant: source shard"),
         before
     );
 
     let missing = root.path().join("missing.safetensors");
     serialize_to_file(Vec::<(&str, TensorView<'_>)>::new(), None, &missing)
-        .expect("invariant: imatrix vide");
+        .expect("invariant: empty imatrix");
     let mut opts = options(&src, &root.path().join("refused"));
     opts.imatrix = Some(missing);
-    assert!(convert_hf(&opts).is_err(), "module sans imatrix accepté");
+    assert!(
+        convert_hf(&opts).is_err(),
+        "module without imatrix accepted"
+    );
 }
 
-/// Avec `--imatrix`, l'embedding (exempté d'importance) garde le fit uniforme
-/// même s'il a une petite colonne sur ≥ 256 lignes ; sans imatrix, l'importance
-/// fictive le modifie.
+/// With `--imatrix`, the embedding (exempt from importance) keeps the uniform fit
+/// even if it has a small column over ≥ 256 rows; without an imatrix, the proxy
+/// importance changes it.
 #[test]
 fn imatrix_exempt_tensor_gets_no_proxy() {
     const EMBED: &str = "model.language_model.embed_tokens.weight";
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     write_source(&src);
-    // Embedding agrandi à [256, 128], colonne 5 à |w| ≈ 1 % de la médiane.
+    // Embedding enlarged to [256, 128], column 5 at |w| ≈ 1 % of the median.
     let embed: Vec<f32> = values(&[256, 128], 0)
         .into_iter()
         .enumerate()
@@ -511,8 +514,8 @@ fn imatrix_exempt_tensor_gets_no_proxy() {
         })
         .collect();
     let shard = src.join(SHARDS[0]);
-    let bytes = std::fs::read(&shard).expect("invariant: shard source");
-    let st = SafeTensors::deserialize(&bytes).expect("invariant: shard valide");
+    let bytes = std::fs::read(&shard).expect("invariant: source shard");
+    let st = SafeTensors::deserialize(&bytes).expect("invariant: valid shard");
     let embed_bytes: Vec<u8> = embed
         .iter()
         .flat_map(|v| bf16_bits(*v).to_le_bytes())
@@ -536,10 +539,10 @@ fn imatrix_exempt_tensor_gets_no_proxy() {
     let views = owned.iter().map(|(name, dtype, shape, data)| {
         (
             name.clone(),
-            TensorView::new(*dtype, shape.clone(), data).expect("invariant: vue valide"),
+            TensorView::new(*dtype, shape.clone(), data).expect("invariant: valid view"),
         )
     });
-    serialize_to_file(views, None, &shard).expect("invariant: shard réécrit");
+    serialize_to_file(views, None, &shard).expect("invariant: shard rewritten");
 
     let groups = embed.len() / 64;
     let (mut p, mut s, mut b) = (
@@ -548,7 +551,7 @@ fn imatrix_exempt_tensor_gets_no_proxy() {
         vec![0_u16; groups],
     );
     super::least_squares::quantize_affine_ls_bf16(&embed, 128, 64, 4, &mut p, &mut s, &mut b)
-        .expect("invariant: entrée valide");
+        .expect("invariant: valid input");
     let uniform = [
         bytemuck::cast_slice::<u32, u8>(&p).to_vec(),
         bytemuck::cast_slice::<u16, u8>(&s).to_vec(),
@@ -566,15 +569,19 @@ fn imatrix_exempt_tensor_gets_no_proxy() {
     let weighted = root.path().join("weighted");
     let mut opts = options(&src, &weighted);
     opts.imatrix = Some(ones);
-    convert_hf(&opts).expect("invariant: imatrix uniforme");
+    convert_hf(&opts).expect("invariant: uniform imatrix");
     assert_eq!(embed_out(&weighted), uniform);
 
     let plain = root.path().join("plain");
-    convert_hf(&options(&src, &plain)).expect("invariant: sans imatrix");
-    assert_ne!(embed_out(&plain), uniform, "importance fictive sans effet");
+    convert_hf(&options(&src, &plain)).expect("invariant: no imatrix");
+    assert_ne!(
+        embed_out(&plain),
+        uniform,
+        "proxy importance without effect"
+    );
 }
 
-/// Source MoE d'un seul shard (experts fusionnés transformers, tête MTP MoE).
+/// Single-shard MoE source (transformers fused experts, MoE MTP head).
 fn write_moe_source(dir: &Path) -> Vec<(&'static str, Vec<usize>, Vec<f32>)> {
     let tensors: Vec<(&str, Vec<usize>)> = vec![
         (
@@ -611,32 +618,32 @@ fn write_moe_source(dir: &Path) -> Vec<(&'static str, Vec<usize>, Vec<f32>)> {
     let views = owned.iter().zip(&bytes).map(|((name, shape, _), bytes)| {
         (
             (*name).to_string(),
-            TensorView::new(Dtype::BF16, shape.clone(), bytes).expect("invariant: vue BF16"),
+            TensorView::new(Dtype::BF16, shape.clone(), bytes).expect("invariant: BF16 view"),
         )
     });
     let file = "model.safetensors";
-    serialize_to_file(views, None, &dir.join(file)).expect("invariant: shard écrit");
+    serialize_to_file(views, None, &dir.join(file)).expect("invariant: shard written");
     let weight_map: serde_json::Map<_, _> = owned
         .iter()
         .map(|(name, _, _)| ((*name).to_string(), file.into()))
         .collect();
     let index = serde_json::json!({ "metadata": {}, "weight_map": weight_map });
     std::fs::write(dir.join("model.safetensors.index.json"), index.to_string())
-        .expect("invariant: index écrit");
+        .expect("invariant: index written");
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_5_moe"}"#)
-        .expect("invariant: config écrite");
-    std::fs::write(dir.join("tokenizer.json"), "{}\n").expect("invariant: tokenizer écrit");
+        .expect("invariant: config written");
+    std::fs::write(dir.join("tokenizer.json"), "{}\n").expect("invariant: tokenizer written");
     owned
 }
 
-/// Référence min-max d'une matrice `[rows, cols]` : (codes, scales, biais).
+/// Min-max reference of a `[rows, cols]` matrix: (codes, scales, biases).
 fn minmax_ref(data: &[f32], cols: usize, bits: usize) -> [Vec<u8>; 3] {
     let rows = data.len() / cols;
     let mut packed = vec![0_u32; rows * cols * bits / 32];
     let mut scales = vec![0_u16; rows * cols / 64];
     let mut biases = vec![0_u16; rows * cols / 64];
     quantize_affine_bitstream_bf16(data, cols, 64, bits, &mut packed, &mut scales, &mut biases)
-        .expect("invariant: référence min-max");
+        .expect("invariant: min-max reference");
     [
         bytemuck::cast_slice(&packed).to_vec(),
         bytemuck::cast_slice(&scales).to_vec(),
@@ -646,15 +653,15 @@ fn minmax_ref(data: &[f32], cols: usize, bits: usize) -> [Vec<u8>; 3] {
 
 #[test]
 fn fused_moe_experts_become_switch_mlp_stacks_and_mtp_head_stays_bf16() {
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     let source = write_moe_source(&src);
     let dst = root.path().join("dst");
     let mut opts = options(&src, &dst);
     opts.minmax = true;
-    let report = convert_hf(&opts).expect("invariant: conversion MoE");
-    // gate_up + down → 2 piles u4, routeur u8 ; tête MTP recopiée.
+    let report = convert_hf(&opts).expect("invariant: MoE conversion");
+    // gate_up + down → 2 u4 stacks, u8 router; MTP head copied.
     assert_eq!(report.quantized, BTreeMap::from([(4, 2), (8, 1)]));
     assert_eq!(report.copied, 2);
     let file = "model.safetensors";
@@ -710,11 +717,11 @@ fn fused_moe_experts_become_switch_mlp_stacks_and_mtp_head_stays_bf16() {
         Some(8)
     );
 
-    // `--keep-bf16 .` : référence BF16, piles d'experts recopiées sans perte.
+    // `--keep-bf16 .`: BF16 reference, expert stacks copied losslessly.
     let bf16 = root.path().join("bf16");
     let mut opts = options(&src, &bf16);
     opts.keep_bf16 = vec![".".to_string()];
-    let report = convert_hf(&opts).expect("invariant: conversion bf16");
+    let report = convert_hf(&opts).expect("invariant: bf16 conversion");
     assert!(report.quantized.is_empty(), "{:?}", report.quantized);
     let as_bytes =
         |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| bf16_bits(*x).to_le_bytes()).collect() };
@@ -736,11 +743,11 @@ fn fused_moe_experts_become_switch_mlp_stacks_and_mtp_head_stays_bf16() {
     }
 }
 
-/// Source mono-fichier sans index (Llama 3.2 1B : `model.safetensors` seul,
-/// embeddings liés) : conversion, reprise à l'identique, refus après altération.
+/// Single-file source without an index (Llama 3.2 1B: `model.safetensors` alone,
+/// tied embeddings): conversion, identical resume, rejection after tampering.
 #[test]
 fn single_file_source_without_index_converts_and_resumes() {
-    let root = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let root = tempfile::tempdir().expect("invariant: temporary directory");
     let src = root.path().join("src");
     std::fs::create_dir(&src).expect("invariant: src");
     let owned: Vec<(&str, Vec<usize>, Vec<u8>)> = [
@@ -761,18 +768,18 @@ fn single_file_source_without_index_converts_and_resumes() {
     let views = owned.iter().map(|(name, shape, bytes)| {
         (
             (*name).to_string(),
-            TensorView::new(Dtype::BF16, shape.clone(), bytes).expect("invariant: vue BF16"),
+            TensorView::new(Dtype::BF16, shape.clone(), bytes).expect("invariant: BF16 view"),
         )
     });
     let single = src.join("model.safetensors");
-    serialize_to_file(views, None, &single).expect("invariant: fichier écrit");
+    serialize_to_file(views, None, &single).expect("invariant: file written");
     std::fs::write(src.join("config.json"), r#"{"model_type":"llama"}"#)
-        .expect("invariant: config écrite");
+        .expect("invariant: config written");
     std::fs::write(src.join("tokenizer.json"), "{\"pre_tokenizer\":null}\n")
-        .expect("invariant: tokenizer écrit");
+        .expect("invariant: tokenizer written");
 
     let dst = root.path().join("dst");
-    let first = convert_hf(&options(&src, &dst)).expect("invariant: conversion mono-fichier");
+    let first = convert_hf(&options(&src, &dst)).expect("invariant: single-file conversion");
     assert_eq!(first.units_written, ["model.safetensors"]);
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dst.join("model.safetensors.index.json")).expect("invariant: index"),
@@ -787,11 +794,11 @@ fn single_file_source_without_index_converts_and_resumes() {
         [16, 16]
     );
     let before = snapshot(&dst);
-    let again = convert_hf(&options(&src, &dst)).expect("invariant: reprise");
+    let again = convert_hf(&options(&src, &dst)).expect("invariant: resume");
     assert_eq!(again.units_resumed, ["model.safetensors"]);
     assert_eq!(snapshot(&dst), before);
 
     perturb_data(&single);
-    let error = convert_hf(&options(&src, &dst)).expect_err("reprise sur d'autres poids acceptée");
-    assert!(error.to_string().contains("shards source"), "{error}");
+    let error = convert_hf(&options(&src, &dst)).expect_err("resume on other weights accepted");
+    assert!(error.to_string().contains("source shards"), "{error}");
 }

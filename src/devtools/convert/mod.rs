@@ -1,10 +1,10 @@
-//! Convertisseur en flux `qwen4_exp` FP8 officiel → MLX affine mixte « q4e8 ».
+//! Streaming converter from the official FP8 `qwen4_exp` to mixed affine MLX "q4e8".
 //!
-//! Experts routés u4 gs64 (déquantification FP8 par blocs 128×128), denses
-//! u8 gs64, lm_head u6 gs64, petits tenseurs copiés à l'octet, table n-gram
-//! recopiée en E4M3 dans un fichier mmappable, vision exclue. Un tenseur à la
-//! fois, lectures bornées, en-têtes figés avant écriture, reprise par shard de
-//! sortie et par segment n-gram, journal persistant les entrées du manifeste.
+//! Routed experts u4 gs64 (FP8 dequantization by 128x128 blocks), dense
+//! u8 gs64, lm_head u6 gs64, small tensors copied byte for byte, n-gram table
+//! copied as E4M3 into an mmappable file, vision excluded. One tensor at a
+//! time, bounded reads, headers frozen before writing, resume per output
+//! shard and per n-gram segment, journal persisting the manifest entries.
 
 mod audit;
 mod hf;
@@ -47,7 +47,7 @@ const LOCK: &str = ".convert/lock";
 const NGRAM_FILE: &str = "ngram/ngram_e4m3.bin";
 const NGRAM_META: &str = "ngram/meta.json";
 const MANIFEST: &str = "convert_manifest.json";
-/// Fichiers texte recopiés tels quels (le tokenizer est obligatoire).
+/// Text files copied as is (the tokenizer is required).
 const SIDE_FILES: &[(&str, bool)] = &[
     ("tokenizer.json", true),
     ("tokenizer_config.json", true),
@@ -57,7 +57,7 @@ const SIDE_FILES: &[(&str, bool)] = &[
     ("generation_config.json", false),
     ("LICENSE", true),
 ];
-/// Clés retirées de la config : quantification FP8 et vision (sortie texte seul).
+/// Keys removed from the config: FP8 quantization and vision (text-only output).
 const CONFIG_DROPPED: &[&str] = &[
     "quantization_config",
     "modules_to_convert",
@@ -71,28 +71,28 @@ const PARAMS: &str = "experts u4 gs64 (FP8 b128 déquantifié) ; denses u8 gs64 
 scales/biais bf16 (biais vers −∞, scale vers +∞, étendue en f64) ; codes round((w − b) / s) en f64 ; \
 copies à l'octet ; n-gram E4M3 compact";
 
-/// Options du convertisseur.
+/// Converter options.
 #[derive(Clone, Debug)]
 pub struct ConvertOptions {
-    /// Checkpoint FP8 officiel (`Qwen/Qwen3.8-Flash-Next-FP8`).
+    /// Official FP8 checkpoint (`Qwen/Qwen3.8-Flash-Next-FP8`).
     pub src: PathBuf,
-    /// Dossier de sortie MLX.
+    /// MLX output directory.
     pub dst: PathBuf,
-    /// Révision Hugging Face complète de la source, consignée au manifeste.
+    /// Full Hugging Face revision of the source, recorded in the manifest.
     pub source_revision: String,
-    /// Dépôt Hugging Face de la source, consigné au manifeste s'il est fourni.
+    /// Hugging Face repository of the source, recorded in the manifest when provided.
     pub source_repo: Option<String>,
-    /// Commit du convertisseur, consigné au manifeste s'il est fourni.
+    /// Converter commit, recorded in the manifest when provided.
     pub converter_commit: Option<String>,
-    /// Unités à traiter seules (pilote) ; `None` = conversion complète et finalisation.
+    /// Units to process alone (pilot run); `None` = full conversion and finalization.
     pub only: Option<Vec<String>>,
-    /// Vérifie le sha256 complet des unités déjà terminées au lieu de leur taille.
+    /// Checks the full sha256 of already finished units instead of their size.
     pub verify: bool,
-    /// Inventaire et plan seulement : aucune écriture.
+    /// Inventory and plan only: nothing is written.
     pub plan_only: bool,
 }
 
-/// Identité d'un travail : une reprise est refusée si elle change.
+/// Identity of a job: a resume is refused if it changes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
     source_revision: String,
@@ -117,7 +117,7 @@ struct Journal {
     segments: BTreeMap<usize, SegmentRecord>,
 }
 
-/// Fichier de sortie et son empreinte.
+/// Output file and its fingerprint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutputFile {
     pub name: String,
@@ -125,21 +125,21 @@ pub struct OutputFile {
     pub sha256: String,
 }
 
-/// Bilan de la conversion.
+/// Conversion summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct ConvertReport {
-    /// Partition de la source.
+    /// Partition of the source.
     pub counts: Counts,
-    /// Octets planifiés par fichier de sortie (en-têtes compris).
+    /// Planned bytes per output file (headers included).
     pub planned_bytes: BTreeMap<String, u64>,
     pub units_written: Vec<String>,
     pub units_resumed: Vec<String>,
     pub finalized: bool,
     pub elapsed_s: f64,
-    /// Pic d'empreinte physique échantillonné (`phys_footprint`).
+    /// Sampled peak physical footprint (`phys_footprint`).
     pub peak_footprint_bytes: u64,
     pub output_bytes: u64,
-    /// Octets par catégorie de sortie.
+    /// Bytes per output category.
     pub bytes_by_category: BTreeMap<String, u64>,
     pub files: Vec<OutputFile>,
 }
@@ -167,20 +167,20 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .map_err(|source| io_err(dir, source))
 }
 
-/// Windows ne fournit pas de `fsync` de dossier via la bibliothèque standard.
-/// Les fichiers sont synchronisés avant renommage, mais la persistance du
-/// renommage après une coupure de courant n'est pas garantie sur cette cible.
+/// Windows provides no directory `fsync` through the standard library.
+/// Files are synced before the rename, but the durability of the rename
+/// after a power loss is not guaranteed on this target.
 #[cfg(windows)]
 fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Écriture atomique : temporaire synchronisé, renommage, puis synchronisation
-/// du dossier si disponible (voir `sync_dir` pour la limite Windows).
+/// Atomic write: synced temporary file, rename, then directory sync
+/// when available (see `sync_dir` for the Windows limitation).
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp-write");
     {
-        // FlushFileBuffers exige un handle ouvert en écriture sous Windows.
+        // FlushFileBuffers requires a handle opened for writing on Windows.
         let mut file = File::create(&tmp).map_err(|source| io_err(&tmp, source))?;
         file.write_all(bytes)
             .map_err(|source| io_err(&tmp, source))?;
@@ -195,7 +195,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_atomic(path, &bytes)
 }
 
-/// Verrou de destination, indépendant du verrou GPU ; libéré à la destruction.
+/// Destination lock, independent of the GPU lock; released on drop.
 struct DestLock(PathBuf);
 
 impl DestLock {
@@ -203,7 +203,7 @@ impl DestLock {
         let path = dst.join(LOCK);
         std::fs::create_dir(&path).map_err(|source| {
             InferError::Config(format!(
-                "destination verrouillée ou inaccessible ({}): {source}",
+                "destination locked or inaccessible ({}): {source}",
                 path.display()
             ))
         })?;
@@ -213,7 +213,7 @@ impl DestLock {
 
 impl Drop for DestLock {
     fn drop(&mut self) {
-        // NOTE: échec ignoré à la destruction ; un verrou résiduel se retire à la main.
+        // NOTE: a failure is ignored on drop; a leftover lock must be removed by hand.
         let _ = std::fs::remove_dir(&self.0);
     }
 }
@@ -227,14 +227,14 @@ fn usize_field(config: &serde_json::Value, key: &str) -> Result<usize> {
         .get(key)
         .and_then(serde_json::Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| InferError::Config(format!("config: {key} entier attendu")))
+        .ok_or_else(|| InferError::Config(format!("config: {key} integer expected")))
 }
 
 fn expected_from(config: &serde_json::Value) -> Result<(Expected, NgramConfig)> {
     let model_type = config.get("model_type").and_then(serde_json::Value::as_str);
     if model_type != Some("qwen4_exp") {
         return Err(InferError::Config(format!(
-            "convertisseur qwen4_exp: model_type={model_type:?}"
+            "qwen4_exp converter: model_type={model_type:?}"
         )));
     }
     let text = text_config(config);
@@ -242,18 +242,18 @@ fn expected_from(config: &serde_json::Value) -> Result<(Expected, NgramConfig)> 
     let layer_types = text
         .get("layer_types")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| InferError::Config("config: layer_types absent".to_string()))?
+        .ok_or_else(|| InferError::Config("config: layer_types missing".to_string()))?
         .iter()
         .map(|value| {
             value
                 .as_str()
-                .ok_or_else(|| InferError::Config("layer_types non textuel".to_string()))
+                .ok_or_else(|| InferError::Config("layer_types is not text".to_string()))
                 .and_then(LayerType::parse)
         })
         .collect::<Result<Vec<_>>>()?;
     if layer_types.len() != layers {
         return Err(InferError::Config(format!(
-            "layer_types: {} entrées pour {layers} couches",
+            "layer_types: {} entries for {layers} layers",
             layer_types.len()
         )));
     }
@@ -271,25 +271,25 @@ fn expected_from(config: &serde_json::Value) -> Result<(Expected, NgramConfig)> 
             Some(LayerType::parse(kind)?)
         }
     };
-    // Une seule couche PLE est prise en charge ; `ple_layer_ids` est 1-indexé.
+    // Only one PLE layer is supported; `ple_layer_ids` is 1-indexed.
     let ple_raw = text
         .get("ple_layer_ids")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| {
-            InferError::Config("config: ple_layer_ids absent ou non liste".to_string())
+            InferError::Config("config: ple_layer_ids missing or not a list".to_string())
         })?;
     let ple_layer = match ple_raw[..] {
         [ref id] => match id.as_u64() {
             Some(id) if id >= 1 && id <= layers as u64 => id as usize - 1,
             _ => {
                 return Err(InferError::Config(format!(
-                    "ple_layer_ids={ple_raw:?}: entier dans 1..={layers} attendu"
+                    "ple_layer_ids={ple_raw:?}: integer in 1..={layers} expected"
                 )))
             }
         },
         _ => {
             return Err(InferError::Config(format!(
-                "ple_layer_ids={ple_raw:?}: exactement une couche PLE attendue"
+                "ple_layer_ids={ple_raw:?}: exactly one PLE layer expected"
             )))
         }
     };
@@ -304,13 +304,13 @@ fn expected_from(config: &serde_json::Value) -> Result<(Expected, NgramConfig)> 
     };
     if expected.layers == 0 || expected.experts == 0 || expected.ngram_parts == 0 {
         return Err(InferError::Config(format!(
-            "config dégénérée: {} couches, {} experts, {} shards n-gram",
+            "degenerate config: {} layers, {} experts, {} n-gram shards",
             expected.layers, expected.experts, expected.ngram_parts
         )));
     }
     if expected.mtp_layers > 1 {
         return Err(InferError::Config(format!(
-            "mtp_num_hidden_layers={} non supporté",
+            "mtp_num_hidden_layers={} not supported",
             expected.mtp_layers
         )));
     }
@@ -328,7 +328,7 @@ fn expected_from(config: &serde_json::Value) -> Result<(Expected, NgramConfig)> 
         || ngram.vocab_size == 0
     {
         return Err(InferError::Config(format!(
-            "config n-gram dégénérée: {ngram:?}"
+            "degenerate n-gram config: {ngram:?}"
         )));
     }
     Ok((expected, ngram))
@@ -343,27 +343,27 @@ fn other_bytes(source: &Source, inventory: &Inventory, suffix: &str) -> Result<V
     source.read(tensor, 0, tensor.len)
 }
 
-/// Échelle per-tensor de la table n-gram : finie et strictement positive.
+/// Per-tensor scale of the n-gram table: finite and strictly positive.
 fn check_ngram_scale(source: &Source, inventory: &Inventory) -> Result<f32> {
     let tensor = &inventory.ngram_scale;
     let bytes = source.read(tensor, 0, tensor.len)?;
     let [lo, hi] = bytes[..] else {
         return Err(InferError::Shape(format!(
-            "{}: scalaire bf16 attendu",
+            "{}: bf16 scalar expected",
             tensor.name
         )));
     };
     let scale = f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16);
     if !scale.is_finite() || scale <= 0.0 {
         return Err(InferError::Config(format!(
-            "{}: échelle n-gram invalide {scale}",
+            "{}: invalid n-gram scale {scale}",
             tensor.name
         )));
     }
     Ok(scale)
 }
 
-/// Config de sortie : quantification MLX, vision retirée, texte seul.
+/// Output config: MLX quantization, vision removed, text only.
 fn output_config(
     src_config: &serde_json::Value,
     records: &[TensorRecord],
@@ -371,7 +371,7 @@ fn output_config(
     let mut config = src_config.clone();
     let object = config
         .as_object_mut()
-        .ok_or_else(|| InferError::Config("config.json non objet".to_string()))?;
+        .ok_or_else(|| InferError::Config("config.json is not an object".to_string()))?;
     for key in CONFIG_DROPPED {
         object.remove(*key);
     }
@@ -426,13 +426,13 @@ fn segment_unit(part: usize) -> String {
     format!("ngram-{part:03}")
 }
 
-/// Chemin résolu (liens symboliques compris) d'un dossier éventuellement
-/// inexistant.
+/// Resolved path (symlinks included) of a possibly
+/// nonexistent directory.
 ///
-/// Les composants sont parcourus un à un : tant qu'ils existent, le préfixe est
-/// canonisé par le système (liens et `..` résolus) ; au-delà, seuls des noms
-/// simples sont admis. Un `..` derrière un composant inexistant est refusé :
-/// `create_dir_all` le résoudrait plus tard vers un dossier non contrôlé.
+/// Components are walked one by one: as long as they exist, the prefix is
+/// canonicalized by the system (links and `..` resolved); beyond that, only
+/// plain names are accepted. A `..` after a nonexistent component is refused:
+/// `create_dir_all` would later resolve it to an uncontrolled directory.
 fn resolved(path: &Path) -> Result<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
@@ -455,7 +455,7 @@ fn resolved(path: &Path) -> Result<PathBuf> {
                         Component::Normal(name) => missing.push(name.to_os_string()),
                         _ => {
                             return Err(InferError::Config(format!(
-                                "destination ambiguë: {}",
+                                "ambiguous destination: {}",
                                 path.display()
                             )))
                         }
@@ -465,7 +465,7 @@ fn resolved(path: &Path) -> Result<PathBuf> {
             Component::Normal(name) => missing.push(name.to_os_string()),
             Component::ParentDir => {
                 return Err(InferError::Config(format!(
-                    "destination ambiguë (`..` après un dossier inexistant): {}",
+                    "ambiguous destination (`..` after a nonexistent directory): {}",
                     path.display()
                 )))
             }
@@ -474,12 +474,12 @@ fn resolved(path: &Path) -> Result<PathBuf> {
     Ok(missing.iter().fold(prefix, |acc, part| acc.join(part)))
 }
 
-/// Refuse une conversion sur place : la finalisation écraserait l'index et la
-/// config de la source.
+/// Refuses an in-place conversion: finalization would overwrite the source
+/// index and config.
 fn refuse_in_place(src: &Path, dst: &Path) -> Result<()> {
     if resolved(src)? == resolved(dst)? {
         return Err(InferError::Config(format!(
-            "conversion sur place refusée: {} et {} désignent le même dossier",
+            "in-place conversion refused: {} and {} are the same directory",
             src.display(),
             dst.display()
         )));
@@ -487,7 +487,7 @@ fn refuse_in_place(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// sha256 de la plage `[offset, offset + len)` d'un fichier.
+/// sha256 of the `[offset, offset + len)` range of a file.
 fn range_sha256(file: &File, path: &Path, offset: u64, len: u64) -> Result<String> {
     let mut sha = Sha256::new();
     let mut buf = vec![0_u8; plan::IO_CHUNK];
@@ -502,7 +502,7 @@ fn range_sha256(file: &File, path: &Path, offset: u64, len: u64) -> Result<Strin
     Ok(hex(sha.finalize()))
 }
 
-/// Contrôle rapide d'une unité terminée : taille, et sha256 si `verify`.
+/// Quick check of a finished unit: size, and sha256 if `verify`.
 fn check_done(path: &Path, size: u64, sha: &str, verify: bool) -> Result<bool> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Ok(false);
@@ -516,13 +516,13 @@ fn check_done(path: &Path, size: u64, sha: &str, verify: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// Lance (ou reprend) la conversion.
+/// Starts (or resumes) the conversion.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la source est incohérente, si l'identité du travail
-/// diffère d'une reprise, si la destination est verrouillée, ou sur toute
-/// erreur de lecture, de quantification ou d'écriture.
+/// Returns an error if the source is inconsistent, if the job identity
+/// differs from the resumed one, if the destination is locked, or on any
+/// read, quantization or write error.
 pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
     let started = Instant::now();
     let peak = PeakTracker::default();
@@ -587,7 +587,7 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
             .map_err(|e| json_err(&journal_path, e))?;
         if journal.identity != identity {
             return Err(InferError::Config(format!(
-                "reprise refusée: identité différente (journal {:?}, travail {:?})",
+                "resume refused: different identity (journal {:?}, job {:?})",
                 journal.identity, identity
             )));
         }
@@ -612,7 +612,7 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
             .chain((0..inventory.ngram.len()).map(segment_unit))
             .collect();
         if let Some(bad) = only.iter().find(|unit| !known.contains(unit)) {
-            return Err(InferError::Config(format!("unité inconnue: {bad}")));
+            return Err(InferError::Config(format!("unknown unit: {bad}")));
         }
     }
     let mut written = Vec::new();
@@ -671,9 +671,9 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
             .write(true)
             .open(&ngram_path)
             .map_err(|e| io_err(&ngram_path, e))?;
-        // Un fichier absent, tronqué ou rallongé invalide les segments qu'il ne
-        // contient plus intégralement, AVANT tout redimensionnement : `set_len`
-        // comblerait les trous de zéros qu'aucun contrôle de taille ne verrait.
+        // A missing, truncated or extended file invalidates the segments it no longer
+        // fully contains, BEFORE any resizing: `set_len` would fill the holes with
+        // zeros that no size check would see.
         let len = file.metadata().map_err(|e| io_err(&ngram_path, e))?.len();
         if len != ngram_total {
             let before = journal.segments.len();
@@ -693,13 +693,13 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
             }
             if tensor.len as u64 != segment_len {
                 return Err(InferError::Shape(format!(
-                    "{}: segment de {} octets, {segment_len} attendus",
+                    "{}: segment of {} bytes, {segment_len} expected",
                     tensor.name, tensor.len
                 )));
             }
             let offset = part as u64 * segment_len;
-            // Un segment journalisé est toujours rehaché (même sans --verify) :
-            // une corruption de même taille serait sinon invisible.
+            // A journaled segment is always rehashed (even without --verify):
+            // a same-size corruption would otherwise go unnoticed.
             if let Some(done) = journal.segments.get(&part) {
                 if done.offset == offset
                     && done.len == segment_len
@@ -790,8 +790,8 @@ struct Manifest<'a> {
     tensors: Vec<&'a TensorRecord>,
 }
 
-/// Contrôle final d'un shard : sha256 égal au journal, puis en-tête relu égal
-/// au plan.
+/// Final check of a shard: sha256 equal to the journal, then the re-read header equal
+/// to the plan.
 fn check_shard(path: &Path, plan: &ShardPlan, expected_sha: &str) -> Result<String> {
     let sha256 = file_sha256(path)?;
     if sha256 != expected_sha {
@@ -810,14 +810,14 @@ fn check_shard(path: &Path, plan: &ShardPlan, expected_sha: &str) -> Result<Stri
         });
     if !same {
         return Err(InferError::Config(
-            "en-tête relu différent du plan".to_string(),
+            "re-read header differs from the plan".to_string(),
         ));
     }
     Ok(sha256)
 }
 
-/// sha256 du fichier n-gram en une passe, et segments dont l'empreinte
-/// diffère du journal.
+/// sha256 of the n-gram file in a single pass, and segments whose fingerprint
+/// differs from the journal.
 fn ngram_file_sha(path: &Path, segments: &[SegmentRecord]) -> Result<(String, Vec<usize>)> {
     let file = File::open(path).map_err(|e| io_err(path, e))?;
     let total = file.metadata().map_err(|e| io_err(path, e))?.len();
@@ -846,10 +846,10 @@ fn ngram_file_sha(path: &Path, segments: &[SegmentRecord]) -> Result<(String, Ve
     Ok((hex(whole.finalize()), corrupt))
 }
 
-/// Validation finale puis écriture des métadonnées (config en dernier).
+/// Final validation then metadata writing (config last).
 #[expect(
     clippy::too_many_arguments,
-    reason = "finalisation: source, plan, journal et métadonnées restent explicites"
+    reason = "finalization: source, plan, journal and metadata stay explicit"
 )]
 fn finalize(
     options: &ConvertOptions,
@@ -871,11 +871,11 @@ fn finalize(
         let done = journal
             .shards
             .get(&unit)
-            .ok_or_else(|| InferError::Config(format!("unité {unit} non terminée")))?;
+            .ok_or_else(|| InferError::Config(format!("unit {unit} not finished")))?;
         let path = dst.join(&plan.file);
-        // sha d'abord, en-tête ensuite : toute divergence (contenu, en-tête
-        // illisible ou différent du plan) retire l'unité du journal, sinon une
-        // relance sans --verify la sauterait indéfiniment.
+        // sha first, header second: any divergence (content, unreadable
+        // or different header) removes the unit from the journal, otherwise a
+        // rerun without --verify would skip it forever.
         let checked = check_shard(&path, plan, &done.sha256);
         let sha256 = match checked {
             Ok(sha256) => sha256,
@@ -883,7 +883,7 @@ fn finalize(
                 journal.shards.remove(&unit);
                 write_json(journal_path, journal)?;
                 return Err(InferError::Config(format!(
-                    "{}: {error} ; unité invalidée, relancer la conversion",
+                    "{}: {error}; unit invalidated, rerun the conversion",
                     plan.file
                 )));
             }
@@ -901,15 +901,14 @@ fn finalize(
         });
         records.extend(done.tensors.iter());
     }
-    let segments: Vec<SegmentRecord> = (0..inventory.ngram.len())
-        .map(|part| {
-            journal
-                .segments
-                .get(&part)
-                .cloned()
-                .ok_or_else(|| InferError::Config(format!("segment n-gram {part} non terminé")))
-        })
-        .collect::<Result<_>>()?;
+    let segments: Vec<SegmentRecord> =
+        (0..inventory.ngram.len())
+            .map(|part| {
+                journal.segments.get(&part).cloned().ok_or_else(|| {
+                    InferError::Config(format!("n-gram segment {part} not finished"))
+                })
+            })
+            .collect::<Result<_>>()?;
     let ngram_path = dst.join(NGRAM_FILE);
     let (ngram_sha, corrupt) = ngram_file_sha(&ngram_path, &segments)?;
     if !corrupt.is_empty() {
@@ -918,7 +917,7 @@ fn finalize(
         }
         write_json(journal_path, journal)?;
         return Err(InferError::Config(format!(
-            "table n-gram: segments {corrupt:?} différents du journal ; invalidés, relancer la conversion"
+            "n-gram table: segments {corrupt:?} differ from the journal; invalidated, rerun the conversion"
         )));
     }
     let ngram_size = segments.iter().map(|s| s.len).sum::<u64>();
@@ -934,7 +933,7 @@ fn finalize(
         file: "ngram_e4m3.bin",
         dtype: "F8_E4M3FN",
         shape: [hash_params.padded_rows, width],
-        formula: "w[r, c] = f32(e4m3[r * width + c]) * weight_scale (échelle per-tensor, appliquée une seule fois)",
+        formula: "w[r, c] = f32(e4m3[r * width + c]) * weight_scale (per-tensor scale, applied only once)",
         weight_scale_bf16_bits: format!("0x{scale_bits:04x}"),
         weight_scale: f32::from_bits(u32::from(scale_bits) << 16),
         source_scale_tensor: &inventory.ngram_scale.name,
@@ -963,7 +962,7 @@ fn finalize(
             if *required {
                 return Err(InferError::MissingArtifact {
                     path: from,
-                    what: "fichier annexe",
+                    what: "side file",
                 });
             }
             continue;
@@ -1003,16 +1002,16 @@ fn finalize(
         conventions: serde_json::json!({
             "trunk_prefix": rules::OUT_TRUNK_PREFIX,
             "lm_head": rules::OUT_LM_HEAD,
-            "experts": "switch_mlp.{gate,up,down}_proj empilés [E, rows, packed] ; scales/biases [E, rows, groups]",
-            "mtp": "sidecar mtp.safetensors, clés mtp.*, experts mtp.layers.0.mlp.switch_mlp.* u4 ; fc_embedding/fc_hidden séparés u8",
-            "affine": "w = q·scale + bias, codes LSB-first en flux de bits par ligne (u4/u8 = lanes, u6 chevauche les u32)",
+            "experts": "switch_mlp.{gate,up,down}_proj stacked [E, rows, packed]; scales/biases [E, rows, groups]",
+            "mtp": "sidecar mtp.safetensors, keys mtp.*, experts mtp.layers.0.mlp.switch_mlp.* u4; fc_embedding/fc_hidden separate u8",
+            "affine": "w = q·scale + bias, LSB-first codes in a per-row bit stream (u4/u8 = lanes, u6 straddles the u32s)",
             "norms": {
-                "copie": "gains copiés à l'octet, aucun ajout",
-                "gain_1_plus_w": "Qwen4ExpTextRMSNorm : hc_norm, q_norm, k_norm, indexer.{q,k}_layernorm, ple.norm_{conv,key,query}, mtp.pre_fc_norm_*",
-                "gain_w": "Qwen4ExpTextRMSNormGated : linear_attn.norm (gain direct, initialisé à 1)",
+                "copie": "gains copied byte for byte, nothing added",
+                "gain_1_plus_w": "Qwen4ExpTextRMSNorm: hc_norm, q_norm, k_norm, indexer.{q,k}_layernorm, ple.norm_{conv,key,query}, mtp.pre_fc_norm_*",
+                "gain_w": "Qwen4ExpTextRMSNormGated: linear_attn.norm (direct gain, initialized to 1)",
             },
             "ple_layer": inventory.ple_layer,
-            "ngram": "fichier ngram/ngram_e4m3.bin + ngram/meta.json",
+            "ngram": "file ngram/ngram_e4m3.bin + ngram/meta.json",
             "text_only": true,
         }),
         counts: &inventory.counts,
@@ -1023,7 +1022,7 @@ fn finalize(
         tensors: records,
     };
     write_json(&dst.join(MANIFEST), &manifest)?;
-    // La config en dernier : sans elle, la sortie n'est pas chargeable.
+    // Config last: without it, the output cannot be loaded.
     write_json(&dst.join("config.json"), &config)?;
     Ok(files)
 }

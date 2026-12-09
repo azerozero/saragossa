@@ -1,9 +1,9 @@
-//! Table n-gram : recopie FP8 compacte et vérification des paramètres de hachage.
+//! N-gram table: compact FP8 copy and verification of the hashing parameters.
 //!
-//! Les 128 shards `[2 500 012, 160]` sont concaténés dans l'ordre numérique en
-//! un seul fichier : il forme exactement la table `[320 001 536, 160]` en
-//! E4M3FN, ligne `r` à l'offset `r × 160`. La valeur vaut
-//! `f32(e4m3) × weight_scale` avec une échelle **per-tensor** unique.
+//! The 128 shards `[2 500 012, 160]` are concatenated in numeric order into
+//! a single file: it forms exactly the `[320 001 536, 160]` table in
+//! E4M3FN, with row `r` at offset `r × 160`. The value is
+//! `f32(e4m3) × weight_scale` with a single **per-tensor** scale.
 
 use std::fs::File;
 use std::path::Path;
@@ -17,7 +17,7 @@ use crate::{InferError, Result};
 
 pub(crate) use crate::qwen4_exp::ngram::{head_vocab_sizes, layer_multipliers, NGRAM_SEED};
 
-/// Paramètres de hachage vérifiés, publiés dans `meta.json`.
+/// Verified hashing parameters, published in `meta.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct HashParams {
     pub(crate) seed: u64,
@@ -30,7 +30,7 @@ pub(crate) struct HashParams {
     pub(crate) padded_rows: u64,
 }
 
-/// Paramètres structurels de la config texte utiles au hachage.
+/// Structural parameters of the text config that matter for hashing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NgramConfig {
     pub(crate) vocab_size: u64,
@@ -43,7 +43,7 @@ pub(crate) struct NgramConfig {
 fn i64_values(bytes: &[u8], name: &str) -> Result<Vec<i64>> {
     let chunks = bytes.chunks_exact(8);
     if !chunks.remainder().is_empty() {
-        return Err(InferError::Shape(format!("{name}: I64 mal aligné")));
+        return Err(InferError::Shape(format!("{name}: misaligned I64")));
     }
     Ok(chunks
         .map(|chunk| {
@@ -54,12 +54,12 @@ fn i64_values(bytes: &[u8], name: &str) -> Result<Vec<i64>> {
         .collect())
 }
 
-/// Recalcule les paramètres de hachage et les compare aux buffers du checkpoint.
+/// Recomputes the hashing parameters and compares them with the checkpoint buffers.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un buffer diverge du recalcul (seed, premiers,
-/// offsets) ou si la table ne compte pas exactement `padded_rows` lignes.
+/// Returns an error if a buffer differs from the recomputation (seed, primes,
+/// offsets) or if the table does not have exactly `padded_rows` rows.
 pub(crate) fn verify_hash_params(
     config: NgramConfig,
     multipliers: &[u8],
@@ -72,14 +72,14 @@ pub(crate) fn verify_hash_params(
     let stored_mult = i64_values(multipliers, "layer_multipliers")?;
     if stored_mult != expected_mult {
         return Err(InferError::Config(format!(
-            "multiplicateurs n-gram {stored_mult:?} ≠ recalcul seed {NGRAM_SEED} {expected_mult:?}"
+            "n-gram multipliers {stored_mult:?} ≠ recomputed from seed {NGRAM_SEED} {expected_mult:?}"
         )));
     }
     let expected_sizes = head_vocab_sizes(config.vocab_base, heads);
     let stored_sizes = i64_values(vocab_sizes, "ngram_heads_vocab_sizes")?;
     if stored_sizes != expected_sizes {
         return Err(InferError::Config(format!(
-            "tailles de têtes n-gram {stored_sizes:?} ≠ recalcul {expected_sizes:?}"
+            "n-gram head sizes {stored_sizes:?} ≠ recomputed {expected_sizes:?}"
         )));
     }
     let mut expected_offsets = Vec::with_capacity(heads);
@@ -91,14 +91,14 @@ pub(crate) fn verify_hash_params(
     let stored_offsets = i64_values(offsets, "ngram_heads_offsets")?;
     if stored_offsets != expected_offsets {
         return Err(InferError::Config(format!(
-            "offsets de têtes n-gram {stored_offsets:?} ≠ recalcul {expected_offsets:?}"
+            "n-gram head offsets {stored_offsets:?} ≠ recomputed {expected_offsets:?}"
         )));
     }
     let total = total as u64;
     let padded = total.div_ceil(config.divisible_by) * config.divisible_by;
     if padded != table_rows {
         return Err(InferError::Config(format!(
-            "table n-gram: {table_rows} lignes, {padded} attendues ({total} arrondi à {})",
+            "n-gram table: {table_rows} rows, {padded} expected ({total} rounded up to {})",
             config.divisible_by
         )));
     }
@@ -114,25 +114,25 @@ pub(crate) fn verify_hash_params(
     })
 }
 
-/// Segment recopié : un shard source `shard_P`.
+/// Copied segment: one source shard `shard_P`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SegmentRecord {
     pub(crate) part: usize,
     pub(crate) source: String,
-    /// Offset physique dans `ngram_e4m3.bin` (distinct de `ngram_heads_offsets`,
-    /// qui décrit l'espace logique des lignes).
+    /// Physical offset in `ngram_e4m3.bin` (distinct from `ngram_heads_offsets`,
+    /// which describes the logical row space).
     pub(crate) offset: u64,
     pub(crate) len: u64,
     pub(crate) rows: usize,
     pub(crate) sha256: String,
 }
 
-/// Recopie le shard `tensor` à `offset` dans `file`, en refusant tout octet NaN.
+/// Copies shard `tensor` to `offset` in `file`, rejecting any NaN byte.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur de lecture, d'écriture, ou si le shard contient un octet
-/// `0x7f`/`0xff` (NaN E4M3FN).
+/// Returns a read or write error, or an error if the shard contains a
+/// `0x7f`/`0xff` byte (E4M3FN NaN).
 pub(crate) fn copy_segment(
     source: &Source,
     tensor: &TensorRef,
@@ -149,7 +149,7 @@ pub(crate) fn copy_segment(
         let nan = bytes.iter().filter(|byte| **byte & 0x7f == 0x7f).count();
         if nan != 0 {
             return Err(InferError::Config(format!(
-                "{}: {nan} octets NaN E4M3 dans [{start}, {})",
+                "{}: {nan} E4M3 NaN bytes in [{start}, {})",
                 tensor.name,
                 start + len
             )));
