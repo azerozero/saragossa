@@ -77,6 +77,8 @@ jobs:
             decode_resident::olala::session_tests::olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_token_by_token_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_cpu_reference_synthetic
+            decode_resident::olala::session_tests::olala_session_fast_matches_exact_synthetic
+            decode_resident::olala::session_tests::olala_session_reorg_matches_bits_synthetic
             decode_resident::rope_tests::rope_only_llama3_tables_rotate_at_long_positions
             decode_resident::rows_tree_tests::rope_rows_tree_rotates_at_depth
             decode_resident::rows_tree_tests::compact_tree_rows_matches_cpu_and_refuses_invalid_paths

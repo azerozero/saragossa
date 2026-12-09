@@ -2194,6 +2194,36 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     })
 }
 
+/// Kernels Olala exacts (`SARAGOSSA_OLALA_EXACT=1`) : poids f32, sommes
+/// séquentielles et ordre f32 de la référence CPU, identiques au bit au token
+/// par token ; oracle des kernels rapides (défaut), tenus à des tolérances
+/// pré-enregistrées.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_exact_kernels() -> bool {
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    *EXACT.get_or_init(|| env_flag("SARAGOSSA_OLALA_EXACT", false))
+}
+
+/// Leviers Olala imposés (`SARAGOSSA_OLALA_FAST`, liste séparée par des
+/// virgules parmi `weights`, `attention`, `reductions`, `reorg` ; vide :
+/// aucun levier) : `[weights, attention, reductions, reorg]`, `None` sans la
+/// variable (défaut de la session). `SARAGOSSA_OLALA_EXACT=1` prime.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_levers() -> Option<[bool; 4]> {
+    static LEVERS: OnceLock<Option<[bool; 4]>> = OnceLock::new();
+    *LEVERS.get_or_init(|| {
+        env_var("SARAGOSSA_OLALA_FAST").map(|value| {
+            let has = |name: &str| value.split(',').any(|part| part.trim() == name);
+            [
+                has("weights"),
+                has("attention"),
+                has("reductions"),
+                has("reorg"),
+            ]
+        })
+    })
+}
+
 /// Tokens au plus par command buffer du prefill Olala
 /// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, défaut 256, borné à [1, 1024]). `1`
 /// rejoue le prefill token par token, oracle du prefill par morceaux.

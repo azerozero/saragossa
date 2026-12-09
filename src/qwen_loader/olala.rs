@@ -399,6 +399,44 @@ fn expected_tensors(c: &OlalaConfig) -> HashMap<String, Vec<usize>> {
     map
 }
 
+/// Octets résidents estimés d'un checkpoint Olala chargé sur Metal : poids f32
+/// sauf experts, embeddings et lm_head gardés en bf16, anneau KV bf16 des
+/// couches V (`W + morceau` lignes), intermédiaires f32 d'un morceau de
+/// prefill et transitoire de conversion du plus gros tenseur en f32. Le
+/// morceau est compté à son maximum (1024 tokens). Majorant quand les poids
+/// denses restent en bf16 (kernels rapides). Ici plutôt que dans
+/// `olala_chat` : la session Metal l'appelle sans dépendre du chat.
+pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
+    let c = &ckpt.config;
+    let mut total = 0_u64;
+    let mut largest = 0_u64;
+    for (name, shape) in ckpt.tensor_shapes() {
+        let elems = shape.iter().product::<usize>() as u64;
+        let bf16 = name.contains(".experts.")
+            || name == "model.embedding.weight"
+            || name == "lm_head.weight";
+        total += elems * if bf16 { 2 } else { 4 };
+        largest = largest.max(elems * 4);
+    }
+    let attention = c
+        .layer_kinds
+        .iter()
+        .filter(|k| **k == OlalaLayerKind::Attention)
+        .count() as u64;
+    const CHUNK: u64 = 1024;
+    let kv = 2 * (c.window as u64 + CHUNK) * (c.noise_heads() * c.head_dim) as u64 * 2;
+    // Par token d'un morceau : projection, q, ctx et gate V (au plus
+    // 5·heads·head_dim), projection et q/k/x Mamba, fin de bloc.
+    let mamba_rows = (c.in_proj_width() + c.in_proj_dyn_width()) as u64
+        + 2 * (c.mamba_heads() * c.mimo * c.mamba_state) as u64
+        + 2 * (c.mamba_heads() * c.mamba_headdim) as u64;
+    let moe_rows = (6 * c.hidden + 2 * c.routed_dim + c.top_k * (c.routed_inter + 1)) as u64
+        + c.shared_inter as u64;
+    let per_token = 4 * (mamba_rows + moe_rows + (5 * c.heads * c.head_dim) as u64);
+    let scores = 4 * (16_u64 << 20).max((c.heads * (c.window + 1)) as u64);
+    total + attention * kv + CHUNK * per_token + scores + largest
+}
+
 impl OlalaCheckpoint {
     /// Ouvre `dir/config.json` et `dir/model.safetensors`, valide la config,
     /// l'inventaire exact (noms, formes, dtypes flottants) et les plages.

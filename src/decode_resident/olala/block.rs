@@ -8,7 +8,7 @@ use metal::{Buffer, CommandQueue};
 
 use super::mamba::OlalaMambaMetal;
 use super::moe::OlalaMoeMetal;
-use super::{f32_buffer, OlalaAttnMetal};
+use super::{f32_buffer, OlalaAttnMetal, OlalaFast};
 use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard};
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, Result, Tensor};
@@ -40,20 +40,33 @@ pub(crate) struct OlalaBlocksMetal {
     /// Résiduels alternés entre couches, puis sortie du mélangeur.
     io: [Buffer; 2],
     y: Buffer,
+    /// Mesure : experts choisis (ligne 0) et marge du routeur de chaque
+    /// couche, ajoutés par [`Self::profile_layers`] si présent.
+    #[cfg(test)]
+    pub(super) trace_routes: Option<Vec<(Vec<usize>, f32)>>,
 }
 
 impl OlalaBlocksMetal {
     /// Charge toutes les couches de `reference` pour des passes d'au plus
-    /// `rows` tokens (anneau KV de `W + rows` lignes).
+    /// `rows` tokens (anneau KV de `W + rows` lignes) ; `fast` choisit les
+    /// leviers des kernels rapides ([`OlalaFast::EXACT`] : oracle).
     ///
     /// # Errors
     ///
     /// Renvoie une erreur de config, de lecture ou de compilation Metal.
-    pub(crate) fn new(reference: &OlalaReference, rows: usize) -> Result<Self> {
+    pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
+        // Garde unique : `ln(min(pos + 1, W))` de chaque ligne part en
+        // `set_bytes` (4 Kio, `MAX_ROWS` lignes) ; les couches s'y fient.
+        if rows == 0 || rows > super::MAX_ROWS {
+            return Err(InferError::Config(format!(
+                "olala Metal : morceau de {rows} tokens hors [1, {}]",
+                super::MAX_ROWS
+            )));
+        }
         let c = &reference.checkpoint().config;
-        let v = OlalaAttnMetal::new(reference, rows)?;
-        let m = OlalaMambaMetal::new(reference, rows)?;
-        let moe = OlalaMoeMetal::new(reference, rows)?;
+        let v = OlalaAttnMetal::new(reference, rows, fast)?;
+        let m = OlalaMambaMetal::new(reference, rows, fast)?;
+        let moe = OlalaMoeMetal::new(reference, rows, fast)?;
         let queue = v.executor.device().new_command_queue();
         let zeros = vec![0.0; rows * c.hidden];
         let io = [0, 1].map(|_| f32_buffer(&v.executor, &zeros));
@@ -67,6 +80,8 @@ impl OlalaBlocksMetal {
             layers: c.layer_kinds.len(),
             io,
             y,
+            #[cfg(test)]
+            trace_routes: None,
         })
     }
 
@@ -233,6 +248,71 @@ impl OlalaBlocksMetal {
             self.moe.encode(encoder, layer, &src, &y, &dst, rows)?;
         }
         Ok(self.io[self.layers % 2].clone())
+    }
+
+    /// [`Self::encode_layers`] en un command buffer par mélangeur et par fin
+    /// de bloc, durées GPU (ns) ajoutées à `acc` par poste (`V`, `M`, `MoE`) ;
+    /// `steps` mesure aussi chaque étape du MoE seule (`MoE.k`, hors total).
+    #[cfg(test)]
+    pub(super) fn profile_layers(
+        &mut self,
+        input: &Buffer,
+        rows: usize,
+        acc: &mut std::collections::BTreeMap<&'static str, u64>,
+        steps: bool,
+    ) -> Result<Buffer> {
+        let y = self.y.clone();
+        for layer in 0..self.layers {
+            let src = if layer == 0 {
+                input.clone()
+            } else {
+                self.io[layer % 2].clone()
+            };
+            let dst = self.io[(layer + 1) % 2].clone();
+            let label = if self.v.is_attention(layer) { "V" } else { "M" };
+            *acc.entry(label).or_default() +=
+                self.timed(|s, e| s.encode_mixer(e, layer, &src, &y, rows))?;
+            const STEPS: [&str; 8] = [
+                "MoE.0 géodésique",
+                "MoE.1 routeur",
+                "MoE.2 down",
+                "MoE.3 experts in",
+                "MoE.4 experts out",
+                "MoE.5 up",
+                "MoE.6 partagé",
+                "MoE.7 géodésique",
+            ];
+            if steps {
+                for (k, name) in STEPS.iter().enumerate() {
+                    self.moe.only.set(Some(k as u32));
+                    *acc.entry(name).or_default() +=
+                        self.timed(|s, e| s.moe.encode(e, layer, &src, &y, &dst, rows))?;
+                }
+                self.moe.only.set(None);
+            }
+            *acc.entry("MoE").or_default() +=
+                self.timed(|s, e| s.moe.encode(e, layer, &src, &y, &dst, rows))?;
+            if self.trace_routes.is_some() {
+                let route = self.moe.route()?;
+                self.trace_routes.get_or_insert_with(Vec::new).push(route);
+            }
+        }
+        Ok(self.io[self.layers % 2].clone())
+    }
+
+    /// Durée GPU (ns) d'un command buffer encodé par `encode`.
+    #[cfg(test)]
+    pub(super) fn timed(
+        &mut self,
+        encode: impl FnOnce(&mut Self, &metal::ComputeCommandEncoderRef) -> Result<()>,
+    ) -> Result<u64> {
+        let command_buffer = self.queue.new_command_buffer().to_owned();
+        let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
+        encode(self, encoder)?;
+        guard.end();
+        commit_and_wait(&command_buffer)?;
+        Ok(crate::metal_backend::command_buffer_gpu_ns(&command_buffer))
     }
 
     fn encode_mixer(
