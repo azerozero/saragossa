@@ -7,6 +7,8 @@ use super::*;
 #[cfg(gpu_metal)]
 #[path = "gemma4_oracles.rs"]
 mod gemma4_oracles;
+#[path = "mtp_generation_tests.rs"]
+mod mtp_generation_tests;
 use crate::oracle::assert_close_abs as assert_close;
 use safetensors::{serialize, Dtype, View};
 use std::borrow::Cow;
@@ -7193,6 +7195,16 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
     let (mut model, prompt) = mtp_seed_synthetic_model()?;
     let mut extended = prompt.clone();
     extended.extend_from_slice(&[3, 7, 11]);
+    // L'extension de trois tokens reprend l'ancre du premier prompt quand
+    // le prefill exige une queue minimale. En mode exact, elle le reprend entier.
+    let warm_reuse = match model.prefix_resume_align() {
+        Some((align, tail)) => prompt.len().saturating_sub(tail) / align * align,
+        None => prompt.len(),
+    };
+    assert!(
+        warm_reuse > 0,
+        "la fixture chaude doit reprendre un préfixe"
+    );
     let options = GenerationOptions::default();
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || {
         with_kv_format_override(KvFormat::Bf16, || -> Result<()> {
@@ -7231,29 +7243,40 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                     };
                     model.clear_prefix_cache();
                     let (cache, state, history, reused) = seed()?;
-                    assert_eq!(reused, if warm { prompt.len() } else { 0 });
+                    assert_eq!(reused, if warm { warm_reuse } else { 0 });
                     assert!(history.keys.has_bf16() && history.values.has_bf16());
-                    // Le probe atteste que le refus survient avec l'historique
-                    // compact déjà publié ; le repli f32 ne doit pas le rappeler.
+                    // Refuser l'arène, mais autoriser le K/V du prefill de repli.
+                    // Un plafond de 1 octet refuse aussi ce second chemin et ne
+                    // teste donc pas une reconstruction réussie. La garde du
+                    // prefill est rappelée après retrait des préfixes bf16.
+                    // Simuler une empreinte au plafond tant que ces préfixes
+                    // sont publiés, puis libérée après leur retrait : même une
+                    // arène qui adopte ses K/V doit refuser ses petits scratchs.
+                    let fallback_cap = model.cold_prefill_kv_bytes(target.len()).max(1);
                     let prefixes = model.prefix_cache.clone();
                     let refusals = Arc::new(AtomicUsize::new(0));
                     let observed = refusals.clone();
+                    let probe_formats = Arc::new(Mutex::new(Vec::new()));
+                    let formats = probe_formats.clone();
                     model.memory_guard = Some(MemoryGuard::from_limits(
                         true,
                         crate::memory_guard::MemoryLimits {
-                            static_cap: Some(1),
+                            static_cap: Some(fallback_cap),
                             host_memory: None,
                             headroom_bytes: 0,
                             metal_cap: None,
                         },
                         Arc::new(move || {
                             let prefixes = prefixes.lock().expect("préfixe");
-                            assert!(prefixes.entries.iter().any(|entry| entry
-                                .mtp_history
-                                .as_ref()
-                                .is_some_and(|h| h.keys.has_bf16() && h.values.has_bf16())));
+                            let bf16 = prefixes.entries.iter().any(|entry| {
+                                entry
+                                    .mtp_history
+                                    .as_ref()
+                                    .is_some_and(|h| h.keys.has_bf16() && h.values.has_bf16())
+                            });
+                            formats.lock().expect("formats du probe").push(bf16);
                             observed.fetch_add(1, Ordering::SeqCst);
-                            Some(0)
+                            Some(if bf16 { fallback_cap } else { 0 })
                         }),
                     ));
                     // Un état sentinelle détecte la conservation accidentelle du
@@ -7266,7 +7289,18 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                         &options,
                         (cache, stale_state, Some(history)),
                     )?;
-                    assert_eq!(refusals.load(Ordering::SeqCst), 1);
+                    let first_phase_probes = refusals.load(Ordering::SeqCst);
+                    let formats = probe_formats.lock().expect("formats du probe");
+                    assert!(
+                        formats.len() >= 2,
+                        "setup puis prefill de repli : {formats:?}"
+                    );
+                    assert_eq!(formats.first(), Some(&true), "refus après semis bf16");
+                    assert!(
+                        formats[1..].iter().all(|bf16| !bf16),
+                        "préfixes retirés avant repli : {formats:?}"
+                    );
+                    drop(formats);
                     assert_eq!(final_state.data(), reference_state.data());
                     assert_eq!(rebuilt.position, reference_cache.position);
                     for (actual, expected) in rebuilt.layers.iter().zip(&reference_cache.layers) {
@@ -7315,7 +7349,7 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                     model.memory_guard = Some(MemoryGuard::from_limits(
                         true,
                         crate::memory_guard::MemoryLimits {
-                            static_cap: Some(1),
+                            static_cap: Some(fallback_cap),
                             host_memory: None,
                             headroom_bytes: 0,
                             metal_cap: None,
@@ -7337,7 +7371,7 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                                 .expect("contextes")
                                 .push((before_setup.load(Ordering::SeqCst), bf16));
                             observed.fetch_add(1, Ordering::SeqCst);
-                            Some(0)
+                            Some(if bf16 { fallback_cap } else { 0 })
                         }),
                     ));
                     let mut emitted = Vec::new();
@@ -7353,24 +7387,27 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                         },
                     )?;
                     let contexts = contexts.lock().expect("contextes").clone();
-                    assert_eq!(refusals.load(Ordering::SeqCst), 1 + contexts.len());
+                    assert_eq!(
+                        refusals.load(Ordering::SeqCst),
+                        first_phase_probes + contexts.len()
+                    );
                     assert!(
                         contexts.iter().all(|&(emitted, _)| emitted <= 1),
                         "{contexts:?}"
                     );
                     assert_eq!(
-                        contexts.iter().filter(|c| c.0 == 1).count(),
+                        contexts.iter().filter(|&&c| c == (1, true)).count(),
                         1,
                         "{contexts:?}"
                     );
                     assert_eq!(
                         contexts.last().copied(),
-                        Some((1, true)),
-                        "setup MTP refusé après le premier token, historique bf16 présent"
+                        Some((1, false)),
+                        "prefill de repli après retrait du préfixe bf16, sans réémission"
                     );
                     assert_eq!(
                         output.stats.reused_prefix_tokens,
-                        if warm { prompt.len() } else { 0 }
+                        if warm { warm_reuse } else { 0 }
                     );
                     assert_eq!(output.tokens, ar, "D{depth}, extension={warm}");
                     assert_eq!(
