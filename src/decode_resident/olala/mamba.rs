@@ -1069,7 +1069,7 @@ impl OlalaMambaMetal {
             14,
             &[rows as u32, lay.stride as u32, lay.heads as u32, 0],
         );
-        if fast && lay.n % 32 == 0 && lay.n <= 256 {
+        if fast && lay.n.is_multiple_of(32) && lay.n <= 256 {
             encoder.set_compute_pipeline_state(&kernels.state_simd);
             dispatch(encoder, (lay.p.div_ceil(8), lay.heads), 256);
         } else {
