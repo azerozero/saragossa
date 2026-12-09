@@ -1,0 +1,93 @@
+{
+  "binary_sha256": "326d98f40b5e2e8b0b8f06df7eda87b5fb31797379b5cd2e2c24cd18ef849861",
+  "branch": "refactor/mtp-orchestration",
+  "source_base": "a7ecf8b",
+  "runtime_flags": {
+    "SARAGOSSA_REQUIRE_METAL": "1",
+    "SARAGOSSA_REQUIRE_REAL_MODELS": "1",
+    "SARAGOSSA_RUST_MTP_HISTORY": "committed",
+    "SARAGOSSA_RUST_DECODE_RESIDENT_FULL": "1",
+    "SARAGOSSA_RUST_DECODE_RESIDENT_FULL_LINEAR": "1",
+    "SARAGOSSA_RUST_GPU_ARGMAX": "1"
+  },
+  "source_sha256": {
+    "src/decoder/generation.rs": "6c09f14189f6136969762484a98bbbb597f6e48501ac2484b10132b421b36930",
+    "src/decoder/generation/mtp.rs": "b8d71dfe2bcc46f6531972775076c31af6d9939d921c0176842862626ed1bf3c",
+    "src/decoder/generation/mtp/resident.rs": "cdc7bb8f90018a58311e21f3e0988d35e77bf63cd49a76e81e6d3e35d37d7ba4",
+    "src/decoder/generation/mtp/general.rs": "c93a5c8ed97f83a850fd2a452e5fe8f93538872274a116603f04e38308d10652",
+    "src/decoder/generation/mtp/prefill.rs": "256ba9d01cefaeeb3a28b8fa618c1062c51d30892604848d53f23fb807b7acbf"
+  },
+  "results": [
+    {
+      "group": "synthetic",
+      "tests": [
+        "decoder::tests::mtp_d1_resident_state_lease_survives_pool_reuse",
+        "decoder::tests::mtp_fixed_depths_match_ar_synthetic",
+        "decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once"
+      ],
+      "exit_code": 101,
+      "runtime_overrides": {},
+      "elapsed_s": 1.076980917,
+      "skipped_lines": [],
+      "result_lines": [
+        "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1559 filtered out; finished in 1.07s"
+      ]
+    },
+    {
+      "group": "real-d1",
+      "tests": [
+        "decoder::tests::mtp_d1_resident_hidden_oracle_matches_ar",
+        "decoder::tests::mtp_gpu_block_d2_and_capacity_fallback_without_mutation"
+      ],
+      "exit_code": 0,
+      "runtime_overrides": {
+        "SARAGOSSA_RUST_PREFIX_CACHE": "0",
+        "SARAGOSSA_RUST_MTP_FRESH_CACHE": "0",
+        "SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH": "0"
+      },
+      "elapsed_s": 119.658093042,
+      "skipped_lines": [],
+      "result_lines": [
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1560 filtered out; finished in 119.56s"
+      ]
+    },
+    {
+      "group": "real-streaming",
+      "tests": [
+        "decoder::tests::mtp_early_first_token_streams_once_and_stops_real_model",
+        "decoder::tests::mtp_sampled_matches_ar_at_low_temperature_real_model",
+        "decoder::tests::mtp_stop_sequences_match_ar_real_model"
+      ],
+      "exit_code": 0,
+      "runtime_overrides": {
+        "SARAGOSSA_RUST_PREFIX_CACHE": "1"
+      },
+      "elapsed_s": 275.092801292,
+      "skipped_lines": [],
+      "result_lines": [
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1559 filtered out; finished in 275.07s"
+      ]
+    }
+  ],
+  "passed_tests": 7,
+  "failed_tests": 1,
+  "overall_passed": false,
+  "failure": {
+    "test": "decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once",
+    "assertion": "memory-guard probe expects a published prefix with bf16 MTP keys and values",
+    "refactor_location": "src/decoder/tests.rs:7253",
+    "baseline_location": "src/decoder/tests.rs:7251",
+    "baseline_control": {
+      "binary_sha256": "c9ea30d36b2a6dd441d844b8e63cad19a62c4c14a3d3cffc45c45fee49b2cae7",
+      "exit_code": 101,
+      "source_base": "a7ecf8b",
+      "variant": "qmvt prototype off, original MTP orchestration"
+    },
+    "same_assertion_on_baseline": true,
+    "scope": "Failure before the refactored generation loop; bf16 fallback remains unvalidated by this test."
+  },
+  "caveats": [
+    "Correctness tests, not a throughput comparison of the refactoring.",
+    "The local tokenizer emits a pre-tokenizer regex warning; assets were not changed."
+  ]
+}

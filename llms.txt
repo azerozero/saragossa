@@ -15,6 +15,7 @@
 - [Bibliothèque](src/lib.rs): modules publics et API du moteur
 - [CLI](src/main.rs): run, list, serve et outils de diagnostic
 - [Decode](src/decoder.rs): façade de génération LLM
+- [Génération MTP](src/decoder/generation/mtp.rs): orchestration, préfill, cycles résidents et vérification générale
 - [Decode résident](src/decode_resident.rs): état et orchestration GPU-résidents
 - [Backend Metal](src/metal_backend/mod.rs): ressources et pipelines Metal
 - [Kernels](src/kernels.metal): calcul GPU embarqué
