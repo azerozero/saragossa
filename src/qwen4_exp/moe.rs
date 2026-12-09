@@ -43,6 +43,24 @@ fn gated_mlp(x: &Tensor, gate: &Tensor, up: &Tensor, down: &Tensor) -> Result<Te
     linear(&hidden, down)
 }
 
+/// Expert indices by router logit, descending, ties by ascending index: the
+/// order of the Metal top-k (`topk_better`).
+// NOTE: ranking logits, not probabilities: rounding in exp and the division
+// is monotone but not strict, so two distinct logits can share a probability
+// and would then be ordered by index. `+ 0.0` folds -0.0 into +0.0, which
+// Metal's `==` already treats as equal. Metal never selects a NaN while
+// `total_cmp` would rank it, so non-finite logits are rejected.
+fn rank_logits(row: &[f32]) -> Result<Vec<usize>> {
+    if let Some(bad) = row.iter().find(|v| !v.is_finite()) {
+        return Err(crate::InferError::Shape(format!(
+            "non-finite router logit {bad}"
+        )));
+    }
+    let mut order: Vec<usize> = (0..row.len()).collect();
+    order.sort_by(|&a, &b| (row[b] + 0.0).total_cmp(&(row[a] + 0.0)).then(a.cmp(&b)));
+    Ok(order)
+}
+
 /// MoE sur `x` `[T, hidden]` ; `expert(e)` renvoie `(gate, up, down)` déquantifiés.
 pub(crate) fn moe(
     x: &Tensor,
@@ -64,13 +82,7 @@ pub(crate) fn moe(
         let exp: Vec<f32> = row.iter().map(|v| (v - max).exp()).collect();
         let sum: f32 = exp.iter().sum();
         let all: Vec<f32> = exp.iter().map(|e| e / sum).collect();
-        // NOTE: rank on logits like the Metal top-k (`topk_better`: logit
-        // descending, index ascending). Rounding in exp and the division is
-        // monotone but not strict, so ranking probabilities could break a
-        // tie by index where the logits still differ. `+ 0.0` folds -0.0
-        // into +0.0, which Metal's `==` already treats as equal.
-        let mut order: Vec<usize> = (0..experts).collect();
-        order.sort_by(|&a, &b| (row[b] + 0.0).total_cmp(&(row[a] + 0.0)).then(a.cmp(&b)));
+        let mut order = rank_logits(row)?;
         let pair = order.get(w.top_k - 1).zip(order.get(w.top_k));
         boundary.push(pair.map_or((usize::MAX, usize::MAX), |(&k, &n)| (k, n)));
         margins.push(pair.map_or(f32::INFINITY, |(&k, &n)| all[k] - all[n]));
@@ -152,4 +164,24 @@ pub(crate) fn moe(
         logit_margins,
         boundary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rank_logits;
+
+    #[test]
+    fn rank_logits_follows_the_metal_order() -> crate::Result<()> {
+        // Signed zeros tie and fall back to the index, like Metal's `==`.
+        assert_eq!(rank_logits(&[0.0, -0.0, 1.0])?, vec![2, 0, 1]);
+        assert_eq!(rank_logits(&[-0.0, 0.0])?, vec![0, 1]);
+        // Logits one ulp apart keep their order even where their
+        // probabilities round to the same value.
+        let hi = 20.0_f32;
+        let lo = f32::from_bits(hi.to_bits() - 1);
+        assert_eq!(rank_logits(&[lo, hi])?, vec![1, 0]);
+        assert!(rank_logits(&[0.0, f32::NAN]).is_err());
+        assert!(rank_logits(&[f32::INFINITY]).is_err());
+        Ok(())
+    }
 }
