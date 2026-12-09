@@ -1,4 +1,4 @@
-//! Lecture d'un checkpoint `qwen4_exp` converti en MLX affine (`convert-qwen4exp`).
+//! Chargement texte de Flash-Next q4e8 et Qwen4-MoE MLX affine.
 //!
 //! Lecture bornée par `pread` : seules les plages demandées sont lues, les
 //! affines sont déquantifiés à la demande (matrice dense, bloc de lignes,
@@ -7,6 +7,11 @@
 //! weight/scales/biases et les bits, la table n-gram et ses paramètres de
 //! hachage ; la tête MTP n'est validée que sur ses métadonnées.
 
+mod mlx;
+#[cfg(all(test, feature = "devtools"))]
+mod mlx_tests;
+
+use mlx::AffineNgrams;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::ops::Range;
@@ -78,16 +83,20 @@ pub struct Qwen4ExpConfig {
 /// `ngram/`. Un chemin absolu ou contenant `..` échapperait à la provenance.
 pub(crate) fn ngram_table_path(dir: &Path, file: &str) -> Result<PathBuf> {
     let relative = Path::new(file);
-    let contained = relative.components().next().is_some()
-        && relative
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let contained = contained_relative(relative);
     if !contained {
         return Err(cfg_err(format!(
             "ngram/meta.json: file {file:?} hors de ngram/"
         )));
     }
     Ok(dir.join("ngram").join(relative))
+}
+
+fn contained_relative(path: &Path) -> bool {
+    path.components().next().is_some()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 fn cfg_err(message: impl Into<String>) -> InferError {
@@ -122,7 +131,10 @@ impl Qwen4ExpConfig {
     /// Renvoie une erreur si un champ manque ou viole un invariant.
     pub fn from_json(config: &serde_json::Value) -> Result<Self> {
         let model_type = config.get("model_type").and_then(|v| v.as_str());
-        if model_type != Some("qwen4_exp") && model_type != Some("qwen4_exp_text") {
+        if !matches!(
+            model_type,
+            Some("qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text")
+        ) {
             return Err(cfg_err(format!("model_type={model_type:?}")));
         }
         let text = config.get("text_config").unwrap_or(config);
@@ -298,6 +310,9 @@ impl Qwen4ExpConfig {
         if heads.is_none_or(|h| !self.ple_dim.is_multiple_of(h)) {
             return fail("ple_embed_dim divisible par le nombre de têtes n-gram");
         }
+        if !(1..=u32::MAX as u64).contains(&self.ngram_vocab_base) {
+            return fail("ngram_vocab_size_base hors plage");
+        }
         if self.mtp_layers > 1 {
             return fail("mtp_num_hidden_layers ≤ 1");
         }
@@ -315,10 +330,14 @@ impl Qwen4ExpConfig {
     }
 }
 
-/// Table n-gram E4M3 lue par lignes, échelle per-tensor appliquée une fois.
+/// Stockage des lignes n-grammes : fichier E4M3 ou fragments affines indexés.
+enum NgramStorage {
+    E4m3 { path: PathBuf, file: File },
+    Affine(AffineNgrams),
+}
+
 struct NgramTable {
-    path: PathBuf,
-    file: File,
+    storage: NgramStorage,
     rows: u64,
     width: usize,
     scale: f32,
@@ -341,7 +360,7 @@ pub struct Qwen4ExpCheckpoint {
     index: HashMap<String, (usize, ShardTensorEntry)>,
     group_size: usize,
     default_bits: usize,
-    overrides: HashMap<String, usize>,
+    overrides: HashMap<String, (usize, usize)>,
     ngram: NgramTable,
     pub ngram_params: Qwen4ExpNgramParams,
 }
@@ -603,7 +622,7 @@ fn dtype_size(dtype: Dtype) -> Option<usize> {
 }
 
 impl Qwen4ExpCheckpoint {
-    /// Ouvre et valide un dossier produit par `convert-qwen4exp`.
+    /// Ouvre un dossier Flash-Next de `convert-qwen4exp` ou un checkpoint Qwen4-MoE MLX.
     ///
     /// # Errors
     ///
@@ -613,6 +632,10 @@ impl Qwen4ExpCheckpoint {
     pub fn open(dir: &Path) -> Result<Self> {
         let config_json = read_json(&dir.join("config.json"))?;
         let config = Qwen4ExpConfig::from_json(&config_json)?;
+        let mlx = matches!(
+            config_json["model_type"].as_str(),
+            Some("qwen4_moe" | "qwen4_moe_text")
+        );
         let quant = config_json
             .get("quantization")
             .and_then(|q| q.as_object())
@@ -633,17 +656,30 @@ impl Qwen4ExpCheckpoint {
                 "quantization.bits={default_bits} hors {{2,3,4,5,6,8}}"
             )));
         }
+        if quant.get("mode").is_some_and(|mode| mode != "affine") {
+            return Err(cfg_err("quantification affine requise"));
+        }
         let mut overrides = HashMap::new();
         for (key, value) in quant {
-            if let Some(bits) = value.get("bits").and_then(|v| v.as_u64()) {
+            if value.is_object() {
+                let bits = value
+                    .get("bits")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| cfg_err(format!("{key}: bits invalides")))?;
                 if !valid_bits(bits) {
                     return Err(cfg_err(format!("{key}: bits={bits} hors {{2,3,4,5,6,8}}")));
                 }
                 let gs = value.get("group_size").and_then(|v| v.as_u64());
-                if gs != Some(group_size as u64) {
-                    return Err(cfg_err(format!("{key}: group_size {gs:?} ≠ {group_size}")));
+                let gs = gs
+                    .filter(|gs| (1..=MAX_DIM as u64).contains(gs))
+                    .ok_or_else(|| cfg_err(format!("{key}: group_size invalide")))?
+                    as usize;
+                if (!mlx && gs != group_size)
+                    || value.get("mode").is_some_and(|mode| mode != "affine")
+                {
+                    return Err(cfg_err(format!("{key}: group_size ou mode incompatible")));
                 }
-                overrides.insert(key.clone(), bits as usize);
+                overrides.insert(key.clone(), (bits as usize, gs));
             }
         }
         let index = read_json(&dir.join("model.safetensors.index.json"))?;
@@ -659,6 +695,9 @@ impl Qwen4ExpCheckpoint {
         let mut files = Vec::new();
         let mut entries = HashMap::new();
         for (shard_index, name) in names.iter().enumerate() {
+            if !contained_relative(Path::new(name)) {
+                return Err(cfg_err(format!("nom de shard invalide: {name}")));
+            }
             let path = dir.join(name);
             let header = read_shard_header(&path)?;
             let file = File::open(&path).map_err(|e| io(&path, e))?;
@@ -675,7 +714,15 @@ impl Qwen4ExpCheckpoint {
         if entries.len() != weight_map.len() {
             return Err(cfg_err("index et en-têtes de tailles différentes"));
         }
-        let ngram = Self::open_ngram(dir, &config)?;
+        let ngram = if mlx {
+            // Le chemin texte lit uniquement le tronc. La vision et la tête MTP
+            // ont leurs propres poids dans ces mêmes fichiers.
+            entries.retain(|name, _| !name.starts_with("vision_tower."));
+            let text = config_json.get("text_config").unwrap_or(&config_json);
+            AffineNgrams::table(&config, text, &entries)?
+        } else {
+            Self::open_ngram(dir, &config)?
+        };
         let mut checkpoint = Self {
             config,
             dir: dir.to_path_buf(),
@@ -694,7 +741,7 @@ impl Qwen4ExpCheckpoint {
         };
         checkpoint.validate_inventory()?;
         checkpoint.ngram_params = checkpoint.verify_ngram_params()?;
-        if checkpoint.config.mtp_layers == 1 {
+        if !mlx && checkpoint.config.mtp_layers == 1 {
             checkpoint.attach_mtp_sidecar()?;
         }
         Ok(checkpoint)
@@ -740,8 +787,7 @@ impl Qwen4ExpCheckpoint {
             )));
         }
         Ok(NgramTable {
-            path,
-            file,
+            storage: NgramStorage::E4m3 { path, file },
             rows: shape.0,
             width,
             scale,
@@ -749,7 +795,15 @@ impl Qwen4ExpCheckpoint {
     }
 
     fn validate_inventory(&self) -> Result<()> {
-        self.validate_entries(&self.index, &expected_tensors(&self.config))
+        let mut expected = expected_tensors(&self.config);
+        if let NgramStorage::Affine(table) = &self.ngram.storage {
+            if self.config.mtp_layers == 1 {
+                expected.extend(expected_mtp_tensors(&self.config));
+            }
+            table.extend_inventory(&mut expected, self.ngram.width);
+            mlx::adapt_inventory(&mut expected, &self.index)?;
+        }
+        self.validate_entries(&self.index, &expected)
     }
 
     /// Vérifie que `index` contient exactement `expected` (formes, dtypes, triplets).
@@ -778,13 +832,13 @@ impl Qwen4ExpCheckpoint {
         for (name, expect) in expected.iter().cloned() {
             match expect {
                 Expect::Affine { rows, cols, stack } => {
-                    let bits = self.bits_of(&name);
-                    let groups = cols / self.group_size;
+                    let (bits, group_size) = self.quantization_of(&name);
+                    let groups = cols / group_size;
                     // bits ∈ {2,3,4,5,6,8} (vérifié à l'ouverture) : produit borné.
                     let packed_bits = cols
                         .checked_mul(bits)
                         .ok_or_else(|| cfg_err(format!("{name}: {cols}×{bits} déborde")))?;
-                    if cols % self.group_size != 0 || packed_bits % 32 != 0 {
+                    if cols % group_size != 0 || packed_bits % 32 != 0 {
                         return Err(cfg_err(format!("{name}: {cols} colonnes / u{bits}")));
                     }
                     let lead: Vec<usize> = stack.into_iter().collect();
@@ -828,7 +882,7 @@ impl Qwen4ExpCheckpoint {
         Ok(())
     }
 
-    fn verify_ngram_params(&self) -> Result<Qwen4ExpNgramParams> {
+    fn verify_ngram_params(&mut self) -> Result<Qwen4ExpNgramParams> {
         let c = &self.config;
         let p = format!("{TRUNK}layers.{}.ple.ple_embedding.", c.ple_layer);
         let multipliers = self.i64s(&format!("{p}layer_multipliers"))?;
@@ -853,8 +907,18 @@ impl Qwen4ExpCheckpoint {
                 "table n-gram plus courte que le vocabulaire des têtes",
             ));
         }
-        let scale = self.floats(&format!("{p}ngram_embedding.weight_scale"))?;
-        if scale.first().copied() != Some(self.ngram.scale) {
+        let name = format!("{p}ngram_embedding.weight_scale");
+        let scale = self.floats(&name)?[0]; // l'inventaire exige la forme [1]
+        if let NgramStorage::Affine(table) = &self.ngram.storage {
+            table.validate_padding(running as u64, self.ngram.rows)?;
+            if self.entry(&name)?.1.dtype != Dtype::BF16 || !scale.is_finite() || scale <= 0.0 {
+                return Err(cfg_err("échelle BF16 n-gram MLX invalide"));
+            }
+            // NOTE: mlx-vlm 0.8.4 ignore weight_scale quand la table est en fragments
+            // affines ; le checkpoint oQ4e-mtp (rév. 1818a05) le fixe à 1, donc les deux
+            // lectures coïncident. Une échelle différente devra être revérifiée contre MLX.
+            self.ngram.scale = scale;
+        } else if scale != self.ngram.scale {
             return Err(cfg_err("weight_scale du shard ≠ ngram/meta.json"));
         }
         Ok(Qwen4ExpNgramParams {
@@ -906,11 +970,11 @@ impl Qwen4ExpCheckpoint {
         Ok(buf)
     }
 
-    fn bits_of(&self, base: &str) -> usize {
+    fn quantization_of(&self, base: &str) -> (usize, usize) {
         self.overrides
             .get(base)
             .copied()
-            .unwrap_or(self.default_bits)
+            .unwrap_or((self.default_bits, self.group_size))
     }
 
     /// Tenseur flottant copié (BF16/F32), converti en f32.
@@ -920,6 +984,12 @@ impl Qwen4ExpCheckpoint {
     /// Renvoie une erreur si le tenseur manque ou n'est pas flottant.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
         let (_, entry) = self.entry(name)?;
+        if entry.dtype == Dtype::U32 {
+            let base = name
+                .strip_suffix(".weight")
+                .ok_or_else(|| cfg_err(format!("{name}: poids affine attendu")))?;
+            return Ok(self.affine(base)?.into_data());
+        }
         let len = entry.data_offsets[1] - entry.data_offsets[0];
         bytes_to_dense_f32(&self.read(name, 0, len)?, entry.dtype, name)
     }
@@ -957,9 +1027,15 @@ impl Qwen4ExpCheckpoint {
         let (_, weight) = self.entry(&format!("{base}.weight"))?;
         let (_, scales) = self.entry(&format!("{base}.scales"))?;
         let rank = weight.shape.len();
+        if !(2..=3).contains(&rank)
+            || (rank == 3) != stack.is_some()
+            || stack.is_some_and(|index| index >= weight.shape[0])
+        {
+            return Err(cfg_err(format!("{base}: rang ou expert invalide")));
+        }
         let (total_rows, packed) = (weight.shape[rank - 2], weight.shape[rank - 1]);
         let groups = scales.shape[rank - 1];
-        let bits = self.bits_of(base);
+        let (bits, group_size) = self.quantization_of(base);
         if rows.end > total_rows || rows.is_empty() {
             return Err(InferError::Shape(format!(
                 "{base}: lignes {rows:?} hors [0, {total_rows})"
@@ -976,7 +1052,7 @@ impl Qwen4ExpCheckpoint {
         let b = self.read(&format!("{base}.biases"), row0 * groups * 2, n * groups * 2)?;
         let s = Tensor::from_vec(vec![n, groups], bytes_to_dense_f32(&s, Dtype::BF16, base)?)?;
         let b = Tensor::from_vec(vec![n, groups], bytes_to_dense_f32(&b, Dtype::BF16, base)?)?;
-        dequantize_affine_u32(&[n, packed], &words, &s, &b, self.group_size, bits)
+        dequantize_affine_u32(&[n, packed], &words, &s, &b, group_size, bits)
     }
 
     /// Triplet affine brut (packed, échelles et biais bf16), sans
@@ -1029,8 +1105,8 @@ impl Qwen4ExpCheckpoint {
                 vec![rows, groups],
                 bytes_to_dense_f32(&b, Dtype::BF16, base)?,
             )?,
-            self.group_size,
-            self.bits_of(base),
+            self.quantization_of(base).1,
+            self.quantization_of(base).0,
         )
     }
 
@@ -1067,6 +1143,9 @@ impl Qwen4ExpCheckpoint {
     /// Renvoie une erreur si un identifiant sort de la table, sur lecture
     /// tronquée ou octet NaN.
     pub fn ngram_rows(&self, ids: &[u64]) -> Result<Vec<f32>> {
+        let NgramStorage::E4m3 { file, path } = &self.ngram.storage else {
+            return self.affine_ngram_rows(ids);
+        };
         let width = self.ngram.width;
         let mut out = vec![0.0_f32; ids.len() * width];
         let mut row = vec![0_u8; width];
@@ -1074,8 +1153,7 @@ impl Qwen4ExpCheckpoint {
             if id >= self.ngram.rows {
                 return Err(InferError::Shape(format!("ligne n-gram {id} hors table")));
             }
-            pread_exact(&self.ngram.file, &mut row, id * width as u64)
-                .map_err(|e| io(&self.ngram.path, e))?;
+            pread_exact(file, &mut row, id * width as u64).map_err(|e| io(path, e))?;
             for (value, &byte) in slot.iter_mut().zip(&row) {
                 *value = f8_e4m3_to_f32(byte)
                     .ok_or_else(|| cfg_err(format!("ligne n-gram {id}: NaN")))?
@@ -1088,17 +1166,40 @@ impl Qwen4ExpCheckpoint {
     /// Octets stockés des tenseurs dont le nom commence par `prefix`, par
     /// nature : `(packed, échelles et biais, flottants copiés)`.
     pub fn tensor_bytes_by_kind(&self, prefix: &str) -> (u64, u64, u64) {
+        self.weight_bytes(prefix, false)
+    }
+
+    /// Budget du chargement résident : exclut les tables lues sur disque et
+    /// compte les petites projections MLX développées en flottants par le loader.
+    #[cfg(gpu_metal)]
+    pub(crate) fn resident_bytes_by_kind(&self, prefix: &str) -> (u64, u64, u64) {
+        self.weight_bytes(prefix, true)
+    }
+
+    fn weight_bytes(&self, prefix: &str, resident: bool) -> (u64, u64, u64) {
         let mut sizes = (0_u64, 0_u64, 0_u64);
         for (name, (_, entry)) in self
             .index
             .iter()
             .filter(|(name, _)| name.starts_with(prefix))
         {
+            if resident && name.contains(".ngram_embedding.shards.") {
+                continue;
+            }
             let bytes = (entry.data_offsets[1] - entry.data_offsets[0]) as u64;
             if name.ends_with(".scales") || name.ends_with(".biases") {
                 sizes.1 += bytes;
             } else if entry.dtype == Dtype::U32 {
                 sizes.0 += bytes;
+                if resident && self.has_affine_ngrams() {
+                    if let Some(base) = name.strip_suffix(".weight") {
+                        if mlx::expanded_projection(base) {
+                            // Le budget traite les flottants comme des BF16, puis
+                            // compte les deux copies f32 à l'étape de chargement.
+                            sizes.2 += bytes * 8 / self.quantization_of(base).0 as u64 * 2;
+                        }
+                    }
+                }
             } else {
                 sizes.2 += bytes;
             }
@@ -1106,7 +1207,7 @@ impl Qwen4ExpCheckpoint {
         sizes
     }
 
-    /// Largeur d'une ligne n-gram (octets E4M3).
+    /// Nombre de valeurs dans une ligne n-gramme déquantifiée.
     pub fn ngram_width(&self) -> usize {
         self.ngram.width
     }
@@ -1128,6 +1229,11 @@ impl Qwen4ExpCheckpoint {
     /// Renvoie une erreur de lecture, de taille, d'index ou de NaN.
     pub fn ngram_rows_raw(&self, ids: &[u64], out: &mut [u8]) -> Result<()> {
         use rayon::prelude::*;
+        let NgramStorage::E4m3 { file, path } = &self.ngram.storage else {
+            return Err(cfg_err(
+                "lignes n-gram MLX affines : lecture E4M3 impossible",
+            ));
+        };
         let width = self.ngram.width;
         if ids.len().checked_mul(width) != Some(out.len()) {
             return Err(InferError::Shape(format!(
@@ -1142,8 +1248,7 @@ impl Qwen4ExpCheckpoint {
                 if id >= self.ngram.rows {
                     return Err(InferError::Shape(format!("ligne n-gram {id} hors table")));
                 }
-                pread_exact(&self.ngram.file, slot, id * width as u64)
-                    .map_err(|e| io(&self.ngram.path, e))?;
+                pread_exact(file, slot, id * width as u64).map_err(|e| io(path, e))?;
                 if slot.iter().any(|b| b & 0x7f == 0x7f) {
                     return Err(cfg_err(format!("ligne n-gram {id}: NaN")));
                 }
@@ -1253,7 +1358,7 @@ mod tests {
 
     /// Convertit la fixture N1 dans un dossier temporaire.
     #[cfg(feature = "devtools")]
-    fn converted_fixture() -> tempfile::TempDir {
+    pub(super) fn converted_fixture() -> tempfile::TempDir {
         use crate::devtools::convert::{convert_qwen4exp, ConvertOptions};
         let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
         convert_qwen4exp(&ConvertOptions {

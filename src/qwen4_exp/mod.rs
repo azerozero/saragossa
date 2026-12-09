@@ -1,9 +1,8 @@
-//! Référence CPU f32 de la famille `qwen4_exp` (Qwen3.8-Flash-Next).
+//! Référence CPU f32 sans cache pour le tronc Flash-Next et Qwen4-MoE.
 //!
-//! Transcription des modules transformers 5.20.2 (`modeling_qwen4_exp.py`,
-//! attention `sdpa`), sans cache : passage unique sur toute la séquence. Le
-//! decode incrémental, le prefill découpé et les chemins Metal viendront avec
-//! le chemin résident ; cette référence sert d'oracle.
+//! Chaque forward traite toute la séquence. La mini-fixture Flash-Next a un
+//! oracle Transformers ; le parcours Qwen4-MoE sert à comparer les mêmes
+//! identifiants et poids quantifiés entre moteurs.
 
 pub(crate) mod attention;
 mod forward;

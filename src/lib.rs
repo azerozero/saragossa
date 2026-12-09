@@ -44,6 +44,8 @@ pub mod olala_chat;
 pub mod olala_ref;
 pub mod quantization;
 pub mod qwen4_exp;
+#[cfg(gpu_metal)]
+pub use decode_resident::greedy_qwen4_ids;
 pub mod qwen_loader;
 pub(crate) mod rope;
 pub mod runtime;

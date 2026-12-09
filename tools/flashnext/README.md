@@ -69,3 +69,31 @@ A given directory rejects goldens from different origins. Compatibility is
 checked before the computation, then again before an atomic publication: on
 refusal, the existing files stay intact. Check with:
 `python -I tools/flashnext/oracle_dump.py --selftest`.
+
+## Vérifier Qwen4-35B-A3B en MLX affine
+
+Le parcours expérimental `qwen4-greedy` lit un dossier local et travaille
+directement sur les identifiants de tokens. Le format étudié est
+[mlx-community/Qwen4-35B-A3B-oQ4e-mtp, révision 1818a05](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f).
+Le chargeur lit les lignes n-grammes nécessaires dans les fragments affines
+et applique leur échelle BF16. La génération utilise uniquement le tronc texte.
+
+```bash
+cargo build --release
+target/release/saragossa qwen4-greedy "$MODEL_DIR" --check
+target/release/saragossa qwen4-greedy "$MODEL_DIR" --backend metal --input-ids "$PROMPT_IDS" --max-tokens 128
+```
+
+`MODEL_DIR` désigne le checkpoint local. `--check` vérifie les en-têtes, les
+formes, les métadonnées de hachage et l'échelle sans initialiser Metal.
+`PROMPT_IDS` contient les identifiants décimaux du prompt, séparés par des
+virgules. Pour comparer à MLX, fournir au moteur de référence les mêmes
+poids et identifiants, choisir l'argmax à chaque pas et produire le même
+nombre de tokens, y compris après EOS. La commande écrit les identifiants
+générés sous forme de tableau JSON. `--backend cpu` utilise le forward de
+référence sans cache, destiné en premier lieu aux petites fixtures.
+
+Les tests locaux de ce format se lancent avec
+`cargo test --lib qwen_loader::qwen4_exp::mlx_tests`. La comparaison avec MLX
+sur les poids complets, la validation MTP et les mesures de prefill, de
+génération et de mémoire du 35B restent à réaliser.
