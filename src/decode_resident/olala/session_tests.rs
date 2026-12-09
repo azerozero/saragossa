@@ -47,6 +47,9 @@
 //! 4096 tokens 20,3 → 242,7 tok/s (201,9 → 16,9 s) en morceaux de 256 contre
 //! token par token ; 64 et 1024 un peu en dessous ; decode inchangé.
 //!
+//! Historique v1/v2 (30 nov. 2026), remplacé par le verdict v3 de
+//! `corpus_tests.rs`, qui fixe le défaut actuel.
+//!
 //! Kernels rapides (défaut, `SARAGOSSA_OLALA_EXACT=1` rend les kernels exacts
 //! ci-dessus, oracle), tolérances pré-enregistrées le 30 nov. 2026 avant toute
 //! comparaison. Les kernels rapides cassent l'identité au bit : poids denses
@@ -150,7 +153,7 @@
 //! à 426-516 tok/s, decode à 512 de 21,7-22,0 à 57,8-60,6 tok/s, decode à
 //! 4096 de 17,5-17,7 à 38,4-38,5 tok/s.
 //!
-//! Verdict v2 final (30 nov. 2026, même test) : défaut tenu (prefill de 300 :
+//! Verdict v2 (30 nov. 2026, même test, remplacé par v3) : défaut tenu (prefill de 300 :
 //! KL max 2,8e-4, moyenne 2,7e-5 ; token par token identique au bit à
 //! l'exact), greedy 32 du fork identique sur les 4 prompts, référence CPU
 //! réelle KL 1,3e-5. Avec les noyaux hors défaut réécrits depuis (attention
@@ -971,7 +974,7 @@ fn olala_session_segment_profile_real() {
 /// Empreinte des bits des logits et états de chaque configuration (exacte,
 /// défaut, poids bf16, tous les leviers) sur un scénario réel, morceaux de
 /// 256 puis token par token : comparée avant et après un refactor, elle
-/// doit rester identique au bit.
+/// doit rester identique au bit ; exact, défaut et poids bf16 égaux.
 #[test]
 #[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; empreinte"]
 fn olala_session_bits_digest_real() {
@@ -980,6 +983,7 @@ fn olala_session_bits_digest_real() {
     let text: Vec<usize> = real_text().into_iter().cycle().take(700).collect();
     let mut calls = vec![text[..600].to_vec()];
     calls.extend(text[600..608].iter().map(|&t| vec![t]));
+    let mut digests = Vec::new();
     for (name, fast) in [
         ("exact", OlalaFast::EXACT),
         ("défaut", OlalaFast::DEFAULT),
@@ -1003,11 +1007,19 @@ fn olala_session_bits_digest_real() {
         for chunk in [256, 1] {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             play_bits(&mut gpu, &calls, chunk).hash(&mut hasher);
-            eprintln!(
-                "empreinte {name}, morceaux {chunk} : {:016x}",
-                hasher.finish()
-            );
+            let digest = hasher.finish();
+            eprintln!("empreinte {name}, morceaux {chunk} : {digest:016x}");
+            digests.push((name, digest));
         }
+    }
+    // Le défaut et le levier poids doivent rester identiques au bit à l'exact
+    // (morceaux de 256 et token par token). NOTE: le qmv bf16 accumule en
+    // continu et le qmv f32 rapide par sous-sommes de blocs de 512 : l'ordre
+    // source diffère, l'identité observée vient vraisemblablement de la
+    // réassociation du compilateur Metal. Cette assertion la garde.
+    let exact = digests[0].1;
+    for (name, digest) in &digests[..6] {
+        assert_eq!(*digest, exact, "{name} : empreinte différente de l'exact");
     }
 }
 

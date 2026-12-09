@@ -38,7 +38,7 @@ pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 /// Leviers des kernels rapides, chacun avec son oracle exact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OlalaFast {
-    /// Poids denses bf16 exacts (GEMM NAX au prefill, qmv bf16 au decode).
+    /// Poids denses bf16 exacts par le qmv bf16, au prefill comme au decode.
     pub(crate) weights: bool,
     /// Attention à softcap en softmax en ligne.
     pub(crate) attention: bool,
