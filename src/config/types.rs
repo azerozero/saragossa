@@ -2,219 +2,219 @@ use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-/// Décrit la configuration normalisée d'un modèle Qwen.
+/// Describes the normalized configuration of a Qwen model.
 pub struct ModelConfig {
-    /// Indique le type de modèle déclaré.
+    /// Declares the model type.
     #[serde(default)]
     pub model_type: String,
-    /// Configuration vision conservée pour la validation des poids Qwen.
-    /// Les autres familles gardent leur propre contrat multimodal.
+    /// Vision configuration kept to validate Qwen weights.
+    /// Other families keep their own multimodal contract.
     #[serde(default)]
     pub vision_config: Option<serde_json::Value>,
-    /// Définit la dimension cachée principale.
+    /// Sets the main hidden dimension.
     pub hidden_size: usize,
-    /// Définit le nombre de couches du décodeur.
+    /// Sets the number of decoder layers.
     pub num_hidden_layers: usize,
-    /// Définit le nombre de têtes d'attention requête.
+    /// Sets the number of query attention heads.
     pub num_attention_heads: usize,
-    /// Définit le nombre de têtes clé/valeur.
+    /// Sets the number of key/value heads.
     pub num_key_value_heads: usize,
-    /// Surcharge les têtes K/V des couches globales Gemma 4.
+    /// Overrides the K/V heads of Gemma 4 global layers.
     #[serde(default)]
     pub num_global_key_value_heads: Option<usize>,
-    /// Surcharge la dimension de tête calculée.
+    /// Overrides the computed head dimension.
     #[serde(default)]
     pub head_dim: Option<usize>,
-    /// Surcharge la dimension de tête des couches globales Gemma 4.
+    /// Overrides the head dimension of Gemma 4 global layers.
     #[serde(default)]
     pub global_head_dim: Option<usize>,
-    /// Définit la dimension intermédiaire MLP dense.
+    /// Sets the dense MLP intermediate dimension.
     #[serde(default)]
     pub intermediate_size: usize,
-    /// Définit l'epsilon des normalisations RMS.
+    /// Sets the epsilon of the RMS norms.
     pub rms_norm_eps: f32,
-    /// Définit la base angulaire RoPE.
+    /// Sets the RoPE angular base.
     pub rope_theta: f32,
-    /// Borne déclarée du contexte, absente si le modèle ne la précise pas.
+    /// Declared context bound, absent when the model does not specify one.
     #[serde(default)]
     pub max_position_embeddings: Option<usize>,
-    /// Définit la taille du vocabulaire.
+    /// Sets the vocabulary size.
     pub vocab_size: usize,
-    /// Liste les tokens de fin de séquence.
+    /// Lists the end-of-sequence tokens.
     #[serde(
         default,
         rename = "eos_token_id",
         deserialize_with = "deserialize_token_ids"
     )]
     pub eos_token_ids: Vec<usize>,
-    /// Indique si lm_head partage les embeddings.
+    /// Tells whether lm_head shares the embeddings.
     #[serde(default)]
     pub tie_word_embeddings: bool,
-    /// Annonce des biais sur Q/K/V/O (`attention_bias` HF Llama/Mistral).
+    /// Declares biases on Q/K/V/O (`attention_bias` HF Llama/Mistral).
     #[serde(default)]
     pub attention_bias: bool,
-    /// Annonce des biais sur le MLP (`mlp_bias` HF Llama).
+    /// Declares biases on the MLP (`mlp_bias` HF Llama).
     #[serde(default)]
     pub mlp_bias: bool,
-    /// Décrit la quantification déclarée.
+    /// Describes the declared quantization.
     #[serde(default)]
     pub quantization: Option<QuantConfig>,
-    /// Définit l'intervalle des couches full-attention.
+    /// Sets the interval between full-attention layers.
     #[serde(default)]
     pub full_attention_interval: Option<usize>,
-    /// Active la porte de sortie attention.
+    /// Enables the attention output gate.
     #[serde(default)]
     pub attn_output_gate: Option<bool>,
-    /// Nomme l'activation du gate de sortie DeltaNet (`swish` = SiLU, seul implémenté).
+    /// Names the activation of the DeltaNet output gate (`swish` = SiLU, the only one implemented).
     #[serde(default)]
     pub output_gate_type: Option<String>,
-    /// Définit la fraction RoPE appliquée.
+    /// Sets the RoPE fraction applied.
     #[serde(default)]
     pub partial_rotary_factor: Option<f32>,
-    /// Définit le nombre de têtes valeur linéaires.
+    /// Sets the number of linear value heads.
     #[serde(default)]
     pub linear_num_value_heads: Option<usize>,
-    /// Définit le nombre de têtes clé linéaires.
+    /// Sets the number of linear key heads.
     #[serde(default)]
     pub linear_num_key_heads: Option<usize>,
-    /// Définit la dimension des têtes clé linéaires.
+    /// Sets the dimension of the linear key heads.
     #[serde(default)]
     pub linear_key_head_dim: Option<usize>,
-    /// Définit la dimension des têtes valeur linéaires.
+    /// Sets the dimension of the linear value heads.
     #[serde(default)]
     pub linear_value_head_dim: Option<usize>,
-    /// Définit la largeur de convolution linéaire.
+    /// Sets the linear convolution width.
     #[serde(default)]
     pub linear_conv_kernel_dim: Option<usize>,
-    /// Définit le nombre d'experts MoE.
+    /// Sets the number of MoE experts.
     #[serde(default)]
     pub num_experts: Option<usize>,
-    /// Définit le nombre d'experts sélectionnés par token.
+    /// Sets the number of experts selected per token.
     #[serde(default)]
     pub num_experts_per_tok: Option<usize>,
-    /// Définit le nombre d'experts sélectionnés par token (nom Gemma 4).
+    /// Sets the number of experts selected per token (Gemma 4 name).
     #[serde(default)]
     pub top_k_experts: Option<usize>,
-    /// Définit la dimension intermédiaire des experts MoE.
+    /// Sets the intermediate dimension of the MoE experts.
     #[serde(default)]
     pub moe_intermediate_size: Option<usize>,
-    /// Définit la dimension intermédiaire de l'expert partagé.
+    /// Sets the intermediate dimension of the shared expert.
     #[serde(default)]
     pub shared_expert_intermediate_size: Option<usize>,
-    /// Définit le nombre de couches MTP sidecar.
+    /// Sets the number of MTP sidecar layers.
     #[serde(default)]
     pub mtp_num_hidden_layers: Option<usize>,
-    /// Indique l'activation MLP déclarée (`gelu_pytorch_tanh` pour Gemma).
+    /// Declares the MLP activation (`gelu_pytorch_tanh` for Gemma).
     ///
-    /// Champ distinct de `hidden_act` (pas un alias serde) : les configs Gemma 2
-    /// sérialisent LES DEUX clés, et un alias provoquerait `duplicate field`.
+    /// Separate field from `hidden_act` (not a serde alias): Gemma 2 configs
+    /// serialize BOTH keys, and an alias would trigger `duplicate field`.
     #[serde(default)]
     pub hidden_activation: Option<String>,
-    /// Indique l'activation MLP déclarée sous la clé historique `hidden_act`.
+    /// Declares the MLP activation under the legacy `hidden_act` key.
     #[serde(default)]
     pub hidden_act: Option<String>,
-    /// Définit la base RoPE des couches locales Gemma 3 (sliding-window).
+    /// Sets the RoPE base of Gemma 3 local (sliding-window) layers.
     #[serde(default)]
     pub rope_local_base_freq: Option<f32>,
-    /// Définit la base RoPE des couches globales Gemma 4.
+    /// Sets the RoPE base of Gemma 4 global layers.
     #[serde(default)]
     pub rope_full_base_freq: Option<f32>,
-    /// Définit la fraction RoPE des couches globales Gemma 4.
+    /// Sets the RoPE fraction of Gemma 4 global layers.
     #[serde(default)]
     pub rope_full_partial_rotary_factor: Option<f32>,
-    /// Définit la fraction RoPE des couches locales Gemma 4.
+    /// Sets the RoPE fraction of Gemma 4 local layers.
     #[serde(default)]
     pub rope_sliding_partial_rotary_factor: Option<f32>,
-    /// Définit la taille de fenêtre des couches sliding-window (Gemma 3).
+    /// Sets the window size of sliding-window layers (Gemma 3).
     #[serde(default)]
     pub sliding_window: Option<usize>,
-    /// Définit la période de la couche globale Gemma 3 (1 globale / N locales).
+    /// Sets the period of the Gemma 3 global layer (1 global per N local).
     #[serde(default)]
     pub sliding_window_pattern: Option<usize>,
-    /// Liste le type d'attention de chaque couche Gemma 4.
+    /// Lists the attention type of each Gemma 4 layer.
     #[serde(default)]
     pub layer_types: Vec<String>,
-    /// Indique si les couches globales Gemma 4 partagent K et V.
+    /// Tells whether Gemma 4 global layers share K and V.
     #[serde(default)]
     pub attention_k_eq_v: bool,
-    /// Active le bloc MoE parallèle Gemma 4.
+    /// Enables the Gemma 4 parallel MoE block.
     #[serde(default)]
     pub enable_moe_block: bool,
-    /// Surcharge le facteur d'échelle des scores d'attention Gemma.
+    /// Overrides the scale factor of Gemma attention scores.
     #[serde(default)]
     pub query_pre_attn_scalar: Option<f32>,
-    /// Déclare le softcapping des scores d'attention (Gemma 2, non supporté).
+    /// Declares softcapping of attention scores (Gemma 2, unsupported).
     #[serde(default)]
     pub attn_logit_softcapping: Option<f32>,
-    /// Softcapping des logits finaux (Gemma 4 ; Gemma 2 reste non supporté).
+    /// Softcapping of the final logits (Gemma 4; Gemma 2 remains unsupported).
     #[serde(default)]
     pub final_logit_softcapping: Option<f32>,
-    /// Décrit le scaling RoPE déclaré (`null`/absent → aucun scaling).
+    /// Describes the declared RoPE scaling (`null`/absent means no scaling).
     #[serde(default)]
     pub rope_scaling: Option<RopeScalingConfig>,
-    /// Liste les couches à MLP dense d'un modèle MoE (flint : couches 0-1).
+    /// Lists the dense-MLP layers of a MoE model (flint: layers 0-1).
     #[serde(default)]
     pub mlp_only_layers: Vec<usize>,
-    /// Liste les couches sans encodage positionnel (NoPE, flint).
+    /// Lists the layers without positional encoding (NoPE, flint).
     #[serde(default)]
     pub no_rope_layer_indices: Vec<usize>,
-    /// Nomme la fonction de score du routeur MoE (`softmax` si absente).
+    /// Names the MoE router score function (`softmax` when absent).
     #[serde(default)]
     pub router_score_function: Option<String>,
-    /// Déclare un biais de sélection des experts (flint ; non supporté).
+    /// Declares an expert-selection bias (flint; unsupported).
     #[serde(default)]
     pub router_expert_bias: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-/// Décrit la section `rope_scaling` d'une configuration HF.
+/// Describes the `rope_scaling` section of an HF configuration.
 pub struct RopeScalingConfig {
-    /// Indique le type de scaling sous la clé moderne `rope_type`.
+    /// Declares the scaling type under the modern `rope_type` key.
     #[serde(default)]
     pub rope_type: Option<String>,
-    /// Indique le type de scaling sous la clé historique `type`.
+    /// Declares the scaling type under the legacy `type` key.
     ///
-    /// Champ distinct de `rope_type` (pas un alias serde) : des configs HF en
-    /// migration sérialisent LES DEUX clés, et un alias provoquerait
+    /// Separate field from `rope_type` (not a serde alias): HF configs
+    /// mid-migration serialize BOTH keys, and an alias would trigger
     /// `duplicate field`.
     #[serde(default, rename = "type")]
     pub legacy_type: Option<String>,
-    /// Définit le facteur d'étirement des positions.
+    /// Sets the position stretch factor.
     #[serde(default)]
     pub factor: Option<f32>,
-    /// Facteur basse fréquence du type `llama3`.
+    /// Low-frequency factor of the `llama3` type.
     #[serde(default)]
     pub low_freq_factor: Option<f32>,
-    /// Facteur haute fréquence du type `llama3`.
+    /// High-frequency factor of the `llama3` type.
     #[serde(default)]
     pub high_freq_factor: Option<f32>,
-    /// Contexte d'entraînement d'origine du type `llama3`.
+    /// Original training context of the `llama3` type.
     #[serde(default)]
     pub original_max_position_embeddings: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-/// Décrit les paramètres de quantification d'un modèle.
+/// Describes the quantization parameters of a model.
 pub struct QuantConfig {
-    /// Définit la taille de groupe de quantification.
+    /// Sets the quantization group size.
     #[serde(default)]
     pub group_size: Option<usize>,
-    /// Définit le nombre de bits par poids.
+    /// Sets the number of bits per weight.
     #[serde(default)]
     pub bits: Option<usize>,
-    /// Indique la méthode de quantification.
+    /// Declares the quantization method.
     #[serde(default)]
     pub quant_method: Option<String>,
-    /// Indique le format de quantification.
+    /// Declares the quantization format.
     #[serde(default)]
     pub fmt: Option<String>,
-    /// Conserve les champs inconnus du fichier source.
+    /// Keeps the unknown fields of the source file.
     #[serde(default, flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
-/// Représente la configuration brute lue depuis JSON.
+/// Represents the raw configuration read from JSON.
 pub struct RawModelConfig {
     #[serde(default)]
     pub(super) model_type: String,
@@ -250,11 +250,11 @@ where
                     .as_u64()
                     .and_then(|id| usize::try_from(id).ok())
                     .ok_or_else(|| serde::de::Error::custom("eos_token_id invalide")),
-                _ => Err(serde::de::Error::custom("eos_token_id non numérique")),
+                _ => Err(serde::de::Error::custom("eos_token_id is not numeric")),
             })
             .collect(),
         _ => Err(serde::de::Error::custom(
-            "eos_token_id doit être nombre ou liste",
+            "eos_token_id must be a number or a list",
         )),
     }
 }

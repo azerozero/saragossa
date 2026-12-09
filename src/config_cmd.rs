@@ -1,14 +1,14 @@
-//! `saragossa config check|print` : inspection locale d'un profil, sans modèle ni GPU.
+//! `saragossa config check|print` : local inspection of a profile, with no model or GPU.
 
 use saragossa::runtime_flags::{Resolved, PRESETS};
 
 use crate::{cli_error, CliResult};
 
 const USAGE: &str =
-    "Usage: saragossa config check FILE|PRESET [--set section.cle=valeur]...\n       \
-     saragossa config print [FILE|PRESET] [--set section.cle=valeur]...\n";
+    "Usage: saragossa config check FILE|PRESET [--set section.key=value]...\n       \
+     saragossa config print [FILE|PRESET] [--set section.key=value]...\n";
 
-/// Valide (`check`) ou affiche (`print`) la configuration effective.
+/// Validates (`check`) or prints (`print`) the effective configuration.
 pub(crate) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut iter = args.into_iter();
     let sub = iter.next().unwrap_or_default();
@@ -17,13 +17,13 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         match arg.as_str() {
             "--set" => sets.push(
                 iter.next()
-                    .ok_or_else(|| cli_error("--set attend une valeur"))?,
+                    .ok_or_else(|| cli_error("--set expects a value"))?,
             ),
             _ if arg.starts_with('-') => {
-                return Err(cli_error(format!("option inconnue {arg}\n{USAGE}")))
+                return Err(cli_error(format!("unknown option {arg}\n{USAGE}")))
             }
             _ if source.is_none() => source = Some(arg),
-            _ => return Err(cli_error(format!("un seul fichier attendu\n{USAGE}"))),
+            _ => return Err(cli_error(format!("only one file expected\n{USAGE}"))),
         }
     }
     match sub.as_str() {
@@ -31,7 +31,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             let name = source.ok_or_else(|| cli_error(USAGE))?;
             Resolved::resolve(Some(&name), &sets)?;
             println!(
-                "{name}: valide (presets: {})",
+                "{name}: valid (presets: {})",
                 PRESETS.map(|(n, _)| n).join(", ")
             );
         }

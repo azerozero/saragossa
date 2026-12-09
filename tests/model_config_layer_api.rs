@@ -2,7 +2,7 @@ use saragossa::{ModelConfig, RawModelConfig};
 
 #[test]
 fn public_layer_accessors_keep_loader_semantics() {
-    // Ce test externe au crate protège aussi la visibilité et les signatures.
+    // This test lives outside the crate so it also guards visibility and signatures.
     let full: fn(&ModelConfig, usize) -> bool = ModelConfig::is_gemma4_full_layer;
     let sliding: fn(&ModelConfig, usize) -> bool = ModelConfig::is_gemma4_sliding_layer;
     let head_dim: fn(&ModelConfig, usize) -> usize = ModelConfig::layer_head_dim;
@@ -21,8 +21,8 @@ fn public_layer_accessors_keep_loader_semantics() {
             "vocab_size": 16
         }"#,
     )
-    .expect("invariant: configuration synthétique valide");
-    let mut model = raw.resolve().expect("invariant: configuration résolue");
+    .expect("invariant: valid synthetic configuration");
+    let mut model = raw.resolve().expect("invariant: resolved configuration");
     model.layer_types = vec!["sliding_attention".into(), "full_attention".into()];
     model.global_head_dim = Some(8);
     model.num_global_key_value_heads = Some(3);
@@ -47,8 +47,8 @@ fn public_layer_accessors_keep_loader_semantics() {
             expected,
         );
     }
-    // La division de repli reste différée : classifier une couche ne réclame
-    // aucune dimension, et une dimension globale suffit pour la couche pleine.
+    // The fallback division stays deferred: classifying a layer needs
+    // no dimension, and a global dimension is enough for the full layer.
     model.head_dim = None;
     model.num_attention_heads = 0;
     assert!(full(&model, 1));

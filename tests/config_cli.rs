@@ -1,4 +1,4 @@
-//! `saragossa config check|print` : codes de sortie et sortie effective, sans modèle.
+//! `saragossa config check|print` : exit codes and effective output, with no model.
 
 use std::process::Command;
 
@@ -8,13 +8,13 @@ fn run(args: &[&str]) -> std::process::Output {
         .args(args)
         .env_remove("SARAGOSSA_SERVE_QUEUE")
         .output()
-        .expect("lancement")
+        .expect("launch")
 }
 
 #[test]
 fn check_and_print() {
     let dir = std::env::temp_dir().join(format!("saragossa-config-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("dossier");
+    std::fs::create_dir_all(&dir).expect("directory");
     let good = dir.join("good.toml");
     let bad = dir.join("bad.toml");
     std::fs::write(
@@ -43,14 +43,14 @@ fn check_and_print() {
         text.contains("serve.max_tokens_cap = 4096  # défaut"),
         "{text}"
     );
-    // Env vide ou invalide : pas d'origine env ; alias hérité valide : origine env.
+    // Empty or invalid env: no env origin; valid legacy alias: env origin.
     let print_with = |name: &str, value: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_saragossa"))
             .args(["config", "print"])
             .env_remove("SARAGOSSA_SERVE_QUEUE")
             .env(name, value)
             .output()
-            .expect("lancement");
+            .expect("launch");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     assert!(print_with("SARAGOSSA_SERVE_QUEUE", "").contains("serve.queue = 32  # défaut"));

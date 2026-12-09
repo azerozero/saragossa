@@ -2,7 +2,7 @@ use super::gemma_defaults::{apply_gemma3_defaults, apply_gemma4_defaults};
 use super::types::{ModelConfig, RawModelConfig};
 use crate::{InferError, Result};
 
-/// Arrondit un f32 au bf16 le plus proche (round-to-nearest-even), renvoyé en f32.
+/// Rounds an f32 to the nearest bf16 (round-to-nearest-even), returned as f32.
 pub(super) fn bf16_round(value: f32) -> f32 {
     let bits = value.to_bits();
     let rounding = 0x7fff + ((bits >> 16) & 1);
@@ -10,11 +10,11 @@ pub(super) fn bf16_round(value: f32) -> f32 {
 }
 
 impl RawModelConfig {
-    /// Résout la configuration brute en configuration normalisée.
+    /// Resolves the raw configuration into a normalized one.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la désérialisation ou la validation échoue.
+    /// Returns an error if deserialization or validation fails.
     pub fn resolve(self) -> Result<ModelConfig> {
         let top_model_type = self.model_type.clone();
         let quant = self.quantization.or(self.quantization_config);
@@ -39,18 +39,18 @@ impl RawModelConfig {
                     map.entry("partial_rotary_factor".to_string())
                         .or_insert(factor);
                 }
-                // transformers 5 sérialise le scaling dans `rope_parameters` :
-                // un type autre que `default` doit atteindre `rope_scaling`,
-                // sinon il serait ignoré en silence. Les dictionnaires par type
-                // de couche (Gemma 4) n'ont pas de type au premier niveau.
+                // transformers 5 serializes the scaling in `rope_parameters`:
+                // a type other than `default` must reach `rope_scaling`,
+                // otherwise it would be silently ignored. Per-layer-type dictionaries
+                // (Gemma 4) have no top-level type.
                 let scaled = ["rope_type", "type"].iter().any(|key| {
                     rope.get(*key)
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|kind| kind != "default")
                 });
                 if scaled {
-                    // Un `rope_scaling: null` sérialisé ne doit pas masquer le
-                    // type de `rope_parameters` : il est remplacé.
+                    // A serialized `rope_scaling: null` must not hide the
+                    // type from `rope_parameters`: it is replaced.
                     match map.get("rope_scaling").filter(|value| !value.is_null()) {
                         None => {
                             map.insert("rope_scaling".to_string(), rope);
@@ -70,8 +70,8 @@ impl RawModelConfig {
                                 ]
                                 .iter()
                                 .any(|key| {
-                                    // `8` et `8.0` désignent le même facteur. Un entier que
-                                    // f64 n'a pas exactement reste comparé tel quel.
+                                    // `8` and `8.0` denote the same factor. An integer that
+                                    // f64 cannot represent exactly is compared as is.
                                     let exact_f64 = |v: Option<&serde_json::Value>| {
                                         let v = v?;
                                         let x = v.as_f64()?;
@@ -92,7 +92,7 @@ impl RawModelConfig {
                                 });
                             if differs {
                                 return Err(InferError::Config(
-                                    "rope_scaling et rope_parameters contradictoires".to_string(),
+                                    "rope_scaling and rope_parameters conflict".to_string(),
                                 ));
                             }
                         }
@@ -133,7 +133,7 @@ fn validate_config(cfg: &ModelConfig) -> Result<()> {
         || cfg.vocab_size == 0
     {
         return Err(InferError::Config(format!(
-            "dimensions nulles: hidden={}, layers={}, heads={}, kv_heads={}, vocab={}",
+            "zero dimensions: hidden={}, layers={}, heads={}, kv_heads={}, vocab={}",
             cfg.hidden_size,
             cfg.num_hidden_layers,
             cfg.num_attention_heads,
@@ -143,7 +143,7 @@ fn validate_config(cfg: &ModelConfig) -> Result<()> {
     }
     if !cfg.hidden_size.is_multiple_of(cfg.num_attention_heads) && cfg.head_dim.is_none() {
         return Err(InferError::Config(format!(
-            "hidden_size {} non divisible par num_attention_heads {} sans head_dim explicite",
+            "hidden_size {} is not divisible by num_attention_heads {} without explicit head_dim",
             cfg.hidden_size, cfg.num_attention_heads
         )));
     }
@@ -152,16 +152,16 @@ fn validate_config(cfg: &ModelConfig) -> Result<()> {
         .is_multiple_of(cfg.num_key_value_heads)
     {
         return Err(InferError::Config(format!(
-            "num_attention_heads {} non multiple de num_key_value_heads {}",
+            "num_attention_heads {} is not a multiple of num_key_value_heads {}",
             cfg.num_attention_heads, cfg.num_key_value_heads
         )));
     }
-    // NOTE: Pas de contrainte `hidden_size % head_dim` quand head_dim est
-    // explicite : q_dim (= heads·head_dim) peut différer de hidden_size
-    // (Gemma 3 1B : 4×256 = 1024 vs hidden 1152) ; les formes réelles des
-    // projections sont validées par le contrat du chargeur.
+    // NOTE: No `hidden_size % head_dim` constraint when head_dim is
+    // explicit: q_dim (= heads·head_dim) may differ from hidden_size
+    // (Gemma 3 1B: 4×256 = 1024 vs hidden 1152); the actual shapes of the
+    // projections are validated by the loader contract.
     if let Some(0) = cfg.head_dim {
-        return Err(InferError::Config("head_dim explicite nul".to_string()));
+        return Err(InferError::Config("explicit head_dim is zero".to_string()));
     }
     Ok(())
 }
