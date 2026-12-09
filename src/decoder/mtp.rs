@@ -50,6 +50,9 @@ enum MtpNormConvention {
     /// `1 + weight`, quelle que soit la moyenne stockée (une norme finale
     /// stockée à 1,9 vaut 2,9) ; l'heuristique en manquerait quatre sur sept.
     UnitOffset,
+    /// MLX export (unstacked experts, MTPLX): `1 + weight` already folded in
+    /// at conversion (`mtp.norm` stored at 2.9), like the MLX trunk.
+    AsStored,
 }
 
 /// Quantification appliquée à la charge d'une tête MoE bf16.
@@ -67,6 +70,10 @@ const MTP_DENSE_MARKER: &str = "mtp.layers.0.mlp.gate_proj.weight";
 const MTP_MOE_MARKER: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
 /// `down_proj` des experts fusionnés, lus expert par expert.
 const MTP_MOE_DOWN: &str = "mtp.layers.0.mlp.experts.down_proj";
+/// Unstacked MLX experts (`experts.{N}.{gate,up,down}_proj`), as shipped by
+/// the MTPLX Qwen3.6-35B-A3B heads.
+const MTP_MOE_UNSTACKED_PREFIX: &str = "mtp.layers.0.mlp.experts.";
+const MTP_MOE_UNSTACKED_MARKER: &str = "mtp.layers.0.mlp.experts.0.gate_proj.weight";
 const MTP_QUANT_GROUP: usize = 64;
 
 impl MtpHead {
@@ -153,7 +160,7 @@ impl MtpHead {
         let dims = MtpDims::new(config, hidden, q_rows)?;
         match (
             resolve.contains_key(MTP_DENSE_MARKER),
-            resolve.contains_key(MTP_MOE_MARKER),
+            resolve.contains_key(MTP_MOE_MARKER) || resolve.contains_key(MTP_MOE_UNSTACKED_MARKER),
         ) {
             (true, false) => {
                 let convention = if hf_norm_offset {
@@ -170,7 +177,7 @@ impl MtpHead {
                 "sidecar MTP ambigu : MLP dense et experts MoE présents".to_string(),
             )),
             (false, false) => Err(InferError::MissingWeight(format!(
-                "{MTP_DENSE_MARKER} ou {MTP_MOE_MARKER}"
+                "{MTP_DENSE_MARKER} ou {MTP_MOE_MARKER} ou {MTP_MOE_UNSTACKED_MARKER}"
             ))),
         }
     }
@@ -225,7 +232,21 @@ impl MtpHead {
                 "tête MTP MoE : attn_output_gate requis".to_string(),
             ));
         }
-        let norms = MtpNorms::load(sidecar, resolve, MtpNormConvention::UnitOffset)?;
+        let fused = resolve.contains_key(MTP_MOE_MARKER);
+        if fused && resolve.contains_key(MTP_MOE_UNSTACKED_MARKER) {
+            return Err(InferError::Config(
+                "ambiguous MTP sidecar: fused and unstacked experts both present".to_string(),
+            ));
+        }
+        // ponytail: the layout stands in for the producer (transformers fused,
+        // MLX unstacked); read the safetensors `format` metadata if a fused MLX
+        // or unstacked transformers head ever shows up.
+        let convention = if fused {
+            MtpNormConvention::UnitOffset
+        } else {
+            MtpNormConvention::AsStored
+        };
+        let norms = MtpNorms::load(sidecar, resolve, convention)?;
         let linear = |prefix: &str, bits: usize| -> Result<Linear> {
             load_mtp_moe_linear(sidecar, resolve, prefix, context, quant, bits)
         };
@@ -244,8 +265,11 @@ impl MtpHead {
             norms.k_norm.clone(),
             config,
         );
-        let (gate_weights, up_weights, down_weights) =
-            load_mtp_fused_experts(sidecar, resolve, dims.hidden, quant, context)?;
+        let (gate_weights, up_weights, down_weights) = if fused {
+            load_mtp_fused_experts(sidecar, resolve, dims.hidden, quant, context)?
+        } else {
+            load_mtp_unstacked_experts(sidecar, resolve, dims.hidden, quant)?
+        };
         let expert_count = gate_weights.len();
         if config
             .num_experts
@@ -725,6 +749,91 @@ fn load_mtp_fused_experts(
     Ok((gates, ups, downs))
 }
 
+/// Unstacked experts `experts.{N}.{gate,up,down}_proj`, dense or affine
+/// quantized with any group size. Each projection is dequantized to f32 and
+/// requantized like the fused path, because the resident MoE stack only
+/// serves affine u4 gs64 experts.
+// ponytail: CPU requantization then `move_packed_to_metal_shared`, without the
+// direct-to-Metal single copy of the fused path; port it if load time or the
+// load-time footprint of these heads matters.
+#[allow(
+    clippy::type_complexity,
+    reason = "gate/up/down triple consumed right away by split_experts"
+)]
+fn load_mtp_unstacked_experts(
+    sidecar: &LazySidecar,
+    resolve: &HashMap<String, String>,
+    expected_hidden: usize,
+    quant: MtpMoeQuant,
+) -> Result<(Vec<LinearWeight>, Vec<LinearWeight>, Vec<LinearWeight>)> {
+    // Experts are numbered 0..E: a gap makes the load below fail on the
+    // missing index.
+    let experts = resolve
+        .keys()
+        .filter_map(|key| {
+            key.strip_prefix(MTP_MOE_UNSTACKED_PREFIX)?
+                .strip_suffix(".gate_proj.weight")?
+                .parse::<usize>()
+                .ok()
+        })
+        .count();
+    let projection = |expert: usize, name: &str| -> Result<(Vec<usize>, LinearWeight)> {
+        let prefix = format!("{MTP_MOE_UNSTACKED_PREFIX}{expert}.{name}");
+        let linear = load_mtp_linear(sidecar, resolve, &prefix, &MtpLoadContext::cpu())?;
+        let dense = match linear.weight() {
+            LinearWeight::Dense(tensor) => tensor.clone(),
+            LinearWeight::AffineQuantized(weight) => weight.dequantize()?,
+            _ => {
+                return Err(InferError::Config(format!(
+                    "MTP expert {prefix}: unsupported weight format"
+                )))
+            }
+        };
+        let shape = dense.shape().to_vec();
+        let weight =
+            match quant {
+                MtpMoeQuant::Affine => LinearWeight::AffineQuantized(
+                    AffineQuantizedTensor::quantize(&dense, MTP_QUANT_GROUP, 4)?,
+                ),
+                #[cfg(test)]
+                MtpMoeQuant::Dense => LinearWeight::Dense(dense),
+            };
+        Ok((shape, weight))
+    };
+    let triples = (0..experts)
+        .into_par_iter()
+        .map(|expert| -> Result<_> {
+            let (gate_shape, gate) = projection(expert, "gate_proj")?;
+            let (up_shape, up) = projection(expert, "up_proj")?;
+            let (down_shape, down) = projection(expert, "down_proj")?;
+            Ok(([gate_shape, up_shape, down_shape], (gate, up, down)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let inter = triples
+        .first()
+        .and_then(|([gate, _, _], _)| gate.first().copied())
+        .unwrap_or(0);
+    let expected = [
+        vec![inter, expected_hidden],
+        vec![inter, expected_hidden],
+        vec![expected_hidden, inter],
+    ];
+    let mut gates = Vec::with_capacity(experts);
+    let mut ups = Vec::with_capacity(experts);
+    let mut downs = Vec::with_capacity(experts);
+    for (expert, (shapes, (gate, up, down))) in triples.into_iter().enumerate() {
+        if inter == 0 || shapes != expected {
+            return Err(InferError::Dimension(format!(
+                "MTP expert {expert}: shapes {shapes:?}, expected {expected:?}"
+            )));
+        }
+        gates.push(gate);
+        ups.push(up);
+        downs.push(down);
+    }
+    Ok((gates, ups, downs))
+}
+
 /// Une projection des experts dans le fichier : expert `e` à
 /// `offset + e·stride`, matrice `[rows, cols]` de type `dtype`.
 #[cfg(gpu_metal)]
@@ -1032,7 +1141,7 @@ fn load_mtp_norm(
             }
             Ok(tensor)
         }
-        MtpNormConvention::UnitOffset => {
+        MtpNormConvention::UnitOffset | MtpNormConvention::AsStored => {
             if tensor.rank() != 1 || tensor.is_empty() {
                 return Err(InferError::Dimension(format!(
                     "norme MTP {key} : forme {:?}, rang 1 attendu",
@@ -1043,6 +1152,9 @@ fn load_mtp_norm(
                 return Err(InferError::Config(format!(
                     "norme MTP {key} : valeur non finie"
                 )));
+            }
+            if convention == MtpNormConvention::AsStored {
+                return Ok(tensor);
             }
             Ok(tensor.map(|value| value + 1.0))
         }
@@ -1587,7 +1699,7 @@ mod tests {
     mod moe_head {
         use super::super::{MtpHead, MtpLoadContext, MtpMoeQuant};
         use crate::decoder::CausalDecoderConfig;
-        use crate::{FeedForward, InferError, LinearWeight, Tensor};
+        use crate::{AffineQuantizedTensor, FeedForward, InferError, LinearWeight, Tensor};
         use safetensors::{tensor::TensorView, Dtype};
 
         const H: usize = 64;
@@ -1903,6 +2015,204 @@ mod tests {
                 .expect("invariant: head_dim déductible");
             let q_norm = head.layer.attention.q_norm.as_ref().map(Tensor::len);
             assert_eq!(q_norm, Some(16));
+        }
+
+        /// MTPLX layout: the fused expert tensors split into per-expert
+        /// `experts.{N}.{gate,up,down}_proj`, dense or affine u4 at
+        /// `group_size` (the 35B-A3B MTPLX head ships gs32).
+        fn unstacked_tensors(group_size: Option<usize>) -> Vec<Typed> {
+            let f32s = |bytes: &[u8]| -> Vec<f32> {
+                bytes
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect()
+            };
+            let mut out = Vec::new();
+            let mut push = |prefix: String, shape: Vec<usize>, values: Vec<f32>| {
+                let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let Some(group_size) = group_size else {
+                    out.push((
+                        format!("{prefix}.weight"),
+                        Dtype::F32,
+                        shape,
+                        bytes(&values),
+                    ));
+                    return;
+                };
+                let dense = Tensor::from_vec(shape.clone(), values).expect("invariant: shape");
+                let q = AffineQuantizedTensor::quantize(&dense, group_size, 4)
+                    .expect("invariant: quantizable");
+                let groups = shape[1] / group_size;
+                let packed = q
+                    .packed_data()
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect();
+                out.push((
+                    format!("{prefix}.weight"),
+                    Dtype::U32,
+                    vec![shape[0], shape[1] / 8],
+                    packed,
+                ));
+                for (name, values) in [("scales", q.scales_f32()), ("biases", q.biases_f32())] {
+                    out.push((
+                        format!("{prefix}.{name}"),
+                        Dtype::F32,
+                        vec![shape[0], groups],
+                        bytes(&values),
+                    ));
+                }
+            };
+            let mut rest = Vec::new();
+            for (name, (shape, raw)) in moe_tensors() {
+                let values = f32s(&raw);
+                let per_expert = values.len() / E;
+                match name.as_str() {
+                    "mtp.layers.0.mlp.experts.gate_up_proj" => {
+                        for (e, chunk) in values.chunks(per_expert).enumerate() {
+                            let (gate, up) = chunk.split_at(I * H);
+                            push(
+                                format!("mtp.layers.0.mlp.experts.{e}.gate_proj"),
+                                vec![I, H],
+                                gate.to_vec(),
+                            );
+                            push(
+                                format!("mtp.layers.0.mlp.experts.{e}.up_proj"),
+                                vec![I, H],
+                                up.to_vec(),
+                            );
+                        }
+                    }
+                    "mtp.layers.0.mlp.experts.down_proj" => {
+                        for (e, chunk) in values.chunks(per_expert).enumerate() {
+                            push(
+                                format!("mtp.layers.0.mlp.experts.{e}.down_proj"),
+                                shape[1..].to_vec(),
+                                chunk.to_vec(),
+                            );
+                        }
+                    }
+                    _ => rest.push((name, (shape, raw))),
+                }
+            }
+            out.extend(f32_typed(&rest));
+            out
+        }
+
+        fn expert_weights(head: &MtpHead) -> Vec<[LinearWeight; 3]> {
+            let FeedForward::Moe(moe) = &head.layer.mlp else {
+                panic!("MLP MoE attendue");
+            };
+            let (_, experts, _) = moe.routed_parts_for_test();
+            experts
+                .iter()
+                .map(|mlp| {
+                    let (gate, up, down) = mlp.projections();
+                    [
+                        gate.weight().clone(),
+                        up.weight().clone(),
+                        down.weight().clone(),
+                    ]
+                })
+                .collect()
+        }
+
+        fn dense_data(weight: &LinearWeight) -> Vec<f32> {
+            match weight {
+                LinearWeight::Dense(tensor) => tensor.data().to_vec(),
+                LinearWeight::AffineQuantized(q) => q
+                    .dequantize()
+                    .expect("invariant: dequantizable")
+                    .data()
+                    .to_vec(),
+                _ => panic!("dense or affine expert expected"),
+            }
+        }
+
+        #[test]
+        fn unstacked_experts_match_fused_experts() {
+            let load_typed = |tensors: &[Typed], quant| {
+                let tmp = write_sidecar(tensors);
+                MtpHead::from_sidecar_with(
+                    tmp.path(),
+                    &moe_config(Some(16), E),
+                    H,
+                    &MtpLoadContext::cpu(),
+                    quant,
+                )
+                .expect("invariant: MoE head")
+            };
+            // Dense per-expert tensors: bit-identical to the fused split.
+            let fused = expert_weights(&load(&moe_tensors(), MtpMoeQuant::Dense).expect("head"));
+            let unstacked =
+                expert_weights(&load_typed(&unstacked_tensors(None), MtpMoeQuant::Dense));
+            assert_eq!(unstacked.len(), E);
+            for (a, b) in fused.iter().zip(&unstacked) {
+                for (a, b) in a.iter().zip(b) {
+                    assert_eq!(dense_data(a), dense_data(b));
+                }
+            }
+            // Affine u4 gs32 experts: dequantized exactly in the Dense
+            // oracle, requantized to the resident u4 gs64 format otherwise.
+            let gs32 = unstacked_tensors(Some(32));
+            let dequantized = expert_weights(&load_typed(&gs32, MtpMoeQuant::Dense));
+            let requantized = expert_weights(&load_typed(&gs32, MtpMoeQuant::Affine));
+            for ((f, d), r) in fused.iter().zip(&dequantized).zip(&requantized) {
+                for ((f, d), r) in f.iter().zip(d).zip(r) {
+                    let LinearWeight::AffineQuantized(q) = r else {
+                        panic!("affine expert expected");
+                    };
+                    assert_eq!((q.group_size(), q.bits()), (64, 4));
+                    let shape = f.shape().to_vec();
+                    let tensor = Tensor::from_vec(shape, dense_data(f)).expect("shape");
+                    let reference = AffineQuantizedTensor::quantize(&tensor, 32, 4)
+                        .expect("quantizable")
+                        .dequantize()
+                        .expect("dequantizable");
+                    assert_eq!(dense_data(d), reference.data());
+                    let requantized = AffineQuantizedTensor::quantize(&reference, 64, 4)
+                        .expect("quantizable")
+                        .dequantize()
+                        .expect("dequantizable");
+                    assert_eq!(dense_data(r), requantized.data());
+                }
+            }
+            // MLX export: norms already carry `1 + weight`.
+            let head = load_typed(&gs32, MtpMoeQuant::Dense);
+            assert_eq!(norms(&head), [0.25, 0.5, 0.0, 0.75, 0.625, 0.625, 1.875]);
+            let mut both = unstacked_tensors(None);
+            both.extend(
+                f32_typed(&moe_tensors()).into_iter().filter(|(n, ..)| {
+                    n.ends_with("gate_up_proj") || n.ends_with("experts.down_proj")
+                }),
+            );
+            let tmp = write_sidecar(&both);
+            let ambiguous = MtpHead::from_sidecar_with(
+                tmp.path(),
+                &moe_config(Some(16), E),
+                H,
+                &MtpLoadContext::cpu(),
+                MtpMoeQuant::Dense,
+            );
+            assert!(matches!(ambiguous, Err(InferError::Config(_))));
+            // A gap in the numbering is a missing expert, not a shorter head.
+            let gap: Vec<_> = unstacked_tensors(None)
+                .into_iter()
+                .filter(|(name, ..)| !name.contains(".experts.1."))
+                .collect();
+            let tmp = write_sidecar(&gap);
+            let err = MtpHead::from_sidecar_with(
+                tmp.path(),
+                &moe_config(Some(16), E),
+                H,
+                &MtpLoadContext::cpu(),
+                MtpMoeQuant::Dense,
+            );
+            assert!(
+                matches!(err, Err(InferError::MissingWeight(_))),
+                "{:?}",
+                err.err()
+            );
         }
 
         #[test]
