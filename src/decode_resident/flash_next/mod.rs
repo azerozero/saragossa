@@ -53,6 +53,8 @@ pub struct Qwen4GreedyRun {
     pub load: std::time::Duration,
     /// Prompt processing up to (excluding) the last prompt token.
     pub prefill: std::time::Duration,
+    /// First greedy step until its id is on the host (TTFT = prefill + first step).
+    pub first_step: std::time::Duration,
     /// The `count` greedy steps, the first one consuming the last prompt token.
     pub decode: std::time::Duration,
     /// Metal device memory allocated at the end of the run, in bytes.
@@ -98,14 +100,17 @@ pub fn greedy_qwen4_ids(
     let started = std::time::Instant::now();
     let mut input = last;
     let mut tokens = Vec::with_capacity(count);
+    let mut first_step = None;
     for _ in 0..count {
         input = session.step(input, false, false)?.argmax as usize;
         tokens.push(input);
+        first_step.get_or_insert_with(|| started.elapsed());
     }
     Ok(Qwen4GreedyRun {
         tokens,
         load,
         prefill,
+        first_step: first_step.unwrap_or_default(),
         decode: started.elapsed(),
         device_bytes: session.device_allocated_bytes(),
     })

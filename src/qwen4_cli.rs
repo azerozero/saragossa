@@ -65,6 +65,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
                         "tokens": run.tokens.len(),
                         "load_s": run.load.as_secs_f64(),
                         "prefill_s": run.prefill.as_secs_f64(),
+                        "first_step_s": run.first_step.as_secs_f64(),
                         "decode_s": run.decode.as_secs_f64(),
                         "device_bytes": run.device_bytes,
                     })
