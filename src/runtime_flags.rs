@@ -2204,6 +2204,18 @@ pub(crate) fn olala_exact_kernels() -> bool {
     *EXACT.get_or_init(|| env_flag("SARAGOSSA_OLALA_EXACT", false))
 }
 
+/// Olala load-time quantization width (`SARAGOSSA_OLALA_QUANT`, `4` or
+/// `8`; unset, empty or `0`: bf16 weights). Any other value is returned as is
+/// and refused when the checkpoint is opened.
+pub(crate) fn olala_quant_bits() -> Option<usize> {
+    static BITS: OnceLock<Option<usize>> = OnceLock::new();
+    *BITS.get_or_init(|| {
+        env_var("SARAGOSSA_OLALA_QUANT")
+            .map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX))
+            .filter(|&bits| bits != 0)
+    })
+}
+
 /// Leviers Olala imposés (`SARAGOSSA_OLALA_FAST`, liste séparée par des
 /// virgules parmi `weights`, `attention`, `reductions`, `reorg` ; vide :
 /// aucun levier) : `[weights, attention, reductions, reorg]`, `None` sans la

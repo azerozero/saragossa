@@ -16,13 +16,13 @@
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
-use super::{bind, dispatch, f32_buffer, linear, pipelines, set_value, weights, OlalaFast};
+use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast};
 use crate::metal_backend::{read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers};
 use crate::olala_ref::OlalaReference;
-use crate::qwen_loader::olala::OlalaConfig;
+use crate::qwen_loader::olala::{OlalaAffine, OlalaConfig};
 use crate::{InferError, Result};
 
-const SOURCE: &str = r#"
+pub(super) const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1083,14 +1083,35 @@ struct Kernels {
     expert_out: [ComputePipelineState; 2],
     relu2: ComputePipelineState,
     embed: ComputePipelineState,
+    /// Affine experts (`quant.rs`), compiled only for a quantized session.
+    quant: Option<QuantKernels>,
+}
+
+/// Exact-order affine expert kernels: decode in, decode out parts, prefill
+/// grouped in and out.
+struct QuantKernels {
+    expert_in: ComputePipelineState,
+    expert_out_parts: ComputePipelineState,
+    expert_in_seq: ComputePipelineState,
+    expert_out_seq: ComputePipelineState,
 }
 
 /// Poids empilés des experts routés, bf16 quand le checkpoint l'est
-/// exactement (lecture sans perte), f32 sinon.
+/// exactement (lecture sans perte), f32 sinon ; affine codes when quantized
+/// (`w_in`/`w_out` then hold the packed codes).
 struct Experts {
     w_in: Buffer,
     w_out: Buffer,
     bf16: bool,
+    affine: Option<AffineScales>,
+}
+
+/// bf16 scales and biases of the affine expert stacks.
+struct AffineScales {
+    in_scales: Buffer,
+    in_biases: Buffer,
+    out_scales: Buffer,
+    out_biases: Buffer,
 }
 
 /// Fin de bloc résidente d'une couche.
@@ -1181,12 +1202,35 @@ fn experts_buffers(executor: &MetalExecutor, w_in: &[f32], w_out: &[f32]) -> Exp
             w_in: raw(&a),
             w_out: raw(&b),
             bf16: true,
+            affine: None,
         },
         _ => Experts {
             w_in: f32_buffer(executor, w_in),
             w_out: f32_buffer(executor, w_out),
             bf16: false,
+            affine: None,
         },
+    }
+}
+
+fn affine_experts(executor: &MetalExecutor, w_in: &OlalaAffine, w_out: &OlalaAffine) -> Experts {
+    let raw = |bytes: &[u8]| {
+        executor.device().new_buffer_with_data(
+            bytes.as_ptr().cast(),
+            bytes.len() as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    Experts {
+        w_in: raw(bytemuck::cast_slice(&w_in.packed)),
+        w_out: raw(bytemuck::cast_slice(&w_out.packed)),
+        bf16: false,
+        affine: Some(AffineScales {
+            in_scales: raw(bytemuck::cast_slice(&w_in.scales)),
+            in_biases: raw(bytemuck::cast_slice(&w_in.biases)),
+            out_scales: raw(bytemuck::cast_slice(&w_out.scales)),
+            out_biases: raw(bytemuck::cast_slice(&w_out.biases)),
+        }),
     }
 }
 
@@ -1216,6 +1260,40 @@ impl Dims {
             rows as u32,
         ]
     }
+}
+
+/// Affine expert kernels for `bits`, `None` without quantization. They
+/// mirror the exact-order kernels picked by the reorganized default, so a
+/// quantized session needs `reorg` without `reductions`.
+fn quant_kernels(
+    executor: &MetalExecutor,
+    bits: Option<usize>,
+    fast: OlalaFast,
+) -> Result<Option<QuantKernels>> {
+    let Some(bits) = bits else {
+        return Ok(None);
+    };
+    if !fast.reorg || fast.reductions {
+        return Err(InferError::Config(
+            "olala: quantized experts need the reorg lever without reductions".into(),
+        ));
+    }
+    let [expert_in, expert_out_parts, expert_in_seq, expert_out_seq] = pipelines(
+        executor,
+        quant::SOURCE,
+        [
+            format!("olala_expert_in_q{bits}").as_str(),
+            format!("olala_expert_out_parts_q{bits}").as_str(),
+            format!("olala_expert_in_seq_q{bits}").as_str(),
+            format!("olala_expert_out_seq_q{bits}").as_str(),
+        ],
+    )?;
+    Ok(Some(QuantKernels {
+        expert_in,
+        expert_out_parts,
+        expert_in_seq,
+        expert_out_seq,
+    }))
 }
 
 impl OlalaMoeMetal {
@@ -1284,6 +1362,7 @@ impl OlalaMoeMetal {
             geodesic_reorg,
             expert_in_seq: [in_seq_f32, in_seq_bf16],
             expert_out_seq: [out_seq_f32, out_seq_bf16],
+            quant: quant_kernels(&executor, ckpt.quant_bits().filter(|_| fast.weights), fast)?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -1292,10 +1371,35 @@ impl OlalaMoeMetal {
             let mat = |n: &str| ckpt.matrix(&format!("{m}{n}.weight"));
             let s = |n: &str| ckpt.scalar(&format!("{l}{n}"));
             let dense = |rows: usize, cols: usize, n: &str| {
-                weights(&executor, rows, rows, cols, mat(n)?.data(), fast.weights)
+                let name = format!("{m}{n}.weight");
+                weights(
+                    &executor,
+                    rows,
+                    rows,
+                    cols,
+                    mat(n)?.data(),
+                    fast.weights,
+                    ckpt.affine(&name)?.as_deref(),
+                )
             };
-            let w_in = ckpt.floats(&format!("{m}experts.experts.weight"))?;
-            let w_out = ckpt.floats(&format!("{m}experts.output_experts.weight"))?;
+            let (in_name, out_name) = (
+                format!("{m}experts.experts.weight"),
+                format!("{m}experts.output_experts.weight"),
+            );
+            let affine = match (
+                &kernels.quant,
+                ckpt.affine(&in_name)?,
+                ckpt.affine(&out_name)?,
+            ) {
+                (Some(_), Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            };
+            let experts = match affine {
+                Some((a, b)) => affine_experts(&executor, &a, &b),
+                None => {
+                    experts_buffers(&executor, &ckpt.floats(&in_name)?, &ckpt.floats(&out_name)?)
+                }
+            };
             layers.push(Layer {
                 gate: f32_buffer(&executor, mat("moe_gate")?.data()),
                 expert_bias: f32_buffer(&executor, &ckpt.floats(&format!("{m}expert_bias"))?),
@@ -1303,7 +1407,7 @@ impl OlalaMoeMetal {
                 up: dense(dims.hidden, dims.latent, "up_proj")?,
                 fc_1: dense(dims.shared_inter, dims.hidden, "shared_experts.fc_1")?,
                 fc_2: dense(dims.hidden, dims.shared_inter, "shared_experts.fc_2")?,
-                experts: experts_buffers(&executor, &w_in, &w_out),
+                experts,
                 geo: [
                     (s("geodesic_mixer.scale")?, s("geodesic_mixer.bias")?),
                     (s("geodesic_mlp.scale")?, s("geodesic_mlp.bias")?),
@@ -1535,6 +1639,32 @@ impl OlalaMoeMetal {
         grouped: bool,
     ) {
         let (d, s) = (self.dims, &self.scratch);
+        if let (Some(q), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+            if self.seq_grouped(rows) {
+                self.encode_group(encoder, rows);
+                encoder.set_compute_pipeline_state(&q.expert_in_seq);
+                bind(
+                    encoder,
+                    &[&s.latent, &w.experts.w_in, &s.offsets, &s.slots, &s.h],
+                );
+                set_value(
+                    encoder,
+                    5,
+                    &[d.latent as u32, d.inter as u32, d.top_k as u32, 0],
+                );
+                encoder.set_buffer(6, Some(&a.in_scales), 0);
+                encoder.set_buffer(7, Some(&a.in_biases), 0);
+                dispatch(encoder, (d.experts, d.inter.div_ceil(128)), 128);
+            } else {
+                encoder.set_compute_pipeline_state(&q.expert_in);
+                bind(encoder, &[&s.latent, &w.experts.w_in, &s.ids, &s.h]);
+                set_value(encoder, 4, &d.moe(rows));
+                encoder.set_buffer(5, Some(&a.in_scales), 0);
+                encoder.set_buffer(6, Some(&a.in_biases), 0);
+                dispatch(encoder, ((rows * d.top_k * d.inter).div_ceil(256), 1), 256);
+            }
+            return;
+        }
         let variant = usize::from(w.experts.bf16);
         if self.seq_grouped(rows) {
             self.encode_group(encoder, rows);
@@ -1588,7 +1718,30 @@ impl OlalaMoeMetal {
         let (d, s) = (self.dims, &self.scratch);
         let variant = usize::from(w.experts.bf16);
         if grouped || (self.reorg && !self.fast) {
-            if self.seq_grouped(rows) {
+            if let (Some(q), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+                if self.seq_grouped(rows) {
+                    encoder.set_compute_pipeline_state(&q.expert_out_seq);
+                    bind(
+                        encoder,
+                        &[&s.h, &w.experts.w_out, &s.offsets, &s.slots, &s.partial],
+                    );
+                    set_value(
+                        encoder,
+                        5,
+                        &[d.inter as u32, d.latent as u32, d.top_k as u32, 0],
+                    );
+                    encoder.set_buffer(6, Some(&a.out_scales), 0);
+                    encoder.set_buffer(7, Some(&a.out_biases), 0);
+                    dispatch(encoder, (d.experts, d.latent.div_ceil(128)), 128);
+                } else {
+                    encoder.set_compute_pipeline_state(&q.expert_out_parts);
+                    bind(encoder, &[&s.h, &w.experts.w_out, &s.ids, &s.partial]);
+                    set_value(encoder, 4, &d.moe(rows));
+                    encoder.set_buffer(5, Some(&a.out_scales), 0);
+                    encoder.set_buffer(6, Some(&a.out_biases), 0);
+                    dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
+                }
+            } else if self.seq_grouped(rows) {
                 encoder.set_compute_pipeline_state(&self.kernels.expert_out_seq[variant]);
                 bind(
                     encoder,

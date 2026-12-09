@@ -545,7 +545,7 @@ fn olala_session_greedy_matches_llamacpp_real() {
 }
 
 /// Texte réel : prompts et greedy du fork llama.cpp mis bout à bout.
-fn real_text() -> Vec<usize> {
+pub(super) fn real_text() -> Vec<usize> {
     llamacpp_cases()
         .into_iter()
         .flat_map(|(_, prompt, greedy)| prompt.into_iter().chain(greedy))

@@ -1,0 +1,327 @@
+//! Oracles of the load-time affine quantization (`quant.rs`).
+//!
+//! Tolerances pre-registered on 9 Dec. 2026, before any comparison:
+//!
+//! - kernels (synthetic, no weights): each affine expert kernel equals, bit
+//!   for bit, the f32 kernel it mirrors run on the dequantized weights (same
+//!   sums, same order; the dequantized value is `OlalaAffine::dequantize`);
+//! - session (real weights, ignored): the quantized default (affine dense
+//!   matmuls and experts) against the exact kernels on the same dequantized
+//!   weights, prefill of 600 tokens in chunks of 256 then 8 decode steps:
+//!   KL < 5e-3 per call, mean < 1e-4, argmax identical unless the exact
+//!   top-2 margin is under 0.51 nat. Only the dense affine matmuls change the
+//!   order of sums there; thresholds are the v2/v3 ones of the bf16 levers.
+
+use metal::{Buffer, MTLResourceOptions};
+
+use super::{bind, dispatch, moe, pipelines, quant, set_value};
+use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
+use crate::qwen_loader::olala::{quantize_rows, OlalaAffine};
+
+/// Deterministic values in [-1, 1) (xorshift), a few outliers per group.
+fn values(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let v = (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+            if i % 61 == 0 {
+                4.0 * v
+            } else {
+                v
+            }
+        })
+        .collect()
+}
+
+fn buffer<T: bytemuck::Pod>(executor: &MetalExecutor, data: &[T]) -> Buffer {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    executor.device().new_buffer_with_data(
+        bytes.as_ptr().cast(),
+        bytes.len().max(4) as u64,
+        MTLResourceOptions::StorageModeShared,
+    )
+}
+
+/// Runs one dispatch of `pipeline` over `buffers` (bound from 0), `dims` at
+/// `dims_at`, then `extra` buffers after it.
+#[allow(clippy::too_many_arguments)]
+fn run(
+    executor: &MetalExecutor,
+    pipeline: &metal::ComputePipelineState,
+    buffers: &[&Buffer],
+    dims: [u32; 4],
+    extra: &[&Buffer],
+    groups: (usize, usize),
+    threads: usize,
+) {
+    let queue = executor.device().new_command_queue();
+    let command_buffer = queue.new_command_buffer().to_owned();
+    let encoder = command_buffer.new_compute_command_encoder();
+    let guard = EncoderEndGuard::new(encoder);
+    encoder.set_compute_pipeline_state(pipeline);
+    bind(encoder, buffers);
+    let at = buffers.len() as u64;
+    set_value(encoder, at, &dims);
+    for (k, b) in extra.iter().enumerate() {
+        encoder.set_buffer(at + 1 + k as u64, Some(b), 0);
+    }
+    dispatch(encoder, groups, threads);
+    drop(guard);
+    commit_and_wait(&command_buffer).expect("invariant: command buffer");
+}
+
+fn bits_of(buffer: &Buffer, len: usize) -> Vec<u32> {
+    read_f32_buffer(buffer, len)
+        .expect("invariant: readable buffer")
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+#[test]
+fn affine_concat_and_dequantize_match_fused_quantization() {
+    let (a, b) = (values(3 * 128, 1), values(5 * 128, 2));
+    for bits in [4, 8] {
+        let qa = quantize_rows(&a, 128, bits).expect("invariant: quantize a");
+        let qb = quantize_rows(&b, 128, bits).expect("invariant: quantize b");
+        let fused: Vec<f32> = a.iter().chain(&b).copied().collect();
+        let whole = quantize_rows(&fused, 128, bits).expect("invariant: quantize fused");
+        let cat = OlalaAffine::concat(&[&qa, &qb], 10).expect("invariant: concat");
+        assert_eq!(cat.packed[..whole.packed.len()], whole.packed[..]);
+        assert_eq!(cat.scales[..whole.scales.len()], whole.scales[..]);
+        let deq = cat.dequantize(0..10);
+        assert!(
+            deq[8 * 128..].iter().all(|&v| v == 0.0),
+            "zero padding rows"
+        );
+        let err = deq[..8 * 128]
+            .iter()
+            .zip(&fused)
+            .map(|(d, w)| (d - w).abs())
+            .fold(0.0_f32, f32::max);
+        // Max error of one step on a [-4, 4] group: 8/15 at 4 bits, 8/255 at 8.
+        assert!(err <= 8.0 / ((1 << bits) - 1) as f32, "{bits} bits: {err}");
+    }
+}
+
+#[test]
+fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
+    let executor = MetalExecutor::new().expect("invariant: Metal");
+    let (experts, top_k, rows) = (8_usize, 2_usize, 5_usize);
+    let (latent, inter) = (192_usize, 128_usize);
+    let w_in = values(experts * inter * latent, 3);
+    let w_out = values(experts * latent * inter, 4);
+    let x = values(rows * latent, 5);
+    let h = values(rows * top_k * inter, 6);
+    // Experts per row, increasing; offsets and slots grouped by expert.
+    let ids: Vec<u32> = (0..rows * top_k)
+        .map(|s| ((s * 3 + s / top_k) % experts) as u32)
+        .collect();
+    let mut slots: Vec<u32> = (0..(rows * top_k) as u32).collect();
+    slots.sort_by_key(|&s| ids[s as usize]);
+    let mut offsets = vec![0_u32; experts + 1];
+    for &id in &ids {
+        offsets[id as usize + 1] += 1;
+    }
+    for e in 0..experts {
+        offsets[e + 1] += offsets[e];
+    }
+    for bits in [4, 8] {
+        let qi = quantize_rows(&w_in, latent, bits).expect("invariant: quantize in");
+        let qo = quantize_rows(&w_out, inter, bits).expect("invariant: quantize out");
+        let di = qi.dequantize(0..qi.rows);
+        let dq = qo.dequantize(0..qo.rows);
+        let [f_in, f_parts, f_in_seq, f_out_seq] = pipelines(
+            &executor,
+            moe::SOURCE,
+            [
+                "olala_expert_in_f32",
+                "olala_expert_out_parts_f32",
+                "olala_expert_in_seq_f32",
+                "olala_expert_out_seq_f32",
+            ],
+        )
+        .expect("invariant: f32 pipelines");
+        let [q_in, q_parts, q_in_seq, q_out_seq] = pipelines(
+            &executor,
+            quant::SOURCE,
+            [
+                format!("olala_expert_in_q{bits}").as_str(),
+                format!("olala_expert_out_parts_q{bits}").as_str(),
+                format!("olala_expert_in_seq_q{bits}").as_str(),
+                format!("olala_expert_out_seq_q{bits}").as_str(),
+            ],
+        )
+        .expect("invariant: affine pipelines");
+        let b = |d: &[f32]| buffer(&executor, d);
+        let (xb, hb, idb) = (b(&x), b(&h), buffer(&executor, &ids));
+        let (offb, slb) = (buffer(&executor, &offsets), buffer(&executor, &slots));
+        let (fib, fob) = (b(&di), b(&dq));
+        let (pib, pob) = (buffer(&executor, &qi.packed), buffer(&executor, &qo.packed));
+        let (sib, bib) = (buffer(&executor, &qi.scales), buffer(&executor, &qi.biases));
+        let (sob, bob) = (buffer(&executor, &qo.scales), buffer(&executor, &qo.biases));
+        let moe_dims = [latent as u32, inter as u32, top_k as u32, rows as u32];
+        let pairs = rows * top_k;
+        let mut failures = Vec::new();
+        let mut check = |name: &str, want: &Buffer, got: &Buffer, len: usize| {
+            let (w, g) = (bits_of(want, len), bits_of(got, len));
+            let n = w.iter().zip(&g).filter(|(a, b)| a != b).count();
+            if n > 0 {
+                failures.push(format!("{bits} bits {name}: {n} / {len} differ"));
+            }
+        };
+        // Decode in: one thread per (t, j, i).
+        let (want, got) = (b(&vec![0.0; pairs * inter]), b(&vec![0.0; pairs * inter]));
+        let grid = ((pairs * inter).div_ceil(256), 1);
+        run(
+            &executor,
+            &f_in,
+            &[&xb, &fib, &idb, &want],
+            moe_dims,
+            &[],
+            grid,
+            256,
+        );
+        run(
+            &executor,
+            &q_in,
+            &[&xb, &pib, &idb, &got],
+            moe_dims,
+            &[&sib, &bib],
+            grid,
+            256,
+        );
+        check("expert_in", &want, &got, pairs * inter);
+        // Decode out parts: one thread per (t, j, c).
+        let (want, got) = (b(&vec![0.0; pairs * latent]), b(&vec![0.0; pairs * latent]));
+        let grid = ((pairs * latent).div_ceil(256), 1);
+        run(
+            &executor,
+            &f_parts,
+            &[&hb, &fob, &idb, &want],
+            moe_dims,
+            &[],
+            grid,
+            256,
+        );
+        run(
+            &executor,
+            &q_parts,
+            &[&hb, &pob, &idb, &got],
+            moe_dims,
+            &[&sob, &bob],
+            grid,
+            256,
+        );
+        check("expert_out_parts", &want, &got, pairs * latent);
+        // Prefill grouped in and out.
+        let seq_in = [latent as u32, inter as u32, top_k as u32, 0];
+        let (want, got) = (b(&vec![0.0; pairs * inter]), b(&vec![0.0; pairs * inter]));
+        let grid = (experts, inter.div_ceil(128));
+        let fixed = [&xb, &fib, &offb, &slb, &want];
+        run(&executor, &f_in_seq, &fixed, seq_in, &[], grid, 128);
+        let fixed = [&xb, &pib, &offb, &slb, &got];
+        run(
+            &executor,
+            &q_in_seq,
+            &fixed,
+            seq_in,
+            &[&sib, &bib],
+            grid,
+            128,
+        );
+        check("expert_in_seq", &want, &got, pairs * inter);
+        let seq_out = [inter as u32, latent as u32, top_k as u32, 0];
+        let (want, got) = (b(&vec![0.0; pairs * latent]), b(&vec![0.0; pairs * latent]));
+        let grid = (experts, latent.div_ceil(128));
+        let fixed = [&hb, &fob, &offb, &slb, &want];
+        run(&executor, &f_out_seq, &fixed, seq_out, &[], grid, 128);
+        let fixed = [&hb, &pob, &offb, &slb, &got];
+        run(
+            &executor,
+            &q_out_seq,
+            &fixed,
+            seq_out,
+            &[&sob, &bob],
+            grid,
+            128,
+        );
+        check("expert_out_seq", &want, &got, pairs * latent);
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+}
+
+/// Real weights: quantized default against the exact kernels on the same
+/// dequantized weights (tolerances in the module header).
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_GREEDY, SARAGOSSA_OLALA_QUANT_TEST=4|8"]
+fn olala_quantized_session_matches_dequantized_exact_real() {
+    use super::{OlalaFast, OlalaSession, OlalaStateMode};
+    use crate::olala_ref::tests::{argmax, env_dir, kl};
+    use crate::olala_ref::OlalaReference;
+    use crate::qwen_loader::olala::OlalaCheckpoint;
+    use crate::MemoryGuard;
+
+    let bits: usize = std::env::var("SARAGOSSA_OLALA_QUANT_TEST")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let reference = OlalaReference::new(
+        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))
+            .and_then(|c| c.with_quant_bits(bits))
+            .expect("invariant: weights"),
+    );
+    let text: Vec<usize> = super::session_tests::real_text()
+        .into_iter()
+        .cycle()
+        .take(608)
+        .collect();
+    let mut calls = vec![text[..600].to_vec()];
+    calls.extend(text[600..].iter().map(|&t| vec![t]));
+    let play = |fast: OlalaFast| -> Vec<Vec<f32>> {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            256,
+            fast,
+        )
+        .expect("invariant: Olala session");
+        calls
+            .iter()
+            .map(|ids| gpu.logits(ids).expect("invariant: logits"))
+            .collect()
+    };
+    let (exact, quant) = (play(OlalaFast::EXACT), play(OlalaFast::DEFAULT));
+    let mut kls = Vec::new();
+    let mut failures = Vec::new();
+    for (call, (e, q)) in exact.iter().zip(&quant).enumerate() {
+        let d = kl(e, q);
+        kls.push(d);
+        let (ae, aq) = (argmax(e), argmax(q));
+        let mut sorted = e.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let margin = sorted[0] - sorted[1];
+        if d >= 5e-3 {
+            failures.push(format!("call {call}: KL {d:.3e} ≥ 5e-3"));
+        }
+        if ae != aq && margin >= 0.51 {
+            failures.push(format!(
+                "call {call}: argmax {aq} ≠ {ae}, margin {margin:.3}"
+            ));
+        }
+    }
+    let mean = kls.iter().sum::<f64>() / kls.len() as f64;
+    let max = kls.iter().copied().fold(0.0, f64::max);
+    eprintln!(
+        "u{bits}: KL mean {mean:.3e} max {max:.3e} over {} calls",
+        kls.len()
+    );
+    if mean >= 1e-4 {
+        failures.push(format!("KL mean {mean:.3e} ≥ 1e-4"));
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
