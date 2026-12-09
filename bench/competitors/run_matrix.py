@@ -55,9 +55,9 @@ OOM = "oom"
 CRASH = "crash"
 SKIPPED = "skipped_after_failure"
 OOM_MARKERS = ("out of memory", "outofmemory", "insufficient memory", "failed to allocate",
-               "kiogpucommandbuffercallbackerroroutofmemory", "ressource mémoire")
+               "kiogpucommandbuffercallbackerroroutofmemory", "memory resource")
 REFUSED_BUSY = "refused_busy"
-ADMISSION_MARKERS = ("budget mémoire des requêtes en cours", "file d'inférence pleine")
+ADMISSION_MARKERS = ("in-flight request memory budget", "inference queue full")
 BIND_MARKERS = ("address already in use", "bind tcp", "failed to bind", "eaddrinuse")
 JETSAM_DIR = pathlib.Path("/Library/Logs/DiagnosticReports")
 MAX_ATTEMPTS = 3

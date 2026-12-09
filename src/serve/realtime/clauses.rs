@@ -1,17 +1,17 @@
-//! Découpage du texte LLM streamé en clauses à synthétiser une à une.
+//! Splits streamed LLM text into clauses that are synthesized one by one.
 //!
-//! Coupe après `.` `!` `?` `;` `:` suivis d'un blanc, et après un saut de
-//! ligne (gardé avec la clause). La première clause coupe aussi sur une virgule dès
-//! [`FIRST_MIN_CHARS`] caractères, pour que le premier son parte tôt. Une
-//! clause sans ponctuation est coupée au dernier blanc après [`MAX_CHARS`].
-//! Le texte est rendu tel quel : la concaténation des clauses égale le texte.
+//! Cuts after `.` `!` `?` `;` `:` followed by whitespace, and after a newline
+//! (kept with its clause). The first clause also cuts on a comma once it
+//! reaches [`FIRST_MIN_CHARS`] characters, so the first sound starts early. A
+//! clause without punctuation is cut at the last whitespace after [`MAX_CHARS`].
+//! The text is returned unchanged: concatenating the clauses gives the input.
 
-/// Longueur minimale de la première clause avant une coupe sur virgule.
+/// Minimum length of the first clause before a cut on a comma.
 const FIRST_MIN_CHARS: usize = 12;
-/// Longueur au-delà de laquelle une clause est coupée au dernier blanc.
+/// Length beyond which a clause is cut at the last whitespace.
 const MAX_CHARS: usize = 240;
 
-/// Découpeur incrémental.
+/// Incremental splitter.
 pub(super) struct Clauses {
     buffer: String,
     first: bool,
@@ -27,7 +27,7 @@ impl Default for Clauses {
 }
 
 impl Clauses {
-    /// Ajoute un delta et rend les clauses complètes.
+    /// Appends a delta and returns the completed clauses.
     pub(super) fn push(&mut self, delta: &str) -> Vec<String> {
         self.buffer.push_str(delta);
         let mut clauses = Vec::new();
@@ -39,7 +39,7 @@ impl Clauses {
         clauses
     }
 
-    /// Rend le reste à la fin du flux.
+    /// Returns the remainder at the end of the stream.
     pub(super) fn finish(&mut self) -> Option<String> {
         self.first = true;
         (!self.buffer.is_empty()).then(|| std::mem::take(&mut self.buffer))
@@ -60,7 +60,7 @@ impl Clauses {
             if next.is_some_and(char::is_whitespace)
                 && (matches!(c, '.' | '!' | '?' | ';' | ':') || comma)
             {
-                // Un saut de ligne qui suit appartient à la clause qu'il ferme.
+                // A following newline belongs to the clause it closes.
                 return Some(end + usize::from(next == Some('\n')));
             }
             if c.is_whitespace() && index > 0 {

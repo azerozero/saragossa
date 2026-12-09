@@ -1,4 +1,4 @@
-//! Exerce prompt_encoding lui-même, sans charger ni exécuter les poids LLM.
+//! Exercises prompt_encoding itself, without loading or running the LLM weights.
 use super::*;
 
 #[allow(dead_code)]
@@ -15,7 +15,7 @@ fn template_model(path: &std::path::Path) -> TestResult<LoadedModel> {
         catalog: saragossa::WeightCatalog::from_shards(&[])?,
         mtp: Default::default(),
     };
-    // Sentinelle minimale : prompt_encoding ne consulte jamais le décodeur.
+    // Minimal sentinel: prompt_encoding never consults the decoder.
     let mut weights: std::collections::HashMap<String, saragossa::Tensor> = [
         (
             "embed_tokens.weight".to_string(),
@@ -85,7 +85,7 @@ fn compare() -> TestResult<Option<Vec<String>>> {
         let loaded = template_model(&path)?;
         let fixture: ChatFixture = json(&stem)?;
         for case in fixture.cases {
-            // serve ouvre toujours le tour de génération et refuse thinking=true.
+            // serve always opens the generation turn and rejects thinking=true.
             if !case.add_generation_prompt || case.enable_thinking == Some(true) {
                 continue;
             }
@@ -106,22 +106,22 @@ fn compare() -> TestResult<Option<Vec<String>>> {
                     let expected: Vec<usize> = expected.into_iter().map(|v| v as usize).collect();
                     (actual.tokens != expected).then(|| {
                         format!(
-                            "{label}: Rust tokens={:?}; référence={expected:?}",
+                            "{label}: Rust tokens={:?}; reference={expected:?}",
                             actual.tokens
                         )
                     })
                 }
                 (Err(error), None) if is_role_rejection(&error, case.error.as_deref()) => None,
                 (Err(error), None) => {
-                    // Une panne de tokenizer/IO ou un autre HTTP 400 n'est pas un rejet de rôle.
-                    return Err(format!("{label}: catégorie de rejet inattendue: {error}").into());
+                    // A tokenizer/IO failure or another HTTP 400 is not a role rejection.
+                    return Err(format!("{label}: unexpected rejection category: {error}").into());
                 }
                 (Ok(_), None) => Some(format!(
-                    "{label}: Rust accepte, référence rejette {:?}",
+                    "{label}: Rust accepts, reference rejects {:?}",
                     case.error
                 )),
                 (Err(error), Some(_)) => {
-                    return Err(format!("{label}: Rust rejette {error}, référence accepte").into());
+                    return Err(format!("{label}: Rust rejects {error}, reference accepts").into());
                 }
             };
             if let Some(detail) = mismatch {
@@ -158,11 +158,11 @@ fn external_serve_rejection_requires_role_category() {
     assert!(!is_role_rejection(&ServeError::Http(message.into()), None));
 }
 
-// main corrige les cinq anciens écarts du chemin prompt_encoding.
+// main fixes the five former gaps of the prompt_encoding path.
 const KNOWN_DIFFERENCES: &[&str] = &[];
 
 #[test]
-#[ignore = "tokenizers locaux requis; 8 cas, parité attendue; tools/goldens/README.md#suivi-des-ecarts"]
+#[ignore = "local tokenizers required; 8 cases, parity expected; tools/goldens/README.md#suivi-des-ecarts"]
 fn external_serve_templates_known_differences_are_stable() -> TestResult {
     if let Some(differences) = compare()? {
         assert_known_differences(&differences, KNOWN_DIFFERENCES);
@@ -171,7 +171,7 @@ fn external_serve_templates_known_differences_are_stable() -> TestResult {
 }
 
 #[test]
-#[ignore = "parité stricte, tokenizers locaux requis; 8 cas, parité attendue; tools/goldens/README.md#suivi-des-ecarts"]
+#[ignore = "strict parity, local tokenizers required; 8 cases, parity expected; tools/goldens/README.md#suivi-des-ecarts"]
 fn external_serve_templates_strict_parity_matches_transformers() -> TestResult {
     if let Some(differences) = compare()? {
         assert_known_differences(&differences, &[]);

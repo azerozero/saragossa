@@ -1,5 +1,5 @@
-//! Lots multi-flux de serve sur le modèle dense hybride réel (Qwen3.8-27B) :
-//! `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` pointe vers ses poids, avec
+//! Multi-stream batches of serve on the real hybrid dense model (Qwen3.8-27B):
+//! `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` points to its weights, with
 //! `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`.
 
 use std::io;
@@ -15,11 +15,11 @@ const PROMPTS: [&str; 3] = [
 ];
 const MAX_TOKENS: usize = 48;
 
-/// Client de test : collecte le texte streamé ; `fail_after` simule un
-/// client parti après ce nombre de deltas.
+/// Test client: collects the streamed text; `fail_after` simulates a
+/// client that leaves after that number of deltas.
 struct Collect<'a> {
     text: &'a mut String,
-    /// Contenu final, ou message d'erreur, posé par `finish`.
+    /// Final content, or error message, set by `finish`.
     done: &'a mut Option<Result<String, String>>,
     fail_after: Option<usize>,
     deltas: usize,
@@ -76,25 +76,25 @@ fn request(prompt: &str) -> ChatCompletionRequest {
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
     }))
-    .expect("invariant: requête test valide")
+    .expect("invariant: valid test request")
 }
 
-/// Textes du chemin solo (MTP si actif), requête par requête.
+/// Texts of the solo path (MTP if active), request by request.
 fn sequential(state: &mut ServeState) -> Vec<String> {
     PROMPTS
         .iter()
         .map(|prompt| {
             state
                 .complete_streaming(request(prompt), None, |_| Ok(()))
-                .expect("invariant: complétion solo")
+                .expect("invariant: solo completion")
                 .content
         })
         .collect()
 }
 
-/// Lance le lot ; `fail` désigne le client qui part après deux deltas.
-/// Rend l'issue finale de chaque client, son texte streamé et le nombre de
-/// pas multi-flux.
+/// Runs the batch; `fail` designates the client that leaves after two deltas.
+/// Returns the final outcome of each client, its streamed text and the number of
+/// multi-stream steps.
 fn batch(
     state: &mut ServeState,
     fail: Option<usize>,
@@ -120,32 +120,38 @@ fn batch(
     };
     let done = done
         .into_iter()
-        .map(|done| done.expect("invariant: chaque client terminé"))
+        .map(|done| done.expect("invariant: every client finished"))
         .collect();
     (done, texts, multi_steps)
 }
 
 #[test]
-#[ignore = "requiert le modèle dense réel et SARAGOSSA_RUST_LIGHTBATCH_MULTI=1"]
+#[ignore = "requires the real dense model and SARAGOSSA_RUST_LIGHTBATCH_MULTI=1"]
 fn batch_matches_sequential_with_multi_steps() {
     let Some(mut state) = real_state() else {
         return;
     };
-    assert!(state.batch_ready("dense"), "modèle non éligible au lot");
+    assert!(
+        state.batch_ready("dense"),
+        "model not eligible for batching"
+    );
     let solo = sequential(&mut state);
 
     let (results, streamed, multi_steps) = batch(&mut state, None);
 
-    assert!(multi_steps > 0, "aucun pas multi-flux (largeur ≥ 2)");
+    assert!(multi_steps > 0, "no multi-stream step (width >= 2)");
     for (index, result) in results.into_iter().enumerate() {
-        let content = result.expect("invariant: flux du lot terminé");
+        let content = result.expect("invariant: batch stream finished");
         assert_eq!(content, solo[index], "flux {index} ≠ solo");
-        assert_eq!(streamed[index], solo[index], "flux {index} streamé ≠ solo");
+        assert_eq!(
+            streamed[index], solo[index],
+            "stream {index} streamed != solo"
+        );
     }
 }
 
 #[test]
-#[ignore = "requiert le modèle dense réel et SARAGOSSA_RUST_LIGHTBATCH_MULTI=1"]
+#[ignore = "requires the real dense model and SARAGOSSA_RUST_LIGHTBATCH_MULTI=1"]
 fn departed_client_does_not_stop_the_batch() {
     let Some(mut state) = real_state() else {
         return;
@@ -154,12 +160,15 @@ fn departed_client_does_not_stop_the_batch() {
 
     let (results, _, multi_steps) = batch(&mut state, Some(1));
 
-    assert!(multi_steps > 0, "aucun pas multi-flux (largeur ≥ 2)");
+    assert!(multi_steps > 0, "no multi-stream step (width >= 2)");
     let mut results = results.into_iter();
     let first = results.next().expect("invariant: flux 0");
     let departed = results.next().expect("invariant: flux 1");
     let last = results.next().expect("invariant: flux 2");
-    assert!(departed.is_err(), "le client parti doit finir en erreur");
-    assert_eq!(first.expect("invariant: flux 0 terminé"), solo[0]);
-    assert_eq!(last.expect("invariant: flux 2 terminé"), solo[2]);
+    assert!(
+        departed.is_err(),
+        "the departed client must finish with an error"
+    );
+    assert_eq!(first.expect("invariant: stream 0 finished"), solo[0]);
+    assert_eq!(last.expect("invariant: stream 2 finished"), solo[2]);
 }

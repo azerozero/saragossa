@@ -1,4 +1,4 @@
-//! Cache de préfixe par blocs de `serve`.
+//! Block prefix cache of `serve`.
 
 use saragossa::runtime_flags::{
     serve_prefix_block_tokens, serve_prefix_blocks_per_session, serve_prefix_cache_blocks,
@@ -7,11 +7,11 @@ use saragossa::runtime_flags::{
 use saragossa::{CausalDecoderPromptMetalSnapshot, CausalDecoderPromptState};
 use sha2::{Digest, Sha256};
 
-/// Hash de bloc chaîné.
+/// Chained block hash.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct BlockHash([u8; 32]);
 
-/// Identité déjà calculée sur le contenu et les paramètres, span absolu.
+/// Identity already computed over the content and parameters, absolute span.
 pub(super) struct BlockMedia {
     pub start: usize,
     pub end: usize,
@@ -19,13 +19,13 @@ pub(super) struct BlockMedia {
 }
 
 impl BlockHash {
-    /// Renvoie la racine du chaînage.
+    /// Returns the root of the chain.
     #[must_use]
     pub(super) fn root() -> Self {
         Self([0; 32])
     }
 
-    /// Renvoie la racine isolée pour une session.
+    /// Returns the isolated root for a session.
     #[must_use]
     pub(super) fn for_session(session_key: Option<&str>) -> Self {
         let Some(key) = session_key.filter(|key| !key.is_empty()) else {
@@ -39,7 +39,7 @@ impl BlockHash {
         Self(hash)
     }
 
-    /// Calcule le hash chaîné du bloc suivant.
+    /// Computes the chained hash of the next block.
     #[must_use]
     pub(super) fn chain(self, tokens: &[usize], media: &[(usize, [u8; 32])]) -> Self {
         let mut hasher = Sha256::new();
@@ -63,14 +63,14 @@ impl BlockHash {
     }
 }
 
-/// Préfixe trouvé dans le cache par blocs.
+/// Prefix found in the block cache.
 #[derive(Clone, Debug)]
 pub(super) struct PrefixBlockHit {
-    /// Nombre de tokens réutilisables.
+    /// Number of reusable tokens.
     pub(super) tokens: usize,
-    /// Snapshot exact à la frontière du dernier bloc.
+    /// Exact snapshot at the boundary of the last block.
     pub(super) state: CausalDecoderPromptState,
-    /// Snapshot Metal associé à cette frontière.
+    /// Metal snapshot tied to this boundary.
     pub(super) metal: CausalDecoderPromptMetalSnapshot,
 }
 
@@ -84,11 +84,11 @@ struct PrefixBlockEntry {
     bytes: usize,
 }
 
-/// Cache LRU de snapshots aux frontières de blocs.
+/// LRU cache of snapshots at block boundaries.
 ///
-/// Les frontières mémorisées sont clairsemées (une par prompt servi) : la
-/// recherche suit la chaîne de hash jusqu'à la frontière présente la plus
-/// profonde, sans exiger les blocs intermédiaires.
+/// The memorized boundaries are sparse (one per served prompt): the
+/// search follows the hash chain down to the deepest boundary present,
+/// without requiring the intermediate blocks.
 #[derive(Clone, Debug)]
 pub(super) struct BlockAwarePrefixCache {
     block_tokens: usize,
@@ -99,7 +99,7 @@ pub(super) struct BlockAwarePrefixCache {
 }
 
 impl BlockAwarePrefixCache {
-    /// Construit le cache depuis les flags runtime.
+    /// Builds the cache from the runtime flags.
     #[must_use]
     pub(super) fn from_runtime_flags() -> Self {
         let mut cache = Self::with_blocks_per_session(
@@ -111,14 +111,14 @@ impl BlockAwarePrefixCache {
         cache
     }
 
-    /// Construit un cache de capacité fixe.
+    /// Builds a fixed-capacity cache.
     #[must_use]
     #[cfg(test)]
     pub(super) fn new(block_tokens: usize, capacity: usize) -> Self {
         Self::with_blocks_per_session(block_tokens, capacity, capacity)
     }
 
-    /// Construit un cache avec un plafond de blocs par session.
+    /// Builds a cache with a per-session block cap.
     #[must_use]
     pub(super) fn with_blocks_per_session(
         block_tokens: usize,
@@ -134,13 +134,13 @@ impl BlockAwarePrefixCache {
         }
     }
 
-    /// Renvoie la taille de bloc effective.
+    /// Returns the effective block size.
     #[must_use]
     pub(super) fn block_tokens(&self) -> usize {
         self.block_tokens
     }
 
-    /// Recherche la frontière mémorisée la plus profonde du préfixe.
+    /// Looks up the deepest memorized boundary of the prefix.
     pub(super) fn match_prefix(
         &mut self,
         root: BlockHash,
@@ -199,7 +199,7 @@ impl BlockAwarePrefixCache {
         Some(hit)
     }
 
-    /// Insère ou rafraîchit un snapshot de frontière de bloc.
+    /// Inserts or refreshes a block-boundary snapshot.
     pub(super) fn insert(
         &mut self,
         session: BlockHash,
@@ -244,11 +244,11 @@ impl BlockAwarePrefixCache {
         bytes
     }
 
-    /// Retire les blocs de `session` qui tiennent une allocation K/V de
-    /// `superseded` sans en partager aucune avec `live` : un prolongement a
-    /// recopié tout leur K/V dans l'état vivant, les garder retiendrait une
-    /// seconde copie complète de la conversation (tous les blocs qui
-    /// partageaient l'ancien buffer, pas seulement le plus profond).
+    /// Removes the `session` blocks that hold a K/V allocation of
+    /// `superseded` without sharing any with `live`: an extension copied
+    /// all their K/V into the live state, so keeping them would retain a
+    /// second full copy of the conversation (all the blocks that
+    /// shared the old buffer, not only the deepest one).
     pub(super) fn remove_superseded(
         &mut self,
         session: BlockHash,
@@ -267,16 +267,16 @@ impl BlockAwarePrefixCache {
         before - self.entries.len()
     }
 
-    /// Evince le bloc le moins récemment utilisé.
+    /// Evicts the least recently used block.
     pub(super) fn evict_lru_block(&mut self) -> Option<usize> {
         self.entries.pop().map(|entry| entry.bytes)
     }
 
-    /// Renvoie l'empreinte estimée des snapshots.
+    /// Returns the estimated footprint of the snapshots.
     #[must_use]
     pub(super) fn estimated_bytes(&self) -> usize {
-        // Les blocs d'une même conversation partagent les segments KV de leur
-        // préfixe : chaque segment ne compte qu'une fois.
+        // The blocks of one conversation share the KV segments of their
+        // prefix: each segment is counted only once.
         let mut seen = std::collections::HashSet::new();
         self.entries
             .iter()
@@ -315,7 +315,7 @@ mod tests {
         let prompt = (0..position).map(|index| index % 3).collect::<Vec<_>>();
         model
             .prefill_prompt_state_uncached(&prompt)
-            .expect("invariant: prefill test valide")
+            .expect("invariant: valid test prefill")
     }
 
     fn test_model() -> saragossa::CausalDecoder {
@@ -323,7 +323,7 @@ mod tests {
             test_weights(),
             saragossa::CausalDecoderConfig::default(),
         )
-        .expect("invariant: modèle test valide")
+        .expect("invariant: valid test model")
     }
 
     fn test_weights() -> HashMap<String, saragossa::Tensor> {
@@ -331,15 +331,15 @@ mod tests {
         tensors.insert(
             "embed_tokens.weight".to_string(),
             saragossa::Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-                .expect("invariant: embedding valide"),
+                .expect("invariant: valid embedding"),
         );
         tensors.insert(
             "layers.0.input_layernorm.weight".to_string(),
-            saragossa::Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+            saragossa::Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
         );
         tensors.insert(
             "norm.weight".to_string(),
-            saragossa::Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+            saragossa::Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
         );
         for prefix in [
             "layers.0.self_attn.q_proj",
@@ -349,13 +349,13 @@ mod tests {
         ] {
             tensors.insert(
                 format!("{prefix}.weight"),
-                identity2().expect("invariant: identité valide"),
+                identity2().expect("invariant: valid identity"),
             );
         }
         tensors.insert(
             "lm_head.weight".to_string(),
             saragossa::Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0])
-                .expect("invariant: lm_head valide"),
+                .expect("invariant: valid lm_head"),
         );
         tensors
     }
@@ -448,7 +448,7 @@ mod tests {
                 .tokens,
             2
         );
-        // Retirer la frontière finale : le hit intérieur à l'image est refusé.
+        // Remove the final boundary: the hit inside the image is rejected.
         cache.entries.retain(|entry| entry.tokens != 6);
         assert_eq!(
             cache
@@ -482,7 +482,7 @@ mod tests {
 
         let hit = cache
             .match_prefix(root, &[1, 2, 3, 4, 5])
-            .expect("invariant: préfixe présent");
+            .expect("invariant: prefix present");
 
         assert_eq!(hit.tokens, 4);
         assert_eq!(hit.state.position(), 4);
@@ -493,8 +493,8 @@ mod tests {
         let root = BlockHash::root();
         let first = root.chain(&[1, 2], &[]);
         let second = first.chain(&[3, 4], &[]);
-        // Retrait des blocs supplantés : seuls ceux de la session qui tiennent
-        // l'ancien K/V sans rien partager avec l'état vivant partent.
+        // Removal of superseded blocks: only those of the session that hold
+        // the old K/V without sharing anything with the live state go.
         let mut other = BlockAwarePrefixCache::new(2, 8);
         let other_root = BlockHash::for_session(Some("autre"));
         let (old, live) = (test_state(2), test_state(4));
@@ -517,8 +517,8 @@ mod tests {
             seen
         };
         let (old_kv, live_kv) = (allocations(&old), allocations(&live));
-        // Un ensemble vide ne supplante rien ; avec un vrai K/V recopié, seul le
-        // bloc de la session qui le tient part.
+        // An empty set supersedes nothing; with a real copied K/V, only the
+        // session block that holds it goes.
         assert_eq!(
             other.remove_superseded(root, &std::collections::HashSet::new(), &live_kv),
             0
@@ -560,7 +560,7 @@ mod tests {
         );
 
         assert!(cache.match_prefix(root, &[1]).is_none());
-        // Le bloc 1 évincé n'orpheline plus les frontières plus profondes.
+        // Evicted block 1 no longer orphans the deeper boundaries.
         assert_eq!(
             cache.match_prefix(root, &[1, 2, 3]).map(|hit| hit.tokens),
             Some(3)

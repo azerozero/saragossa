@@ -1,4 +1,4 @@
-//! Serveur HTTP local minimal pour l'API OpenAI-compatible.
+//! Minimal local HTTP server for the OpenAI-compatible API.
 
 #[cfg(unix)]
 use std::fs;
@@ -67,8 +67,8 @@ pub(super) fn serve_tcp(
     eprintln!("saragossa serve TCP bearer auth enabled");
     let front = Front::new(Some(api_key.to_string()), state.model_ids());
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
-        // NOTE: sans TCP_NODELAY, Nagle et l'ACK retardé regroupent les petits
-        // événements SSE d'un flux ; un échec de réglage laisse le défaut.
+        // NOTE: without TCP_NODELAY, Nagle and the delayed ACK batch the small
+        // SSE events of a stream; a failure to set the option leaves the default.
         let nodelay = |stream: std::io::Result<TcpStream>| {
             stream.inspect(|stream| {
                 let _ = stream.set_nodelay(true);
@@ -83,7 +83,7 @@ pub(super) fn serve_tcp(
             listener
                 .set_nonblocking(true)
                 .map_err(|e| ServeError::io("listener TCP non bloquant", e))?;
-            // NOTE: macOS transmet O_NONBLOCK du listener à la socket acceptée.
+            // NOTE: macOS passes O_NONBLOCK from the listener to the accepted socket.
             let incoming = super::relay::incoming(fd, || {
                 let (stream, _) = listener.accept()?;
                 stream.set_nonblocking(false).map(|()| stream)
@@ -99,27 +99,27 @@ fn bind_tcp(addr: &str) -> ServeResult<TcpListener> {
     TcpListener::bind(addr).map_err(|e| ServeError::io(format!("bind TCP {addr}"), e))
 }
 
-/// Refuse une socket héritée qui n'écoute pas sur l'adresse demandée.
+/// Rejects an inherited socket that does not listen on the requested address.
 #[cfg(unix)]
 fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
     use std::net::ToSocketAddrs;
     let local = listener
         .local_addr()
-        .map_err(|e| ServeError::io("adresse de la socket héritée", e))?;
+        .map_err(|e| ServeError::io("inherited socket address", e))?;
     let wanted = addr
         .to_socket_addrs()
-        .map_err(|e| ServeError::io(format!("résolution {addr}"), e))?;
+        .map_err(|e| ServeError::io(format!("resolving {addr}"), e))?;
     let mut wanted = wanted;
     if wanted.any(|candidate| candidate == local) {
         Ok(listener)
     } else {
         Err(ServeError::args(format!(
-            "socket héritée sur {local}, attendue sur {addr}"
+            "inherited socket on {local}, expected on {addr}"
         )))
     }
 }
 
-/// Sert en HTTP sur socket Unix avec permissions propriétaire.
+/// Serves HTTP on a Unix socket with owner-only permissions.
 #[cfg(unix)]
 pub(super) fn serve_unix(
     path: &Path,
@@ -131,10 +131,10 @@ pub(super) fn serve_unix(
             let listener = UnixListener::from(fd);
             let local = listener
                 .local_addr()
-                .map_err(|e| ServeError::io("adresse de la socket héritée", e))?;
+                .map_err(|e| ServeError::io("inherited socket address", e))?;
             if local.as_pathname() != Some(path) {
                 return Err(ServeError::args(format!(
-                    "socket héritée sur {local:?}, attendue sur {}",
+                    "inherited socket on {local:?}, expected on {}",
                     path.display()
                 )));
             }
@@ -163,7 +163,7 @@ pub(super) fn serve_unix(
         listener
             .set_nonblocking(true)
             .map_err(|e| ServeError::io("listener Unix non bloquant", e))?;
-        // NOTE: macOS transmet O_NONBLOCK du listener à la socket acceptée.
+        // NOTE: macOS passes O_NONBLOCK from the listener to the accepted socket.
         let incoming = super::relay::incoming(fd, || {
             let (stream, _) = listener.accept()?;
             stream.set_nonblocking(false).map(|()| stream)
@@ -180,7 +180,7 @@ pub(super) fn serve_unix(
     _read_timeout: Duration,
 ) -> ServeResult<()> {
     Err(ServeError::args(
-        "transport socket Unix indisponible; utilisez --port et --api-key pour TCP",
+        "Unix socket transport unavailable; use --port and --api-key for TCP",
     ))
 }
 
@@ -212,7 +212,7 @@ fn prepare_socket_path(path: &Path) -> ServeResult<()> {
         Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)
             .map_err(|e| ServeError::io(format!("remove stale socket {}", path.display()), e)),
         Ok(_) => Err(ServeError::args(format!(
-            "{} existe déjà et n'est pas une socket",
+            "{} already exists and is not a socket",
             path.display()
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -223,7 +223,7 @@ fn prepare_socket_path(path: &Path) -> ServeResult<()> {
     }
 }
 
-/// Lit avec `read` ; une requête illisible reçoit sa réponse d'erreur ici.
+/// Reads with `read`; an unreadable request gets its error reply here.
 pub(super) fn read_or_reject<S: Read + Write, T>(
     stream: &mut S,
     read: impl FnOnce(&mut S) -> ServeResult<T>,
@@ -237,8 +237,8 @@ fn is_anthropic_route(path: &str) -> bool {
     matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
 }
 
-/// Erreur au format de la route : Anthropic pour `/v1/messages`, comme les
-/// autres erreurs de cette route.
+/// Error in the format of the route: Anthropic for `/v1/messages`, like the
+/// other errors of this route.
 pub(super) fn send_route_error<S: Write>(
     stream: &mut S,
     request: &HttpRequest,
@@ -252,16 +252,16 @@ pub(super) fn send_route_error<S: Write>(
     }
 }
 
-/// Tente d'envoyer une réponse d'erreur avant de propager l'échec.
+/// Tries to send an error reply before propagating the failure.
 pub(super) fn reply_on_error<S: Write>(stream: &mut S, result: ServeResult<()>) -> ServeResult<()> {
     result.inspect_err(|error| {
         let _ = send_failure(stream, error, false);
     })
 }
 
-/// Routes indépendantes de `ServeState`, servies par le thread de connexion
-/// même pendant une génération : santé, bearer et liste des modèles. `None`
-/// laisse la requête au thread moteur.
+/// Routes independent of `ServeState`, served by the connection thread
+/// even during a generation: health, bearer and the model list. `None`
+/// leaves the request to the engine thread.
 pub(super) fn route_front<S: Write>(
     stream: &mut S,
     front: &Front,
@@ -277,10 +277,10 @@ pub(super) fn route_front<S: Write>(
                 return Some(send_anthropic_error(
                     stream,
                     401,
-                    "authentification bearer requise",
+                    "bearer authentication required",
                 ));
             }
-            return Some(send_error(stream, 401, "authentification bearer requise"));
+            return Some(send_error(stream, 401, "bearer authentication required"));
         }
     }
     #[cfg(feature = "webtransport")]
@@ -292,7 +292,7 @@ pub(super) fn route_front<S: Write>(
                 &info,
                 vec![("Cache-Control", "no-store".into())],
             ),
-            None => send_error(stream, 503, "listener WebTransport non activé"),
+            None => send_error(stream, 503, "WebTransport listener not enabled"),
         })());
     }
     if let Some(result) = super::responses::route_stored(
@@ -326,10 +326,10 @@ pub(super) fn route_front<S: Write>(
     None
 }
 
-/// Décode le suffixe après routage : `%2F` et `%3F` appartiennent à l'alias,
-/// `+` reste littéral et `%25` ne déclenche jamais un second décodage.
+/// Decodes the suffix after routing: `%2F` and `%3F` belong to the alias,
+/// `+` stays literal and `%25` never triggers a second decoding.
 fn decode_model_id(encoded: &str) -> ServeResult<String> {
-    let invalid = || ServeError::Http("encodage URL du modèle invalide".to_string());
+    let invalid = || ServeError::Http("invalid URL encoding of the model".to_string());
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut bytes = encoded.bytes();
     while let Some(byte) = bytes.next() {
@@ -347,7 +347,7 @@ fn decode_model_id(encoded: &str) -> ServeResult<String> {
     String::from_utf8(decoded).map_err(|_| invalid())
 }
 
-/// Traite sur le thread moteur une requête déjà authentifiée par
+/// Handles on the engine thread a request already authenticated by
 /// [`route_front`].
 pub(super) fn handle_job<S: Write>(
     stream: &mut S,
@@ -428,39 +428,39 @@ fn route_engine<S: Write>(
         Route::Decide | Route::SystemOne => send_error(
             stream,
             501,
-            "modalité décision absente : recompiler avec --features decision",
+            "decision modality missing: rebuild with --features decision",
         ),
         #[cfg(not(feature = "stt"))]
         Route::Transcriptions | Route::Translations | Route::TranscriptionStream => send_error(
             stream,
             501,
-            "modalité STT absente : recompiler avec --features stt",
+            "STT modality missing: rebuild with --features stt",
         ),
         #[cfg(not(feature = "diar"))]
         Route::Diarization => send_error(
             stream,
             501,
-            "modalité diarisation absente : recompiler avec --features diar",
+            "diarization modality missing: rebuild with --features diar",
         ),
         #[cfg(not(feature = "tts"))]
         Route::Speech => send_error(
             stream,
             501,
-            "modalité TTS absente : recompiler avec --features tts",
+            "TTS modality missing: rebuild with --features tts",
         ),
         #[cfg(not(feature = "denoise"))]
         Route::Enhance => send_error(
             stream,
             501,
-            "modalité débruitage absente : recompiler avec --features denoise",
+            "denoise modality missing: rebuild with --features denoise",
         ),
         #[cfg(not(feature = "embed"))]
         Route::Embeddings => send_error(
             stream,
             501,
-            "modalité embeddings absente : recompiler avec --features embed",
+            "embeddings modality missing: rebuild with --features embed",
         ),
-        _ => send_error(stream, 404, "endpoint inconnu"),
+        _ => send_error(stream, 404, "unknown endpoint"),
     }
 }
 
@@ -503,29 +503,29 @@ fn handle_chat<S: Write>(
     }
 }
 
-/// Requête chat admissible à un lot.
+/// Chat request eligible for a batch.
 pub(super) struct BatchChat {
     chat: ChatCompletionRequest,
     anthropic: bool,
 }
 
 impl BatchChat {
-    /// Modèle visé : un lot ne réunit que des requêtes du même modèle.
+    /// Target model: a batch gathers only requests for the same model.
     pub(super) fn model(&self) -> &str {
         &self.chat.model
     }
 }
 
-/// Analyse `request` pour un lot : chat OpenAI ou Messages Anthropic streamé,
-/// valide, greedy, sans sortie structurée. `None` laisse la requête au chemin
-/// solo, qui rapporte ses erreurs avant tout chargement. `mtp_model` dit si un
-/// modèle est chargé avec son decode MTP actif.
+/// Analyzes `request` for a batch: streamed OpenAI chat or Anthropic Messages,
+/// valid, greedy, without structured output. `None` leaves the request to the
+/// solo path, which reports its errors before any loading. `mtp_model` says whether a
+/// model is loaded with its MTP decode active.
 ///
-/// NOTE: une requête avec session garde le solo et son cache de préfixe par
-/// blocs ; dans un lot, elle perdrait le TTFT de son tour suivant. Sauf quand
-/// le solo la servirait en MTP (modèle MTP et `mtp::routes_request`, `stop`
-/// compris) : ce chemin ignore déjà la session (cf. `complete_streaming`), le
-/// lot ne perd rien ; ses stops texte arrêtent le flux (`drive_batch`).
+/// NOTE: a request with a session keeps the solo path and its block prefix cache;
+/// in a batch, it would lose the TTFT of its next turn. Except when
+/// the solo path would serve it with MTP (MTP model and `mtp::routes_request`, `stop`
+/// included): that path already ignores the session (see `complete_streaming`), so the
+/// batch loses nothing; its text stops end the stream (`drive_batch`).
 pub(super) fn batch_chat(
     request: &HttpRequest,
     max_tokens_cap: usize,
@@ -545,20 +545,20 @@ pub(super) fn batch_chat(
         }
         _ => return None,
     };
-    // `batchable` garantit greedy et texte libre ; le solo prend alors le MTP
-    // si le modèle l'a et que ses options l'admettent.
+    // `batchable` guarantees greedy and free text; the solo path then takes MTP
+    // if the model has it and its options allow it.
     let session_ignored = || {
         mtp_model(&chat.model)
-            // Lot greedy seulement (`batchable`) : la règle d'échantillonnage est sans objet.
+            // Greedy batch only (`batchable`): the sampling rule is irrelevant.
             && super::mtp::routes_request(&chat, ResponseFormatMode::Text, false)
     };
     (stream && chat.batchable(max_tokens_cap) && (session_key.is_none() || session_ignored()))
         .then_some(BatchChat { chat, anthropic })
 }
 
-/// Sert ensemble des requêtes acceptées par [`batch_chat`] pour un même
-/// modèle : chaque client reçoit le même flux SSE que sur le chemin solo, ou
-/// son erreur au format de sa route.
+/// Serves together requests accepted by [`batch_chat`] for the same
+/// model: each client receives the same SSE stream as on the solo path, or
+/// its error in the format of its route.
 pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S, &HttpRequest)]) {
     let cap = state.max_tokens_cap();
     let mut batched = Vec::with_capacity(jobs.len());
@@ -612,8 +612,8 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
             let _ = send_failure(*stream, &error, is_anthropic_route(request.route()));
         }
     }
-    // NOTE: l'analyse est déterministe, ce cas ne survient pas ; le solo
-    // reste la réponse sûre s'il survenait.
+    // NOTE: the analysis is deterministic, so this case does not occur; the solo
+    // path stays the safe answer if it did.
     for index in solo {
         let (stream, request) = &mut jobs[index];
         if let Err(error) = handle_job(*stream, state, request) {
@@ -622,7 +622,7 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
     }
 }
 
-/// `stop` devient `tool_calls` quand le tour a appelé des outils (SGLang).
+/// `stop` becomes `tool_calls` when the turn called tools (SGLang).
 fn flint_finish_reason(finish_reason: &'static str, has_tool_calls: bool) -> &'static str {
     if has_tool_calls && finish_reason == "stop" {
         "tool_calls"
@@ -670,20 +670,20 @@ fn send_sse_streaming<S: Write>(
     sink.finish(result)
 }
 
-/// Réponse SSE OpenAI `chat.completion.chunk` d'un client.
+/// OpenAI SSE response `chat.completion.chunk` of one client.
 struct OpenAiSse<'a, S> {
     stream: &'a mut S,
     flint: Option<ToolOutputParser>,
     started: bool,
     model: String,
-    /// `stream_options.include_usage` : chunk d'usage avant `[DONE]`.
+    /// `stream_options.include_usage`: usage chunk before `[DONE]`.
     include_usage: bool,
-    /// Identifiant commun à tous les chunks du flux.
+    /// Identifier shared by all chunks of the stream.
     id: String,
-    /// Timestamp capturé une seule fois à l’ouverture du flux.
+    /// Timestamp captured once when the stream opens.
     created: u64,
-    /// Logprobs des tokens dont le texte n'est pas encore parti : portés
-    /// par le prochain chunk de contenu, le reste avant le chunk final.
+    /// Logprobs of tokens whose text has not gone out yet: carried
+    /// by the next content chunk, the rest before the final chunk.
     logprobs: Vec<LogprobEntry>,
 }
 
@@ -814,7 +814,7 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
         }
         self.stream
             .write_all(&sse_done())
-            .map_err(|e| ServeError::io("écriture SSE [DONE]", e))?;
+            .map_err(|e| ServeError::io("writing SSE [DONE]", e))?;
         self.flush()
     }
 }
@@ -822,7 +822,7 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
 fn write_sse_event<S: Write, T: Serialize>(stream: &mut S, value: &T) -> ServeResult<()> {
     stream
         .write_all(&sse_event(value)?)
-        .map_err(|e| ServeError::io("écriture SSE", e))
+        .map_err(|e| ServeError::io("writing SSE", e))
 }
 
 pub(super) fn send_json<S: Write, T: Serialize>(
@@ -842,13 +842,13 @@ pub(super) fn send_json<S: Write, T: Serialize>(
     )?;
     stream
         .write_all(&body)
-        .map_err(|e| ServeError::io("écriture réponse JSON", e))?;
+        .map_err(|e| ServeError::io("writing JSON response", e))?;
     stream
         .flush()
-        .map_err(|e| ServeError::io("flush réponse JSON", e))
+        .map_err(|e| ServeError::io("flushing JSON response", e))
 }
 
-/// Conserve les détails typés que les clients utilisent pour traiter l'erreur.
+/// Keeps the typed details that clients use to handle the error.
 fn send_failure<S: Write>(stream: &mut S, error: &ServeError, anthropic: bool) -> ServeResult<()> {
     let status = error_status(error);
     let anthropic = anthropic || matches!(error, ServeError::BodyTooLarge { anthropic: true });
@@ -912,7 +912,7 @@ pub(super) fn write_headers<S: Write>(
     head.push_str("\r\n");
     stream
         .write_all(head.as_bytes())
-        .map_err(|e| ServeError::io("écriture headers HTTP", e))
+        .map_err(|e| ServeError::io("writing HTTP headers", e))
 }
 
 fn sanitize_header_value(value: &str) -> String {
@@ -948,8 +948,8 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 pub(in crate::serve) fn is_authorized(request: &HttpRequest, expected: &str) -> bool {
-    // Un navigateur ne peut pas poser `Authorization` sur un WebSocket : la clé
-    // passe en sous-protocole (`openai-insecure-api-key.` : client OpenAI).
+    // A browser cannot set `Authorization` on a WebSocket: the key
+    // goes through a subprotocol (`openai-insecure-api-key.`: OpenAI client).
     #[cfg(feature = "ws")]
     if request.method == "GET"
         && matches!(request.route(), "/v1/audio/enhance/ws" | "/v1/realtime")
@@ -988,8 +988,8 @@ pub(in crate::serve) fn is_authorized(request: &HttpRequest, expected: &str) -> 
     constant_time_eq(token.as_bytes(), expected.as_bytes())
 }
 
-/// Jeton d'un en-tête `Authorization: Bearer <jeton>` ; schéma insensible à la
-/// casse (RFC 7235 §2.1).
+/// Token of an `Authorization: Bearer <token>` header; scheme is case-
+/// insensitive (RFC 7235 section 2.1).
 pub(in crate::serve) fn bearer_token(header: &str) -> Option<&str> {
     let (scheme, token) = header.split_once(' ')?;
     scheme.eq_ignore_ascii_case("Bearer").then_some(token)
@@ -1015,8 +1015,8 @@ pub(super) struct HttpRequest {
     pub(super) body: Vec<u8>,
 }
 
-/// Route POST servie par le moteur, résolue une fois à la lecture des
-/// headers ; voie ([`Route::lane`]) et classe de priorité en découlent.
+/// POST route served by the engine, resolved once when reading the
+/// headers; lane ([`Route::lane`]) and priority class follow from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Chat,
@@ -1033,7 +1033,7 @@ pub(super) enum Route {
     Embeddings,
     Decide,
     SystemOne,
-    /// Autre méthode ou chemin : routes du front, upgrades ou 404.
+    /// Other method or path: front routes, upgrades or 404.
     Other,
 }
 
@@ -1061,7 +1061,7 @@ impl Route {
         }
     }
 
-    /// Route GPU dont le corps nomme le modèle (chat, décision).
+    /// GPU route whose body names the model (chat, decision).
     pub(super) fn names_model(self) -> bool {
         matches!(
             self,
@@ -1074,7 +1074,7 @@ impl Route {
         )
     }
 
-    /// Route audio (STT, diarisation, TTS, débruitage).
+    /// Audio route (STT, diarization, TTS, denoising).
     pub(super) fn is_audio(self) -> bool {
         matches!(
             self,
@@ -1101,7 +1101,7 @@ impl HttpRequest {
         self.endpoint == Route::Enhance
     }
 
-    /// Route moteur résolue à la lecture.
+    /// Engine route resolved when reading.
     pub(super) fn endpoint(&self) -> Route {
         self.endpoint
     }
@@ -1110,7 +1110,7 @@ impl HttpRequest {
         std::mem::take(&mut self.body)
     }
 
-    /// Chemin sans query string.
+    /// Path without the query string.
     pub(super) fn route(&self) -> &str {
         self.path.split('?').next().unwrap_or(self.path.as_str())
     }
@@ -1124,7 +1124,7 @@ impl HttpRequest {
     }
 }
 
-/// Lit headers puis corps d'un trait (chemin des tests sans threads).
+/// Reads headers then body from a trait object (path of the tests without threads).
 #[cfg(test)]
 pub(super) fn read_request<S: Read>(
     stream: &mut S,
@@ -1137,9 +1137,9 @@ pub(super) fn read_request<S: Read>(
     Ok(Some(request))
 }
 
-/// Lit les headers seuls : le corps reste sur la socket pour qu'un client non
-/// authentifié ne fasse jamais allouer ses 16 Mio. Le corps de la requête
-/// rendue ne contient que les octets déjà reçus ; la longueur annoncée suit.
+/// Reads the headers only: the body stays on the socket so that an
+/// unauthenticated client never makes the server allocate its 16 MiB. The body of the
+/// returned request holds only the bytes already received; the announced length follows.
 pub(super) fn read_head<S: Read>(
     stream: &mut S,
     deadline: Instant,
@@ -1151,31 +1151,31 @@ pub(super) fn read_head<S: Read>(
             break index;
         }
         if buffer.len() > MAX_HEADER_BYTES {
-            return Err(ServeError::Http("headers trop grands".to_string()));
+            return Err(ServeError::Http("headers too large".to_string()));
         }
-        // NOTE: le timeout socket ne borne que CHAQUE read ; sans deadline
-        // absolue, un client au goutte-à-goutte épingle le serveur mono-thread.
+        // NOTE: the socket timeout bounds only EACH read; without an absolute
+        // deadline, a drip-feeding client pins the single-threaded server.
         if Instant::now() >= deadline {
             return Err(ServeError::Http(
-                "délai de lecture de la requête dépassé".to_string(),
+                "request read timeout exceeded".to_string(),
             ));
         }
         let read = stream
             .read(&mut chunk)
-            .map_err(|e| ServeError::io("lecture requête HTTP", e))?;
+            .map_err(|e| ServeError::io("reading HTTP request", e))?;
         if read == 0 {
             if buffer.is_empty() {
                 return Ok(None);
             }
             return Err(ServeError::Http(
-                "connexion coupée avant la fin des headers".to_string(),
+                "connection closed before the end of the headers".to_string(),
             ));
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
     let header_bytes = &buffer[..header_end];
     let header_text = str::from_utf8(header_bytes)
-        .map_err(|e| ServeError::Http(format!("headers non UTF-8: {e}")))?;
+        .map_err(|e| ServeError::Http(format!("headers not UTF-8: {e}")))?;
     let (method, path, headers) = parse_headers(header_text)?;
     let endpoint = Route::resolve(&method, &path);
     let enhance = endpoint == Route::Enhance;
@@ -1203,7 +1203,7 @@ pub(super) fn read_head<S: Read>(
     )))
 }
 
-/// Complète le corps annoncé par `Content-Length` (déjà borné par
+/// Completes the body announced by `Content-Length` (already bounded by
 /// [`read_head`]).
 pub(super) fn read_body<S: Read>(
     stream: &mut S,
@@ -1216,14 +1216,14 @@ pub(super) fn read_body<S: Read>(
     while body.len() < content_length {
         if Instant::now() >= deadline {
             return Err(ServeError::Http(
-                "délai de lecture de la requête dépassé".to_string(),
+                "request read timeout exceeded".to_string(),
             ));
         }
         let read = stream
             .read(&mut chunk)
             .map_err(|e| ServeError::io("lecture body HTTP", e))?;
         if read == 0 {
-            return Err(ServeError::Http("body HTTP tronqué".to_string()));
+            return Err(ServeError::Http("truncated HTTP body".to_string()));
         }
         body.extend_from_slice(&chunk[..read]);
     }
@@ -1235,25 +1235,23 @@ fn parse_headers(header_text: &str) -> ServeResult<ParsedHeaders> {
     let mut lines = header_text.split("\r\n");
     let request_line = lines
         .next()
-        .ok_or_else(|| ServeError::Http("ligne de requête absente".to_string()))?;
+        .ok_or_else(|| ServeError::Http("request line missing".to_string()))?;
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| ServeError::Http("méthode absente".to_string()))?
+        .ok_or_else(|| ServeError::Http("method missing".to_string()))?
         .to_string();
     let path = parts
         .next()
-        .ok_or_else(|| ServeError::Http("chemin absent".to_string()))?
+        .ok_or_else(|| ServeError::Http("path missing".to_string()))?
         .to_string();
     let version = parts
         .next()
-        .ok_or_else(|| ServeError::Http("version HTTP absente".to_string()))?;
+        .ok_or_else(|| ServeError::Http("HTTP version missing".to_string()))?;
     if !version.starts_with("HTTP/")
         || (path.split('?').next() == Some("/v1/audio/enhance/ws") && version != "HTTP/1.1")
     {
-        return Err(ServeError::Http(format!(
-            "version HTTP invalide: {version}"
-        )));
+        return Err(ServeError::Http(format!("invalid HTTP version: {version}")));
     }
     let mut headers = Vec::new();
     for line in lines {
@@ -1261,7 +1259,7 @@ fn parse_headers(header_text: &str) -> ServeResult<ParsedHeaders> {
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(ServeError::Http(format!("header invalide: {line}")));
+            return Err(ServeError::Http(format!("invalid header: {line}")));
         };
         headers.push((
             name.trim().to_ascii_lowercase(),
@@ -1271,7 +1269,7 @@ fn parse_headers(header_text: &str) -> ServeResult<ParsedHeaders> {
     Ok((method, path, headers))
 }
 
-/// Le chunked n'est ouvert que pour enhance, sans ambiguïté avec Content-Length.
+/// Chunked is only allowed for enhance, with no ambiguity with Content-Length.
 fn enhance_chunked(headers: &[(String, String)]) -> ServeResult<bool> {
     let encodings: Vec<_> = headers
         .iter()
@@ -1285,29 +1283,29 @@ fn enhance_chunked(headers: &[(String, String)]) -> ServeResult<bool> {
         || headers.iter().any(|(name, _)| name == "content-length")
     {
         return Err(ServeError::Http(
-            "cadrage enhance ambigu ou Transfer-Encoding non supporté".into(),
+            "ambiguous enhance framing or unsupported Transfer-Encoding".into(),
         ));
     }
     Ok(true)
 }
 
-/// Seul `Content-Length` cadre un corps. `Transfer-Encoding` est refusé :
-/// seul, il n'est pas lu (501) ; avec `Content-Length`, ou un `Content-Length`
-/// répété ou non numérique, le cadrage est ambigu (400) — c'est la porte du
-/// request smuggling derrière un proxy.
+/// Only `Content-Length` frames a body. `Transfer-Encoding` is refused:
+/// alone, it is not read (501); with `Content-Length`, or a repeated or
+/// non-numeric `Content-Length`, the framing is ambiguous (400); this is the door to
+/// request smuggling behind a proxy.
 fn content_length(headers: &[(String, String)]) -> ServeResult<usize> {
     let mut lengths = headers
         .iter()
         .filter(|(name, _)| name == "content-length")
         .map(|(_, value)| value);
     let length = lengths.next();
-    let ambiguous = |why: &str| ServeError::Http(format!("cadrage HTTP ambigu: {why}"));
+    let ambiguous = |why: &str| ServeError::Http(format!("ambiguous HTTP framing: {why}"));
     if lengths.next().is_some() {
-        return Err(ambiguous("Content-Length répété"));
+        return Err(ambiguous("repeated Content-Length"));
     }
     if headers.iter().any(|(name, _)| name == "transfer-encoding") {
         return Err(match length {
-            Some(_) => ambiguous("Transfer-Encoding et Content-Length"),
+            Some(_) => ambiguous("Transfer-Encoding and Content-Length"),
             None => ServeError::NotImplemented(
                 "Transfer-Encoding (chunked) non pris en charge: envoyer Content-Length"
                     .to_string(),
@@ -1359,7 +1357,7 @@ mod tests {
         assert!(error.to_string().contains("mémoire insuffisante"));
     }
 
-    /// Chemin complet d'une connexion sans threads : front puis moteur.
+    /// Full path of a connection without threads: front then engine.
     fn handle_connection<S: Read + Write>(
         stream: &mut S,
         state: &mut ServeState,
@@ -1440,7 +1438,7 @@ mod tests {
                 std::time::Instant::now() + std::time::Duration::from_secs(5),
             )
             .expect("invariant: lecture")
-            .expect("invariant: requête");
+            .expect("invariant: request");
             let mut wire = Vec::new();
             let _ = handle_job(&mut wire, &mut state, &request);
             let wire = String::from_utf8(wire).expect("invariant: UTF-8");
@@ -1461,13 +1459,13 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .expect("invariant: lecture")
-        .expect("invariant: requête");
+        .expect("invariant: request");
         assert!(is_authorized(&request, "secret"));
         let front = Front::new(Some("other".into()), vec![]);
         let mut wire = Vec::new();
         route_front(&mut wire, &front, &request)
             .expect("invariant: refus")
-            .expect("invariant: écriture");
+            .expect("invariant: write");
         assert!(String::from_utf8(wire)
             .expect("invariant: UTF-8")
             .contains(r#""type":"authentication_error""#));
@@ -1502,13 +1500,13 @@ mod tests {
         ] {
             let raw = format!("GET /v1/models/{suffix} HTTP/1.1\r\n\r\n");
             let request = read_request(&mut Cursor::new(raw), far_deadline())
-                .expect("invariant: requête lisible")
-                .expect("invariant: requête présente");
+                .expect("invariant: request readable")
+                .expect("invariant: request present");
             let mut reply = Vec::new();
             route_front(&mut reply, &front, &request)
-                .expect("invariant: route modèle traitée")
-                .expect("invariant: réponse écrite");
-            let reply = String::from_utf8(reply).expect("invariant: réponse UTF-8");
+                .expect("invariant: model route handled")
+                .expect("invariant: reply written");
+            let reply = String::from_utf8(reply).expect("invariant: UTF-8 reply");
             assert!(
                 reply.starts_with(&format!("HTTP/1.1 {status} ")),
                 "{suffix}: {reply}"
@@ -1524,8 +1522,8 @@ mod tests {
         }
     }
 
-    /// Client au goutte-à-goutte : un octet utile toutes les 5 ms, jamais de
-    /// fin de headers.
+    /// Drip-feeding client: one useful byte every 5 ms, never an
+    /// end of headers.
     struct SlowLorisStream;
 
     impl Read for SlowLorisStream {
@@ -1544,9 +1542,9 @@ mod tests {
         let mut stream = SlowLorisStream;
 
         let error = read_request(&mut stream, Instant::now() + Duration::from_millis(20))
-            .expect_err("invariant: client au goutte-à-goutte coupé à la deadline");
+            .expect_err("invariant: drip-feeding client cut at the deadline");
 
-        assert!(error.to_string().contains("délai"));
+        assert!(error.to_string().contains("timeout"));
     }
 
     #[test]
@@ -1559,10 +1557,10 @@ mod tests {
             let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "model": "unused", "messages": [{"role": "user", "content": content}]
             }))
-            .expect("invariant: requête synthétique valide");
-            let error = chat.validate(512).expect_err("média non pris en charge");
+            .expect("invariant: valid synthetic request");
+            let error = chat.validate(512).expect_err("media not supported");
             let mut response = Vec::new();
-            send_failure(&mut response, &error, false).expect("invariant: écriture dans un Vec");
+            send_failure(&mut response, &error, false).expect("invariant: write into a Vec");
             let response = String::from_utf8_lossy(&response);
             let status = if cfg!(feature = "vision") { 400 } else { 501 };
             assert!(
@@ -1595,7 +1593,7 @@ mod tests {
                 "POST /v1/audio/transcriptions/stream HTTP/1.1\r\n{headers}\r\n2\r\n{{}}\r\n0\r\n\r\n"
             );
             let error = read_request(&mut Cursor::new(raw.into_bytes()), far_deadline())
-                .expect_err("invariant: cadrage refusé");
+                .expect_err("invariant: framing rejected");
             let mut response = Vec::new();
             let _ = send_failure(&mut response, &error, false);
             let response = String::from_utf8_lossy(&response);
@@ -1612,8 +1610,8 @@ mod tests {
         let mut cursor = Cursor::new(raw.to_vec());
 
         let request = read_request(&mut cursor, far_deadline())
-            .expect("invariant: requête lisible")
-            .expect("invariant: requête présente");
+            .expect("invariant: request readable")
+            .expect("invariant: request present");
 
         assert_eq!(request.method, "POST");
         assert_eq!(request.path, "/v1/chat/completions");
@@ -1631,10 +1629,10 @@ mod tests {
         let mut cursor = Cursor::new(raw.into_bytes());
 
         let request = read_request(&mut cursor, far_deadline())
-            .expect("invariant: requête lisible")
-            .expect("invariant: requête présente");
+            .expect("invariant: request readable")
+            .expect("invariant: request present");
         let chat: ChatCompletionRequest =
-            serde_json::from_slice(&request.body).expect("invariant: JSON chat valide");
+            serde_json::from_slice(&request.body).expect("invariant: valid chat JSON");
 
         assert_eq!(
             chat.session_key(request.header(SESSION_HEADER)).as_deref(),
@@ -1648,16 +1646,16 @@ mod tests {
             body.len()
         );
         read_request(&mut Cursor::new(raw.into_bytes()), far_deadline())
-            .expect("invariant: requête lisible")
-            .expect("invariant: requête présente")
+            .expect("invariant: request readable")
+            .expect("invariant: request present")
     }
 
     fn admit(request: &HttpRequest) -> Option<BatchChat> {
         batch_chat(request, 1024, |_| false)
     }
 
-    /// Seules les requêtes chat streamées greedy en texte libre entrent dans
-    /// un lot ; le reste garde le chemin solo, qui rapporte ses erreurs.
+    /// Only streamed greedy chat requests with free text enter
+    /// a batch; the rest keeps the solo path, which reports its errors.
     #[test]
     fn batch_chat_admits_only_streamed_greedy_text() {
         let chat = |extra: &str| {
@@ -1667,7 +1665,7 @@ mod tests {
             )
         };
 
-        let admitted = admit(&chat("")).expect("invariant: chat streamé greedy admis");
+        let admitted = admit(&chat("")).expect("invariant: streamed greedy chat admitted");
         assert_eq!(admitted.model(), "m");
         assert!(!admitted.anthropic);
         assert!(admit(&chat(r#","temperature":0"#)).is_some());
@@ -1675,10 +1673,10 @@ mod tests {
         assert!(admit(&chat(r#","response_format":{"type":"json_object"}"#)).is_none());
         assert!(admit(&chat(r#","max_tokens":0"#)).is_none());
         assert!(admit(&chat(r#","tool_choice":"required""#)).is_none());
-        // Invalide : le solo répond 400 sans charger le modèle.
+        // Invalid: the solo path answers 400 without loading the model.
         assert!(admit(&chat(r#","max_tokens":1025"#)).is_none());
         assert!(admit(&chat(&format!(r#","stop":{:?}"#, vec![""; 17]))).is_none());
-        // Avec session : solo, pour garder le cache de préfixe par blocs.
+        // With a session: solo, to keep the block prefix cache.
         assert!(admit(&chat(r#","user":"alice""#)).is_none());
         assert!(admit(&post(
             "/v1/chat/completions",
@@ -1689,8 +1687,8 @@ mod tests {
         assert!(admit(&post("/v1/embeddings", r#"{"model":"m","input":"x"}"#)).is_none());
     }
 
-    /// Avec session, le lot n'admet que ce que le solo servirait en MTP, qui
-    /// ignore déjà la session : modèle MTP chargé, `stop` compris.
+    /// With a session, the batch admits only what the solo path would serve with MTP, which
+    /// already ignores the session: MTP model loaded, `stop` included.
     #[test]
     fn batch_chat_admits_session_only_when_solo_would_route_mtp() {
         let chat = |extra: &str| {
@@ -1711,8 +1709,8 @@ mod tests {
             body.len()
         );
         let anthropic = read_request(&mut Cursor::new(raw.into_bytes()), far_deadline())
-            .expect("invariant: requête lisible")
-            .expect("invariant: requête présente");
+            .expect("invariant: request readable")
+            .expect("invariant: request present");
         assert!(batch_chat(&anthropic, 1024, |_| false).is_none());
         assert!(batch_chat(&anthropic, 1024, mtp).is_some());
     }
@@ -1722,7 +1720,7 @@ mod tests {
         let body = r#"{"model":"m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"x"}]}"#;
 
         let admitted =
-            admit(&post("/v1/messages", body)).expect("invariant: Messages streamé admis");
+            admit(&post("/v1/messages", body)).expect("invariant: streamed Messages admitted");
 
         assert_eq!(admitted.model(), "m");
         assert!(admitted.anthropic);
@@ -1762,8 +1760,8 @@ mod tests {
         let response = String::from_utf8(stream.into_inner()).expect("invariant: reponse UTF-8");
         assert!(response.contains("HTTP/1.1 200 OK"));
         assert!(response.contains(r#""status":"ok""#));
-        // La liste des modèles vit derrière le bearer (/v1/models) : l'endpoint
-        // exempté d'auth ne doit pas la répéter.
+        // The model list lives behind the bearer (/v1/models): the endpoint
+        // exempt from auth must not repeat it.
         assert!(!response.contains("alpha"));
         assert!(!response.contains("models"));
     }
@@ -1780,7 +1778,7 @@ mod tests {
 
         let response = String::from_utf8(stream.into_inner()).expect("invariant: reponse UTF-8");
         assert!(response.contains("HTTP/1.1 401 Unauthorized"));
-        assert!(response.contains("authentification bearer requise"));
+        assert!(response.contains("bearer authentication required"));
     }
 
     #[test]
@@ -1808,7 +1806,7 @@ mod tests {
         assert_eq!(
             stream
                 .write_timeout()
-                .expect("invariant: timeout écriture TCP lisible"),
+                .expect("invariant: TCP write timeout readable"),
             Some(timeout)
         );
         drop(client);
@@ -1831,7 +1829,7 @@ mod tests {
         assert_eq!(
             stream
                 .write_timeout()
-                .expect("invariant: timeout écriture Unix lisible"),
+                .expect("invariant: Unix write timeout readable"),
             Some(timeout)
         );
         drop(peer);
@@ -1849,11 +1847,9 @@ mod tests {
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
-        let mut writer = hound::WavWriter::new(&mut wav, spec).expect("invariant: WAV mémoire");
-        writer
-            .write_sample(0_i16)
-            .expect("invariant: échantillon valide");
-        writer.finalize().expect("invariant: WAV terminé");
+        let mut writer = hound::WavWriter::new(&mut wav, spec).expect("invariant: in-memory WAV");
+        writer.write_sample(0_i16).expect("invariant: valid sample");
+        writer.finalize().expect("invariant: WAV finished");
         let mut body =
             b"--BND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
                 .to_vec();
@@ -1863,8 +1859,8 @@ mod tests {
         raw.extend_from_slice(&body);
         let mut stream = Cursor::new(raw);
         let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-            .expect_err("invariant: modèle non configuré");
-        assert!(error.to_string().contains("diarisation non configuré"));
+            .expect_err("invariant: unconfigured model");
+        assert!(error.to_string().contains("diarization not configured"));
         let response = String::from_utf8_lossy(&stream.into_inner()).into_owned();
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
         assert!(response.contains("--diar-model"));
@@ -1891,7 +1887,7 @@ mod tests {
             }
             let mut wire = Vec::new();
             handle_job(&mut wire, &mut state, &post(route, "invalid body"))
-                .expect("invariant: réponse 501 écrite");
+                .expect("invariant: 501 reply written");
             let response = response_json(wire, 501);
             let message = response["error"]["message"]
                 .as_str()
@@ -1904,7 +1900,7 @@ mod tests {
     }
 
     fn response_json(bytes: Vec<u8>, status: u16) -> serde_json::Value {
-        let response = String::from_utf8(bytes).expect("invariant: réponse UTF-8");
+        let response = String::from_utf8(bytes).expect("invariant: UTF-8 reply");
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status} ")),
             "{response}"
@@ -1915,7 +1911,7 @@ mod tests {
                 .expect("invariant: corps HTTP")
                 .1,
         )
-        .expect("invariant: JSON réponse")
+        .expect("invariant: JSON reply")
     }
 
     #[test]
@@ -1932,7 +1928,7 @@ mod tests {
                 let request = post("/v1/chat/completions", &body.to_string());
                 let mut response = Vec::new();
                 handle_job(&mut response, &mut state, &request)
-                    .expect_err("invariant: pas de modèle chargé");
+                    .expect_err("invariant: no model loaded");
                 let rejected = n.is_some_and(|n| n != 1);
                 let value = response_json(response, if rejected { 400 } else { 404 });
                 if rejected {
@@ -1968,11 +1964,11 @@ mod tests {
             )
             .expect("invariant: options auxiliaires valides");
             super::super::model_selection::select_if_missing(&mut args)
-                .expect("invariant: aucun sélecteur LLM pour les modèles auxiliaires");
+                .expect("invariant: no LLM selector for auxiliary models");
             super::super::model_selection::resolve_models(&mut args)
-                .expect("invariant: aucun modèle distant à résoudre");
+                .expect("invariant: no remote model to resolve");
             let mut state = ServeState::new(&args);
-            state.preload().expect("invariant: aucun LLM à précharger");
+            state.preload().expect("invariant: no LLM to preload");
             assert!(state.model_ids().is_empty());
             for route in ["/v1/chat/completions", "/v1/messages"] {
                 for streaming in [false, true] {
@@ -1987,7 +1983,7 @@ mod tests {
                     let value = response_json(response, 404);
                     assert!(value["error"]["message"]
                         .as_str()
-                        .is_some_and(|s| s.contains("modèle non chargé")));
+                        .is_some_and(|s| s.contains("model not loaded")));
                     assert_eq!(value["error"]["code"], "model_not_found");
                     assert_eq!(value.get("type").is_some(), route == "/v1/messages");
                 }
@@ -1998,7 +1994,7 @@ mod tests {
     #[test]
     fn unknown_model_has_code_in_both_envelopes_before_streaming() {
         let args = ServeArgs::parse(["--model".into(), "known=unused".into()])
-            .expect("invariant: modèle déclaré sans chargement");
+            .expect("invariant: model declared without loading");
         let mut state = ServeState::new(&args);
         for route in ["/v1/chat/completions", "/v1/messages"] {
             for streaming in [false, true] {
@@ -2038,12 +2034,12 @@ mod tests {
         let mut stream = Cursor::new(raw.into_bytes());
 
         let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-            .expect_err("invariant: max_tokens au-dessus du cap refusé");
+            .expect_err("invariant: max_tokens above the cap rejected");
 
-        assert!(error.to_string().contains("plafond serveur 4"));
-        let response = String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+        assert!(error.to_string().contains("server cap 4"));
+        let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8 reply");
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
-        assert!(response.contains("plafond serveur 4"));
+        assert!(response.contains("server cap 4"));
     }
 
     #[test]
@@ -2069,7 +2065,7 @@ mod tests {
                 .expect_err("schema refused");
             let response = String::from_utf8(stream.into_inner()).expect("UTF-8");
             assert!(response.contains("HTTP/1.1 400 Bad Request"), "{response}");
-            assert!(!response.contains("modèle inconnu"), "{response}");
+            assert!(!response.contains("unknown model"), "{response}");
         }
     }
 
@@ -2087,12 +2083,12 @@ mod tests {
         let mut stream = Cursor::new(raw.into_bytes());
 
         let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-            .expect_err("invariant: TTS non configuré refusé");
+            .expect_err("invariant: unconfigured TTS rejected");
 
-        assert!(error.to_string().contains("TTS non configuré"));
-        let response = String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+        assert!(error.to_string().contains("TTS not configured"));
+        let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8 reply");
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
-        assert!(response.contains("TTS non configuré"));
+        assert!(response.contains("TTS not configured"));
     }
 
     #[test]
@@ -2118,10 +2114,10 @@ mod tests {
         let mut stream = Cursor::new(raw);
 
         let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-            .expect_err("invariant: STT non configuré ou WAV refusé");
+            .expect_err("invariant: unconfigured STT or WAV rejected");
 
-        // Le WAV factice est rejeté avant le chargement modèle : dans les deux cas
-        // la route est bien câblée et renvoie une erreur 400.
+        // The dummy WAV is rejected before the model loads: in both cases
+        // the route is wired and returns a 400 error.
         let response = String::from_utf8_lossy(&stream.into_inner()).to_string();
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
         assert!(error.to_string().contains("WAV") || error.to_string().contains("STT"));
@@ -2141,12 +2137,12 @@ mod tests {
         let mut stream = Cursor::new(raw.into_bytes());
 
         let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-            .expect_err("invariant: embeddings non configuré refusé");
+            .expect_err("invariant: unconfigured embeddings rejected");
 
-        assert!(error.to_string().contains("embeddings non configuré"));
-        let response = String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+        assert!(error.to_string().contains("embeddings not configured"));
+        let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8 reply");
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
-        assert!(response.contains("embeddings non configuré"));
+        assert!(response.contains("embeddings not configured"));
     }
 
     #[test]
@@ -2165,10 +2161,9 @@ mod tests {
             );
             let mut stream = Cursor::new(raw.into_bytes());
             let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-                .expect_err("invariant: décision non configurée refusée");
+                .expect_err("invariant: unconfigured decision rejected");
             assert!(error.to_string().contains(flag), "{route}");
-            let response =
-                String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+            let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8 reply");
             assert!(response.contains("HTTP/1.1 400 Bad Request"), "{route}");
         }
     }
@@ -2186,17 +2181,17 @@ mod tests {
         let mut stream = Cursor::new(raw.into_bytes());
 
         handle_connection(&mut stream, &mut state, None, far_deadline())
-            .expect("invariant: erreur Anthropic sérialisée");
+            .expect("invariant: Anthropic error serialized");
 
-        let response = String::from_utf8(stream.into_inner()).expect("invariant: réponse UTF-8");
+        let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8 reply");
         assert!(response.contains("HTTP/1.1 400 Bad Request"));
         let response_start = response
             .rfind("HTTP/1.1 400 Bad Request")
-            .expect("invariant: réponse HTTP présente");
+            .expect("invariant: HTTP reply present");
         let body = response[response_start..]
             .split_once("\r\n\r\n")
             .map(|(_, body)| body)
-            .expect("invariant: body HTTP présent");
+            .expect("invariant: HTTP body present");
         let value: serde_json::Value = serde_json::from_str(body).expect("invariant: JSON erreur");
         assert_eq!(value["type"], "error");
         assert_eq!(value["error"]["type"], "invalid_request_error");
@@ -2282,7 +2277,7 @@ mod tests {
                         String::from_utf8(stream.into_inner()).expect("invariant: UTF-8");
                     let start = response
                         .rfind("HTTP/1.1 404 Not Found")
-                        .expect("invariant: recherche du modèle atteinte");
+                        .expect("invariant: model lookup reached");
                     let (_, body) = response[start..]
                         .split_once("\r\n\r\n")
                         .expect("invariant: corps HTTP");
@@ -2318,7 +2313,7 @@ mod tests {
             );
             let mut stream = Cursor::new(raw.into_bytes());
             let error = handle_connection(&mut stream, &mut state, None, far_deadline())
-                .expect_err("invariant: paramètre non implémenté");
+                .expect_err("invariant: unimplemented parameter");
             assert!(error.to_string().contains(field));
             let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8");
             let start = response
@@ -2346,8 +2341,8 @@ mod tests {
                 )
             });
             let mut sink = OpenAiSse::new(&mut bytes, parser, true);
-            // Une date indépendante de l'horloge révèle tout chunk qui
-            // recréerait ses métadonnées, sans attente dans le test.
+            // A date independent of the clock reveals any chunk that
+            // would recreate its metadata, without waiting in the test.
             sink.created = 42;
             let start = super::super::streaming::StreamingCompletionStart {
                 model: "m".into(),
@@ -2356,7 +2351,7 @@ mod tests {
                 prefill: Duration::ZERO,
             };
             sink.event(CompletionStreamEvent::Start(&start))
-                .expect("invariant: début SSE");
+                .expect("invariant: SSE start");
             let delta = if flint {
                 "<think>raison</think>texte<tool_call>heure</tool_call>"
             } else {
@@ -2432,8 +2427,8 @@ mod tests {
         }
     }
 
-    /// `stream_options.include_usage` : chunk d'usage entre le chunk de fin
-    /// et `[DONE]` ; sans l'option, le flux reste inchangé.
+    /// `stream_options.include_usage`: usage chunk between the final chunk
+    /// and `[DONE]`; without the option, the stream stays unchanged.
     #[test]
     fn openai_sse_attaches_logprobs_to_content_and_flushes_the_rest() {
         let entry = |token: &str| LogprobEntry {
@@ -2451,7 +2446,7 @@ mod tests {
             prefill: Duration::ZERO,
         };
         sink.event(CompletionStreamEvent::Start(&start))
-            .expect("invariant: début");
+            .expect("invariant: start");
         let (first, held) = (entry("ok"), entry("<stop>"));
         sink.event(CompletionStreamEvent::Logprob(&first))
             .expect("invariant: logprob");
@@ -2484,7 +2479,7 @@ mod tests {
             .map(|chunk| chunk["choices"][0].get("logprobs").cloned())
             .collect();
         assert_eq!(logprobs.len(), 4, "{body}");
-        assert_eq!(logprobs[0], None, "rôle");
+        assert_eq!(logprobs[0], None, "role");
         assert_eq!(
             logprobs[1],
             Some(serde_json::json!({"content":[{"token":"ok","logprob":-0.5,
@@ -2525,11 +2520,11 @@ mod tests {
                 prefill: Duration::ZERO,
             };
             sink.event(CompletionStreamEvent::Start(&start))
-                .expect("invariant: début HTTP en mémoire");
+                .expect("invariant: in-memory HTTP start");
             sink.event(CompletionStreamEvent::Delta("ok"))
-                .expect("invariant: delta en mémoire");
+                .expect("invariant: in-memory delta");
             sink.finish(Ok(completion()))
-                .expect("invariant: écriture en mémoire");
+                .expect("invariant: in-memory write");
             let response = String::from_utf8(bytes).expect("invariant: SSE UTF-8");
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(response.ends_with("data: [DONE]\n\n"));
@@ -2565,13 +2560,13 @@ mod tests {
             ChatCompletionChunk::reasoning("m", "r".into()),
         ] {
             let value = serde_json::to_value(chunk.with_usage_option(true))
-                .expect("invariant: chunk sérialisable");
+                .expect("invariant: serializable chunk");
             assert_eq!(value.get("usage"), Some(&serde_json::Value::Null));
         }
         let non_stream: ChatCompletionRequest = serde_json::from_str(
             r#"{"model":"m","messages":[],"stream_options":{"include_usage":"ignored"}}"#,
         )
-        .expect("invariant: options non streamées ignorées");
+        .expect("invariant: non-streamed options ignored");
         assert!(non_stream.validate(1024).is_ok());
         assert!(!non_stream.include_usage());
         for (options, expected) in [
@@ -2588,7 +2583,7 @@ mod tests {
                     &format!(r#"{{"model":"m","messages":[],"stream":{stream}{options}}}"#),
                 );
                 let request = ChatCompletionRequest::parse(&http.body)
-                    .expect("invariant: options tolérées sur HTTP");
+                    .expect("invariant: options tolerated over HTTP");
                 assert!(request.validate(1024).is_ok());
                 let chunks = frames(request.include_usage());
                 assert_eq!(chunks.len(), if stream && expected { 4 } else { 3 });

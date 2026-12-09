@@ -1,30 +1,30 @@
-//! Conversion des log-probabilités du décodeur au format OpenAI et score
-//! d'un texte (`/v1/completions` avec `echo`).
+//! Conversion of the decoder's log-probabilities to the OpenAI format and scoring
+//! of a text (`/v1/completions` with `echo`).
 
 use saragossa::TokenLogprob;
 
 use super::super::protocol::{LogprobEntry, TopLogprob};
 use super::{LoadedModel, ServeError, ServeResult, ServeState};
 
-/// Borne haute généreuse d'octets par token pour le refus avant tokenisation.
+/// Generous upper bound of bytes per token for the rejection before tokenization.
 const MAX_BYTES_PER_TOKEN: usize = 32;
 
-/// Texte noté par `/v1/completions` : tokens et leurs log-probabilités.
+/// Text scored by `/v1/completions`: tokens and their log-probabilities.
 pub(in crate::serve) struct ScoredPrompt {
-    /// Tokens du texte, BOS compris quand le tokenizer en ajoute un.
+    /// Tokens of the text, BOS included when the tokenizer adds one.
     pub(in crate::serve) tokens: Vec<TokenText>,
-    /// `log p(token_i | tokens_<i)` pour `i ≥ 1`, avec les alternatives.
+    /// `log p(token_i | tokens_<i)` for `i >= 1`, with the alternatives.
     pub(in crate::serve) logprobs: Vec<LogprobEntry>,
 }
 
-/// Token rendu en texte, et s'il est spécial (absent du texte d'origine).
+/// Token rendered as text, and whether it is special (absent from the original text).
 pub(in crate::serve) struct TokenText {
     pub(in crate::serve) text: String,
     pub(in crate::serve) special: bool,
 }
 
 impl ServeState {
-    /// Note `prompt` avec le modèle `model` sans rien générer.
+    /// Scores `prompt` with the model `model` without generating anything.
     pub(in crate::serve) fn score(
         &mut self,
         model: &str,
@@ -42,7 +42,7 @@ impl ServeState {
         let scored = self.models[index]
             .loaded
             .as_ref()
-            .ok_or_else(|| ServeError::args(format!("modèle {model} absent après chargement")))?
+            .ok_or_else(|| ServeError::args(format!("model {model} missing after loading")))?
             .score(prompt, top_n)?;
         self.enforce_memory_budget(0, Some(index))?;
         Ok(scored)
@@ -50,8 +50,8 @@ impl ServeState {
 }
 
 impl LoadedModel {
-    /// Tokenise comme `kl-eval` (tokens spéciaux du tokenizer compris) puis
-    /// note chaque token par teacher forcing.
+    /// Tokenizes like `kl-eval` (including the tokenizer's special tokens) then
+    /// scores each token by teacher forcing.
     pub(super) fn score(&self, prompt: &str, top_n: usize) -> ServeResult<ScoredPrompt> {
         let cap = self.llm.decoder.score_max_tokens();
         let too_long = |tokens: String| {
@@ -59,8 +59,8 @@ impl LoadedModel {
                 "prompt: {tokens} tokens, plafond du score {cap} tokens"
             ))
         };
-        // Refus avant tokenisation : aucun token ne dépasse en moyenne
-        // MAX_BYTES_PER_TOKEN octets, un corps de 16 Mio ne coûte rien.
+        // Rejection before tokenization: no token exceeds MAX_BYTES_PER_TOKEN bytes
+        // on average, so a 16 MiB body costs nothing.
         if prompt.len() > cap.saturating_mul(MAX_BYTES_PER_TOKEN) {
             return Err(too_long(format!("plus de {cap}")));
         }
@@ -77,7 +77,7 @@ impl LoadedModel {
         if ids.is_empty() {
             return Err(ServeError::InvalidParameter {
                 param: "prompt",
-                message: "texte vide après tokenisation",
+                message: "empty text after tokenization",
             });
         }
         let raw = self.llm.decoder.prompt_logprobs(&ids, top_n)?;
@@ -97,7 +97,7 @@ impl LoadedModel {
         })
     }
 
-    /// Entrée OpenAI d'un token : texte, octets bruts et alternatives.
+    /// OpenAI entry of a token: text, raw bytes and alternatives.
     pub(super) fn logprob_entry(&self, raw: &TokenLogprob) -> ServeResult<LogprobEntry> {
         let (token, bytes) = self.token_surface(raw.token)?;
         let top_logprobs = raw
@@ -134,8 +134,8 @@ fn token_u32(id: usize) -> ServeResult<u32> {
     u32::try_from(id).map_err(|_| ServeError::args(format!("token id hors u32: {id}")))
 }
 
-/// Texte d'un token ; un fragment UTF-8 incomplet s'écrit `\xNN` par octet,
-/// comme les tokens partiels d'OpenAI.
+/// Text of a token; an incomplete UTF-8 fragment is written `\xNN` per byte,
+/// like OpenAI's partial tokens.
 pub(in crate::serve) fn token_text(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_string(),
@@ -161,7 +161,7 @@ mod tests {
             "model":"tiny", "messages":[{"role":"user","content":"x"}],
             "logprobs":true, "top_logprobs":top, "stream":stream
         }))
-        .expect("invariant: requête test valide")
+        .expect("invariant: valid test request")
     }
 
     #[test]
@@ -169,8 +169,8 @@ mod tests {
         let mut loaded = super::super::json_tests::tiny_loaded_model();
         let plain = loaded
             .complete(request(false, 2), 4, None, &MemoryGuard::serve())
-            .expect("complétion");
-        let entries = plain.logprobs.clone().expect("logprobs demandés");
+            .expect("completion");
+        let entries = plain.logprobs.clone().expect("logprobs requested");
         assert_eq!(entries.len(), plain.usage.completion_tokens());
         for entry in &entries {
             assert_eq!(entry.top_logprobs.len(), 2);
@@ -195,14 +195,14 @@ mod tests {
             .expect("flux");
         assert_eq!(completion.logprobs.as_ref(), Some(&streamed));
         assert_eq!(streamed, entries);
-        // Sans logprobs, rien n'est calculé ni émis.
+        // Without logprobs, nothing is computed or emitted.
         let none: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model":"tiny", "messages":[{"role":"user","content":"x"}]
         }))
-        .expect("invariant: requête test valide");
+        .expect("invariant: valid test request");
         let completion = loaded
             .complete(none, 4, None, &MemoryGuard::serve())
-            .expect("complétion");
+            .expect("completion");
         assert!(completion.logprobs.is_none());
     }
 
@@ -230,20 +230,20 @@ mod tests {
         assert!(scored.logprobs.iter().all(|e| e.top_logprobs.len() == 1));
     }
 
-    /// Seuils fixés avant toute mesure (voir le rapport de la PR) :
-    /// - tokens : stricte égalité entre le chemin logprobs, l'AR par défaut et MTP ;
-    /// - logprob du token émis contre la ligne batchée de teacher forcing
-    ///   (kernels decode contre prefill) : |Δ| ≤ 0,1 nat ;
-    /// - perplexité du score contre celle des logits de `kl-eval` : écart
-    ///   relatif ≤ 1e-4.
+    /// Thresholds fixed before any measurement (see the PR report):
+    /// - tokens: strict equality between the logprobs path, default AR and MTP;
+    /// - logprob of the emitted token against the batched teacher-forcing row
+    ///   (decode kernels against prefill): |delta| <= 0.1 nat;
+    /// - perplexity of the score against that of the `kl-eval` logits: relative
+    ///   gap <= 1e-4.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     #[test]
-    #[ignore = "poids locaux requis (SARAGOSSA_TEST_LOGPROBS_MODEL), lancer sous verrou GPU"]
+    #[ignore = "local weights required (SARAGOSSA_TEST_LOGPROBS_MODEL), run under the GPU lock"]
     fn local_model_logprobs_match_default_paths_and_kl_eval() {
         use saragossa::GenerationOptions;
         use std::time::Duration;
         let Some(path) = std::env::var_os("SARAGOSSA_TEST_LOGPROBS_MODEL") else {
-            eprintln!("SARAGOSSA_TEST_LOGPROBS_MODEL absent : test sauté");
+            eprintln!("SARAGOSSA_TEST_LOGPROBS_MODEL missing: test skipped");
             return;
         };
         let llm = super::super::load_shared_llm(
@@ -273,9 +273,9 @@ mod tests {
             let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
                 "model":"local", "messages":[{"role":"user","content":prompt}]
             }))
-            .expect("requête");
+            .expect("request");
             let ids = loaded.prepare(&request, 48).expect("prompt").tokens;
-            // Un prefill par chemin : un clone partage les états Metal mutés en place.
+            // One prefill per path: a clone shares the Metal states mutated in place.
             let prefill = || {
                 decoder
                     .prefill_prompt_state_uncached(&ids)
@@ -335,14 +335,14 @@ mod tests {
             }
         }
         eprintln!("logprobs: |Δ| max decode contre teacher forcing = {worst:e}");
-        // Surcoût : débit decode médian sur 3 passes de 128 tokens, sans stop.
+        // Overhead: median decode throughput over 3 passes of 128 tokens, without stop.
         let ids = loaded
             .prepare(
                 &serde_json::from_value(serde_json::json!({
                     "model":"local",
                     "messages":[{"role":"user","content":"Raconte une longue histoire de pirates."}]
                 }))
-                .expect("requête"),
+                .expect("request"),
                 128,
             )
             .expect("prompt")
@@ -395,7 +395,7 @@ mod tests {
             )
         };
         eprintln!(
-            "débit decode tok/s : AR {:.2}, logprobs top0 {:.2}, top20 {:.2}",
+            "decode throughput tok/s: AR {:.2}, logprobs top0 {:.2}, top20 {:.2}",
             median(plain),
             by_top(0),
             by_top(20)
@@ -434,7 +434,7 @@ mod tests {
             .sum();
         let reference = (nll / n).exp();
         let relative = (ppl - reference).abs() / reference;
-        eprintln!("perplexité score={ppl:.6} kl-eval={reference:.6} écart relatif={relative:e}");
+        eprintln!("perplexity score={ppl:.6} kl-eval={reference:.6} relative gap={relative:e}");
         assert!(relative <= 1e-4, "{relative}");
     }
 }

@@ -1,4 +1,4 @@
-//! Pont borné entre E/S async et calcul DFN3 CPU sur un worker par flux admis.
+//! Bounded bridge between async I/O and CPU DFN3 compute, one worker per admitted stream.
 use super::pcm::{Config, Pcm};
 use super::*;
 use std::future::Future;
@@ -7,15 +7,15 @@ use tokio::sync::mpsc;
 pub(super) fn error(error: impl std::fmt::Display) -> ServeError {
     ServeError::args(format!("transport enhance: {error}"))
 }
-/// Passe à `true` quand un relais SIGUSR2 a un successeur prêt.
+/// Becomes `true` when a SIGUSR2 relay has a ready successor.
 pub(super) type Drain = tokio::sync::watch::Receiver<bool>;
-/// Se résout à la demande de vidage ; jamais si l'émetteur a disparu.
+/// Resolves on a drain request; never if the sender is gone.
 pub(super) async fn drained(drain: &mut Drain) {
     if drain.wait_for(|d| *d).await.is_err() {
         std::future::pending::<()>().await;
     }
 }
-/// Vrai une fois le successeur prêt : ce processus vide ses transports.
+/// True once the successor is ready: this process drains its transports.
 pub(super) fn draining() -> bool {
     #[cfg(unix)]
     return super::super::relay::draining();
@@ -23,15 +23,15 @@ pub(super) fn draining() -> bool {
     false
 }
 #[cfg(feature = "webtransport")]
-/// Vrai une fois ce processus annoncé prêt au parent (toujours hors Unix).
+/// True once this process has announced itself ready to the parent (always outside Unix).
 pub(super) fn announced() -> bool {
     #[cfg(unix)]
     return super::super::relay::announced();
     #[cfg(not(unix))]
     true
 }
-/// Refuse une socket héritée qui n'écoute pas sur l'adresse configurée ; un
-/// port 0 configuré accepte le port réel attribué au premier lancement.
+/// Rejects an inherited socket that is not listening on the configured address;
+/// a configured port 0 accepts the real port assigned at first launch.
 pub(super) fn same_addr(
     local: std::io::Result<std::net::SocketAddr>,
     addr: std::net::SocketAddr,
@@ -41,17 +41,17 @@ pub(super) fn same_addr(
         Ok(())
     } else {
         Err(error(format!(
-            "socket héritée sur {local}, attendue sur {addr}"
+            "inherited socket on {local}, expected on {addr}"
         )))
     }
 }
-/// Certificat auto-signé et API locale : seuls les listeners loopback sont admis.
+/// Self-signed certificate and local API: only loopback listeners are allowed.
 pub(super) fn require_loopback(addr: std::net::SocketAddr, name: &str) -> ServeResult<()> {
     if addr.ip().is_loopback() {
         Ok(())
     } else {
         Err(error(format!(
-            "{name}={addr} refusée : l'écoute n'est admise que sur le loopback (127.0.0.0/8 ou [::1])"
+            "{name}={addr} rejected: listening is only allowed on loopback (127.0.0.0/8 ou [::1])"
         )))
     }
 }
@@ -110,7 +110,7 @@ impl Worker {
     }
 }
 
-/// Le runtime et ses listeners sont détruits lorsque le serveur principal sort.
+/// The runtime and its listeners are destroyed when the main server exits.
 pub(in crate::serve) struct Runtime {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -157,7 +157,7 @@ pub(in crate::serve) fn start(
                     #[cfg(feature = "h2")]
                     if let Some(addr) = saragossa::runtime_flags::enhance_h2_addr() {
                         if front.api_key.is_none() {
-                            return Err(error("h2 requiert SARAGOSSA_API_KEY"));
+                            return Err(error("h2 requires SARAGOSSA_API_KEY"));
                         }
                         let parsed: std::net::SocketAddr = addr.parse().map_err(error)?;
                         super::async_io::require_loopback(parsed, "SARAGOSSA_ENHANCE_H2_ADDR")?;
@@ -191,7 +191,7 @@ pub(in crate::serve) fn start(
                     #[cfg(feature = "webtransport")]
                     if let Some(addr) = saragossa::runtime_flags::enhance_webtransport_addr() {
                         if front.api_key.is_none() {
-                            return Err(error("WebTransport requiert SARAGOSSA_API_KEY"));
+                            return Err(error("WebTransport requires SARAGOSSA_API_KEY"));
                         }
                         let parsed: std::net::SocketAddr = addr.parse().map_err(error)?;
                         require_loopback(parsed, "SARAGOSSA_ENHANCE_WEBTRANSPORT_ADDR")?;
@@ -237,15 +237,15 @@ pub(in crate::serve) fn start(
                     }
                 };
                 let _ = stopped.await;
-                // NOTE: en relais, connexions h2 et fermetures QUIC finissent
-                // avant l'arrêt ; le délai de vidage du parent borne l'attente.
+                // NOTE: in a relay, h2 connections and QUIC closes finish
+                // before shutdown; the parent's drain delay bounds the wait.
                 if draining() {
                     for listener in listeners {
                         let _ = listener.await;
                     }
                 }
             });
-            // Les canaux des sessions sont lâchés lors de l'annulation des tâches.
+            // Session channels are dropped when the tasks are cancelled.
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         })
         .map_err(|e| ServeError::io("thread transports", e))?;

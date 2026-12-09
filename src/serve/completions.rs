@@ -1,13 +1,13 @@
-//! `/v1/completions` (API Completions historique d'OpenAI), réduite au score
-//! d'un texte : `echo: true`, `max_tokens: 0`, `logprobs: N`.
+//! `/v1/completions` (OpenAI's legacy Completions API), reduced to scoring
+//! a text : `echo: true`, `max_tokens: 0`, `logprobs: N`.
 //!
-//! La réponse suit le format historique
-//! (`choices[].logprobs.{tokens, token_logprobs, top_logprobs, text_offset}`) ;
-//! le premier token n'a pas de contexte et porte `null`. L'extension
-//! `choices[].perplexity` vaut `exp(-moyenne(token_logprobs[1..]))`, `null`
-//! pour un texte d'un seul token. Les valeurs sont celles du modèle
-//! (`log_softmax` des logits bruts), tokenisées comme l'outil `kl-eval`
-//! (tokens spéciaux du tokenizer, BOS compris).
+//! The response follows the legacy format
+//! (`choices[].logprobs.{tokens, token_logprobs, top_logprobs, text_offset}`);
+//! the first token has no context and carries `null`. The
+//! `choices[].perplexity` extension is `exp(-mean(token_logprobs[1..]))`, `null`
+//! for a single-token text. The values are the model's own
+//! (`log_softmax` of the raw logits), tokenized as the `kl-eval` tool does
+//! (tokenizer special tokens, BOS included).
 
 use std::io::Write;
 
@@ -19,7 +19,7 @@ use super::http::send_json;
 use super::protocol::{created_now, response_id, MAX_TOP_LOGPROBS};
 use super::state::{ScoredPrompt, ServeState};
 
-/// Champs admis ; tout autre champ est refusé plutôt qu'ignoré.
+/// Accepted fields; any other field is rejected rather than ignored.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompletionRequest {
@@ -35,15 +35,15 @@ struct CompletionRequest {
     stream: bool,
     #[serde(default)]
     n: Option<usize>,
-    /// Sans effet sur un score : la distribution notée est celle du modèle.
+    /// No effect on a score: the scored distribution is the model's own.
     #[serde(default)]
-    #[allow(dead_code, reason = "admis pour la compatibilité des clients")]
+    #[allow(dead_code, reason = "accepted for client compatibility")]
     temperature: Option<f32>,
     #[serde(default)]
-    #[allow(dead_code, reason = "admis pour la compatibilité des clients")]
+    #[allow(dead_code, reason = "accepted for client compatibility")]
     top_p: Option<f32>,
     #[serde(default)]
-    #[allow(dead_code, reason = "admis pour la compatibilité des clients")]
+    #[allow(dead_code, reason = "accepted for client compatibility")]
     user: Option<String>,
 }
 
@@ -53,25 +53,25 @@ impl CompletionRequest {
             .map_err(|error| ServeError::Http(format!("/v1/completions: {error}")))?;
         if request.max_tokens != Some(0) || !request.echo {
             return Err(ServeError::not_implemented(
-                "/v1/completions: seul le score d'un texte est servi (echo: true, max_tokens: 0) ; générer via /v1/chat/completions",
+                "/v1/completions: only text scoring is served (echo: true, max_tokens: 0); generate through /v1/chat/completions",
             ));
         }
         if request.stream {
             return Err(ServeError::InvalidParameter {
                 param: "stream",
-                message: "le score n'est pas streamé",
+                message: "scoring is not streamed",
             });
         }
         if request.n.is_some_and(|n| n != 1) {
             return Err(ServeError::InvalidParameter {
                 param: "n",
-                message: "seule la valeur 1 est prise en charge",
+                message: "only the value 1 is supported",
             });
         }
         if request.logprobs.is_some_and(|n| n > MAX_TOP_LOGPROBS) {
             return Err(ServeError::InvalidParameter {
                 param: "logprobs",
-                message: "entier attendu entre 0 et 20",
+                message: "integer expected between 0 and 20",
             });
         }
         Ok(request)
@@ -83,12 +83,12 @@ impl CompletionRequest {
             Value::Array(items) if items.len() == 1 => {
                 items[0].as_str().ok_or(ServeError::InvalidParameter {
                     param: "prompt",
-                    message: "chaîne attendue",
+                    message: "string expected",
                 })
             }
             _ => Err(ServeError::InvalidParameter {
                 param: "prompt",
-                message: "une seule chaîne attendue",
+                message: "a single string expected",
             }),
         }
     }
@@ -123,8 +123,8 @@ fn response(model: &str, prompt: &str, scored: &ScoredPrompt) -> Value {
             .collect();
         top_logprobs.push(Value::Object(top));
     }
-    // Décalages en caractères dans `text` ; un token spécial (BOS) n'y
-    // figure pas et ne l'avance pas.
+    // Character offsets into `text`; a special token (BOS) does not
+    // appear in it and does not advance it.
     let mut offset = 0;
     let mut text_offset = Vec::with_capacity(count);
     for token in &scored.tokens {
@@ -154,7 +154,7 @@ fn response(model: &str, prompt: &str, scored: &ScoredPrompt) -> Value {
     })
 }
 
-/// `exp(-moyenne)` des log-probabilités notées, `None` sans token noté.
+/// `exp(-mean)` of the scored log-probabilities, `None` when no token is scored.
 fn perplexity(scored: &ScoredPrompt) -> Option<f64> {
     let scored = &scored.logprobs;
     (!scored.is_empty()).then(|| {
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(choice["logprobs"]["top_logprobs"][0], Value::Null);
         assert_eq!(choice["logprobs"]["top_logprobs"][2], json!({"jour": -1.0}));
         assert_eq!(choice["logprobs"]["text_offset"], json!([0, 0, 3]));
-        let ppl = choice["perplexity"].as_f64().expect("perplexité");
+        let ppl = choice["perplexity"].as_f64().expect("perplexity");
         assert!((ppl - 1.5_f64.exp()).abs() < 1e-9);
         assert_eq!(value["usage"]["completion_tokens"], 0);
         let single = ScoredPrompt {
@@ -242,7 +242,7 @@ mod tests {
             assert!(parse(body).is_err(), "{field}");
         }
         let request = parse(json!({"model":"m","prompt":["a","b"],"echo":true,"max_tokens":0}))
-            .expect("requête");
+            .expect("request");
         assert!(request.prompt().is_err());
     }
 }

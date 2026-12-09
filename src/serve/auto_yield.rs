@@ -1,60 +1,62 @@
-//! Cédage automatique du GPU (`--auto-yield`, `serve.auto_yield`, opt-in).
+//! Automatic GPU yielding (`--auto-yield`, `serve.auto_yield`, opt-in).
 //!
-//! Un thread lit chaque seconde le temps écoulé depuis la dernière entrée
-//! clavier ou souris matérielle (`CGEventSourceSecondsSinceLastEventType` sur
-//! la source HID, celle de `HIDIdleTime` : les événements synthétiques ne
-//! comptent pas). Entrée de moins de [`ACTIVE`] : la part de
-//! GPU tombe à `serve.auto_yield_share` ; après `serve.auto_yield_idle_secs`
-//! sans entrée, la part configurée revient. Entre les deux seuils l'état ne
-//! bouge pas (hystérésis). Seul le rapport cyclique change (sommeil après
-//! chaque command buffer), jamais le calcul : les tokens sont identiques.
-//! Le pool rayon n'est pas touché, il resterait figé à la part basse.
+//! A thread reads once per second the time elapsed since the last hardware
+//! keyboard or mouse input (`CGEventSourceSecondsSinceLastEventType` on the
+//! HID source, the one behind `HIDIdleTime`: synthetic events do not count).
+//! Input newer than [`ACTIVE`] drops the GPU share to
+//! `serve.auto_yield_share`; after `serve.auto_yield_idle_secs` without
+//! input, the configured share comes back. Between the two thresholds the
+//! state does not change (hysteresis). Only the duty cycle changes (a sleep
+//! after each command buffer), never the computation: tokens are identical.
+//! The rayon pool is left alone, since it would stay stuck at the low share.
 //!
-//! En mode dynamique (défaut, `serve.auto_yield_dynamic`), la part basse suit
-//! l'activité GPU des autres processus : `100 - la leur - 10`, bornée à
-//! 10..=50 (voir [`dynamic_share`]), moyennée sur [`WINDOW`] secondes car le
-//! signal est en pics. La mesure vient de `ioreg` : `accumulatedGPUTime` de
-//! chaque client `AGXDeviceUserClient`, par pid, notre propre pid exclu.
-//! Écarté à la mesure : `Device Utilization %` d'IOAccelerator moins le temps
-//! `GPUStartTime..GPUEndTime` de nos command buffers. Ce temps inclut les
-//! tranches où le GPU sert les autres, la soustraction devient fausse sous
-//! contention et la part oscillait entre 14 et 80 % externes pour une charge
-//! constante. Sans mesure (pas d'ioreg), la part de départ
+//! In dynamic mode (the default, `serve.auto_yield_dynamic`), the low share
+//! follows the GPU activity of other processes: `100 - theirs - 10`, clamped
+//! to 10..=50 (see [`dynamic_share`]), averaged over [`WINDOW`] seconds because
+//! the signal is spiky. The measure comes from `ioreg`: the
+//! `accumulatedGPUTime` of each `AGXDeviceUserClient` client, per pid, with
+//! our own pid excluded. Rejected after measurement: IOAccelerator's
+//! `Device Utilization %` minus the `GPUStartTime..GPUEndTime` time of our
+//! command buffers. That time includes the slices where the GPU serves
+//! others, so the subtraction is wrong under contention and the share
+//! oscillated between 14 and 80 % external for a constant load. Without a
+//! measure (no ioreg), the starting share `serve.auto_yield_share` stays in
+//! place.
 //! `serve.auto_yield_share` reste en place.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Réglage du cédage.
+/// Yielding settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AutoYield {
-    /// Part de GPU pendant le cédage (10 à 100).
+    /// GPU share while yielding (10 to 100).
     pub(super) share: u8,
-    /// Inactivité avant de rendre la part configurée.
+    /// Idle time before giving the configured share back.
     pub(super) idle: Duration,
-    /// Part ajustée à l'activité GPU des autres processus.
+    /// Share adjusted to the GPU activity of other processes.
     pub(super) dynamic: bool,
 }
 
-/// En deçà de ce délai depuis la dernière entrée, l'utilisateur est actif.
+/// Within this delay since the last input, the user is active.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const ACTIVE: Duration = Duration::from_secs(5);
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const POLL: Duration = Duration::from_secs(1);
-/// Bornes et marge de la part dynamique, en points de pourcentage.
+/// Bounds and margin of the dynamic share, in percentage points.
 const DYNAMIC_MIN: u8 = 10;
 const DYNAMIC_MAX: u8 = 50;
 const MARGIN: f64 = 10.0;
-/// Écart minimal avant de changer la part (hystérésis), en points.
+/// Minimum gap before changing the share (hysteresis), in points.
 const HYSTERESIS: u8 = 5;
-/// Échantillons moyennés, un par [`POLL`].
+/// Averaged samples, one per [`POLL`].
 const WINDOW: usize = 5;
 
 struct State {
-    /// Part du lancement ou du dernier SIGHUP.
+    /// Share from launch or the last SIGHUP.
     configured: u8,
-    /// Part basse, 100 tant que le cédage est éteint.
+    /// Low share, 100 while yielding is off.
     low: u8,
     yielding: bool,
 }
@@ -71,7 +73,7 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Publie la part configurée (lancement, SIGHUP) ; en cédage, la part basse reste.
+/// Publishes the configured share (launch, SIGHUP); while yielding, the low share stays.
 pub(super) fn set_configured(share: u8) {
     let mut state = lock();
     state.configured = share;
@@ -82,7 +84,7 @@ pub(super) fn set_configured(share: u8) {
     }
 }
 
-/// Cède dès une entrée récente, rend après `idle` sans entrée, sinon garde l'état.
+/// Yields on recent input, gives the share back after `idle` without input, otherwise keeps the state.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn next_state(config: AutoYield, yielding: bool, since_input: Duration) -> bool {
     if since_input < ACTIVE {
@@ -94,8 +96,8 @@ fn next_state(config: AutoYield, yielding: bool, since_input: Duration) -> bool 
     }
 }
 
-/// Un tour du thread, horloge injectée, `low` part basse du moment :
-/// `Some(état)` si l'état a basculé.
+/// One thread iteration with an injected clock, `low` being the current low share:
+/// `Some(state)` if the state flipped.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn step(config: AutoYield, low: u8, since_input: Duration) -> Option<bool> {
     let mut state = lock();
@@ -113,9 +115,9 @@ fn step(config: AutoYield, low: u8, since_input: Duration) -> Option<bool> {
     flipped.then_some(next)
 }
 
-/// Loi de contrôle, `external` utilisation GPU moyenne des autres processus
-/// (%) : leur reste moins la marge, borné à 10..=50. La part `current` ne
-/// change que d'au moins [`HYSTERESIS`] points, sauf pour atteindre une borne.
+/// Control law, `external` being the average GPU use of other processes
+/// (%): what they leave minus the margin, clamped to 10..=50. The `current` share
+/// only changes by at least [`HYSTERESIS`] points, except to reach a bound.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn dynamic_share(external: f64, current: u8) -> u8 {
     let target = (100.0 - external - MARGIN)
@@ -128,12 +130,12 @@ fn dynamic_share(external: f64, current: u8) -> u8 {
     }
 }
 
-/// Part dynamique : moyenne glissante de l'utilisation externe.
+/// Dynamic share: sliding average of external use.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Controller {
     window: VecDeque<f64>,
     share: u8,
-    /// Part de départ, reprise dès qu'une mesure manque.
+    /// Starting share, restored as soon as a measure is missing.
     fallback: u8,
 }
 
@@ -147,9 +149,9 @@ impl Controller {
         }
     }
 
-    /// Ajoute un échantillon ; la part ne bouge qu'une fois la fenêtre pleine.
-    /// Sans mesure (`None`), la fenêtre se vide et la part de départ revient :
-    /// une part adaptée n'est jamais gardée sur une mesure périmée.
+    /// Adds a sample; the share only moves once the window is full.
+    /// Without a measure (`None`), the window empties and the starting share returns:
+    /// an adapted share is never kept on a stale measure.
     fn push(&mut self, external: Option<f64>) -> u8 {
         let Some(external) = external else {
             self.window.clear();
@@ -168,9 +170,9 @@ impl Controller {
     }
 }
 
-/// Un tour du thread : `measure` (relevé `ioreg`) n'est appelé qu'en cédage
-/// dynamique, puis l'état bascule ou non. Renvoie `Some(état)` sur bascule ;
-/// la fenêtre repart alors de la part de départ.
+/// One thread iteration: `measure` (an `ioreg` reading) is only called while
+/// yielding dynamically, then the state flips or not. Returns `Some(state)` on a flip;
+/// the window then restarts from the starting share.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn tick(
     config: AutoYield,
@@ -185,10 +187,10 @@ fn tick(
         if share != before {
             match external {
                 Some(external) => eprintln!(
-                    "saragossa serve auto-yield: part {share} % (GPU externe {external:.0} %)"
+                    "saragossa serve auto-yield: share {share} % (external GPU {external:.0} %)"
                 ),
                 None => eprintln!(
-                    "saragossa serve auto-yield: part {share} % (mesure GPU indisponible)"
+                    "saragossa serve auto-yield: share {share} % (GPU measurement unavailable)"
                 ),
             }
         }
@@ -199,24 +201,24 @@ fn tick(
         eprintln!(
             "saragossa serve auto-yield: {}",
             if yielding {
-                "cède le GPU"
+                "yielding the GPU"
             } else {
-                "part configurée rendue"
+                "configured share restored"
             }
         );
     }
     flipped
 }
 
-/// Lance le thread de cédage (macOS seulement).
+/// Starts the yielding thread (macOS only).
 pub(super) fn spawn(config: AutoYield) {
     #[cfg(target_os = "macos")]
     {
         eprintln!(
-            "saragossa serve auto-yield: part {} % {}dès une entrée utilisateur, retour après {} s d'inactivité",
+            "saragossa serve auto-yield: share {} % {}on user input, back after {} s idle",
             config.share,
             if config.dynamic {
-                "puis 10 à 50 % selon le GPU des autres processus "
+                "then 10 to 50 % depending on other processes' GPU use "
             } else {
                 ""
             },
@@ -238,17 +240,17 @@ pub(super) fn spawn(config: AutoYield) {
                 }
             });
         if let Err(error) = spawned {
-            eprintln!("saragossa serve auto-yield: thread non lancé: {error}");
+            eprintln!("saragossa serve auto-yield: thread not started: {error}");
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = config;
-        eprintln!("saragossa serve auto-yield: ignoré hors macOS");
+        eprintln!("saragossa serve auto-yield: ignored outside macOS");
     }
 }
 
-/// Temps écoulé depuis la dernière entrée clavier ou souris matérielle.
+/// Time elapsed since the last hardware keyboard or mouse input.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn since_input() -> Duration {
@@ -257,25 +259,25 @@ fn since_input() -> Duration {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
     }
     // kCGEventSourceStateHIDSystemState = 1, kCGAnyInputEventType = !0.
-    // SAFETY: fonction C sans pointeur ni état partagé côté appelant.
+    // SAFETY: C function with no pointer and no shared state on the caller side.
     let secs = unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) };
-    // NOTE: sans session graphique la valeur est absurde : traitée comme inactif.
+    // NOTE: without a graphical session the value is absurd, so it is treated as idle.
     Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
 }
 
-/// Temps GPU cumulé (ns) par client `AGXDeviceUserClient` : (pid, id de registre).
+/// Cumulative GPU time (ns) per `AGXDeviceUserClient` client: (pid, registry id).
 type ClientTimes = HashMap<(u32, u64), u64>;
 
-/// Délai maximal d'un relevé `ioreg` (une vingtaine de ms d'ordinaire).
+/// Maximum delay of an `ioreg` reading (about twenty ms normally).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const IOREG_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Intervalle minimal entre deux relevés comparés : en deçà, la division par
-/// un temps quasi nul amplifierait le bruit jusqu'à 100 %.
+/// Minimum interval between two compared readings: below it, dividing by
+/// a near-zero time would amplify noise up to 100 %.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Utilisation GPU des autres processus entre deux relevés `ioreg`.
+/// GPU use of other processes between two `ioreg` readings.
 #[cfg(target_os = "macos")]
 struct Sampler {
     last: Option<(ClientTimes, std::time::Instant)>,
@@ -287,9 +289,9 @@ impl Sampler {
         Self { last: None }
     }
 
-    /// `None` si `ioreg` échoue, sans relevé de référence ou si la référence
-    /// date de moins de [`MIN_SAMPLE_INTERVAL`] (elle est alors gardée). Les
-    /// deux relevés sont datés au même point, après `ioreg`.
+    /// `None` if `ioreg` fails, there is no reference reading, or the reference
+    /// is less than [`MIN_SAMPLE_INTERVAL`] old (it is then kept). Both
+    /// readings are dated at the same point, after `ioreg`.
     fn external(&mut self) -> Option<f64> {
         let Some(current) = gpu_time_snapshot() else {
             self.last = None;
@@ -321,7 +323,7 @@ fn gpu_time_snapshot() -> Option<ClientTimes> {
     gpu_time_by_client(&String::from_utf8_lossy(&stdout))
 }
 
-/// Sortie standard d'une commande réussie dans le délai, sinon `None`.
+/// Standard output of a command that succeeded in time, otherwise `None`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn output_within(mut command: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
     use std::process::Stdio;
@@ -334,9 +336,9 @@ fn output_within(mut command: std::process::Command, timeout: Duration) -> Optio
     collect_within(child, timeout)
 }
 
-/// Attend `child` au plus `timeout` ; au-delà, ou si le thread lecteur ne
-/// démarre pas, l'enfant est tué puis récolté. Le thread lit la sortie pour
-/// qu'un tube plein ne bloque pas l'enfant.
+/// Waits for `child` at most `timeout`; beyond that, or if the reader thread
+/// does not start, the child is killed then reaped. The thread reads the output so
+/// that a full pipe does not block the child.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn collect_within(mut child: std::process::Child, timeout: Duration) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -367,16 +369,16 @@ fn collect_within(mut child: std::process::Child, timeout: Duration) -> Option<V
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // NOTE: le thread lecteur se termine à la fermeture du tube.
+            // NOTE: the reader thread ends when the pipe closes.
             _ => return abort(&mut child),
         }
     }
 }
 
-/// Temps GPU cumulé (`accumulatedGPUTime`, ns) de chaque client : un bloc
-/// `+-o AGXDeviceUserClient <class …, id 0x…>` porte son `IOUserClientCreator`.
-/// `None` si aucun client n'est reconnu : mesure indisponible, pas GPU inactif
-/// (WindowServer a toujours un client).
+/// Cumulative GPU time (`accumulatedGPUTime`, ns) of each client: a block
+/// `+-o AGXDeviceUserClient <class …, id 0x…>` carries its `IOUserClientCreator`.
+/// `None` if no client is recognized: measure unavailable, not an idle GPU
+/// (WindowServer always has a client).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn gpu_time_by_client(ioreg: &str) -> Option<ClientTimes> {
     const PID: &str = "\"IOUserClientCreator\" = \"pid ";
@@ -412,11 +414,11 @@ fn gpu_time_by_client(ioreg: &str) -> Option<ClientTimes> {
     (!times.is_empty()).then_some(times)
 }
 
-/// Part du temps écoulé (`elapsed`) passée sur le GPU par les processus
-/// autres que `own_pid`, bornée à 0..=100 ; `None` sous
-/// [`MIN_SAMPLE_INTERVAL`]. Les deltas se prennent client par
-/// client présent aux deux relevés : un client disparu ou apparu entre-temps
-/// (cumul au passé inconnu) ne fausse pas ceux qui restent.
+/// Share of the elapsed time (`elapsed`) spent on the GPU by processes
+/// other than `own_pid`, clamped to 0..=100; `None` under
+/// [`MIN_SAMPLE_INTERVAL`]. Deltas are taken client by
+/// client present in both readings: a client that disappeared or appeared in between
+/// (cumulative value with an unknown past) does not skew the others.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn external_percent(
     previous: &ClientTimes,
@@ -468,26 +470,30 @@ mod tests {
         let secs = Duration::from_secs;
         set_configured(80);
         assert_eq!(saragossa::gpu_share(), 80);
-        // Inactif au départ : rien ne bouge, même dans la bande.
+        // Idle at the start: nothing moves, even inside the band.
         assert_eq!(step(config, 25, secs(30)), None);
         assert_eq!(step(config, 25, secs(1)), Some(true));
         assert_eq!(saragossa::gpu_share(), 25);
-        // Bande d'hystérésis : ni l'entrée qui vieillit ni 59 s ne rendent.
+        // Hysteresis band: neither aging input nor 59 s gives the share back.
         for since in [2, 10, 59] {
             assert_eq!(step(config, 25, secs(since)), None, "{since} s");
             assert_eq!(saragossa::gpu_share(), 25);
         }
-        // SIGHUP en cédage : nouvelle part retenue, la part basse reste.
+        // SIGHUP while yielding: the new share is recorded, the low share stays.
         set_configured(90);
         assert_eq!(saragossa::gpu_share(), 25);
         set_configured(20);
-        assert_eq!(saragossa::gpu_share(), 20, "jamais au-dessus du configuré");
+        assert_eq!(
+            saragossa::gpu_share(),
+            20,
+            "never above the configured share"
+        );
         set_configured(90);
         assert_eq!(step(config, 25, secs(60)), Some(false));
         assert_eq!(saragossa::gpu_share(), 90);
-        assert_eq!(step(config, 25, secs(4)), Some(true), "nouvelle entrée");
+        assert_eq!(step(config, 25, secs(4)), Some(true), "new input");
         assert_eq!(step(config, 25, Duration::MAX), Some(false));
-        // Part dynamique : appliquée en cédage, ignorée sinon.
+        // Dynamic share: applied while yielding, ignored otherwise.
         assert_eq!(step(config, 25, secs(1)), Some(true));
         assert_eq!(step(config, 40, secs(1)), None);
         assert_eq!(saragossa::gpu_share(), 40);
@@ -499,25 +505,25 @@ mod tests {
 
     #[test]
     fn dynamic_share_leaves_others_their_gpu_minus_margin() {
-        // Bornes : GPU libre -> 50, GPU saturé -> 10.
+        // Bounds: free GPU -> 50, saturated GPU -> 10.
         assert_eq!(dynamic_share(0.0, 25), 50);
         assert_eq!(dynamic_share(100.0, 25), 10);
         assert_eq!(dynamic_share(85.0, 25), 10);
-        // Plage linéaire : 100 - externe - 10.
+        // Linear range: 100 - external - 10.
         assert_eq!(dynamic_share(60.0, 25), 30);
         assert_eq!(dynamic_share(70.0, 50), 20);
-        // Hystérésis : moins de 5 points d'écart, la part reste.
+        // Hysteresis: less than 5 points apart, the share stays.
         assert_eq!(dynamic_share(63.0, 30), 30);
         assert_eq!(dynamic_share(56.0, 30), 30);
         assert_eq!(dynamic_share(55.0, 30), 35);
-        // Une borne s'atteint même à moins de 5 points.
+        // A bound is reached even within 5 points.
         assert_eq!(dynamic_share(38.0, 48), 50);
         assert_eq!(dynamic_share(81.0, 12), 10);
 
-        // Moyenne glissante : rien avant la fenêtre pleine, un pic est dilué.
+        // Sliding average: nothing before the window is full, a spike is diluted.
         let mut controller = Controller::new(25);
         for _ in 0..WINDOW - 1 {
-            assert_eq!(controller.push(Some(0.0)), 25, "fenêtre incomplète");
+            assert_eq!(controller.push(Some(0.0)), 25, "incomplete window");
         }
         assert_eq!(controller.push(Some(100.0)), 50, "moyenne 20 %, pas 100 %");
         for _ in 0..WINDOW {
@@ -533,14 +539,14 @@ mod tests {
             controller.push(Some(0.0));
         }
         assert_eq!(controller.share, 50);
-        assert_eq!(controller.push(None), 25, "repli immédiat");
-        // La fenêtre repart de zéro : une seule mesure ne suffit pas à rebouger.
+        assert_eq!(controller.push(None), 25, "immediate fallback");
+        // The window restarts from zero: a single measure is not enough to move again.
         assert_eq!(controller.push(Some(0.0)), 25);
     }
 
     #[test]
     fn external_gpu_time_excludes_the_engine_and_new_processes() {
-        // Ordre des clés d'ioreg arbitraire : AppUsage avant ou après le pid.
+        // ioreg key order is arbitrary: AppUsage before or after the pid.
         let ioreg = r#"+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1a, !registered>
     {
       "AppUsage" = ({"API"="Metal","accumulatedGPUTime"=100},{"API"="Metal","accumulatedGPUTime"=20})
@@ -569,23 +575,23 @@ mod tests {
         after.insert((7, 0x1a), 120 + 600_000_000);
         after.insert((9, 0x2c), 500 + 900_000_000);
         after.insert((11, 0x4e), 5_000_000_000);
-        // 0,6 s de GPU pour le jeu en 1 s ; le moteur (pid 9) et le nouveau
-        // client ne comptent pas.
+        // 0.6 s of GPU for the game in 1 s; the engine (pid 9) and the new
+        // client do not count.
         let second = Duration::from_secs(1);
-        let pct = external_percent(&before, &after, 9, second).expect("intervalle");
+        let pct = external_percent(&before, &after, 9, second).expect("interval");
         assert!((pct - 60.0).abs() < 1e-9, "{pct}");
         after.insert((7, 0x1a), 120 + 3_000_000_000);
         assert_eq!(
             external_percent(&before, &after, 9, second),
             Some(100.0),
-            "borné"
+            "clamped"
         );
         assert_eq!(
             external_percent(&after, &before, 9, second),
             Some(0.0),
-            "cumul remis à zéro"
+            "counter reset"
         );
-        // Premier intervalle quasi nul : pas de mesure plutôt que 100 %.
+        // First interval almost zero: no measure rather than 100 %.
         assert_eq!(
             external_percent(&before, &after, 9, Duration::from_millis(1)),
             None
@@ -595,12 +601,12 @@ mod tests {
 
     #[test]
     fn departed_client_does_not_hide_the_remaining_one() {
-        // A = 10 s et B = 1 s pour le même pid, puis A part et B passe à 1,8 s :
-        // 0,8 s en 1 s, et non 1,8 - 11 saturé à 0.
+        // A = 10 s and B = 1 s for the same pid, then A leaves and B goes to 1.8 s:
+        // 0.8 s in 1 s, not 1.8 - 11 saturated to 0.
         let s = 1_000_000_000_u64;
         let before = HashMap::from([((7, 1), 10 * s), ((7, 2), s)]);
         let after = HashMap::from([((7, 2), s * 18 / 10)]);
-        let pct = external_percent(&before, &after, 9, Duration::from_secs(1)).expect("intervalle");
+        let pct = external_percent(&before, &after, 9, Duration::from_secs(1)).expect("interval");
         assert!((pct - 80.0).abs() < 1e-9, "{pct}");
     }
 
@@ -630,7 +636,7 @@ mod tests {
             (Duration::from_millis(100)..Duration::from_millis(400)).contains(&elapsed),
             "{elapsed:?}"
         );
-        // Récolté : ni vivant ni zombie, `ps` ne le trouve plus.
+        // Reaped: neither alive nor zombie, `ps` no longer finds it.
         let ps = Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pid])
             .output()
@@ -687,9 +693,9 @@ mod tests {
         for _ in 0..WINDOW + 2 {
             assert_eq!(tick(fixed, &mut controller, active, measure), None);
         }
-        assert_eq!(calls.get(), 0, "ioreg lancé en mode fixe");
+        assert_eq!(calls.get(), 0, "ioreg launched in fixed mode");
         assert_eq!(saragossa::gpu_share(), 25);
-        // En dynamique, la même boucle mesure à chaque tour de cédage.
+        // In dynamic mode, the same loop measures on every yielding iteration.
         let dynamic = AutoYield {
             dynamic: true,
             ..fixed

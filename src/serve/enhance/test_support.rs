@@ -1,4 +1,4 @@
-//! Fixture DFN3 récurrente, sérialisée hors du dépôt et chargée par le service réel.
+//! Recurring DFN3 fixture, serialized outside the repository and loaded by the real service.
 use super::*;
 #[path = "../../../tests/support/dfn3_weights.rs"]
 mod fixture;
@@ -12,7 +12,7 @@ use std::time::Duration;
 pub fn model() -> Arc<DeepFilterNet3> {
     static MODEL: std::sync::OnceLock<Arc<DeepFilterNet3>> = std::sync::OnceLock::new();
     Arc::clone(MODEL.get_or_init(|| {
-        // Banque libDF ; le chargeur de production contrôle ces valeurs.
+        // libDF filter bank; the production loader checks these values.
         let widths = [
             2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5, 7, 7, 8, 10, 12, 13, 15, 18, 20, 24, 28,
             31, 37, 42, 50, 56, 67,

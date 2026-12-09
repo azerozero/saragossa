@@ -1,48 +1,47 @@
-//! Tampon d'entrée audio et détection de parole `server_vad`.
+//! Input audio buffer and `server_vad` speech detection.
 //!
-//! VAD à énergie : RMS sur des trames de 20 ms, avec hystérésis (seuil de
-//! maintien plus bas que le seuil d'entrée). La parole commence après
-//! [`MIN_SPEECH_MS`] de trames voisées consécutives, pour qu'un clic ou un
-//! souffle n'interrompe pas une réponse ; elle s'arrête après
-//! `silence_duration_ms` de silence. L'énoncé validé garde `prefix_padding_ms`
-//! d'audio avant le début détecté.
+//! Energy-based VAD: RMS over 20 ms frames, with hysteresis (hold threshold
+//! below the entry threshold). Speech starts after [`MIN_SPEECH_MS`] of
+//! consecutive voiced frames, so a click or a breath does not interrupt a
+//! response; it stops after `silence_duration_ms` of silence. The committed
+//! utterance keeps `prefix_padding_ms` of audio before the detected start.
 //!
-//! ponytail: seuil d'énergie fixe, sans modèle ni adaptation au bruit de fond ;
-//! un VAD appris (Silero) si les faux départs se voient en salle bruyante.
+//! ponytail: fixed energy threshold, no model and no adaptation to background
+//! noise; switch to a learned VAD (Silero) if false starts show up in noisy rooms.
 
 use super::events::TurnDetection;
 
-/// Durée minimale de parole avant `speech_started`.
+/// Minimum speech duration before `speech_started`.
 pub(super) const MIN_SPEECH_MS: u32 = 250;
-/// Énoncé ou tampon manuel maximal, au-delà duquel l'audio est refusé (VAD
-/// coupée) ou l'énoncé validé de force (VAD active).
+/// Maximum utterance or manual buffer, beyond which audio is rejected (VAD
+/// off) or the utterance is force-committed (VAD on).
 pub(super) const MAX_BUFFER_MS: u64 = 120_000;
-/// Rapport entre seuil de maintien et seuil d'entrée.
+/// Ratio between the hold threshold and the entry threshold.
 const HYSTERESIS: f32 = 0.6;
 
-/// RMS d'entrée pour `threshold` (0..1, défaut OpenAI 0,5 → 0,02, soit
-/// environ −34 dBFS). Le réglage passe par `threshold` du client.
+/// Entry RMS for `threshold` (0..1, OpenAI default 0.5 -> 0.02, about
+/// -34 dBFS). The client tunes it through `threshold`.
 pub(super) fn rms_threshold(threshold: f32) -> f32 {
     threshold * threshold * 0.08
 }
 
-/// Transition de la VAD.
+/// VAD transition.
 #[derive(Debug, PartialEq)]
 pub(super) enum VadEvent {
     Started { audio_start_ms: u64 },
     Stopped { audio_end_ms: u64, audio: Vec<f32> },
 }
 
-/// Audio reçu depuis la dernière validation, à la fréquence d'entrée.
+/// Audio received since the last commit, at the input rate.
 #[derive(Default)]
 pub(super) struct InputBuffer {
     rate: u32,
     audio: Vec<f32>,
-    /// Queue de `audio` pas encore découpée en trame.
+    /// Tail of `audio` not yet cut into a frame.
     pending: usize,
-    /// Échantillons découpés en trames depuis le début de session, à `rate`.
+    /// Samples cut into frames since the session start, at `rate`.
     framed: u64,
-    /// Millisecondes déjà comptées avant le dernier changement de fréquence.
+    /// Milliseconds already counted before the last rate change.
     base_ms: u64,
     speech: bool,
     voiced: usize,
@@ -50,8 +49,8 @@ pub(super) struct InputBuffer {
 }
 
 impl InputBuffer {
-    /// Ajoute `samples` à `rate` ; avec `vad`, rend les transitions. `Err` si
-    /// le tampon manuel déborde (audio ignoré).
+    /// Appends `samples` at `rate`; with `vad`, returns the transitions. `Err` if
+    /// the manual buffer overflows (the audio is dropped).
     pub(super) fn push(
         &mut self,
         samples: &[f32],
@@ -59,7 +58,7 @@ impl InputBuffer {
         vad: Option<TurnDetection>,
     ) -> Result<Vec<VadEvent>, &'static str> {
         if rate != self.rate {
-            // Changement de format : l'audio en cours n'a plus de sens.
+            // Format change: the audio in progress is no longer meaningful.
             self.base_ms = self.position_ms();
             self.framed = 0;
             self.rate = rate;
@@ -68,7 +67,7 @@ impl InputBuffer {
         let max = (MAX_BUFFER_MS * u64::from(rate) / 1000) as usize;
         let Some(vad) = vad else {
             if self.audio.len() + samples.len() > max {
-                return Err("tampon audio d'entrée plein (120 s), valider ou vider");
+                return Err("input audio buffer full (120 s), commit or clear");
             }
             self.audio.extend_from_slice(samples);
             return Ok(Vec::new());
@@ -94,7 +93,7 @@ impl InputBuffer {
                         audio_start_ms: self.ms_at(self.framed - self.voiced as u64),
                     });
                 } else {
-                    // Hors parole, seuls le préfixe et la série voisée en cours comptent.
+                    // Outside speech, only the prefix and the current voiced run count.
                     let keep = samples_of(vad.prefix_padding_ms) + self.voiced + self.pending;
                     if self.audio.len() > keep {
                         self.audio.drain(..self.audio.len() - keep);
@@ -123,20 +122,20 @@ impl InputBuffer {
         Ok(events)
     }
 
-    /// Vrai pendant un énoncé détecté.
+    /// True while an utterance is detected.
     #[cfg(test)]
     pub(super) fn in_speech(&self) -> bool {
         self.speech
     }
 
-    /// Valide le tampon : rend tout l'audio reçu et repart à vide.
+    /// Commits the buffer: returns all received audio and restarts empty.
     pub(super) fn take(&mut self) -> Vec<f32> {
         let audio = std::mem::take(&mut self.audio);
         self.clear();
         audio
     }
 
-    /// Vide le tampon.
+    /// Clears the buffer.
     pub(super) fn clear(&mut self) {
         self.audio.clear();
         self.pending = 0;
@@ -145,12 +144,12 @@ impl InputBuffer {
         self.silence = 0;
     }
 
-    /// Fréquence de l'audio en tampon (0 avant le premier ajout).
+    /// Rate of the buffered audio (0 before the first append).
     pub(super) fn rate(&self) -> u32 {
         self.rate
     }
 
-    /// Durée du tampon courant.
+    /// Duration of the current buffer.
     pub(super) fn buffered_ms(&self) -> u64 {
         if self.rate == 0 {
             return 0;
@@ -191,7 +190,7 @@ mod tests {
         })
     }
 
-    /// Pousse par morceaux de 30 ms (non alignés sur les trames de 20 ms).
+    /// Pushes in 30 ms chunks (not aligned with the 20 ms frames).
     fn feed(buffer: &mut InputBuffer, samples: &[f32]) -> Vec<VadEvent> {
         samples
             .chunks(480)
@@ -215,11 +214,11 @@ mod tests {
             audio,
         }] = events.as_slice()
         else {
-            panic!("invariant: un départ puis un arrêt: {events:?}");
+            panic!("invariant: one start then one stop: {events:?}");
         };
         assert_eq!(*audio_start_ms, 1000);
         assert_eq!(*audio_end_ms, 1800);
-        // Préfixe de 100 ms + parole + silence de fin (300 ms).
+        // 100 ms prefix + speech + trailing silence (300 ms).
         assert_eq!(audio.len(), (RATE / 1000 * (100 + 800 + 300)) as usize);
         assert!(!buffer.in_speech());
     }
@@ -230,9 +229,9 @@ mod tests {
         let mut signal = tone(200, 0.0);
         signal.extend(tone(200, 0.3)); // < 250 ms
         signal.extend(tone(500, 0.0));
-        signal.extend(tone(2000, 0.005)); // sous le seuil
+        signal.extend(tone(2000, 0.005)); // below the threshold
         assert!(feed(&mut buffer, &signal).is_empty());
-        // Hors parole, le tampon ne garde que le préfixe.
+        // Outside speech, the buffer keeps only the prefix.
         assert!(buffer.buffered_ms() <= 100 + 30);
     }
 
@@ -240,8 +239,8 @@ mod tests {
     fn hysteresis_keeps_speech_through_a_softer_passage() {
         let mut buffer = InputBuffer::default();
         let on = rms_threshold(0.5);
-        // Amplitude d'une sinusoïde dont la RMS vaut 0,8 × seuil d'entrée :
-        // sous l'entrée, au-dessus du maintien (0,6).
+        // Amplitude of a sine whose RMS is 0.8 x the entry threshold: below the
+        // entry, above the hold (0.6).
         let soft = 0.8 * on * std::f32::consts::SQRT_2;
         let mut signal = tone(400, 0.3);
         signal.extend(tone(1000, soft));
@@ -257,7 +256,7 @@ mod tests {
     #[test]
     fn manual_buffer_takes_everything_and_refuses_overflow() {
         let mut buffer = InputBuffer::default();
-        buffer.push(&tone(500, 0.0), RATE, None).expect("tampon");
+        buffer.push(&tone(500, 0.0), RATE, None).expect("buffer");
         assert_eq!(buffer.buffered_ms(), 500);
         assert_eq!(buffer.take().len(), 8000);
         assert_eq!(buffer.buffered_ms(), 0);

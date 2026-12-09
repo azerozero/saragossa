@@ -127,7 +127,7 @@ class SDK(unittest.TestCase):
     def test_anthropic_unknown_model_reaches_http_error(self):
         self.status = 404
         self.response = {"type": "error", "error": {
-            "type": "not_found_error", "message": "modèle inconnu"}}
+            "type": "not_found_error", "message": "unknown model"}}
         self.matrix.unknown(True)
         self.assert_temperature_on_wire()
 

@@ -1,4 +1,4 @@
-//! Shim Anthropic Messages pour `saragossa serve`.
+//! Anthropic Messages shim for `saragossa serve`.
 
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,7 +39,7 @@ pub(super) fn handle_anthropic_messages<S: Write>(
     }
 }
 
-/// Même conversion Messages et même encodage que la génération, sans budget de sortie.
+/// Same Messages conversion and encoding as generation, without an output budget.
 pub(super) fn handle_count_tokens<S: Write>(
     stream: &mut S,
     state: &ServeState,
@@ -54,7 +54,7 @@ pub(super) fn handle_count_tokens<S: Write>(
     send_json(stream, 200, &json!({"input_tokens": count}), Vec::new())
 }
 
-/// Le comptage ne doit pas transformer une modalité inconnue en texte JSON.
+/// Counting must not turn an unknown modality into JSON text.
 fn validate_count_body(body: &[u8]) -> ServeResult<()> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|_| ServeError::Http("comptage Anthropic: JSON invalide".into()))?;
@@ -80,7 +80,7 @@ fn validate_count_body(body: &[u8]) -> ServeResult<()> {
                 Some("tool_result") if !system => content(&block["content"], true)?,
                 _ => {
                     return Err(ServeError::not_implemented(
-                        "comptage Anthropic: bloc non textuel ou invalide",
+                        "Anthropic counting: non-text or invalid block",
                     ))
                 }
             }
@@ -96,8 +96,8 @@ fn validate_count_body(body: &[u8]) -> ServeResult<()> {
     Ok(())
 }
 
-/// Convertit un corps Messages en requête chat : (chat, clé de session,
-/// streaming demandé).
+/// Converts a Messages body into a chat request: (chat, session key,
+/// streaming requested).
 pub(super) fn anthropic_chat(
     body: &[u8],
     session_header: Option<&str>,
@@ -141,7 +141,7 @@ where
 
 fn parse_anthropic_messages_request(body: &[u8]) -> ServeResult<AnthropicMessagesRequest> {
     serde_json::from_slice(body)
-        .map_err(|e| ServeError::json("désérialisation messages Anthropic", e))
+        .map_err(|e| ServeError::json("Anthropic messages deserialization", e))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -185,7 +185,7 @@ impl AnthropicMessagesRequest {
     fn to_chat_request(&self) -> ServeResult<ChatCompletionRequest> {
         let max_tokens = self
             .max_tokens
-            .ok_or_else(|| ServeError::Http("max_tokens Anthropic requis".to_string()))?;
+            .ok_or_else(|| ServeError::Http("Anthropic max_tokens required".to_string()))?;
         let mut messages = Vec::new();
         let system = system_to_text(self.system.as_ref());
         if !system.is_empty() {
@@ -258,7 +258,7 @@ impl AnthropicInputMessage {
             "assistant" => Ok(vec![assistant_message(self.content.as_ref())?]),
             "user" => user_content_to_wire_messages(self.content.as_ref()),
             _ => Err(ServeError::Http(format!(
-                "rôle Anthropic non supporté: {}",
+                "unsupported Anthropic role: {}",
                 self.role
             ))),
         }
@@ -448,8 +448,8 @@ fn system_to_text(content: Option<&AnthropicContent>) -> String {
 }
 
 fn filter_system_text(text: &str) -> String {
-    // Claude Code transmet parfois cet en-tête comme bloc system synthétique;
-    // le modèle local ne doit pas le traiter comme instruction utilisateur.
+    // Claude Code sometimes forwards this header as a synthetic system block;
+    // the local model must not treat it as a user instruction.
     text.lines()
         .filter(|line| {
             !line
@@ -495,15 +495,15 @@ fn assistant_message(content: Option<&AnthropicContent>) -> ServeResult<WireMess
             let id = block["id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServeError::Http("tool_use sans id".into()))?;
+                .ok_or_else(|| ServeError::Http("tool_use without id".into()))?;
             let name = block["name"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ServeError::Http("tool_use sans name".into()))?;
+                .ok_or_else(|| ServeError::Http("tool_use without name".into()))?;
             let input = block
                 .get("input")
                 .filter(|v| v.is_object())
-                .ok_or_else(|| ServeError::Http("tool_use input doit être un objet".into()))?;
+                .ok_or_else(|| ServeError::Http("tool_use input must be an object".into()))?;
             let raw = canonical_json::to_string(
                 &json!({"id":id,"type":"function","function":{"name":name,"arguments":input}}),
             );
@@ -583,7 +583,7 @@ fn tool_result_text(value: &Value) -> ServeResult<Option<String>> {
         .or_else(|| object.get("id"))
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| ServeError::Http("tool_result sans tool_use_id".to_string()))?;
+        .ok_or_else(|| ServeError::Http("tool_result without tool_use_id".to_string()))?;
     Ok(Some(
         object
             .get("content")
@@ -595,7 +595,7 @@ fn tool_result_text(value: &Value) -> ServeResult<Option<String>> {
 fn convert_tools(tools: &[Value]) -> ServeResult<Vec<super::protocol::DeclaredTool>> {
     tools.iter().enumerate().map(|(index, tool)| {
         let name = tool.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ServeError::Http(format!("tools[{index}] sans name")))?;
+            .ok_or_else(|| ServeError::Http(format!("tools[{index}] without name")))?;
         let parameters = tool.get("input_schema").or_else(|| tool.get("parameters")).cloned().unwrap_or_else(|| json!({"type":"object"}));
         let value = json!({"type":"function","function":{"name":name,"description":tool.get("description").and_then(Value::as_str).unwrap_or(""),"parameters":parameters}});
         Ok(super::protocol::DeclaredTool { json: canonical_json::to_string(&value), value })
@@ -610,7 +610,7 @@ fn anthropic_tool_choice(choice: Option<&Value>) -> ServeResult<Option<Value>> {
         Some("auto") => Ok(Some(json!("auto"))),
         Some("none") => Ok(Some(json!("none"))),
         Some("any" | "tool") => Err(ServeError::Http(
-            "tool_choice forcé non pris en charge ; utiliser auto".into(),
+            "forced tool_choice is not supported; use auto".into(),
         )),
         _ => Err(ServeError::Http("tool_choice Anthropic invalide".into())),
     }
@@ -628,7 +628,7 @@ fn send_anthropic_sse_streaming<S: Write>(
     sink.finish(result)
 }
 
-/// Réponse SSE Anthropic Messages d'un client.
+/// Anthropic Messages SSE response for one client.
 pub(super) struct AnthropicSse<'a, S> {
     stream: &'a mut S,
     started: bool,
@@ -714,7 +714,7 @@ impl<S: Write> CompletionSink for AnthropicSse<'_, S> {
                     }),
                 )?;
             }
-            // NOTE: l'API Messages n'expose pas de logprobs.
+            // NOTE: the Messages API does not expose logprobs.
             CompletionStreamEvent::Logprob(_) => {}
         }
         self.flush()
@@ -837,7 +837,7 @@ fn write_anthropic_sse_event<S: Write, T: Serialize>(
     bytes.extend_from_slice(b"\n\n");
     stream
         .write_all(&bytes)
-        .map_err(|e| ServeError::io("écriture SSE Anthropic", e))
+        .map_err(|e| ServeError::io("Anthropic SSE write", e))
 }
 
 fn anthropic_stop_reason(completion: &ServedCompletion, has_tool_use: bool) -> &'static str {

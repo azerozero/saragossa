@@ -1,20 +1,19 @@
-//! Rechargement SIGHUP des limites sûres à chaud et de la liste des modèles.
+//! SIGHUP reload of the limits that are safe to change live, and of the model list.
 //!
-//! Chaud : `serve.read_timeout_secs` (nouvelles connexions),
-//! `serve.max_tokens_cap` (prochaine requête), `serve.idle_unload_secs`
-//! (prochain tour d'attente du moteur), `serve.max_tok_s` et
-//! `serve.gpu_share` (prochain token ou command buffer ; en cédage automatique,
-//! la part basse reste jusqu'au retour d'inactivité) et `[[models]]` : la liste
-//! acceptée sert `/v1/models` aussitôt, le thread moteur l'applique entre deux
-//! requêtes (`ServeState::set_models`), donc une requête en cours finit sur son
-//! modèle avant qu'il soit déchargé.
-//! Limites : une référence HF nue est refusée à chaud (chemin local avec
-//! `config.json` requis, sauf alias déjà servi) ; modifier un modèle (même
-//! alias, autre chemin) vide son cache de préfixe et ses sessions, comme tout
-//! déchargement. Le reste du profil est lu une
-//! fois (caches, files, pools à `OnceLock`) : si une autre clé change, tout le
-//! rechargement est refusé avec la liste des clés, rien n'est appliqué.
-//! La CLI garde sa priorité : les options sont réanalysées avec le nouveau profil.
+//! Hot: `serve.read_timeout_secs` (new connections), `serve.max_tokens_cap`
+//! (next request), `serve.idle_unload_secs` (next idle wait of the engine),
+//! `serve.max_tok_s` and `serve.gpu_share` (next token or command buffer; under
+//! automatic yielding, the low share stays until idleness returns) and
+//! `[[models]]`: the accepted list serves `/v1/models` right away, and the
+//! engine thread applies it between two requests (`ServeState::set_models`), so
+//! a request in progress finishes on its model before it is unloaded.
+//! Limits: a bare HF reference is refused live (a local path with `config.json`
+//! is required, unless the alias is already served); changing a model (same
+//! alias, other path) empties its prefix cache and its sessions, like any
+//! unload. The rest of the profile is read once (caches, queues, `OnceLock`
+//! pools): if any other key changes, the whole reload is refused with the list
+//! of keys and nothing is applied.
+//! The CLI keeps its priority: the options are parsed again with the new profile.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -25,23 +24,23 @@ use saragossa::runtime_flags::{Profile, Resolved, HOT_KEYS};
 
 use super::args::{config_from_entry, ServeArgs, ServeModelConfig};
 
-// 0 = aucune valeur rechargée : on garde celle du lancement.
+// 0 = no reloaded value: keep the one from launch.
 static READ_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(0);
 static MAX_TOKENS_CAP: AtomicUsize = AtomicUsize::new(0);
-// Délai d'inactivité avant déchargement, 0 = jamais ; écrit au lancement puis par SIGHUP.
+// Idle delay before unloading, 0 = never; written at launch, then by SIGHUP.
 static IDLE_UNLOAD_SECS: AtomicU64 = AtomicU64::new(0);
 
-/// Délai d'inactivité courant en secondes (0 : déchargement désactivé).
+/// Current idle delay in seconds (0: unloading disabled).
 pub(super) fn idle_unload_secs() -> u64 {
     IDLE_UNLOAD_SECS.load(Ordering::Relaxed)
 }
 
-/// Publie le délai d'inactivité du lancement.
+/// Publishes the idle delay from launch.
 pub(super) fn set_idle_unload_secs(secs: u64) {
     IDLE_UNLOAD_SECS.store(secs, Ordering::Relaxed);
 }
 
-/// Timeout de lecture courant, `launch` tant qu'aucun rechargement n'a eu lieu.
+/// Current read timeout, `launch` until a reload has happened.
 pub(super) fn read_timeout(launch: Duration) -> Duration {
     match READ_TIMEOUT_SECS.load(Ordering::Relaxed) {
         0 => launch,
@@ -49,7 +48,7 @@ pub(super) fn read_timeout(launch: Duration) -> Duration {
     }
 }
 
-/// Plafond `max_tokens` courant, `launch` tant qu'aucun rechargement n'a eu lieu.
+/// Current `max_tokens` cap, `launch` until a reload has happened.
 pub(super) fn max_tokens_cap(launch: usize) -> usize {
     match MAX_TOKENS_CAP.load(Ordering::Relaxed) {
         0 => launch,
@@ -57,8 +56,8 @@ pub(super) fn max_tokens_cap(launch: usize) -> usize {
     }
 }
 
-// Liste de modèles acceptée (None avant la fin du lancement) et celle que le
-// thread moteur n'a pas encore appliquée.
+// Accepted model list (None before launch completes) and the one the engine
+// thread has not applied yet.
 static MODELS: Mutex<Option<Vec<ServeModelConfig>>> = Mutex::new(None);
 static PENDING: Mutex<Option<Vec<ServeModelConfig>>> = Mutex::new(None);
 
@@ -68,16 +67,16 @@ fn lock(
     slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Sérialise les tests qui lisent ou écrivent les listes globales.
+/// Serializes the tests that read or write the global lists.
 #[cfg(test)]
 pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Déclare la liste du lancement, HF résolus ; avant, SIGHUP est refusé.
+/// Declares the launch list, with HF references resolved; before that, SIGHUP is refused.
 pub(super) fn set_launch_models(models: &[ServeModelConfig]) {
     *lock(&MODELS) = Some(models.to_vec());
 }
 
-/// Identifiants servis par `/v1/models`, `launch` tant qu'aucun rechargement.
+/// Ids served by `/v1/models`, `launch` until a reload.
 pub(super) fn model_ids(launch: &[String]) -> Vec<String> {
     match &*lock(&MODELS) {
         Some(models) => models.iter().map(|m| m.id.clone()).collect(),
@@ -85,16 +84,16 @@ pub(super) fn model_ids(launch: &[String]) -> Vec<String> {
     }
 }
 
-/// Liste acceptée que le moteur doit encore appliquer, une seule fois. Elle
-/// devient la liste de `/v1/models` ici, quand le moteur la prend.
+/// Accepted list that the engine still has to apply, exactly once. It becomes
+/// the `/v1/models` list here, when the engine takes it.
 #[cfg(test)]
 pub(super) fn take_pending_models() -> Option<Vec<ServeModelConfig>> {
     take_pending_generation().map(|(_, models)| models)
 }
 
-/// Prend la liste en attente avec la génération que la prise publie.
+/// Takes the pending list together with the generation that the take publishes.
 fn take_pending_generation() -> Option<(u64, Vec<ServeModelConfig>)> {
-    // Ordre des verrous : PENDING puis MODELS, comme `effective_models`.
+    // Lock order: PENDING then MODELS, like `effective_models`.
     let mut pending = lock(&PENDING);
     let models = pending.take()?;
     *lock(&MODELS) = Some(models.clone());
@@ -102,12 +101,12 @@ fn take_pending_generation() -> Option<(u64, Vec<ServeModelConfig>)> {
     Some((generation, models))
 }
 
-/// Listes publiées par une prise, que chaque moteur applique une fois.
+/// Lists published by a take, which each engine applies once.
 static APPLIED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Liste qu'un moteur ayant appliqué la génération `seen` doit appliquer :
-/// celle qu'il prend en attente, ou la dernière publiée par un autre moteur.
-/// À un seul moteur, c'est exactement l'ancienne prise unique.
+/// List that an engine which applied generation `seen` must apply: the one it
+/// takes from pending, or the last one published by another engine. With a
+/// single engine, this is exactly the former single take.
 pub(super) fn sync_models(seen: &mut u64) -> Option<Vec<ServeModelConfig>> {
     let mut models = take_pending_generation().map(|(generation, models)| {
         *seen = generation;
@@ -122,17 +121,17 @@ pub(super) fn sync_models(seen: &mut u64) -> Option<Vec<ServeModelConfig>> {
     models
 }
 
-/// Dernière liste acceptée, appliquée ou non : base du prochain rechargement.
+/// Last accepted list, applied or not: the base of the next reload.
 fn effective_models() -> Option<Vec<ServeModelConfig>> {
     lock(&PENDING).clone().or_else(|| lock(&MODELS).clone())
 }
 
-/// Un même modèle : alias et chemin identiques (sinon retrait + ajout).
+/// Same model: identical alias and path (otherwise removal + addition).
 pub(super) fn same_model(a: &ServeModelConfig, b: &ServeModelConfig) -> bool {
     a.id == b.id && a.path == b.path
 }
 
-/// Ids retirés et ajoutés de `old` à `new` ; un modèle modifié figure dans les deux.
+/// Ids removed and added from `old` to `new`; a modified model appears in both.
 pub(super) fn diff_models(
     old: &[ServeModelConfig],
     new: &[ServeModelConfig],
@@ -146,12 +145,12 @@ pub(super) fn diff_models(
     (only(old, new), only(new, old))
 }
 
-/// Valide toute la liste ; une référence HF nue n'est jamais résolue à chaud :
-/// elle n'est acceptée que si son alias est déjà servi (chemin résolu gardé),
-/// les autres chemins doivent être des dossiers avec un `config.json` lisible.
-/// NOTE: ces chemins viennent du profil TOML de l'opérateur, qui est de confiance :
-/// aucun confinement n'est ajouté, le profil a les droits de l'utilisateur serveur. Toutes les erreurs
-/// sont listées.
+/// Validates the whole list; a bare HF reference is never resolved live: it is
+/// accepted only if its alias is already served (the resolved path is kept),
+/// and the other paths must be directories with a readable `config.json`.
+/// NOTE: these paths come from the operator's TOML profile, which is trusted:
+/// no confinement is added, since the profile has the rights of the server
+/// user. All errors are listed.
 fn validate_models(
     mut wanted: Vec<ServeModelConfig>,
     current: &[ServeModelConfig],
@@ -165,11 +164,7 @@ fn validate_models(
             }
         }
         if let Err(e) = readable_dir(&model.path) {
-            errors.push(format!(
-                "modèle {}: {}: {e}",
-                model.id,
-                model.path.display()
-            ));
+            errors.push(format!("model {}: {}: {e}", model.id, model.path.display()));
         }
     }
     if errors.is_empty() {
@@ -183,10 +178,10 @@ fn readable_dir(path: &Path) -> std::io::Result<()> {
     std::fs::File::open(path.join("config.json")).map(|_| ())
 }
 
-/// Nouveau profil, clés modifiées, ids de modèles retirés et ajoutés.
+/// New profile, changed keys, ids of removed and added models.
 type Reloaded = (Profile, Vec<&'static str>, (Vec<String>, Vec<String>));
 
-/// Relit le profil et publie les clés chaudes ; erreur = rien n'a changé.
+/// Re-reads the profile and publishes the hot keys; an error means nothing changed.
 fn reload(
     source: Option<&str>,
     sets: &[String],
@@ -195,7 +190,7 @@ fn reload(
     current_models: &[ServeModelConfig],
 ) -> Result<Reloaded, String> {
     if source.is_none() {
-        return Err("aucun profil chargé, rien à recharger".to_string());
+        return Err("no profile loaded, nothing to reload".to_string());
     }
     let next = Resolved::resolve(source, sets)
         .map_err(|e| e.to_string())?
@@ -206,12 +201,12 @@ fn reload(
         .filter(|key| !HOT_KEYS.contains(key))
         .collect();
     if !frozen.is_empty() {
-        return Err(format!("redémarrage requis pour {frozen:?}"));
+        return Err(format!("restart required for {frozen:?}"));
     }
     let args = ServeArgs::parse_with(&next, cli.to_vec()).map_err(|e| e.to_string())?;
-    // Base : la liste du lancement (CLI, prompt, TOML) ; sans `[[models]]` dans
-    // le profil rien ne change. Sinon les modèles venus du TOML précédent sont
-    // remplacés par ceux du nouveau, ceux de la CLI ou du prompt restent.
+    // Base: the launch list (CLI, prompt, TOML); without `[[models]]` in the
+    // profile nothing changes. Otherwise the models from the previous TOML are
+    // replaced by those of the new one, and those from the CLI or the prompt stay.
     let models = if next.models.is_empty() {
         current_models.to_vec()
     } else {
@@ -231,8 +226,8 @@ fn reload(
     let diff = diff_models(current_models, &models);
     READ_TIMEOUT_SECS.store(args.read_timeout.as_secs(), Ordering::Relaxed);
     MAX_TOKENS_CAP.store(args.max_tokens_cap, Ordering::Relaxed);
-    // `env_var` relit le profil installé au lancement : au rechargement, la
-    // valeur du nouveau profil gagne, sauf CLI ou variable d'environnement.
+    // `env_var` re-reads the profile installed at launch: on reload, the new
+    // profile's value wins, unless set by the CLI or an environment variable.
     let pinned = |flag: &str, env: &str| {
         cli.iter().any(|a| a == flag)
             || [env.to_string(), env.replacen("SARAGOSSA_", "RETI_", 1)]
@@ -255,7 +250,7 @@ fn reload(
             },
         );
     }
-    // Sans variable d'environnement, la CLI réanalysée épingle déjà `--gpu-share`.
+    // Without an environment variable, the re-parsed CLI already pins `--gpu-share`.
     if changed.contains(&"serve.gpu_share") {
         super::auto_yield::set_configured(args.gpu_share.unwrap_or(100));
     }
@@ -265,21 +260,21 @@ fn reload(
     Ok((next, changed, diff))
 }
 
-// Un bit par numéro de signal levé et pas encore consommé.
+// One bit per raised signal number that has not been consumed yet.
 #[cfg(unix)]
 static RAISED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
-    // NOTE: un RMW atomique sans verrou, seule opération du gestionnaire.
+    // NOTE: a lock-free atomic RMW, the handler's only operation.
     RAISED.fetch_or(1 << signal, Ordering::Relaxed);
 }
 
-/// Remplace l'action de `signal` par la levée d'un drapeau, lu par [`take`].
+/// Replaces the action of `signal` with raising a flag, read by [`take`].
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub(super) fn trap(signal: libc::c_int) {
-    // SAFETY: le gestionnaire ne fait qu'un `fetch_or` atomique, async-signal-safe.
+    // SAFETY: the handler only does an atomic `fetch_or`, which is async-signal-safe.
     unsafe {
         libc::signal(
             signal,
@@ -288,13 +283,13 @@ pub(super) fn trap(signal: libc::c_int) {
     }
 }
 
-/// Consomme le drapeau de `signal` : vrai s'il a été levé depuis le dernier appel.
+/// Consumes the flag of `signal`: true if it was raised since the last call.
 #[cfg(unix)]
 pub(super) fn take(signal: libc::c_int) -> bool {
     RAISED.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) != 0
 }
 
-/// Installe le gestionnaire SIGHUP et son thread de rechargement.
+/// Installs the SIGHUP handler and its reload thread.
 #[cfg(unix)]
 pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>, profile: Profile) {
     trap(libc::SIGHUP);
@@ -306,17 +301,17 @@ pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>,
                 continue;
             }
             let Some(models) = effective_models() else {
-                eprintln!("saragossa serve: rechargement refusé: lancement en cours");
+                eprintln!("saragossa serve: reload refused: launch in progress");
                 continue;
             };
             match reload(source.as_deref(), &sets, &cli, &current, &models) {
                 Ok((next, changed, (removed, added))) => {
                     eprintln!(
-                        "saragossa serve: profil rechargé, clés modifiées {changed:?}, modèles retirés {removed:?} ajoutés {added:?}"
+                        "saragossa serve: profile reloaded, changed keys {changed:?}, models removed {removed:?} added {added:?}"
                     );
                     current = next;
                 }
-                Err(message) => eprintln!("saragossa serve: rechargement refusé: {message}"),
+                Err(message) => eprintln!("saragossa serve: reload refused: {message}"),
             }
         }
     });
@@ -329,12 +324,12 @@ pub(super) fn watch(_: Option<String>, _: Vec<String>, _: Vec<String>, _: Profil
 mod tests {
     use super::*;
 
-    // Les atomiques sont globales au processus : `reload` les écrit, donc tout
-    // test qui l'appelle ou les lit prend TEST_LOCK.
+    // The atomics are process-global: `reload` writes them, so any test that
+    // calls it or reads them takes TEST_LOCK.
     #[test]
     fn hot_keys_apply_and_frozen_keys_are_refused() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Les atomiques sont globales : les remettre à 0 même en cas d'échec.
+        // The atomics are global: reset them to 0 even on failure.
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -344,10 +339,10 @@ mod tests {
         }
         let _reset = Reset;
         let dir = std::env::temp_dir().join(format!("saragossa-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        std::fs::create_dir_all(&dir).expect("temporary directory");
         let file = dir.join("p.toml");
         let path = file.to_str().expect("utf8").to_string();
-        let write = |text: &str| std::fs::write(&file, text).expect("écriture");
+        let write = |text: &str| std::fs::write(&file, text).expect("write");
         write("[serve]\nqueue = 4\nmax_tokens_cap = 100\n");
         let current = Resolved::resolve(Some(&path), &[]).expect("profil").profile;
         assert_eq!(max_tokens_cap(4096), 4096);
@@ -364,7 +359,7 @@ mod tests {
         write("[serve]\nqueue = 9\nmax_tokens_cap = 10\n");
         let error = reload(Some(&path), &[], &[], &next, &[]).expect_err("froid");
         assert!(error.contains("serve.queue"), "{error}");
-        assert_eq!(max_tokens_cap(4096), 50, "refus sans effet partiel");
+        assert_eq!(max_tokens_cap(4096), 50, "refusal has no partial effect");
 
         write("[serve\n");
         assert!(reload(Some(&path), &[], &[], &next, &[]).is_err());
@@ -390,7 +385,7 @@ mod tests {
         assert_eq!(diff_models(&old, &old), (vec![], vec![]));
     }
 
-    // Un seul test touche aux listes globales MODELS et PENDING.
+    // Only one test touches the global MODELS and PENDING lists.
     #[test]
     fn idle_unload_secs_follows_the_reloaded_profile() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,16 +397,16 @@ mod tests {
         }
         let _reset = Reset;
         let dir = std::env::temp_dir().join(format!("saragossa-idle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        std::fs::create_dir_all(&dir).expect("temporary directory");
         let file = dir.join("p.toml");
         let path = file.to_str().expect("utf8").to_string();
-        let write = |text: &str| std::fs::write(&file, text).expect("écriture");
+        let write = |text: &str| std::fs::write(&file, text).expect("write");
         write("[serve]\nidle_unload_secs = 60\n");
         let (second, _, _) = reload(Some(&path), &[], &[], &Profile::default(), &[]).expect("60");
         assert_eq!(idle_unload_secs(), 60);
         write("[serve]\n");
         reload(Some(&path), &[], &[], &second, &[]).expect("0");
-        assert_eq!(idle_unload_secs(), 0, "60 puis 0 : le nouveau profil gagne");
+        assert_eq!(idle_unload_secs(), 0, "60 then 0: the new profile wins");
     }
 
     #[test]
@@ -426,10 +421,10 @@ mod tests {
         }
         let _reset = Reset;
         let dir = std::env::temp_dir().join(format!("saragossa-share-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        std::fs::create_dir_all(&dir).expect("temporary directory");
         let file = dir.join("p.toml");
         let path = file.to_str().expect("utf8").to_string();
-        let write = |text: &str| std::fs::write(&file, text).expect("écriture");
+        let write = |text: &str| std::fs::write(&file, text).expect("write");
         let rate = || saragossa::decode_max_tokens_per_s().map(f64::round);
         write("[serve]\nmax_tok_s = 20.0\ngpu_share = 50\n");
         let (first, _, _) = reload(Some(&path), &[], &[], &Profile::default(), &[]).expect("1");
@@ -442,9 +437,9 @@ mod tests {
         assert_eq!(
             (rate(), saragossa::gpu_share()),
             (None, 100),
-            "clés retirées"
+            "keys removed"
         );
-        // La CLI épingle les deux, l'environnement épingle max_tok_s.
+        // The CLI pins both, the environment pins max_tok_s.
         write("[serve]\nmax_tok_s = 30.0\ngpu_share = 60\n");
         let cli = ["--gpu-share", "40", "--max-tok-s", "10"].map(String::from);
         reload(Some(&path), &[], &cli, &third, &[]).expect("CLI");
@@ -460,9 +455,9 @@ mod tests {
     fn idle_unload_env_pins_the_delay_under_both_names() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("saragossa-idle-env-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        std::fs::create_dir_all(&dir).expect("temporary directory");
         let file = dir.join("p.toml");
-        std::fs::write(&file, "[serve]\nidle_unload_secs = 60\n").expect("écriture");
+        std::fs::write(&file, "[serve]\nidle_unload_secs = 60\n").expect("write");
         let path = file.to_str().expect("utf8").to_string();
         struct Reset;
         impl Drop for Reset {
@@ -478,7 +473,11 @@ mod tests {
             super::super::args::with_env(name, "7", || {
                 reload(Some(&path), &[], &[], &Profile::default(), &[]).expect(name);
             });
-            assert_eq!(idle_unload_secs(), 7, "{name} prime sur le profil rechargé");
+            assert_eq!(
+                idle_unload_secs(),
+                7,
+                "{name} takes precedence over the reloaded profile"
+            );
             IDLE_UNLOAD_SECS.store(0, Ordering::Relaxed);
         }
     }
@@ -486,7 +485,7 @@ mod tests {
     #[test]
     fn model_list_is_atomic_and_applied_by_the_engine() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Listes globales : les vider même en cas d'échec.
+        // Global lists: empty them even on failure.
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -506,7 +505,7 @@ mod tests {
         }
         let file = dir.join("p.toml");
         let path = file.to_str().expect("utf8").to_string();
-        let write = |text: String| std::fs::write(&file, text).expect("écriture");
+        let write = |text: String| std::fs::write(&file, text).expect("write");
         let toml = |entries: &[(&str, &Path)]| {
             entries
                 .iter()
@@ -526,31 +525,31 @@ mod tests {
         write(toml(&[("a", &a), ("b", &b)]));
         let current = Resolved::resolve(Some(&path), &[]).expect("profil").profile;
 
-        // Erreur atomique : un chemin illisible bloque aussi l'ajout valide.
+        // Atomic error: an unreadable path also blocks the valid addition.
         write(toml(&[("a", &a), ("c", &b), ("d", &dir.join("absent"))]));
         let error = reload(Some(&path), &[], &[], &current, &start).expect_err("refus");
-        assert!(error.contains("modèle d"), "{error}");
+        assert!(error.contains("model d"), "{error}");
         assert!(take_pending_models().is_none());
-        assert_eq!(model_ids(&[]), ["a", "b"], "ancien état gardé");
+        assert_eq!(model_ids(&[]), ["a", "b"], "previous state kept");
 
-        // Retrait de b : /v1/models le perd aussitôt, le moteur l'applique ensuite.
+        // Removal of b: /v1/models drops it right away, the engine applies it afterwards.
         write(toml(&[("a", &a)]));
         let (_, _, (removed, added)) =
             reload(Some(&path), &[], &[], &current, &start).expect("retrait");
         assert_eq!((removed, added), (vec!["b".to_string()], vec![]));
-        assert_eq!(model_ids(&[]), ["a", "b"], "publié par le moteur seulement");
+        assert_eq!(model_ids(&[]), ["a", "b"], "published by the engine only");
         let pending = take_pending_models().expect("liste en attente");
         assert_eq!(pending.len(), 1);
         assert_eq!(model_ids(&[]), ["a"]);
         assert!(take_pending_models().is_none());
 
-        // Modèle choisi au prompt : ni CLI ni TOML, il survit aux rechargements.
+        // Model chosen at the prompt: neither CLI nor TOML, it survives reloads.
         let picked = model("p", a.to_str().expect("utf8"));
         let launch = [start[0].clone(), picked.clone()];
         write(String::new());
         let bare = Resolved::resolve(Some(&path), &[]).expect("profil").profile;
         reload(Some(&path), &[], &[], &bare, &launch).expect("sans [[models]]");
-        assert!(take_pending_models().is_none(), "liste intacte");
+        assert!(take_pending_models().is_none(), "list intact");
         write(toml(&[("b", &b)]));
         reload(Some(&path), &[], &[], &bare, &launch).expect("avec [[models]]");
         let ids: Vec<_> = take_pending_models()
@@ -560,14 +559,14 @@ mod tests {
             .collect();
         assert_eq!(ids, ["a", "p", "b"]);
 
-        // Deux moteurs : le premier prend la liste, le second applique la
-        // liste publiée, une fois chacun.
+        // Two engines: the first takes the list, the second applies the published
+        // list, once each.
         let mut first = APPLIED_GENERATION.load(Ordering::Acquire);
         let mut second = first;
         *lock(&PENDING) = Some(launch.to_vec());
         let len = |models: Option<Vec<ServeModelConfig>>| models.map(|models| models.len());
         assert_eq!(len(sync_models(&mut first)), Some(2));
-        assert_eq!(model_ids(&[]), ["a", "p"], "publiée par la prise");
+        assert_eq!(model_ids(&[]), ["a", "p"], "published by the take");
         assert_eq!(len(sync_models(&mut second)), Some(2));
         assert_eq!(len(sync_models(&mut first)), None);
         assert_eq!(len(sync_models(&mut second)), None);

@@ -270,7 +270,7 @@ fn list_code_blocks_stay_literal_across_all_delta_boundaries() {
                 ("    ", "    ", ""),
             ] {
                 let literal = format!("{prefix}{fence}\n{indent}{call}\n{close_indent}{fence}\n");
-                // Un appel réel après le bloc vérifie aussi la sortie du contexte littéral.
+                // A real call after the block also checks the exit from the literal context.
                 let text = format!("{literal}{call}");
                 let parsed = ToolOutputParser::new(family, tools(), true).parse(&text);
                 assert_eq!(parsed.content, literal, "{text}");
@@ -393,8 +393,8 @@ fn only_safe_fences_end_literal_blocks_in_complete_and_streaming_output() {
                 let literal = format!(
                     "{open_prefix}{fence}\n{unsafe_prefix}{fence}\n{call}\n{safe_prefix}{fence}"
                 );
-                // Le contre-exemple seul ne doit émettre aucun appel. Une clôture
-                // sûre terminée autorise ensuite exactement un nouvel appel.
+                // The counter-example alone must emit no call. A completed safe
+                // closing fence then allows exactly one new call.
                 for (text, expected_content, expected_calls) in [
                     (literal.clone(), literal.clone(), 0),
                     (format!("{literal}  \n{call}"), format!("{literal}  \n"), 1),

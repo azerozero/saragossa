@@ -1,4 +1,4 @@
-//! Une session HTTP/3 WebTransport par flux DFN3, un stream bidirectionnel fiable.
+//! One HTTP/3 WebTransport session per DFN3 stream, one reliable bidirectional stream.
 use super::super::dispatch::Front;
 use super::async_io::{announced, deadline, drained, draining, error, Drain, Worker};
 use super::pcm::{Config, MAX_FRAME};
@@ -8,9 +8,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use web_transport_quinn::{RecvStream, SendStream};
 
-/// Endpoint sur `socket` déjà liée, ou héritée d'un relais (`inherited`), au
-/// loopback. Une socket héritée n'est lue qu'après l'annonce « prêt » : avant,
-/// les datagrammes restent au parent. Appel depuis un runtime tokio.
+/// Endpoint on an already bound `socket`, or one inherited from a relay
+/// (`inherited`), on loopback. An inherited socket is only read after the "ready" announcement: before that,
+/// the datagrams stay with the parent. Called from a tokio runtime.
 pub(super) fn bind(
     socket: std::net::UdpSocket,
     front: &Front,
@@ -50,14 +50,14 @@ pub(super) fn bind(
         .map_err(|_| error("verrou certificat"))? = Some(identity.info);
     Ok(endpoint)
 }
-/// Socket UDP partagée en relais. Successeur : lue seulement après son
-/// annonce « prêt ». Parent : plus lue une fois le successeur prêt (les
-/// datagrammes lui reviennent), mais émet encore ses CONNECTION_CLOSE.
+/// UDP socket shared across a relay. Successor: read only after its
+/// "ready" announcement. Parent: no longer read once the successor is ready (the
+/// datagrams go to it), but still sends its CONNECTION_CLOSE.
 #[derive(Debug)]
 struct Relayed {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     gated: bool,
-    /// Réveil du driver quand l'annonce lève la barrière.
+    /// Driver wake-up when the announcement lifts the barrier.
     waker: std::sync::Mutex<Option<std::task::Waker>>,
 }
 impl quinn::AsyncUdpSocket for Relayed {
@@ -80,8 +80,8 @@ impl quinn::AsyncUdpSocket for Relayed {
             if let Ok(mut waker) = self.waker.lock() {
                 *waker = Some(cx.waker().clone());
             }
-            // NOTE: relu après l'inscription du réveil, sinon une annonce
-            // entre les deux lectures serait perdue.
+            // NOTE: re-read after the wake-up is registered, otherwise an announcement
+            // between the two reads would be lost.
             if !announced() {
                 return Poll::Pending;
             }
@@ -101,8 +101,8 @@ impl quinn::AsyncUdpSocket for Relayed {
         self.inner.may_fragment()
     }
 }
-/// Accepte jusqu'au relais ; ferme alors toutes les sessions (H3_NO_ERROR),
-/// qui ne migrent pas : les clients se reconnectent chez le successeur.
+/// Accepts until the relay; then closes all sessions (H3_NO_ERROR),
+/// which do not migrate: clients reconnect to the successor.
 pub(super) async fn listen(
     endpoint: quinn::Endpoint,
     front: Arc<Front>,
@@ -150,7 +150,7 @@ pub(super) async fn listen(
         }
     }
     if draining() {
-        // Laisse partir les CONNECTION_CLOSE avant l'arrêt du runtime.
+        // Let the CONNECTION_CLOSE frames go out before the runtime stops.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.wait_idle()).await;
     }
 }
@@ -159,7 +159,7 @@ pub(super) async fn session(conn: quinn::Connection, front: Arc<Front>) -> Serve
     if request.url.path() != "/v1/audio/enhance/wt" {
         return reject(request, http::StatusCode::NOT_FOUND).await;
     }
-    // Origin comme WS : une page tierce ne doit pas piloter l'endpoint local.
+    // Origin as for WS: a third-party page must not drive the local endpoint.
     if request
         .headers
         .get("origin")
@@ -167,9 +167,9 @@ pub(super) async fn session(conn: quinn::Connection, front: Arc<Front>) -> Serve
     {
         return reject(request, http::StatusCode::FORBIDDEN).await;
     }
-    // Jeton : en-tête Authorization, sinon sous-protocole `bearer.<jeton>`, sinon
-    // `?token=` (les navigateurs ne posent aucun en-tête sur WebTransport ; le
-    // sous-protocole y est préférable). Jamais journalisé : l'URL n'est pas loguée.
+    // Token: Authorization header, else `bearer.<token>` subprotocol, else
+    // `?token=` (browsers cannot set any header on WebTransport; the
+    // subprotocol is preferable there). Never logged: the URL is not logged.
     let mut query = Vec::new();
     let mut query_token = None;
     for (key, value) in request.url.query_pairs() {
@@ -231,17 +231,17 @@ pub(super) async fn session(conn: quinn::Connection, front: Arc<Front>) -> Serve
         result
     }
     .await;
-    session.close(if result.is_ok() { 0 } else { 1 }, b"fin du flux");
+    session.close(if result.is_ok() { 0 } else { 1 }, b"end of stream");
     result
 }
-/// Laisse le client lire le statut avant de fermer la connexion QUIC.
+/// Lets the client read the status before closing the QUIC connection.
 async fn reject(
     request: web_transport_quinn::Request,
     status: http::StatusCode,
 ) -> ServeResult<()> {
     let conn = request.conn().clone();
     deadline(request.reject(status)).await?;
-    // Un client qui ne ferme pas est libéré par le délai d'inactivité.
+    // A client that does not close is released by the idle timeout.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
     Ok(())
 }
@@ -255,7 +255,7 @@ async fn pump(
         deadline(recv.read_exact(&mut length)).await?;
         let length = u32::from_le_bytes(length) as usize;
         if length > MAX_FRAME {
-            return Err(error("trame WebTransport trop grande"));
+            return Err(error("WebTransport frame too large"));
         }
         if length == 0 {
             break;
@@ -267,9 +267,9 @@ async fn pump(
             write_frame(send, &output).await?;
         }
     }
-    // FIN est obligatoire après le terminateur : pas de suffixe audio ignoré.
+    // FIN is mandatory after the terminator: no trailing audio is silently ignored.
     if deadline(recv.read(&mut [0; 1])).await?.is_some() {
-        return Err(error("données après fin PCM"));
+        return Err(error("data after PCM end"));
     }
     let output = worker.process(None).await?;
     if !output.is_empty() {
@@ -281,8 +281,8 @@ async fn pump(
     Ok(())
 }
 pub(super) async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> ServeResult<()> {
-    // Le rééchantillonnage 8 -> 48 kHz peut agrandir la réponse ; chaque trame
-    // réseau reste bornée, indépendamment de la taille du vecteur du worker.
+    // 8 -> 48 kHz resampling can enlarge the response; each network frame
+    // stays bounded, regardless of the size of the worker's vector.
     if bytes.is_empty() {
         return deadline(send.write_all(&0_u32.to_le_bytes())).await;
     }

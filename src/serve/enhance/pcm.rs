@@ -1,4 +1,4 @@
-//! PCM mono commun aux transports duplex, sans accumulation de l'audio.
+//! Mono PCM shared by the duplex transports, without accumulating the audio.
 use super::*;
 
 pub(super) const MAX_FRAME: usize = 16 * 1024;
@@ -21,18 +21,18 @@ impl Config {
                     float = Some(match value {
                         "s16" => false,
                         "f32" => true,
-                        _ => return Err(invalid("format s16 ou f32 requis")),
+                        _ => return Err(invalid("format s16 or f32 required")),
                     });
                 }
-                _ => return Err(invalid("paramètre inconnu ou répété")),
+                _ => return Err(invalid("unknown or repeated parameter")),
             }
         }
         let rate = rate
             .filter(|r| (8000..=192000).contains(r))
-            .ok_or_else(|| invalid("rate requis entre 8000 et 192000"))?;
+            .ok_or_else(|| invalid("rate required between 8000 and 192000"))?;
         Ok(Self {
             rate,
-            float: float.ok_or_else(|| invalid("format requis"))?,
+            float: float.ok_or_else(|| invalid("format required"))?,
         })
     }
 }
@@ -57,7 +57,7 @@ impl<'a> Pcm<'a> {
     }
     pub fn push(&mut self, bytes: &[u8]) -> ServeResult<Vec<u8>> {
         if bytes.len() > MAX_FRAME {
-            return Err(invalid("trame PCM trop grande"));
+            return Err(invalid("PCM frame too large"));
         }
         self.pending.extend_from_slice(bytes);
         let width = if self.config.float { 4 } else { 2 };
@@ -81,7 +81,7 @@ impl<'a> Pcm<'a> {
     }
     pub fn finish(&mut self) -> ServeResult<Vec<u8>> {
         if !self.pending.is_empty() {
-            return Err(invalid("échantillon PCM tronqué"));
+            return Err(invalid("truncated PCM sample"));
         }
         let mut output = self.denoise.push(&self.resampler.finish())?;
         output.extend(self.denoise.finish()?);
@@ -99,7 +99,7 @@ impl<'a> Pcm<'a> {
     }
 }
 #[cfg(any(feature = "ws", feature = "webtransport"))]
-/// Origin d'un navigateur sur la machine locale, quel que soit le port.
+/// Browser Origin on the local machine, whatever the port.
 pub(in crate::serve) fn loopback_origin(origin: &str) -> bool {
     let Some(rest) = origin
         .strip_prefix("http://")

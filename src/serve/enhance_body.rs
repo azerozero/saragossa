@@ -1,4 +1,4 @@
-//! Cadrage duplex borné des corps HTTP et de la partie WAV multipart.
+//! Bounded duplex framing of HTTP bodies and the multipart WAV part.
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Cursor, Read, Write};
 
@@ -6,7 +6,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Corps HTTP déchunké. Une lecture ne dépasse jamais le chunk courant.
+/// Dechunked HTTP body. A read never goes past the current chunk.
 pub(super) struct Body<'a, S> {
     pub(super) socket: &'a mut S,
     prefix: Cursor<Vec<u8>>,
@@ -39,7 +39,7 @@ impl<'a, S: Read + Write> Body<'a, S> {
         loop {
             let mut byte = [0];
             if self.raw_read(&mut byte)? == 0 {
-                return Err(invalid("corps HTTP tronqué"));
+                return Err(invalid("truncated HTTP body"));
             }
             line.push(byte[0]);
             if line.ends_with(b"\r\n") {
@@ -47,7 +47,7 @@ impl<'a, S: Read + Write> Body<'a, S> {
                 return Ok(line);
             }
             if line.len() >= 1024 {
-                return Err(invalid("ligne chunked trop longue"));
+                return Err(invalid("chunked line too long"));
             }
         }
     }
@@ -60,18 +60,18 @@ impl<S: Read + Write> Read for Body<'_, S> {
         }
         if self.chunked && self.remaining == 0 {
             if self.separator && !self.line()?.is_empty() {
-                return Err(invalid("séparateur chunked invalide"));
+                return Err(invalid("invalid chunked separator"));
             }
             let line = self.line()?;
             let size = line.split(|b| *b == b';').next().unwrap_or_default();
             if size.is_empty() || !size.iter().all(u8::is_ascii_hexdigit) {
-                return Err(invalid("taille chunked invalide"));
+                return Err(invalid("invalid chunked size"));
             }
             self.remaining = u64::from_str_radix(
-                std::str::from_utf8(size).map_err(|_| invalid("taille chunked invalide"))?,
+                std::str::from_utf8(size).map_err(|_| invalid("invalid chunked size"))?,
                 16,
             )
-            .map_err(|_| invalid("taille chunked débordée"))?;
+            .map_err(|_| invalid("chunked size overflow"))?;
             self.separator = true;
             if self.remaining == 0 {
                 let mut total = 0;
@@ -79,7 +79,7 @@ impl<S: Read + Write> Read for Body<'_, S> {
                     let trailer = self.line()?;
                     total += trailer.len() + 2;
                     if total > 65536 {
-                        return Err(invalid("trailers trop grands"));
+                        return Err(invalid("trailers too large"));
                     }
                     if trailer.is_empty() {
                         break;
@@ -101,7 +101,7 @@ impl<S: Read + Write> Read for Body<'_, S> {
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "corps HTTP tronqué",
+                "truncated HTTP body",
             ));
         }
         self.remaining -= n as u64;
@@ -117,7 +117,7 @@ impl<S: Write> Write for Body<'_, S> {
     }
 }
 
-/// Le délimiteur de la partie reste dans une fenêtre de 74 octets au plus.
+/// The part delimiter stays within a window of at most 74 bytes.
 pub(super) struct Multipart<R> {
     inner: BufReader<R>,
     delimiter: Vec<u8>,
@@ -144,7 +144,7 @@ impl<R: Read + Write> Multipart<R> {
         let mut bytes = vec![0; opening.len()];
         this.inner.read_exact(&mut bytes)?;
         if bytes != opening.as_bytes() {
-            return Err(invalid("délimiteur multipart absent"));
+            return Err(invalid("multipart delimiter missing"));
         }
         loop {
             if this.file_header()? {
@@ -152,7 +152,7 @@ impl<R: Read + Write> Multipart<R> {
             }
             this.skip_field()?;
             if this.suffix()? == *b"--" {
-                return Err(invalid("champ multipart file requis"));
+                return Err(invalid("multipart file field required"));
             }
             this.done = false;
         }
@@ -161,7 +161,7 @@ impl<R: Read + Write> Multipart<R> {
         self.metadata_budget = self
             .metadata_budget
             .checked_sub(1)
-            .ok_or_else(|| invalid("métadonnées multipart trop grandes"))?;
+            .ok_or_else(|| invalid("multipart metadata too large"))?;
         Ok(())
     }
     fn file_header(&mut self) -> io::Result<bool> {
@@ -173,7 +173,7 @@ impl<R: Read + Write> Multipart<R> {
             headers.push(byte[0]);
         }
         let text =
-            std::str::from_utf8(&headers).map_err(|_| invalid("en-tête multipart invalide"))?;
+            std::str::from_utf8(&headers).map_err(|_| invalid("invalid multipart header"))?;
         Ok(text
             .lines()
             .filter_map(|line| line.split_once(':'))
@@ -196,7 +196,7 @@ impl<R: Read + Write> Multipart<R> {
         let mut suffix = [0; 2];
         self.inner.read_exact(&mut suffix)?;
         if suffix != *b"--" && suffix != *b"\r\n" {
-            return Err(invalid("fin multipart invalide"));
+            return Err(invalid("invalid multipart end"));
         }
         Ok(suffix)
     }
@@ -243,8 +243,8 @@ impl<R: Read + Write> Read for Multipart<R> {
                 out[n] = byte;
                 n += 1;
             }
-            // Ne pas attendre 8 Kio supplémentaires : rend ce qui est déjà
-            // reçu au lecteur WAV, qui choisit la taille du prochain hop.
+            // Do not wait for another 8 KiB: hand what has already been
+            // received to the WAV reader, which picks the size of the next hop.
             if self.inner.buffer().is_empty() {
                 break;
             }

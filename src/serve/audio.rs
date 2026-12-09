@@ -1,23 +1,23 @@
-//! Endpoints audio OpenAI-compatibles de `saragossa serve`.
+//! OpenAI-compatible audio endpoints of `saragossa serve`.
 //!
-//! - `POST /v1/audio/transcriptions` et la session incrémentale
-//!   `/v1/audio/transcriptions/stream` : voir [`super::stt`], qui emprunte le
-//!   modèle Whisper de cet état.
-//! - `POST /v1/audio/diarization` : diarisation Nemotron-3-Diarization, même
-//!   multipart (`file` = WAV, `response_format` = `json` par défaut ou `rttm`),
-//!   réponse `{"duration", "segments": [{"speaker", "start", "end"}]}`.
-//! - `POST /v1/audio/speech` : TTS Qwen3, requête JSON `{"model", "input", "voice"?,
-//!   "response_format"?, "stream"?}` : WAV (défaut) ou `pcm` (s16le mono, débit
-//!   dans `X-Saragossa-Audio-Sample-Rate`), complet ou chunked avec `stream: true`.
-//!   `mp3`, `opus`, `aac` et `flac` répondent 400 (aucun encodeur pur Rust).
-//!   Une voix OpenAI (`alloy`…) absente du modèle retombe sur la voix par
-//!   défaut ; toute autre voix inconnue répond 400 avec la liste des voix.
+//! - `POST /v1/audio/transcriptions` and the incremental session
+//!   `/v1/audio/transcriptions/stream`: see [`super::stt`], which borrows the
+//!   Whisper model of this state.
+//! - `POST /v1/audio/diarization`: Nemotron-3-Diarization diarization, same
+//!   multipart (`file` = WAV, `response_format` = `json` by default or `rttm`),
+//!   response `{"duration", "segments": [{"speaker", "start", "end"}]}`.
+//! - `POST /v1/audio/speech`: Qwen3 TTS, JSON request `{"model", "input", "voice"?,
+//!   "response_format"?, "stream"?}`: WAV (default) or `pcm` (s16le mono, rate
+//!   in `X-Saragossa-Audio-Sample-Rate`), complete or chunked with `stream: true`.
+//!   `mp3`, `opus`, `aac` and `flac` answer 400 (no pure Rust encoder).
+//!   An OpenAI voice (`alloy`...) missing from the model falls back to the
+//!   default voice; any other unknown voice answers 400 with the voice list.
 //!
-//! - `POST /v1/audio/enhance` (extension saragossa) : débruitage DeepFilterNet3,
-//!   WAV/multipart en duplex, réponse WAV mono 48 kHz : voir [`super::enhance`].
+//! - `POST /v1/audio/enhance` (saragossa extension): DeepFilterNet3 denoising,
+//!   duplex WAV/multipart, mono 48 kHz WAV response: see [`super::enhance`].
 //!
-//! Les modèles sont opt-in (`--stt-model`, `--tts-model`) et chargés paresseusement
-//! au premier appel : sans configuration, la route renvoie une erreur 400 claire.
+//! The models are opt-in (`--stt-model`, `--tts-model`) and loaded lazily
+//! on the first call: without configuration, the route returns a clear 400 error.
 
 #[cfg(feature = "tts")]
 use std::io::Cursor;
@@ -64,21 +64,21 @@ use std::sync::Arc;
 #[cfg(feature = "stt")]
 use std::sync::Mutex;
 
-/// Budget minimal conservé pour les clauses courtes.
+/// Minimum budget kept for short clauses.
 #[cfg(feature = "tts")]
 const MIN_TTS_MAX_FRAMES: usize = 160;
-/// Surcharge du cap de frames TTS pour les entrées longues.
+/// Override of the TTS frame cap for long inputs.
 #[cfg(feature = "tts")]
 const TTS_MAX_FRAMES_ENV: &str = "SARAGOSSA_TTS_MAX_FRAMES";
 #[cfg(feature = "stt")]
 const STT_NOT_CONFIGURED: &str =
-    "endpoint STT non configuré: relancez saragossa serve avec --stt-model <dir>";
+    "endpoint STT not configured: restart saragossa serve with --stt-model <dir>";
 #[cfg(feature = "tts")]
 const TTS_NOT_CONFIGURED: &str =
-    "endpoint TTS non configuré: relancez saragossa serve avec --tts-model <dir>";
+    "endpoint TTS not configured: restart saragossa serve with --tts-model <dir>";
 
-/// Etat audio d'un moteur : slots STT/TTS chargés à la demande, poids
-/// partagés entre moteurs par le registre `SharedWeights`.
+/// Audio state of one engine: STT/TTS slots loaded on demand, weights
+/// shared between engines through the `SharedWeights` registry.
 pub(super) struct AudioState {
     #[cfg(any(feature = "stt", feature = "tts", feature = "diar"))]
     shared: SharedWeights,
@@ -92,19 +92,19 @@ pub(super) struct AudioState {
     tts: TtsSlot,
     #[cfg(feature = "denoise")]
     enhance_path: Option<PathBuf>,
-    /// Sessions STT à entrée incrémentale, indépendantes du modèle chargé et
-    /// communes aux moteurs : deux morceaux d'une session peuvent tomber sur
-    /// deux moteurs.
+    /// STT sessions with incremental input, independent of the loaded model and
+    /// shared by the engines: two chunks of one session may land on
+    /// two engines.
     #[cfg(feature = "stt")]
     pub(super) stt_sessions: Arc<Mutex<super::stt::SttSessions>>,
-    /// Tour du morceau STT streamé en cours (moteurs multiples), attendu avant
-    /// de toucher aux sessions.
+    /// Turn of the streamed STT chunk in progress (multiple engines), awaited before
+    /// touching the sessions.
     #[cfg(feature = "stt")]
     pub(super) stt_turn: Option<super::shared::SttTicket>,
 }
 
-/// Modèle audio et son exécuteur Metal, partagés entre moteurs : l'exécuteur
-/// garde les poids GPU dérivés, le scratch y est cloisonné par moteur.
+/// Audio model and its Metal executor, shared between engines: the executor
+/// keeps the derived GPU weights, and the scratch is partitioned per engine.
 #[cfg(any(feature = "stt", feature = "diar"))]
 struct AudioModel<M> {
     model: M,
@@ -153,14 +153,14 @@ struct SttSlot {
 struct TtsSlot {
     path: Option<PathBuf>,
     model: Option<Arc<TtsModel>>,
-    /// Voix (après repli) et graine de la requête en cours, posées par
-    /// `configure_voice` et installées en portée autour de chaque synthèse.
+    /// Voice (after fallback) and seed of the current request, set by
+    /// `configure_voice` and installed in scope around each synthesis.
     voice: Option<String>,
     seed: Option<u64>,
 }
 
-// Seule la synthèse est substituable : les tests conservent le choix WAV/PCM
-// du gestionnaire de production, sans charger de poids ni initialiser Metal.
+// Only synthesis is replaceable: the tests keep the production handler's WAV/PCM
+// choice, without loading weights or initializing Metal.
 #[cfg(feature = "tts")]
 pub(super) trait SpeechSynthesis {
     fn configure_voice(
@@ -182,13 +182,13 @@ pub(super) trait SpeechSynthesis {
 }
 
 impl AudioState {
-    /// Construit l'état audio depuis les chemins CLI, sans charger les poids.
+    /// Builds the audio state from the CLI paths, without loading the weights.
     #[cfg(test)]
     pub(super) fn new(args: &ServeArgs) -> Self {
         Self::with_shared(args, &super::shared::EngineShared::default())
     }
 
-    /// Construit l'état audio d'un moteur sur les poids et sessions communs.
+    /// Builds the audio state of one engine on the shared weights and sessions.
     pub(super) fn with_shared(args: &ServeArgs, shared: &super::shared::EngineShared) -> Self {
         #[cfg(not(any(feature = "stt", feature = "tts", feature = "diar")))]
         let _ = shared;
@@ -223,15 +223,15 @@ impl AudioState {
         }
     }
 
-    /// Abandonne les modèles et sessions chargés (après une panique du moteur) ;
-    /// ils se rechargent à la prochaine requête.
+    /// Drops the loaded models and sessions (after an engine panic);
+    /// they reload on the next request.
     pub(super) fn invalidate(&mut self) {
         self.unload_models();
-        // NOTE: les sessions sont communes aux moteurs : une panique les vide
-        // pour tous, comme le faisait le moteur unique.
+        // NOTE: the sessions are shared by the engines: a panic empties them
+        // for everyone, as the single engine used to.
         #[cfg(feature = "stt")]
         {
-            // Empoisonnées par la panique elle-même : remises à neuf.
+            // Poisoned by the panic itself: reset.
             *self
                 .stt_sessions
                 .lock()
@@ -241,9 +241,9 @@ impl AudioState {
         }
     }
 
-    /// Libère les modèles audio, pas les sessions STT : elles ne portent pas de
-    /// poids et un client peut les reprendre avant leur TTL. Vrai si un modèle
-    /// était chargé.
+    /// Frees the audio models, not the STT sessions: they carry no
+    /// weights and a client can resume them before their TTL. True if a model
+    /// was loaded.
     pub(super) fn unload_models(&mut self) -> bool {
         let mut was_loaded = false;
         #[cfg(feature = "stt")]
@@ -266,25 +266,25 @@ impl AudioState {
         self.enhance_path.clone()
     }
 
-    /// Transcrit des échantillons mono 16 kHz avec le backend Whisper.
+    /// Transcribes mono 16 kHz samples with the Whisper backend.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le modèle STT n'est pas configuré ou si l'inférence échoue.
+    /// Returns an error if the STT model is not configured or if inference fails.
     #[cfg(feature = "stt")]
     pub(super) fn transcribe(&mut self, samples: &[f32], lang: &str) -> ServeResult<String> {
         self.with_stt(|model, runtime| Ok(model.transcribe(samples, lang, runtime)?.0))
     }
 
-    /// Comme [`Self::with_stt`], en prêtant aussi les sessions incrémentales.
+    /// Like [`Self::with_stt`], also lending the incremental sessions.
     ///
-    /// ponytail: le verrou des sessions est tenu pendant l'inférence du
-    /// morceau (STT streamé sérialisé entre moteurs) ; sortir la session du
-    /// verrou si plusieurs flux STT incrémentaux doivent avancer en parallèle.
+    /// ponytail: the sessions lock is held during the inference of the
+    /// chunk (streamed STT serialized between engines); take the session out of the
+    /// lock if several incremental STT streams must progress in parallel.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le modèle STT n'est pas configuré, ou celle de `use_model`.
+    /// Returns an error if the STT model is not configured, or the one from `use_model`.
     #[cfg(feature = "stt")]
     pub(super) fn with_stt_sessions<T>(
         &mut self,
@@ -301,15 +301,15 @@ impl AudioState {
         let mut sessions = self
             .stt_sessions
             .lock()
-            .map_err(|_| ServeError::args("sessions STT empoisonnées"))?;
+            .map_err(|_| ServeError::args("poisoned STT sessions"))?;
         use_model(&loaded.model, loaded.forward_runtime(), &mut sessions)
     }
 
-    /// Charge Whisper si besoin, puis prête le modèle et son runtime.
+    /// Loads Whisper if needed, then lends the model and its runtime.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le modèle STT n'est pas configuré, ou celle de `use_model`.
+    /// Returns an error if the STT model is not configured, or the one from `use_model`.
     #[cfg(feature = "stt")]
     pub(super) fn with_stt<T>(
         &mut self,
@@ -331,19 +331,19 @@ impl AudioState {
             .ok_or_else(|| ServeError::args(STT_NOT_CONFIGURED))?;
         if !path.is_dir() {
             return Err(ServeError::args(format!(
-                "dossier modèle STT introuvable: {}",
+                "STT model directory not found: {}",
                 path.display()
             )));
         }
         #[cfg(not(gpu_metal))]
         if self.backend == RuntimeKind::Metal {
             return Err(ServeError::args(
-                "backend metal STT indisponible dans ce build — recompile avec --features metal",
+                "Metal STT backend unavailable in this build: rebuild with --features metal",
             ));
         }
         let backend = self.backend;
-        // L'exécuteur Metal vit avec le modèle : `ForwardRuntime::metal`
-        // l'emprunte à chaque transcription.
+        // The Metal executor lives with the model: `ForwardRuntime::metal`
+        // borrows it on each transcription.
         let loaded = self.shared.get_or_load("stt", &path, || {
             eprintln!("saragossa serve loading STT model path={}", path.display());
             AudioModel::load(WhisperModel::from_model_dir(&path)?, backend)
@@ -352,11 +352,11 @@ impl AudioState {
         Ok(loaded)
     }
 
-    /// Diarise des échantillons mono 16 kHz avec son exécuteur Metal.
+    /// Diarizes mono 16 kHz samples with its Metal executor.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le modèle n'est pas configuré ou si l'inférence échoue.
+    /// Returns an error if the model is not configured or if inference fails.
     #[cfg(feature = "diar")]
     pub(super) fn diarize(
         &mut self,
@@ -367,13 +367,13 @@ impl AudioState {
             None => {
                 let path = self.diar.path.clone().ok_or_else(|| {
                     ServeError::args(
-                        "endpoint diarisation non configuré: relancez saragossa serve avec --diar-model <dir>",
+                        "endpoint diarization not configured: restart saragossa serve with --diar-model <dir>",
                     )
                 })?;
                 #[cfg(not(gpu_metal))]
                 if self.backend == RuntimeKind::Metal {
                     return Err(ServeError::args(
-                        "backend metal diarisation indisponible — recompiler avec --features metal",
+                        "Metal diarization backend unavailable: rebuild with --features metal",
                     ));
                 }
                 let backend = self.backend;
@@ -409,7 +409,7 @@ impl AudioState {
             .ok_or_else(|| ServeError::args(TTS_NOT_CONFIGURED))?;
         if !path.is_dir() {
             return Err(ServeError::args(format!(
-                "dossier modèle TTS introuvable: {}",
+                "TTS model directory not found: {}",
                 path.display()
             )));
         }
@@ -421,7 +421,7 @@ impl AudioState {
         Ok(model)
     }
 
-    /// Modèle TTS chargé, avec la voix et la graine de la requête en portée.
+    /// TTS model loaded, with the voice and seed of the current request in scope.
     #[cfg(feature = "tts")]
     fn tts_with_voice(&mut self) -> ServeResult<(Arc<TtsModel>, Option<String>, Option<u64>)> {
         let model = self.ensure_tts_loaded()?;
@@ -438,8 +438,8 @@ impl SpeechSynthesis for AudioState {
     ) -> ServeResult<Option<String>> {
         let model = self.ensure_tts_loaded()?;
         self.tts.seed = seed;
-        // La résolution valide la voix sans toucher au modèle partagé ; la
-        // portée effective est posée autour de chaque synthèse.
+        // Resolution validates the voice without touching the shared model; the
+        // effective scope is set around each synthesis.
         match model.with_request_voice(voice, seed, || ()) {
             Ok(_) => {
                 self.tts.voice = voice.map(str::to_owned);
@@ -453,11 +453,11 @@ impl SpeechSynthesis for AudioState {
                     let voices = &model.assets.model_config.talker_config.spk_id;
                     return Err(unknown_voice(requested, voices.keys()));
                 }
-                // Le défaut est résolu à nouveau pour ne pas conserver la voix
-                // d'une requête précédente. Un défaut invalide reste une erreur.
+                // The default is resolved again so as not to keep the voice
+                // of a previous request. An invalid default remains an error.
                 model.with_request_voice(None, seed, || ())?;
                 self.tts.voice = None;
-                eprintln!("saragossa serve TTS: {cause} ; repli sur serena");
+                eprintln!("saragossa serve TTS: {cause} ; falling back to serena");
                 Ok(Some(requested.to_owned()))
             }
         }
@@ -487,8 +487,8 @@ impl SpeechSynthesis for AudioState {
     }
 }
 
-/// Budget de trames de `/v1/audio/speech` pour `text`, surcharge comprise :
-/// `/v1/realtime` synthétise ses clauses avec le même budget.
+/// Frame budget of `/v1/audio/speech` for `text`, override included:
+/// `/v1/realtime` synthesizes its clauses with the same budget.
 #[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
 pub(super) fn speech_max_frames(text: &str) -> usize {
     tts_max_frames(
@@ -497,8 +497,8 @@ pub(super) fn speech_max_frames(text: &str) -> usize {
     )
 }
 
-/// Voix de l'API OpenAI : un client qui n'en connaît pas d'autre (Open WebUI,
-/// SDK) obtient la voix par défaut plutôt qu'une erreur.
+/// OpenAI API voices: a client that knows no other (Open WebUI,
+/// SDK) gets the default voice rather than an error.
 #[cfg(feature = "tts")]
 const OPENAI_VOICES: [&str; 13] = [
     "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
@@ -512,13 +512,13 @@ fn is_openai_voice(voice: &str) -> bool {
         .any(|known| known.eq_ignore_ascii_case(voice))
 }
 
-/// Erreur 400 d'une voix hors modèle, avec les voix disponibles triées.
+/// 400 error for a voice outside the model, with the available voices sorted.
 #[cfg(feature = "tts")]
 fn unknown_voice<'a>(requested: &str, voices: impl Iterator<Item = &'a String>) -> ServeError {
     let mut voices: Vec<&str> = voices.map(String::as_str).collect();
     voices.sort_unstable();
     ServeError::Http(format!(
-        "voix inconnue {requested:?} pour ce modèle TTS; voix disponibles: {}",
+        "unknown voice {requested:?} for this TTS model; available voices: {}",
         voices.join(", ")
     ))
 }
@@ -527,16 +527,16 @@ fn unknown_voice<'a>(requested: &str, voices: impl Iterator<Item = &'a String>) 
 #[cfg(feature = "tts")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AudioContainer {
-    /// WAV PCM s16 mono, défaut.
+    /// Mono s16 PCM WAV, default.
     Wav,
-    /// PCM s16le mono brut, comme `response_format: "pcm"` d'OpenAI.
+    /// Raw mono s16le PCM, like OpenAI's `response_format: "pcm"`.
     Pcm,
 }
 
 #[cfg(feature = "tts")]
 impl AudioContainer {
-    /// Sans `response_format` : WAV, ou PCM en flux (comportement historique
-    /// de `stream: true`). OpenAI choisirait mp3, que saragossa n'encode pas.
+    /// Without `response_format`: WAV, or streamed PCM (historical behavior
+    /// of `stream: true`). OpenAI would pick mp3, which saragossa does not encode.
     fn parse(value: Option<&str>, stream: bool) -> ServeResult<Self> {
         match value.map(str::to_ascii_lowercase).as_deref() {
             None if stream => Ok(Self::Pcm),
@@ -544,11 +544,11 @@ impl AudioContainer {
             Some("pcm") => Ok(Self::Pcm),
             Some("mp3" | "opus" | "aac" | "flac") => Err(ServeError::InvalidParameter {
                 param: "response_format",
-                message: "seuls wav et pcm sont produits (aucun encodeur mp3, opus, aac ou flac pur Rust embarqué)",
+                message: "only wav and pcm are produced (no pure Rust mp3, opus, aac or flac encoder is bundled)",
             }),
             Some(_) => Err(ServeError::InvalidParameter {
                 param: "response_format",
-                message: "valeurs acceptées: wav, pcm",
+                message: "accepted values: wav, pcm",
             }),
         }
     }
@@ -561,12 +561,12 @@ impl AudioContainer {
     }
 }
 
-/// Sortie demandée par une requête `/v1/audio/speech`.
+/// Output requested by a `/v1/audio/speech` request.
 #[cfg(feature = "tts")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SpeechFormat {
     pub(super) container: AudioContainer,
-    /// Corps chunked émis pendant la synthèse (`stream: true`).
+    /// Chunked body emitted during synthesis (`stream: true`).
     pub(super) stream: bool,
 }
 
@@ -595,7 +595,7 @@ pub(super) fn handle_diarization<S: Write>(
     let content_type = content_type
         .ok_or_else(|| ServeError::Http("Content-Type multipart/form-data requis".to_string()))?;
     let boundary = extract_boundary(content_type).ok_or_else(|| {
-        ServeError::Http("boundary multipart absente du Content-Type".to_string())
+        ServeError::Http("multipart boundary missing from the Content-Type".to_string())
     })?;
     let fields = parse_multipart(body, &boundary)?;
     let file = fields
@@ -627,7 +627,7 @@ pub(super) fn handle_speech<S: Write>(
     handle_speech_with(
         stream,
         body,
-        // Nom canonique depuis l'origine : pas d'alias `RETI_` à honorer ici.
+        // Canonical name since the beginning: no `RETI_` alias to honor here.
         saragossa::runtime_flags::env_var_exact(TTS_MAX_FRAMES_ENV).as_deref(),
         |stream, text, max_frames, format, voice, seed| {
             let fallback = audio.configure_voice(voice, seed)?;
@@ -639,7 +639,7 @@ pub(super) fn handle_speech<S: Write>(
                     fallback.as_deref(),
                 );
             }
-            // Le chargement peut encore produire une erreur HTTP avant les en-têtes.
+            // Loading may still produce an HTTP error before the headers.
             let sample_rate = audio.stream_sample_rate()?;
             send_speech_stream(
                 stream,
@@ -652,8 +652,8 @@ pub(super) fn handle_speech<S: Write>(
     )
 }
 
-// L'injection permet de vérifier les arguments transmis par la route sans
-// charger de poids ni initialiser Metal.
+// Injection lets the test check the arguments passed by the route without
+// loading weights or initializing Metal.
 #[cfg(feature = "tts")]
 fn handle_speech_with<S: Write>(
     stream: &mut S,
@@ -669,9 +669,9 @@ fn handle_speech_with<S: Write>(
     ) -> ServeResult<()>,
 ) -> ServeResult<()> {
     let request: SpeechRequest = serde_json::from_slice(body)
-        .map_err(|e| ServeError::json("désérialisation audio/speech", e))?;
+        .map_err(|e| ServeError::json("audio/speech deserialization", e))?;
     let container = AudioContainer::parse(request.response_format.as_deref(), request.stream)?;
-    // `audio` (défaut OpenAI) est le flux d'octets bruts servi ici ; pas de SSE.
+    // `audio` (OpenAI default) is the raw byte stream served here; no SSE.
     if request
         .stream_format
         .as_deref()
@@ -679,13 +679,13 @@ fn handle_speech_with<S: Write>(
     {
         return Err(ServeError::InvalidParameter {
             param: "stream_format",
-            message: "seul 'audio' est pris en charge",
+            message: "only 'audio' is supported",
         });
     }
     let input = request.input.trim();
     if input.is_empty() {
         return Err(ServeError::Http(
-            "champ 'input' requis pour audio/speech".to_string(),
+            "'input' field required for audio/speech".to_string(),
         ));
     }
     synthesize(
@@ -701,8 +701,8 @@ fn handle_speech_with<S: Write>(
     )
 }
 
-// Valeur fournie par le client : échapper les contrôles et l'UTF-8 pour ne
-// jamais injecter une ligne HTTP. Les noms usuels (alloy, nova…) restent tels quels.
+// Client-supplied value: escape control characters and UTF-8 so as to
+// never inject an HTTP line. Usual names (alloy, nova...) stay as they are.
 #[cfg(feature = "tts")]
 fn voice_fallback_header(voice: Option<&str>) -> Option<(&'static str, String)> {
     voice.map(|voice| {
@@ -758,14 +758,14 @@ fn send_speech<S: Write>(
     )?;
     stream
         .write_all(&audio)
-        .map_err(|e| ServeError::io("écriture réponse audio", e))?;
+        .map_err(|e| ServeError::io("audio response write", e))?;
     stream
         .flush()
-        .map_err(|e| ServeError::io("flush réponse audio", e))
+        .map_err(|e| ServeError::io("audio response flush", e))
 }
 
-// L'écriture reste synchrone sur le thread moteur : pas de producteur détaché
-// ni de file audio non bornée. Les sockets ont déjà un timeout d'écriture.
+// Writing stays synchronous on the engine thread: no detached producer
+// nor unbounded audio queue. Sockets already have a write timeout.
 #[cfg(feature = "tts")]
 fn send_speech_stream<S: Write>(
     stream: &mut S,
@@ -797,29 +797,29 @@ fn send_speech_stream<S: Write>(
         )?;
         if container == AudioContainer::Wav {
             write_chunk(stream, &streaming_wav_header(sample_rate))
-                .map_err(|e| ServeError::io("en-tête WAV streamé", e))?;
+                .map_err(|e| ServeError::io("streamed WAV header", e))?;
         }
         stream
             .flush()
-            .map_err(|e| ServeError::io("flush en-têtes PCM", e))?;
+            .map_err(|e| ServeError::io("PCM headers flush", e))?;
         let output = synthesize(&mut |samples| {
             write_pcm_chunk(stream, samples).map_err(|source| saragossa::InferError::Io {
                 path: PathBuf::from("/v1/audio/speech"),
                 source,
             })
         })?;
-        // Le budget atteint n'est connu qu'après la génération : trailer HTTP.
+        // The reached budget is only known after generation: HTTP trailer.
         write!(
             stream,
             "0\r\nX-Saragossa-TTS-Frame-Limit-Reached: {}\r\nX-Saragossa-TTS-Stop-Reason: {}\r\n\r\n",
             output.frame_limit_reached, output.stop_reason.as_str()
         )
         .and_then(|()| stream.flush())
-        .map_err(|e| ServeError::io("fin réponse PCM", e))
+        .map_err(|e| ServeError::io("PCM response end", e))
     })();
     if let Err(error) = result {
-        // Une réponse a pu commencer, même si l'écriture des en-têtes a échoué.
-        // Fermer sans chunk terminal signale la troncature ; pas de second HTTP.
+        // A response may have started, even if writing the headers failed.
+        // Closing without a terminal chunk signals truncation; no second HTTP response.
         eprintln!("saragossa serve audio stream interrompu: {error}");
     }
     Ok(())
@@ -849,8 +849,8 @@ fn pcm_s16le(samples: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// En-tête WAV PCM s16 mono d'un flux de longueur inconnue : tailles RIFF et
-/// data à `u32::MAX`, convention des lecteurs pour un WAV streamé.
+/// Mono s16 PCM WAV header of a stream of unknown length: RIFF and
+/// data sizes at `u32::MAX`, the readers' convention for a streamed WAV.
 #[cfg(feature = "tts")]
 fn streaming_wav_header(sample_rate: u32) -> [u8; 44] {
     let mut header = [0_u8; 44];
@@ -881,23 +881,23 @@ pub(super) fn pcm_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
 }
 
-/// Requête `/v1/audio/speech` : `voice` sélectionne un locuteur CustomVoice.
+/// `/v1/audio/speech` request: `voice` selects a CustomVoice speaker.
 #[derive(Debug, Deserialize)]
 #[cfg(feature = "tts")]
 struct SpeechRequest {
-    /// Texte à synthétiser.
+    /// Text to synthesize.
     input: String,
     #[serde(default)]
     voice: Option<String>,
     #[serde(default)]
     seed: Option<u64>,
-    /// Corps chunked émis pendant la synthèse au lieu d'un fichier complet.
+    /// Chunked body emitted during synthesis instead of a complete file.
     #[serde(default)]
     stream: bool,
-    /// `wav` (défaut) ou `pcm` ; les autres formats OpenAI répondent 400.
+    /// `wav` (default) or `pcm`; the other OpenAI formats answer 400.
     #[serde(default)]
     response_format: Option<String>,
-    /// `audio` seul (défaut OpenAI) ; `sse` répond 400.
+    /// `audio` only (OpenAI default); `sse` answers 400.
     #[serde(default)]
     stream_format: Option<String>,
 }
@@ -915,13 +915,13 @@ pub(super) fn send_text<S: Write>(stream: &mut S, text: &str) -> ServeResult<()>
     )?;
     stream
         .write_all(body)
-        .map_err(|e| ServeError::io("écriture réponse texte", e))?;
+        .map_err(|e| ServeError::io("text response write", e))?;
     stream
         .flush()
-        .map_err(|e| ServeError::io("flush réponse texte", e))
+        .map_err(|e| ServeError::io("text response flush", e))
 }
 
-// Les cibles fuzz et le serveur exécutent le même décodeur, sans copie.
+// The fuzz targets and the server run the same decoder, without a copy.
 #[cfg(any(feature = "diar", all(test, feature = "stt", feature = "tts")))]
 use saragossa::wire_audio::text_field;
 #[cfg(any(feature = "stt", feature = "diar"))]
@@ -945,7 +945,7 @@ pub(super) fn audio_to_mono_16k(bytes: &[u8]) -> ServeResult<Vec<f32>> {
     saragossa::wire_audio::audio_to_mono_16k(bytes).map_err(|e| ServeError::Http(e.0))
 }
 
-/// Encode des échantillons mono f32 en WAV PCM i16 en mémoire.
+/// Encodes mono f32 samples as an in-memory PCM i16 WAV.
 #[cfg(feature = "tts")]
 fn mono_f32_to_wav(samples: &[f32], sample_rate: u32) -> ServeResult<Vec<u8>> {
     let spec = WavSpec {
@@ -957,16 +957,16 @@ fn mono_f32_to_wav(samples: &[f32], sample_rate: u32) -> ServeResult<Vec<u8>> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = WavWriter::new(&mut cursor, spec)
-            .map_err(|e| ServeError::Http(format!("initialisation WAV: {e}")))?;
+            .map_err(|e| ServeError::Http(format!("WAV initialization: {e}")))?;
         for &sample in samples {
             let value = pcm_i16(sample);
             writer
                 .write_sample(value)
-                .map_err(|e| ServeError::Http(format!("écriture sample WAV: {e}")))?;
+                .map_err(|e| ServeError::Http(format!("WAV sample write: {e}")))?;
         }
         writer
             .finalize()
-            .map_err(|e| ServeError::Http(format!("finalisation WAV: {e}")))?;
+            .map_err(|e| ServeError::Http(format!("WAV finalization: {e}")))?;
     }
     Ok(cursor.into_inner())
 }
@@ -1099,7 +1099,7 @@ mod tests {
             let split = response
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
-                .expect("invariant: réponse HTTP avec en-têtes");
+                .expect("invariant: HTTP response with headers");
             let headers = String::from_utf8_lossy(&response[..split]);
             assert!(headers.starts_with("HTTP/1.1 200 OK"));
             assert!(headers.contains("Content-Type: audio/wav"));
@@ -1134,7 +1134,7 @@ mod tests {
         let file = fields
             .iter()
             .find(|field| field.name == "file")
-            .expect("invariant: champ file présent");
+            .expect("invariant: file field present");
         assert_eq!(file.data, b"RIFFDATA");
         assert_eq!(file.filename.as_deref(), Some("a.wav"));
         assert_eq!(text_field(&fields, "language").as_deref(), Some("fr"));
@@ -1150,14 +1150,14 @@ mod tests {
         let file = fields
             .iter()
             .find(|field| field.name == "file")
-            .expect("invariant: champ file présent");
+            .expect("invariant: file field present");
         assert_eq!(file.data, payload);
     }
 
     #[test]
     fn parse_multipart_missing_delimiter_errors() {
-        let error = parse_multipart(b"pas de delimiteur ici", "BND")
-            .expect_err("invariant: délimiteur requis");
+        let error = parse_multipart(b"no delimiter here", "BND")
+            .expect_err("invariant: delimiter required");
 
         assert!(error.to_string().contains("délimiteur multipart absent"));
     }
@@ -1165,10 +1165,10 @@ mod tests {
     #[test]
     fn wav_roundtrips_through_mono_16k() {
         let samples: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        let wav = mono_f32_to_wav(&samples, 16_000).expect("invariant: WAV encodé");
+        let wav = mono_f32_to_wav(&samples, 16_000).expect("invariant: WAV encoded");
         assert_eq!(&wav[..4], b"RIFF");
 
-        let decoded = audio_to_mono_16k(&wav).expect("invariant: WAV décodé");
+        let decoded = audio_to_mono_16k(&wav).expect("invariant: WAV decoded");
 
         assert_eq!(decoded.len(), samples.len());
         for (a, b) in samples.iter().zip(decoded.iter()) {
@@ -1178,7 +1178,7 @@ mod tests {
 
     #[test]
     fn wav_decode_downmixes_and_resamples() {
-        // Stéréo 8 kHz → mono 16 kHz : la longueur double (upsampling ×2).
+        // Stereo 8 kHz -> mono 16 kHz: the length doubles (upsampling x2).
         let spec = WavSpec {
             channels: 2,
             sample_rate: 8_000,
@@ -1195,9 +1195,9 @@ mod tests {
             writer.finalize().expect("invariant: finalize");
         }
 
-        let decoded = audio_to_mono_16k(&cursor.into_inner()).expect("invariant: WAV décodé");
+        let decoded = audio_to_mono_16k(&cursor.into_inner()).expect("invariant: WAV decoded");
 
-        // 800 frames @ 8 kHz → 1600 échantillons @ 16 kHz, moyenne L/R ≈ 0.
+        // 800 frames @ 8 kHz -> 1600 samples @ 16 kHz, L/R mean = 0.
         assert_eq!(decoded.len(), 1600);
         assert!(decoded.iter().all(|sample| sample.abs() < 1e-3));
     }
@@ -1220,14 +1220,14 @@ mod tests {
     }
 
     fn assert_wav_rejected(wav: &[u8], expected: &str) {
-        let error = audio_to_mono_16k(wav).expect_err("invariant: WAV hostile refusé");
+        let error = audio_to_mono_16k(wav).expect_err("invariant: hostile WAV rejected");
         assert!(
             matches!(&error, ServeError::Http(message) if message.contains(expected)),
             "{error}"
         );
 
-        // Exerce l'appelant du thread moteur : l'erreur doit précéder le STT,
-        // puis devenir une réponse 400, sans device ni interception de panique.
+        // Exercises the engine thread caller: the error must precede STT,
+        // then become a 400 response, with no device or panic interception.
         let body = multipart_body("BND", wav, None);
         let mut raw = format!(
             "POST /v1/audio/transcriptions HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=BND\r\nContent-Length: {}\r\n\r\n",
@@ -1238,13 +1238,13 @@ mod tests {
             &mut Cursor::new(raw),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
         )
-        .expect("invariant: requête HTTP valide")
-        .expect("invariant: requête présente");
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        .expect("invariant: valid HTTP request")
+        .expect("invariant: request present");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = super::super::state::ServeState::new(&args);
         let mut response = Vec::new();
         let error = super::super::http::handle_job(&mut response, &mut state, &request)
-            .expect_err("invariant: WAV refusé avant inférence");
+            .expect_err("invariant: WAV rejected before inference");
         assert!(matches!(error, ServeError::Http(_)));
         assert!(response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
         assert!(state.audio_mut().stt.model.is_none());
@@ -1273,8 +1273,8 @@ mod tests {
         lying[40..44].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
         assert_wav_rejected(&lying, "bloc data");
         assert_wav_rejected(&wav[..wav.len() - 1], "tronqué");
-        // La taille totale suffit ici ; seul le contrôle depuis le début de
-        // data détecte le sample manquant, même si RIFF a été réajusté.
+        // The total size is enough here; only the check from the start of
+        // data detects the missing sample, even if RIFF was readjusted.
         lying = wav[..wav.len() - 1].to_vec();
         let riff_len = (lying.len() - 8) as u32;
         lying[4..8].copy_from_slice(&riff_len.to_le_bytes());
@@ -1291,14 +1291,14 @@ mod tests {
         }
     }
 
-    /// Trames MPEG-1 Layer III mono 128 kb/s 44,1 kHz à zéro : silence valide.
+    /// MPEG-1 Layer III mono 128 kb/s 44.1 kHz frames of zeros: valid silence.
     fn silent_mp3(frames: usize) -> Vec<u8> {
         let mut frame = vec![0_u8; 417];
         frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
         frame.repeat(frames)
     }
 
-    /// CRC Ogg (polynôme 0x04C11DB7, sans réflexion).
+    /// Ogg CRC (polynomial 0x04C11DB7, no reflection).
     fn ogg_crc(bytes: &[u8]) -> u32 {
         bytes.iter().fold(0_u32, |mut crc, &byte| {
             crc ^= u32::from(byte) << 24;
@@ -1328,7 +1328,7 @@ mod tests {
         page
     }
 
-    /// Ogg Opus mono : OpusHead, OpusTags et `packets` trames CELT 20 ms.
+    /// Ogg Opus mono: OpusHead, OpusTags and `packets` CELT 20 ms frames.
     fn ogg_opus(packets: u32) -> Vec<u8> {
         let mut head = b"OpusHead".to_vec();
         head.extend_from_slice(&[1, 1, 0, 0]);
@@ -1342,7 +1342,7 @@ mod tests {
         ogg.extend(ogg_page(0, 0, 1, &tags));
         for index in 1..=packets {
             let flags = if index == packets { 0x04 } else { 0 };
-            // TOC 0xF8 : CELT pleine bande 20 ms, mono, une trame.
+            // TOC 0xF8: CELT full band 20 ms, mono, one frame.
             let packet = [0xF8, 0, 0, 0, 0, 0, 0, 0];
             ogg.extend(ogg_page(flags, u64::from(index) * 960, index + 1, &packet));
         }
@@ -1351,9 +1351,9 @@ mod tests {
 
     #[test]
     fn compressed_inputs_decode_to_mono_16k() {
-        let mp3 = audio_to_mono_16k(&silent_mp3(40)).expect("invariant: MP3 décodé");
-        // 40 trames de 1152 échantillons à 44,1 kHz, à quelques trames près
-        // (délai du décodeur), rééchantillonnées vers 16 kHz.
+        let mp3 = audio_to_mono_16k(&silent_mp3(40)).expect("invariant: MP3 decoded");
+        // 40 frames of 1152 samples at 44.1 kHz, give or take a few frames
+        // (decoder delay), resampled to 16 kHz.
         let expected = 40 * 1152 * 16_000 / 44_100;
         assert!(
             (expected / 2..=expected).contains(&mp3.len()),
@@ -1362,7 +1362,7 @@ mod tests {
         );
         assert!(mp3.iter().all(|sample| sample.abs() < 1e-3));
 
-        let opus = audio_to_mono_16k(&ogg_opus(10)).expect("invariant: Ogg Opus décodé");
+        let opus = audio_to_mono_16k(&ogg_opus(10)).expect("invariant: Ogg Opus decoded");
         assert!((1_000..=3_200).contains(&opus.len()), "{}", opus.len());
         assert!(opus.iter().all(|sample| sample.is_finite()));
     }
@@ -1385,7 +1385,7 @@ mod tests {
     fn wav_sample_limit_is_inclusive() {
         let limit = MAX_WAV_SAMPLES as u32;
         let decoded = audio_to_mono_16k(&pcm_wav(32_000, 2, 16, limit))
-            .expect("invariant: plafond exact accepté");
+            .expect("invariant: exact cap accepted");
         assert_eq!(decoded.len(), limit as usize / 4);
         assert!(decoded.iter().all(|&sample| sample == 0.0));
         assert_wav_rejected(&pcm_wav(32_000, 1, 16, limit + 1), "échantillons");
@@ -1449,7 +1449,7 @@ mod tests {
 
     #[test]
     fn transcription_without_model_returns_clear_error() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut audio = AudioState::new(&args);
         let mut stream = Cursor::new(Vec::new());
         let wav = mono_f32_to_wav(&[0.1_f32; 1600], 16_000).expect("invariant: WAV");
@@ -1461,9 +1461,9 @@ mod tests {
             Some("multipart/form-data; boundary=BND"),
             &body,
         )
-        .expect_err("invariant: STT non configuré refusé");
+        .expect_err("invariant: unconfigured STT rejected");
 
-        assert!(error.to_string().contains("STT non configuré"));
+        assert!(error.to_string().contains("STT not configured"));
     }
 
     #[test]
@@ -1473,33 +1473,33 @@ mod tests {
             "--enhance-model".to_string(),
             "dfn3.safetensors".to_string(),
         ])
-        .expect("invariant: args valides");
+        .expect("invariant: valid args");
         assert_eq!(args.enhance_model, Some(PathBuf::from("dfn3.safetensors")));
     }
 
     #[test]
     fn speech_without_model_returns_clear_error() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut audio = AudioState::new(&args);
         let mut stream = Cursor::new(Vec::new());
         for streaming in [false, true] {
             let body = json!({"input": "Bonjour", "stream": streaming}).to_string();
             let error = handle_speech(&mut stream, &mut audio, body.as_bytes())
-                .expect_err("invariant: TTS non configuré refusé");
-            assert!(error.to_string().contains("TTS non configuré"));
+                .expect_err("invariant: unconfigured TTS rejected");
+            assert!(error.to_string().contains("TTS not configured"));
             assert!(stream.get_ref().is_empty());
         }
     }
 
     #[test]
     fn speech_rejects_empty_input() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut audio = AudioState::new(&args);
         let mut stream = Cursor::new(Vec::new());
         let body = br#"{"model":"reti-tts","input":"   "}"#;
 
-        let error =
-            handle_speech(&mut stream, &mut audio, body).expect_err("invariant: input vide refusé");
+        let error = handle_speech(&mut stream, &mut audio, body)
+            .expect_err("invariant: empty input rejected");
 
         assert!(error.to_string().contains("'input' requis"));
     }

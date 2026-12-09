@@ -1,11 +1,11 @@
-//! Adaptation commune des sorties d'outils vers les transports HTTP.
+//! Common adaptation of tool outputs to the HTTP transports.
 //!
-//! Qwen/Gemma : les exemples Markdown et citations restent littéraux. Un bloc
-//! est limité à 64 Kio UTF-8, ses arguments JSON à 32 Kio, et une réponse à
-//! 64 appels (un seul sans parallélisme). Un dépassement de bloc désactive
-//! l'interprétation pour le reste de la réponse ; un appel incomplet, invalide
-//! ou aux arguments trop longs n'est jamais émis. Les curseurs avancent une
-//! seule fois sur chaque caractère, hors préfixes de marqueurs de taille fixe.
+//! Qwen/Gemma: Markdown examples and quotes stay literal. A block
+//! is limited to 64 KiB of UTF-8, its JSON arguments to 32 KiB, and a response to
+//! 64 calls (a single one without parallelism). A block overflow disables
+//! interpretation for the rest of the response; an incomplete, invalid
+//! call or one with arguments that are too long is never emitted. The cursors
+//! advance only once over each character, apart from fixed-size marker prefixes.
 use super::flint_output::{FlintEvent, FlintOutput, FlintOutputParser};
 use super::protocol::{ToolCall, ToolCallFunction};
 use saragossa::chat_template::canonical_json;
@@ -48,8 +48,8 @@ pub(super) enum ToolOutputParser {
     Olala(Box<OlalaParser>),
 }
 
-/// Canaux Olala : `analysis` → raisonnement, `final` → contenu, `tools` →
-/// appels XML émis à la fin du canal (`<toolcalls>` complet).
+/// Olala channels: `analysis` → reasoning, `final` → content, `tools` →
+/// XML calls emitted at the end of the channel (complete `<toolcalls>`).
 pub(super) struct OlalaParser {
     channels: saragossa::olala_chat::OlalaChannels,
     tools: String,
@@ -75,7 +75,7 @@ impl OlalaParser {
         if (done && !self.tools.is_empty()) || self.tools.contains("</toolcalls>") {
             let raw = std::mem::take(&mut self.tools);
             let calls = saragossa::olala_chat::parse_olala_tool_calls(&raw);
-            // Canal `tools` illisible : rendu en contenu plutôt que perdu.
+            // Unreadable `tools` channel: rendered as content rather than lost.
             if calls.is_empty() {
                 content_event(&mut events, raw);
             }
@@ -106,7 +106,7 @@ impl From<FlintOutputParser> for ToolOutputParser {
 }
 
 impl ToolOutputParser {
-    /// Parseur des canaux Olala, outils déclarés ou non.
+    /// Parser of the Olala channels, with declared tools or not.
     pub(super) fn olala(parallel: bool) -> Self {
         Self::Olala(Box::new(OlalaParser {
             channels: saragossa::olala_chat::OlalaChannels::default(),
@@ -147,7 +147,7 @@ impl ToolOutputParser {
             }
             Self::Framed(p) => {
                 let mut events = Vec::new();
-                // Borner aussi un delta unique, indépendamment du budget de génération.
+                // Also bound a single delta, regardless of the generation budget.
                 for ch in delta.chars() {
                     if p.pending.len() + ch.len_utf8() > MAX_FRAME_BYTES {
                         p.passthrough = true;
@@ -283,7 +283,7 @@ impl FramedParser {
                     parse_gemma(body)
                 };
                 if let Some((name, arguments)) = parsed {
-                    // Ces arguments peuvent revenir tels quels dans l'historique du client.
+                    // These arguments may come back as is in the client history.
                     let arguments = canonical_json::to_string(&arguments);
                     if self.calls < self.max_calls
                         && arguments.len() <= MAX_ARGUMENT_BYTES
@@ -385,7 +385,7 @@ fn parse_gemma(body: &str) -> Option<(String, Value)> {
     (rest.trim().is_empty() && arguments.is_object()).then(|| (name.to_string(), arguments))
 }
 
-/// Grammaire Gemma : clés nues, chaînes délimitées par un token dédié.
+/// Gemma grammar: bare keys, strings delimited by a dedicated token.
 fn gemma_value(rest: &mut &str, depth: usize) -> Option<Value> {
     if depth > 64 {
         return None;

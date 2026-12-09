@@ -1,12 +1,12 @@
-//! Annulation coopérative des jobs internes du moteur.
+//! Cooperative cancellation of the engine's internal jobs.
 //!
-//! Une session (WebSocket realtime) numérote ses tours. Annuler le tour
-//! courant incrémente le numéro : chaque job pris avec l'ancien numéro devient
-//! périmé. Le moteur ignore un job périmé dès sa prise, et le sink LLM ou le
-//! callback audio d'un job déjà lancé rendent une erreur au prochain appel,
-//! qui coupe le decode ou la synthèse au lot suivant.
+//! A session (realtime WebSocket) numbers its turns. Cancelling the current
+//! turn increments the number: every job taken with the old number becomes
+//! stale. The engine skips a stale job as soon as it picks it up, and the LLM
+//! sink or audio callback of a job already running returns an error on the
+//! next call, which stops decode or synthesis at the next batch.
 
-// NOTE: seul `/v1/realtime` (ws, stt, tts) crée des jobs internes.
+// NOTE: only `/v1/realtime` (ws, stt, tts) creates internal jobs.
 #![cfg_attr(
     not(all(feature = "ws", feature = "stt", feature = "tts")),
     allow(dead_code)
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use super::error::{ServeError, ServeResult};
 
-/// Compteur de tours d'une session, partagé avec ses jobs.
+/// Turn counter of a session, shared with its jobs.
 #[derive(Clone, Default)]
 pub(super) struct Turns {
     closed: Arc<AtomicBool>,
@@ -26,7 +26,7 @@ pub(super) struct Turns {
 }
 
 impl Turns {
-    /// Jeton du tour courant : périmé dès [`Self::cancel`] ou [`Self::close`].
+    /// Token of the current turn: stale as soon as [`Self::cancel`] ou [`Self::close`].
     pub(super) fn token(&self) -> TurnToken {
         TurnToken {
             turns: self.clone(),
@@ -34,8 +34,8 @@ impl Turns {
         }
     }
 
-    /// Jeton de session : périmé seulement à la fermeture (transcription d'un
-    /// tour utilisateur, qui survit à une interruption de la réponse).
+    /// Session token: stale only on close (transcription of a user turn, which
+    /// survives an interruption of the reply).
     pub(super) fn session_token(&self) -> TurnToken {
         TurnToken {
             turns: self.clone(),
@@ -43,19 +43,19 @@ impl Turns {
         }
     }
 
-    /// Périme les jetons du tour courant.
+    /// Makes the tokens of the current turn stale.
     pub(super) fn cancel(&self) {
         self.current.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Périme tous les jetons, présents et futurs.
+    /// Makes all tokens stale, present and future.
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel();
     }
 }
 
-/// Jeton porté par un job interne.
+/// Token carried by an internal job.
 #[derive(Clone)]
 pub(super) struct TurnToken {
     turns: Turns,
@@ -63,7 +63,7 @@ pub(super) struct TurnToken {
 }
 
 impl TurnToken {
-    /// Vrai si la session est fermée ou si le tour a été annulé.
+    /// True if the session is closed or the turn was cancelled.
     pub(super) fn is_stale(&self) -> bool {
         self.turns.closed.load(Ordering::Acquire)
             || self
@@ -71,15 +71,15 @@ impl TurnToken {
                 .is_some_and(|id| id != self.turns.current.load(Ordering::Acquire))
     }
 
-    /// Erreur d'annulation si le jeton est périmé, pour un sink LLM.
+    /// Cancellation error if the token is stale, for an LLM sink.
     pub(super) fn check(&self) -> ServeResult<()> {
         if self.is_stale() {
-            return Err(ServeError::io("tour annulé", interrupted()));
+            return Err(ServeError::io("turn cancelled", interrupted()));
         }
         Ok(())
     }
 
-    /// Même contrôle pour un callback audio du crate.
+    /// Same check for an audio callback of the crate.
     #[cfg(feature = "tts")]
     pub(super) fn check_infer(&self) -> saragossa::Result<()> {
         if self.is_stale() {
@@ -93,7 +93,7 @@ impl TurnToken {
 }
 
 fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "tour annulé")
+    io::Error::new(io::ErrorKind::Interrupted, "turn cancelled")
 }
 
 #[cfg(test)]

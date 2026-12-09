@@ -1,6 +1,6 @@
-//! Deltas texte sûrs pour les réponses SSE.
+//! Safe text deltas for SSE responses.
 
-// Ces types sont aussi utilisés par le REPL sans transport HTTP.
+// These types are also used by the REPL without an HTTP transport.
 #![cfg_attr(not(feature = "serve"), allow(dead_code))]
 
 use std::time::Duration;
@@ -14,21 +14,21 @@ use super::state::ServedCompletion;
 #[cfg(test)]
 pub(super) mod incremental_tests;
 
-/// Métadonnées connues avant le premier token streamé.
+/// Metadata known before the first streamed token.
 #[derive(Debug)]
 pub(crate) struct StreamingCompletionStart {
-    /// Identifiant OpenAI du modèle.
+    /// OpenAI identifier of the model.
     pub(super) model: String,
-    /// Nombre de tokens prompt.
+    /// Number of prompt tokens.
     pub(super) prompt_tokens: usize,
-    /// Nombre de tokens repris d'un prompt déjà vu.
+    /// Number of tokens reused from an already seen prompt.
     pub(super) reused_prefix_tokens: usize,
-    /// Durée du préfill déjà exécuté.
+    /// Duration of the prefill already executed.
     pub(super) prefill: Duration,
 }
 
 impl StreamingCompletionStart {
-    /// Renvoie les headers de diagnostic disponibles au démarrage du flux.
+    /// Returns the diagnostic headers available when the stream starts.
     pub(super) fn metric_headers(&self) -> Vec<(&'static str, String)> {
         vec![
             (
@@ -47,30 +47,30 @@ impl StreamingCompletionStart {
     }
 }
 
-/// Evénement produit par une complétion streamée.
+/// Event produced by a streamed completion.
 pub(crate) enum CompletionStreamEvent<'a> {
-    /// Signale que le préfill est terminé et que les headers peuvent partir.
+    /// Signals that the prefill is finished and the headers can go out.
     Start(&'a StreamingCompletionStart),
-    /// Porte un delta texte prêt à écrire au client.
+    /// Carries a text delta ready to be written to the client.
     Delta(&'a str),
-    /// Signale une erreur terminale après démarrage du flux.
+    /// Signals a terminal error after the stream has started.
     TerminalError(&'a StreamTerminalError<'a>),
-    /// Porte la log-probabilité du token suivant, émise avant son texte
-    /// (requêtes `logprobs` seulement).
+    /// Carries the log-probability of the next token, emitted before its text
+    /// (`logprobs` requests only).
     #[cfg(feature = "serve")]
     Logprob(&'a super::protocol::LogprobEntry),
 }
 
-/// Erreur terminale sérialisable par chaque dialecte SSE.
+/// Terminal error serializable by each SSE dialect.
 pub(crate) struct StreamTerminalError<'a> {
-    /// Message lisible par le client.
+    /// Message readable by the client.
     pub(crate) message: &'a str,
-    /// Type stable côté client.
+    /// Stable type on the client side.
     pub(crate) error_type: &'static str,
 }
 
 impl<'a> StreamTerminalError<'a> {
-    /// Construit l'erreur terminale d'objet JSON tronqué.
+    /// Builds the terminal error for a truncated JSON object.
     pub(crate) fn incomplete_json(message: &'a str) -> Self {
         Self {
             message,
@@ -79,22 +79,22 @@ impl<'a> StreamTerminalError<'a> {
     }
 }
 
-/// Réponse streamée d'un client : reçoit les événements d'une complétion,
-/// puis son issue. Le chemin solo et le lot partagent ainsi le même format
-/// SSE par dialecte (OpenAI, Anthropic).
+/// Streamed response of a client: receives the events of a completion,
+/// then its outcome. The solo path and the batch thus share the same
+/// SSE format per dialect (OpenAI, Anthropic).
 #[cfg(feature = "serve")]
 pub(super) trait CompletionSink {
-    /// Ecrit un événement ; une erreur arrête la génération de ce client.
+    /// Writes an event; an error stops the generation for this client.
     fn event(&mut self, event: CompletionStreamEvent<'_>) -> ServeResult<()>;
 
-    /// Termine la réponse. Une erreur rendue n'a pas encore été écrite : la
-    /// réponse n'a pas démarré, l'appelant envoie l'erreur HTTP.
+    /// Ends the response. A returned error has not been written yet: the
+    /// response has not started, the caller sends the HTTP error.
     fn finish(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()>;
 }
 
-/// Arrêt du decode non streamé sur stop texte, même règle que le streaming :
-/// un stop dont les ids ne ferment aucune séquence coupe aussi le decode, d'où
-/// contenu et usage identiques entre les deux modes.
+/// Non-streamed decode stop on a text stop, same rule as streaming:
+/// a stop whose ids close no sequence also cuts the decode, hence
+/// identical content and usage between the two modes.
 pub(crate) struct TextStop<'a> {
     detokenizer: Option<StreamingTextDetokenizer<'a>>,
     error: Option<ServeError>,
@@ -113,7 +113,7 @@ impl<'a> TextStop<'a> {
         }
     }
 
-    /// `true` tant que la génération continue.
+    /// `true` while the generation continues.
     pub(crate) fn push(&mut self, token: usize) -> bool {
         let Some(detokenizer) = self.detokenizer.as_mut() else {
             return true;
@@ -127,7 +127,7 @@ impl<'a> TextStop<'a> {
         }
     }
 
-    /// Rend l'erreur de détokenisation qui a arrêté le decode, s'il y en a une.
+    /// Returns the detokenization error that stopped the decode, if there is one.
     pub(crate) fn finish(self) -> ServeResult<()> {
         self.error.map_or(Ok(()), Err)
     }
@@ -181,7 +181,7 @@ impl<'a> StreamingTextDetokenizer<'a> {
             return Ok(());
         }
         let token = u32::try_from(token)
-            .map_err(|_| ServeError::args(format!("token généré hors plage: {token}")))?;
+            .map_err(|_| ServeError::args(format!("generated token out of range: {token}")))?;
         self.generated.push(token);
         let previous_len = strip_empty_think_streaming(&self.decoded).len();
         if let Some(stream) = &mut self.stream {
@@ -195,8 +195,8 @@ impl<'a> StreamingTextDetokenizer<'a> {
                         self.decoded.push_str(&stream.pending_text()?);
                     }
                 }
-                // Une fenêtre pathologique (U+FFFD répété) ou une divergence
-                // ne doit ni croître sans borne ni compromettre l'oracle.
+                // A pathological window (repeated U+FFFD) or a divergence
+                // must neither grow without bound nor compromise the oracle.
                 _ => {
                     self.degraded = true;
                     self.stream = None;
@@ -212,22 +212,22 @@ impl<'a> StreamingTextDetokenizer<'a> {
                 strip_empty_think_streaming(&decoded),
             )?;
             self.decoded = decoded;
-            // Le décodage complet ferme une frontière ByteLevel dès qu'il ne
-            // finit plus par U+FFFD. Repartir sans historique est alors exact :
-            // aucun octet incomplet ne peut modifier ce préfixe par la suite.
+            // A full decode closes a ByteLevel boundary as soon as it no longer
+            // ends with U+FFFD. Restarting without history is then exact:
+            // no incomplete byte can change this prefix afterwards.
             if self.degraded && !self.decoded.ends_with('\u{FFFD}') {
                 self.stream = self.assets.tokenizer.byte_level_decode_stream(true);
                 self.stable_len = self.decoded.len();
             }
         }
         let text = strip_empty_think_streaming(&self.decoded);
-        // Un nouvel appariement commence au plus L-1 octets avant le delta.
-        // Trois octets supplémentaires couvrent U+FFFD remplacé par un UTF-8
-        // complété ; reculer à une frontière char coûte au plus trois octets.
+        // A new match starts at most L-1 bytes before the delta.
+        // Three extra bytes cover U+FFFD replaced by a completed UTF-8
+        // sequence; going back to a char boundary costs at most three bytes.
         let mut start = if incremental {
             previous_len.saturating_sub(self.max_stop_len.saturating_add(3))
         } else {
-            0 // Scanner tout le snapshot de repli, même au pas de reprise.
+            0 // Scan the whole fallback snapshot, even at the resume step.
         };
         start = start.min(text.len());
         while !text.is_char_boundary(start) {
@@ -241,8 +241,8 @@ impl<'a> StreamingTextDetokenizer<'a> {
         self.emitter.emit_streaming(visible, on_event)
     }
 
-    /// Une stop sequence texte est-elle apparue ? Le lot n'a pas l'arrêt sur
-    /// séquence de tokens du solo : il arrête le flux sur ce signal.
+    /// Has a text stop sequence appeared? The batch lacks the solo's stop on a
+    /// token sequence: it stops the stream on this signal.
     pub(crate) fn stopped(&self) -> bool {
         self.stopped
     }
@@ -273,7 +273,7 @@ impl Drop for StreamingTextDetokenizer<'_> {
 #[derive(Default)]
 struct StreamingTextEmitter {
     emitted: usize,
-    // Le préfixe de contrôle n'existe qu'en debug ; aucune copie en release.
+    // The control prefix only exists in debug; no copy in release.
     #[cfg(debug_assertions)]
     emitted_prefix: String,
 }
@@ -281,9 +281,7 @@ struct StreamingTextEmitter {
 impl StreamingTextEmitter {
     fn check_prefix(&self, previous: &str, next: &str) -> ServeResult<()> {
         if previous.get(..self.emitted) != next.get(..self.emitted) {
-            return Err(ServeError::args(
-                "désynchronisation du detokenizer streaming",
-            ));
+            return Err(ServeError::args("streaming detokenizer desynchronization"));
         }
         Ok(())
     }
@@ -313,12 +311,10 @@ impl StreamingTextEmitter {
         #[cfg(debug_assertions)]
         debug_assert!(
             visible.starts_with(&self.emitted_prefix),
-            "le texte doit prolonger le préfixe déjà émis"
+            "the text must extend the already emitted prefix"
         );
         let Some(delta) = visible.get(self.emitted..) else {
-            return Err(ServeError::args(
-                "désynchronisation du detokenizer streaming",
-            ));
+            return Err(ServeError::args("streaming detokenizer desynchronization"));
         };
         if delta.is_empty() {
             return Ok(());
@@ -388,8 +384,8 @@ fn longest_stop_prefix_suffix_len(text: &str, stop_texts: &[String]) -> usize {
     hold
 }
 
-/// Conserve les seuls tokens de contrôle nécessaires au parseur Gemma 4.
-/// Les EOS et autres tokens spéciaux restent invisibles comme auparavant.
+/// Keeps only the control tokens the Gemma 4 parser needs.
+/// EOS and other special tokens stay invisible as before.
 pub(super) fn decode_completion_tokens(assets: &ModelAssets, ids: &[u32]) -> ServeResult<String> {
     decode_with_controls(assets, ids, &completion_controls(assets))
 }
@@ -435,8 +431,8 @@ fn decode_with_controls(
 mod tests {
     use super::*;
 
-    /// Le bloc think vide du template n'arrête pas un flux dont le stop est
-    /// `\n\n` ; seul le texte visible compte.
+    /// The template's empty think block does not stop a stream whose stop is
+    /// `\n\n`; only the visible text counts.
     #[test]
     fn contains_stop_ignores_empty_think_block() {
         let stops = vec!["\n\n".to_string(), String::new()];
@@ -473,7 +469,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "le texte doit prolonger le préfixe déjà émis")]
+    #[should_panic(expected = "the text must extend the already emitted prefix")]
     fn emitter_rejects_rewritten_prefix_even_at_the_same_length() {
         let mut emitter = StreamingTextEmitter::default();
         emit_streaming_snapshot(&mut emitter, "abc", &mut Vec::new());
@@ -482,7 +478,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "le texte doit prolonger le préfixe déjà émis")]
+    #[should_panic(expected = "the text must extend the already emitted prefix")]
     fn emitter_rejects_rewritten_final_prefix() {
         let mut emitter = StreamingTextEmitter::default();
         emit_streaming_snapshot(&mut emitter, "abc", &mut Vec::new());
@@ -493,7 +489,7 @@ mod tests {
     fn emitter_does_not_record_a_failed_delta() {
         let mut emitter = StreamingTextEmitter::default();
         assert!(emitter
-            .emit_streaming("abc", &mut |_| Err(ServeError::args("échec du sink")))
+            .emit_streaming("abc", &mut |_| Err(ServeError::args("sink failure")))
             .is_err());
         let mut deltas = Vec::new();
         emit_streaming_snapshot(&mut emitter, "xyz", &mut deltas);
@@ -542,7 +538,7 @@ mod tests {
                     }
                     Ok(())
                 })
-                .expect("invariant: snapshot streaming valide");
+                .expect("invariant: valid streaming snapshot");
         }
         emitter
             .emit_final(final_content, &mut |event| {
@@ -551,7 +547,7 @@ mod tests {
                 }
                 Ok(())
             })
-            .expect("invariant: final non-stream prolonge le flux");
+            .expect("invariant: non-stream final extends the stream");
         streamed
     }
 
@@ -567,7 +563,7 @@ mod tests {
                 }
                 Ok(())
             })
-            .expect("invariant: snapshot streaming valide");
+            .expect("invariant: valid streaming snapshot");
     }
 
     fn emit_final_snapshot(
@@ -582,7 +578,7 @@ mod tests {
                 }
                 Ok(())
             })
-            .expect("invariant: snapshot final valide");
+            .expect("invariant: valid final snapshot");
     }
 
     fn strip_empty_think(text: String) -> String {

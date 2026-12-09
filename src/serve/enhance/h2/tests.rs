@@ -133,7 +133,7 @@ async fn idle_stream_is_reset_and_slot_released() {
         .unwrap();
     let mut recv = response.await.unwrap().into_body();
     let result = tokio::time::timeout(
-        // Marge proportionnelle : indépendante de la charge de la machine.
+        // Proportional margin: independent of machine load.
         enhance_idle_timeout() * 4,
         recv.data(),
     )
@@ -262,7 +262,7 @@ async fn backpressure_waits_for_window_and_times_out() {
         .send_request(request("rate=48000&format=f32"), false)
         .unwrap();
     let mut recv = response.await.unwrap().into_body();
-    // La fenêtre réponse vaut 65535. On ne libère jamais sa capacité.
+    // The response window is 65535. Its capacity is never released.
     let producer = tokio::spawn(async move {
         for _ in 0..32 {
             if send_bytes(&mut send, vec![0; MAX_FRAME], false)
@@ -272,10 +272,10 @@ async fn backpressure_waits_for_window_and_times_out() {
                 return;
             }
         }
-        panic!("le serveur a consommé une entrée non bornée sans lecteur");
+        panic!("the server consumed unbounded input without a reader");
     });
     let result = tokio::time::timeout(
-        // Marge proportionnelle : indépendante de la charge de la machine.
+        // Proportional margin: independent of machine load.
         enhance_idle_timeout() * 4,
         async {
             let mut total = 0;
@@ -285,7 +285,7 @@ async fn backpressure_waits_for_window_and_times_out() {
                     Err(_) => return total,
                 }
             }
-            panic!("le flux doit être réinitialisé sans END_STREAM");
+            panic!("the stream must be reset without END_STREAM");
         },
     )
     .await
