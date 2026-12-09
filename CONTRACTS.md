@@ -1,86 +1,86 @@
-# Contrats comportementaux du moteur
+# Behavioral contracts of the engine
 
-Ces contrats décrivent le comportement attendu, pas une adaptation aux sorties
-actuelles. Toute modification intentionnelle doit préciser son motif et son
-oracle dans la même revue. Les goldens existants et leurs tolérances restent figés.
+These contracts describe the expected behavior, not an adaptation to current
+outputs. Any intentional change must state its reason and its oracle in the
+same review. The existing goldens and their tolerances stay frozen.
 
-## LLM et échantillonnage
+## LLM and sampling
 
-- **LLM-1 — déterminisme** : mêmes logits, paramètres et état du sampler donnent
-  les mêmes tokens. L’état avance exactement du nombre de tirages consommés.
-- **LLM-2 — distribution** : les probabilités retenues sont finies, positives,
-  normalisées ; top-k borne le support et top-p garde le token qui atteint le
-  seuil. Les égalités sont départagées par indice.
-- **LLM-3 — templates** : rôles, contenu et appels d’outils conservent leur ordre.
-  Un historique Gemma invalide produit une erreur, pas une conversation corrigée.
-- **LLM-4 — référence** : les chemins optimisés conservent leurs oracles CPU,
-  goldens et critères de dérive existants. Un succès de compilation ne démontre
-  pas la parité numérique.
+- **LLM-1 — determinism**: the same logits, parameters and sampler state give
+  the same tokens. The state advances by exactly the number of draws consumed.
+- **LLM-2 — distribution**: the retained probabilities are finite, positive and
+  normalized; top-k bounds the support and top-p keeps the token that reaches
+  the threshold. Ties are broken by index.
+- **LLM-3 — templates**: roles, content and tool calls keep their order. An
+  invalid Gemma history produces an error, not a corrected conversation.
+- **LLM-4 — reference**: optimized paths keep their existing CPU oracles,
+  goldens and drift criteria. A successful compilation does not demonstrate
+  numerical parity.
 
-## Reconnaissance vocale Whisper
+## Whisper speech recognition
 
-- **STT-1 — couverture** : `WhisperModel::transcribe` traite tout le PCM mono
-  16 kHz, en fenêtres contiguës d’au plus 30 s, sans perte ni recouvrement.
-  Deux occurrences parlées séparées par du silence doivent rester présentes
-  dans le texte final, dans l’ordre.
-- **STT-2 — silence** : cinq secondes de zéros doivent produire un texte vide.
-  C’est un critère de qualité exigé par la recette réelle, encore à mesurer sur
-  les poids locaux ; le test ne masque pas une hallucination éventuelle.
-- **STT-3 — arrêt** : une limite du décodeur sans EOT est une erreur explicite.
-- **STT-4 — qualité** : la matrice HTTP exige une similarité de mots ≥ 0,8 et
-  un WER ≤ 0,20. Le WER est la distance de Levenshtein en mots divisée par le
-  nombre de mots de référence, sans plafond artificiel à 1.
+- **STT-1 — coverage**: `WhisperModel::transcribe` processes all 16 kHz mono
+  PCM, in contiguous windows of at most 30 s, with no loss and no overlap. Two
+  spoken occurrences separated by silence must both remain in the final text,
+  in order.
+- **STT-2 — silence**: five seconds of zeros must produce an empty text. This
+  is a quality criterion required by the real recipe, still to be measured on
+  the local weights; the test does not mask a possible hallucination.
+- **STT-3 — stop**: a decoder limit reached without EOT is an explicit error.
+- **STT-4 — quality**: the HTTP matrix requires a word similarity ≥ 0.8 and a
+  WER ≤ 0.20. The WER is the word-level Levenshtein distance divided by the
+  number of reference words, with no artificial cap at 1.
 
-Le corpus FLEURS du point 7 reste différé : voir
-[son emplacement réservé](tests/fixtures/wer/README.md). Aucun score corpus
-n’est déduit de la seule voix embarquée.
+The FLEURS corpus of item 7 remains deferred: see
+[its reserved location](tests/fixtures/wer/README.md). No corpus score is
+inferred from the embedded voice alone.
 
-## Synthèse vocale
+## Speech synthesis
 
-- **TTS-1 — sortie utilisable** : WAV mono PCM16, fréquence entre 8 et 192 kHz,
-  corps complet et non silencieux. Durée ≥ `max(1 s, nombre de mots / 5)` pour
-  les phrases de la matrice E2E. Ce plancher détecte une troncature grossière,
-  sans prétendre mesurer l’intelligibilité.
-- **TTS-2 — voix** : un cas CustomVoice utilise explicitement `voice` et un
-  snapshot dont `tts_model_type` vaut `custom_voice`. L’acceptation du champ
-  ne prouve pas que la voix demandée est utilisée.
-- **TTS-3 — raisons d’arrêt et intelligibilité** : Eos / FrameCap / RepeatFrame,
-  RMS final, absence de plateau et aller-retour WER ≤ 15 % sont les critères
-  des points 1–6, réservés à la branche de correction TTS. Ils ne sont pas
-  revendiqués comme livrés par cette branche.
+- **TTS-1 — usable output**: mono PCM16 WAV, frequency between 8 and 192 kHz,
+  complete and non-silent body. Duration ≥ `max(1 s, word count / 5)` for the
+  sentences of the E2E matrix. This floor detects gross truncation, without
+  claiming to measure intelligibility.
+- **TTS-2 — voice**: a CustomVoice case explicitly uses `voice` and a snapshot
+  whose `tts_model_type` is `custom_voice`. Accepting the field does not prove
+  that the requested voice is used.
+- **TTS-3 — stop reasons and intelligibility**: Eos / FrameCap / RepeatFrame,
+  final RMS, absence of a plateau and a round-trip WER ≤ 15% are the criteria
+  of items 1–6, reserved for the TTS fix branch. They are not claimed as
+  delivered by this branch.
 
-## Embeddings texte CPU
+## CPU text embeddings
 
-- **EMB-1 — calcul** : chargement local du tokenizer et des poids, préfixe query
-  ou passage, forward BERT, mean-pooling et normalisation L2. Pas de GPU.
-- **EMB-2 — oracle** : le mini-BERT à une couche utilise deux directions
-  orthogonales et une attention uniforme. Les 384 coordonnées de son résultat
-  sont comparées à la solution analytique, pas à une deuxième exécution.
-- **EMB-3 — transport** : `/v1/embeddings` conserve l’ordre des entrées et leurs
-  indices, le nom de modèle, la forme JSON et les mêmes vecteurs qu’EMB-2.
-  Les entrées scalaire et tableau sont exercées par le vrai serveur local.
+- **EMB-1 — computation**: local loading of the tokenizer and weights, query or
+  passage prefix, BERT forward pass, mean-pooling and L2 normalization. No GPU.
+- **EMB-2 — oracle**: the one-layer mini-BERT uses two orthogonal directions
+  and uniform attention. The 384 coordinates of its result are compared to the
+  analytical solution, not to a second run.
+- **EMB-3 — transport**: `/v1/embeddings` keeps the order of the inputs and
+  their indices, the model name, the JSON shape and the same vectors as EMB-2.
+  Scalar and array inputs are exercised by the real local server.
 
-## Entrées et flux
+## Inputs and streams
 
-- **WIRE-1 — WAV et multipart** : une entrée hostile produit une erreur sans
-  panique ; les limites de taille et fréquence précèdent les allocations PCM.
-  Le serveur transforme les erreurs de décodage en HTTP 400 avant inférence.
-- **WIRE-2 — SSE** : fractionner une même suite d’octets ne change ni les
-  événements ni la réussite ou l’échec du parseur. `[DONE]` reste identifiable.
-- **WIRE-3 — code partagé** : les cibles fuzz appellent les parseurs publics
-  employés par le serveur et le client de mesure ; elles n’en recopient pas
-  une approximation.
+- **WIRE-1 — WAV and multipart**: a hostile input produces an error without a
+  panic; the size and frequency limits come before the PCM allocations. The
+  server turns decoding errors into HTTP 400 before inference.
+- **WIRE-2 — SSE**: splitting the same byte sequence changes neither the events
+  nor the success or failure of the parser. `[DONE]` stays identifiable.
+- **WIRE-3 — shared code**: the fuzz targets call the public parsers used by
+  the server and the measurement client; they do not copy an approximation of
+  them.
 
-## Exécution des recettes
+## Running the recipes
 
-- **RUN-1 — séparation** : les gates CPU ordinaires ne téléchargent aucun poids.
-  Le mini-modèle est généré dans un répertoire temporaire à partir de constantes.
-- **RUN-2 — mode strict** : `nightly-real.sh` exige les assets réels et Metal,
-  sérialise les tests sous gpulock, propage leur code de sortie et refuse un
-  `skip:` signalé dans le journal. Un modèle absent n’est pas un succès.
-- **RUN-3 — régressions** : les graines proptest sont versionnées ; les mutants
-  survivants sont documentés et donnent lieu à des assertions ciblées. Ni
-  suppression d’oracle, ni élargissement de tolérance pour verdir un résultat.
+- **RUN-1 — separation**: the ordinary CPU gates download no weights. The
+  mini-model is generated in a temporary directory from constants.
+- **RUN-2 — strict mode**: `nightly-real.sh` requires the real assets and
+  Metal, serializes the tests under gpulock, propagates their exit code and
+  rejects a `skip:` reported in the log. A missing model is not a success.
+- **RUN-3 — regressions**: proptest seeds are versioned; surviving mutants are
+  documented and lead to targeted assertions. No oracle is removed and no
+  tolerance is widened to turn a result green.
 
-La [stratégie de test](docs/TEST_STRATEGY.md) relie chaque contrat à sa preuve
-et distingue les gates CPU des recettes nécessitant des poids.
+The [test strategy](docs/TEST_STRATEGY.md) links each contract to its proof and
+separates the CPU gates from the recipes that need weights.

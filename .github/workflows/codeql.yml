@@ -8,7 +8,7 @@ on:
       - "**.txt"
       - "LICENSE*"
       - "NOTICE"
-  # Le filtre est dans les jobs pour toujours produire le check « CodeQL Rust ».
+  # The filter lives in the jobs so that the "CodeQL Rust" check is always produced.
   pull_request:
     branches: [main]
   merge_group:
@@ -32,7 +32,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      # Les pushes et analyses planifiées gardent la référence de main à jour.
+      # Pushes and scheduled analyses keep the main reference up to date.
       rust: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +40,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: filter
         with:
-          # Garder cette liste identique au filtre rust de rust.yml.
+          # Keep this list identical to the rust filter in rust.yml.
           filters: |
             rust:
               - 'src/**'
@@ -61,10 +61,10 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     name: CodeQL Rust
-    # NOTE: le run 43614443753 initialise Rust sans traçage, puis extrait avec
-    # --index-traceless-dbs. CodeQL Rust accepte le mode none, sans build manuel.
-    # Envisager ubuntu-latest sans cargo build après validation de la couverture
-    # des modules Metal ; conserver macOS tant que cette équivalence manque.
+    # NOTE: run 43614443753 initializes Rust without tracing, then extracts with
+    # --index-traceless-dbs. CodeQL Rust accepts the none mode, with no manual build.
+    # Consider ubuntu-latest without cargo build once the coverage of the Metal
+    # modules is validated; keep macOS as long as that equivalence is missing.
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -86,7 +86,7 @@ jobs:
   analyze-skipped:
     needs: [changes]
     if: always() && !cancelled() && needs.changes.outputs.rust != 'true'
-    # Même nom que l'analyse pour satisfaire le check requis des PR sans code.
+    # Same name as the analysis so that the required check is satisfied on PRs without code.
     name: CodeQL Rust
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -97,9 +97,9 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUST_CHANGED: ${{ needs.changes.outputs.rust }}
         run: |
-          # Une erreur du filtre ne doit jamais valider le check de sécurité.
+          # A filter error must never pass the security check.
           if [[ "$CHANGES_RESULT" != "success" || "$RUST_CHANGED" != "false" ]]; then
-            echo "::error::Impossible de déterminer les changements Rust."
+            echo "::error::Unable to determine the Rust changes."
             exit 1
           fi
-          echo "Aucun changement Rust : analyse CodeQL non nécessaire."
+          echo "No Rust changes: CodeQL analysis not needed."

@@ -1,7 +1,7 @@
 name: Security Audit (daily)
 
-# cargo audit sur cron quotidien : les CVE publiées entre deux modifications
-# du dépôt sont détectées sous 24 h même sans push.
+# Daily cron cargo audit: CVEs published between two repository changes are
+# caught within 24 h even without a push.
 
 on:
   schedule:
@@ -28,6 +28,6 @@ jobs:
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-      # L'action signale les CVE ; cette commande impose aussi l'échec du job.
+      # The action reports CVEs; this command also forces the job to fail.
       - name: Reject vulnerable or yanked dependencies
         run: cargo audit --deny yanked

@@ -6,17 +6,17 @@ repository = "https://github.com/azerozero/saragossa"
 keywords = ["llm", "inference", "metal", "apple-silicon", "transformer"]
 categories = ["science", "concurrency", "command-line-utilities"]
 license = "Apache-2.0"
-# release-plz ignore un paquet non publiable : la publication crates.io reste
-# coupée par `publish = false` dans release-plz.toml.
+# release-plz ignores a package that cannot be published: crates.io publishing
+# stays disabled by `publish = false` in release-plz.toml.
 publish = true
 edition = "2021"
 rust-version = "1.85"
 build = "build.rs"
-# `tools/` regroupe des utilitaires Python annexes (quantification, mesure de
-# qualité) : utiles dans le dépôt, inutiles à qui compile le crate. Les exclure
-# garde le paquet source strictement Rust.
-# `tests/fixtures/` : corpus de prompts des oracles (textes tiers sous leurs
-# propres licences), réservé aux tests du dépôt.
+# `tools/` holds auxiliary Python utilities (quantization, quality
+# measurement): useful in the repository, useless to whoever builds the crate.
+# Excluding them keeps the source package strictly Rust.
+# `tests/fixtures/`: prompt corpus for the oracles (third-party texts under
+# their own licenses), reserved for the repository's tests.
 exclude = ["tools/", "tests/fixtures/"]
 
 [package.metadata.binstall]
@@ -67,18 +67,18 @@ devtools = []
 thiserror = "2"
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
-# Profil de configuration optionnel de `serve` (`--config`).
+# Optional configuration profile for `serve` (`--config`).
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
-# Déjà présent via reqwest : `compression_ratio` Whisper (zlib, comme OpenAI).
+# Already present via reqwest: Whisper `compression_ratio` (zlib, as in OpenAI).
 flate2 = { version = "1", optional = true }
-# preserve_order : ordre des questions de `decision` (déjà activé par llguidance).
+# preserve_order: order of the `decision` questions (already enabled by llguidance).
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 rayon = "1"
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 rustfft = { version = "6", optional = true }
 hound = { version = "3.5", optional = true }
-# Entrées STT compressées (mp3, m4a/AAC, ogg/vorbis/opus, webm, flac), pur Rust.
+# Compressed STT inputs (mp3, m4a/AAC, ogg/vorbis/opus, webm, flac), pure Rust.
 symphonia = { version = "0.6.1", optional = true, default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "mkv", "vorbis", "flac", "wav", "pcm"] }
 symphonia-opus = { version = "0.1.3", optional = true }
 md5 = "0.8"
@@ -107,12 +107,12 @@ default-features = false
 version = "=1.2.0"
 
 [target.'cfg(unix)'.dependencies]
-# SIGHUP de `serve` (rechargement du profil).
+# SIGHUP handling in `serve` (profile reload).
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.33", optional = true }
-# Déallocateur des buffers Metal sans copie sur mmap (`newBufferWithBytesNoCopy`).
+# Deallocator for the zero-copy Metal buffers over mmap (`newBufferWithBytesNoCopy`).
 block = { version = "0.1", optional = true }
 mach-sys = "0.5"
 

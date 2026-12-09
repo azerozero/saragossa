@@ -1,28 +1,27 @@
-# Contribuer à saragossa
+# Contributing to saragossa
 
-saragossa est un moteur d'inférence Rust pour Apple Silicon. Les contributions
-portent sur le moteur, ses kernels Metal et ses interfaces publiques.
-Consultez [CLAUDE.md](CLAUDE.md) pour l'architecture, les conventions Rust et
-Metal et les vérifications détaillées, puis [llms.txt](llms.txt) pour la carte
-des modules.
+saragossa is a Rust inference engine for Apple Silicon. Contributions cover the
+engine, its Metal kernels and its public interfaces. See
+[CLAUDE.md](CLAUDE.md) for the architecture, the Rust and Metal conventions and
+the detailed checks, then [llms.txt](llms.txt) for the module map.
 
-## Licence
+## License
 
-Le projet est distribué sous [Apache-2.0](LICENSE-APACHE). Les contributions
-sont proposées sous cette même licence. N'ajoutez pas de poids de modèles,
-de jetons, de chemins personnels ni de données privées au dépôt.
+The project is distributed under [Apache-2.0](LICENSE-APACHE). Contributions
+are offered under the same license. Do not add model weights, tokens, personal
+paths or private data to the repository.
 
-## Préparer son environnement
+## Setting up your environment
 
-- macOS sur Apple Silicon pour compiler et tester le backend Metal.
-- Rust stable avec `rustfmt` et `clippy` ; la version minimale est déclarée
-  dans `Cargo.toml`.
-- Xcode et la Metal Toolchain pour les kernels GPU.
-- [prek](https://github.com/j178/prek) et Gitleaks pour les hooks locaux.
-- `cargo-deny`, `cargo-audit`, `cargo-machete` et `cargo-sweep` pour les
-  contrôles de dépendances et l'entretien du cache de compilation.
+- macOS on Apple Silicon to build and test the Metal backend.
+- Stable Rust with `rustfmt` and `clippy`; the minimum version is declared in
+  `Cargo.toml`.
+- Xcode and the Metal Toolchain for the GPU kernels.
+- [prek](https://github.com/j178/prek) and Gitleaks for the local hooks.
+- `cargo-deny`, `cargo-audit`, `cargo-machete` and `cargo-sweep` for the
+  dependency checks and build cache maintenance.
 
-Après avoir créé votre fork sur GitHub :
+After creating your fork on GitHub:
 
 ```bash
 git clone https://github.com/VOTRE_COMPTE/saragossa.git
@@ -34,37 +33,34 @@ prek install
 cargo build
 ```
 
-Les hooks de [prek.toml](prek.toml) vérifient l'hygiène des fichiers, le
-formatage, Clippy et les secrets au commit. Au push, ils ajoutent les
-contrôles de dépendances et de documentation. Les tests restent à lancer
-séparément et sont rejoués en CI.
+The hooks in [prek.toml](prek.toml) check file hygiene, formatting, Clippy and
+secrets at commit. At push they add the dependency and documentation checks.
+Tests must be run separately and are replayed in CI.
 
-## Branches et commits
+## Branches and commits
 
-Le flux public est : fork, branche dédiée, pull request vers `main`, revue
-et CI verte. Utilisez un nom court comme `feat/sujet`, `fix/sujet` ou
-`ci/sujet`. Ne travaillez pas directement sur `main`.
+The public flow is: fork, dedicated branch, pull request to `main`, review and
+green CI. Use a short name such as `feat/sujet`, `fix/sujet` or `ci/sujet`. Do
+not work directly on `main`.
 
-Rédigez les [Conventional Commits](https://www.conventionalcommits.org/)
-en français, avec un corps expliquant la raison du changement :
+Write [Conventional Commits](https://www.conventionalcommits.org/) in English,
+with a body explaining the reason for the change:
 
 ```text
-fix(metal): vérifie la taille du buffer avant la copie
+fix(metal): check the buffer size before the copy
 
-Retourne une erreur pour un tenseur tronqué afin de préserver les
-bornes du buffer GPU.
+Return an error for a truncated tensor to preserve the bounds of the
+GPU buffer.
 ```
 
-Les types courants sont `feat`, `fix`, `perf`, `refactor`, `docs`, `test`,
-`ci`, `build` et `chore`. Le scope est facultatif. Signalez une rupture
-avec `!` ou un pied de message `BREAKING CHANGE:`. N'ajoutez aucun trailer
-d'attribution.
+Common types are `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `ci`,
+`build` and `chore`. The scope is optional. Flag a breaking change with `!` or
+a `BREAKING CHANGE:` footer. Do not add any attribution trailer.
 
-Conservez un changement cohérent par commit. Les pull requests sont
-fusionnées avec un commit de merge ; leurs commits doivent donc rester
-lisibles individuellement.
+Keep one coherent change per commit. Pull requests are merged with a merge
+commit, so their commits must stay readable individually.
 
-## Vérifier avant la pull request
+## Checking before the pull request
 
 ```bash
 cargo fmt --all -- --check
@@ -77,119 +73,116 @@ cargo audit
 cargo machete
 ```
 
-Les tests exigeant des poids restent ignorés ou activés explicitement. Ne
-rajoutez pas de téléchargement de modèles aux contrôles ordinaires. Toute
-optimisation GPU doit conserver un oracle CPU ou une référence numérique.
-Pour un changement de workflow, lancez également `actionlint`.
+Tests that need weights stay ignored or are enabled explicitly. Do not add
+model downloads to the ordinary checks. Every GPU optimization must keep a CPU
+oracle or a numerical reference. For a workflow change, also run `actionlint`.
 
-## Proposer et faire relire
+## Proposing and getting reviewed
 
-1. Ouvrez la pull request de votre fork vers `main` avec un titre Conventional
-   Commits en français.
-2. Décrivez le problème, le comportement obtenu, les vérifications réalisées
-   et les limites connues.
-3. Attendez le statut `Required checks` et les contrôles concernés, notamment
-   GPU synthétique, CodeQL et documentation.
-4. Répondez aux remarques du mainteneur et relancez les vérifications après
-   correction.
+1. Open the pull request from your fork to `main` with a Conventional Commits
+   title in English.
+2. Describe the problem, the resulting behavior, the checks you ran and the
+   known limits.
+3. Wait for the `Required checks` status and the relevant checks, in
+   particular synthetic GPU, CodeQL and documentation.
+4. Answer the maintainer's remarks and rerun the checks after fixing.
 
-Le workflow Rust regroupe l'hygiène et les dépendances sur Ubuntu, les
-contrôles Metal sur macOS, les tests CPU existants, Gitleaks et actionlint.
-Les changements purement documentaires évitent les compilations Rust ; le
-statut agrégé reste disponible pour le ruleset de protection de `main`.
+The Rust workflow groups hygiene and dependencies on Ubuntu, the Metal checks
+on macOS, the existing CPU tests, Gitleaks and actionlint. Documentation-only
+changes skip the Rust builds; the aggregated status stays available for the
+`main` protection ruleset.
 
-`release-plz` prépare les versions et le changelog. Ne poussez pas de tag,
-ne publiez pas sur crates.io et ne créez pas de release sans demande
-explicite du mainteneur.
+`release-plz` prepares the versions and the changelog. Do not push a tag, do
+not publish on crates.io and do not create a release without an explicit
+request from the maintainer.
 
-Pour une vulnérabilité, suivez [SECURITY.md](SECURITY.md) plutôt que d'ouvrir
-une issue publique.
+For a vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening a
+public issue.
 
-## Préparation et regroupement des releases
+## Release preparation and batching
 
-Le workflow `Release-plz` prépare la PR de version après un succès du workflow
-`Rust` sur `main`. Il ignore les succès dont le SHA ne correspond plus au
-checkout de `main`. Un lancement manuel est possible sur `main`, mais exige
-également une CI `Rust` verte pour ce SHA.
+The `Release-plz` workflow prepares the version PR after a successful `Rust`
+workflow run on `main`. It ignores successes whose SHA no longer matches the
+`main` checkout. A manual run is possible on `main`, but it also requires a
+green `Rust` CI for that SHA.
 
-`release-plz release-pr` prépare ou actualise la PR ouverte `release-plz-*`.
-Les changements s'y accumulent jusqu'à sa fusion. Le filtre `release_commits`
-exige au moins un commit `feat`, `fix`, `refactor` ou `perf` correspondant à
-l'expression configurée ; il ne définit aucune fréquence de publication.
-Les commits filtrés peuvent néanmoins apparaître dans le changelog.
-Voir la [configuration de release-plz](https://release-plz.dev/docs/config#the-release_commits-field)
-et le [fonctionnement des PR de release](https://release-plz.dev/docs/usage/release-pr).
+`release-plz release-pr` prepares or updates the open `release-plz-*` PR.
+Changes accumulate there until it is merged. The `release_commits` filter
+requires at least one `feat`, `fix`, `refactor` or `perf` commit matching the
+configured expression; it defines no release frequency. Filtered commits can
+still appear in the changelog.
+See the [release-plz configuration](https://release-plz.dev/docs/config#the-release_commits-field)
+and [how release PRs work](https://release-plz.dev/docs/usage/release-pr).
 
-**Publication continue.** Dès que release-plz ouvre ou met à jour sa PR avec
-le label `release`, le workflow active l'auto-merge avec un commit de merge,
-après les checks requis : chaque merge éligible de `main` produit une release.
-Retirer `release` désactive l'auto-merge tant que la PR n'est pas fusionnée.
-Ne pas attribuer le label générique `automerge` aux PR de release.
-`release_always = false` réserve la publication à une PR de release fusionnée.
+**Continuous publishing.** As soon as release-plz opens or updates its PR with
+the `release` label, the workflow enables auto-merge with a merge commit, after
+the required checks: every eligible merge of `main` produces a release.
+Removing `release` disables auto-merge as long as the PR is not merged. Do not
+give the generic `automerge` label to release PRs. `release_always = false`
+reserves publishing for a merged release PR.
 
-La PR de release conserve la CI ordinaire et compile en plus le binaire avec
+The release PR keeps the ordinary CI and additionally builds the binary with
 `--locked --release --target aarch64-apple-darwin --bin saragossa --features metal,devtools`,
-puis exécute `--help`. Le job `gpu-synthetic` est sauté sur `release-plz-*` :
-ces branches sont réservées aux versions, au changelog et au lock du workspace,
-sans changement des dépendances externes ni du code. Les tests nocturnes et
-manuels restent actifs.
+then runs `--help`. The `gpu-synthetic` job is skipped on `release-plz-*`:
+these branches are reserved for versions, the changelog and the workspace lock,
+with no change to external dependencies or code. Nightly and manual tests stay
+active.
 
-Seule la fusion d'une PR `release-plz-*` du dépôt, étiquetée `release`, lance
-le job de tag, à partir de son commit de merge. Un merge ordinaire de `main`
-ne pose aucun tag. Le tag `v*` déclenche ensuite le workflow `Release` qui
-recompile, publie l'archive, actualise le tap Homebrew et teste l'installation.
-Aucun paquet n'est publié sur crates.io.
+Only the merge of a `release-plz-*` PR from this repository, labeled
+`release`, starts the tag job, from its merge commit. An ordinary merge of
+`main` creates no tag. The `v*` tag then triggers the `Release` workflow, which
+rebuilds, publishes the archive, updates the Homebrew tap and tests the
+installation. No package is published on crates.io.
 
-### Reprise après une publication partielle
+### Recovering from a partial publication
 
-Le workflow `Release` n'est pas idempotent après `gh release create` : une
-relance du job `release` échoue si la release existe déjà. Inspecter les
-jobs et les assets publiés avant toute reprise.
+The `Release` workflow is not idempotent after `gh release create`: rerunning
+the `release` job fails if the release already exists. Inspect the jobs and the
+published assets before any recovery.
 
-- Si l'archive, sa somme SHA256, le SBOM et `CHECKSUMS.md` sont présents et
-  valides, conserver la release. Si seul `homebrew` ou `homebrew-test` a
-  échoué, relancer les jobs échoués depuis l'interface Actions, sans rejouer
-  le job `release`. Vérifier d'abord que le tap n'a pas avancé vers une
-  version plus récente ; une reprise ancienne ne doit pas le rétrograder.
-- Si la release est incomplète ou si le job `release` doit être rejoué,
-  supprimer manuellement la release et ses assets après vérification :
+- If the archive, its SHA256 sum, the SBOM and `CHECKSUMS.md` are present and
+  valid, keep the release. If only `homebrew` or `homebrew-test` failed, rerun
+  the failed jobs from the Actions interface, without replaying the `release`
+  job. First check that the tap has not moved to a newer version; an old
+  recovery must not downgrade it.
+- If the release is incomplete or the `release` job must be replayed, delete
+  the release and its assets manually after checking:
 
   ```bash
   gh release delete vX.Y.Z --repo azerozero/saragossa --yes
   ```
 
-  Remplacer `vX.Y.Z` par le tag concerné. **Conserver le tag Git** : ne pas
-  utiliser `--cleanup-tag`, supprimer ou déplacer le tag, ni recréer une PR
-  de version. La suppression retire les liens publics de téléchargement
-  jusqu'à la nouvelle publication ; si le tap référence déjà cette version,
-  ses installations seront indisponibles pendant cette fenêtre.
-  Relancer ensuite le job `release` et ses dépendants via l'interface
-  Actions. Si l'artefact `release-assets` a expiré, relancer tous les jobs
-  pour le reconstruire avant la publication.
+  Replace `vX.Y.Z` with the tag concerned. **Keep the Git tag**: do not use
+  `--cleanup-tag`, do not delete or move the tag, and do not recreate a
+  version PR. The deletion removes the public download links until the new
+  publication; if the tap already references this version, its installations
+  will be unavailable during that window. Then rerun the `release` job and its
+  dependents from the Actions interface. If the `release-assets` artifact has
+  expired, rerun all jobs to rebuild it before publishing.
 
-Après reprise, contrôler les assets, leurs sommes SHA256 et l'installation
-Homebrew. Ces opérations sont manuelles et réservées au mainteneur ; les
-commandes ci-dessus ne font pas partie de la préparation d'une contribution.
+After recovery, check the assets, their SHA256 sums and the Homebrew
+installation. These operations are manual and reserved for the maintainer; the
+commands above are not part of preparing a contribution.
 
-## Réglages GitHub à appliquer par le mainteneur
+## GitHub settings for the maintainer to apply
 
-- Autoriser les merge commits et l'auto-merge du dépôt.
-- Protéger `main` avec le statut agrégé **`Required checks`** du workflow
-  `Rust`, sans contournement pour le compte de livraison. Ce job dépend de
-  `release-build-check` : son échec bloque la fusion et son statut `skipped`
-  sur les PR ordinaires reste non fatal. Ne pas ajouter
-  **`Release build (Apple Silicon)`** comme check requis séparé ; retirer
-  cette exigence si elle avait déjà été configurée. Conserver les autres
-  protections et contrôles concernés (GPU, CodeQL et documentation).
-- Créer le label `release`, seul label de `pr_labels`.
-- Configurer `RELEASE_PLZ_TOKEN` avec les droits de création/mise à jour des
-  PR, de fusion et d'écriture des tags dans ce dépôt, ainsi que d'écriture
-  dans `azerozero/homebrew-tap`. Utiliser un PAT ou un jeton d'application
-  permettant aux PR et tags créés de déclencher les workflows suivants.
-- Autoriser les workflows à créer des PR selon la politique du dépôt et de
-  l'organisation. Le job de préparation utilise aussi `actions: read` pour
-  vérifier la CI lors d'un lancement manuel.
+- Allow merge commits and auto-merge on the repository.
+- Protect `main` with the aggregated **`Required checks`** status of the
+  `Rust` workflow, with no bypass for the delivery account. This job depends on
+  `release-build-check`: its failure blocks the merge, and its `skipped` status
+  on ordinary PRs is non-fatal. Do not add
+  **`Release build (Apple Silicon)`** as a separate required check; remove
+  that requirement if it was already configured. Keep the other protections and
+  relevant checks (GPU, CodeQL and documentation).
+- Create the `release` label, the only label in `pr_labels`.
+- Configure `RELEASE_PLZ_TOKEN` with the rights to create/update PRs, merge
+  them and write tags in this repository, as well as write access to
+  `azerozero/homebrew-tap`. Use a PAT or an app token that lets the PRs and
+  tags it creates trigger the following workflows.
+- Allow workflows to create PRs according to the repository and organization
+  policy. The preparation job also uses `actions: read` to check the CI on a
+  manual run.
 
-Ces réglages sont externes aux fichiers versionnés. Modifier les workflows
-localement ne les applique pas. Le déclencheur `workflow_run` devient actif
-une fois le workflow présent sur la branche par défaut.
+These settings live outside the versioned files. Changing the workflows
+locally does not apply them. The `workflow_run` trigger becomes active once the
+workflow is on the default branch.

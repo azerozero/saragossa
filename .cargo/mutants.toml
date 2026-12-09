@@ -1,4 +1,4 @@
-# Les mutations de logique restent visibles : aucune exclusion sémantique.
-# Les fichiers sont sélectionnés par la commande locale ou le job hebdomadaire.
+# Logic mutations stay visible: no semantic exclusion.
+# Files are selected by the local command or the weekly job.
 timeout_multiplier = 3.0
 minimum_test_timeout = 30.0

@@ -1,32 +1,32 @@
 # saragossa
 
-> Moteur d'inférence Rust pur Metal pour Apple Silicon : LLM Qwen/Gemma
-> dense et MoE, Whisper STT, Qwen3-TTS, embeddings et serveur local compatible
-> OpenAI. Decode GPU-résident, sans Python ni MLX.
+> Pure Rust Metal inference engine for Apple Silicon: dense and MoE Qwen/Gemma
+> LLMs, Whisper STT, Qwen3-TTS, embeddings and an OpenAI-compatible local
+> server. GPU-resident decode, no Python or MLX.
 
-## Développement
+## Development
 
-- [Guide de développement](CLAUDE.md): architecture, conventions Rust/Metal et gates
-- [Instructions de contribution](AGENTS.md): règles non négociables et flux fork vers PR
-- [README](README.md): capacités, démarrage, serveur et performances
+- [Development guide](CLAUDE.md): architecture, Rust/Metal conventions and gates
+- [Contribution instructions](AGENTS.md): non-negotiable rules and fork-to-PR flow
+- [README](README.md): capabilities, getting started, server and performance
 
-## Points d'entrée
+## Entry points
 
-- [Bibliothèque](src/lib.rs): modules publics et API du moteur
-- [CLI](src/main.rs): run, list, serve et outils de diagnostic
-- [Decode](src/decoder.rs): façade de génération LLM
-- [Decode résident](src/decode_resident.rs): état et orchestration GPU-résidents
-- [Backend Metal](src/metal_backend/mod.rs): ressources et pipelines Metal
-- [Kernels](src/kernels.metal): calcul GPU embarqué
-- [Chargement](src/qwen_loader.rs): modèles Qwen, Gemma et quantifications
-- [Whisper](src/whisper.rs): transcription STT
-- [TTS](src/tts/mod.rs): synthèse Qwen3-TTS
-- [Serveur](src/serve/mod.rs): endpoints locaux compatibles OpenAI
-- [Flags runtime](src/runtime_flags.rs): réglages et diagnostics centralisés
+- [Library](src/lib.rs): public modules and engine API
+- [CLI](src/main.rs): run, list, serve and diagnostic tools
+- [Decode](src/decoder.rs): LLM generation facade
+- [Resident decode](src/decode_resident.rs): GPU-resident state and orchestration
+- [Metal backend](src/metal_backend/mod.rs): Metal resources and pipelines
+- [Kernels](src/kernels.metal): embedded GPU compute
+- [Loader](src/qwen_loader.rs): Qwen and Gemma models and quantizations
+- [Whisper](src/whisper.rs): STT transcription
+- [TTS](src/tts/mod.rs): Qwen3-TTS synthesis
+- [Server](src/serve/mod.rs): local OpenAI-compatible endpoints
+- [Runtime flags](src/runtime_flags.rs): centralized settings and diagnostics
 
-## Qualité et publication
+## Quality and publishing
 
-- [Hooks locaux](prek.toml): fmt, clippy, gitleaks, deny, audit et machete
-- [Politique de dépendances](deny.toml): advisories, licences et sources
-- [Release](release-plz.toml): versions, changelog et tags (pas de crates.io)
-- [Workflows](.github/workflows/): Rust, SAST, docs, nightly et release
+- [Local hooks](prek.toml): fmt, clippy, gitleaks, deny, audit and machete
+- [Dependency policy](deny.toml): advisories, licenses and sources
+- [Release](release-plz.toml): versions, changelog and tags (no crates.io)
+- [Workflows](.github/workflows/): Rust, SAST, docs, nightly and release

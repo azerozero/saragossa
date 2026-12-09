@@ -1,6 +1,6 @@
 name: Pages
 
-# Publie seulement le SHA de main dont la CI Rust a réussi.
+# Publish only the main SHA whose Rust CI succeeded.
 on:
   workflow_run:
     workflows: [Rust]
@@ -11,8 +11,8 @@ on:
 permissions:
   contents: read
 
-# Le déploiement en cours n'est jamais annulé ; un nouveau run remplace celui
-# qui attend encore, seul le plus récent est publié ensuite.
+# The deployment in progress is never cancelled; a new run replaces the one
+# still waiting, and only the most recent is published afterwards.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -53,7 +53,7 @@ jobs:
           path: target/doc
 
   deploy:
-    name: Déploiement
+    name: Deploy
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -1,7 +1,7 @@
 [advisories]
 version = 2
-# Dépendance transitive de metal/tokenizers, sans correctif amont. L'advisory
-# signale un abandon de maintenance, pas une vulnérabilité exploitable.
+# Transitive dependency of metal/tokenizers, with no upstream fix. The advisory
+# reports abandoned maintenance, not an exploitable vulnerability.
 ignore = ["RUSTSEC-2024-0436"]
 
 [licenses]

@@ -1,7 +1,7 @@
 name: Auto-merge on green CI
 
-# Active l'auto-merge des PR étiquetées `automerge` après le gate Rust. GitHub
-# attend ensuite tous les checks requis, notamment les scans SAST.
+# Enable auto-merge on PRs labeled `automerge` after the Rust gate. GitHub
+# then waits for all required checks, notably the SAST scans.
 
 on:
   workflow_run:
@@ -21,8 +21,8 @@ jobs:
       - name: Merge labeled PRs matching the green head
         shell: bash
         run: |
-          # --arg appartient à jq, pas au filtre intégré de gh.
-          # shellcheck disable=SC2016 # $sha est une variable jq, pas shell.
+          # --arg belongs to jq, not to gh's built-in filter.
+          # shellcheck disable=SC2016 # $sha is a jq variable, not a shell one.
           prs=$(gh pr list --repo "$REPO" --base main --state open --label automerge \
             --json number,headRefOid \
             | jq --arg sha "$HEAD_SHA" '.[] | select(.headRefOid==$sha) | .number')

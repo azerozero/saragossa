@@ -1,75 +1,75 @@
-# Politique de sécurité
+# Security policy
 
-## Versions prises en charge
+## Supported versions
 
-Les correctifs de sécurité ciblent la dernière version mineure publiée de
-saragossa. Avant de signaler un problème, essayez la
-[dernière release](https://github.com/azerozero/saragossa/releases).
-Les versions mineures plus anciennes ne reçoivent pas de correctifs.
+Security fixes target the latest published minor version of saragossa. Before
+reporting a problem, try the
+[latest release](https://github.com/azerozero/saragossa/releases).
+Older minor versions do not receive fixes.
 
-## Signaler une vulnérabilité
+## Reporting a vulnerability
 
-**N'ouvrez pas d'issue publique pour un problème de sécurité.**
+**Do not open a public issue for a security problem.**
 
-Utilisez le [signalement privé GitHub](https://github.com/azerozero/saragossa/security/advisories/new)
-ou écrivez à <security@a00.fr>.
+Use [GitHub private reporting](https://github.com/azerozero/saragossa/security/advisories/new)
+or write to <security@a00.fr>.
 
-Joignez les éléments suivants :
+Include the following:
 
-- La description du problème et son impact.
-- La version de saragossa, le mode d'installation (binaire, Homebrew ou
-  sources), la version de macOS et le matériel Apple Silicon utilisé.
-- Une reproduction minimale : commande, configuration, requête vers
-  `saragossa serve`, résultat attendu et résultat observé.
-- Le niveau de gravité estimé et, si nécessaire, une demande de CVE.
+- A description of the problem and its impact.
+- The saragossa version, the installation method (binary, Homebrew or
+  sources), the macOS version and the Apple Silicon hardware used.
+- A minimal reproduction: command, configuration, request to
+  `saragossa serve`, expected result and observed result.
+- The estimated severity and, if needed, a CVE request.
 
-Retirez les jetons, données personnelles, prompts privés et chemins locaux
-sensibles des exemples et des journaux.
+Remove tokens, personal data, private prompts and sensitive local paths from
+the examples and logs.
 
-### Délais visés
+### Target timelines
 
-| Étape | Objectif |
-|-------|----------|
-| Accusé de réception | Sous 3 jours ouvrés |
-| Qualification et évaluation de la gravité | Sous 7 jours ouvrés |
-| Correctif ou plan de mitigation pour une gravité haute ou critique | Sous 30 jours |
-| Divulgation coordonnée | Accord avec le déclarant, 90 jours par défaut |
+| Step | Target |
+|------|--------|
+| Acknowledgment | Within 3 business days |
+| Triage and severity assessment | Within 7 business days |
+| Fix or mitigation plan for a high or critical severity | Within 30 days |
+| Coordinated disclosure | Agreed with the reporter, 90 days by default |
 
-Ces délais sont des objectifs. Le déclarant est crédité dans les notes de
-release et l'avis de sécurité, sauf demande d'anonymat.
+These timelines are targets. The reporter is credited in the release notes and
+the security advisory, unless they ask to stay anonymous.
 
-## Périmètre
+## Scope
 
-Sont concernés :
+In scope:
 
-- Le binaire `saragossa`, sa bibliothèque Rust et leur configuration par défaut.
-- Le chargement des modèles et des tenseurs, les buffers et les kernels Metal.
-- L'API locale exposée par `saragossa serve`, sur toutes ses routes et tous
-  ses listeners : HTTP, WebSocket (`/v1/realtime`, débruitage), h2c et
-  WebTransport, avec le certificat généré.
-- Les fichiers et métadonnées distribués avec les assets des releases GitHub.
-- La formule Homebrew `azerozero/tap/saragossa`.
+- The `saragossa` binary, its Rust library and their default configuration.
+- Model and tensor loading, Metal buffers and kernels.
+- The local API exposed by `saragossa serve`, on all its routes and listeners:
+  HTTP, WebSocket (`/v1/realtime`, denoising), h2c and WebTransport, with the
+  generated certificate.
+- The files and metadata distributed with the GitHub release assets.
+- The Homebrew formula `azerozero/tap/saragossa`.
 
-Les vulnérabilités des fournisseurs de modèles et des dépendances tierces
-relèvent de leurs mainteneurs. Signalez aussi leur impact sur saragossa pour
-permettre une mise à jour ou une mitigation. La compromission préalable du
-compte local et les modifications de binaires par ce compte ne constituent
-pas, à elles seules, une vulnérabilité du moteur.
+Vulnerabilities in model providers and third-party dependencies are for their
+maintainers to handle. Also report their impact on saragossa so that an update
+or a mitigation can be made. A prior compromise of the local account and
+binary modifications made by that account are not, on their own, a
+vulnerability of the engine.
 
-## Données sensibles
+## Sensitive data
 
-Préférez une reproduction avec des données synthétiques. Ne joignez ni poids
-privés, ni enregistrements audio personnels, ni jetons d'accès aux modèles.
-Pour les éléments sensibles indispensables, utilisez le signalement privé
-GitHub et convenez du partage avec le mainteneur.
+Prefer a reproduction with synthetic data. Do not attach private weights,
+personal audio recordings or model access tokens. For sensitive items that are
+unavoidable, use GitHub private reporting and agree on how to share them with
+the maintainer.
 
-## Recherche de bonne foi
+## Good-faith research
 
-La recherche de sécurité respectant cette politique est bienvenue. Nous ne
-poursuivrons pas les chercheurs qui :
+Security research that follows this policy is welcome. We will not pursue
+researchers who:
 
-- Laissent un délai raisonnable pour corriger avant la divulgation publique.
-- Évitent les atteintes à la vie privée, la destruction de données et la
-  dégradation du service pendant les essais.
-- Ne récupèrent pas de données au-delà du strict nécessaire pour démontrer
-  la vulnérabilité.
+- Allow a reasonable time to fix the issue before public disclosure.
+- Avoid privacy violations, data destruction and service degradation during
+  testing.
+- Do not retrieve data beyond what is strictly necessary to demonstrate the
+  vulnerability.

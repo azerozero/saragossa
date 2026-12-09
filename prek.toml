@@ -4,9 +4,9 @@ default_install_hook_types = ["pre-commit", "pre-push"]
 [[repos]]
 repo = "builtin"
 hooks = [
-  # main n'avance que par pull request ; refuse un commit local dessus.
+  # main only moves through pull requests; reject a local commit on it.
   { id = "no-commit-to-branch", args = ["--branch", "main"] },
-  # Préserver les octets des prompts, goldens et mesures de référence.
+  # Preserve the bytes of the prompts, goldens and reference measurements.
   { id = "trailing-whitespace", exclude = '^(tests/fixtures/|bench/competitors/data/)' },
   { id = "end-of-file-fixer", exclude = '^(tests/fixtures/|bench/competitors/data/)' },
   { id = "check-toml" },
@@ -29,7 +29,7 @@ pass_filenames = false
 id = "cargo-fmt"
 name = "cargo fmt"
 language = "system"
-# --all ignore le filtrage des chemins : vérifier sans réécrire les sources.
+# --all ignores path filtering: check without rewriting the sources.
 entry = "cargo fmt --all -- --check"
 types = ["rust"]
 pass_filenames = false
@@ -69,8 +69,8 @@ types_or = ["rust", "toml"]
 pass_filenames = false
 stages = ["pre-push"]
 
-# Liens intra-doc cassés : ils pourrissent sans bruit tant que rustdoc ne
-# fait qu'avertir.
+# Broken intra-doc links: they rot silently as long as rustdoc only
+# warns.
 [[repos.hooks]]
 id = "cargo-doc"
 name = "cargo doc"
@@ -81,7 +81,7 @@ types = ["rust"]
 pass_filenames = false
 stages = ["pre-push"]
 
-# target/ dépasse vite plusieurs dizaines de Go entre builds Metal et release.
+# target/ quickly exceeds several tens of GB across Metal and release builds.
 [[repos.hooks]]
 id = "cargo-sweep"
 name = "cargo sweep"

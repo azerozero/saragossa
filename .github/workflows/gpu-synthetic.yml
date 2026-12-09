@@ -1,4 +1,4 @@
-name: GPU synthétique
+name: Synthetic GPU
 
 on:
   workflow_dispatch:
@@ -24,13 +24,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Le test des captures prefill retourne sans calcul si les timestamps sont actifs.
+  # The prefill captures test returns without computing if timestamps are active.
   SARAGOSSA_RUST_GPU_TIMESTAMPS: '0'
 
 jobs:
   gpu-synthetic:
-    name: Tests GPU à poids synthétiques
-    # La PR de release ne change que version, changelog et lock après la CI de main.
+    name: Synthetic-weight GPU tests
+    # The release PR only changes the version, changelog and lock after main's CI.
     if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-plz-')
     runs-on: macos-15
     timeout-minutes: 60
@@ -46,17 +46,17 @@ jobs:
         with:
           shared-key: stable-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Vérifier la sélection et mesurer les tests GPU
+      - name: Check the selection and time the GPU tests
         shell: bash
         run: |
           set -euo pipefail
-          # Liste fermée : aucun modèle externe, sidecar, cache HF ou bench manuel.
-          # Les trois cas DFlash ci-dessous construisent leurs données en mémoire.
-          # Les deux oracles NAX restent locaux au M5 ; les deux tests lourds suivent.
-          # Les tests exigeant GEMM NA (macos-15 n'a pas MPP) sont exclus ; la liste
-          # exacte des exemptions vit dans tests/gpu_synthetic_list.rs.
-          # L'absence de device Metal fait échouer le job via les tests obligatoires.
-          # Conserver les #[ignore] jusqu’à trois passages CI stables.
+          # Closed list: no external model, sidecar, HF cache or manual bench.
+          # The three DFlash cases below build their data in memory.
+          # The two NAX oracles stay local to the M5; the two heavy tests follow.
+          # Tests requiring GEMM NA (macos-15 has no MPP) are excluded; the exact
+          # list of exemptions lives in tests/gpu_synthetic_list.rs.
+          # A missing Metal device fails the job through the mandatory tests.
+          # Keep the #[ignore] attributes until three stable CI passes.
           tests=(
             serve::state::tests::agent_turn_prefills_only_new_tokens_and_matches_cold
             serve::state::tests::engines_sharing_decoder_match_serial_greedy
@@ -148,23 +148,23 @@ jobs:
             status=$?
             total=$SECONDS
             {
-              printf '## Tests GPU synthétiques\n\n'
+              printf '## Synthetic GPU tests\n\n'
               printf -- '- Runner : macos-15\n'
-              printf -- '- Tests sélectionnés : %s, un seul thread\n' "${#tests[@]}"
+              printf -- '- Selected tests: %s, single thread\n' "${#tests[@]}"
               printf -- '- Code de sortie : %s\n' "$status"
-              printf -- '- Durée totale (compilation, contrôle et tests) : %s s\n' "$total"
+              printf -- '- Total duration (build, check and tests): %s s\n' "$total"
               if [[ -n "$gpu_start" ]]; then
-                printf -- '- Compilation et contrôle de la liste : %s s\n' "$gpu_start"
-                printf -- '- Exécution des tests : %s s\n' "$((total - gpu_start))"
+                printf -- '- Build and list check: %s s\n' "$gpu_start"
+                printf -- '- Test run: %s s\n' "$((total - gpu_start))"
               else
-                printf -- '- Exécution des tests : non démarrée\n'
+                printf -- '- Test run: not started\n'
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           }
           trap summarize EXIT
 
-          # --list compile sans exécuter les tests. Un nom absent ou devenu non
-          # ignoré doit faire échouer le job, même si libtest accepte zéro test.
+          # --list compiles without running the tests. A missing name, or one that is
+          # no longer ignored, must fail the job even if libtest accepts zero tests.
           cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --list \
             > "$RUNNER_TEMP/gpu-synthetic-list.txt"
           printf '%s\n' "${tests[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/gpu-synthetic-expected.txt"
@@ -174,7 +174,7 @@ jobs:
 
           gpu_start=$SECONDS
           cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --test-threads=1
-      - name: Vérifier le chargement direct sur Metal
+      - name: Check direct loading on Metal
         shell: bash
         env:
           SARAGOSSA_REQUIRE_METAL: '1'
@@ -194,13 +194,13 @@ jobs:
           for single_copy in 0 1; do
             RETI_RUST_SINGLE_COPY_WEIGHTS="$single_copy" cargo test --lib --features metal -- --exact "${tests[@]}" --test-threads=1
           done
-      - name: Vérifier et mesurer les deux tests GPU lourds
-        # Environ 7 min à eux deux : hors des PR et de la queue, la nuit ou à la demande.
+      - name: Check and time the two heavy GPU tests
+        # About 7 min for the two: outside PRs and the queue, at night or on demand.
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
-          # Oracles longs isolés pour rendre leur durée visible dans le job.
+          # Long oracles isolated so that their duration is visible in the job.
           tests=(
             decode_resident::tests::full_attn_rows_windowed_matches_naive_and_cpu
             decode_resident::rows_tree_tests::full_attn_rows_tree_matches_cpu
@@ -212,23 +212,23 @@ jobs:
             status=$?
             total=$SECONDS
             {
-              printf '## Tests GPU synthétiques lourds\n\n'
+              printf '## Heavy synthetic GPU tests\n\n'
               printf -- '- Runner : macos-15\n'
-              printf -- '- Tests sélectionnés : %s, un seul thread\n' "${#tests[@]}"
+              printf -- '- Selected tests: %s, single thread\n' "${#tests[@]}"
               printf -- '- Code de sortie : %s\n' "$status"
-              printf -- '- Durée totale (compilation, contrôle et tests) : %s s\n' "$total"
+              printf -- '- Total duration (build, check and tests): %s s\n' "$total"
               if [[ -n "$gpu_start" ]]; then
-                printf -- '- Compilation et contrôle de la liste : %s s\n' "$gpu_start"
-                printf -- '- Exécution des tests : %s s\n' "$((total - gpu_start))"
+                printf -- '- Build and list check: %s s\n' "$gpu_start"
+                printf -- '- Test run: %s s\n' "$((total - gpu_start))"
               else
-                printf -- '- Exécution des tests : non démarrée\n'
+                printf -- '- Test run: not started\n'
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           }
           trap summarize EXIT
 
-          # --list compile sans exécuter les tests. Un nom absent ou devenu non
-          # ignoré doit faire échouer le job, même si libtest accepte zéro test.
+          # --list compiles without running the tests. A missing name, or one that is
+          # no longer ignored, must fail the job even if libtest accepts zero tests.
           cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --list \
             > "$RUNNER_TEMP/gpu-synthetic-heavy-list.txt"
           printf '%s\n' "${tests[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/gpu-synthetic-heavy-expected.txt"

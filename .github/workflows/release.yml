@@ -51,7 +51,7 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      # Scanner les sources avant le build pour exclure les artefacts de target/.
+      # Scan the sources before the build to exclude the target/ artifacts.
       - name: Generate SBOM
         uses: anchore/sbom-action@v0
         with:
@@ -143,7 +143,7 @@ jobs:
           } > CHECKSUMS.md
           cat CHECKSUMS.md >> RELEASE_NOTES.md
 
-      # Ce workflow est le seul créateur de la release : release-plz pose le tag.
+      # This workflow is the only creator of the release: release-plz sets the tag.
       - name: Create release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -212,12 +212,12 @@ jobs:
 
             def caveats
               <<~EOS
-                saragossa compile ses kernels Metal au premier lancement
-                (MTLDevice newLibraryWithSource). Cela requiert la Metal Toolchain :
+                saragossa compiles its Metal kernels on first launch
+                (MTLDevice newLibraryWithSource). This requires the Metal Toolchain:
 
                   xcodebuild -downloadComponent MetalToolchain
 
-                Les poids de modèle sont résolus depuis Hugging Face au premier run :
+                Model weights are resolved from Hugging Face on the first run:
 
                   saragossa run mlx-community/Qwen3-4B-4bit
                   saragossa list
@@ -241,7 +241,7 @@ jobs:
             echo "Formula already up to date"
             exit 0
           fi
-          git commit -m "chore(saragossa): mettre à jour vers ${GITHUB_REF_NAME#v}"
+          git commit -m "chore(saragossa): update to ${GITHUB_REF_NAME#v}"
           git push
 
   homebrew-test:

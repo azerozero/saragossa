@@ -9,45 +9,45 @@ id = "generic-api-key"
 [rules.allowlist]
 regexes = ['''(?i)(value_head_dim|key_head_dim|head_dim)\s*=\s*\d+''']
 
-# Empreintes publiques des tokenizers : seules ces lignes JSON de provenance
-# sont admises, pas les autres valeurs des fixtures ni les jetons d'accès.
+# Public tokenizer fingerprints: only these provenance JSON lines are
+# allowed, not the other fixture values nor access tokens.
 [[allowlists]]
-description = "SHA256 des tokenizers des références externes"
+description = "SHA256 of the tokenizers of the external references"
 condition = "AND"
 paths = ['''^tests/fixtures/goldens/(chat_templates|embedder|whisper|logits|kld)/[^/]+\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"tokenizer(_config)?\.json": "[0-9a-f]{64}",?\s*$''']
 
 [[allowlists]]
-description = "SHA256 publics des tokenizers du manifeste vision"
+description = "Public SHA256 of the tokenizers in the vision manifest"
 condition = "AND"
 paths = ['''^tests/fixtures/vision/manifest\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"tokenizer_sha256": "[0-9a-f]{64}",?\s*$''']
 
 [[allowlists]]
-description = "SHA256 publics des fichiers de la calibration LLM vision"
+description = "Public SHA256 of the vision LLM calibration files"
 condition = "AND"
 paths = ['''^tests/fixtures/vision/[^/]+/llm-calibration\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"[^"]+": "[0-9a-f]{64}",?\s*$''']
 
 [[allowlists]]
-description = "SHA256 publics en tête des fixtures tokenizer JSONL"
+description = "Public SHA256 at the head of the tokenizer JSONL fixtures"
 condition = "AND"
 paths = ['''^tests/fixtures/tokenizer/[^/]+\.jsonl$''']
 regexTarget = "match"
 regexes = ['''"tokenizer_sha256":"[0-9a-f]{64}"''']
 
 [[allowlists]]
-description = "Clés de cache rust-cache des workflows, pas des secrets"
+description = "Workflow rust-cache keys, not secrets"
 condition = "AND"
 paths = ['''^\.github/workflows/[^/]+\.ya?ml$''']
 regexTarget = "line"
 regexes = ['''^\s*shared-key:\s*[A-Za-z0-9._-]+\s*$''']
 
 [[allowlists]]
-description = "Nonce d'exemple public de la RFC 6455 (« the sample nonce ») dans les poignées de main WebSocket de test"
+description = "Public sample nonce from RFC 6455 (\"the sample nonce\") in the test WebSocket handshakes"
 condition = "AND"
 paths = ['''^tests/serve_realtime\.rs$''']
 regexTarget = "match"
