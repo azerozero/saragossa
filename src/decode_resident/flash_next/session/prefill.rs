@@ -1,0 +1,401 @@
+//! Row prefill of the Flash-Next trunk: `rows` prompt tokens per command
+//! buffer. The MoE and the DeltaNet run as row batches (weights read once per
+//! chunk); hyper-connections, PLE and QSA stay per row, through the decode
+//! kernels, with their inputs and outputs copied to and from the row buffers.
+//! No head is computed: the last prompt token goes through [`FlashNextSession::step`].
+
+use metal::{Buffer, MTLResourceOptions};
+
+use super::super::attention::{encode_qsa, QsaSparse};
+use super::super::encoders::{Brick, Encoders};
+use super::super::hc::{encode_hc_combine, encode_hc_mix, HcScratch};
+use super::super::ple::{encode_ple, stage_rows};
+use super::super::weights::MixerWeights;
+use super::{zeros, FlashNextSession, LayerState};
+use crate::metal_backend::{commit_and_wait, post_dispatch_barrier, write_f32_buffer};
+use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::{InferError, Result};
+
+/// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
+/// token by token).
+// NOTE: Up to 16 rows the row MoE and DeltaNet keep the decode kernels' bits:
+// the state after a 421- and a 4096-token prefill is bit-identical to the
+// replay at 2, 4, 8 and 16 rows. At 32 and 64 rows other matmul kernels are
+// selected, the state differs and no time is gained (Qwen4-35B-A3B, M5 Max).
+const DEFAULT_PREFILL_ROWS: usize = 16;
+
+/// Rows per prefill chunk.
+fn prefill_rows() -> usize {
+    crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_PREFILL_ROWS)
+}
+
+/// Row buffers of a prefill, allocated once per [`FlashNextSession::prefill`].
+struct RowBuffers {
+    /// Ping-pong hc residuals of each row.
+    h: Vec<[Buffer; 2]>,
+    /// Hyper-connection scratch of each row: shared intermediates, own
+    /// injection (read by the combine after the batched branch).
+    hc: Vec<HcScratch>,
+    /// PLE bytes of each row.
+    ple_bytes: Vec<Buffer>,
+    /// Branch inputs and outputs `[rows, hidden]`.
+    x: Buffer,
+    branch: Buffer,
+    /// Zero residual `[rows, hidden]` for the row MoE (its output is the
+    /// branch alone, as in the decode step).
+    zero: Buffer,
+}
+
+impl FlashNextSession {
+    fn row_buffers(&self, rows: usize) -> RowBuffers {
+        let c = &self.ckpt.config;
+        let width = self.hc_dims.width();
+        let ple_len = self.ple_state.bytes.length();
+        RowBuffers {
+            h: (0..rows)
+                .map(|_| [zeros(&self.executor, width), zeros(&self.executor, width)])
+                .collect(),
+            hc: (0..rows)
+                .map(|_| HcScratch {
+                    normed: self.hc_scratch.normed.clone(),
+                    low: self.hc_scratch.low.clone(),
+                    up: self.hc_scratch.up.clone(),
+                    inject: zeros(&self.executor, c.hc_count * super::super::hc::INJECT_CHUNKS),
+                    down_partial: self.hc_scratch.down_partial.clone(),
+                })
+                .collect(),
+            ple_bytes: (0..rows)
+                .map(|_| {
+                    self.executor
+                        .device()
+                        .new_buffer(ple_len, MTLResourceOptions::StorageModeShared)
+                })
+                .collect(),
+            x: zeros(&self.executor, rows * c.hidden),
+            branch: zeros(&self.executor, rows * c.hidden),
+            zero: zeros(&self.executor, rows * c.hidden),
+        }
+    }
+
+    /// Feeds `tokens` as context, like [`Self::replay`] on each of them, in
+    /// chunks of [`prefill_rows`] tokens per command buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a pending verification, a poisoned session, an id
+    /// outside the vocabulary, a capacity overflow, an n-gram read, or Metal
+    /// encoding and execution (a GPU failure poisons the session).
+    pub(crate) fn prefill(&mut self, tokens: &[usize]) -> Result<()> {
+        self.prefill_with_rows(tokens, prefill_rows())
+    }
+
+    /// [`Self::prefill`] with an explicit chunk size (`<= 1`: token by token).
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::prefill`].
+    pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
+        if rows <= 1 {
+            for &token in tokens {
+                self.replay(token)?;
+            }
+            return Ok(());
+        }
+        let buffers = self.row_buffers(rows.min(tokens.len().max(1)));
+        for chunk in tokens.chunks(rows) {
+            if chunk.len() == 1 {
+                self.replay(chunk[0])?;
+            } else {
+                self.prefill_chunk(&buffers, chunk)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prefill_chunk(&mut self, buffers: &RowBuffers, tokens: &[usize]) -> Result<()> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        let c = &self.ckpt.config;
+        let rows = tokens.len();
+        if tokens.iter().any(|&t| t >= c.vocab) {
+            return Err(InferError::Shape(format!(
+                "prefill: token outside the vocabulary in {tokens:?}"
+            )));
+        }
+        if self.position + rows > self.capacity {
+            return Err(InferError::Config(format!(
+                "Flash-Next prefill: {rows} rows beyond the capacity {}",
+                self.capacity
+            )));
+        }
+        // Host inputs of every row, ready before encoding.
+        let width = self.hc_dims.width();
+        let p = &self.ckpt.ngram_params;
+        let mut context = self.ple_state.context.clone();
+        for (r, &token) in tokens.iter().enumerate() {
+            let row = self.ckpt.affine_rows(
+                &Qwen4ExpCheckpoint::trunk("embed_tokens"),
+                None,
+                token..token + 1,
+            )?;
+            let mut streams = Vec::with_capacity(width);
+            for _ in 0..c.hc_count {
+                streams.extend_from_slice(row.data());
+            }
+            write_f32_buffer(&buffers.h[r][0], &streams)?;
+            let ids = context.step(
+                token as u64,
+                c.heads_per_ngram,
+                &p.multipliers,
+                &p.vocab_sizes,
+                &p.offsets,
+            );
+            stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[r])?;
+        }
+        let base = (self.position, self.ple_state.step);
+        let kv_lens: Vec<Option<usize>> = self
+            .states
+            .iter()
+            .map(|state| match state {
+                LayerState::Full(full) => Some(full.0.len()),
+                LayerState::Linear(_) => None,
+            })
+            .collect();
+        let queue = self.queue.clone();
+        let command_buffer = queue.new_command_buffer();
+        let mut encoders = Encoders::single(command_buffer);
+        let encoded = self.encode_rows(&mut encoders, buffers, rows, base.0);
+        if let Err(error) = encoded {
+            drop(encoders);
+            self.position = base.0;
+            self.ple_state.step = base.1;
+            for (state, len) in self.states.iter_mut().zip(kv_lens) {
+                if let (LayerState::Full(kv), Some(len)) = (state, len) {
+                    if kv.0.truncate(len).is_err() {
+                        self.poisoned = true;
+                    }
+                }
+            }
+            return Err(error);
+        }
+        encoders.end();
+        if let Err(error) = commit_and_wait(command_buffer) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.ple_state.context = context;
+        self.position = base.0 + rows;
+        Ok(())
+    }
+
+    /// Encodes the trunk layers of `rows` rows starting at `base`.
+    fn encode_rows(
+        &mut self,
+        encoders: &mut Encoders<'_>,
+        buffers: &RowBuffers,
+        rows: usize,
+        base: usize,
+    ) -> Result<()> {
+        let c = &self.ckpt.config;
+        let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
+        let row_bytes = (hidden * std::mem::size_of::<f32>()) as u64;
+        let mut owned = Vec::new();
+        let mut cur = 0_usize;
+        for index in 0..self.weights.layers.len() {
+            if index == ple_layer {
+                let encoder = encoders.at(Brick::Ple)?;
+                for r in 0..rows {
+                    encode_ple(
+                        &self.kernels,
+                        &self.executor,
+                        encoder,
+                        &self.weights.ple,
+                        &mut self.ple_state,
+                        &buffers.ple_bytes[r],
+                        &self.ple_scratch,
+                        self.hc_dims,
+                        &buffers.h[r][cur],
+                        &buffers.h[r][1 - cur],
+                    )?;
+                }
+                cur = 1 - cur;
+            }
+            let layer = &self.weights.layers[index];
+            // Attention hyper-connection, row by row, into `x[r]`.
+            let encoder = encoders.at(Brick::Hc)?;
+            for r in 0..rows {
+                encode_hc_mix(
+                    &self.kernels,
+                    &self.executor,
+                    encoder,
+                    &layer.attn_hc,
+                    &buffers.hc[r],
+                    self.hc_dims,
+                    &buffers.h[r][cur],
+                    &self.x,
+                )?;
+                self.executor.encode_copy_with_offsets(
+                    encoder,
+                    &self.x,
+                    0,
+                    &buffers.x,
+                    r as u64 * row_bytes,
+                    hidden,
+                )?;
+                post_dispatch_barrier(encoder);
+            }
+            match (&layer.mixer, &mut self.states[index]) {
+                (MixerWeights::Linear(w), LayerState::Linear(state)) => {
+                    let encoder = encoders.at(Brick::DeltaNet)?;
+                    self.executor
+                        .encode_linear_attn_resident_dense_buffers_rows(
+                            encoder,
+                            &buffers.x,
+                            None,
+                            &buffers.branch,
+                            rows,
+                            w,
+                            state,
+                            None,
+                            self.linear_spec,
+                            self.linear_dims,
+                        )?;
+                    post_dispatch_barrier(encoder);
+                }
+                (MixerWeights::Full(w), LayerState::Full(full)) => {
+                    let encoder = encoders.at(Brick::Qsa)?;
+                    let (kv, indexer_state) = &mut **full;
+                    let indexer = w.indexer.as_ref().ok_or_else(|| {
+                        InferError::Config(format!("layer {index}: QSA indexer missing"))
+                    })?;
+                    for r in 0..rows {
+                        self.executor.encode_copy_with_offsets(
+                            encoder,
+                            &buffers.x,
+                            r as u64 * row_bytes,
+                            &self.x,
+                            0,
+                            hidden,
+                        )?;
+                        post_dispatch_barrier(encoder);
+                        encode_qsa(
+                            &self.arena,
+                            &self.kernels,
+                            &self.executor,
+                            encoder,
+                            kv,
+                            w,
+                            &self.qsa_scratch,
+                            self.qsa_dims,
+                            Some(QsaSparse {
+                                weights: indexer,
+                                state: indexer_state,
+                                scratch: &self.indexer_scratch,
+                                gathered: &mut self.gathered,
+                                dims: self.indexer_dims,
+                                #[cfg(test)]
+                                forced: None,
+                            }),
+                            base + r,
+                            &self.x,
+                            &self.branch,
+                        )?;
+                        post_dispatch_barrier(encoder);
+                        self.executor.encode_copy_with_offsets(
+                            encoder,
+                            &self.branch,
+                            0,
+                            &buffers.branch,
+                            r as u64 * row_bytes,
+                            hidden,
+                        )?;
+                        post_dispatch_barrier(encoder);
+                    }
+                }
+                _ => {
+                    return Err(InferError::Config(format!(
+                        "layer {index}: weights and state of different kinds"
+                    )))
+                }
+            }
+            self.combine_rows(encoders, buffers, rows, cur)?;
+            cur = 1 - cur;
+            // MLP hyper-connection, row by row, then the batched MoE.
+            let layer = &self.weights.layers[index];
+            let encoder = encoders.at(Brick::Hc)?;
+            for r in 0..rows {
+                encode_hc_mix(
+                    &self.kernels,
+                    &self.executor,
+                    encoder,
+                    &layer.mlp_hc,
+                    &buffers.hc[r],
+                    self.hc_dims,
+                    &buffers.h[r][cur],
+                    &self.x,
+                )?;
+                self.executor.encode_copy_with_offsets(
+                    encoder,
+                    &self.x,
+                    0,
+                    &buffers.x,
+                    r as u64 * row_bytes,
+                    hidden,
+                )?;
+                post_dispatch_barrier(encoder);
+            }
+            let encoder = encoders.at(Brick::Moe)?;
+            self.executor.encode_moe_shared_buffers_verify_rows(
+                encoder,
+                &mut owned,
+                &buffers.x,
+                &buffers.zero,
+                &buffers.branch,
+                rows,
+                hidden,
+                &layer.moe,
+                top_k,
+            )?;
+            post_dispatch_barrier(encoder);
+            self.combine_rows(encoders, buffers, rows, cur)?;
+            cur = 1 - cur;
+        }
+        Ok(())
+    }
+
+    /// `h[r][1 - cur] = combine(h[r][cur], branch[r])` for every row.
+    fn combine_rows(
+        &self,
+        encoders: &mut Encoders<'_>,
+        buffers: &RowBuffers,
+        rows: usize,
+        cur: usize,
+    ) -> Result<()> {
+        let hidden = self.ckpt.config.hidden;
+        let row_bytes = (hidden * std::mem::size_of::<f32>()) as u64;
+        let encoder = encoders.at(Brick::Hc)?;
+        for r in 0..rows {
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &buffers.branch,
+                r as u64 * row_bytes,
+                &self.branch,
+                0,
+                hidden,
+            )?;
+            post_dispatch_barrier(encoder);
+            encode_hc_combine(
+                &self.kernels,
+                encoder,
+                &buffers.hc[r],
+                self.hc_dims,
+                &buffers.h[r][cur],
+                &self.branch,
+                &buffers.h[r][1 - cur],
+            );
+        }
+        Ok(())
+    }
+}

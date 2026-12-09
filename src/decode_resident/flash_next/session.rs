@@ -27,6 +27,8 @@ use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
 use crate::{InferError, MemoryGuard, Result};
 
+mod prefill;
+
 /// État récurrent ou cache KV d'une couche.
 enum LayerState {
     Linear(LinearAttentionMetalState),
@@ -1386,8 +1388,7 @@ impl FlashNextSession {
         own + states + snapshots + gathered
     }
 
-    /// Octets alloués sur le device Metal de la session (oracles).
-    #[cfg(test)]
+    /// Bytes allocated on the session's Metal device (oracles, `qwen4-greedy --timings`).
     pub(crate) fn device_allocated_bytes(&self) -> u64 {
         self.executor.device().current_allocated_size()
     }

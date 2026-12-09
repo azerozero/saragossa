@@ -7,7 +7,7 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])";
+const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal] [--timings])";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut args = args.into_iter();
@@ -19,12 +19,14 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         return Ok(());
     }
     let mut check = false;
+    let mut timings = false;
     let mut ids = None;
     let mut count = 1;
     let mut backend = RuntimeKind::default_backend();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check = true,
+            "--timings" => timings = true,
             "--input-ids" => {
                 ids = Some(
                     next_value(&mut args, "--input-ids")?
@@ -53,9 +55,28 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let tokens = match backend {
         RuntimeKind::Cpu => Qwen4ExpReference::new(checkpoint).greedy_ids(&ids, count)?,
         #[cfg(gpu_metal)]
-        RuntimeKind::Metal => saragossa::greedy_qwen4_ids(checkpoint, &ids, count)?,
+        RuntimeKind::Metal => {
+            let run = saragossa::greedy_qwen4_ids(checkpoint, &ids, count)?;
+            if timings {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "prompt": ids.len(),
+                        "tokens": run.tokens.len(),
+                        "load_s": run.load.as_secs_f64(),
+                        "prefill_s": run.prefill.as_secs_f64(),
+                        "decode_s": run.decode.as_secs_f64(),
+                        "device_bytes": run.device_bytes,
+                    })
+                );
+            }
+            run.tokens
+        }
         #[cfg(not(gpu_metal))]
-        RuntimeKind::Metal => return Err(cli_error("backend Metal indisponible")),
+        RuntimeKind::Metal => {
+            let _ = timings; // only reported by the Metal backend
+            return Err(cli_error("backend Metal indisponible"));
+        }
     };
     println!("{}", serde_json::to_string(&tokens)?);
     Ok(())

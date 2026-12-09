@@ -44,48 +44,69 @@ fn dispatch_groups(encoder: &ComputeCommandEncoderRef, groups: usize, width: u64
     encoder.dispatch_thread_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(width, 1, 1));
 }
 
-/// Génère un nombre fixe d'identifiants par argmax sur le tronc Metal, sans
-/// charger les poids MTP. Le prompt est déjà tokenisé pour la comparaison MLX.
+/// Result of [`greedy_qwen4_ids`]: generated ids and phase timings.
+#[derive(Debug, Clone)]
+pub struct Qwen4GreedyRun {
+    /// Generated ids, `count` of them, including after EOS.
+    pub tokens: Vec<usize>,
+    /// Weight loading and session allocation.
+    pub load: std::time::Duration,
+    /// Prompt processing up to (excluding) the last prompt token.
+    pub prefill: std::time::Duration,
+    /// The `count` greedy steps, the first one consuming the last prompt token.
+    pub decode: std::time::Duration,
+    /// Metal device memory allocated at the end of the run, in bytes.
+    pub device_bytes: u64,
+}
+
+/// Generates a fixed number of ids by argmax on the Metal trunk, without
+/// loading the MTP weights. The prompt is already tokenized for MLX comparison.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la capacité, un identifiant ou les poids sont
-/// incompatibles, ou en cas d'échec de la garde mémoire ou de Metal.
+/// Returns an error if the capacity, an id or the weights are incompatible, or
+/// if the memory guard or Metal fails.
 pub fn greedy_qwen4_ids(
     mut checkpoint: crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
     prompt: &[usize],
     count: usize,
-) -> crate::Result<Vec<usize>> {
+) -> crate::Result<Qwen4GreedyRun> {
     let (&last, prefix) = prompt
         .split_last()
-        .ok_or_else(|| crate::InferError::Config("prompt Qwen4 vide".into()))?;
+        .ok_or_else(|| crate::InferError::Config("empty Qwen4 prompt".into()))?;
     if prompt.iter().any(|&id| id >= checkpoint.config.vocab) {
         return Err(crate::InferError::Config(
-            "token Qwen4 hors vocabulaire".into(),
+            "Qwen4 token outside the vocabulary".into(),
         ));
-    }
-    if count == 0 {
-        return Ok(Vec::new());
     }
     let capacity = prefix
         .len()
         .checked_add(count)
-        .ok_or_else(|| crate::InferError::Config("capacité Qwen4 trop grande".into()))?;
-    // L'inventaire du checkpoint est déjà validé. Ce parcours n'alloue que le tronc.
+        .ok_or_else(|| crate::InferError::Config("Qwen4 capacity too large".into()))?;
+    let started = std::time::Instant::now();
+    // The checkpoint inventory is already validated. This path only allocates the trunk.
     checkpoint.config.mtp_layers = 0;
     let mut session = session::FlashNextSession::open(
         checkpoint,
-        capacity,
+        capacity.max(1),
         Some(crate::memory_guard::process_memory_guard()),
     )?;
-    for &id in prefix {
-        session.replay(id)?;
-    }
+    let load = started.elapsed();
+    let started = std::time::Instant::now();
+    session.prefill(prefix)?;
+    let prefill = started.elapsed();
+    let started = std::time::Instant::now();
     let mut input = last;
-    let mut output = Vec::with_capacity(count);
+    let mut tokens = Vec::with_capacity(count);
     for _ in 0..count {
         input = session.step(input, false, false)?.argmax as usize;
-        output.push(input);
+        tokens.push(input);
     }
-    Ok(output)
+    Ok(Qwen4GreedyRun {
+        tokens,
+        load,
+        prefill,
+        decode: started.elapsed(),
+        device_bytes: session.device_allocated_bytes(),
+    })
 }
