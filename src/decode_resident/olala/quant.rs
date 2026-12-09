@@ -11,6 +11,10 @@ pub(super) const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+// Same file-scope contraction rule as `moe.rs`: products and sums stay
+// separate roundings, as in the f32 kernels these mirror.
+#pragma METAL fp contract(off)
+
 // Value at `(row, col)` of an affine matrix with `cols` columns: codes packed
 // LSB first per uint, bf16 scale and bias per group of 64 columns.
 template <uint BITS>

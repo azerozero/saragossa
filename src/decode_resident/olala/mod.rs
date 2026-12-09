@@ -877,7 +877,7 @@ fn affine_weights(
 }
 
 /// Affine form of the row concatenation of `names` (a fused projection),
-/// `None` unless every part is quantized.
+/// `None` unless every part is quantized at the same width.
 fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<OlalaAffine>> {
     let mut parts = Vec::with_capacity(names.len());
     for name in names {
@@ -887,6 +887,14 @@ fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<Olala
         }
     }
     let refs: Vec<&OlalaAffine> = parts.iter().map(|p| p.as_ref()).collect();
+    // Mixed widths (convert overrides) cannot share one affine matmul: the
+    // fused projection then runs on the dequantized values.
+    if refs
+        .windows(2)
+        .any(|w| (w[0].bits, w[0].cols) != (w[1].bits, w[1].cols))
+    {
+        return Ok(None);
+    }
     let rows = refs.iter().map(|p| p.rows).sum();
     OlalaAffine::concat(&refs, rows).map(Some)
 }

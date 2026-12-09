@@ -560,6 +560,14 @@ fn expected_tensors(c: &OlalaConfig) -> HashMap<String, Vec<usize>> {
 /// denses restent en bf16 (kernels rapides). Ici plutôt que dans
 /// `olala_chat` : la session Metal l'appelle sans dépendre du chat.
 pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
+    resident_bytes_with(ckpt, true)
+}
+
+/// [`resident_bytes`] for an execution path: `affine_kernels` (default
+/// levers) keeps quantized tensors compressed, counted twice for the loading
+/// peak (CPU cache and Metal copy, the cache is dropped once the session is
+/// built); otherwise the GPU holds them dequantized in f32 beside the cache.
+pub fn resident_bytes_with(ckpt: &OlalaCheckpoint, affine_kernels: bool) -> u64 {
     let c = &ckpt.config;
     let mut total = 0_u64;
     let mut largest = 0_u64;
@@ -568,9 +576,16 @@ pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
         let bf16 = name.contains(".experts.")
             || name == "model.embedding.weight"
             || name == "lm_head.weight";
-        total += match ckpt.quant_bits().filter(|_| ckpt.is_quantized(name)) {
+        total += match ckpt.affine_bits(name) {
             // Codes, then a bf16 scale and bias per group of 64.
-            Some(bits) => elems * bits as u64 / 8 + elems / OLALA_GROUP_SIZE as u64 * 4,
+            Some(bits) => {
+                let compressed = elems * bits as u64 / 8 + elems / OLALA_GROUP_SIZE as u64 * 4;
+                if affine_kernels {
+                    2 * compressed
+                } else {
+                    compressed + elems * 4
+                }
+            }
             None => elems * if bf16 { 2 } else { 4 },
         };
         largest = largest.max(elems * 4);
@@ -759,6 +774,23 @@ impl OlalaCheckpoint {
             cache: Mutex::new(HashMap::new()),
         });
         Ok(self)
+    }
+
+    /// Width of `name` if it is quantized (stored per-tensor width, or the
+    /// load-time width).
+    pub fn affine_bits(&self, name: &str) -> Option<usize> {
+        if let Some((_, bits)) = self.stored.get(name) {
+            return Some(*bits);
+        }
+        self.quant_bits().filter(|_| self.is_quantized(name))
+    }
+
+    /// Drops the memoized affine tensors (the GPU holds its own copies);
+    /// later reads quantize or read them again.
+    pub fn clear_quant_cache(&self) {
+        if let Some(mut cache) = self.quant.as_ref().and_then(|q| q.cache.lock().ok()) {
+            cache.clear();
+        }
     }
 
     /// Load-time quantization width, if any.

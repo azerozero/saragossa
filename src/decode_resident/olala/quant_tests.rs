@@ -110,15 +110,16 @@ fn affine_concat_and_dequantize_match_fused_quantization() {
 #[test]
 fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
     let executor = MetalExecutor::new().expect("invariant: Metal");
-    let (experts, top_k, rows) = (8_usize, 2_usize, 5_usize);
+    let (experts, top_k, rows) = (8_usize, 2_usize, 20_usize);
     let (latent, inter) = (192_usize, 128_usize);
     let w_in = values(experts * inter * latent, 3);
     let w_out = values(experts * latent * inter, 4);
     let x = values(rows * latent, 5);
     let h = values(rows * top_k * inter, 6);
-    // Experts per row, increasing; offsets and slots grouped by expert.
+    // Expert 0 gets more than 8 slots (several passes of the grouped tile),
+    // experts 5 to 7 none; offsets and slots grouped by expert.
     let ids: Vec<u32> = (0..rows * top_k)
-        .map(|s| ((s * 3 + s / top_k) % experts) as u32)
+        .map(|s| if s % 3 == 0 { 0 } else { (s * 7 % 5) as u32 })
         .collect();
     let mut slots: Vec<u32> = (0..(rows * top_k) as u32).collect();
     slots.sort_by_key(|&s| ids[s as usize]);
@@ -305,7 +306,7 @@ fn olala_quantized_session_matches_dequantized_exact_real() {
         let mut sorted = e.clone();
         sorted.sort_by(|a, b| b.total_cmp(a));
         let margin = sorted[0] - sorted[1];
-        if d >= 5e-3 {
+        if !d.is_finite() || d >= 5e-3 {
             failures.push(format!("call {call}: KL {d:.3e} ≥ 5e-3"));
         }
         if ae != aq && margin >= 0.51 {
@@ -320,7 +321,7 @@ fn olala_quantized_session_matches_dequantized_exact_real() {
         "u{bits}: KL mean {mean:.3e} max {max:.3e} over {} calls",
         kls.len()
     );
-    if mean >= 1e-4 {
+    if !mean.is_finite() || mean >= 1e-4 {
         failures.push(format!("KL mean {mean:.3e} ≥ 1e-4"));
     }
     assert!(failures.is_empty(), "{failures:?}");

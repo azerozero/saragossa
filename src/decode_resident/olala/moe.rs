@@ -1107,9 +1107,10 @@ struct Experts {
     affine: Option<AffineScales>,
 }
 
-/// Width, bf16 scales and biases of the affine expert stacks.
+/// Widths, bf16 scales and biases of the affine expert stacks.
 struct AffineScales {
-    bits: usize,
+    in_bits: usize,
+    out_bits: usize,
     in_scales: Buffer,
     in_biases: Buffer,
     out_scales: Buffer,
@@ -1228,7 +1229,8 @@ fn affine_experts(executor: &MetalExecutor, w_in: &OlalaAffine, w_out: &OlalaAff
         w_out: raw(bytemuck::cast_slice(&w_out.packed)),
         bf16: false,
         affine: Some(AffineScales {
-            bits: w_in.bits,
+            in_bits: w_in.bits,
+            out_bits: w_out.bits,
             in_scales: raw(bytemuck::cast_slice(&w_in.scales)),
             in_biases: raw(bytemuck::cast_slice(&w_in.biases)),
             out_scales: raw(bytemuck::cast_slice(&w_out.scales)),
@@ -1646,7 +1648,7 @@ impl OlalaMoeMetal {
     ) {
         let (d, s) = (self.dims, &self.scratch);
         if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
-            let q = &qs[usize::from(a.bits == 8)];
+            let q = &qs[usize::from(a.in_bits == 8)];
             if self.seq_grouped(rows) {
                 self.encode_group(encoder, rows);
                 encoder.set_compute_pipeline_state(&q.expert_in_seq);
@@ -1726,7 +1728,7 @@ impl OlalaMoeMetal {
         let variant = usize::from(w.experts.bf16);
         if grouped || (self.reorg && !self.fast) {
             if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
-                let q = &qs[usize::from(a.bits == 8)];
+                let q = &qs[usize::from(a.out_bits == 8)];
                 if self.seq_grouped(rows) {
                     encoder.set_compute_pipeline_state(&q.expert_out_seq);
                     bind(
