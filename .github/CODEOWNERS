@@ -1,4 +1,4 @@
-# Propriétaire par défaut, puis chemins du backend Metal.
+# Default owner, then the Metal backend paths.
 * @azerozero
 
 /src/metal_backend/ @azerozero

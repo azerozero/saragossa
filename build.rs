@@ -1,18 +1,19 @@
 use std::{env, fs, path::PathBuf};
 
-// Préambule Metal **steel-attention** (encodeur Whisper large-v3-turbo) FIGÉ.
+// FROZEN Metal **steel-attention** preamble (Whisper large-v3-turbo encoder).
 //
-// Historiquement généré au build par `vendor/mlx/.../make_compiled_preamble.sh`
-// (préprocesseur sur les headers MLX). Depuis le retrait de mlx-rs / vendor/mlx,
-// on EMBARQUE la sortie générée une fois pour toutes dans
-// `assets/steel_attention.metal` (déterministe, byte-identique, validée par les
-// golden STT). `build.rs` ne fait plus que la recopier dans `OUT_DIR`, d'où
-// `metal_backend/mod.rs` l'`include_str!`. Régénération (jamais nécessaire en
-// pratique) = relancer le script MLX amont sur `utils.h` + `steel_attention.h`.
+// Historically generated at build time by `vendor/mlx/.../make_compiled_preamble.sh`
+// (preprocessor over the MLX headers). Since mlx-rs / vendor/mlx were removed,
+// the output generated once and for all is EMBEDDED in
+// `assets/steel_attention.metal` (deterministic, byte-identical, validated by the
+// STT goldens). `build.rs` now only copies it into `OUT_DIR`, from where
+// `metal_backend/mod.rs` pulls it in with `include_str!`. Regenerating (never
+// needed in practice) means rerunning the upstream MLX script on `utils.h` +
+// `steel_attention.h`.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_METAL");
     println!("cargo:rerun-if-changed=assets/steel_attention.metal");
-    // Alias du chemin Metal : `cfg(gpu_metal)` ⇔ `all(target_os = "macos", feature = "metal")`.
+    // Alias for the Metal path: `cfg(gpu_metal)` <=> `all(target_os = "macos", feature = "metal")`.
     println!("cargo:rustc-check-cfg=cfg(gpu_metal)");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && env::var_os("CARGO_FEATURE_METAL").is_some()
@@ -23,8 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let output = out_dir.join("steel_attention.metal");
     let target = env::var("TARGET")?;
-    // Hors feature `metal` (ou hors Apple Silicon) le kernel n'est jamais
-    // compilé : un fichier vide suffit à satisfaire l'`include_str!`.
+    // Without the `metal` feature (or off Apple Silicon) the kernel is never
+    // compiled: an empty file is enough to satisfy `include_str!`.
     if env::var_os("CARGO_FEATURE_METAL").is_none() || !target.contains("apple-darwin") {
         fs::write(output, "")?;
         return Ok(());
@@ -34,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("assets/steel_attention.metal");
     fs::copy(&frozen, &output).map_err(|e| {
         format!(
-            "copie du préambule Metal figé {} → {}: {e}",
+            "copy of the frozen Metal preamble {} → {}: {e}",
             frozen.display(),
             output.display()
         )

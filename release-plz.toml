@@ -1,6 +1,6 @@
 [workspace]
 publish = false
-# Une publication exige la fusion de la PR de release, pas un merge ordinaire.
+# A release requires merging the release PR, not an ordinary merge.
 release_always = false
 # Determine versions from git tags, not the cargo registry.
 git_only = true
@@ -12,7 +12,7 @@ git_tag_name = "v{{ version }}"
 changelog_update = true
 semver_check = false
 pr_labels = ["release"]
-# Filtre d'éligibilité : seuls ces commits déclenchent une release continue.
+# Eligibility filter: only these commits trigger a continuous release.
 release_commits = "^(feat|fix|refactor|perf)(\\([^)]+\\))?:"
 
 [[package]]
@@ -20,5 +20,5 @@ name = "saragossa"
 changelog_path = "CHANGELOG.md"
 git_release_name = "v{{ version }}"
 
-# Distribution via tags Git et Homebrew uniquement ; aucune publication crates.io.
-# git_only évite de comparer les versions avec un crate absent du registre.
+# Distribution through Git tags and Homebrew only; no crates.io publishing.
+# git_only avoids comparing versions against a crate absent from the registry.

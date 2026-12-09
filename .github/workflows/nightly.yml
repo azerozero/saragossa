@@ -40,10 +40,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Tests
         run: cargo test --lib --bins --all-features
-      # NOTE: libtest ne mélange qu'en nightly (`--shuffle`, instable) et le leg
-      # nightly tolère déjà l'échec ; aucun outil externe. La graine est
-      # affichée : rejouer avec `-- -Zunstable-options --shuffle-seed <graine>`.
-      - name: Tests lib en ordre mélangé
+      # NOTE: libtest only shuffles on nightly (`--shuffle`, unstable) and the
+      # nightly leg already tolerates failure; no external tool. The seed is
+      # printed: replay with `-- -Zunstable-options --shuffle-seed <seed>`.
+      - name: Lib tests in shuffled order
         if: matrix.toolchain == 'nightly'
         run: cargo test --lib --all-features -- -Zunstable-options --shuffle
       - name: Documentation tests
@@ -67,15 +67,15 @@ jobs:
         with:
           script: |
             const label = 'nightly-toolchain';
-            const title = `Régression Rust beta (${new Date().toISOString().slice(0,10)})`;
+            const title = `Rust beta regression (${new Date().toISOString().slice(0,10)})`;
             const body = [
-              `Le contrôle planifié ${context.runId} a détecté une régression sur la toolchain \`beta\`.`,
+              `The scheduled check ${context.runId} detected a regression on the \`beta\` toolchain.`,
               ``,
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               ``,
-              `Les échecs nightly sont tolérés ; corriger la régression beta avant la prochaine release.`,
+              `Nightly failures are tolerated; fix the beta regression before the next release.`,
             ].join('\n');
-            // Le premier incident doit fonctionner sans label précréé.
+            // The first incident must work without a pre-created label.
             try {
               await github.rest.issues.getLabel({ ...context.repo, name: label });
             } catch (error) {
@@ -84,7 +84,7 @@ jobs:
                 ...context.repo,
                 name: label,
                 color: 'd73a4a',
-                description: 'Régressions de la toolchain Rust beta',
+                description: 'Regressions on the Rust beta toolchain',
               });
             }
             const { data: entries } = await github.rest.issues.listForRepo({

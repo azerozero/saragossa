@@ -1,9 +1,9 @@
-# Les oracles comparent les octets bruts de ces fixtures par SHA-256.
+# The oracles compare the raw bytes of these fixtures by SHA-256.
 tests/fixtures/** text eol=lf
 tests/fixtures/**/*.safetensors -text
-# Les fichiers texte inclus par include_str! sont comparés octet par octet.
+# Text files included by include_str! are compared byte for byte.
 src/**/*.txt text eol=lf
-# Charges utiles brutes (f32 ou utf8) vérifiées par SHA-256 : aucune conversion.
+# Raw payloads (f32 or utf8) verified by SHA-256: no conversion.
 tests/fixtures/goldens/**/*.bin -text
 tests/fixtures/vision/**/*.bin -text
 tests/fixtures/vision/preprocess/*.bin binary

@@ -20,7 +20,7 @@ jobs:
           - src/tts/synth.rs
         shard: ["0/1"]
         include:
-          # Ces trois fichiers dépassaient 180 min : un tiers de mutants par job.
+          # These three files exceeded 180 min: one third of the mutants per job.
           - { file: src/tts/sampling.rs, shard: "0/3" }
           - { file: src/tts/sampling.rs, shard: "1/3" }
           - { file: src/tts/sampling.rs, shard: "2/3" }
@@ -32,14 +32,14 @@ jobs:
           - { file: src/sampling.rs, shard: "2/3" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Installer Rust figé en CI
+      - name: Install the Rust version pinned in CI
         run: rustup toolchain install 1.98.1 --profile minimal
       - name: Installer cargo-mutants en CI
         run: cargo +1.98.1 install cargo-mutants --version 24.11.2 --locked
-      # Un mutant survivant sort en code 2 : le rapport sert d'alerte, pas le statut.
-      - name: Muter un module et exécuter ses tests CPU
+      # A surviving mutant exits with code 2: the report is the alert, not the status.
+      - name: Mutate a module and run its CPU tests
         continue-on-error: true
         run: cargo +1.98.1 mutants --no-default-features --features devtools --file "${{ matrix.file }}" --shard "${{ matrix.shard }}" -C --locked -- --lib --bins
-      - name: Publier les survivants dans le journal
+      - name: Publish the survivors in the log
         if: always()
         run: tail -n +1 mutants.out/*.txt

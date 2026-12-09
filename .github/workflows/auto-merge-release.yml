@@ -1,6 +1,6 @@
 name: Auto-merge release PRs
 
-# Publication continue, comme grob : toute PR release-plz fusionne dès que la CI est verte.
+# Continuous publishing, as in grob: every release-plz PR merges as soon as CI is green.
 on:
   pull_request:
     types: [opened, labeled, unlabeled, synchronize, ready_for_review]

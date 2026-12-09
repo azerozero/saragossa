@@ -1,54 +1,54 @@
-# saragossa — Guide de développement
+# saragossa — Development guide
 
 ## Architecture
 
-saragossa est un moteur d'inférence Rust pur pour Apple Silicon. Les kernels
-Metal sont pilotés avec `metal-rs`; aucun runtime Python, MLX ou CUDA n'est
-requis. Le crate fournit :
+saragossa is a pure Rust inference engine for Apple Silicon. The Metal
+kernels are driven with `metal-rs`; no Python, MLX or CUDA runtime is
+required. The crate provides:
 
-- les LLM Qwen dense/MoE et Gemma, avec quantification et decode GPU-résident ;
-- Whisper STT, avec encodeur et décodeur résidents ;
-- Qwen3-TTS, son codec GPU et le streaming audio ;
-- un embedder texte CPU ;
-- `saragossa serve`, serveur local compatible avec les endpoints OpenAI pour
-  le chat, les transcriptions, la synthèse et les embeddings.
+- Qwen dense/MoE and Gemma LLMs, with quantization and GPU-resident decode;
+- Whisper STT, with resident encoder and decoder;
+- Qwen3-TTS, its GPU codec and audio streaming;
+- a CPU text embedder;
+- `saragossa serve`, a local server compatible with the OpenAI endpoints for
+  chat, transcriptions, synthesis and embeddings.
 
-Le chemin Metal vise un command buffer par token en decode. Les buffers KV,
-l'état récurrent, les activations et le sampling restent sur le GPU jusqu'au
-retour de l'identifiant du token. Les variantes CPU et les kill-switches servent
-de référence et de repli mesurable.
+The Metal path aims for one command buffer per token in decode. The KV
+buffers, the recurrent state, the activations and the sampling stay on the GPU
+until the token identifier is returned. The CPU variants and the kill-switches
+serve as a reference and as a measurable fallback.
 
-## Carte des modules
+## Module map
 
-| Module | Responsabilité |
+| Module | Responsibility |
 |---|---|
-| `src/decoder/` | génération, cache d'attention, decode résident et vérification |
-| `src/decode_resident/` | arène GPU, attention, tails dense/MoE et kernels de decode |
-| `src/metal_backend/` | buffers, pipelines, matmuls, MoE, prefill et barrières Metal |
-| `src/qwen_loader/` | chargement et validation des familles de modèles |
-| `src/qwen4_exp/` | référence CPU f32 sans cache de Qwen3.8-Flash-Next (`qwen4_exp`) |
-| `src/whisper/` | STT Whisper |
-| `src/tts*.rs` | talker, codec, Mimi et voix Qwen3-TTS |
-| `src/text_embedder/` | embeddings texte CPU |
-| `src/serve/` | transport local et API compatible OpenAI ; features `ws` (défaut), `h2` et `webtransport` (opt-in) pour le streaming `enhance` |
-| `src/runtime_flags.rs` | source unique des flags et diagnostics runtime |
-| `src/kernels.metal` | kernels Metal généraux |
-| `build.rs` | copie du préambule figé `assets/steel_attention.metal` dans `OUT_DIR` |
+| `src/decoder/` | generation, attention cache, resident decode and verification |
+| `src/decode_resident/` | GPU arena, attention, dense/MoE tails and decode kernels |
+| `src/metal_backend/` | buffers, pipelines, matmuls, MoE, prefill and Metal barriers |
+| `src/qwen_loader/` | loading and validation of the model families |
+| `src/qwen4_exp/` | uncached f32 CPU reference of Qwen3.8-Flash-Next (`qwen4_exp`) |
+| `src/whisper/` | Whisper STT |
+| `src/tts*.rs` | Qwen3-TTS talker, codec, Mimi and voices |
+| `src/text_embedder/` | CPU text embeddings |
+| `src/serve/` | local transport and OpenAI-compatible API; features `ws` (default), `h2` and `webtransport` (opt-in) for `enhance` streaming |
+| `src/runtime_flags.rs` | single source of runtime flags and diagnostics |
+| `src/kernels.metal` | general Metal kernels |
+| `build.rs` | copies the frozen preamble `assets/steel_attention.metal` into `OUT_DIR` |
 
-## Conventions Rust et Metal
+## Rust and Metal conventions
 
-- Pas de `unwrap()` ou `panic!` sur les chemins faillibles de production.
-  Retourner une erreur typée et propager avec `?`.
-- `expect()` documente un invariant prouvé avec le préfixe `invariant:`.
-- Tout bloc `unsafe` est local, minimal et précédé de `// SAFETY:`.
-- Les commentaires expliquent pourquoi. Utiliser `TODO:`, `FIXME:`, `HACK:`,
-  `NOTE:` et `SAFETY:` avec une phrase complète.
-- Les optimisations GPU conservent un oracle CPU ou un golden. Une dérive
-  numérique est mesurée, documentée et testée avant activation par défaut.
-- Les fichiers volumineux sont découpés par responsabilité métier; éviter les
-  nouveaux modules fourre-tout.
+- No `unwrap()` or `panic!` on fallible production paths. Return a typed error
+  and propagate it with `?`.
+- `expect()` documents a proven invariant with the prefix `invariant:`.
+- Every `unsafe` block is local, minimal and preceded by `// SAFETY:`.
+- Comments explain why. Use `TODO:`, `FIXME:`, `HACK:`, `NOTE:` and `SAFETY:`
+  with a full sentence.
+- GPU optimizations keep a CPU oracle or a golden. Numerical drift is
+  measured, documented and tested before being enabled by default.
+- Large files are split by domain responsibility; avoid new catch-all
+  modules.
 
-## Vérifications
+## Checks
 
 ```bash
 cargo fmt --all -- --check
@@ -61,23 +61,23 @@ cargo audit
 cargo machete
 ```
 
-`build.rs` recopie le préambule Metal figé dans `OUT_DIR` pour la feature
-`metal` sur une cible Apple Darwin ; sinon, il écrit un fichier vide. Il ne
-compile aucun shader. Les shaders sont compilés au runtime par
-`new_library_with_source` ; leur exécution exige un appareil Metal compatible.
-Les tests d'inférence qui nécessitent des poids restent ignorés ou activés
-explicitement; les gates ordinaires ne téléchargent et n'exécutent aucun modèle.
+`build.rs` copies the frozen Metal preamble into `OUT_DIR` for the `metal`
+feature on an Apple Darwin target; otherwise it writes an empty file. It
+compiles no shader. Shaders are compiled at runtime by
+`new_library_with_source`; running them requires a compatible Metal device.
+Inference tests that need weights stay ignored or are enabled explicitly;
+the ordinary gates download and run no model.
 
-Les hooks [`prek.toml`](prek.toml) lancent les contrôles rapides au commit et
-les contrôles de dépendances au push.
+The [`prek.toml`](prek.toml) hooks run the fast checks at commit and the
+dependency checks at push.
 
-## Contributions et releases
+## Contributions and releases
 
-Le flux public est : fork du dépôt, branche courte, pull request vers `main`,
-puis CI verte. Les commits suivent Conventional
-Commits en français et n'ajoutent aucun trailer de paternité automatisé.
+The public flow is: fork the repository, short branch, pull request to
+`main`, then green CI. Commits follow Conventional Commits in English and add
+no automated authorship trailer.
 
-`release-plz` prépare les changements de version, le changelog et les tags Git.
-La distribution passe par les releases GitHub et Homebrew, sans publication
-sur crates.io. Une contribution ordinaire ne modifie pas manuellement les tags
-et ne lance pas `cargo publish`.
+`release-plz` prepares version changes, the changelog and Git tags.
+Distribution goes through GitHub releases and Homebrew, with no publication on
+crates.io. An ordinary contribution does not edit tags by hand and does not
+run `cargo publish`.

@@ -5,11 +5,11 @@ on:
     workflows: [Rust]
     types: [completed]
     branches: [main]
-  # Relance manuelle, toujours soumise à une CI Rust verte sur main.
+  # Manual rerun, still subject to a green Rust CI on main.
   workflow_dispatch:
     inputs:
       release_sha:
-        description: Commit de merge d'une PR de release à taguer (release-plz ignore les autres)
+        description: Merge commit of a release PR to tag (release-plz ignores the others)
         required: false
   pull_request:
     types: [closed]
@@ -29,7 +29,7 @@ jobs:
         && github.event.workflow_run.head_repository.full_name == github.repository
         && (github.event.workflow_run.event == 'push'
           || github.event.workflow_run.event == 'workflow_dispatch'))
-    # cargo package vérifie le crate en le compilant : frameworks Apple requis.
+    # cargo package verifies the crate by compiling it: Apple frameworks required.
     runs-on: macos-15
     timeout-minutes: 15
     permissions:
@@ -40,7 +40,7 @@ jobs:
       group: release-plz-pr
       cancel-in-progress: false
     steps:
-      # Passer à block après validation des endpoints release-plz dans les logs d'audit.
+      # Switch to block once the release-plz endpoints are validated in the audit logs.
       - uses: step-security/harden-runner@v2
         with:
           egress-policy: audit
@@ -60,14 +60,14 @@ jobs:
           set -euo pipefail
           head_sha=$(git rev-parse HEAD)
           if [[ "$EVENT_NAME" == workflow_run ]]; then
-            # Un ancien succès ne valide pas un main qui a avancé depuis.
+            # An old success does not validate a main that has moved since.
             if [[ "$head_sha" != "$GREEN_SHA" ]]; then
               echo "Main has advanced; wait for its Rust workflow."
               echo "ready=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           else
-            # Le lancement manuel ne contourne pas la validation de main.
+            # A manual run does not bypass the validation of main.
             green_runs=$(gh api --method GET "repos/$REPO/actions/workflows/rust.yml/runs" \
               -f branch=main -f head_sha="$head_sha" -f status=success \
               --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | length')
@@ -96,14 +96,14 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository
       && contains(github.event.pull_request.labels.*.name, 'release')
       || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    # cargo package vérifie le crate en le compilant : frameworks Apple requis.
+    # cargo package verifies the crate by compiling it: Apple frameworks required.
     runs-on: macos-15
     timeout-minutes: 20
     concurrency:
       group: release-plz-tag
       cancel-in-progress: false
     steps:
-      # Passer à block après validation des endpoints release-plz dans les logs d'audit.
+      # Switch to block once the release-plz endpoints are validated in the audit logs.
       - uses: step-security/harden-runner@v2
         with:
           egress-policy: audit
@@ -112,7 +112,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.merge_commit_sha || inputs.release_sha || github.sha }}
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
-      # release-plz exige une branche avec amont : le checkout d'un SHA est détaché.
+      # release-plz requires a branch with an upstream: a SHA checkout is detached.
       - name: Attach main branch
         run: |
           git checkout -B main
