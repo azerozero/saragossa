@@ -111,7 +111,7 @@ corpus. Rust checks the weights in a stream before each comparison. The six
 tests `golden::kld::external_kld_gemma4_long_*_{per_op,resident}` are ignored
 by default; the structure and greedy continuation checks stay active without
 a model. The capture, reproduction and measurement commands are in
-[tools/goldens/README.md](../../tools/goldens/README.md#chat-long-gemma-4-q4a8-ls).
+[tools/goldens/README.md](../../tools/goldens/README.md#gemma-4-q4a8-ls-long-chat).
 
 ## History: previous decision and internal oracle
 
