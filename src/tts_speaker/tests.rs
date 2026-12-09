@@ -3,15 +3,15 @@ use std::path::PathBuf;
 
 #[test]
 fn reflect_pad_time_mirrors_without_edges() {
-    let x = Ncl::new(1, 4, vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: NCL valide");
+    let x = Ncl::new(1, 4, vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: valid NCL");
     let out = x.reflect_pad_time(1);
     assert_eq!(out.data, vec![2.0, 1.0, 2.0, 3.0, 4.0, 3.0]);
 }
 
-/// x-vector ECAPA metal-rs ≡ golden mlx-rs figé (sans mlx-rs ; charge Qwen3-TTS Base
-/// pour l'encodeur speaker metal-rs). Mêmes tolérances que `live_speaker_*`.
+/// metal-rs ECAPA x-vector ≡ frozen mlx-rs golden (no mlx-rs; loads Qwen3-TTS Base
+/// for the metal-rs speaker encoder). Same tolerances as `live_speaker_*`.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS Base (cache HF) pour l'encodeur speaker metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS Base (HF cache) for the metal-rs speaker encoder"]
 fn golden_speaker_xvector_matches_fixture() -> Result<()> {
     const MAX_ABS_TOLERANCE: f32 = 0.000_05;
     const RMS_TOLERANCE: f32 = 0.000_01;
@@ -20,14 +20,14 @@ fn golden_speaker_xvector_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot missing from the HF cache");
         return Ok(());
     };
     let assets = crate::tts::TtsAssets::load_local(&model_dir)?;
     let speaker = TtsSpeakerEncoder::load(&model_dir, &assets.model_config)?;
 
     let Some(wav) = crate::test_support::voice_fixture("reti-fr.wav") else {
-        eprintln!("skip: fixture voix reti-fr.wav absente");
+        eprintln!("skip: voice fixture reti-fr.wav missing");
         return Ok(());
     };
     let bytes = std::fs::read(&wav).map_err(|source| InferError::Io {

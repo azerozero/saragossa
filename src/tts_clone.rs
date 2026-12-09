@@ -1,4 +1,4 @@
-//! Prétraitement clone Base/ICL pour Qwen3-TTS.
+//! Base/ICL clone preprocessing for Qwen3-TTS.
 
 pub use crate::audio_resample::resample;
 
@@ -14,21 +14,21 @@ const FMIN: f32 = 0.0;
 const FMAX: f32 = 12_000.0;
 const N_FREQS: usize = N_FFT / 2 + 1;
 
-/// Décode un WAV en PCM f32 mono 24 kHz.
+/// Decodes a WAV into mono 24 kHz f32 PCM.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le WAV est invalide ou si le format est unsupported.
+/// Returns an error if the WAV is invalid or its format is unsupported.
 pub fn load_wav_24k(bytes: &[u8]) -> Result<Vec<f32>> {
     let (mono, sample_rate) = decode_wav_mono(bytes)?;
     resample(&mono, sample_rate, 24_000)
 }
 
-/// Calcule le log-mel speaker `[1, frames, 128]`.
+/// Computes the speaker log-mel `[1, frames, 128]`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la forme de sortie déborde.
+/// Returns an error if the output shape overflows.
 pub fn log_mel_24k(samples: &[f32]) -> Result<Tensor> {
     let fb = mel_filterbank();
     let pad = (N_FFT - HOP) / 2;
@@ -67,14 +67,14 @@ pub fn log_mel_24k(samples: &[f32]) -> Result<Tensor> {
     Tensor::from_vec(vec![1, n_frames, N_MELS], mel_out)
 }
 
-/// Décode un WAV PCM entier ou flottant en mono f32 (moyenne des canaux) et renvoie sa fréquence.
+/// Decodes an integer or float PCM WAV into mono f32 (channel average) and returns its sample rate.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le WAV est invalide ou si son format n'est pas supporté.
+/// Returns an error if the WAV is invalid or its format is unsupported.
 pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes))
-        .map_err(|err| InferError::Config(format!("parse WAV clone: {err}")))?;
+        .map_err(|err| InferError::Config(format!("clone WAV parse error: {err}")))?;
     let spec = reader.spec();
     crate::wire_audio::validate_wav_limits(
         spec.sample_rate,
@@ -87,11 +87,11 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| InferError::Config(format!("lecture WAV f32 clone: {err}")))?,
+            .map_err(|err| InferError::Config(format!("clone WAV f32 read error: {err}")))?,
         hound::SampleFormat::Int => {
             if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
                 return Err(InferError::Config(format!(
-                    "bits WAV clone unsupported: {}",
+                    "unsupported WAV bit depth for clone: {}",
                     spec.bits_per_sample
                 )));
             }
@@ -100,7 +100,7 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
                 .samples::<i32>()
                 .map(|sample| sample.map(|value| value as f32 / max))
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|err| InferError::Config(format!("lecture WAV int clone: {err}")))?
+                .map_err(|err| InferError::Config(format!("clone WAV int read error: {err}")))?
         }
     };
     let mono = if channels == 1 {
@@ -241,18 +241,18 @@ mod tests {
         Ok(())
     }
 
-    /// Pré-traitement clone metal-rs ≡ golden mlx-rs figé (sans mlx-rs, sans modèle :
-    /// décode/mel pur sur reti-fr.wav). Mêmes tolérances que `live_clone_preprocess_*`.
-    // NOTE: golden capturé sur Apple Silicon (aarch64) ; sur x86 les arrondis de la FFT
-    // et de libm diffèrent (écart mesuré en CI Linux/Windows) : pas de tolérance
-    // élargie, le test reste limité à l'architecture de capture.
+    /// metal-rs clone preprocessing ≡ frozen mlx-rs golden (no mlx-rs, no model:
+    /// pure decode/mel on reti-fr.wav). Same tolerances as `live_clone_preprocess_*`.
+    // NOTE: golden captured on Apple Silicon (aarch64); on x86 the FFT and libm
+    // roundings differ (gap measured in Linux/Windows CI): no widened tolerance,
+    // the test stays limited to the capture architecture.
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn golden_clone_preprocess_matches_fixture() -> Result<()> {
-        // La fixture est embarquée dans `assets/voices/`, donc présente aussi
-        // dans le miroir public. Le skip ne couvre plus qu'un arbre tronqué.
+        // The fixture is embedded in `assets/voices/`, so it is also present
+        // in the public mirror. The skip now only covers a truncated tree.
         let Some(wav) = crate::test_support::voice_fixture("reti-fr.wav") else {
-            eprintln!("skip: fixture voix reti-fr.wav absente");
+            eprintln!("skip: voice fixture reti-fr.wav missing");
             return Ok(());
         };
         let bytes = std::fs::read(&wav).map_err(|source| InferError::Io {

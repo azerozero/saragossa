@@ -1,15 +1,18 @@
 use super::*;
 
 #[test]
-#[ignore = "inférence: snapshot CustomVoice local et verrou GPU requis"]
+#[ignore = "inference: a local CustomVoice snapshot and the GPU lock are required"]
 fn customvoice_request_options_reset_and_change_generated_codes() -> Result<()> {
     let path = local_tts_snapshot(
         "SARAGOSSA_QWEN3_TTS_CUSTOMVOICE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit",
     )
-    .ok_or_else(|| InferError::Config("snapshot CustomVoice local requis".into()))?;
+    .ok_or_else(|| InferError::Config("local CustomVoice snapshot required".into()))?;
     let mut model = TtsModel::load_local(path)?;
-    assert!(model.codec.gpu_active(), "le test exige le codec Metal");
+    assert!(
+        model.codec.gpu_active(),
+        "the test requires the Metal codec"
+    );
     let text = "Bonjour, comment allez-vous ?";
     crate::runtime_flags::with_tts_greedy_for_test(false, || -> Result<()> {
         let default = model.synthesize_default(text, 16)?;
@@ -17,33 +20,30 @@ fn customvoice_request_options_reset_and_change_generated_codes() -> Result<()> 
         let vivian = model.synthesize_default(text, 16)?;
         assert_ne!(
             default.codes, vivian.codes,
-            "le locuteur doit conditionner les codes"
+            "the speaker must condition the codes"
         );
         model.set_voice(None)?;
         model.set_seed(Some(17));
         let seeded = model.synthesize_default(text, 16)?;
-        assert_ne!(
-            default.codes, seeded.codes,
-            "la graine doit piloter le sampling"
-        );
+        assert_ne!(default.codes, seeded.codes, "the seed must drive sampling");
         model.set_seed(None);
         assert!(model.set_voice(Some("inconnue")).is_err());
         let reset = model.synthesize_default_streaming(text, 16, |_| Ok(()))?;
         assert_eq!(
             default.codes, reset.codes,
-            "voix et graine par défaut rétablies"
+            "default voice and seed restored"
         );
         assert_eq!(default.stop_reason, reset.stop_reason);
         Ok(())
     })
 }
 
-/// Oracle du changement de tête uniquement : mêmes couches Metal et entrées,
-/// ancienne projection CPU contre projection fusionnée. Seuil fixé à 1e-4
-/// avant mesure, sans tolérance sur les identifiants tirés à graine égale.
+/// Oracle for the head change only: same Metal layers and inputs,
+/// old CPU projection against fused projection. Threshold fixed at 1e-4
+/// before measuring, with no tolerance on ids drawn from an equal seed.
 #[test]
 #[cfg(gpu_metal)]
-#[ignore = "inférence: snapshots TTS locaux et verrou GPU requis"]
+#[ignore = "inference: local TTS snapshots and the GPU lock are required"]
 fn sampled_resident_heads_match_cpu_oracle() -> Result<()> {
     for (env, repo) in [
         (
@@ -56,12 +56,12 @@ fn sampled_resident_heads_match_cpu_oracle() -> Result<()> {
         ),
     ] {
         let path = local_tts_snapshot(env, repo)
-            .ok_or_else(|| InferError::Config(format!("snapshot requis: {repo}")))?;
+            .ok_or_else(|| InferError::Config(format!("snapshot required: {repo}")))?;
         let model = TtsModel::load_local(path)?;
         let config = model
             .generation_config
             .as_ref()
-            .expect("invariant: snapshot avec sampling");
+            .expect("invariant: snapshot has sampling");
         let prepared = model.prepare_inputs("Bonjour, comment allez-vous ?")?;
         let cfg = &model.assets.model_config.talker_config;
         let suppress = ((cfg.vocab_size - 1024)..cfg.vocab_size)
@@ -85,11 +85,11 @@ fn sampled_resident_heads_match_cpu_oracle() -> Result<()> {
             let mut old_cp = model
                 .code_predictor
                 .new_resident_decode_cache(17)?
-                .expect("invariant: code predictor résident");
+                .expect("invariant: code predictor is resident");
             let mut new_cp = model
                 .code_predictor
                 .new_resident_decode_cache(17)?
-                .expect("invariant: code predictor résident");
+                .expect("invariant: code predictor is resident");
             let mut logits = model.talker.logits_from_final_state(&state)?;
             let mut history = Vec::new();
             for frame in 0..16 {
@@ -139,18 +139,18 @@ fn sampled_resident_heads_match_cpu_oracle() -> Result<()> {
                     let old_state = model
                         .code_predictor
                         .decode_step_resident_from_embedding(&mut old_cp, &input)?
-                        .expect("invariant: état résident");
+                        .expect("invariant: state is resident");
                     let cpu = head.forward(&old_state)?;
                     let gpu = model
                         .code_predictor
                         .decode_logits_resident_from_embedding_head(&mut new_cp, &input, head)?
-                        .expect("invariant: logits résidents");
+                        .expect("invariant: logits are resident");
                     max_cp = max_cp.max(head_logits_close(cpu.data(), gpu.data()));
                     let code = sample_talker_token(cpu.data(), &sub, &[], &[], None, &mut cpu_rng)?;
                     assert_eq!(
                         code,
                         sample_talker_token(gpu.data(), &sub, &[], &[], None, &mut gpu_rng)?,
-                        "cp seed={seed} frame={frame} tête={index}"
+                        "cp seed={seed} frame={frame} head={index}"
                     );
                     let embed = model.code_predictor_embed(index, &[code])?;
                     codec = codec.add(&embed)?;
@@ -165,21 +165,21 @@ fn sampled_resident_heads_match_cpu_oracle() -> Result<()> {
                 state = model
                     .talker
                     .decode_step_resident_from_embedding(&mut old_cache, &input)?
-                    .expect("invariant: état talker résident");
+                    .expect("invariant: talker state is resident");
                 let (new_state, new_logits) = model
                     .talker
                     .decode_state_logits_resident_from_embedding(&mut new_cache, &input)?
-                    .expect("invariant: état/logits talker résidents");
+                    .expect("invariant: talker state and logits are resident");
                 assert_eq!(
                     state.data(),
                     new_state.data(),
-                    "la fusion ne modifie pas les couches"
+                    "fusion must not change the layers"
                 );
                 logits = new_logits;
                 history.push(tok);
             }
         }
-        eprintln!("oracle {repo}: max_abs cp={max_cp:e}, talker={max_talker:e}; tokens identiques pour graines 0/17/42");
+        eprintln!("oracle {repo}: max_abs cp={max_cp:e}, talker={max_talker:e}; identical tokens for seeds 0/17/42");
     }
     Ok(())
 }

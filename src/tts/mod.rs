@@ -1,8 +1,8 @@
-//! Modèle Qwen3-TTS pour le port Rust pur : synthèse audio de bout en bout.
+//! Qwen3-TTS model for the pure Rust port: end-to-end audio synthesis.
 //!
-//! Ce module porte le modèle TTS complet : configs typées, chemins tokenizer
-//! BPE, payloads talker/codec et synthèse PCM (`synthesize_greedy` et variantes
-//! streaming), le tout vérifié octet-près contre l'oracle mlx-rs.
+//! This module holds the full TTS model: typed configs, tokenizer paths,
+//! BPE, talker/codec payloads and PCM synthesis (`synthesize_greedy` and streaming
+//! variants), all verified byte for byte against the mlx-rs oracle.
 
 mod assets;
 mod catalog;

@@ -1,7 +1,7 @@
-// NOTE: les goldens VoiceDesign (oracle mlx du 2026-06-13) figent ce texte ;
-// le changer décale tout le préfixe et exige une nouvelle capture de l'oracle.
+// NOTE: the VoiceDesign goldens (mlx oracle of 2026-06-13) pin this text;
+// changing it shifts the whole prefix and requires a new oracle capture.
 pub const DEFAULT_INSTRUCT: &str = "Voix féminine française d'assistante vocale : claire, posée et professionnelle, articulation nette, ton neutre et rassurant, débit efficace.";
-/// Borne historique du clone, également appliquée au budget du serveur audio.
+/// Historical clone bound, also applied to the audio server budget.
 pub const CLONE_GENERATION_HARD_CAP: usize = 800;
 pub(super) const CLONE_DEFAULT_MIN_FRAMES: usize = 75;
 pub(super) const CLONE_DEFAULT_FRAMES_PER_TOKEN: usize = 6;

@@ -16,7 +16,7 @@ pub struct TtsModel {
     pub(super) code_predictor: CausalDecoder,
     pub(super) code_predictor_heads: Vec<crate::Linear>,
     pub(super) code_predictor_embeddings: Vec<Tensor>,
-    /// Les tables ci-dessus sont représentables en bf16 sans arrondi.
+    /// The tables above are representable in bf16 without rounding.
     pub(super) code_predictor_embeddings_bf16_exact: bool,
     pub(super) codec: TtsCodec,
     pub(super) codec_payload: TtsPayloadSummary,
@@ -25,13 +25,13 @@ pub struct TtsModel {
     pub(super) speaker_id: Option<i32>,
     pub(super) generation_config: Option<super::config::TtsGenerationConfig>,
     pub(super) seed: Option<u64>,
-    // Le cache appartient aux poids chargés : aucun état ne survit au modèle.
+    // The cache belongs to the loaded weights: no state outlives the model.
     pub(super) prefill_memo: std::sync::Mutex<super::prefill::TtsPrefillMemo>,
 }
 
 pub(super) enum TtsStreamDecodeState {
     Incremental(TtsCodecStreamState),
-    /// `exact` : préfixe codec CPU (glouton).
+    /// `exact`: CPU codec prefix (greedy).
     FullPrefixDelta {
         emitted: usize,
         exact: bool,
@@ -59,10 +59,10 @@ pub struct TtsSynthesisOutput {
     pub codes: Vec<Vec<i32>>,
     pub samples: Vec<f32>,
     pub sample_rate: u32,
-    /// Le budget effectif a été consommé sans observer EOS. Le PCM reste utile,
-    /// mais peut être incomplet. `false` n'exclut pas l'arrêt anti-répétition.
+    /// The effective budget was used up without observing EOS. The PCM is still useful
+    /// but may be incomplete. `false` does not rule out the anti-repetition stop.
     pub frame_limit_reached: bool,
-    /// Cause effective de la fin de génération.
+    /// Effective cause of the end of generation.
     pub stop_reason: TtsStopReason,
 }
 
@@ -110,7 +110,7 @@ impl TtsCloneMode {
     }
 }
 
-/// Cause effective de la fin de génération TTS.
+/// Effective cause of the end of TTS generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtsStopReason {
     Eos,

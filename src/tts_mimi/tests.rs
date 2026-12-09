@@ -18,9 +18,9 @@ fn edge_pad_repeats_border() -> Result<()> {
     Ok(())
 }
 
-/// Distance euclidienne au carré "naïve", écrite indépendamment de
-/// [`nearest_code`]/[`codebook_half_norms`] (pas de terme précalculé, pas
-/// d'astuce de produit scalaire) pour servir d'oracle de comparaison.
+/// "Naive" squared Euclidean distance, written independently of
+/// [`nearest_code`]/[`codebook_half_norms`] (no precomputed term, no
+/// dot-product trick) so it can serve as a comparison oracle.
 fn naive_nearest_by_squared_distance(
     row: &[f32],
     embed: &Tensor,
@@ -46,14 +46,14 @@ fn naive_nearest_by_squared_distance(
 
 #[test]
 fn nearest_code_matches_naive_argmin_search() -> Result<()> {
-    // Codebook synthétique déterministe (4 bins, dim 3).
+    // Deterministic synthetic codebook (4 bins, dim 3).
     let embed = Tensor::from_vec(
         vec![4, 3],
         vec![
             1.0, 2.0, 3.0, // bin 0
             0.0, 0.0, 0.0, // bin 1
             5.0, 5.0, 5.0, // bin 2
-            1.5, 2.5, 2.5, // bin 3 (le plus proche de la requête)
+            1.5, 2.5, 2.5, // bin 3 (closest to the query)
         ],
     )?;
     let (bins, dim) = matrix_shape(&embed)?;
@@ -75,7 +75,7 @@ fn nearest_code_exact_match_gives_zero_residual() -> Result<()> {
         vec![
             0.0, 0.0, // bin 0
             3.0, 4.0, // bin 1
-            1.0, 0.0, // bin 2 == la requête
+            1.0, 0.0, // bin 2 == the query
         ],
     )?;
     let (bins, dim) = matrix_shape(&embed)?;
@@ -94,10 +94,10 @@ fn nearest_code_exact_match_gives_zero_residual() -> Result<()> {
 
 #[test]
 fn nearest_code_tie_breaks_to_lowest_index() {
-    // Deux bins strictement équidistants de la requête (dist=0.5 chacun) :
-    // le code documente la conservation du premier trouvé (comparaison `<`).
-    let embed = Tensor::from_vec(vec![2, 1], vec![-1.0, 1.0]).expect("invariant: shape valide");
-    let (bins, dim) = matrix_shape(&embed).expect("invariant: rang 2");
+    // Two bins strictly equidistant from the query (dist=0.5 each):
+    // the code documents keeping the first one found (`<` comparison).
+    let embed = Tensor::from_vec(vec![2, 1], vec![-1.0, 1.0]).expect("invariant: valid shape");
+    let (bins, dim) = matrix_shape(&embed).expect("invariant: rank 2");
     let c2 = codebook_half_norms(&embed, bins, dim);
     let row = [0.0_f32];
 
@@ -114,20 +114,20 @@ fn subtract_residual_row_computes_entry_minus_code() {
 
 #[test]
 fn rvq_two_stage_encode_reduces_residual_error_each_stage() -> Result<()> {
-    // Reproduit la boucle de `rvq_encode_one` sur 2 étages avec des codebooks
-    // synthétiques : chaque étage doit réduire la norme du résidu.
+    // Reproduces the `rvq_encode_one` loop over 2 stages with synthetic
+    // codebooks: each stage must reduce the residual norm.
     let stage1 = Tensor::from_vec(
         vec![2, 3],
         vec![
             0.0, 0.0, 0.0, // bin 0
-            1.5, 2.5, 2.5, // bin 1 (proche de la cible)
+            1.5, 2.5, 2.5, // bin 1 (close to the target)
         ],
     )?;
     let stage2 = Tensor::from_vec(
         vec![2, 3],
         vec![
             0.0, 0.0, 0.0, // bin 0
-            -0.5, -0.5, -0.4, // bin 1 (proche du résidu de l'étage 1)
+            -0.5, -0.5, -0.4, // bin 1 (close to the residual of stage 1)
         ],
     )?;
 
@@ -159,10 +159,10 @@ fn l2_norm(values: &[f32]) -> f32 {
     values.iter().map(|v| v * v).sum::<f32>().sqrt()
 }
 
-/// Codes Mimi metal-rs ≡ golden mlx-rs figé (sans mlx-rs ; charge Qwen3-TTS Base
-/// pour l'encodeur metal-rs). Même tolérance `mismatch_ratio<=0.015` que `live_mimi_*`.
+/// Mimi codes metal-rs ≡ frozen mlx-rs golden (no mlx-rs; loads Qwen3-TTS Base
+/// for the metal-rs encoder). Same `mismatch_ratio<=0.015` tolerance as `live_mimi_*`.
 #[test]
-#[ignore = "golden: charge Qwen3-TTS Base (cache HF) pour l'encodeur Mimi metal-rs"]
+#[ignore = "golden: loads Qwen3-TTS Base (HF cache) for the metal-rs Mimi encoder"]
 fn golden_mimi_ref_codes_matches_fixture() -> Result<()> {
     const MISMATCH_RATIO_TOLERANCE: f32 = 0.015;
 
@@ -170,14 +170,14 @@ fn golden_mimi_ref_codes_matches_fixture() -> Result<()> {
         "SARAGOSSA_QWEN3_TTS_BASE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-6bit",
     ) else {
-        eprintln!("skip: snapshot Qwen3-TTS Base absent du cache HF");
+        eprintln!("skip: Qwen3-TTS Base snapshot missing from the HF cache");
         return Ok(());
     };
     let assets = crate::tts::TtsAssets::load_local(&model_dir)?;
     let encoder = TtsMimiEncoder::load(&model_dir, &assets.codec_config)?;
 
     let Some(wav) = crate::test_support::voice_fixture("reti-fr.wav") else {
-        eprintln!("skip: fixture voix reti-fr.wav absente");
+        eprintln!("skip: voice fixture reti-fr.wav missing");
         return Ok(());
     };
     let bytes = std::fs::read(&wav).map_err(|source| InferError::Io {
@@ -203,7 +203,7 @@ fn golden_mimi_ref_codes_matches_fixture() -> Result<()> {
                 .get(time)
                 .and_then(|frame| frame.get(q))
                 .ok_or_else(|| {
-                    InferError::Dimension(format!("code Mimi rust manquant t={time} q={q}"))
+                    InferError::Dimension(format!("missing Mimi rust code t={time} q={q}"))
                 })?;
             let golden_code = golden[q * frames + time];
             if rust != golden_code {

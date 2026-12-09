@@ -3,7 +3,7 @@ use super::*;
 use crate::InferError;
 use crate::{CausalDecoder, CausalDecoderConfig};
 
-// Locaux au thread pour observer le chemin réel sans coupler les tests parallèles.
+// Thread-local to observe the real path without coupling parallel tests.
 thread_local! {
     pub(super) static FULL_PREFILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static MEMO_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -46,7 +46,7 @@ fn decoder(layers: usize) -> Result<CausalDecoder> {
             );
         }
     }
-    // Aucun runtime Metal : ces poids synthétiques restent exclusivement CPU.
+    // No Metal runtime: these synthetic weights stay CPU-only.
     CausalDecoder::from_tensors(
         weights,
         CausalDecoderConfig {
@@ -75,7 +75,7 @@ fn tts_prefill_extension_matches_full_and_preserves_snapshot() -> Result<()> {
             rows.extend(first_text);
             let input = Tensor::from_vec(vec![4, 2], rows)?;
             let (full, expected) = decoder.prefill_cache_from_embeddings(&input)?;
-            let (mut cached, state) = memo.get(&prefix).expect("invariant: préfixe inséré");
+            let (mut cached, state) = memo.get(&prefix).expect("invariant: prefix inserted");
             assert_eq!(bits(&state), bits(&prefix_state));
             let actual =
                 decoder.extend_tts_prefill(&mut cached, &Tensor::row(first_text.to_vec())?)?;
@@ -127,8 +127,8 @@ fn tts_prefill_memo_keys_lru_and_model_lifetime() -> Result<()> {
         memo.bytes,
         memo.entries.iter().map(|entry| entry.bytes).sum::<usize>()
     );
-    // Chaque chargement construit ce même Default ; aucune table globale ne
-    // permet de réutiliser les états d'un modèle remplacé, même à chemin égal.
+    // Each load builds this same Default; no global table
+    // allows reusing the states of a replaced model, even at an equal path.
     assert!(TtsPrefillMemo::default().get(&prefix).is_none());
     Ok(())
 }
@@ -139,7 +139,7 @@ fn tts_prefill_memo_bounds_bytes_and_rejects_oversized_entry() -> Result<()> {
     let prefix = Tensor::row(vec![0.0, 0.2])?;
     let (cache, _) = decoder.prefill_cache_from_embeddings(&prefix)?;
     let mut memo = TtsPrefillMemo::default();
-    // Deux états dépassent ensemble le budget, avant la limite de quatre voix.
+    // Two states together exceed the budget, before the four-voice limit.
     let state = Tensor::row(vec![0.0; MAX_BYTES / size_of::<f32>() / 2])?;
     for voice in 0..2 {
         memo.insert(
@@ -159,7 +159,7 @@ fn tts_prefill_memo_bounds_bytes_and_rejects_oversized_entry() -> Result<()> {
     );
     assert_eq!(memo.bytes, before);
     assert_eq!(memo.entries.len(), 1);
-    // Une petite longueur ne doit pas masquer la réserve réellement retenue.
+    // A small length must not hide the reserve actually retained.
     for reserve_prefix in [false, true] {
         let mut reserved = Vec::with_capacity(MAX_BYTES / size_of::<f32>());
         reserved.extend_from_slice(&[42.0, 0.2]);
@@ -208,18 +208,18 @@ fn tts_prefill_memo_retains_compact_prefix_with_many_layers() -> Result<()> {
         let decoder = decoder(layers)?;
         let prefix = Tensor::from_vec(vec![3, 2], vec![0.1, 0.2, 0.3, -0.4, 0.9, 0.7])?;
         let (original, state) = decoder.prefill_cache_from_embeddings(&prefix)?;
-        // La réserve de decode dépasse à elle seule le budget du mémo.
+        // The decode reserve alone exceeds the memo budget.
         assert!(original.estimated_cpu_bytes() >= MAX_BYTES);
         let mut memo = TtsPrefillMemo::default();
         memo.insert(prefix.clone(), original.clone(), state.clone());
-        assert_eq!(memo.entries.len(), 1, "préfixe refusé à {layers} couches");
+        assert_eq!(memo.entries.len(), 1, "prefix rejected at {layers} layers");
         let retained = layers * 2 * prefix.len() * size_of::<f32>();
         assert_eq!(memo.entries[0].cache.estimated_cpu_bytes(), retained);
         assert_eq!(
             memo.bytes,
             retained + (prefix.len() + state.len()) * size_of::<f32>()
         );
-        let (mut cached, _) = memo.get(&prefix).expect("invariant: préfixe conservé");
+        let (mut cached, _) = memo.get(&prefix).expect("invariant: prefix kept");
         let last = Tensor::row(vec![0.7, -0.4])?;
         let mut rows = prefix.data().to_vec();
         rows.extend_from_slice(last.data());
@@ -245,7 +245,7 @@ fn tts_prefill_memo_retains_compact_prefix_with_many_layers() -> Result<()> {
 
 #[test]
 #[cfg(gpu_metal)]
-#[ignore = "Metal : modèle VoiceDesign local, égalité exacte multi-voix des états, K/V et codes"]
+#[ignore = "Metal: local VoiceDesign model, exact multi-voice equality of states, K/V and codes"]
 fn tts_prefill_memo_metal_codes_identical_multiple_voices() -> Result<()> {
     use crate::runtime_flags::with_tts_prefill_cache_for_test;
     let model_dir = std::env::var_os("SARAGOSSA_QWEN3_TTS_VOICEDESIGN_DIR")
@@ -279,8 +279,8 @@ fn tts_prefill_memo_metal_codes_identical_multiple_voices() -> Result<()> {
                 prepared.input.data()[..(rows - 1) * hidden].to_vec(),
             )?;
             let (mut direct_cache, _) = model.talker.prefill_cache_from_embeddings(&prefix)?;
-            // Appel direct : le test doit échouer si l'extension échoue,
-            // même si le repli du mémo pourrait masquer cette erreur.
+            // Direct call: the test must fail if the extension fails,
+            // even though the memo fallback could mask that error.
             let direct_state = model.talker.extend_tts_prefill(
                 &mut direct_cache,
                 &Tensor::row(prepared.input.last_row()?.to_vec())?,
@@ -309,8 +309,8 @@ fn tts_prefill_memo_metal_codes_identical_multiple_voices() -> Result<()> {
             MEMO_REUSES.with(|count| count.set(0));
             let cached =
                 with_tts_prefill_cache_for_test(true, || model.generate_codes_greedy(text, 24))?;
-            // L'égalité des codes seule laisserait passer un repli systématique
-            // ou un appel direct au prefill complet depuis la génération.
+            // Code equality alone would let a systematic fallback
+            // or a direct call to the full prefill from generation slip through.
             assert_eq!(FULL_PREFILLS.with(|count| count.get()), 0);
             assert_eq!(MEMO_REUSES.with(|count| count.get()), 1);
             assert!(!full.is_empty(), "oracle vide : voix={voice}, texte={text}");

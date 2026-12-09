@@ -1,4 +1,4 @@
-//! Décodeur codec Qwen3-TTS f32 pour le pipeline TTS saragossa.
+//! Qwen3-TTS f32 codec decoder for the saragossa TTS pipeline.
 
 use crate::tts::{SafetensorPayload, TtsCodecConfig, TtsDecoderConfig};
 use crate::{rms_norm, InferError, Result, Tensor};
@@ -8,8 +8,8 @@ use std::collections::HashMap;
 mod weights;
 use weights::CodecWeights;
 
-/// Trames par lot du décodage batch au préfixe GPU : borne la mémoire des
-/// scores d'attention sans changer le PCM (invariant au découpage).
+/// Frames per batch for batch decoding on the GPU prefix: bounds the memory of the
+/// attention scores without changing the PCM (invariant to the chunking).
 #[cfg(gpu_metal)]
 const CODEC_GPU_PREFIX_LOT_FRAMES: usize = 64;
 
@@ -18,16 +18,16 @@ pub(crate) struct TtsCodec {
     cfg: TtsDecoderConfig,
     sample_rate: u32,
     weights: CodecWeights,
-    /// Forward GPU résident de la section chaude (`decoder.decoder.*`), construit
-    /// au chargement quand Metal est dispo et `SARAGOSSA_TTS_CODEC_GPU` actif (défaut).
-    /// Repli CPU (octet-identique) si absent.
+    /// GPU-resident forward of the hot section (`decoder.decoder.*`), built
+    /// at load time when Metal is available and `SARAGOSSA_TTS_CODEC_GPU` is on (default).
+    /// CPU fallback (byte-identical) if absent.
     #[cfg(gpu_metal)]
     gpu: Option<crate::tts_codec_gpu::CodecGpu>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TtsCodecStreamState {
-    /// Préfixe GPU demandé ; `false` : préfixe CPU exact (glouton, oracles).
+    /// GPU prefix requested; `false`: exact CPU prefix (greedy, oracles).
     gpu_prefix: bool,
     generated_frames: usize,
     hidden_time: usize,
@@ -38,7 +38,7 @@ pub(crate) struct TtsCodecStreamState {
 }
 
 impl TtsCodecStreamState {
-    /// Le repli CPU redécode tout le préfixe malgré le nom de cet état.
+    /// The CPU fallback re-decodes the whole prefix despite the name of this state.
     pub(crate) fn is_incremental(&self) -> bool {
         #[cfg(gpu_metal)]
         {
@@ -92,7 +92,7 @@ impl TtsCodec {
         let cfg = config.decoder_config.clone();
         let sample_rate = u32::try_from(config.output_sample_rate).map_err(|_| {
             InferError::Config(format!(
-                "output_sample_rate TTS négatif: {}",
+                "TTS output_sample_rate is negative: {}",
                 config.output_sample_rate
             ))
         })?;
@@ -102,8 +102,8 @@ impl TtsCodec {
         let decoder_only = crate::runtime_flags::tts_codec_decoder_only_enabled();
 
         for name in payload.names() {
-            // L'encodeur Mimi de clonage possède son propre chargeur. La synthèse
-            // ne lit aucun poids `encoder.*` de ce checkpoint partagé.
+            // The cloning Mimi encoder has its own loader. Synthesis
+            // reads no `encoder.*` weight from this shared checkpoint.
             if decoder_only && name.starts_with("encoder.") {
                 continue;
             }
@@ -141,7 +141,7 @@ impl TtsCodec {
             weights.insert(format!("{base}.embed.weight"), codebook_embed(&usage, sum)?);
         }
 
-        // Forward GPU résident de la section chaude : best-effort au chargement.
+        // GPU-resident forward of the hot section: best-effort at load time.
         if crate::tts::memory::enabled() {
             crate::tts::memory::checkpoint(
                 "codec_cpu",
@@ -151,13 +151,13 @@ impl TtsCodec {
                 )],
             );
         }
-        // Échec (pas de Metal, kernel KO, poids absent) ⇒ repli CPU silencieux.
+        // Failure (no Metal, broken kernel, missing weight) ⇒ silent CPU fallback.
         #[cfg(gpu_metal)]
         let gpu = if crate::runtime_flags::env_flag("SARAGOSSA_TTS_CODEC_GPU", true) {
             match crate::tts_codec_gpu::CodecGpu::new(&weights, &cfg) {
                 Ok(gpu) => Some(gpu),
                 Err(error) => {
-                    eprintln!("codec GPU indisponible, repli CPU: {error}");
+                    eprintln!("GPU codec unavailable, falling back to CPU: {error}");
                     None
                 }
             }
@@ -203,7 +203,7 @@ impl TtsCodec {
         self.sample_rate
     }
 
-    /// Indique si le forward GPU résident du codec est actif (tests de parité).
+    /// Tells whether the codec's GPU-resident forward is active (parity tests).
     #[cfg(test)]
     pub(crate) fn gpu_active(&self) -> bool {
         #[cfg(gpu_metal)]
@@ -220,8 +220,8 @@ impl TtsCodec {
         self.decode_codes_with(generated, true)
     }
 
-    /// Décode avec le préfixe CPU : PCM historique au bit près, pour le
-    /// glouton et ses goldens.
+    /// Decodes with the CPU prefix: bit-for-bit historical PCM, for the
+    /// greedy decoding and its goldens.
     pub(crate) fn decode_codes_exact(&self, generated: &[Vec<i32>]) -> Result<Vec<f32>> {
         self.decode_codes_with(generated, false)
     }
@@ -230,9 +230,9 @@ impl TtsCodec {
         if generated.is_empty() {
             return Ok(Vec::new());
         }
-        // Préfixe GPU : le batch passe par des lots streaming fixes, PCM
-        // identique au bit quel que soit le découpage. Les lots bornent les
-        // scores d'attention à `lot × têtes × clés` au lieu de `T² × têtes`.
+        // GPU prefix: the batch goes through fixed streaming chunks, PCM
+        // bit-identical whatever the chunking. The chunks bound the
+        // attention scores to `chunk × heads × keys` instead of `T² × heads`.
         #[cfg(gpu_metal)]
         if gpu_prefix && self.gpu_prefix_active() {
             return self.decode_codes_in_lots(generated, CODEC_GPU_PREFIX_LOT_FRAMES);
@@ -240,8 +240,8 @@ impl TtsCodec {
         #[cfg(not(gpu_metal))]
         let _ = gpu_prefix;
         let hidden = self.decode_prefix(generated)?;
-        // Section chaude (`decoder.decoder.*`, ~94 % du coût) : forward GPU résident
-        // si disponible, sinon repli CPU octet-identique (l'oracle de parité).
+        // Hot section (`decoder.decoder.*`, ~94 % of the cost): GPU-resident forward
+        // when available, otherwise a byte-identical CPU fallback (the parity oracle).
         #[cfg(gpu_metal)]
         if let Some(gpu) = self.gpu.as_ref() {
             let pcm = gpu.decode_tail(hidden.time, hidden.channels, &hidden.data)?;
@@ -250,8 +250,8 @@ impl TtsCodec {
         self.decode_tail_cpu(&hidden)
     }
 
-    /// Décode `generated` en lots streaming de `lot` trames (préfixe GPU si
-    /// actif) et concatène le PCM.
+    /// Decodes `generated` in streaming chunks of `lot` frames (GPU prefix if
+    /// active) and concatenates the PCM.
     #[cfg(gpu_metal)]
     pub(crate) fn decode_codes_in_lots(
         &self,
@@ -278,7 +278,7 @@ impl TtsCodec {
         }
     }
 
-    /// État streaming au préfixe CPU (voir [`Self::decode_codes_exact`]).
+    /// Streaming state on the CPU prefix (see [`Self::decode_codes_exact`]).
     pub(crate) fn new_stream_state_exact(&self) -> TtsCodecStreamState {
         TtsCodecStreamState {
             gpu_prefix: false,
@@ -286,14 +286,14 @@ impl TtsCodec {
         }
     }
 
-    /// Décode un préfixe croissant et renvoie uniquement le nouveau PCM.
+    /// Decodes a growing prefix and returns only the new PCM.
     ///
-    /// Le chemin Metal incrémente le préfixe CPU causal puis la section chaude
-    /// `decoder.decoder.*` avec les contextes conv/transpose et les K/V attention.
+    /// The Metal path advances the causal CPU prefix incrementally, then the hot section
+    /// `decoder.decoder.*` with the conv/transpose contexts and the attention K/V.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le préfixe régresse ou si le codec échoue.
+    /// Returns an error if the prefix regresses or if the codec fails.
     pub(crate) fn decode_codes_streaming(
         &self,
         state: &mut TtsCodecStreamState,
@@ -302,8 +302,8 @@ impl TtsCodec {
         let gpu_prefix = state.gpu_prefix && self.gpu_prefix_active();
         self.decode_codes_streaming_with(state, generated, gpu_prefix)
     }
-    /// Préfixe GPU actif : forward GPU présent avec son préfixe, RVQ en deux
-    /// groupes (sémantique puis acoustique).
+    /// GPU prefix active: GPU forward present together with its prefix, RVQ in two
+    /// groups (semantic then acoustic).
     fn gpu_prefix_active(&self) -> bool {
         #[cfg(gpu_metal)]
         {
@@ -324,7 +324,7 @@ impl TtsCodec {
     ) -> Result<Vec<f32>> {
         if generated.len() < state.generated_frames {
             return Err(InferError::Dimension(format!(
-                "codec streaming préfixe régressif: {} < {}",
+                "codec streaming prefix went backwards: {} < {}",
                 generated.len(),
                 state.generated_frames
             )));
@@ -361,7 +361,9 @@ impl TtsCodec {
                 .gpu
                 .as_ref()
                 .ok_or_else(|| {
-                    InferError::Metal("codec streaming GPU sans forward GPU actif".to_string())
+                    InferError::Metal(
+                        "GPU codec streaming without an active GPU forward".to_string(),
+                    )
                 })?
                 .decode_tail_streaming(gpu_state, hidden.time, hidden.channels, &hidden.data)?;
             state.hidden_time = state.hidden_time.saturating_add(hidden.time);
@@ -370,11 +372,11 @@ impl TtsCodec {
             return Ok(pcm.into_iter().map(|s| s.clamp(-1.0, 1.0)).collect());
         }
 
-        // Même préfixe que l'état : un état exact ne retombe jamais sur le GPU.
+        // Same prefix as the state: an exact state never falls back to the GPU.
         let pcm = self.decode_codes_with(generated, gpu_prefix)?;
         if pcm.len() < state.emitted_samples {
             return Err(InferError::Dimension(format!(
-                "codec streaming PCM régressif: {} < {}",
+                "codec streaming PCM went backwards: {} < {}",
                 pcm.len(),
                 state.emitted_samples
             )));
@@ -385,9 +387,9 @@ impl TtsCodec {
         Ok(delta)
     }
 
-    /// Préfixe CPU (RVQ → `pre_conv` → `pre_transformer` → boucle d'upsampling),
-    /// produisant l'entrée `hidden` de la section `decoder.decoder` (commune au
-    /// chemin GPU et CPU).
+    /// CPU prefix (RVQ → `pre_conv` → `pre_transformer` → upsampling loop),
+    /// producing the `hidden` input of the `decoder.decoder` section (shared by
+    /// the GPU and CPU paths).
     fn decode_prefix(&self, generated: &[Vec<i32>]) -> Result<Nlc> {
         let mut hidden = self.rvq_decode(generated)?;
         hidden = self.causal_conv1d(
@@ -462,7 +464,7 @@ impl TtsCodec {
         Ok(hidden)
     }
 
-    /// Bascule les convolutions GPU en tuiles (oracles).
+    /// Switches the GPU convolutions to tiled kernels (oracles).
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn set_gpu_conv_tiled(&mut self, enabled: bool) {
         if let Some(gpu) = self.gpu.as_mut() {
@@ -470,9 +472,9 @@ impl TtsCodec {
         }
     }
 
-    /// Profil par kernel de la section GPU streaming : préfixe CPU, lots de
-    /// `lot` trames, le premier lot (contextes vides) écarté. Renvoie aussi la
-    /// durée GPU d'un command buffer unique par lot, sur un second état.
+    /// Per-kernel profile of the streaming GPU section: CPU prefix, chunks of
+    /// `lot` frames, the first chunk (empty contexts) discarded. Also returns the
+    /// GPU duration of a single command buffer per chunk, on a second state.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn profile_gpu_tail(
         &self,
@@ -482,7 +484,7 @@ impl TtsCodec {
         let gpu = self
             .gpu
             .as_ref()
-            .ok_or_else(|| InferError::Metal("profil: codec GPU absent".to_string()))?;
+            .ok_or_else(|| InferError::Metal("profile: GPU codec missing".to_string()))?;
         let hidden = self.decode_prefix(codes)?;
         let rows = hidden.time / codes.len().max(1);
         let chunk = lot * rows * hidden.channels;
@@ -502,7 +504,7 @@ impl TtsCodec {
         Ok((kernels, single_ns, frames))
     }
 
-    /// Décode entièrement sur CPU (oracle de parité, contourne le forward GPU).
+    /// Decodes entirely on the CPU (parity oracle, bypasses the GPU forward).
     #[cfg(test)]
     pub(crate) fn decode_codes_cpu(&self, generated: &[Vec<i32>]) -> Result<Vec<f32>> {
         if generated.is_empty() {
@@ -512,9 +514,9 @@ impl TtsCodec {
         self.decode_tail_cpu(&hidden)
     }
 
-    /// Section `decoder.decoder.0` → tail sur CPU (scalaire rayon). Oracle de
-    /// parité : la sortie de [`Self::decode_codes`] sur GPU est comparée à ce
-    /// chemin (tolérance audio). `hidden` = sortie de la boucle d'upsampling.
+    /// Section `decoder.decoder.0` → tail on the CPU (scalar rayon). Parity oracle:
+    /// the output of [`Self::decode_codes`] on the GPU is compared to this
+    /// path (audio tolerance). `hidden` = output of the upsampling loop.
     fn decode_tail_cpu(&self, hidden: &Nlc) -> Result<Vec<f32>> {
         let mut wav = self.causal_conv1d(
             hidden,
@@ -554,7 +556,7 @@ impl TtsCodec {
         )?;
         if wav.channels != 1 {
             return Err(InferError::Dimension(format!(
-                "codec wav attendu mono, reçu {} canaux",
+                "codec wav expected mono, got {} channels",
                 wav.channels
             )));
         }
@@ -588,7 +590,7 @@ impl TtsCodec {
         self.conv1x1(&acc, &format!("{prefix}.output_proj.weight"))
     }
 
-    /// Somme des embeddings des `n_q` codebooks d'un groupe RVQ, `[time, dim]`.
+    /// Sum of the embeddings of the `n_q` codebooks of an RVQ group, `[time, dim]`.
     fn rvq_sum(
         &self,
         generated: &[Vec<i32>],
@@ -603,7 +605,10 @@ impl TtsCodec {
             let emb = self.weight(&format!("{prefix}.vq.layers.{q}.codebook.embed.weight"))?;
             for (time, frame) in generated.iter().enumerate() {
                 let code = frame.get(group_offset + q).ok_or_else(|| {
-                    InferError::Dimension(format!("frame TTS sans codebook {}", group_offset + q))
+                    InferError::Dimension(format!(
+                        "TTS frame without codebook {}",
+                        group_offset + q
+                    ))
                 })?;
                 let row = row_i32(emb, *code)?;
                 acc.add_row_in_place(time, row)?;
@@ -699,7 +704,7 @@ impl TtsCodec {
         let n_kv = usize_from_i32(self.cfg.num_key_value_heads, "codec kv heads")?;
         if n_heads % n_kv != 0 {
             return Err(InferError::Dimension(format!(
-                "codec heads {n_heads} non divisibles par kv_heads {n_kv}"
+                "codec heads {n_heads} not divisible by kv_heads {n_kv}"
             )));
         }
         let q = self.linear(x, &format!("{prefix}.q_proj"))?;
@@ -747,7 +752,7 @@ impl TtsCodec {
         let n_kv = usize_from_i32(self.cfg.num_key_value_heads, "codec kv heads")?;
         if n_heads % n_kv != 0 {
             return Err(InferError::Dimension(format!(
-                "codec heads {n_heads} non divisibles par kv_heads {n_kv}"
+                "codec heads {n_heads} not divisible by kv_heads {n_kv}"
             )));
         }
         let past = state.k.as_ref().map_or(0, |cache| cache.time);
@@ -761,11 +766,11 @@ impl TtsCodec {
         let k_cache = state
             .k
             .as_ref()
-            .ok_or_else(|| InferError::Dimension("cache K codec vide".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("codec K cache empty".to_string()))?;
         let v_cache = state
             .v
             .as_ref()
-            .ok_or_else(|| InferError::Dimension("cache V codec vide".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("codec V cache empty".to_string()))?;
         let scale = (head_dim as f32).powf(-0.5);
         let mut out = Nlc::zeros(x.time, n_heads * head_dim);
         let kv_repeat = n_heads / n_kv;
@@ -882,7 +887,7 @@ impl TtsCodec {
         let (out_dim, in_dim) = matrix_shape(weight)?;
         if x.channels != in_dim {
             return Err(InferError::Dimension(format!(
-                "linear {prefix} attendu in={in_dim}, reçu {}",
+                "linear {prefix} expected in={in_dim}, got {}",
                 x.channels
             )));
         }
@@ -915,7 +920,7 @@ impl TtsCodec {
             [out_dim, in_dim, 1] => {
                 if *in_dim != x.channels {
                     return Err(InferError::Dimension(format!(
-                        "conv1x1 {weight_key} attendu in={in_dim}, reçu {}",
+                        "conv1x1 {weight_key} expected in={in_dim}, got {}",
                         x.channels
                     )));
                 }
@@ -936,7 +941,7 @@ impl TtsCodec {
                 Nlc::new(x.time, out_dim, out)
             }
             shape => Err(InferError::Dimension(format!(
-                "conv1x1 {weight_key} attendu [out,in,1], reçu {shape:?}"
+                "conv1x1 {weight_key} expected [out,in,1], got {shape:?}"
             ))),
         }
     }
@@ -953,7 +958,7 @@ impl TtsCodec {
         let [out_dim, in_per_group, kernel] = conv_weight_shape(weight, weight_key)?;
         if groups == 0 || x.channels != in_per_group * groups || out_dim % groups != 0 {
             return Err(InferError::Dimension(format!(
-                "conv {weight_key} incompatible x_channels={} groups={groups} weight={:?}",
+                "conv {weight_key} incompatible with x_channels={} groups={groups} weight={:?}",
                 x.channels,
                 weight.shape()
             )));
@@ -965,9 +970,9 @@ impl TtsCodec {
         let pad = (kernel - 1) * dilation;
         let out_per_group = out_dim / groups;
         let wdata = weight.data();
-        // Poids `[out, in, k]` réorganisé en `[out, k, in]` : la réduction interne
-        // (sur `in_ch`) lit alors des tranches contiguës au lieu d'un accès au pas
-        // `kernel`. Réorganisation pure → byte-identique.
+        // `[out, in, k]` weight rearranged to `[out, k, in]`: the inner reduction
+        // (over `in_ch`) then reads contiguous slices instead of a strided access of
+        // step `kernel`. Pure rearrangement → byte-identical.
         let mut wkc = vec![0.0_f32; out_dim * in_per_group * kernel];
         wkc.par_chunks_mut(kernel * in_per_group)
             .enumerate()
@@ -983,9 +988,9 @@ impl TtsCodec {
         let chans = x.channels;
         let x_time = x.time;
         let mut out = vec![0.0_f32; x.time * out_dim];
-        // Chaque ligne de sortie (instant `time`) ne lit que des lignes
-        // d'entrée en lecture seule → parallélisable sans changer l'ordre
-        // d'accumulation (byte-identique à la version scalaire).
+        // Each output row (instant `time`) only reads rows of the
+        // input, read-only → parallelizable without changing the accumulation
+        // order (byte-identical to the scalar version).
         out.par_chunks_mut(out_dim)
             .enumerate()
             .for_each(|(time, out_row)| {
@@ -1024,7 +1029,7 @@ impl TtsCodec {
         let weight = self.weight(weight_key)?;
         let [_, _, kernel] = conv_weight_shape(weight, weight_key)?;
         let keep_rows = (kernel - 1).checked_mul(dilation).ok_or_else(|| {
-            InferError::Dimension(format!("contexte conv streaming déborde {weight_key}"))
+            InferError::Dimension(format!("streaming conv context overflows {weight_key}"))
         })?;
         let context_time = state.context.as_ref().map_or(0, |context| context.time);
         let local = append_optional_nlc(state.context.as_ref(), x)?;
@@ -1045,7 +1050,7 @@ impl TtsCodec {
         let [out_dim, in_per_group, kernel] = conv_weight_shape(weight, weight_key)?;
         if kernel > x.time {
             return Err(InferError::Dimension(format!(
-                "conv valid {weight_key} kernel={kernel} > time={}",
+                "valid conv {weight_key} kernel={kernel} > time={}",
                 x.time
             )));
         }
@@ -1056,8 +1061,8 @@ impl TtsCodec {
         };
         let out_per_group = out_dim / groups;
         let wdata = weight.data();
-        // Voir `causal_conv1d` : `[out, in, k]` → `[out, k, in]` pour des lectures
-        // contiguës dans la réduction (byte-identique).
+        // See `causal_conv1d`: `[out, in, k]` → `[out, k, in]` for
+        // contiguous reads in the reduction (byte-identical).
         let mut wkc = vec![0.0_f32; out_dim * in_per_group * kernel];
         wkc.par_chunks_mut(kernel * in_per_group)
             .enumerate()
@@ -1103,25 +1108,25 @@ impl TtsCodec {
         let [in_dim, out_dim, kernel] = conv_weight_shape(weight, weight_key)?;
         if x.channels != in_dim || stride == 0 {
             return Err(InferError::Dimension(format!(
-                "conv transpose {weight_key} attendu in={in_dim}, stride={stride}, reçu {}",
+                "conv transpose {weight_key} expected in={in_dim}, stride={stride}, got {}",
                 x.channels
             )));
         }
         let raw_time = (x.time - 1) * stride + kernel;
         let trim = kernel - stride;
         let out_time = raw_time.checked_sub(trim).ok_or_else(|| {
-            InferError::Dimension(format!("trim conv transpose invalide {weight_key}"))
+            InferError::Dimension(format!("invalid conv transpose trim {weight_key}"))
         })?;
         let bias = match self.opt(bias_key)? {
             Some(b) => Some(channel_slice(b)?),
             None => None,
         };
         let wdata = weight.data();
-        // Le poids transposé est stocké `[in, out, k]`. La boucle gather réduit
-        // sur `in_ch` : on le réorganise une fois en `[out, k, in]` pour que cette
-        // réduction lise des tranches contiguës (sinon chaque pas `in_ch` saute
-        // `out_dim*kernel` éléments → une ligne de cache gaspillée par élément).
-        // Réorganisation pure (mêmes valeurs) → byte-identique.
+        // The transposed weight is stored `[in, out, k]`. The gather loop reduces
+        // over `in_ch`: we rearrange it once into `[out, k, in]` so that this
+        // reduction reads contiguous slices (otherwise each `in_ch` step jumps
+        // `out_dim*kernel` elements → one cache line wasted per element).
+        // Pure rearrangement (same values) → byte-identical.
         let mut wkc = vec![0.0_f32; in_dim * out_dim * kernel];
         wkc.par_chunks_mut(kernel * in_dim)
             .enumerate()
@@ -1135,12 +1140,12 @@ impl TtsCodec {
             });
         let xdata = &x.data;
         let x_time = x.time;
-        // Reformulation gather : la version scalaire dispersait (scatter) chaque
-        // entrée dans plusieurs sorties (écritures qui se chevauchent → non
-        // parallélisable). Ici chaque ligne de sortie `p` rassemble ses
-        // contributions des instants d'entrée `t` tels que `t*stride + k = p`,
-        // visités dans le MÊME ordre (t croissant, in_ch croissant) que le
-        // scatter, puis ajoute le biais en dernier → byte-identique.
+        // Gather reformulation: the scalar version scattered each
+        // input into several outputs (overlapping writes → not
+        // parallelizable). Here each output row `p` gathers its
+        // contributions from the input instants `t` such that `t*stride + k = p`,
+        // visited in the SAME order (t ascending, in_ch ascending) as the
+        // scatter, then adds the bias last → byte-identical.
         let mut out = vec![0.0_f32; out_time * out_dim];
         out.par_chunks_mut(out_dim)
             .enumerate()
@@ -1187,10 +1192,10 @@ impl TtsCodec {
         let local = append_optional_nlc(state.context.as_ref(), x)?;
         let out = self.causal_transpose1d(&local, weight_key, bias_key, stride)?;
         let start = context_time.checked_mul(stride).ok_or_else(|| {
-            InferError::Dimension(format!("offset transpose streaming déborde {weight_key}"))
+            InferError::Dimension(format!("streaming transpose offset overflows {weight_key}"))
         })?;
         let len = x.time.checked_mul(stride).ok_or_else(|| {
-            InferError::Dimension(format!("taille transpose streaming déborde {weight_key}"))
+            InferError::Dimension(format!("streaming transpose size overflows {weight_key}"))
         })?;
         let suffix = out.slice_rows(start, len)?;
         state.context = tail_nlc(&local, keep_rows)?;
@@ -1205,14 +1210,14 @@ impl TtsCodec {
         let chans = x.channels;
         if alpha_s.len() < chans || beta_s.len() < chans {
             return Err(InferError::Dimension(format!(
-                "snake_beta canaux={chans} alpha={} beta={}",
+                "snake_beta channels={chans} alpha={} beta={}",
                 alpha_s.len(),
                 beta_s.len()
             )));
         }
-        // `exp(alpha[ch])` et `exp(beta[ch])` ne dépendent que du canal :
-        // précalculés une fois (la version scalaire les recalculait à chaque
-        // instant). Valeurs identiques → byte-identique.
+        // `exp(alpha[ch])` and `exp(beta[ch])` depend only on the channel:
+        // precomputed once (the scalar version recomputed them at every
+        // instant). Identical values → byte-identical.
         let a_exp: Vec<f32> = (0..chans).map(|ch| alpha_s[ch].exp()).collect();
         let b_exp: Vec<f32> = (0..chans).map(|ch| beta_s[ch].exp()).collect();
         let xdata = &x.data;
@@ -1282,17 +1287,17 @@ impl TtsCodec {
     }
 }
 
-/// PCM décodé + temps par sous-étape `(label, durée)` (sortie du profileur codec).
+/// Decoded PCM + time per sub-step `(label, duration)` (output of the codec profiler).
 #[cfg(test)]
 type ProfiledDecode = (Vec<f32>, Vec<(&'static str, std::time::Duration)>);
 
 #[cfg(test)]
 impl TtsCodec {
-    /// Décode comme [`Self::decode_codes`] mais chronomètre chaque sous-étape.
+    /// Decodes like [`Self::decode_codes`] but times each sub-step.
     ///
-    /// Outil de profil (ÉTAPE 1 du chantier perf codec) : le corps suit
-    /// exactement `decode_codes` afin que les temps mesurés reflètent le chemin
-    /// de production. Réservé aux tests (`#[cfg(test)]`).
+    /// Profiling tool (STEP 1 of the codec perf work): the body follows
+    /// exactly `decode_codes` so that the measured times reflect the
+    /// production path. Test-only (`#[cfg(test)]`).
     pub(crate) fn decode_codes_profiled(&self, generated: &[Vec<i32>]) -> Result<ProfiledDecode> {
         use std::time::Instant;
         let mut timings: Vec<(&'static str, std::time::Duration)> = Vec::new();
@@ -1371,8 +1376,8 @@ impl TtsCodec {
                 )
             )?;
             for (slot, dilation) in [(2_usize, 1_usize), (3, 3), (4, 9)] {
-                // Décomposition du residual unit (mêmes appels que
-                // decoder_residual_unit) pour attribuer le coût interne.
+                // Decomposition of the residual unit (same calls as
+                // decoder_residual_unit) to attribute the inner cost.
                 let prefix = format!("decoder.decoder.{block}.block.{slot}");
                 let residual = wav.clone();
                 let h = timed!(
@@ -1429,7 +1434,7 @@ impl TtsCodec {
         )?;
         if wav.channels != 1 {
             return Err(InferError::Dimension(format!(
-                "codec wav attendu mono, reçu {} canaux",
+                "codec wav expected mono, got {} channels",
                 wav.channels
             )));
         }
@@ -1442,11 +1447,11 @@ impl Nlc {
     fn new(time: usize, channels: usize, data: Vec<f32>) -> Result<Self> {
         if time
             .checked_mul(channels)
-            .ok_or_else(|| InferError::Shape("NLC trop grand".to_string()))?
+            .ok_or_else(|| InferError::Shape("NLC too large".to_string()))?
             != data.len()
         {
             return Err(InferError::Shape(format!(
-                "NLC [{time},{channels}] incompatible avec {} valeurs",
+                "NLC [{time},{channels}] incompatible with {} values",
                 data.len()
             )));
         }
@@ -1473,19 +1478,19 @@ impl Nlc {
     fn slice_rows(&self, start: usize, len: usize) -> Result<Self> {
         let end = start
             .checked_add(len)
-            .ok_or_else(|| InferError::Shape("slice NLC déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("NLC slice overflows".to_string()))?;
         if end > self.time {
             return Err(InferError::Dimension(format!(
-                "slice NLC [{start}..{end}] hors temps {}",
+                "NLC slice [{start}..{end}] outside time {}",
                 self.time
             )));
         }
         let data_start = start
             .checked_mul(self.channels)
-            .ok_or_else(|| InferError::Shape("slice NLC offset déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("NLC slice offset overflows".to_string()))?;
         let data_end = end
             .checked_mul(self.channels)
-            .ok_or_else(|| InferError::Shape("slice NLC fin déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("NLC slice end overflows".to_string()))?;
         Self::new(len, self.channels, self.data[data_start..data_end].to_vec())
     }
 
@@ -1500,7 +1505,7 @@ impl Nlc {
     fn add(&self, rhs: &Self) -> Result<Self> {
         if self.time != rhs.time || self.channels != rhs.channels {
             return Err(InferError::Dimension(format!(
-                "NLC add gauche=[{},{}] droite=[{},{}]",
+                "NLC add left=[{},{}] right=[{},{}]",
                 self.time, self.channels, rhs.time, rhs.channels
             )));
         }
@@ -1516,7 +1521,7 @@ impl Nlc {
     fn mul(&self, rhs: &Self) -> Result<Self> {
         if self.time != rhs.time || self.channels != rhs.channels {
             return Err(InferError::Dimension(format!(
-                "NLC mul gauche=[{},{}] droite=[{},{}]",
+                "NLC mul left=[{},{}] right=[{},{}]",
                 self.time, self.channels, rhs.time, rhs.channels
             )));
         }
@@ -1537,14 +1542,14 @@ impl Nlc {
         }
     }
 
-    /// Accumule un code RVQ dé-quantifié dans la trame `time` (`frame += code`).
+    /// Accumulates a dequantized RVQ code into frame `time` (`frame += code`).
     ///
-    /// Reconstruction par somme des étages résiduels du décodeur RVQ : chaque
-    /// étage `q` ajoute son code, la somme sur `0..n_q` approxime l'entrée.
+    /// Reconstruction by summing the residual stages of the RVQ decoder: each
+    /// stage `q` adds its code, and the sum over `0..n_q` approximates the input.
     fn add_row_in_place(&mut self, time: usize, row: &[f32]) -> Result<()> {
         if row.len() != self.channels {
             return Err(InferError::Dimension(format!(
-                "row len={} incompatible avec channels={}",
+                "row len={} incompatible with channels={}",
                 row.len(),
                 self.channels
             )));
@@ -1567,14 +1572,14 @@ fn append_optional_nlc(left: Option<&Nlc>, right: &Nlc) -> Result<Nlc> {
 fn append_nlc(left: &Nlc, right: &Nlc) -> Result<Nlc> {
     if left.channels != right.channels {
         return Err(InferError::Dimension(format!(
-            "append NLC canaux gauche={} droite={}",
+            "NLC append channels left={} right={}",
             left.channels, right.channels
         )));
     }
     let rows = left
         .time
         .checked_add(right.time)
-        .ok_or_else(|| InferError::Shape("append NLC temps déborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("NLC append time overflows".to_string()))?;
     let mut data = Vec::with_capacity(rows * left.channels);
     data.extend_from_slice(&left.data);
     data.extend_from_slice(&right.data);
@@ -1594,14 +1599,14 @@ fn codebook_embed(usage: &Tensor, sum: &Tensor) -> Result<Tensor> {
         [n] => *n,
         shape => {
             return Err(InferError::Dimension(format!(
-                "cluster_usage attendu [N], reçu {shape:?}"
+                "cluster_usage expected [N], got {shape:?}"
             )));
         }
     };
     let (sum_rows, cols) = matrix_shape(sum)?;
     if rows != sum_rows {
         return Err(InferError::Dimension(format!(
-            "cluster_usage rows={rows} incompatible embedding_sum rows={sum_rows}"
+            "cluster_usage rows={rows} incompatible with embedding_sum rows={sum_rows}"
         )));
     }
     let mut out = vec![0.0_f32; rows * cols];
@@ -1614,12 +1619,12 @@ fn codebook_embed(usage: &Tensor, sum: &Tensor) -> Result<Tensor> {
     Tensor::from_vec(vec![rows, cols], out)
 }
 
-/// Dé-quantifie un code RVQ : renvoie la ligne du codebook pointée par
-/// l'index de code généré (le code est un indice, pas une valeur).
+/// Dequantizes an RVQ code: returns the codebook row pointed to by
+/// the generated code index (the code is an index, not a value).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `row` est négatif ou hors bornes du codebook.
+/// Returns an error if `row` is negative or outside the codebook bounds.
 fn row_i32(tensor: &Tensor, row: i32) -> Result<&[f32]> {
     let row = usize_from_i32(row, "codebook id")?;
     tensor.row_slice(row)
@@ -1633,7 +1638,7 @@ fn conv_weight_shape(weight: &Tensor, name: &str) -> Result<[usize; 3]> {
     match weight.shape() {
         [a, b, c] => Ok([*a, *b, *c]),
         shape => Err(InferError::Dimension(format!(
-            "poids conv {name} attendu rang 3, reçu {shape:?}"
+            "conv weight {name} expected rank 3, got {shape:?}"
         ))),
     }
 }
@@ -1648,24 +1653,24 @@ fn channel_value(tensor: &Tensor, idx: usize) -> Result<f32> {
         [n] if idx < *n => Ok(tensor.data()[idx]),
         [1, n] if idx < *n => Ok(tensor.data()[idx]),
         shape => Err(InferError::Dimension(format!(
-            "paramètre canal idx={idx} incompatible shape={shape:?}"
+            "channel parameter idx={idx} incompatible with shape={shape:?}"
         ))),
     }
 }
 
-/// Renvoie un paramètre par canal `[n]` ou `[1, n]` comme tranche contiguë.
+/// Returns a per-channel parameter `[n]` or `[1, n]` as a contiguous slice.
 ///
-/// Permet d'accéder aux biais/échelles dans les boucles parallèles sans refaire
-/// le `match` de [`channel_value`] par élément.
+/// Gives access to biases/scales in parallel loops without redoing
+/// the `match` of [`channel_value`] per element.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la forme n'est pas `[n]` ni `[1, n]`.
+/// Returns an error if the shape is neither `[n]` nor `[1, n]`.
 fn channel_slice(tensor: &Tensor) -> Result<&[f32]> {
     match tensor.shape() {
         [n] | [1, n] => Ok(&tensor.data()[..*n]),
         shape => Err(InferError::Dimension(format!(
-            "paramètre canal incompatible shape={shape:?}"
+            "channel parameter incompatible with shape={shape:?}"
         ))),
     }
 }
@@ -1683,7 +1688,7 @@ fn rope_heads_at(
 ) -> Result<Nlc> {
     if x.channels != heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "RoPE codec channels={} attendu {}",
+            "codec RoPE channels={} expected {}",
             x.channels,
             heads * head_dim
         )));
@@ -1732,7 +1737,7 @@ fn dot(left: &[f32], right: &[f32]) -> f32 {
 }
 
 fn usize_from_i32(value: i32, what: &str) -> Result<usize> {
-    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} négatif: {value}")))
+    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} is negative: {value}")))
 }
 
 fn silu_scalar(value: f32) -> f32 {

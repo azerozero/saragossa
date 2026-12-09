@@ -127,7 +127,7 @@ impl TtsModelConfig {
 
 impl TtsModelConfig {
     /// CustomVoice choisit Serena en l'absence de voix explicite.
-    /// VoiceDesign et Base n'utilisent pas de locuteur nommé.
+    /// VoiceDesign and Base do not use a named speaker.
     pub fn speaker_id(&self, voice: Option<&str>) -> Result<Option<i32>> {
         if self.model_kind() != TtsModelKind::CustomVoice {
             return Ok(None);
@@ -266,7 +266,7 @@ pub(super) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> 
     })
 }
 
-/// Paramètres du snapshot, sans valeurs de sampling implicites.
+/// Snapshot parameters, with no implicit sampling values.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct TtsGenerationConfig {
     pub do_sample: bool,
@@ -293,16 +293,14 @@ impl TtsGenerationConfig {
                 || !(0.0..=1.0).contains(&top_p)
                 || top_p == 0.0
             {
-                return Err(InferError::Config(
-                    "paramètres de sampling TTS invalides".into(),
-                ));
+                return Err(InferError::Config("invalid TTS sampling parameters".into()));
             }
         }
         if !self.repetition_penalty.is_finite()
             || self.repetition_penalty <= 0.0
             || self.max_new_tokens == 0
         {
-            return Err(InferError::Config("pénalité ou budget TTS invalide".into()));
+            return Err(InferError::Config("invalid TTS penalty or budget".into()));
         }
         Ok(())
     }
@@ -348,7 +346,7 @@ mod generation_tests {
             "subtalker_top_p":0.7,"max_new_tokens":123}"#;
         let mut config: TtsGenerationConfig =
             serde_json::from_str(json).expect("invariant: fixture valide");
-        config.validate().expect("invariant: paramètres valides");
+        config.validate().expect("invariant: parameters are valid");
         let params = config.talker_params(42);
         assert_eq!(
             (

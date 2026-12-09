@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "inférence: snapshots TTS locaux et verrou GPU requis"]
+#[ignore = "inference: local TTS snapshots and the GPU lock are required"]
 fn default_instruction_only_conditions_voicedesign() -> Result<()> {
     for (env, repo, has_default) in [
         (
@@ -16,7 +16,7 @@ fn default_instruction_only_conditions_voicedesign() -> Result<()> {
         ),
     ] {
         let path = local_tts_snapshot(env, repo)
-            .ok_or_else(|| InferError::Config(format!("snapshot requis: {repo}")))?;
+            .ok_or_else(|| InferError::Config(format!("snapshot required: {repo}")))?;
         let mut model = TtsModel::load_local(path)?;
         assert_eq!(!model.voice_design_instruction.is_empty(), has_default);
         let text = "Bonjour, comment allez-vous ?";
@@ -48,17 +48,17 @@ fn default_instruction_only_conditions_voicedesign() -> Result<()> {
     Ok(())
 }
 
-/// Portée de requête sur un modèle partagé (`serve --engines N`) : mêmes
-/// entrées que `set_voice`, restaurée au retour, propre à chaque thread et au
-/// seul modèle visé.
+/// Request scope on a shared model (`serve --engines N`): same inputs
+/// as `set_voice`, restored on return, local to each thread and to the
+/// targeted model only.
 #[test]
-#[ignore = "inférence: snapshots TTS locaux et verrou GPU requis"]
+#[ignore = "inference: local TTS snapshots and the GPU lock are required"]
 fn request_voice_matches_set_voice_per_thread() -> Result<()> {
     let path = local_tts_snapshot(
         "SARAGOSSA_QWEN3_TTS_CUSTOMVOICE_DIR",
         "models--mlx-community--Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit",
     )
-    .ok_or_else(|| InferError::Config("snapshot CustomVoice requis".into()))?;
+    .ok_or_else(|| InferError::Config("CustomVoice snapshot required".into()))?;
     let mut model = TtsModel::load_local(&path)?;
     let other = TtsModel::load_local(&path)?;
     let text = "Bonjour, comment allez-vous ?";
@@ -68,7 +68,7 @@ fn request_voice_matches_set_voice_per_thread() -> Result<()> {
     model.set_voice(None)?;
     assert_ne!(serena, ryan);
     let (model, serena, ryan) = (&model, &serena, &ryan);
-    // Un autre modèle appelé pendant la portée garde sa voix.
+    // Another model called during the scope keeps its own voice.
     let nested = model.with_request_voice(Some("ryan"), Some(7), || {
         other.prepare_inputs(text).map(|p| p.input.data().to_vec())
     })??;
@@ -94,7 +94,7 @@ fn request_voice_matches_set_voice_per_thread() -> Result<()> {
         for handle in handles {
             handle
                 .join()
-                .map_err(|_| InferError::Config("thread voix en panique".into()))??;
+                .map_err(|_| InferError::Config("voice thread panicked".into()))??;
         }
         Ok(())
     })?;

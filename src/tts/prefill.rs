@@ -1,4 +1,4 @@
-//! Préfixes VoiceDesign privés au modèle, bornés en nombre et en octets.
+//! VoiceDesign prefixes private to the model, bounded in count and in bytes.
 
 use super::TtsModel;
 use crate::{CausalDecoderCache, Result, Tensor};
@@ -26,8 +26,8 @@ pub(super) struct TtsPrefillMemo {
 
 impl TtsPrefillMemo {
     fn get(&mut self, prefix: &Tensor) -> Option<(CausalDecoderCache, Tensor)> {
-        // Les embeddings encodent voix, langue et tokens spéciaux. Comparer
-        // leurs bits évite les collisions de hash et distingue les zéros signés.
+        // The embeddings encode voice, language and special tokens. Comparing
+        // their bits avoids hash collisions and tells signed zeros apart.
         let index = self.entries.iter().position(|entry| {
             entry.prefix.shape() == prefix.shape()
                 && entry
@@ -38,16 +38,16 @@ impl TtsPrefillMemo {
                     .all(|(a, b)| a.to_bits() == b.to_bits())
         })?;
         let entry = self.entries.remove(index)?;
-        // Clone exclut l'arène résidente et partage seulement les segments K/V
-        // immuables : la génération ne peut pas altérer le préfixe mémoïsé.
+        // Clone leaves out the resident arena and only shares the immutable
+        // K/V segments: generation cannot alter the memoized prefix.
         let state = (entry.cache.clone(), entry.final_state.clone());
         self.entries.push_back(entry);
         Some(state)
     }
 
     fn insert(&mut self, prefix: Tensor, cache: CausalDecoderCache, final_state: Tensor) {
-        // Deux requêtes peuvent calculer le même miss sans garder le mutex
-        // pendant le forward. La seconde ne doit pas créer un doublon.
+        // Two requests may compute the same miss without holding the mutex
+        // during the forward. The second one must not create a duplicate.
         if self.get(&prefix).is_some() {
             return;
         }

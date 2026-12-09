@@ -1,30 +1,30 @@
-//! Profil par trame de la génération TTS (`SARAGOSSA_TTS_INTERNAL_PROFILE=1`).
+//! Per-frame profile of TTS generation (`SARAGOSSA_TTS_INTERNAL_PROFILE=1`).
 //!
-//! Chaque phase cumule son temps mur CPU ; avec `SARAGOSSA_RUST_DECODE_PROFILE=1`
-//! elle cumule aussi les command buffers synchronisés, l'attente CPU bloquée
-//! sur le GPU, les dispatches encodés et le temps GPU horodaté par Metal.
-//! Ces compteurs sont globaux : avec le codec recouvert
-//! (`SARAGOSSA_TTS_CODEC_OVERLAP`), ses command buffers se mêlent aux phases
-//! du thread de génération. Désactivé : un seul test de booléen par phase.
+//! Each phase accumulates its CPU wall time; with `SARAGOSSA_RUST_DECODE_PROFILE=1`
+//! it also accumulates synchronized command buffers, CPU wait blocked
+//! on the GPU, encoded dispatches and the GPU time timestamped by Metal.
+//! These counters are global: with the overlapped codec
+//! (`SARAGOSSA_TTS_CODEC_OVERLAP`), its command buffers mix with the phases
+//! of the generation thread. When disabled: a single boolean test per phase.
 
 use crate::Result;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
-    /// Tirage CPU de cb0 sur les logits talker (pénalité, top-k, top-p).
+    /// CPU draw of cb0 from the talker logits (penalty, top-k, top-p).
     Cb0Sample,
-    /// Projection CPU `small_to_mtp` des entrées du code predictor.
+    /// CPU `small_to_mtp` projection of the code predictor inputs.
     CpProjection,
-    /// Pas résidents du code predictor (encodage, commit, attente, relecture).
+    /// Resident code predictor steps (encode, commit, wait, readback).
     CpSteps,
-    /// Tirage CPU des 15 codebooks.
+    /// CPU draw of the 15 codebooks.
     CpSample,
-    /// Somme CPU des embeddings codec et texte de l'entrée talker suivante.
+    /// CPU sum of the codec and text embeddings of the next talker input.
     InputEmbed,
-    /// Pas résident du talker (28 couches et tête dans un command buffer).
+    /// Resident talker step (28 layers and head in one command buffer).
     Talker,
-    /// Callback de trame : codec streaming et émission PCM.
+    /// Frame callback: streaming codec and PCM emission.
     Codec,
 }
 
@@ -51,7 +51,7 @@ pub(super) struct FrameProfile {
     enabled: bool,
     totals: [Totals; PHASES.len()],
     started: Option<Instant>,
-    /// Dispatches par site source et par phase, sous
+    /// Dispatches per source site and per phase, under
     /// `SARAGOSSA_RUST_DECODE_PROFILE_SITES=1`.
     sites: Option<Vec<SiteCounts>>,
 }
@@ -100,7 +100,7 @@ impl FrameProfile {
         }
     }
 
-    /// Exécute `work` en imputant son coût à `phase`.
+    /// Runs `work`, charging its cost to `phase`.
     pub(super) fn time<T>(&mut self, phase: Phase, work: impl FnOnce() -> Result<T>) -> Result<T> {
         if !self.enabled {
             return work();
@@ -133,7 +133,7 @@ impl FrameProfile {
         out
     }
 
-    /// Imprime le coût moyen par trame de chaque phase sur stderr.
+    /// Prints the average per-frame cost of each phase to stderr.
     pub(super) fn report(&self, mode: &str, frames: usize) {
         let Some(started) = self.started else {
             return;

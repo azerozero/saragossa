@@ -22,11 +22,11 @@ pub(super) fn tts_internal_profile_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Quatre trames représentent environ 320 ms d'audio à 12,5 Hz.
+/// Four frames represent about 320 ms of audio at 12.5 Hz.
 const DEFAULT_STREAM_LOT: usize = 4;
 
-/// Taille fixe du lot incrémental, ou premier seuil du repli par préfixes.
-/// Réglable via `SARAGOSSA_TTS_STREAM_LOT`, borné ≥ 1.
+/// Fixed size of the incremental batch, or first threshold of the prefix fallback.
+/// Tunable via `SARAGOSSA_TTS_STREAM_LOT`, clamped to at least 1.
 pub(super) fn tts_stream_first_lot() -> usize {
     crate::runtime_flags::env_var("SARAGOSSA_TTS_STREAM_LOT")
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -34,9 +34,9 @@ pub(super) fn tts_stream_first_lot() -> usize {
         .unwrap_or(DEFAULT_STREAM_LOT)
 }
 
-/// Arrêt anti-boucle du talker TTS : une frame codec complète identique répétée
-/// plusieurs fois indique une dérive de décodage greedy, pas une prosodie utile.
-/// `0` désactive le garde-fou pour les diagnostics.
+/// Talker anti-loop stop for TTS: an identical full codec frame repeated
+/// several times signals greedy decoding drift, not useful prosody.
+/// `0` disables the guard for diagnostics.
 pub(super) fn tts_repeat_frame_stop() -> usize {
     tts_repeat_frame_stop_from_env(
         crate::runtime_flags::env_var("SARAGOSSA_TTS_REPEAT_FRAME_STOP").as_deref(),
@@ -53,11 +53,11 @@ pub(super) fn repeat_frame_stop_tripped(repeat_run: usize, threshold: usize) -> 
     threshold > 0 && repeat_run >= threshold
 }
 
-/// Table d'embedding consultée ligne à ligne sur CPU.
+/// Embedding table read row by row on CPU.
 ///
-/// Une table bf16 reste en bf16 et n'est élargie qu'à la lecture des lignes
-/// demandées : l'élargissement est exact, la mémoire résidente est divisée
-/// par deux (622 Mo au lieu de 1,24 Go pour le vocabulaire Qwen3-TTS).
+/// A bf16 table stays in bf16 and is only widened when the requested
+/// rows are read: widening is exact, and resident memory is halved
+/// (622 MB instead of 1.24 GB for the Qwen3-TTS vocabulary).
 #[derive(Debug)]
 pub(super) enum RowTable {
     F32(Tensor),
@@ -99,12 +99,12 @@ impl RowTable {
             Self::Bf16 { rows, cols, bits } => (*rows, *cols, bits),
         };
         if ids.is_empty() {
-            return Err(InferError::Dimension("séquence de tokens vide".to_string()));
+            return Err(InferError::Dimension("empty token sequence".to_string()));
         }
         let mut out = Vec::with_capacity(ids.len() * cols);
         for id in ids {
             let row = usize::try_from(*id)
-                .map_err(|_| InferError::Dimension(format!("id embedding négatif: {id}")))?;
+                .map_err(|_| InferError::Dimension(format!("negative embedding id: {id}")))?;
             if row >= rows {
                 return Err(InferError::Dimension(format!(
                     "token id {row} hors vocab {rows}"
@@ -128,7 +128,7 @@ pub(super) fn gather_rows_i32(table: &Tensor, ids: &[i32]) -> Result<Tensor> {
     let mut rows = Vec::with_capacity(ids.len());
     for id in ids {
         let id = usize::try_from(*id)
-            .map_err(|_| InferError::Dimension(format!("id embedding négatif: {id}")))?;
+            .map_err(|_| InferError::Dimension(format!("negative embedding id: {id}")))?;
         rows.push(id);
     }
     crate::embed_tokens(table, &rows)
@@ -142,7 +142,7 @@ pub(super) fn push_rows(
 ) -> Result<()> {
     if start > end || end > tensor.shape()[0] {
         return Err(InferError::Dimension(format!(
-            "slice rows invalide [{start}..{end}] pour {:?}",
+            "invalid row slice [{start}..{end}] for {:?}",
             tensor.shape()
         )));
     }
@@ -159,7 +159,7 @@ pub(super) fn add_into(left: &mut [f32], right: &[f32]) {
 }
 
 pub(super) fn usize_from_i32(value: i32, what: &str) -> Result<usize> {
-    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} négatif: {value}")))
+    usize::try_from(value).map_err(|_| InferError::Config(format!("{what} is negative: {value}")))
 }
 
 pub(super) fn clone_effective_frame_cap(max_frames: usize, target_tokens: usize) -> usize {
@@ -196,7 +196,7 @@ mod row_table_tests {
                 .iter()
                 .zip(want.data())
                 .all(|(a, b)| a.to_bits() == b.to_bits());
-            assert!(same, "lignes bf16 différentes pour {ids:?}");
+            assert!(same, "bf16 rows differ for {ids:?}");
         }
         assert_eq!(table.to_tensor()?.data()[0], 1.0);
         assert_eq!(table.cols()?, 2);
@@ -207,8 +207,8 @@ mod row_table_tests {
         Ok(())
     }
 
-    // Oracle indépendant : le lecteur historique, sur les 65 536 motifs
-    // (zéros signés, sous-normaux, infinis et NaN compris).
+    // Independent oracle: the historical reader, on all 65,536 patterns
+    // (including signed zeros, subnormals, infinities and NaN).
     #[test]
     fn bf16_rows_match_safetensor_reader_on_every_pattern() -> Result<()> {
         let bits: Vec<u16> = (0..=u16::MAX).collect();
@@ -228,7 +228,7 @@ mod row_table_tests {
             .iter()
             .zip(&want)
             .all(|(a, b)| a.to_bits() == b.to_bits());
-        assert!(same, "conversion bf16 différente du lecteur safetensors");
+        assert!(same, "bf16 conversion differs from the safetensors reader");
         Ok(())
     }
 }

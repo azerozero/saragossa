@@ -15,7 +15,7 @@ pub(super) fn sample_talker_token(
 ) -> Result<i32> {
     if logits.is_empty() {
         return Err(InferError::Dimension(
-            "sampling TTS sur logits vides".to_string(),
+            "TTS sampling on empty logits".to_string(),
         ));
     }
     let mut adjusted = logits.to_vec();
@@ -33,9 +33,9 @@ pub(super) fn sample_talker_token(
         .and_then(|token| usize::try_from(token).ok())
         .filter(|idx| filtered && *idx < adjusted.len());
     let sampled = match eos_idx {
-        // NOTE: la référence Qwen3-TTS (mlx_audio `_sample_token`) réinjecte le
-        // logit EOS après top-k/top-p. Sans cela, un EOS hors du top-k n'est
-        // jamais tiré et la génération court jusqu'au plafond de trames.
+        // NOTE: the Qwen3-TTS reference (mlx_audio `_sample_token`) reinjects the
+        // EOS logit after top-k/top-p. Without that, an EOS outside the top-k is
+        // never drawn and generation runs up to the frame cap.
         Some(eos_idx) => {
             let mut distribution = token_distribution_top_k_top_p(
                 &adjusted,
@@ -57,8 +57,8 @@ pub(super) fn sample_talker_token(
     i32::try_from(sampled).map_err(|_| InferError::Config(format!("token TTS hors i32: {sampled}")))
 }
 
-/// Ajoute EOS à une distribution filtrée normalisée, avec le poids qu'il aurait
-/// dans un softmax restreint au filtre plus EOS (même température).
+/// Adds EOS to a normalized filtered distribution, with the weight it would have
+/// in a softmax restricted to the filter plus EOS (same temperature).
 fn keep_eos_in_distribution(
     distribution: &mut Vec<(usize, f32)>,
     logits: &[f32],
@@ -78,7 +78,7 @@ fn keep_eos_in_distribution(
         .sum::<f32>();
     let eos_weight = ((logits[eos] - max) / temperature).exp();
     if kept > 0.0 && eos_weight.is_finite() && eos_weight > 0.0 {
-        // La distribution reçue somme à 1 : le poids EOS est relatif au filtre.
+        // The received distribution sums to 1: the EOS weight is relative to the filter.
         distribution.push((eos, eos_weight / kept));
     }
 }
@@ -117,7 +117,7 @@ fn apply_talker_repetition_penalty(
 pub(super) fn greedy_token(logits: &[f32], suppress: &[i32]) -> Result<i32> {
     if logits.is_empty() {
         return Err(InferError::Dimension(
-            "argmax TTS sur logits vides".to_string(),
+            "TTS argmax on empty logits".to_string(),
         ));
     }
     let mut best = 0_usize;
@@ -139,7 +139,7 @@ pub(super) fn greedy_token(logits: &[f32], suppress: &[i32]) -> Result<i32> {
 pub(super) fn greedy_talker_token(logits: &[f32], suppress: &[i32]) -> Result<i32> {
     if logits.is_empty() {
         return Err(InferError::Dimension(
-            "argmax TTS sur logits vides".to_string(),
+            "TTS argmax on empty logits".to_string(),
         ));
     }
     let mut best = 0_usize;
@@ -189,7 +189,7 @@ mod penalty_tests {
             repetition_penalty: 1.0,
             seed: 3,
         };
-        // Filtre {0} plus EOS (2) : P(EOS) = e^-1 / (1 + e^-1) ≈ 0,27.
+        // Filter {0} plus EOS (2): P(EOS) = e^-1 / (1 + e^-1) ≈ 0.27.
         let logits = [10.0, 9.5, 9.0];
         let mut distribution = token_distribution_top_k_top_p(&logits, 1.0, 1.0, 1)?;
         keep_eos_in_distribution(&mut distribution, &logits, 2, 1.0);
@@ -201,8 +201,8 @@ mod penalty_tests {
             .collect::<Result<Vec<_>>>()?;
         let eos = draws.iter().filter(|token| **token == 2).count();
         assert!(draws.iter().all(|token| *token == 0 || *token == 2));
-        assert!((70..150).contains(&eos), "EOS tiré {eos} fois sur 400");
-        // Sans EOS désigné, le top-k reste strict.
+        assert!((70..150).contains(&eos), "EOS drawn {eos} times out of 400");
+        // With no designated EOS, the top-k stays strict.
         let mut sampler = DeterministicSampler::new(params.seed);
         assert_eq!(
             sample_talker_token(&logits, &params, &[], &[], None, &mut sampler)?,

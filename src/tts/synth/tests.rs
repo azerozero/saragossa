@@ -1,7 +1,7 @@
 use super::*;
 use crate::tts_codec::TtsCodecStreamState;
 
-// Un filtre causal à mémoire rend visibles les pertes/duplications aux frontières.
+// A causal filter with memory exposes losses and duplications at batch boundaries.
 fn fake_batch(codes: &[Vec<i32>]) -> Vec<f32> {
     let mut previous = 0.0;
     codes
@@ -145,7 +145,7 @@ fn callback_failure_stops_generation_without_final_decode() {
                 stop_reason: TtsStopReason::Cap,
             })
         },
-        |_| Err(InferError::Config("client déconnecté".into())),
+        |_| Err(InferError::Config("client disconnected".into())),
         |prefix| {
             decodes += 1;
             Ok(fake_batch(prefix))
@@ -231,8 +231,8 @@ fn overlapped_lots_match_batch_with_fake_codec() -> Result<()> {
             fixed,
             24_000,
         )?;
-        // Les lots fusionnés dépendent du minutage : seuls l'ordre et la
-        // couverture complète sont garantis, et le PCM reste celui du batch.
+        // Merged batches depend on timing: only the ordering and full
+        // coverage are guaranteed, and the PCM stays identical to the batch run.
         assert!(ends.windows(2).all(|pair| pair[0] < pair[1]), "{ends:?}");
         assert_eq!(ends.last(), Some(&17));
         assert_eq!(chunks, fake_batch(&codes));
@@ -259,14 +259,14 @@ fn overlapped_failures_surface_on_the_calling_thread() {
             },
             |_| {
                 if audio_fails {
-                    Err(InferError::Config("client déconnecté".into()))
+                    Err(InferError::Config("client disconnected".into()))
                 } else {
                     Ok(())
                 }
             },
             |prefix: &[Vec<i32>]| {
                 if codec_fails {
-                    Err(InferError::Metal("codec en échec".into()))
+                    Err(InferError::Metal("codec failure".into()))
                 } else {
                     Ok(fake_batch(prefix))
                 }
