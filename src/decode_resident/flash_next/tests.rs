@@ -5235,7 +5235,8 @@ fn qwen4_layer_dump_last_position() -> DiagResult {
 /// `SARAGOSSA_QWEN4_DIAG_IDS` is fed as is, and the logits of its last
 /// `SARAGOSSA_QWEN4_DIAG_ROWS` input positions are written as `[rows, vocab]`
 /// for the resident Metal path and, with `SARAGOSSA_QWEN4_DIAG_CPU=1`, for the
-/// cache-free CPU reference.
+/// cache-free CPU reference. `SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS` feeds the
+/// unevaluated prefix through the row prefill at that chunk size.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_ROWS, SARAGOSSA_QWEN4_DIAG_OUT"]
 fn qwen4_teacher_forced_logits() -> DiagResult {
@@ -5257,10 +5258,22 @@ fn qwen4_teacher_forced_logits() -> DiagResult {
     ckpt.config.mtp_layers = 0;
     let mut session =
         FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    // With SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS, the unevaluated prefix goes
+    // through the row prefill at that chunk size instead of the replay.
+    let prefill_rows: Option<usize> =
+        match crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS") {
+            Some(v) => Some(v.parse()?),
+            None => None,
+        };
+    if let Some(r) = prefill_rows {
+        session.prefill_with_rows(&ids[..first], r)?;
+    }
     let mut logits = Vec::new();
     for (position, &id) in ids.iter().enumerate() {
         if position < first {
-            session.replay(id)?;
+            if prefill_rows.is_none() {
+                session.replay(id)?;
+            }
         } else {
             let step = session.step(id, true, false)?;
             logits.extend(step.logits.ok_or("missing logits")?);
@@ -5450,7 +5463,7 @@ fn qwen4_routing_proof() -> DiagResult {
 }
 
 /// Row prefill identity on real weights: for each chunk size in
-/// `SARAGOSSA_QWEN4_PREFILL_ROWS_LIST` (default 2,4,8,16), the state after
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS_LIST` (default 2,4,8,16,32,256), the state after
 /// `prefill_with_rows` on the sequence minus its last id is compared bit for
 /// bit with the token-by-token replay, then the logits of a step on the last
 /// id. Prints the result per chunk size and fails on any difference.
@@ -5463,7 +5476,7 @@ fn qwen4_prefill_rows_match_replay() -> DiagResult {
     };
     let ids = diag_ids()?;
     let sizes: Vec<usize> = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS_LIST")
-        .unwrap_or_else(|| "2,4,8,16".into())
+        .unwrap_or_else(|| "2,4,8,16,32,256".into())
         .split(',')
         .map(|s| s.trim().parse())
         .collect::<std::result::Result<_, _>>()?;
@@ -5489,6 +5502,12 @@ fn qwen4_prefill_rows_match_replay() -> DiagResult {
     drop(reference);
     let mut failures = Vec::new();
     for rows in sizes {
+        if prefix.len() < rows {
+            println!(
+                "rows {rows}: prefix of {} ids, a single shorter chunk",
+                prefix.len()
+            );
+        }
         let mut session = open()?;
         let started = std::time::Instant::now();
         session.prefill_with_rows(prefix, rows)?;

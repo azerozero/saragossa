@@ -64,7 +64,11 @@ thread_local! {
 // Le qmm scalaire conserve son ancien ordre de somme ; le mode strict réplique
 // le nouveau qmv aligné afin de garder les bits du decode mono-ligne.
 pub(super) fn select_u6_matmul_kernel(batch: usize, batched: bool) -> AffineMatmulKernel {
-    if batch > 1 && batched && !super::verify_strict_active() {
+    if batch > 1
+        && batched
+        && !super::verify_strict_active()
+        && !super::eligibility::row_exact_scope()
+    {
         AffineMatmulKernel::QmmBatchedU6
     } else {
         AffineMatmulKernel::FastQmvU6

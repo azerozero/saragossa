@@ -162,6 +162,7 @@ pub(crate) use self::byte_helpers::{write_f32_buffer, write_u16_buffer_at, write
 use self::core::*;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
+pub(crate) use self::eligibility::with_row_exact_matmuls;
 pub(crate) use self::flags::resident_concurrent_enabled;
 pub(crate) use self::lightbatch_duo::{
     begin_expert_indices_collection, take_expert_indices_collection, DuoSampleParams,
