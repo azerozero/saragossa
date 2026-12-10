@@ -635,3 +635,67 @@ fn mtp_moe_sampled_bench_vs_ar() -> Result<()> {
     }
     Ok(())
 }
+
+/// MTPLX 35B-A3B head (`mtp.safetensors`, unstacked u4 gs32 experts,
+/// requantized to u4 gs64 at load): MTP greedy must match AR and accept drafts
+/// on a short prompt. Variable: `SARAGOSSA_RUST_MTP_UNSTACKED_TEST_MODEL`.
+#[test]
+#[ignore = "requires Metal and the MTPLX 35B-A3B (SARAGOSSA_RUST_MTP_UNSTACKED_TEST_MODEL)"]
+fn mtplx_unstacked_head_accepts_drafts() -> Result<()> {
+    let dir = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_UNSTACKED_TEST_MODEL")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir());
+    let Some(dir) = crate::test_support::require_real_model(
+        dir,
+        "SARAGOSSA_RUST_MTP_UNSTACKED_TEST_MODEL pointing to the MTPLX 35B-A3B",
+    ) else {
+        return Ok(());
+    };
+    let assets = crate::ModelAssets::load_local(&dir)?;
+    let model = crate::load_causal_decoder(&assets)?
+        .with_metal_runtime()?
+        .with_mtp_weights(&assets.mtp)?;
+    let templated = crate::render_qwen_chatml(
+        &[crate::ChatTemplateMessage::new(
+            "user",
+            "Write a Python function that returns the n-th Fibonacci number.",
+        )],
+        true,
+        false,
+    );
+    let prompt = assets
+        .encode_prompt(&templated)?
+        .into_iter()
+        .map(|token| {
+            usize::try_from(token)
+                .map_err(|_| InferError::Dimension(format!("token out of range: {token}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let options = GenerationOptions {
+        stop_token_ids: Vec::new(),
+        stop_sequences: Vec::new(),
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 0,
+        token_constraint: None,
+    };
+    let ar = model.generate_greedy_cached_with_options(&prompt, 128, &options)?;
+    // Fixed depth without lookup: every accepted draft comes from the head.
+    let mtp = crate::runtime_flags::with_mtp_fixed_depth_override(|| {
+        model.generate_greedy_mtp_batched_with_options(&prompt, 128, &options, 1)
+    })?;
+    let rate = mtp.stats.accepted as f32 / mtp.stats.proposed.max(1) as f32;
+    eprintln!(
+        "MTPLX unstacked: accepted={}/{} ({rate:.3}) verifications={}",
+        mtp.stats.accepted, mtp.stats.proposed, mtp.stats.verifications
+    );
+    assert_eq!(mtp.tokens, ar, "MTP diverges from AR");
+    // A doubled norm offset or a scrambled expert stack drops the first-draft
+    // acceptance far below this floor; a sound head sits well above it.
+    assert!(
+        rate >= 0.5,
+        "MTPLX head first-draft acceptance {rate} < 0.5"
+    );
+    Ok(())
+}
