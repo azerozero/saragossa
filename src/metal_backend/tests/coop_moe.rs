@@ -601,23 +601,16 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// D-30B — diagnostic : fused u4 gate/up/swiglu + scatter aux dims RÉELLES du
-/// Qwen3-30B (inter=768, hidden=2048 → 32 groupes), vs oracle CPU f32. Le test
-/// `..._matches_cpu` ne couvre que hidden=64 (1 groupe) ; celui-ci expose un
-/// éventuel bug de group/stride u4 au vrai K.
-#[test]
-fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<()> {
-    let Some(executor) = test_executor()? else {
-        return Ok(());
-    };
-    let (Some(pso_gate_up), Some(pso_scatter)) = (
-        executor.na_gemm_coop_qb_grouped_gate_up_swiglu_u4.clone(),
-        executor.na_gemm_coop_qb_grouped_scatter_u4.clone(),
-    ) else {
-        eprintln!("skip: coop qb grouped u4 indisponible (macOS < 26 ?)");
-        return Ok(());
-    };
-
+/// Fused u4 gate/up/SwiGLU + scatter at the Qwen3-30B dims (inter = 768,
+/// hidden = 2048, 32 groups): returns the GPU output and the CPU f32 oracle
+/// whose x, dequantized weights and SwiGLU output go through `round` (the
+/// operand type of the kernels under test).
+fn grouped_u4_30b_scale(
+    executor: &MetalExecutor,
+    pso_gate_up: &ComputePipelineState,
+    pso_scatter: &ComputePipelineState,
+    round: impl Fn(f32) -> f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
     let (experts, rows, top_k, inter, hidden) = (2_usize, 16_usize, 2_usize, 768_usize, 2048_usize);
     let max_m = rows * top_k;
     let groups = hidden / FAST_QMV_GROUP_SIZE;
@@ -685,7 +678,7 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<(
     let cb = executor.queue.new_command_buffer();
     let enc = cb.new_compute_command_encoder();
     let guard = EncoderEndGuard::new(enc);
-    enc.set_compute_pipeline_state(&pso_gate_up);
+    enc.set_compute_pipeline_state(pso_gate_up);
     enc.set_buffer(0, Some(&input_buf), 0);
     enc.set_buffer(1, Some(&gate_buf), 0);
     enc.set_buffer(2, Some(&scale_buf), 0);
@@ -701,7 +694,7 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<(
         MTLSize::new((max_m / 16) as u64, inter.div_ceil(32) as u64, 1),
         MTLSize::new(32, 1, 1),
     );
-    enc.set_compute_pipeline_state(&pso_scatter);
+    enc.set_compute_pipeline_state(pso_scatter);
     enc.set_buffer(0, Some(&hidden_bf16), 0);
     enc.set_buffer(1, Some(&down_buf), 0);
     enc.set_buffer(2, Some(&down_scale_buf), 0);
@@ -722,13 +715,13 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<(
         let g = col / FAST_QMV_GROUP_SIZE;
         let s = scales[(e * out_dim + row) * groups + g];
         let b = biases[(e * out_dim + row) * groups + g];
-        bf16_round(f32::from(q[(e * out_dim + row) * in_dim + col]) * s + b)
+        round(f32::from(q[(e * out_dim + row) * in_dim + col]) * s + b)
     };
     let deq_down = |e: usize, row: usize, col: usize| {
         let g = col / FAST_QMV_GROUP_SIZE;
         let s = down_scales[(e * hidden + row) * down_groups + g];
         let b = down_biases[(e * hidden + row) * down_groups + g];
-        bf16_round(f32::from(q_down[(e * hidden + row) * inter + col]) * s + b)
+        round(f32::from(q_down[(e * hidden + row) * inter + col]) * s + b)
     };
     let mut hidden_cpu = vec![0.0_f32; max_m * inter];
     for row in 0..max_m {
@@ -738,12 +731,12 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<(
             let mut gate_acc = 0.0_f32;
             let mut up_acc = 0.0_f32;
             for kk in 0..hidden {
-                let a = bf16_round(input[token * hidden + kk]);
+                let a = round(input[token * hidden + kk]);
                 gate_acc += a * deq(&q_gate, expert, col, kk, inter, hidden);
                 up_acc += a * deq(&q_up, expert, col, kk, inter, hidden);
             }
             hidden_cpu[row * inter + col] =
-                bf16_round((gate_acc / (1.0 + (-gate_acc).exp())) * up_acc);
+                round((gate_acc / (1.0 + (-gate_acc).exp())) * up_acc);
         }
     }
     let mut cpu = vec![0.0_f32; max_m * hidden];
@@ -758,20 +751,76 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<(
             cpu[slot * hidden + out] = acc;
         }
     }
-    let mut max_abs = 0.0_f32;
-    let mut max_rel = 0.0_f32;
-    for (g, c) in gpu.iter().zip(cpu.iter()) {
-        let abs = (g - c).abs();
-        max_abs = max_abs.max(abs);
-        let denom = c.abs().max(1e-3);
-        max_rel = max_rel.max(abs / denom);
-    }
+    Ok((gpu, cpu))
+}
+
+/// f32 -> f16 -> f32 with ties to even (no overflow in these inputs).
+fn f16_round(x: f32) -> f32 {
+    let exp = ((x.to_bits() >> 23) & 0xff) as i32 - 127;
+    // Normal f16 keeps 10 fraction bits; below 2^-14 the quantum is 2^-24.
+    let quantum = 2.0_f32.powi(exp.max(-14) - 10);
+    (x / quantum).round_ties_even() * quantum
+}
+
+fn max_rel_error(got: &[f32], want: &[f32]) -> (f32, f32) {
+    got.iter().zip(want).fold((0.0_f32, 0.0_f32), |(abs, rel), (g, c)| {
+        let d = (g - c).abs();
+        (abs.max(d), rel.max(d / c.abs().max(1e-3)))
+    })
+}
+
+/// D-30B — diagnostic : fused u4 gate/up/swiglu + scatter aux dims RÉELLES du
+/// Qwen3-30B (inter=768, hidden=2048 → 32 groupes), vs oracle CPU f32. Le test
+/// `..._matches_cpu` ne couvre que hidden=64 (1 groupe) ; celui-ci expose un
+/// éventuel bug de group/stride u4 au vrai K.
+#[test]
+fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<()> {
+    let Some(executor) = test_executor()? else {
+        return Ok(());
+    };
+    let (Some(pso_gate_up), Some(pso_scatter)) = (
+        executor.na_gemm_coop_qb_grouped_gate_up_swiglu_u4.clone(),
+        executor.na_gemm_coop_qb_grouped_scatter_u4.clone(),
+    ) else {
+        eprintln!("skip: coop qb grouped u4 indisponible (macOS < 26 ?)");
+        return Ok(());
+    };
+    let (gpu, cpu) = grouped_u4_30b_scale(&executor, &pso_gate_up, &pso_scatter, bf16_round)?;
+    let (max_abs, max_rel) = max_rel_error(&gpu, &cpu);
     eprintln!("coop_u4_30b_scale max_abs={max_abs:.6} max_rel={max_rel:.4}");
     // Tolérance bf16 tensor-core sur K=2048 : ~1e-2 rel attendu si correct.
     assert!(
         max_rel < 5.0e-2,
         "fused u4 grouped diverge de l'oracle f32 aux dims 30B: max_abs={max_abs} max_rel={max_rel}"
     );
+    Ok(())
+}
+
+/// The f16 operand variants follow an oracle rounded to f16 as closely as the
+/// bf16 kernels follow theirs, and land closer to the unrounded f32 oracle.
+#[test]
+fn coop_qb_grouped_u4_f16_is_closer_to_f32_than_bf16() -> Result<()> {
+    let Some(executor) = test_executor()? else {
+        return Ok(());
+    };
+    let (Some(gu), Some(sc), Some(gu16), Some(sc16)) = (
+        executor.na_gemm_coop_qb_grouped_gate_up_swiglu_u4.clone(),
+        executor.na_gemm_coop_qb_grouped_scatter_u4.clone(),
+        executor.na_gemm_coop_qb_grouped_gate_up_swiglu_u4_f16.clone(),
+        executor.na_gemm_coop_qb_grouped_scatter_u4_f16.clone(),
+    ) else {
+        eprintln!("skip: coop qb grouped u4 indisponible (macOS < 26 ?)");
+        return Ok(());
+    };
+    let (bf16_gpu, _) = grouped_u4_30b_scale(&executor, &gu, &sc, bf16_round)?;
+    let (f16_gpu, f16_cpu) = grouped_u4_30b_scale(&executor, &gu16, &sc16, f16_round)?;
+    let (_, exact) = grouped_u4_30b_scale(&executor, &gu, &sc, |x| x)?;
+    let (_, own) = max_rel_error(&f16_gpu, &f16_cpu);
+    let (_, bf16_err) = max_rel_error(&bf16_gpu, &exact);
+    let (_, f16_err) = max_rel_error(&f16_gpu, &exact);
+    eprintln!("coop_u4 f16 vs own oracle {own:.5}, vs f32: f16 {f16_err:.5} bf16 {bf16_err:.5}");
+    assert!(own < 5.0e-2, "f16 grouped u4 diverges from its oracle: {own}");
+    assert!(f16_err < bf16_err, "f16 {f16_err} not closer to f32 than bf16 {bf16_err}");
     Ok(())
 }
 

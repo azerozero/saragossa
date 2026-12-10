@@ -28,8 +28,7 @@ use crate::{InferError, Result};
 const DEFAULT_PREFILL_ROWS: usize = 16;
 
 /// Opt-in chunked prefill: `SARAGOSSA_QWEN4_PREFILL_CHUNK` rows per command
-/// buffer through the large-chunk kernels (grouped NAX MoE, one hyper-connection
-/// down pass per chunk). Not bit-identical to the replay: validated by KL on
+/// buffer through the grouped NAX MoE. Not bit-identical to the replay: validated by KL on
 /// the corpus, the 16-row path stays the default and the oracle.
 fn prefill_chunk_size() -> Option<usize> {
     crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_CHUNK")
@@ -58,8 +57,6 @@ struct RowBuffers {
     hc_up: Buffer,
     /// Large-chunk kernels (opt-in, see [`prefill_chunk_size`]).
     chunked: bool,
-    /// Contiguous normed hyper-connection rows `[rows, width]` (chunked only).
-    hc_normed: Option<Buffer>,
     /// PLE bytes of each row.
     ple_bytes: Vec<Buffer>,
     /// Branch inputs and outputs `[rows, hidden]`.
@@ -95,7 +92,6 @@ impl FlashNextSession {
                 })
                 .collect(),
             chunked,
-            hc_normed: chunked.then(|| zeros(&self.executor, rows * width)),
             hc_low: zeros(&self.executor, rows * c.hc_lowrank),
             hc_up: zeros(&self.executor, rows * width),
             ple_bytes: (0..rows)
@@ -336,7 +332,6 @@ impl FlashNextSession {
                 Some(UpRows {
                     low: &buffers.hc_low,
                     up: &buffers.hc_up,
-                    normed: buffers.hc_normed.as_deref(),
                 }),
             )?;
             match (&layer.mixer, &mut self.states[index]) {
@@ -461,7 +456,6 @@ impl FlashNextSession {
                 Some(UpRows {
                     low: &buffers.hc_low,
                     up: &buffers.hc_up,
-                    normed: buffers.hc_normed.as_deref(),
                 }),
             )?;
             let encoder = encoders.at(Brick::Moe)?;

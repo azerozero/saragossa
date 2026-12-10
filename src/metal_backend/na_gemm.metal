@@ -1258,7 +1258,85 @@ kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu(
   NaxFrag::store_swiglu_bf16(Gn0, Un0, H + m0 * N + n0, int(N));
   NaxFrag::store_swiglu_bf16(Gn1, Un1, H + m0 * N + n0 + 16u, int(N));
 }
-kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4(
+// Fragments of the u4 grouped MoE kernels with the operand type T as a
+// parameter. T = bfloat reproduces NaxFrag exactly (same loads, same rounding,
+// same MMA); T = half keeps 3 more mantissa bits on x, the dequantized weights
+// and the SwiGLU output (accumulation stays f32 in both cases).
+template <typename T>
+struct NaxFragT {
+  static void load_a(thread metal::vec<T,8>& dst, const device T* src, int str_x) {
+    short2 sc = NaxFrag::get_coord();
+    src += sc.y * str_x + sc.x;
+    for (short i = 0; i < 2; i++)
+      for (short j = 0; j < 4; j++)
+        dst[i * 4 + j] = src[(i * 8) * str_x + j];
+  }
+  static void load_a_gathered(thread metal::vec<T,8>& dst, const device float* input,
+                              const device uint* perm, uint m0, uint k_base, uint K, uint top_k) {
+    short2 sc = NaxFrag::get_coord();
+    for (short i = 0; i < 2; i++) {
+      uint row = m0 + uint(sc.y) + uint(i) * 8u;
+      uint slot = perm[row];
+      if (slot == 0xFFFFFFFFu) {
+        for (short j = 0; j < 4; j++) { dst[i * 4 + j] = T(0.0f); }
+      } else {
+        const device float* src = input + (slot / top_k) * K + k_base + uint(sc.x);
+        for (short j = 0; j < 4; j++) { dst[i * 4 + j] = T(src[j]); }
+      }
+    }
+  }
+  static void load_b_quant_u4(thread metal::vec<T,8>& dst,
+                              const device uint* packed, const device bfloat* scales,
+                              const device bfloat* biases, uint n_base, uint k_base, uint K) {
+    short2 sc = NaxFrag::get_coord();
+    uint groups = K / 64u;
+    uint packed_cols = K / 8u;
+    for (short i = 0; i < 2; i++) {
+      uint nn = n_base + uint(sc.y) + uint(i) * 8u;
+      for (short j = 0; j < 4; j++) {
+        uint kk = k_base + uint(sc.x) + uint(j);
+        uint word = packed[nn * packed_cols + (kk >> 3)];
+        uint q = (word >> ((kk & 7u) * 4u)) & 0x0fu;
+        uint g = kk / 64u;
+        float s = float(scales[nn * groups + g]);
+        float b = float(biases[nn * groups + g]);
+        dst[i * 4 + j] = T(float(q) * s + b);
+      }
+    }
+  }
+  static void store_swiglu(const thread metal::vec<float,8>& gate,
+                           const thread metal::vec<float,8>& up, device T* dst, int str_x) {
+    short2 sc = NaxFrag::get_coord();
+    dst += sc.y * str_x + sc.x;
+    for (short i = 0; i < 2; i++) {
+      for (short j = 0; j < 4; j++) {
+        short idx = i * 4 + j;
+        float g = gate[idx];
+        dst[(i * 8) * str_x + j] = T((g / (1.0f + exp(-g))) * up[idx]);
+      }
+    }
+  }
+  static void mma(thread metal::vec<float,8>& Cn0, thread metal::vec<float,8>& Cn1,
+                  const thread metal::vec<T,8>& A,
+                  const thread metal::vec<T,8>& Bn0, const thread metal::vec<T,8>& Bn1) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ct_a = op.get_left_input_cooperative_tensor<T, T, float>();
+    auto ct_b = op.get_right_input_cooperative_tensor<T, T, float>();
+    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    for (short i = 0; i < 8; i++) ct_a[i] = A[i];
+    for (short i = 0; i < 8; i++) { ct_b[i] = Bn0[i]; ct_b[8 + i] = Bn1[i]; }
+    for (short i = 0; i < 8; i++) { ct_c[i] = Cn0[i]; ct_c[8 + i] = Cn1[i]; }
+    op.run(ct_a, ct_b, ct_c);
+    for (short i = 0; i < 8; i++) { Cn0[i] = ct_c[i]; Cn1[i] = ct_c[8 + i]; }
+  }
+};
+// u4 gs64 : 8 poids par mot u32. H is written in T, read back by the matching
+// scatter kernel below.
+template <typename T>
+kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_t(
                                             device const float* input [[buffer(0)]],
                                             device const uint* Gp    [[buffer(1)]],
                                             device const bfloat* Gs  [[buffer(2)]],
@@ -1266,11 +1344,12 @@ kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4(
                                             device const uint* Up    [[buffer(4)]],
                                             device const bfloat* Us  [[buffer(5)]],
                                             device const bfloat* Ub  [[buffer(6)]],
-                                            device bfloat* H         [[buffer(7)]],
+                                            device T* H              [[buffer(7)]],
                                             device const uint* tile_expert [[buffer(8)]],
                                             device const uint* perm  [[buffer(9)]],
                                             constant uint4& mnkt     [[buffer(10)]],
                                             uint2 tgid [[threadgroup_position_in_grid]]) {
+  using F = NaxFragT<T>;
   uint N = mnkt.y, K = mnkt.z, top_k = mnkt.w;
   uint e = tile_expert[tgid.x];
   if (e == 0xFFFFFFFFu) { return; }
@@ -1280,18 +1359,25 @@ kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4(
   metal::vec<float,8> Gn0 = float(0), Gn1 = float(0);
   metal::vec<float,8> Un0 = float(0), Un1 = float(0);
   for (uint k = 0; k < K; k += 16u) {
-    metal::vec<bfloat,8> Af, Bn0, Bn1;
-    NaxFrag::load_a_gathered(Af, input, perm, m0, k, K, top_k);
-    NaxFrag::load_b_quant_u4(Bn0, Gp + pe, Gs + ge, Gb + ge, n0, k, K);
-    NaxFrag::load_b_quant_u4(Bn1, Gp + pe, Gs + ge, Gb + ge, n0 + 16u, k, K);
-    NaxFrag::mma(Gn0, Gn1, Af, Bn0, Bn1);
-    NaxFrag::load_b_quant_u4(Bn0, Up + pe, Us + ge, Ub + ge, n0, k, K);
-    NaxFrag::load_b_quant_u4(Bn1, Up + pe, Us + ge, Ub + ge, n0 + 16u, k, K);
-    NaxFrag::mma(Un0, Un1, Af, Bn0, Bn1);
+    metal::vec<T,8> Af, Bn0, Bn1;
+    F::load_a_gathered(Af, input, perm, m0, k, K, top_k);
+    F::load_b_quant_u4(Bn0, Gp + pe, Gs + ge, Gb + ge, n0, k, K);
+    F::load_b_quant_u4(Bn1, Gp + pe, Gs + ge, Gb + ge, n0 + 16u, k, K);
+    F::mma(Gn0, Gn1, Af, Bn0, Bn1);
+    F::load_b_quant_u4(Bn0, Up + pe, Us + ge, Ub + ge, n0, k, K);
+    F::load_b_quant_u4(Bn1, Up + pe, Us + ge, Ub + ge, n0 + 16u, k, K);
+    F::mma(Un0, Un1, Af, Bn0, Bn1);
   }
-  NaxFrag::store_swiglu_bf16(Gn0, Un0, H + m0 * N + n0, int(N));
-  NaxFrag::store_swiglu_bf16(Gn1, Un1, H + m0 * N + n0 + 16u, int(N));
+  F::store_swiglu(Gn0, Un0, H + m0 * N + n0, int(N));
+  F::store_swiglu(Gn1, Un1, H + m0 * N + n0 + 16u, int(N));
 }
+#define GROUPED_GATE_UP_U4(NAME, T) template [[host_name(#NAME)]] kernel void \
+    gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_t<T>(device const float*, device const uint*, \
+    device const bfloat*, device const bfloat*, device const uint*, device const bfloat*, \
+    device const bfloat*, device T*, device const uint*, device const uint*, constant uint4&, \
+    uint2);
+GROUPED_GATE_UP_U4(gemm_nax_coop_qb_grouped_gate_up_swiglu_u4, bfloat)
+GROUPED_GATE_UP_U4(gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_f16, half)
 // Port qmm_t_nax brique 7 : GEMM groupé + SCATTER FUSÉ (down). A=hidden2 padé contigu,
 // écrit C[slot] via perm (zéro buffer down_res, zéro passe scatter). C=scratch.down par slot.
 kernel void gemm_nax_coop_qb_grouped_scatter(device const bfloat* A   [[buffer(0)]],
@@ -1320,7 +1406,8 @@ kernel void gemm_nax_coop_qb_grouped_scatter(device const bfloat* A   [[buffer(0
   NaxFrag::store_c_scattered(Cn0, C, perm, m0, n0, N);
   NaxFrag::store_c_scattered(Cn1, C, perm, m0, n0 + 16u, N);
 }
-kernel void gemm_nax_coop_qb_grouped_scatter_u4(device const bfloat* A   [[buffer(0)]],
+template <typename T>
+kernel void gemm_nax_coop_qb_grouped_scatter_u4_t(device const T* A   [[buffer(0)]],
                                              device const uint* Bp    [[buffer(1)]],
                                              device const bfloat* Bs  [[buffer(2)]],
                                              device const bfloat* Bb  [[buffer(3)]],
@@ -1329,6 +1416,7 @@ kernel void gemm_nax_coop_qb_grouped_scatter_u4(device const bfloat* A   [[buffe
                                              device const uint* perm  [[buffer(6)]],
                                              constant uint3& mnk      [[buffer(7)]],
                                              uint2 tgid [[threadgroup_position_in_grid]]) {
+  using F = NaxFragT<T>;
   uint N = mnk.y, K = mnk.z;
   uint e = tile_expert[tgid.x];
   if (e == 0xFFFFFFFFu) { return; }
@@ -1337,15 +1425,21 @@ kernel void gemm_nax_coop_qb_grouped_scatter_u4(device const bfloat* A   [[buffe
   uint ge = e * N * (K / 64u);
   metal::vec<float,8> Cn0 = float(0), Cn1 = float(0);
   for (uint k = 0; k < K; k += 16u) {
-    metal::vec<bfloat,8> Af, Bn0, Bn1;
-    NaxFrag::load_a(Af, A + m0 * K + k, int(K));
-    NaxFrag::load_b_quant_u4(Bn0, Bp + pe, Bs + ge, Bb + ge, n0, k, K);
-    NaxFrag::load_b_quant_u4(Bn1, Bp + pe, Bs + ge, Bb + ge, n0 + 16u, k, K);
-    NaxFrag::mma(Cn0, Cn1, Af, Bn0, Bn1);
+    metal::vec<T,8> Af, Bn0, Bn1;
+    F::load_a(Af, A + m0 * K + k, int(K));
+    F::load_b_quant_u4(Bn0, Bp + pe, Bs + ge, Bb + ge, n0, k, K);
+    F::load_b_quant_u4(Bn1, Bp + pe, Bs + ge, Bb + ge, n0 + 16u, k, K);
+    F::mma(Cn0, Cn1, Af, Bn0, Bn1);
   }
   NaxFrag::store_c_scattered(Cn0, C, perm, m0, n0, N);
   NaxFrag::store_c_scattered(Cn1, C, perm, m0, n0 + 16u, N);
 }
+#define GROUPED_SCATTER_U4(NAME, T) template [[host_name(#NAME)]] kernel void \
+    gemm_nax_coop_qb_grouped_scatter_u4_t<T>(device const T*, device const uint*, \
+    device const bfloat*, device const bfloat*, device float*, device const uint*, \
+    device const uint*, constant uint3&, uint2);
+GROUPED_SCATTER_U4(gemm_nax_coop_qb_grouped_scatter_u4, bfloat)
+GROUPED_SCATTER_U4(gemm_nax_coop_qb_grouped_scatter_u4_f16, half)
 // MoE groupé u4 TUILÉ (flint) : les kernels ci-dessus font un simdgroup par
 // tuile 16×32 et re-déquantifient le poids de l'expert toutes les 16 lignes,
 // relisant aussi A pour chaque tuile N : borné mémoire/L2. Ici une tuile de BM

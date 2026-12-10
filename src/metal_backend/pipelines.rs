@@ -960,6 +960,10 @@ impl MetalExecutor {
             compile_na("gemm_nax_coop_qb_grouped_gate_up_swiglu_u4");
         let na_gemm_coop_qb_grouped_scatter = compile_na("gemm_nax_coop_qb_grouped_scatter");
         let na_gemm_coop_qb_grouped_scatter_u4 = compile_na("gemm_nax_coop_qb_grouped_scatter_u4");
+        let na_gemm_coop_qb_grouped_gate_up_swiglu_u4_f16 =
+            compile_na("gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_f16");
+        let na_gemm_coop_qb_grouped_scatter_u4_f16 =
+            compile_na("gemm_nax_coop_qb_grouped_scatter_u4_f16");
         let na_gemm_coop_qb_grouped_gate_up_swiglu_u4_tiled = compile_na(
             format!("gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_bm{MOE_COOP_TILED_BM}").as_str(),
         );
@@ -1197,6 +1201,8 @@ impl MetalExecutor {
             na_gemm_coop_qb_grouped_gate_up_swiglu_u4,
             na_gemm_coop_qb_grouped_scatter,
             na_gemm_coop_qb_grouped_scatter_u4,
+            na_gemm_coop_qb_grouped_gate_up_swiglu_u4_f16,
+            na_gemm_coop_qb_grouped_scatter_u4_f16,
             na_gemm_coop_qb_grouped_gate_up_swiglu_u4_tiled,
             na_gemm_coop_qb_grouped_scatter_u4_tiled,
             moe_g_fill_u32,

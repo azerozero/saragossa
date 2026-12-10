@@ -65,6 +65,15 @@ fn softmax_coop_tiled_padding_boundary() {
 }
 
 /// Grille des kernels groupés : (tuiles M, tuiles N).
+/// The f16 variants exist for the untiled u4 kernels only, and the SwiGLU
+/// output written by gate+up must be read by a scatter of the same type.
+fn f16_coop_bits(stacked: &StackedMoeBuffers, tiled: bool) -> bool {
+    !tiled
+        && stacked.gate.bits == FAST_QMV_BITS
+        && stacked.up.bits == FAST_QMV_BITS
+        && stacked.down.bits == FAST_QMV_BITS
+}
+
 fn coop_grid(max_m: usize, n: usize, tiled: bool) -> MTLSize {
     if tiled {
         MTLSize::new(
@@ -169,6 +178,7 @@ impl MetalExecutor {
         k: usize,
         top_k: usize,
         tiled: bool,
+        half: bool,
     ) -> Result<()> {
         if gate.bits != up.bits || gate.group_size != 64 || up.group_size != 64 {
             return Err(InferError::Config(format!(
@@ -195,6 +205,11 @@ impl MetalExecutor {
                 self.na_gemm_coop_qb_grouped_gate_up_swiglu_u4_tiled
                     .as_ref(),
                 "gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_tiled",
+            )
+        } else if gate.bits == FAST_QMV_BITS && half {
+            (
+                self.na_gemm_coop_qb_grouped_gate_up_swiglu_u4_f16.as_ref(),
+                "gemm_nax_coop_qb_grouped_gate_up_swiglu_u4_f16",
             )
         } else if gate.bits == FAST_QMV_BITS {
             (
@@ -255,6 +270,7 @@ impl MetalExecutor {
         n: usize,
         k: usize,
         tiled: bool,
+        half: bool,
     ) -> Result<()> {
         if weight.group_size != 64 {
             return Err(InferError::Config(format!(
@@ -267,6 +283,11 @@ impl MetalExecutor {
             (
                 self.na_gemm_coop_qb_grouped_scatter_u4_tiled.as_ref(),
                 "gemm_nax_coop_qb_grouped_scatter_u4_tiled",
+            )
+        } else if weight.bits == FAST_QMV_BITS && half {
+            (
+                self.na_gemm_coop_qb_grouped_scatter_u4_f16.as_ref(),
+                "gemm_nax_coop_qb_grouped_scatter_u4_f16",
             )
         } else if weight.bits == FAST_QMV_BITS {
             (
@@ -594,6 +615,9 @@ impl MetalExecutor {
         )?;
         self.encode_moe_g_perm(encoder, indices_buffer, &cursor, &perm, total)?;
 
+        let half = moe_coop_f16_enabled()
+            && moe_coop_fused_swiglu_enabled()
+            && f16_coop_bits(&weights.stacked, tiled);
         if moe_coop_fused_swiglu_enabled() {
             self.encode_coop_qb_grouped_gate_up_swiglu(
                 encoder,
@@ -608,6 +632,7 @@ impl MetalExecutor {
                 in_dim,
                 top_k,
                 tiled,
+                half,
             )?;
         } else {
             let gate_out = self.private_f32_buffer(
@@ -672,6 +697,7 @@ impl MetalExecutor {
             out_dim,
             inter,
             tiled,
+            half,
         )?;
         match residual {
             Some(r) => self.encode_weighted_sum_add_grouped_topk(
@@ -815,6 +841,7 @@ impl MetalExecutor {
         // DIAGNOSTIC perf : SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM saute les 3 grouped GEMMs
         // (sortie FAUSSE) → le delta vs la version complète = le coût du GEMM routé.
         let fused_swiglu = !skip_gemm && moe_coop_fused_swiglu_enabled();
+        let half = fused_swiglu && moe_coop_f16_enabled() && f16_coop_bits(&weights.stacked, tiled);
         if skip_gemm {
             // Zéro gate/up (0.0f32 = 0u32) pour éviter les dénormaux qui faussent le timing.
             self.encode_moe_g_fill(encoder, &gate_out, checked_len(max_m, inter, "skip go")?, 0)?;
@@ -833,6 +860,7 @@ impl MetalExecutor {
                 hidden,
                 top_k,
                 tiled,
+                half,
             )?;
         } else {
             self.encode_coop_qb_grouped_gather(
@@ -883,6 +911,7 @@ impl MetalExecutor {
                 hidden,
                 inter,
                 tiled,
+                half,
             )?;
         }
         // Expert partagé + combine (même encodeur). DIAGNOSTIC : SKIP_SHARED saute

@@ -522,6 +522,10 @@ pub struct MetalExecutor {
     na_gemm_coop_qb_grouped_gate_up_swiglu_u4: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_scatter: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_scatter_u4: Option<ComputePipelineState>,
+    /// f16-operand variants of the two u4 kernels above (opt-in, see
+    /// [`flags::moe_coop_f16_enabled`]).
+    na_gemm_coop_qb_grouped_gate_up_swiglu_u4_f16: Option<ComputePipelineState>,
+    na_gemm_coop_qb_grouped_scatter_u4_f16: Option<ComputePipelineState>,
     /// MoE groupé u4 tuilé (flint) : tuiles d'un expert de
     /// [`MOE_COOP_TILED_BM`] lignes × 64 colonnes.
     na_gemm_coop_qb_grouped_gate_up_swiglu_u4_tiled: Option<ComputePipelineState>,

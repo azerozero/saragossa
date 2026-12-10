@@ -161,6 +161,15 @@ pub(crate) fn moe_coop_fused_swiglu_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_COOP_FUSED_SWIGLU", true))
 }
 
+/// Opt-in `SARAGOSSA_RUST_MOE_COOP_F16`: the untiled u4 grouped MoE kernels
+/// take x, the dequantized weights and the SwiGLU output in f16 instead of
+/// bf16 (11 mantissa bits instead of 8, same f32 accumulation and MMA count).
+/// Not bit-identical to the default; overflows past 65504 like any f16 path.
+pub(crate) fn moe_coop_f16_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_COOP_F16", false))
+}
+
 /// Active le MoE routé coop u4 gs64 au prefill (kernels
 /// `gemm_nax_coop_qb_grouped_*_u4`).
 ///
