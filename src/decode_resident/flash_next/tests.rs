@@ -1880,6 +1880,14 @@ fn resident_session_recovers_after_ple_and_encode_failures() {
         refused.to_string().contains("session invalidée"),
         "refus inattendu : {refused}"
     );
+    let refused = session
+        .checkpoint(None)
+        .err()
+        .expect("invariant: point pris sur une session invalidée");
+    assert!(
+        refused.to_string().contains("session invalidée"),
+        "refus inattendu : {refused}"
+    );
     session.reset().expect("invariant: reset complet");
     for (t, &token) in ids.iter().enumerate().take(2) {
         let got = session

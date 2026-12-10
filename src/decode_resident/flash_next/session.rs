@@ -1552,9 +1552,11 @@ impl FlashNextSession {
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de copie Metal.
+    /// Renvoie une erreur de copie Metal, ou si la session est invalidée : son
+    /// état est partiel et un `restore` ultérieur le ferait passer pour sain.
     pub(crate) fn checkpoint(&self, guard: Option<&MemoryGuard>) -> Result<SessionCheckpoint> {
         self.refuse_pending()?;
+        self.refuse_poisoned()?;
         if let Some(guard) = guard {
             let bytes: u64 = self
                 .states
