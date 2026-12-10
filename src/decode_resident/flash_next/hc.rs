@@ -93,6 +93,10 @@ pub(crate) fn encode_hc_mix(
 pub(crate) struct UpRows<'a> {
     pub(crate) low: &'a BufferRef,
     pub(crate) up: &'a BufferRef,
+    /// Opt-in chunked prefill: contiguous normed rows `[rows, width]`; the
+    /// down projection then also runs once over the chunk (general matmul
+    /// instead of the per-row split-K, so not bit-identical to the decode).
+    pub(crate) normed: Option<&'a BufferRef>,
 }
 
 #[expect(
@@ -123,10 +127,42 @@ pub(crate) fn encode_hc_mix_rows(
     }
     post_dispatch_barrier(encoder);
 
+    // Opt-in chunked prefill: one down pass over contiguous normed rows.
+    let chunked_down = match &up_rows {
+        Some(UpRows {
+            low,
+            normed: Some(normed),
+            ..
+        }) => {
+            let width_bytes = (width * std::mem::size_of::<f32>()) as u64;
+            for (r, scratch) in scratches.iter().enumerate() {
+                executor.encode_copy_with_offsets(
+                    encoder,
+                    &scratch.normed,
+                    0,
+                    normed,
+                    r as u64 * width_bytes,
+                    width,
+                )?;
+            }
+            post_dispatch_barrier(encoder);
+            executor.encode_matmul_weight_buffers(
+                encoder,
+                normed,
+                scratches.len(),
+                width,
+                &weights.down,
+                low,
+                true,
+            )?;
+            true
+        }
+        _ => false,
+    };
     // Down : split-K si u8 gs64 aligné (320 lignes, 10240 colonnes : le qmv
     // standard n'occupe que 40 threadgroups), sinon qmv standard.
     let mut down_chunks = 1;
-    for scratch in scratches {
+    for scratch in scratches.iter().filter(|_| !chunked_down) {
         down_chunks = match &weights.down {
             MetalLinearWeightBuffers::AffineQuantized {
                 packed,
@@ -206,7 +242,12 @@ pub(crate) fn encode_hc_mix_rows(
         } else {
             &scratch.down_partial
         };
-        encoder.set_buffer(0, Some(partial), 0);
+        match &up_rows {
+            Some(rows) if chunked_down => {
+                encoder.set_buffer(0, Some(rows.low), r as u64 * low_bytes)
+            }
+            _ => encoder.set_buffer(0, Some(partial), 0),
+        }
         match &up_rows {
             Some(rows) => encoder.set_buffer(1, Some(rows.low), r as u64 * low_bytes),
             None => encoder.set_buffer(1, Some(&scratch.low), 0),

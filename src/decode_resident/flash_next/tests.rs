@@ -5227,7 +5227,8 @@ fn qwen4_layer_dump_last_position() -> DiagResult {
 /// `SARAGOSSA_QWEN4_DIAG_IDS` is fed as is, and the logits of its last
 /// `SARAGOSSA_QWEN4_DIAG_ROWS` input positions are written as `[rows, vocab]`
 /// for the resident Metal path and, with `SARAGOSSA_QWEN4_DIAG_CPU=1`, for the
-/// cache-free CPU reference.
+/// cache-free CPU reference. `SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS` feeds the
+/// unevaluated prefix through the row prefill at that chunk size.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS, SARAGOSSA_QWEN4_DIAG_ROWS, SARAGOSSA_QWEN4_DIAG_OUT"]
 fn qwen4_teacher_forced_logits() -> DiagResult {
@@ -5249,10 +5250,24 @@ fn qwen4_teacher_forced_logits() -> DiagResult {
     ckpt.config.mtp_layers = 0;
     let mut session =
         FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
+    // With SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS, the unevaluated prefix goes
+    // through the row prefill at that chunk size instead of the replay.
+    let prefill_rows: Option<usize> =
+        crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS")
+            .and_then(|v| v.parse().ok());
     let mut logits = Vec::new();
+    if let Some(r) = prefill_rows {
+        if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CHUNKED").as_deref() == Some("1") {
+            session.prefill_chunked(&ids[..first], r)?;
+        } else {
+            session.prefill_with_rows(&ids[..first], r)?;
+        }
+    }
     for (position, &id) in ids.iter().enumerate() {
         if position < first {
-            session.replay(id)?;
+            if prefill_rows.is_none() {
+                session.replay(id)?;
+            }
         } else {
             let step = session.step(id, true, false)?;
             logits.extend(step.logits.ok_or("missing logits")?);
@@ -5542,7 +5557,11 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 required")?
         .clear();
     let started = std::time::Instant::now();
-    session.prefill_with_rows(&ids, rows)?;
+    if crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_CHUNKED").as_deref() == Some("1") {
+        session.prefill_chunked(&ids, rows)?;
+    } else {
+        session.prefill_with_rows(&ids, rows)?;
+    }
     let wall = started.elapsed().as_secs_f64();
     let (report, _) = session.profiler_mut().ok_or("profile")?.report();
     let chunks = ids.len().div_ceil(rows) as f64;

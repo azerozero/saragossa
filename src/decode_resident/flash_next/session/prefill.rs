@@ -27,6 +27,16 @@ use crate::{InferError, Result};
 // selected, the state differs and no time is gained (Qwen4-35B-A3B, M5 Max).
 const DEFAULT_PREFILL_ROWS: usize = 16;
 
+/// Opt-in chunked prefill: `SARAGOSSA_QWEN4_PREFILL_CHUNK` rows per command
+/// buffer through the large-chunk kernels (grouped NAX MoE, one hyper-connection
+/// down pass per chunk). Not bit-identical to the replay: validated by KL on
+/// the corpus, the 16-row path stays the default and the oracle.
+fn prefill_chunk_size() -> Option<usize> {
+    crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_CHUNK")
+        .and_then(|v| v.parse().ok())
+        .filter(|&n: &usize| n > 1)
+}
+
 /// Rows per prefill chunk.
 fn prefill_rows() -> usize {
     crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
@@ -46,6 +56,10 @@ struct RowBuffers {
     /// (`[rows, lowrank]`, `[rows, width]`), for one up pass per chunk.
     hc_low: Buffer,
     hc_up: Buffer,
+    /// Large-chunk kernels (opt-in, see [`prefill_chunk_size`]).
+    chunked: bool,
+    /// Contiguous normed hyper-connection rows `[rows, width]` (chunked only).
+    hc_normed: Option<Buffer>,
     /// PLE bytes of each row.
     ple_bytes: Vec<Buffer>,
     /// Branch inputs and outputs `[rows, hidden]`.
@@ -60,7 +74,7 @@ struct RowBuffers {
 }
 
 impl FlashNextSession {
-    fn row_buffers(&self, rows: usize) -> RowBuffers {
+    fn row_buffers(&self, rows: usize, chunked: bool) -> RowBuffers {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
@@ -80,6 +94,8 @@ impl FlashNextSession {
                     ),
                 })
                 .collect(),
+            chunked,
+            hc_normed: chunked.then(|| zeros(&self.executor, rows * width)),
             hc_low: zeros(&self.executor, rows * c.hc_lowrank),
             hc_up: zeros(&self.executor, rows * width),
             ple_bytes: (0..rows)
@@ -119,7 +135,19 @@ impl FlashNextSession {
     /// outside the vocabulary, a capacity overflow, an n-gram read, or Metal
     /// encoding and execution (a GPU failure poisons the session).
     pub(crate) fn prefill(&mut self, tokens: &[usize]) -> Result<()> {
-        self.prefill_with_rows(tokens, prefill_rows())
+        match prefill_chunk_size() {
+            Some(rows) => self.prefill_chunked(tokens, rows),
+            None => self.prefill_with_rows(tokens, prefill_rows()),
+        }
+    }
+
+    /// Opt-in large-chunk prefill (see [`prefill_chunk_size`]).
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::prefill`].
+    pub(crate) fn prefill_chunked(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
+        self.prefill_inner(tokens, rows, true)
     }
 
     /// [`Self::prefill`] with an explicit chunk size (`<= 1`: token by token).
@@ -128,13 +156,17 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::prefill`].
     pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
+        self.prefill_inner(tokens, rows, false)
+    }
+
+    fn prefill_inner(&mut self, tokens: &[usize], rows: usize, chunked: bool) -> Result<()> {
         if rows <= 1 {
             for &token in tokens {
                 self.replay(token)?;
             }
             return Ok(());
         }
-        let buffers = self.row_buffers(rows.min(tokens.len().max(1)));
+        let buffers = self.row_buffers(rows.min(tokens.len().max(1)), chunked);
         for chunk in tokens.chunks(rows) {
             if chunk.len() == 1 {
                 self.replay(chunk[0])?;
@@ -304,6 +336,7 @@ impl FlashNextSession {
                 Some(UpRows {
                     low: &buffers.hc_low,
                     up: &buffers.hc_up,
+                    normed: buffers.hc_normed.as_deref(),
                 }),
             )?;
             match (&layer.mixer, &mut self.states[index]) {
@@ -428,20 +461,36 @@ impl FlashNextSession {
                 Some(UpRows {
                     low: &buffers.hc_low,
                     up: &buffers.hc_up,
+                    normed: buffers.hc_normed.as_deref(),
                 }),
             )?;
             let encoder = encoders.at(Brick::Moe)?;
-            self.executor.encode_moe_shared_buffers_verify_rows(
-                encoder,
-                &mut owned,
-                &buffers.x,
-                &buffers.zero,
-                &buffers.branch,
-                rows,
-                hidden,
-                &layer.moe,
-                top_k,
-            )?;
+            if buffers.chunked && layer.moe.coop_compatible() {
+                // Grouped NAX GEMM over the experts of the whole chunk.
+                self.executor.encode_moe_shared_rows_coop(
+                    encoder,
+                    &mut owned,
+                    &buffers.x,
+                    None,
+                    &buffers.branch,
+                    rows,
+                    hidden,
+                    &layer.moe,
+                    top_k,
+                )?;
+            } else {
+                self.executor.encode_moe_shared_buffers_verify_rows(
+                    encoder,
+                    &mut owned,
+                    &buffers.x,
+                    &buffers.zero,
+                    &buffers.branch,
+                    rows,
+                    hidden,
+                    &layer.moe,
+                    top_k,
+                )?;
+            }
             post_dispatch_barrier(encoder);
             self.combine_rows(encoders, buffers, rows, cur)?;
             cur = 1 - cur;
