@@ -657,7 +657,8 @@ struct RawDFlashDraftConfig {
     architectures: Vec<String>,
     hidden_size: usize,
     num_hidden_layers: usize,
-    num_target_layers: usize,
+    #[serde(default)]
+    num_target_layers: Option<usize>,
     intermediate_size: usize,
     num_attention_heads: usize,
     num_key_value_heads: usize,
@@ -705,6 +706,30 @@ struct RawRopeParameters {
 /// with the trunk's layer count and hidden dimension.
 pub fn load_dflash_draft_for_target(
     target: &ModelConfig,
+    draft_dir: impl AsRef<Path>,
+) -> Result<DFlashDraftInfo> {
+    load_dflash_draft_info(DFlashTarget::from(target), draft_dir)
+}
+
+/// Trunk dimensions a DFlash draft is validated against (the Flash-Next
+/// trunk has no [`ModelConfig`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DFlashTarget {
+    pub(crate) hidden_size: usize,
+    pub(crate) num_hidden_layers: usize,
+}
+
+impl From<&ModelConfig> for DFlashTarget {
+    fn from(config: &ModelConfig) -> Self {
+        Self {
+            hidden_size: config.hidden_size,
+            num_hidden_layers: config.num_hidden_layers,
+        }
+    }
+}
+
+fn load_dflash_draft_info(
+    target: DFlashTarget,
     draft_dir: impl AsRef<Path>,
 ) -> Result<DFlashDraftInfo> {
     let draft_dir = draft_dir.as_ref();
@@ -780,10 +805,14 @@ pub fn load_dflash_draft_for_target(
             raw.hidden_size, target.hidden_size
         )));
     }
-    if raw.num_target_layers != target.num_hidden_layers {
+    // SGLang exports (Qwen4 DFlash 2) leave num_target_layers null.
+    if let Some(layers) = raw
+        .num_target_layers
+        .filter(|&layers| layers != target.num_hidden_layers)
+    {
         return Err(InferError::Dimension(format!(
-            "DFlash draft num_target_layers={} incompatible with trunk layers={}",
-            raw.num_target_layers, target.num_hidden_layers
+            "DFlash draft num_target_layers={layers} incompatible with trunk layers={}",
+            target.num_hidden_layers
         )));
     }
     if raw.dflash_config.block_size == 0 {
@@ -1001,6 +1030,16 @@ pub(crate) fn load_dflash_draft_weights_with_runtime(
     quant: Option<DFlashQuant>,
     runtime: ForwardRuntime<'_>,
 ) -> Result<DFlashDraft> {
+    load_dflash_draft_weights_for(DFlashTarget::from(target), draft_dir, quant, runtime)
+}
+
+/// [`load_dflash_draft_weights_with_runtime`] against bare trunk dimensions.
+pub(crate) fn load_dflash_draft_weights_for(
+    target: DFlashTarget,
+    draft_dir: impl AsRef<Path>,
+    quant: Option<DFlashQuant>,
+    runtime: ForwardRuntime<'_>,
+) -> Result<DFlashDraft> {
     let sources = if crate::runtime_flags::state_snapshot_dir().is_some()
         || crate::decoder::persistent_prefix_enabled()
     {
@@ -1011,7 +1050,7 @@ pub(crate) fn load_dflash_draft_weights_with_runtime(
     } else {
         crate::decoder::SnapshotSources::default()
     };
-    let info = load_dflash_draft_for_target(target, draft_dir)?;
+    let info = load_dflash_draft_info(target, draft_dir)?;
     let st = DraftWeights::open(&info.weight_path, runtime)?;
     let hidden = info.hidden_size;
     let fc_in = info

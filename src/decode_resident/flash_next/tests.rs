@@ -5223,6 +5223,165 @@ fn qwen4_layer_dump_last_position() -> DiagResult {
     Ok(())
 }
 
+/// Greedy DFlash acceptance of the drafter in `SARAGOSSA_QWEN4_DFLASH_DIR`
+/// on the prompt `SARAGOSSA_QWEN4_DIAG_IDS`: the AR trunk generates
+/// `SARAGOSSA_QWEN4_DIAG_NEW` tokens (default 128) and records one context row
+/// per position (taps = target layer ids + 1, `post_next_hc_mix`); each cycle
+/// then drafts from the committed rows as the real loop would and accepts the
+/// prefix matching the AR tokens. Greedy verification accepts exactly that
+/// prefix, so the printed AL is the one of the real loop. AL near 1 means a
+/// wrong tap.
+#[test]
+#[cfg(feature = "devtools")]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR, SARAGOSSA_QWEN4_DIAG_IDS"]
+fn qwen4_dflash_acceptance() -> DiagResult {
+    use crate::devtools::dflash::{load_dflash_draft_weights_for, DFlashTarget};
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    use crate::ForwardRuntime;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let Some(draft_dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4_DFLASH_DIR") else {
+        return Ok(());
+    };
+    let prompt = diag_ids()?;
+    let new: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_NEW")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let cpu = ForwardRuntime::cpu();
+    let embed = Qwen4ExpCheckpoint::open(&dir)?;
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    ckpt.config.mtp_layers = 0;
+    let hidden = ckpt.config.hidden;
+    let target = DFlashTarget {
+        hidden_size: hidden,
+        num_hidden_layers: ckpt.config.layer_kinds.len(),
+    };
+    let draft = load_dflash_draft_weights_for(target, &draft_dir, None, cpu)?;
+    let selector = draft.selector.as_ref().ok_or("DFlash 2 selector missing")?;
+    // SARAGOSSA_QWEN4_DFLASH_TAP_OFFSET=0 taps layer k's own mix instead
+    // (control: the right tap must give the higher AL).
+    let offset: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DFLASH_TAP_OFFSET")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let taps: Vec<usize> = draft
+        .info
+        .target_layer_ids
+        .iter()
+        .map(|&l| l + offset)
+        .collect();
+    let total = prompt.len() + new;
+    // Room for the verify cost probe below.
+    let mut session =
+        FlashNextSession::open(ckpt, total + 16, Some(&crate::MemoryGuard::process()))?;
+    session.set_dflash_taps(&taps)?;
+    // AR: context row of position i after the step of tokens[i].
+    let mut tokens = prompt.clone();
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while tokens.len() < total {
+        let step = session.step(tokens[i], false, false)?;
+        rows.extend(session.dflash_capture()?);
+        if i + 1 == tokens.len() {
+            tokens.push(step.argmax as usize);
+        }
+        i += 1;
+    }
+    let width = taps.len() * hidden;
+    let committed = rows.len() / width;
+    let projected =
+        draft.project_target_hidden(&Tensor::from_vec(vec![committed, width], rows)?, cpu)?;
+    let (executor, _, lm_head, _) = session.head_parts();
+    let vocab = embed.config.vocab;
+    let block = draft.info.block_size;
+    let mask = draft.info.mask_token_id;
+    let queue = executor.device().new_command_queue();
+    let (mut cycles, mut emitted, mut q) = (0_usize, 0_usize, prompt.len() - 1);
+    let mut accepted = Vec::new();
+    // Cycle: positions 0..=q committed, anchor tokens[q + 1], drafts for
+    // q + 2 .. q + block, all known AR tokens.
+    while q + block < tokens.len() && q < committed {
+        let context = Tensor::from_vec(
+            vec![q + 1, hidden],
+            projected.data()[..(q + 1) * hidden].to_vec(),
+        )?;
+        let anchor = tokens[q + 1];
+        let mut noise = Vec::with_capacity(block * hidden);
+        for id in std::iter::once(anchor).chain(std::iter::repeat_n(mask, block - 1)) {
+            let base = Qwen4ExpCheckpoint::trunk("embed_tokens");
+            noise.extend_from_slice(embed.affine_rows(&base, None, id..id + 1)?.data());
+        }
+        let states = draft.forward_projected_context(
+            &Tensor::from_vec(vec![block, hidden], noise)?,
+            &context,
+            cpu,
+        )?;
+        let proposals = &states.data()[hidden..];
+        let lhs = buffer(executor, proposals);
+        let out = zeros(executor, (block - 1) * vocab);
+        let command_buffer = queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        executor.encode_matmul_weight_buffers(
+            encoder,
+            &lhs,
+            block - 1,
+            hidden,
+            lm_head,
+            &out,
+            true,
+        )?;
+        encoder.end_encoding();
+        commit_and_wait(command_buffer)?;
+        let logits = read_f32_buffer(&out, (block - 1) * vocab)?;
+        let candidates: Vec<_> = logits
+            .chunks_exact(vocab)
+            .map(|row| selector.top_candidates(row))
+            .collect();
+        let drafts = selector.select(
+            &Tensor::from_vec(vec![block - 1, hidden], proposals.to_vec())?,
+            &candidates,
+            anchor,
+            cpu,
+        )?;
+        let k = drafts
+            .iter()
+            .zip(&tokens[q + 2..])
+            .take_while(|(d, t)| d == t)
+            .count();
+        accepted.push(k);
+        cycles += 1;
+        emitted += k + 1;
+        q += k + 1;
+    }
+    println!(
+        "dflash AL {:.3} over {cycles} cycles, accepted per cycle {accepted:?}",
+        emitted as f64 / cycles.max(1) as f64
+    );
+    // Verify cost probe: one row pass of `block` tokens against `block` AR
+    // steps, from the same state (best of 5).
+    let probe = &tokens[tokens.len() - block..];
+    let saved = session.checkpoint(None)?;
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        session.prefill_with_rows(probe, block)?;
+        best[0] = best[0].min(started.elapsed().as_secs_f64());
+        session.restore(&saved)?;
+        let started = std::time::Instant::now();
+        for &token in probe {
+            session.step(token, false, false)?;
+        }
+        best[1] = best[1].min(started.elapsed().as_secs_f64());
+        session.restore(&saved)?;
+    }
+    println!(
+        "verify probe {block} tokens: row pass {:.2} ms, {block} AR steps {:.2} ms",
+        best[0] * 1e3,
+        best[1] * 1e3
+    );
+    Ok(())
+}
+
 /// Teacher-forced logits for the Qwen4-35B MLX comparison: the sequence in
 /// `SARAGOSSA_QWEN4_DIAG_IDS` is fed as is, and the logits of its last
 /// `SARAGOSSA_QWEN4_DIAG_ROWS` input positions are written as `[rows, vocab]`

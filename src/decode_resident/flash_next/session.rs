@@ -247,6 +247,11 @@ pub(crate) struct FlashNextSession {
     logits: Buffer,
     index: Buffer,
     capture: Buffer,
+    /// DFlash taps: trunk layers whose attention-stage hyper-connection mix
+    /// (`x`, before the mixer) is copied to `dflash_capture[slot]` at each
+    /// token (`post_next_hc_mix` of the SGLang/SpecForge drafters).
+    dflash_taps: Vec<usize>,
+    dflash_capture: Option<Buffer>,
     hc_scratch: HcScratch,
     ple_scratch: PleScratch,
     qsa_scratch: QsaScratch,
@@ -604,6 +609,8 @@ impl FlashNextSession {
                 .device()
                 .new_buffer(4, MTLResourceOptions::StorageModeShared),
             capture: zeros(&executor, c.layer_kinds.len() * width),
+            dflash_taps: Vec::new(),
+            dflash_capture: None,
             hc_scratch: HcScratch {
                 normed: zeros(&executor, width),
                 low: zeros(&executor, c.hc_lowrank),
@@ -1442,6 +1449,37 @@ impl FlashNextSession {
     }
 
     /// Position du prochain token.
+    /// Captures, from the next token on, the attention-stage mix of the
+    /// trunk layers `taps` (see [`Self::dflash_capture`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a tap is outside the trunk.
+    pub(crate) fn set_dflash_taps(&mut self, taps: &[usize]) -> Result<()> {
+        let layers = self.ckpt.config.layer_kinds.len();
+        if let Some(tap) = taps.iter().find(|&&tap| tap >= layers) {
+            return Err(InferError::Config(format!(
+                "DFlash tap {tap} outside the {layers} trunk layers"
+            )));
+        }
+        self.dflash_taps = taps.to_vec();
+        self.dflash_capture =
+            (!taps.is_empty()).then(|| zeros(&self.executor, taps.len() * self.ckpt.config.hidden));
+        Ok(())
+    }
+
+    /// Captures of the last token, `[taps, hidden]` concatenated (one DFlash
+    /// context row); empty without taps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the readback fails.
+    pub(crate) fn dflash_capture(&self) -> Result<Vec<f32>> {
+        self.dflash_capture.as_ref().map_or(Ok(Vec::new()), |b| {
+            read_f32_buffer(b, self.dflash_taps.len() * self.ckpt.config.hidden)
+        })
+    }
+
     pub(crate) fn position(&self) -> usize {
         self.position
     }
@@ -2212,6 +2250,7 @@ impl FlashNextSession {
             branch: &self.branch,
             hidden: c.hidden,
             top_k: c.top_k,
+            taps: None,
         };
         let mut cur = 1;
         let mut owned = Vec::new();
@@ -2311,6 +2350,10 @@ impl FlashNextSession {
             branch: &self.branch,
             hidden: c.hidden,
             top_k: c.top_k,
+            taps: self
+                .dflash_capture
+                .as_ref()
+                .map(|b| (self.dflash_taps.as_slice(), b)),
         };
         for (index, (layer, state)) in self
             .weights
@@ -2469,6 +2512,8 @@ struct LayerEncoder<'s> {
     branch: &'s Buffer,
     hidden: usize,
     top_k: usize,
+    /// DFlash taps (layers) and their capture buffer `[taps, hidden]`.
+    taps: Option<(&'s [usize], &'s Buffer)>,
 }
 
 /// Case de capture d'une couche dans les tampons d'oracles.
@@ -2530,6 +2575,18 @@ impl LayerEncoder<'_> {
             &h[*cur],
             self.x,
         )?;
+        if let Some((taps, capture)) = self.taps {
+            if let Some(slot) = taps.iter().position(|&tap| tap == index) {
+                self.executor.encode_copy_with_offsets(
+                    encoder,
+                    self.x,
+                    0,
+                    capture,
+                    (slot * self.hidden * std::mem::size_of::<f32>()) as u64,
+                    self.hidden,
+                )?;
+            }
+        }
         match (&layer.mixer, state) {
             (MixerWeights::Linear(w), LayerState::Linear(state)) => {
                 let encoder = encoders.at(Brick::DeltaNet)?;
