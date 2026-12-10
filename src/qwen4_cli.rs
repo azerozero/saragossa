@@ -7,7 +7,7 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal] [--timings])";
+const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--timings])";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut args = args.into_iter();
@@ -28,8 +28,15 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             "--check" => check = true,
             "--timings" => timings = true,
             "--input-ids" => {
+                // `@path` reads the list from a file: a 256k-token list
+                // exceeds the command-line limit.
+                let value = next_value(&mut args, "--input-ids")?;
+                let value = match value.strip_prefix('@') {
+                    Some(path) => std::fs::read_to_string(path)?,
+                    None => value,
+                };
                 ids = Some(
-                    next_value(&mut args, "--input-ids")?
+                    value
                         .split(',')
                         .map(|s| s.trim().parse::<usize>())
                         .collect::<Result<Vec<_>, _>>()?,
