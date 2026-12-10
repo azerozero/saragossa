@@ -406,7 +406,7 @@ struct RowsExactLinear {
 }
 
 impl RowsExactLinear {
-    fn new(executor: &MetalExecutor, hidden: usize, value_heads: usize) -> Result<Self> {
+    fn new(executor: &MetalExecutor, hidden: usize, value_heads: usize, l2: bool) -> Result<Self> {
         let spec = LinearAttentionStepSpec {
             num_key_heads: 16,
             num_value_heads: value_heads,
@@ -414,7 +414,7 @@ impl RowsExactLinear {
             value_head_dim: 128,
             conv_kernel_dim: 4,
             rms_eps: 1e-6,
-            l2_qk_sigmoid_gate: false,
+            l2_qk_sigmoid_gate: l2,
         };
         let key_dim = 16 * 128;
         let value_dim = value_heads * 128;
@@ -483,7 +483,8 @@ impl RowsExactLinear {
 }
 
 /// Bloc linear-attn de production : R pas mono contre un passage en lignes,
-/// sorties puis états conv et SSM finaux.
+/// sorties puis états conv et SSM finaux. `Qwen4` is the Flash-Next variant
+/// (l2 q/k norms, σ output gate) at the Qwen4-35B dims.
 #[test]
 #[ignore = "oracle GPU en bits : lancer avec --ignored"]
 fn rows_exact_linear_block() -> Result<()> {
@@ -492,8 +493,12 @@ fn rows_exact_linear_block() -> Result<()> {
 
 fn rows_exact_linear_block_body() -> Result<()> {
     let executor = rows_exact_executor()?;
-    for (model, hidden, value_heads) in [("35B", 2048usize, 32usize), ("27B", 5120, 48)] {
-        let layer = RowsExactLinear::new(&executor, hidden, value_heads)?;
+    for (model, hidden, value_heads, l2) in [
+        ("35B", 2048usize, 32usize, false),
+        ("27B", 5120, 48, false),
+        ("Qwen4", 2048, 32, true),
+    ] {
+        let layer = RowsExactLinear::new(&executor, hidden, value_heads, l2)?;
         let norm = executor.buffer_from_slice(&varied_row(hidden, 33), "rexact_la_norm")?;
         let x = rows_exact_lhs(9, hidden, 400, 1.0);
         for rows in 1..=9 {
@@ -579,7 +584,7 @@ fn rows_exact_linear_stages() -> Result<()> {
 fn rows_exact_linear_stages_body() -> Result<()> {
     let executor = rows_exact_executor()?;
     for (model, hidden, vh) in [("35B", 2048usize, 32usize), ("27B", 5120, 48)] {
-        let layer = RowsExactLinear::new(&executor, hidden, vh)?;
+        let layer = RowsExactLinear::new(&executor, hidden, vh, false)?;
         let spec = layer.spec;
         let LinearAttnResidentDims {
             conv_dim,

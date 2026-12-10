@@ -326,6 +326,8 @@ pub struct MetalExecutor {
     linear_attn_norm_gates_l2_dk128_f32: ComputePipelineState,
     linear_attn_conv_norm_gates_k4_dk128_f32: ComputePipelineState,
     linear_attn_conv_norm_gates_k4_dk128_batch_f32: ComputePipelineState,
+    /// Flash-Next: batched conv + l2 norms + gates, bits of the single-row sequence.
+    linear_attn_conv_norm_gates_k4_dk128_l2_batch_f32: ComputePipelineState,
     linear_attn_conv_state_shift_f32: ComputePipelineState,
     /// Vérification en arbre (DFlash) : conv par ancêtres, fenêtre conv d'une
     /// ligne et scan gated-delta par parent.
@@ -345,6 +347,8 @@ pub struct MetalExecutor {
     /// Flash-Next : gate de sortie σ(z) au lieu de SiLU(z).
     linear_attn_rms_gate_sigmoid_dv128_f32: ComputePipelineState,
     linear_attn_rms_gate_batch_dv128_f32: ComputePipelineState,
+    /// Flash-Next: batched σ(z) output gate.
+    linear_attn_rms_gate_sigmoid_batch_dv128_f32: ComputePipelineState,
     affine_gather_matmul_rhs_t_u32_f32: ComputePipelineState,
     affine_gather_qmv_fast_u3_gs64_f32: ComputePipelineState,
     affine_gather_qmv_fast_u4_gs64_f32: ComputePipelineState,
