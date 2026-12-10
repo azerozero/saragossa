@@ -16,18 +16,13 @@ using namespace metal;
 
 // Norme RMS par groupe de `group` valeurs, gain `1 + w` (w de la largeur
 // totale) : un threadgroup de 1024 par groupe, réduction simd.
-kernel void flash_next_rms_norm_1p_groups_f32(
-    device const float* x [[buffer(0)]],
-    device const float* w [[buffer(1)]],
-    device float* out [[buffer(2)]],
-    constant uint& group [[buffer(3)]],
-    constant float& eps [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint g [[threadgroup_position_in_grid]]
+// The kernels below with a `_rows` twin share one inline body: the twin only
+// offsets its pointers by the row (grid z or y), so each row of a contiguous
+// `[rows, ...]` buffer gets the bits of the single-row kernel.
+static inline void rms_norm_1p_group(
+    device const float* x, device const float* w, device float* out, uint group,
+    float eps, uint tid, uint lane, uint simd, uint g, threadgroup float* partial
 ) {
-    threadgroup float partial[32];
     const uint base = g * group;
     float ss = 0.0f;
     for (uint col = tid; col < group; col += 1024u) {
@@ -47,19 +42,45 @@ kernel void flash_next_rms_norm_1p_groups_f32(
     }
 }
 
-// Injection, sommes partielles : `partial[s, c] = Σ_{d ∈ tranche c} W[s, d]·n[d]`,
-// une tranche contiguë d'environ `width / chunks` valeurs par threadgroup (256).
-kernel void flash_next_hc_inject_partial_f32(
-    device const float* normed [[buffer(0)]],
+kernel void flash_next_rms_norm_1p_groups_f32(
+    device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
-    device float* partial [[buffer(2)]],
-    constant uint2& dims [[buffer(3)]],
+    device float* out [[buffer(2)]],
+    constant uint& group [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint g [[threadgroup_position_in_grid]]
+) {
+    threadgroup float partial[32];
+    rms_norm_1p_group(x, w, out, group, eps, tid, lane, simd, g, partial);
+}
+
+// Rows: grid (groups, rows), `stride` = values per row.
+kernel void flash_next_rms_norm_1p_groups_rows_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& group [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    constant uint& stride [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float shared[8];
+    threadgroup float partial[32];
+    const uint offset = tg.y * stride;
+    rms_norm_1p_group(x + offset, w, out + offset, group, eps, tid, lane, simd, tg.x, partial);
+}
+
+// Injection, sommes partielles : `partial[s, c] = Σ_{d ∈ tranche c} W[s, d]·n[d]`,
+// une tranche contiguë d'environ `width / chunks` valeurs par threadgroup (256).
+static inline void hc_inject_partial(
+    device const float* normed, device const float* w, device float* partial, uint2 dims,
+    uint tid, uint lane, uint simd, uint2 tg, threadgroup float* shared
+) {
     const uint width = dims.x;
     const uint chunks = dims.y;
     // Tranches [c·width/chunks, (c+1)·width/chunks) : couvrent toute la ligne.
@@ -84,8 +105,51 @@ kernel void flash_next_hc_inject_partial_f32(
     }
 }
 
+kernel void flash_next_hc_inject_partial_f32(
+    device const float* normed [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* partial [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float shared[8];
+    hc_inject_partial(normed, w, partial, dims, tid, lane, simd, tg, shared);
+}
+
+// Rows: grid (chunks, hc, rows); `normed` rows of `width`, `partial` rows of
+// `hc·chunks` (`streams` = hc).
+kernel void flash_next_hc_inject_partial_rows_f32(
+    device const float* normed [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* partial [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    constant uint& streams [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float shared[8];
+    hc_inject_partial(normed + tg.z * dims.x, w, partial + tg.z * streams * dims.y, dims,
+                      tid, lane, simd, tg.xy, shared);
+}
+
 // `low[i] = SiLU((Σ_c partial[i, c]) / hc)` : réduit les `chunks` sommes
 // partielles du Down (1 tranche : `partial` peut être `low`, en place).
+static inline void hc_silu_scale(
+    device const float* partial, device float* low, float hc, uint chunks, uint i
+) {
+    float sum = 0.0f;
+    for (uint c = 0u; c < chunks; ++c) {
+        sum += partial[i * chunks + c];
+    }
+    const float v = sum / hc;
+    low[i] = v * (1.0f / (1.0f + exp(-v)));
+}
+
 kernel void flash_next_hc_silu_scale_f32(
     device const float* partial [[buffer(0)]],
     device float* low [[buffer(1)]],
@@ -97,12 +161,22 @@ kernel void flash_next_hc_silu_scale_f32(
     if (i >= n) {
         return;
     }
-    float sum = 0.0f;
-    for (uint c = 0u; c < chunks; ++c) {
-        sum += partial[i * chunks + c];
+    hc_silu_scale(partial, low, hc, chunks, i);
+}
+
+// Rows: grid (n, rows); `partial` rows of `n·chunks`, `low` rows of `n`.
+kernel void flash_next_hc_silu_scale_rows_f32(
+    device const float* partial [[buffer(0)]],
+    device float* low [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    constant float& hc [[buffer(3)]],
+    constant uint& chunks [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= n) {
+        return;
     }
-    const float v = sum / hc;
-    low[i] = v * (1.0f / (1.0f + exp(-v)));
+    hc_silu_scale(partial + gid.y * n * chunks, low + gid.y * n, hc, chunks, gid.x);
 }
 
 // qmv u8 gs64 en split-K (Down des hyper-connections, peu de lignes, entrée
@@ -149,19 +223,72 @@ kernel void flash_next_qmv_u8_gs64_splitk_f32(
     }
 }
 
-// Entrée de branche `x[d] = (Σ_s σ(up[s,d])·n[s,d]) / hc`.
-kernel void flash_next_hc_mix_f32(
-    device const float* normed [[buffer(0)]],
-    device const float* up [[buffer(1)]],
-    device float* x [[buffer(2)]],
-    constant uint2& dims [[buffer(3)]],
-    uint d [[thread_position_in_grid]]
+// Rows variant (D3): `RB` rows per threadgroup (grid z = row tiles) share each
+// weight word and its scale/bias; every row keeps the single-row sequence
+// (same lanes, same words, same `acc += lhs·((q·scale)+bias)`, same simd_sum).
+// `lhs` rows of `in_dim`, `partial` rows of `out_dim·chunks`.
+template <uint RB>
+kernel void flash_next_qmv_u8_gs64_splitk_rows_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* biases [[buffer(3)]],
+    device float* partial [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    constant uint& chunks [[buffer(6)]],
+    constant uint& rows [[buffer(7)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tile [[threadgroup_position_in_grid]]
 ) {
-    const uint hidden = dims.x;
-    const uint hc = dims.y;
-    if (d >= hidden) {
+    const uint out_dim = dims.x;
+    const uint in_dim = dims.y;
+    const uint packed_cols = dims.z;
+    const uint groups = dims.w;
+    const uint row = tile.y * 8u + simd_gid;
+    if (row >= out_dim) {
         return;
     }
+    const uint r0 = tile.z * RB;
+    const uint words = packed_cols / chunks;
+    const uint first = tile.x * words;
+    float acc[RB];
+    for (uint r = 0u; r < RB; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint w = first + lane; w < first + words; w += 32u) {
+        const uint word = packed[row * packed_cols + w];
+        const uint col = w * 4u;
+        const uint affine_index = row * groups + min(col / 64u, groups - 1u);
+        const float scale = scales[affine_index];
+        const float bias = biases[affine_index];
+        for (uint r = 0u; r < RB; ++r) {
+            if (r0 + r < rows) {
+                device const float* x = lhs + (r0 + r) * in_dim;
+                for (uint k = 0u; k < 4u; ++k) {
+                    const float q = float((word >> (8u * k)) & 0xffu);
+                    acc[r] += x[col + k] * ((q * scale) + bias);
+                }
+            }
+        }
+    }
+    for (uint r = 0u; r < RB; ++r) {
+        const float total = simd_sum(acc[r]);
+        if (lane == 0u && r0 + r < rows) {
+            partial[(r0 + r) * out_dim * chunks + row * chunks + tile.x] = total;
+        }
+    }
+}
+template [[host_name("flash_next_qmv_u8_gs64_splitk_rows8_f32")]] kernel void
+flash_next_qmv_u8_gs64_splitk_rows_f32<8u>(
+    device const float*, device const uint*, device const bfloat*, device const bfloat*,
+    device float*, constant uint4&, constant uint&, constant uint&, uint, uint, uint3);
+
+// Entrée de branche `x[d] = (Σ_s σ(up[s,d])·n[s,d]) / hc`.
+static inline void hc_mix(
+    device const float* normed, device const float* up, device float* x, uint hidden,
+    uint hc, uint d
+) {
     float acc = 0.0f;
     for (uint s = 0u; s < hc; ++s) {
         const uint i = s * hidden + d;
@@ -170,8 +297,49 @@ kernel void flash_next_hc_mix_f32(
     x[d] = acc / float(hc);
 }
 
+kernel void flash_next_hc_mix_f32(
+    device const float* normed [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* x [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    uint d [[thread_position_in_grid]]
+) {
+    if (d >= dims.x) {
+        return;
+    }
+    hc_mix(normed, up, x, dims.x, dims.y, d);
+}
+
+// Rows: grid (hidden, rows); `normed`/`up` rows of `hidden·hc`, `x` of `hidden`.
+kernel void flash_next_hc_mix_rows_f32(
+    device const float* normed [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* x [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= dims.x) {
+        return;
+    }
+    const uint width = dims.x * dims.y;
+    hc_mix(normed + gid.y * width, up + gid.y * width, x + gid.y * dims.x, dims.x, dims.y, gid.x);
+}
+
 // `out[s,d] = h[s,d] + 2σ(inj[s]/hc)·f[d]`, `inj[s]` réduit ici des
 // `chunks` sommes partielles de l'injection. dims = (hidden, hc, chunks, 0).
+static inline void hc_combine(
+    device const float* h, device const float* partial, device const float* f,
+    device float* out, uint hidden, uint hc, uint chunks, uint i
+) {
+    const uint s = i / hidden;
+    float inj = 0.0f;
+    for (uint c = 0u; c < chunks; ++c) {
+        inj += partial[s * chunks + c];
+    }
+    const float w = 2.0f * (1.0f / (1.0f + exp(-(inj / float(hc)))));
+    out[i] = h[i] + w * f[i % hidden];
+}
+
 kernel void flash_next_hc_combine_f32(
     device const float* h [[buffer(0)]],
     device const float* partial [[buffer(1)]],
@@ -180,19 +348,29 @@ kernel void flash_next_hc_combine_f32(
     constant uint4& dims [[buffer(4)]],
     uint i [[thread_position_in_grid]]
 ) {
-    const uint hidden = dims.x;
-    const uint hc = dims.y;
-    const uint chunks = dims.z;
-    if (i >= hidden * hc) {
+    if (i >= dims.x * dims.y) {
         return;
     }
-    const uint s = i / hidden;
-    float inj = 0.0f;
-    for (uint c = 0u; c < chunks; ++c) {
-        inj += partial[s * chunks + c];
+    hc_combine(h, partial, f, out, dims.x, dims.y, dims.z, i);
+}
+
+// Rows: grid (hidden·hc, rows); `h`/`out` rows of `hidden·hc`, `partial` of
+// `hc·chunks`, `f` of `hidden`.
+kernel void flash_next_hc_combine_rows_f32(
+    device const float* h [[buffer(0)]],
+    device const float* partial [[buffer(1)]],
+    device const float* f [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint width = dims.x * dims.y;
+    if (gid.x >= width) {
+        return;
     }
-    const float w = 2.0f * (1.0f / (1.0f + exp(-(inj / float(hc)))));
-    out[i] = h[i] + w * f[i % hidden];
+    const uint r = gid.y;
+    hc_combine(h + r * width, partial + r * dims.y * dims.z, f + r * dims.x, out + r * width,
+               dims.x, dims.y, dims.z, gid.x);
 }
 
 // PLE : `emb[i] = lut[octet[i]]`, avec `lut` = E4M3 × échelle per-tensor
@@ -581,6 +759,13 @@ pub(crate) struct FlashNextKernels {
     pub(super) hc_combine: ComputePipelineState,
     pub(super) hc_inject_partial: ComputePipelineState,
     pub(super) qmv_u8_splitk: ComputePipelineState,
+    /// Row twins of the hyper-connection kernels (contiguous `[rows, ...]`).
+    pub(super) rms_norm_1p_groups_rows: ComputePipelineState,
+    pub(super) hc_inject_partial_rows: ComputePipelineState,
+    pub(super) hc_silu_scale_rows: ComputePipelineState,
+    pub(super) qmv_u8_splitk_rows8: ComputePipelineState,
+    pub(super) hc_mix_rows: ComputePipelineState,
+    pub(super) hc_combine_rows: ComputePipelineState,
     pub(super) index_pool: ComputePipelineState,
     pub(super) norm_rope: ComputePipelineState,
     pub(super) index_scores: ComputePipelineState,
@@ -621,6 +806,12 @@ impl FlashNextKernels {
                 "flash_next_ple_gate_f32",
                 "flash_next_ple_conv_add_f32",
                 "flash_next_mtp_add_streams_f32",
+                "flash_next_rms_norm_1p_groups_rows_f32",
+                "flash_next_hc_inject_partial_rows_f32",
+                "flash_next_hc_silu_scale_rows_f32",
+                "flash_next_qmv_u8_gs64_splitk_rows8_f32",
+                "flash_next_hc_mix_rows_f32",
+                "flash_next_hc_combine_rows_f32",
             ],
             false,
         )?
@@ -654,6 +845,12 @@ impl FlashNextKernels {
             ple_gate: next()?,
             ple_conv_add: next()?,
             mtp_add_streams: next()?,
+            rms_norm_1p_groups_rows: next()?,
+            hc_inject_partial_rows: next()?,
+            hc_silu_scale_rows: next()?,
+            qmv_u8_splitk_rows8: next()?,
+            hc_mix_rows: next()?,
+            hc_combine_rows: next()?,
             #[cfg(test)]
             copy_u32: compile_kernels(device, TEST_SOURCE, &["flash_next_copy_u32"], false)?
                 .pop()

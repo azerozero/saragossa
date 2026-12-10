@@ -311,3 +311,184 @@ pub(crate) fn encode_hc_combine_rows(
     }
     post_dispatch_barrier(encoder);
 }
+
+/// Hyper-connection scratch of contiguous rows (`[rows, ...]`), for
+/// [`encode_hc_mix_rows_contig`] and [`encode_hc_combine_rows_contig`].
+pub(crate) struct HcRowsScratch {
+    /// `[rows, width]`.
+    pub(crate) normed: Buffer,
+    /// `[rows, lowrank]` (SiLU output, input of the up projection).
+    pub(crate) low: Buffer,
+    /// `[rows, width]`.
+    pub(crate) up: Buffer,
+    /// `[rows, hc·INJECT_CHUNKS]`.
+    pub(crate) inject: Buffer,
+    /// `[rows, lowrank·DOWN_CHUNKS]` (`[rows, lowrank]` without split-K).
+    pub(crate) down_partial: Buffer,
+}
+
+/// [`encode_hc_mix_rows`] on contiguous rows: `h` is `[rows, width]`, `x`
+/// `[rows, hidden]`. One dispatch per phase for all rows with the row twins of
+/// the single-row kernels (same inline bodies), and the u8 Down reads each
+/// weight word once per 8 rows: each row keeps the single-row bits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodage Metal : pipelines, poids, scratch et buffers explicites"
+)]
+pub(crate) fn encode_hc_mix_rows_contig(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    weights: &HcWeights,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    x: &BufferRef,
+) -> Result<()> {
+    let width = dims.width();
+    let grid = |x: usize, y: usize, z: usize| MTLSize::new(x as u64, y as u64, z as u64);
+    encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups_rows);
+    encoder.set_buffer(0, Some(h), 0);
+    encoder.set_buffer(1, Some(&weights.norm), 0);
+    encoder.set_buffer(2, Some(&scratch.normed), 0);
+    set_value(encoder, 3, &(dims.hidden as u32));
+    set_value(encoder, 4, &dims.eps);
+    set_value(encoder, 5, &(width as u32));
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(grid(dims.hc, rows, 1), MTLSize::new(1024, 1, 1));
+    post_dispatch_barrier(encoder);
+
+    let down_chunks = match &weights.down {
+        MetalLinearWeightBuffers::AffineQuantized {
+            packed,
+            packed_offset,
+            scales,
+            scales_offset,
+            biases,
+            biases_offset,
+            out_dim,
+            in_dim,
+            packed_cols,
+            group_size: 64,
+            bits: 8,
+            groups,
+        } if *in_dim == width && *packed_cols % DOWN_CHUNKS == 0 && *packed_cols * 4 == *in_dim => {
+            encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk_rows8);
+            encoder.set_buffer(0, Some(&scratch.normed), 0);
+            encoder.set_buffer(1, Some(packed), *packed_offset);
+            encoder.set_buffer(2, Some(scales), *scales_offset);
+            encoder.set_buffer(3, Some(biases), *biases_offset);
+            encoder.set_buffer(4, Some(&scratch.down_partial), 0);
+            set_value(
+                encoder,
+                5,
+                &[
+                    *out_dim as u32,
+                    *in_dim as u32,
+                    *packed_cols as u32,
+                    *groups as u32,
+                ],
+            );
+            set_value(encoder, 6, &(DOWN_CHUNKS as u32));
+            set_value(encoder, 7, &(rows as u32));
+            crate::metal_backend::profile_dispatch();
+            encoder.dispatch_thread_groups(
+                grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
+                MTLSize::new(256, 1, 1),
+            );
+            DOWN_CHUNKS
+        }
+        _ => {
+            executor.encode_matmul_weight_buffers(
+                encoder,
+                &scratch.normed,
+                rows,
+                width,
+                &weights.down,
+                &scratch.down_partial,
+                true,
+            )?;
+            1
+        }
+    };
+    if let Some(inject) = &weights.inject {
+        encoder.set_compute_pipeline_state(&kernels.hc_inject_partial_rows);
+        encoder.set_buffer(0, Some(&scratch.normed), 0);
+        encoder.set_buffer(1, Some(inject), 0);
+        encoder.set_buffer(2, Some(&scratch.inject), 0);
+        set_value(encoder, 3, &[width as u32, INJECT_CHUNKS as u32]);
+        set_value(encoder, 4, &(dims.hc as u32));
+        crate::metal_backend::profile_dispatch();
+        encoder.dispatch_thread_groups(grid(INJECT_CHUNKS, dims.hc, rows), MTLSize::new(256, 1, 1));
+    }
+    post_dispatch_barrier(encoder);
+    encoder.set_compute_pipeline_state(&kernels.hc_silu_scale_rows);
+    encoder.set_buffer(0, Some(&scratch.down_partial), 0);
+    encoder.set_buffer(1, Some(&scratch.low), 0);
+    set_value(encoder, 2, &(dims.lowrank as u32));
+    set_value(encoder, 3, &(dims.hc as f32));
+    set_value(encoder, 4, &(down_chunks as u32));
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        grid(dims.lowrank.div_ceil(256), rows, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+    executor.encode_matmul_weight_buffers(
+        encoder,
+        &scratch.low,
+        rows,
+        dims.lowrank,
+        &weights.up,
+        &scratch.up,
+        true,
+    )?;
+    post_dispatch_barrier(encoder);
+    encoder.set_compute_pipeline_state(&kernels.hc_mix_rows);
+    encoder.set_buffer(0, Some(&scratch.normed), 0);
+    encoder.set_buffer(1, Some(&scratch.up), 0);
+    encoder.set_buffer(2, Some(x), 0);
+    set_value(encoder, 3, &[dims.hidden as u32, dims.hc as u32]);
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        grid(dims.hidden.div_ceil(256), rows, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+    Ok(())
+}
+
+/// [`encode_hc_combine_rows`] on contiguous rows: `out = combine(h, f)` with
+/// `h`/`out` `[rows, width]` and `f` `[rows, hidden]`, one dispatch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodage Metal : pipelines, scratch et buffers explicites"
+)]
+pub(crate) fn encode_hc_combine_rows_contig(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    f: &BufferRef,
+    out: &BufferRef,
+) {
+    encoder.set_compute_pipeline_state(&kernels.hc_combine_rows);
+    encoder.set_buffer(0, Some(h), 0);
+    encoder.set_buffer(1, Some(&scratch.inject), 0);
+    encoder.set_buffer(2, Some(f), 0);
+    encoder.set_buffer(3, Some(out), 0);
+    set_value(
+        encoder,
+        4,
+        &[dims.hidden as u32, dims.hc as u32, INJECT_CHUNKS as u32, 0],
+    );
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(dims.width().div_ceil(256) as u64, rows as u64, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+}
