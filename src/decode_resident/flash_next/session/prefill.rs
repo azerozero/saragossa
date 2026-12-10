@@ -18,7 +18,8 @@ use super::super::hc::{
 use super::super::ple::{encode_ple_at, stage_rows};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState};
-use crate::metal_backend::{commit_and_wait, post_dispatch_barrier, write_f32_buffer};
+use crate::metal_backend::{commit_and_wait_with, post_dispatch_barrier, write_f32_buffer};
+use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::{InferError, Result};
 
@@ -46,8 +47,11 @@ struct RowBuffers {
     /// Hyper-connection scratch of all rows (the injection is read by the
     /// combine after the batched branch).
     hc: HcRowsScratch,
-    /// PLE bytes of each row.
-    ple_bytes: Vec<Buffer>,
+    /// Host inputs, double-buffered so the next chunk is staged while the
+    /// GPU runs the current one: embedding streams `[rows, width]` (copied
+    /// into `h[0]` by the GPU) and the PLE bytes of each row.
+    input: [Buffer; 2],
+    ple_bytes: [Vec<Buffer>; 2],
     /// Branch inputs and outputs `[rows, hidden]`.
     x: Buffer,
     branch: Buffer,
@@ -76,13 +80,19 @@ impl FlashNextSession {
                 inject: zeros(&self.executor, rows * c.hc_count * INJECT_CHUNKS),
                 down_partial: zeros(&self.executor, rows * c.hc_lowrank * DOWN_CHUNKS),
             },
-            ple_bytes: (0..rows)
-                .map(|_| {
-                    self.executor
-                        .device()
-                        .new_buffer(ple_len, MTLResourceOptions::StorageModeShared)
-                })
-                .collect(),
+            input: [
+                zeros(&self.executor, rows * width),
+                zeros(&self.executor, rows * width),
+            ],
+            ple_bytes: [(); 2].map(|()| {
+                (0..rows)
+                    .map(|_| {
+                        self.executor
+                            .device()
+                            .new_buffer(ple_len, MTLResourceOptions::StorageModeShared)
+                    })
+                    .collect()
+            }),
             x: zeros(&self.executor, rows * c.hidden),
             branch: zeros(&self.executor, rows * c.hidden),
             zero: zeros(&self.executor, rows * c.hidden),
@@ -129,37 +139,44 @@ impl FlashNextSession {
             return Ok(());
         }
         let buffers = self.row_buffers(rows.min(tokens.len().max(1)));
-        for chunk in tokens.chunks(rows) {
+        let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
+        // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
+        // (slot i % 2); a single-token chunk (only the last) is a replay.
+        let mut context = self.ple_state.context.clone();
+        if chunks.first().is_some_and(|chunk| chunk.len() > 1) {
+            self.stage_chunk(&buffers, 0, chunks[0], &mut context)?;
+        }
+        for (i, chunk) in chunks.iter().enumerate() {
             if chunk.len() == 1 {
                 self.replay(chunk[0])?;
-            } else {
-                self.prefill_chunk(&buffers, chunk)?;
+                continue;
             }
+            let next = chunks
+                .get(i + 1)
+                .filter(|next| next.len() > 1)
+                .map(|next| (*next, (i + 1) % 2));
+            self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
         }
         Ok(())
     }
 
-    fn prefill_chunk(&mut self, buffers: &RowBuffers, tokens: &[usize]) -> Result<()> {
-        self.refuse_poisoned()?;
-        self.refuse_pending()?;
+    /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
+    /// bytes; `context` advances over the tokens.
+    fn stage_chunk(
+        &self,
+        buffers: &RowBuffers,
+        slot: usize,
+        tokens: &[usize],
+        context: &mut NgramContext,
+    ) -> Result<()> {
         let c = &self.ckpt.config;
-        let rows = tokens.len();
         if tokens.iter().any(|&t| t >= c.vocab) {
             return Err(InferError::Shape(format!(
                 "prefill: token outside the vocabulary in {tokens:?}"
             )));
         }
-        if self.position + rows > self.capacity {
-            return Err(InferError::Config(format!(
-                "Flash-Next prefill: {rows} rows beyond the capacity {}",
-                self.capacity
-            )));
-        }
-        // Host inputs of every row, ready before encoding.
-        let width = self.hc_dims.width();
         let p = &self.ckpt.ngram_params;
-        let mut context = self.ple_state.context.clone();
-        let mut streams = Vec::with_capacity(rows * width);
+        let mut streams = Vec::with_capacity(tokens.len() * self.hc_dims.width());
         for (r, &token) in tokens.iter().enumerate() {
             let row = self.ckpt.affine_rows(
                 &Qwen4ExpCheckpoint::trunk("embed_tokens"),
@@ -176,9 +193,32 @@ impl FlashNextSession {
                 &p.vocab_sizes,
                 &p.offsets,
             );
-            stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[r])?;
+            stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[slot][r])?;
         }
-        write_f32_buffer(&buffers.h[0], &streams)?;
+        write_f32_buffer(&buffers.input[slot], &streams)
+    }
+
+    /// Runs the chunk staged in `slot` (`tokens`, `context` already advanced
+    /// over them) and stages `next` into its slot while the GPU runs; a
+    /// staging error is returned after this chunk completes.
+    fn prefill_chunk(
+        &mut self,
+        buffers: &RowBuffers,
+        slot: usize,
+        tokens: &[usize],
+        context: &mut NgramContext,
+        next: Option<(&[usize], usize)>,
+    ) -> Result<()> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        let rows = tokens.len();
+        if self.position + rows > self.capacity {
+            return Err(InferError::Config(format!(
+                "Flash-Next prefill: {rows} rows beyond the capacity {}",
+                self.capacity
+            )));
+        }
+        let after_chunk = context.clone();
         let base = (self.position, self.ple_state.step);
         let kv_lens: Vec<Option<usize>> = self
             .states
@@ -204,7 +244,19 @@ impl FlashNextSession {
         #[cfg(not(feature = "devtools"))]
         let mut encoders = Encoders::single(command_buffer);
         let encoded = crate::metal_backend::with_row_exact_matmuls(|| {
-            self.encode_rows(&mut encoders, buffers, rows, base.0)
+            // The staged streams become the residual rows on the GPU, so the
+            // host may restage `input[slot]` once this buffer completes.
+            let encoder = encoders.at(Brick::Hc)?;
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &buffers.input[slot],
+                0,
+                &buffers.h[0],
+                0,
+                rows * self.hc_dims.width(),
+            )?;
+            post_dispatch_barrier(encoder);
+            self.encode_rows(&mut encoders, buffers, rows, base.0, slot)
         });
         if let Err(error) = encoded {
             drop(encoders);
@@ -231,7 +283,17 @@ impl FlashNextSession {
         if let Some(profiler) = profiler.as_ref() {
             profiler.encode_resolve(command_buffer);
         }
-        if let Err(error) = commit_and_wait(command_buffer) {
+        let mut staged = Ok(());
+        let committed = {
+            let mut stage_next = || {
+                if let Some((next, next_slot)) = next {
+                    staged = self.stage_chunk(buffers, next_slot, next, context);
+                }
+                true
+            };
+            commit_and_wait_with(command_buffer, &mut stage_next)
+        };
+        if let Err(error) = committed {
             self.poisoned = true;
             return Err(error);
         }
@@ -242,9 +304,9 @@ impl FlashNextSession {
             }
             self.profiler = profiler;
         }
-        self.ple_state.context = context;
+        self.ple_state.context = after_chunk;
         self.position = base.0 + rows;
-        Ok(())
+        staged
     }
 
     /// Encodes the trunk layers of `rows` rows starting at `base`.
@@ -254,6 +316,7 @@ impl FlashNextSession {
         buffers: &RowBuffers,
         rows: usize,
         base: usize,
+        slot: usize,
     ) -> Result<()> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
@@ -271,7 +334,7 @@ impl FlashNextSession {
                         encoder,
                         &self.weights.ple,
                         &mut self.ple_state,
-                        &buffers.ple_bytes[r],
+                        &buffers.ple_bytes[slot][r],
                         &self.ple_scratch,
                         self.hc_dims,
                         &buffers.h[cur],
