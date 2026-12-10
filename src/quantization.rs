@@ -646,12 +646,12 @@ impl AffineQuantizedTensor {
         self.biases.f32_data()
     }
 
-    #[cfg(gpu_metal)]
+    #[cfg(any(test, gpu_metal))]
     pub(crate) fn group_size(&self) -> usize {
         self.group_size
     }
 
-    #[cfg(gpu_metal)]
+    #[cfg(any(test, gpu_metal))]
     pub(crate) fn bits(&self) -> usize {
         self.bits
     }
