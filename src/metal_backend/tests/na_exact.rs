@@ -301,3 +301,23 @@ fn na_exact_encode_matches_f64() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn na_exact_flag_forces_or_leaves_the_row_prefill_default() {
+    use super::flags::parse_na_exact;
+    assert_eq!(parse_na_exact(Some("b")), Some(Some('b')));
+    assert_eq!(parse_na_exact(Some(" 1 ")), Some(Some('b')));
+    assert_eq!(parse_na_exact(Some("a")), Some(Some('a')));
+    assert_eq!(parse_na_exact(Some("c")), Some(Some('c')));
+    assert_eq!(parse_na_exact(Some("off")), Some(None));
+    assert_eq!(parse_na_exact(Some("0")), Some(None));
+    assert_eq!(parse_na_exact(None), None);
+    assert_eq!(parse_na_exact(Some("yes")), None);
+    if crate::runtime_flags::env_var("SARAGOSSA_RUST_NA_EXACT").is_some() {
+        return;
+    }
+    // Unset: b in the row-exact scope (Flash-Next row prefill), off elsewhere.
+    assert_eq!(super::flags::na_exact_variant(), None);
+    with_row_exact_matmuls(|| assert_eq!(super::flags::na_exact_variant(), Some('b')));
+    assert_eq!(super::flags::na_exact_variant(), None);
+}
