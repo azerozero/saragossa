@@ -11,6 +11,7 @@ mod dense_bf16;
 mod micro;
 include!("tests/na_gemm_delta.rs");
 include!("tests/small_m_qmm.rs");
+include!("tests/na_exact.rs");
 include!("tests/coop_moe.rs");
 include!("tests/quant_qmv_sampling.rs");
 include!("tests/softcap_sampling.rs");
