@@ -424,6 +424,37 @@ pub(super) fn qmv_one_u8_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_QMV_ONE_U8", true))
 }
 
+/// Exact-weight NA GEMM, opt-in: `SARAGOSSA_RUST_NA_EXACT=b` (2 f16 pieces
+/// with a power-of-two row prescale; `1` means `b`), `a` (3 bf16 pieces) or
+/// `c` (2 bf16 pieces). Replaces the row kernels and the bf16 NA GEMMs from
+/// [`super::na_exact::NA_EXACT_MIN_BATCH`] rows, row-exact scope included: the
+/// prefill is then gated by K, not by identity with the replay.
+pub(super) fn na_exact_variant() -> Option<char> {
+    #[cfg(test)]
+    if let Some(forced) = NA_EXACT_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static VARIANT: OnceLock<Option<char>> = OnceLock::new();
+    *VARIANT.get_or_init(|| {
+        match crate::runtime_flags::env_var("SARAGOSSA_RUST_NA_EXACT")
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("b" | "1") => Some('b'),
+            Some("a") => Some('a'),
+            Some("c") => Some('c'),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    // Per thread: the exact NA oracle forces a variant without the env flag.
+    pub(super) static NA_EXACT_TEST_OVERRIDE: std::cell::Cell<Option<Option<char>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Opt-in tant que l'égalité bit à bit portée de reti n'est pas validée ici.
 /// `SARAGOSSA_RUST_QMM_U6=0` conserve le qmv répliqué pour le prefill.
 pub(super) fn qmm_u6_enabled() -> bool {

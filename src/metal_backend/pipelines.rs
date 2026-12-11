@@ -1211,6 +1211,7 @@ impl MetalExecutor {
             library: library.clone(),
             micro_library: Mutex::new(None),
             micro_fast_library: Mutex::new(None),
+            na_exact_library: Mutex::new(None),
             qmvt_pipelines: Mutex::new(HashMap::new()),
             preserve_weight_caches: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
