@@ -19,12 +19,12 @@ and a few Flash-Next flags next to their code in `src/decode_resident/flash_next
 
 | Acceleration | Default | Kill switch / opt-in flag | Model families | Validation |
 |---|---|---|---|---|
-| MTP speculative decode | On when the checkpoint has an MTP head | `SARAGOSSA_RUST_MTP_DECODE=0` | Models whose checkpoint ships an MTP head | [mtp-pairwise](perf/mtp-pairwise.md), [flashnext-mtp](perf/flashnext-mtp.md) |
+| MTP speculative decode | On when a dense checkpoint has an MTP head; an MoE trunk also needs `SARAGOSSA_RUST_MTP_SIDECAR` pointing at the head | `SARAGOSSA_RUST_MTP_DECODE=0` | Models whose checkpoint ships an MTP head | [mtp-pairwise](perf/mtp-pairwise.md), [flashnext-mtp](perf/flashnext-mtp.md) |
 | DFlash speculative decode | On when a drafter is found (`dflash/` subfolder or HF cache) and the target is dense BF16; otherwise MTP is kept | `SARAGOSSA_RUST_DFLASH_DRAFT_DIR=<dir>` forces a drafter, `=0` or empty turns DFlash off | Dense Qwen with a DFlash 2 drafter | [dflash-auto](dflash-auto.md), [mtp-pairwise](perf/mtp-pairwise.md) |
-| Spec-route (prose to MTP, code to DFlash) | On when a DFlash drafter is loaded | `SARAGOSSA_RUST_SPEC_ROUTE=0` | Same as DFlash | [spec-route](perf/spec-route.md) |
-| Sampled speculative decode (T > 0) | On | `SARAGOSSA_RUST_MTP_SAMPLED=0`; `SARAGOSSA_RUST_DFLASH_SAMPLED=0` sends sampled requests back to MTP | MTP and DFlash models | `mtp_sampled_enabled`, `dflash_sampled_enabled` in `runtime_flags.rs` |
+| Spec-route (prose to MTP, code to DFlash) | On for greedy requests when a DFlash drafter is loaded | `SARAGOSSA_RUST_SPEC_ROUTE=0` | Same as DFlash | [spec-route](perf/spec-route.md) |
+| Sampled speculative decode (T > 0) | On, except on MoE trunks (they stay AR) | `SARAGOSSA_RUST_MTP_SAMPLED=0`; `SARAGOSSA_RUST_DFLASH_SAMPLED=0` sends sampled requests back to MTP | MTP and DFlash models | `mtp_sampled_enabled`, `dflash_sampled_enabled` in `runtime_flags.rs` |
 | NAX attention in prefill | On (Apple GPUs with neural accelerators) | `SARAGOSSA_RUST_PREFILL_ATTN_NAX=0` (also `_SINKS=0`, `_WINDOW=0`) | All full-attention models | [attention-prefill-nax](perf/attention-prefill-nax.md) |
-| NAX gated-delta (linear attention) prefill | On | `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` | Qwen 3.5+/3.6 linear-attention layers | [moe-bm32-hv32](perf/moe-bm32-hv32.md) |
+| NAX gated-delta (linear attention) prefill | On for 16/48 heads (27B); the 16/32 shape (35B-A3B) stays off | `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0`; opt-in `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` for 16/32 | Qwen 3.5+/3.6 linear-attention layers | [moe-bm32-hv32](perf/moe-bm32-hv32.md) |
 | NAX verify rows | On from 16k tokens of context | `SARAGOSSA_RUST_VERIFY_ROWS_NAX=0`; threshold `SARAGOSSA_RUST_VERIFY_ROWS_NAX_MIN_LEN` | MTP / DFlash verify | `verify_rows_nax_enabled` in `runtime_flags.rs` |
 | Small-projection NAX GEMM | On for Qwen MoE (bf16x4) and Flint; off elsewhere | `SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM=0\|1\|x3\|x4`, `SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM=0` | Qwen MoE, Flint | [qwen-small-nax-gemm](perf/qwen-small-nax-gemm.md) |
 | Skinny u4 GEMM (verify batches) | On, precise `x2` variant | `SARAGOSSA_RUST_QMM_SKINNY=0`; `SARAGOSSA_RUST_QMM_SKINNY_KERNEL=bf16\|x3\|x2` | Quantized Qwen (MTP / DFlash verify) | `qmm_skinny_enabled` in `metal_backend/eligibility.rs` |
@@ -39,7 +39,7 @@ and a few Flash-Next flags next to their code in `src/decode_resident/flash_next
 | Qwen4 row prefill | On, 16 rows per chunk | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Batched QSA rows | On | `SARAGOSSA_QWEN4_QSA_ROWS=0` | Qwen4 Flash-Next | [flashnext-qsa-sparse](perf/flashnext-qsa-sparse.md) |
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
-| Thermal regulation (`serve --power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` only | [thermal-guarded](perf/thermal-guarded.md) |
+| Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
 
 ## Twin flags
 
