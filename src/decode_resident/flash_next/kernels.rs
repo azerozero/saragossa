@@ -462,27 +462,13 @@ kernel void flash_next_ple_conv_add_f32(
 // (`raw[k, d]`), `k_layernorm` à gain `1 + w`, RoPE (`freqs`, 2·|freqs|
 // premières dimensions, `rotate_half`) à la position `start` du bloc ; écrit
 // `pooled[block, :]`. Un threadgroup de `d` threads (d = 128).
-kernel void flash_next_index_pool_f32(
-    device const float* raw [[buffer(0)]],
-    device const float* norm [[buffer(1)]],
-    device const float* freqs [[buffer(2)]],
-    device float* pooled [[buffer(3)]],
-    constant uint4& dims [[buffer(4)]],
-    constant float& eps [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]
+// The row twin sums the same keys in the same order, read from the ring or
+// from the chunk rows, then shares this tail.
+static inline void index_pool_finish(
+    float v, device const float* norm, device const float* freqs, device float* pooled,
+    uint d, uint compress, uint block, uint half_rot, float eps, uint tid, uint lane,
+    uint simd, threadgroup float* values, threadgroup float* partial
 ) {
-    const uint d = dims.x;
-    const uint compress = dims.y;
-    const uint block = dims.z;
-    const uint half_rot = dims.w;
-    threadgroup float values[256];
-    threadgroup float partial[8];
-    float v = 0.0f;
-    for (uint t = 0u; t < compress; ++t) {
-        v += raw[t * d + tid];
-    }
     v = v / float(compress);
     const float ss = simd_sum(v * v);
     if (lane == 0u) {
@@ -508,6 +494,61 @@ kernel void flash_next_index_pool_f32(
     pooled[block * d + tid] = out;
 }
 
+kernel void flash_next_index_pool_f32(
+    device const float* raw [[buffer(0)]],
+    device const float* norm [[buffer(1)]],
+    device const float* freqs [[buffer(2)]],
+    device float* pooled [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    const uint d = dims.x;
+    const uint compress = dims.y;
+    threadgroup float values[256];
+    threadgroup float partial[8];
+    float v = 0.0f;
+    for (uint t = 0u; t < compress; ++t) {
+        v += raw[t * d + tid];
+    }
+    index_pool_finish(v, norm, freqs, pooled, d, compress, dims.z, dims.w, eps, tid, lane,
+                      simd, values, partial);
+}
+
+// Row twin: one threadgroup per block completed inside the chunk, block
+// `dims.z + tg`. The key of position `p` comes from the ring (`p < base`, the
+// block started in an earlier chunk) or from the chunk row `p − base` of the
+// indexer projections. src = (base, row stride of `qk`, offset of the raw key).
+kernel void flash_next_index_pool_rows_f32(
+    device const float* raw [[buffer(0)]],
+    device const float* norm [[buffer(1)]],
+    device const float* freqs [[buffer(2)]],
+    device float* pooled [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant uint4& src [[buffer(6)]],
+    device const float* qk [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]
+) {
+    const uint d = dims.x;
+    const uint compress = dims.y;
+    const uint block = dims.z + tg;
+    threadgroup float values[256];
+    threadgroup float partial[8];
+    float v = 0.0f;
+    for (uint t = 0u; t < compress; ++t) {
+        const uint p = block * compress + t;
+        v += p < src.x ? raw[t * d + tid] : qk[(p - src.x) * src.y + src.z + tid];
+    }
+    index_pool_finish(v, norm, freqs, pooled, d, compress, block, dims.w, eps, tid, lane,
+                      simd, values, partial);
+}
+
 // Norme RMS par tête (gains `1 + w`) puis RoPE partielle rotate-half à la
 // position du token, pour q/k de l'attention et les requêtes de l'indexeur.
 // L'angle suit la référence CPU (`rope_in_place`, comme transformers) :
@@ -515,23 +556,11 @@ kernel void flash_next_index_pool_f32(
 // l'arène calcule `position / pow(θ, e)` en fast-math, et son erreur croît
 // avec la position (1e-4 relatif à 32k). Un threadgroup de d threads par tête
 // (d ≤ 256, multiple de 32). dims = (d, rotary/2, position, 0).
-kernel void flash_next_rms_norm_rope_f32(
-    device const float* input [[buffer(0)]],
-    device const float* norm [[buffer(1)]],
-    device const float* freqs [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    constant uint4& dims [[buffer(4)]],
-    constant float& eps [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint head [[threadgroup_position_in_grid]]
+static inline void rms_norm_rope_head(
+    device const float* input, device const float* norm, device const float* freqs,
+    device float* out, uint d, uint half_rot, float position, float eps, uint tid,
+    uint lane, uint simd, uint head, threadgroup float* values, threadgroup float* partial
 ) {
-    const uint d = dims.x;
-    const uint half_rot = dims.y;
-    const float position = float(dims.z);
-    threadgroup float values[256];
-    threadgroup float partial[8];
     const uint start = head * d;
     const float v = input[start + tid];
     const float ss = simd_sum(v * v);
@@ -557,6 +586,47 @@ kernel void flash_next_rms_norm_rope_f32(
     out[start + tid] = result;
 }
 
+kernel void flash_next_rms_norm_rope_f32(
+    device const float* input [[buffer(0)]],
+    device const float* norm [[buffer(1)]],
+    device const float* freqs [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint head [[threadgroup_position_in_grid]]
+) {
+    threadgroup float values[256];
+    threadgroup float partial[8];
+    rms_norm_rope_head(input, norm, freqs, out, dims.x, dims.y, float(dims.z), eps, tid, lane,
+                       simd, head, values, partial);
+}
+
+// Row twin: threadgroup (head, row), row `row` read at `row·strides.x`,
+// written at `row·strides.y` and rotated at position `dims.z + row`.
+kernel void flash_next_rms_norm_rope_rows_f32(
+    device const float* input [[buffer(0)]],
+    device const float* norm [[buffer(1)]],
+    device const float* freqs [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant uint2& strides [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float values[256];
+    threadgroup float partial[8];
+    rms_norm_rope_head(input + tg.y * strides.x, norm, freqs, out + tg.y * strides.y, dims.x,
+                       dims.y, float(dims.z + tg.y), eps, tid, lane, simd, tg.x, values,
+                       partial);
+}
+
+
 // Entrée MTP : `out[s, d] = fh[s, d] + fe[d]`, `fc_embedding·e` diffusé sur
 // les flux. dims = (largeur hc, hidden).
 kernel void flash_next_mtp_add_streams_f32(
@@ -574,18 +644,10 @@ kernel void flash_next_mtp_add_streams_f32(
 // QSA creuse — scores des blocs complets : `s_b = Σ_h ReLU(q_h·k̄_b)/√d + 0`
 // (zéros signés normalisés). Un simdgroup par bloc, 8 blocs par threadgroup.
 // dims = (têtes, d, blocs complets, 0).
-kernel void flash_next_index_scores_f32(
-    device const float* q [[buffer(0)]],
-    device const float* pooled [[buffer(1)]],
-    device float* scores [[buffer(2)]],
-    constant uint4& dims [[buffer(3)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint tg [[threadgroup_position_in_grid]]
+static inline void index_scores_block(
+    device const float* q, device const float* pooled, device float* scores, uint heads,
+    uint d, uint blocks, uint lane, uint simd, uint tg
 ) {
-    const uint heads = dims.x;
-    const uint d = dims.y;
-    const uint blocks = dims.z;
     const uint b = tg * 8u + simd;
     if (b >= blocks) {
         return;
@@ -603,26 +665,48 @@ kernel void flash_next_index_scores_f32(
     }
 }
 
+kernel void flash_next_index_scores_f32(
+    device const float* q [[buffer(0)]],
+    device const float* pooled [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint4& dims [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]
+) {
+    index_scores_block(q, pooled, scores, dims.x, dims.y, dims.z, lane, simd, tg);
+}
+
+// Row twin: threadgroup (blocks / 8, row); the row sees `visible = dims.z +
+// row` tokens, hence `visible / dims.w` complete blocks. Its queries are
+// `[heads, d]` at `row·heads·d`, its scores at `row·stride`.
+kernel void flash_next_index_scores_rows_f32(
+    device const float* q [[buffer(0)]],
+    device const float* pooled [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint4& dims [[buffer(3)]],
+    constant uint& stride [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    const uint heads = dims.x;
+    const uint d = dims.y;
+    index_scores_block(q + tg.y * heads * d, pooled, scores + tg.y * stride, heads, d,
+                       (dims.z + tg.y) / dims.w, lane, simd, tg.x);
+}
+
 // QSA creuse — top-`keep` blocs par radix exact sur les bits f32 (scores ≥ 0,
 // ordre des bits = ordre des valeurs) : 4 passes de 8 bits du poids fort au
 // poids faible donnent la valeur seuil T et le nombre `r` d'ex æquo à T à
 // retenir ; la compaction en ordre d'indice garde les scores > T et les `r`
 // premiers égaux à T (plus petits indices, comme `select_for_query`), triés.
 // Un threadgroup de 1024 threads.
-kernel void flash_next_index_topk_f32(
-    device const float* scores [[buffer(0)]],
-    device uint* selected [[buffer(1)]],
-    constant uint2& dims [[buffer(2)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]
+static inline void index_topk_body(
+    device const float* scores, device uint* selected, uint count, uint keep, uint tid,
+    uint lane, uint simd, threadgroup atomic_uint* hist, threadgroup uint* shared_state,
+    threadgroup uint* scan_a, threadgroup uint* scan_b
 ) {
-    const uint count = dims.x;
-    const uint keep = dims.y;
-    threadgroup atomic_uint hist[256];
-    threadgroup uint shared_state[2];
-    threadgroup uint scan_a[32];
-    threadgroup uint scan_b[32];
     uint prefix = 0u;
     uint prefix_mask = 0u;
     uint remaining = keep;
@@ -700,6 +784,41 @@ kernel void flash_next_index_topk_f32(
     }
 }
 
+kernel void flash_next_index_topk_f32(
+    device const float* scores [[buffer(0)]],
+    device uint* selected [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint shared_state[2];
+    threadgroup uint scan_a[32];
+    threadgroup uint scan_b[32];
+    index_topk_body(scores, selected, dims.x, dims.y, tid, lane, simd, hist, shared_state,
+                    scan_a, scan_b);
+}
+
+// Row twin: one threadgroup per row, `(dims.x + row) / dims.z` complete
+// blocks, scores at `row·dims.w`, selection at `row·keep`.
+kernel void flash_next_index_topk_rows_f32(
+    device const float* scores [[buffer(0)]],
+    device uint* selected [[buffer(1)]],
+    constant uint4& dims [[buffer(2)]],
+    constant uint& keep [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint shared_state[2];
+    threadgroup uint scan_a[32];
+    threadgroup uint scan_b[32];
+    index_topk_body(scores + row * dims.w, selected + row * keep, (dims.x + row) / dims.z, keep,
+                    tid, lane, simd, hist, shared_state, scan_a, scan_b);
+}
 // QSA creuse — copie des lignes K/V retenues (blocs × compress, puis la queue
 // `[compress·complets, visible)`) dans un KV compact, dans l'ordre du CPU.
 // dims = (kv_dim, keep, complets, visible) ; `compress` en buffer 6.
@@ -766,6 +885,13 @@ pub(crate) struct FlashNextKernels {
     pub(super) qmv_u8_splitk_rows8: ComputePipelineState,
     pub(super) hc_mix_rows: ComputePipelineState,
     pub(super) hc_combine_rows: ComputePipelineState,
+    /// Row twins of the QSA kernels, and the indexed split-K pass 1 that
+    /// reads the selected K/V rows in place of the gathered copy.
+    pub(super) norm_rope_rows: ComputePipelineState,
+    pub(super) index_pool_rows: ComputePipelineState,
+    pub(super) index_scores_rows: ComputePipelineState,
+    pub(super) index_topk_rows: ComputePipelineState,
+    pub(super) attention_indexed: ComputePipelineState,
     pub(super) index_pool: ComputePipelineState,
     pub(super) norm_rope: ComputePipelineState,
     pub(super) index_scores: ComputePipelineState,
@@ -812,6 +938,10 @@ impl FlashNextKernels {
                 "flash_next_qmv_u8_gs64_splitk_rows8_f32",
                 "flash_next_hc_mix_rows_f32",
                 "flash_next_hc_combine_rows_f32",
+                "flash_next_rms_norm_rope_rows_f32",
+                "flash_next_index_pool_rows_f32",
+                "flash_next_index_scores_rows_f32",
+                "flash_next_index_topk_rows_f32",
             ],
             false,
         )?
@@ -851,13 +981,30 @@ impl FlashNextKernels {
             qmv_u8_splitk_rows8: next()?,
             hc_mix_rows: next()?,
             hc_combine_rows: next()?,
+            norm_rope_rows: next()?,
+            index_pool_rows: next()?,
+            index_scores_rows: next()?,
+            index_topk_rows: next()?,
+            // Fast-math like the arena's decode attention, whose bits it keeps.
+            attention_indexed: compile_kernels(
+                device,
+                super::qsa_rows::ATTENTION_INDEXED_SOURCE,
+                &["flash_next_attention_2pass_1_indexed_d256_f32"],
+                true,
+            )?
+            .pop()
+            .ok_or_else(|| {
+                crate::InferError::Metal("pipeline attention_indexed absent".to_string())
+            })?,
             #[cfg(test)]
             copy_u32: compile_kernels(device, TEST_SOURCE, &["flash_next_copy_u32"], false)?
                 .pop()
                 .ok_or_else(|| crate::InferError::Metal("pipeline copy_u32 absent".to_string()))?,
         };
         // Le top-k de l'indexeur suppose 1024 threads (32 simdgroups, pas de 1024).
-        if kernels.index_topk.max_total_threads_per_threadgroup() < 1024 {
+        if kernels.index_topk.max_total_threads_per_threadgroup() < 1024
+            || kernels.index_topk_rows.max_total_threads_per_threadgroup() < 1024
+        {
             return Err(crate::InferError::Metal(format!(
                 "top-k de l'indexeur Flash-Next : {} threads par threadgroup, 1024 requis",
                 kernels.index_topk.max_total_threads_per_threadgroup()

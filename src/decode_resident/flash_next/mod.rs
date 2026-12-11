@@ -11,6 +11,7 @@ mod kernels;
 mod ple;
 #[cfg(feature = "devtools")]
 mod profile;
+mod qsa_rows;
 mod session;
 mod speculative;
 mod weights;
