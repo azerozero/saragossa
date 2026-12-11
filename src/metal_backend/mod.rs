@@ -51,6 +51,7 @@ const U6_QMM_BATCH_TILE: usize = 8;
 mod attention;
 mod attention_checks;
 mod micro;
+mod na_exact;
 pub(crate) use attention_checks::check_threadgroup_size;
 mod barriers;
 mod buffers;
@@ -546,6 +547,8 @@ pub struct MetalExecutor {
     micro_library: Mutex<Option<metal::Library>>,
     /// Bibliothèque micro compilée en fast-math, réservée au MLP fusionné.
     micro_fast_library: Mutex<Option<metal::Library>>,
+    /// `na_exact.metal`, compiled on first use of the exact NA GEMM.
+    na_exact_library: Mutex<Option<metal::Library>>,
     /// Pipelines qmv-T déjà créés, par nom de kernel.
     qmvt_pipelines: Mutex<HashMap<String, ComputePipelineState>>,
     /// Force la rétention des dérivés de poids avant de libérer leurs payloads CPU.

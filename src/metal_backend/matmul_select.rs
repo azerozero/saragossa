@@ -22,6 +22,7 @@ pub(super) enum AffineMatmulKernel {
     QmmNaFusedTiledU8,
     QmmNaU8Gs128,
     QmmNaDequant,
+    QmmNaExact,
     FastQmvU8,
     FastQmvU8Align64,
     Fallback,
@@ -175,7 +176,12 @@ impl MetalExecutor {
         // Vérification greedy stricte : seuls les chemins exacts en lignes (qmm2,
         // qmm u6, qmv-T, qmv répliqué) ; les GEMM NA (MMA bf16) sont exclus.
         let strict = super::verify_strict_active();
-        if can_use_fast_affine_qmm2_buffers(batch, in_dim, out_dim, group_size, bits)
+        if !strict
+            && self.na_gemm_coop_qb_tiled.is_some()
+            && super::na_exact::can_use_na_exact_buffers(batch, in_dim, out_dim, group_size, bits)
+        {
+            AffineMatmulKernel::QmmNaExact
+        } else if can_use_fast_affine_qmm2_buffers(batch, in_dim, out_dim, group_size, bits)
             || can_use_fast_affine_qmm2_u3_buffers(batch, in_dim, out_dim, group_size, bits)
             || can_use_fast_affine_qmm2_u8_buffers(batch, in_dim, out_dim, group_size, bits)
         {
@@ -272,7 +278,12 @@ impl MetalExecutor {
         // Vérification greedy stricte : seuls les chemins exacts en lignes (qmm2,
         // qmm u6, qmv-T, qmv répliqué) ; les GEMM NA (MMA bf16) sont exclus.
         let strict = super::verify_strict_active();
-        if can_use_fast_affine_qmm2(batch, in_dim, weight)
+        if !strict
+            && self.na_gemm_coop_qb_tiled.is_some()
+            && super::na_exact::can_use_na_exact(batch, in_dim, weight)
+        {
+            AffineMatmulKernel::QmmNaExact
+        } else if can_use_fast_affine_qmm2(batch, in_dim, weight)
             || can_use_fast_affine_qmm2_u3(batch, in_dim, weight)
             || can_use_fast_affine_qmm2_u8(batch, in_dim, weight)
         {

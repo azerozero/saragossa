@@ -88,7 +88,8 @@ kernel void na_exact_split(device const float* X  [[buffer(0)]],
     if (mx > 0.0f) {
       int ex;
       frexp(mx, ex);  // mx < 2^ex
-      e = 15 - ex;
+      // Clamped so 2^e stays finite for rows below 2^-112 (2^-127 is still exact).
+      e = min(15 - ex, 127);
     }
   }
   float up = ldexp(1.0f, e), down = ldexp(1.0f, -e);
@@ -179,7 +180,9 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
   static_assert(BITS <= 8u && GS % 32u == 0u && P >= 1u && P <= 3u, "exact NA shape");
   uint M = mnk.x, N = mnk.y, K = mnk.z;
   constexpr uint BN = 64, BK = 64, BKP = BK + 8, WN = 2;
-  threadgroup T Ws[BN * BKP];
+  // vec<T,8> storage: the code loader writes 16-byte vectors.
+  threadgroup metal::vec<T,8> Ws8[BN * BKP / 8];
+  threadgroup T* Ws = (threadgroup T*)Ws8;
   uint sg_m = sgid / WN;
   uint sg_n = sgid - sg_m * WN;
   uint m0 = tgid.x * 64u + sg_m * 32u;

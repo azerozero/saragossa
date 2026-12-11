@@ -232,3 +232,60 @@ fn na_exact_error_and_cost() -> Result<()> {
     }
     Ok(())
 }
+
+/// Production entry of the exact NA GEMM (split + GEMM through the executor
+/// scratch and pipeline cache), each variant against an f64 reference, with
+/// a partial last M tile. Variant b must stay at f32-level error.
+#[test]
+fn na_exact_encode_matches_f64() -> Result<()> {
+    let Some(executor) = test_executor()? else {
+        return Ok(());
+    };
+    let (m, n, k) = (70, 128, 512);
+    for (bits, gs) in [(8, 64), (4, 128), (5, 32)] {
+        let (packed, scales, biases, dense) = na_exact_weight(n, k, bits, gs, 11);
+        let mut x = na_exact_input(m, k);
+        // One row far below f16 range: the f16 prescale must stay finite.
+        for v in &mut x[3 * k..4 * k] {
+            *v *= 1.0e-36;
+        }
+        let device = &executor.device;
+        let (bp, bs, bb) = (
+            na_exact_shared(device, &packed),
+            na_exact_shared(device, &scales),
+            na_exact_shared(device, &biases),
+        );
+        let xb = na_exact_shared(device, &x);
+        let out = na_exact_zeroed(device, m * n * 4);
+        let reference: Vec<f64> = (0..m * n)
+            .map(|i| {
+                let (row, col) = (i / n, i % n);
+                dense[col * k..(col + 1) * k]
+                    .iter()
+                    .zip(&x[row * k..(row + 1) * k])
+                    .map(|(w, a)| w * f64::from(*a))
+                    .sum()
+            })
+            .collect();
+        for (variant, bound) in [('a', 2.0e-6), ('b', 2.0e-6), ('c', 1.0e-5)] {
+            let previous = super::flags::NA_EXACT_TEST_OVERRIDE.with(|v| v.replace(Some(Some(variant))));
+            let result = (|| -> Result<Vec<f32>> {
+                let cb = executor.queue.new_command_buffer();
+                let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+                executor.encode_affine_qmm_na_exact_buffers(
+                    guard.encoder(), &xb, &bp, 0, &bs, 0, &bb, 0, &out, m, k, n, gs, bits,
+                )?;
+                guard.end();
+                commit_and_wait(cb)?;
+                read_f32_buffer(&out, m * n)
+            })();
+            super::flags::NA_EXACT_TEST_OVERRIDE.with(|v| v.set(previous));
+            let (max_rel, _) = na_exact_error(&result?, &reference);
+            assert!(
+                max_rel < bound,
+                "u{bits} gs{gs} variant {variant}: max rel {max_rel:.2e} >= {bound:.0e}"
+            );
+        }
+    }
+    Ok(())
+}
