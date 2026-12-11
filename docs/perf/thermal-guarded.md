@@ -221,7 +221,9 @@ D at 64k, KV bf16, AR with the top-2 logits dumped at every step
 (`SARAGOSSA_RUST_ORACLE_DUMP_LOGITS=2`): the AR ids equal the C4 MTP KV bf16
 ids up to index 200. At index 201 the two best logits are token 13 (25.3422)
 and token 318 (25.3381), a margin of 0.004. Those are exactly the two tokens
-that KV bf16 (318) and KV q8 (13) emitted in C4. The KV bf16 / q8 divergence is
+that KV bf16 (318) and KV q8 (13) emitted in C4. The same dump under KV q8
+reproduces the C4 q8 ids in full, with a margin of 0.022 for token 13 at
+that step. The KV bf16 / q8 divergence is
 a near-tie, not a KV q8 error. Raw data: `c4/ar-cells/`, `c4/ar-margin/`,
 `c4/ar_report.py`, `c4/margin_report.py`.
 
