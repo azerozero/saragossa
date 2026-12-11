@@ -124,6 +124,30 @@ pub(crate) fn encode_ple(
     h: &BufferRef,
     out: &BufferRef,
 ) -> Result<()> {
+    encode_ple_at(
+        kernels, executor, encoder, weights, state, bytes, scratch, dims, h, out, 0,
+    )
+}
+
+/// [`encode_ple`] on the row of `h` and `out` at byte offset `offset`
+/// (contiguous prefill rows).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodage Metal : pipelines, poids, état, scratch et buffers explicites"
+)]
+pub(crate) fn encode_ple_at(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    weights: &PleWeights,
+    state: &mut PleState,
+    bytes: &BufferRef,
+    scratch: &PleScratch,
+    dims: HcDims,
+    h: &BufferRef,
+    out: &BufferRef,
+    offset: u64,
+) -> Result<()> {
     let width = dims.width();
     let embedding = if let Some(lut) = &weights.lut {
         encoder.set_compute_pipeline_state(&kernels.ple_gather);
@@ -154,11 +178,11 @@ pub(crate) fn encode_ple(
         )?;
     }
     post_dispatch_barrier(encoder);
-    for (input, norm, target) in [
-        (&*scratch.key, &weights.norm_key, &scratch.key_normed),
-        (h, &weights.norm_query, &scratch.query),
+    for (input, input_offset, norm, target) in [
+        (&*scratch.key, 0, &weights.norm_key, &scratch.key_normed),
+        (h, offset, &weights.norm_query, &scratch.query),
     ] {
-        encode_rms_norm_1p(kernels, encoder, input, norm, target, dims);
+        encode_rms_norm_1p_at(kernels, encoder, input, input_offset, norm, target, dims);
     }
     post_dispatch_barrier(encoder);
 
@@ -184,12 +208,12 @@ pub(crate) fn encode_ple(
     let step = u32::try_from(state.step)
         .map_err(|_| InferError::Dimension(format!("PLE : pas {} hors u32", state.step)))?;
     encoder.set_compute_pipeline_state(&kernels.ple_conv_add);
-    encoder.set_buffer(0, Some(h), 0);
+    encoder.set_buffer(0, Some(h), offset);
     encoder.set_buffer(1, Some(&scratch.gated), 0);
     encoder.set_buffer(2, Some(&scratch.normed), 0);
     encoder.set_buffer(3, Some(&state.ring), 0);
     encoder.set_buffer(4, Some(&weights.conv), 0);
-    encoder.set_buffer(5, Some(out), 0);
+    encoder.set_buffer(5, Some(out), offset);
     set_value(
         encoder,
         6,
@@ -215,8 +239,21 @@ pub(crate) fn encode_rms_norm_1p(
     out: &BufferRef,
     dims: HcDims,
 ) {
+    encode_rms_norm_1p_at(kernels, encoder, input, 0, weight, out, dims);
+}
+
+/// [`encode_rms_norm_1p`] reading `input` from byte offset `input_offset`.
+pub(crate) fn encode_rms_norm_1p_at(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    input: &BufferRef,
+    input_offset: u64,
+    weight: &BufferRef,
+    out: &BufferRef,
+    dims: HcDims,
+) {
     encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups);
-    encoder.set_buffer(0, Some(input), 0);
+    encoder.set_buffer(0, Some(input), input_offset);
     encoder.set_buffer(1, Some(weight), 0);
     encoder.set_buffer(2, Some(out), 0);
     set_value(encoder, 3, &(dims.hidden as u32));

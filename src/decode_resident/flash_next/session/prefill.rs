@@ -1,18 +1,21 @@
 //! Row prefill of the Flash-Next trunk: `rows` prompt tokens per command
 //! buffer. The MoE, the DeltaNet and the QSA projections run as row batches
-//! (weights read once per chunk); hyper-connection phases are encoded for all
-//! rows between the same barriers; PLE and the causal QSA core stay per row,
-//! through the decode kernels.
+//! (weights read once per chunk); each hyper-connection phase is one dispatch
+//! over contiguous rows (row twins of the decode kernels); PLE and the causal
+//! QSA core stay per row, through the decode kernels.
 //! No head is computed: the last prompt token goes through [`FlashNextSession::step`].
 
-use metal::{Buffer, BufferRef, MTLResourceOptions};
+use metal::{Buffer, MTLResourceOptions};
 
 use super::super::attention::{
     encode_qsa_core, encode_qsa_output, encode_qsa_projections, QsaSparse,
 };
 use super::super::encoders::{Brick, Encoders};
-use super::super::hc::{encode_hc_combine_rows, encode_hc_mix_rows, HcScratch, UpRows};
-use super::super::ple::{encode_ple, stage_rows};
+use super::super::hc::{
+    encode_hc_combine_rows_contig, encode_hc_mix_rows_contig, HcRowsScratch, DOWN_CHUNKS,
+    INJECT_CHUNKS,
+};
+use super::super::ple::{encode_ple_at, stage_rows};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState};
 use crate::metal_backend::{commit_and_wait, post_dispatch_barrier, write_f32_buffer};
@@ -38,16 +41,11 @@ fn prefill_rows() -> usize {
 
 /// Row buffers of a prefill, allocated once per [`FlashNextSession::prefill`].
 struct RowBuffers {
-    /// Ping-pong hc residuals of each row.
-    h: Vec<[Buffer; 2]>,
-    /// Hyper-connection scratch of each row (the phases of all rows are
-    /// encoded between the same barriers; the injection is read by the
+    /// Ping-pong hc residuals `[rows, width]`.
+    h: [Buffer; 2],
+    /// Hyper-connection scratch of all rows (the injection is read by the
     /// combine after the batched branch).
-    hc: Vec<HcScratch>,
-    /// Low-rank and up-projection rows shared by the hyper-connections
-    /// (`[rows, lowrank]`, `[rows, width]`), for one up pass per chunk.
-    hc_low: Buffer,
-    hc_up: Buffer,
+    hc: HcRowsScratch,
     /// PLE bytes of each row.
     ple_bytes: Vec<Buffer>,
     /// Branch inputs and outputs `[rows, hidden]`.
@@ -67,23 +65,17 @@ impl FlashNextSession {
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
         RowBuffers {
-            h: (0..rows)
-                .map(|_| [zeros(&self.executor, width), zeros(&self.executor, width)])
-                .collect(),
-            hc: (0..rows)
-                .map(|_| HcScratch {
-                    normed: zeros(&self.executor, width),
-                    low: zeros(&self.executor, c.hc_lowrank),
-                    up: zeros(&self.executor, width),
-                    inject: zeros(&self.executor, c.hc_count * super::super::hc::INJECT_CHUNKS),
-                    down_partial: zeros(
-                        &self.executor,
-                        c.hc_lowrank * super::super::hc::DOWN_CHUNKS,
-                    ),
-                })
-                .collect(),
-            hc_low: zeros(&self.executor, rows * c.hc_lowrank),
-            hc_up: zeros(&self.executor, rows * width),
+            h: [
+                zeros(&self.executor, rows * width),
+                zeros(&self.executor, rows * width),
+            ],
+            hc: HcRowsScratch {
+                normed: zeros(&self.executor, rows * width),
+                low: zeros(&self.executor, rows * c.hc_lowrank),
+                up: zeros(&self.executor, rows * width),
+                inject: zeros(&self.executor, rows * c.hc_count * INJECT_CHUNKS),
+                down_partial: zeros(&self.executor, rows * c.hc_lowrank * DOWN_CHUNKS),
+            },
             ple_bytes: (0..rows)
                 .map(|_| {
                     self.executor
@@ -167,17 +159,16 @@ impl FlashNextSession {
         let width = self.hc_dims.width();
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
+        let mut streams = Vec::with_capacity(rows * width);
         for (r, &token) in tokens.iter().enumerate() {
             let row = self.ckpt.affine_rows(
                 &Qwen4ExpCheckpoint::trunk("embed_tokens"),
                 None,
                 token..token + 1,
             )?;
-            let mut streams = Vec::with_capacity(width);
             for _ in 0..c.hc_count {
                 streams.extend_from_slice(row.data());
             }
-            write_f32_buffer(&buffers.h[r][0], &streams)?;
             let ids = context.step(
                 token as u64,
                 c.heads_per_ngram,
@@ -187,6 +178,7 @@ impl FlashNextSession {
             );
             stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[r])?;
         }
+        write_f32_buffer(&buffers.h[0], &streams)?;
         let base = (self.position, self.ple_state.step);
         let kv_lens: Vec<Option<usize>> = self
             .states
@@ -271,8 +263,9 @@ impl FlashNextSession {
         for index in 0..self.weights.layers.len() {
             if index == ple_layer {
                 let encoder = encoders.at(Brick::Ple)?;
+                let row_bytes = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
                 for r in 0..rows {
-                    encode_ple(
+                    encode_ple_at(
                         &self.kernels,
                         &self.executor,
                         encoder,
@@ -281,34 +274,26 @@ impl FlashNextSession {
                         &buffers.ple_bytes[r],
                         &self.ple_scratch,
                         self.hc_dims,
-                        &buffers.h[r][cur],
-                        &buffers.h[r][1 - cur],
+                        &buffers.h[cur],
+                        &buffers.h[1 - cur],
+                        r as u64 * row_bytes,
                     )?;
                 }
                 cur = 1 - cur;
             }
             let layer = &self.weights.layers[index];
-            // Attention hyper-connection, row by row, into `x[r]`.
+            // Attention hyper-connection of all rows, into `x`.
             let encoder = encoders.at(Brick::Hc)?;
-            let h: Vec<&BufferRef> = buffers
-                .h
-                .iter()
-                .take(rows)
-                .map(|h| h[cur].as_ref())
-                .collect();
-            encode_hc_mix_rows(
+            encode_hc_mix_rows_contig(
                 &self.kernels,
                 &self.executor,
                 encoder,
                 &layer.attn_hc,
-                &buffers.hc[..rows],
+                &buffers.hc,
                 self.hc_dims,
-                &h,
+                rows,
+                &buffers.h[cur],
                 &buffers.x,
-                Some(UpRows {
-                    low: &buffers.hc_low,
-                    up: &buffers.hc_up,
-                }),
             )?;
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
@@ -411,28 +396,19 @@ impl FlashNextSession {
             }
             self.combine_rows(encoders, buffers, rows, cur)?;
             cur = 1 - cur;
-            // MLP hyper-connection, row by row, then the batched MoE.
+            // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
             let encoder = encoders.at(Brick::Hc)?;
-            let h: Vec<&BufferRef> = buffers
-                .h
-                .iter()
-                .take(rows)
-                .map(|h| h[cur].as_ref())
-                .collect();
-            encode_hc_mix_rows(
+            encode_hc_mix_rows_contig(
                 &self.kernels,
                 &self.executor,
                 encoder,
                 &layer.mlp_hc,
-                &buffers.hc[..rows],
+                &buffers.hc,
                 self.hc_dims,
-                &h,
+                rows,
+                &buffers.h[cur],
                 &buffers.x,
-                Some(UpRows {
-                    low: &buffers.hc_low,
-                    up: &buffers.hc_up,
-                }),
             )?;
             let encoder = encoders.at(Brick::Moe)?;
             self.executor.encode_moe_shared_buffers_verify_rows(
@@ -453,7 +429,7 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// `h[r][1 - cur] = combine(h[r][cur], branch[r])` for every row.
+    /// `h[1 - cur] = combine(h[cur], branch)` for every row.
     fn combine_rows(
         &self,
         encoders: &mut Encoders<'_>,
@@ -462,19 +438,15 @@ impl FlashNextSession {
         cur: usize,
     ) -> Result<()> {
         let encoder = encoders.at(Brick::Hc)?;
-        let pairs: Vec<(&BufferRef, &BufferRef)> = buffers
-            .h
-            .iter()
-            .take(rows)
-            .map(|h| (h[cur].as_ref(), h[1 - cur].as_ref()))
-            .collect();
-        encode_hc_combine_rows(
+        encode_hc_combine_rows_contig(
             &self.kernels,
             encoder,
-            &buffers.hc[..rows],
+            &buffers.hc,
             self.hc_dims,
-            &pairs,
+            rows,
+            &buffers.h[cur],
             &buffers.branch,
+            &buffers.h[1 - cur],
         );
         Ok(())
     }
