@@ -447,10 +447,7 @@ impl CausalDecoder {
             let drafter = DFlashResident::new(&arena.state, metal, draft, capacity)?;
             let state = &mut arena.state;
             let buffers = DFlashResidentBuffers {
-                skinny_bf16: crate::runtime_flags::env_flag(
-                    "SARAGOSSA_RUST_DFLASH_SKINNY_BF16",
-                    true,
-                ),
+                skinny_bf16: dflash_skinny_bf16(),
                 context_upload: state
                     .persistent(CONTEXT_UPLOAD_ROWS * context_cols, GpuElement::F32)?,
                 noise: state.persistent(block * hidden, GpuElement::F32)?,
@@ -1330,6 +1327,14 @@ fn write_trace_line(
             path: path.to_path_buf(),
             source,
         })
+}
+
+/// DFlash skinny bf16 GEMM, default on; frozen at first use like the other
+/// kernel kill switches (docs/design/configuration.md).
+fn dflash_skinny_bf16() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_SKINNY_BF16", true))
 }
 
 #[cfg(test)]

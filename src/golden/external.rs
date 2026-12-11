@@ -112,7 +112,8 @@ pub fn local(env: &str) -> TestResult<Option<PathBuf>> {
     local_path(
         env,
         std::env::var_os(env),
-        std::env::var("SARAGOSSA_REQUIRE_REAL_MODELS").as_deref() == Ok("1"),
+        crate::runtime_flags::env_var_exact("SARAGOSSA_REQUIRE_REAL_MODELS").as_deref()
+            == Some("1"),
     )
 }
 

@@ -66,9 +66,9 @@ struct TeacherCase {
 }
 
 fn required_path(name: &str) -> Result<PathBuf> {
-    std::env::var(name)
+    crate::runtime_flags::env_var_exact(name)
         .map(PathBuf::from)
-        .map_err(|error| InferError::Config(format!("{name} absent: {error}")))
+        .ok_or_else(|| InferError::Config(format!("{name} absent")))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {

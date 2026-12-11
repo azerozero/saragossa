@@ -109,6 +109,31 @@ pub(super) fn tcp_trial(ws: bool) -> Timing {
         hops,
     }
 }
+/// ABBA block count: `SARAGOSSA_ABBA_BLOCKS`, default 6. An invalid or zero
+/// value falls back to the default with a warning instead of aborting the run.
+fn abba_blocks(raw: Option<String>) -> usize {
+    const DEFAULT: usize = 6;
+    let Some(raw) = raw else {
+        return DEFAULT;
+    };
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            eprintln!("SARAGOSSA_ABBA_BLOCKS invalid or zero ({raw:?}), using {DEFAULT}");
+            DEFAULT
+        })
+}
+
+#[test]
+fn abba_blocks_falls_back_on_bad_values() {
+    assert_eq!(abba_blocks(None), 6);
+    assert_eq!(abba_blocks(Some("3".into())), 3);
+    assert_eq!(abba_blocks(Some("0".into())), 6);
+    assert_eq!(abba_blocks(Some("x".into())), 6);
+}
+
 pub(super) fn abba(name: &str, mut candidate: impl FnMut() -> Timing) {
     // Warm-up outside the measurement, same weights and same hops for each transport.
     low_load();
@@ -116,14 +141,7 @@ pub(super) fn abba(name: &str, mut candidate: impl FnMut() -> Timing) {
     candidate();
     let mut base = Vec::new();
     let mut other = Vec::new();
-    let blocks = match std::env::var("SARAGOSSA_ABBA_BLOCKS") {
-        Ok(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| panic!("SARAGOSSA_ABBA_BLOCKS invalid or zero: {v:?}")),
-        Err(_) => 6,
-    };
+    let blocks = abba_blocks(saragossa::runtime_flags::env_var("SARAGOSSA_ABBA_BLOCKS"));
     for _ in 0..blocks {
         for is_candidate in [false, true, true, false] {
             low_load();

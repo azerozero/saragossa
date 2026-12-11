@@ -504,7 +504,7 @@ fn compare_decode(
             }
         }
     }
-    if let Ok(dump) = std::env::var("SARAGOSSA_TEST_KLD_DUMP") {
+    if let Some(dump) = crate::runtime_flags::env_var_exact("SARAGOSSA_TEST_KLD_DUMP") {
         let lines: String = kls
             .iter()
             .zip(&tops)

@@ -2233,7 +2233,7 @@ mod tests {
 
         /// Chemin Metal de la tête : quantification directe des experts,
         /// single-copy des linéaires par `with_mtp_sidecar` et forward CPU
-        /// après conversion. Chaque test suit `RETI_RUST_SINGLE_COPY_WEIGHTS`
+        /// après conversion. Chaque test suit `SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS`
         /// (mémorisé par processus) : coupé, la tête doit rester sur le CPU.
         #[cfg(gpu_metal)]
         mod metal {

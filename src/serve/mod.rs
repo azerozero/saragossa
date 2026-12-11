@@ -134,8 +134,7 @@ use super::CliResult;
 fn take_config_args(
     args: Vec<String>,
 ) -> error::ServeResult<(Option<String>, Vec<String>, Vec<String>)> {
-    let mut path = std::env::var("SARAGOSSA_CONFIG")
-        .ok()
+    let mut path = saragossa::runtime_flags::env_var_exact("SARAGOSSA_CONFIG")
         .filter(|value| !value.is_empty());
     let mut sets = Vec::new();
     let mut rest = Vec::with_capacity(args.len());
