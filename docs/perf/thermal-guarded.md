@@ -188,7 +188,42 @@ Caveats, from the raw `time -l` and stderr of every pass:
 - **D at 64k.** Under KV bf16 and q8, D's ids are each deterministic across
   passes but differ from index 201 (0-based) on. This is consistent with a
   near-tie between two logits flipped by the KV rounding, but the margin was
-  not dumped, so it is unconfirmed.
+  not dumped, so it is unconfirmed. The follow-up below confirms the
+  near-tie.
+
+### C4 follow-up: AR block and logit margin (Dec. 12)
+
+Plan written before any reading (`c4/ar-plan.md`). Same frozen binary, side
+wrappers, prompts and 256 output tokens as C4, with MTP off
+(`SARAGOSSA_RUST_MTP_DECODE=0`) on both sides, one ABBA block per cell
+(descriptive, no CI). Medians of decode ms per token:
+
+| Context | KV | AR u4ls / D | AR ratio D / u4ls | MTP u4ls / D | MTP ratio D / u4ls |
+|---|---|---:|---:|---:|---:|
+| 64k | bf16 | 40.2 / 41.0 | 0.98 | 24.8 / 27.9 | 0.89 |
+| 64k | q8 | 39.0 / 39.5 | 0.99 | 30.3 / 32.3 | 0.94 |
+| 128k | bf16 | 49.1 / 49.4 | 0.99 | 29.9 / 33.7 | 0.89 |
+| 128k | q8 | 47.5 / 48.0 | 0.99 | 41.5 / 46.5 | 0.89 |
+| 256k | bf16 | 66.5 / 66.7 | 1.00 | 33.6 / 42.9 | 0.78 |
+| 256k | q8 | 63.6 / 64.0 | 0.99 | 54.5 / 65.3 | 0.84 |
+
+Without MTP, D is within 0.2-0.8 ms per token of u4ls (ratio 0.98-1.00) at
+every context: the u3 kernels and D's host embedding path cost at most about
+2 % of decode. The C4 deficit is a speculative-decoding cost. MTP speeds u4ls
+up by 1.62x / 1.65x / 1.98x over AR at 64k / 128k / 256k (KV bf16), but D only
+by 1.47x / 1.46x / 1.55x. D runs with the u4ls MTP sidecar, so its drafts are
+accepted less often, and the gap widens with context. The draft counts are
+still not logged in the CLI; this is inferred from the AR/MTP timings. ab.py
+flagged the 64k q8 AR block for thermal throttling on two passes; its numbers
+agree with the other cells but are the weakest of the table.
+
+D at 64k, KV bf16, AR with the top-2 logits dumped at every step
+(`SARAGOSSA_RUST_ORACLE_DUMP_LOGITS=2`): the AR ids equal the C4 MTP KV bf16
+ids up to index 200. At index 201 the two best logits are token 13 (25.3422)
+and token 318 (25.3381), a margin of 0.004. Those are exactly the two tokens
+that KV bf16 (318) and KV q8 (13) emitted in C4. The KV bf16 / q8 divergence is
+a near-tie, not a KV q8 error. Raw data: `c4/ar-cells/`, `c4/ar-margin/`,
+`c4/ar_report.py`, `c4/margin_report.py`.
 
 ## Reproduce
 
