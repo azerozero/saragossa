@@ -177,6 +177,7 @@ pub(super) fn can_use_fast_affine_qmm8_buffers(
     bits: usize,
 ) -> bool {
     qmm8_enabled()
+        && !row_exact_scope()
         && fast_affine_qmv_enabled(out_dim)
         && batch >= 3
         && batch < qmm_na_min_batch()
@@ -225,6 +226,7 @@ pub(super) fn can_use_qmm_skinny_buffers(
 ) -> bool {
     qmm_skinny_enabled()
         && !super::verify_strict_active()
+        && !row_exact_scope()
         && fast_affine_qmv_enabled(out_dim)
         && batch >= qmm_skinny_min_batch()
         && batch < qmm_na_min_batch()
@@ -1037,6 +1039,35 @@ impl MetalExecutor {
     }
 }
 
+thread_local! {
+    // Row-exact matmul scope (see `with_row_exact_matmuls`).
+    static ROW_EXACT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `encode` with the affine matmul kernels that change a row's bits with
+/// the batch kept out of the selection on this thread: the quantized NA GEMMs
+/// (bf16 operands, from [`qmm_na_min_batch`] rows), skinny, qmm8 and the
+/// batched u6 qmm. With the default kernels the remaining ones give each row
+/// the bits of the one-row kernel; not covered: the dense bf16 GEMM
+/// (`DenseBf16` weights) and the opt-in `SARAGOSSA_RUST_QMV_U8_DOT4` one-row
+/// kernel, whose sum order differs from the two-row qmm2.
+/// The Flash-Next row prefill runs in it to match the replay at any chunk size.
+pub(crate) fn with_row_exact_matmuls<R>(encode: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ROW_EXACT.with(|on| on.set(self.0));
+        }
+    }
+    let _restore = Restore(ROW_EXACT.with(|on| on.replace(true)));
+    encode()
+}
+
+/// True inside [`with_row_exact_matmuls`].
+pub(super) fn row_exact_scope() -> bool {
+    ROW_EXACT.with(Cell::get)
+}
+
 /// Largeur minimale (lignes) pour router un matmul quantifié vers le GEMM NA
 /// tensor-core plutôt que le qmv répliqué. Override : `SARAGOSSA_RUST_QMM_NA_MIN_BATCH`.
 ///
@@ -1046,6 +1077,10 @@ impl MetalExecutor {
 /// down et o_proj ; seul le lm_head (636 Mo) préfère le NA dès 16. À 16 lignes, l'ancien
 /// seuil coûtait 2,6 ms de plus par couche sur le MLP (vérification M=16 : 366 ms).
 pub(super) fn qmm_na_min_batch() -> usize {
+    // A row-exact scope wins over SARAGOSSA_RUST_QMM_NA_MIN_BATCH.
+    if row_exact_scope() {
+        return usize::MAX;
+    }
     static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_NA_MIN_BATCH")
@@ -1076,4 +1111,37 @@ fn qmm_na_dequant_budget_bounds_and_overflow() {
     assert!(!qmm_na_dequant_fits(0, 1, cap));
     assert!(!qmm_na_dequant_fits(1, 0, cap));
     assert!(!qmm_na_dequant_fits(1, 1, 0));
+}
+
+#[test]
+fn row_exact_scope_drops_batch_dependent_kernels_and_restores() {
+    // u4 gs64 shapes at 8 rows: skinny is eligible there by default outside the
+    // scope (qmm8 only when opted in); inside, neither may be picked.
+    let skinny = || can_use_qmm_skinny_buffers(8, 2048, 4096, FAST_QMV_GROUP_SIZE, FAST_QMV_BITS);
+    let qmm8 =
+        || can_use_fast_affine_qmm8_buffers(8, 2048, 4096, FAST_QMV_GROUP_SIZE, FAST_QMV_BITS);
+    let outside = (qmm_na_min_batch(), skinny());
+    with_row_exact_matmuls(|| {
+        assert_eq!(qmm_na_min_batch(), usize::MAX);
+        assert!(!skinny());
+        assert!(!qmm8());
+        assert!(!can_use_qmm_na_fused_tiled_u8_buffers(
+            256, 2048, 4096, 64, 8
+        ));
+        with_row_exact_matmuls(|| assert!(row_exact_scope()));
+        assert!(
+            row_exact_scope(),
+            "invariant: nesting keeps the outer scope"
+        );
+        assert_eq!(
+            super::matmul_select::select_u6_matmul_kernel(256, true),
+            super::matmul_select::AffineMatmulKernel::FastQmvU6
+        );
+    });
+    assert!(!row_exact_scope());
+    assert_eq!((qmm_na_min_batch(), skinny()), outside);
+    // Restored on unwind too.
+    let unwound = std::panic::catch_unwind(|| with_row_exact_matmuls(|| panic!("unwind")));
+    assert!(unwound.is_err());
+    assert!(!row_exact_scope());
 }

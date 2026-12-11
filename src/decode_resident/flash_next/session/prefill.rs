@@ -21,10 +21,12 @@ use crate::{InferError, Result};
 
 /// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
-// NOTE: Up to 16 rows the row MoE and DeltaNet keep the decode kernels' bits:
-// the state after a 421- and a 4096-token prefill is bit-identical to the
-// replay at 2, 4, 8 and 16 rows. At 32 and 64 rows other matmul kernels are
-// selected, the state differs and no time is gained (Qwen4-35B-A3B, M5 Max).
+// NOTE: The row encode runs in a row-exact matmul scope (no NA GEMM with bf16
+// operands from 32 rows, no skinny or qmm8), so the row path keeps the decode
+// kernels' bits at any chunk size: the full state after a 4096-token prefill
+// is bit-identical to the replay at 16, 32 and 256 rows (Qwen4-35B-A3B, M5
+// Max). The default stays 16 until a paired bench decides (256 measured ~10%
+// faster at 4096 tokens, informal).
 const DEFAULT_PREFILL_ROWS: usize = 16;
 
 /// Rows per prefill chunk.
@@ -209,7 +211,9 @@ impl FlashNextSession {
         };
         #[cfg(not(feature = "devtools"))]
         let mut encoders = Encoders::single(command_buffer);
-        let encoded = self.encode_rows(&mut encoders, buffers, rows, base.0);
+        let encoded = crate::metal_backend::with_row_exact_matmuls(|| {
+            self.encode_rows(&mut encoders, buffers, rows, base.0)
+        });
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(feature = "devtools")]
