@@ -232,7 +232,7 @@ fn reload(
         cli.iter().any(|a| a == flag)
             || [env.to_string(), env.replacen("SARAGOSSA_", "RETI_", 1)]
                 .iter()
-                .any(|name| std::env::var_os(name).is_some())
+                .any(|name| saragossa::runtime_flags::env_var_os_exact(name).is_some())
     };
     set_idle_unload_secs(
         if pinned("--idle-unload-secs", "SARAGOSSA_RUST_IDLE_UNLOAD_SECS") {

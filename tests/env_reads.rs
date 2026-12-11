@@ -1,14 +1,14 @@
-//! Raw `env::var(` reads bypass the shared helpers in `runtime_flags`
-//! (legacy `RETI_` alias, `--set`, profile, snapshot fingerprint). This test
-//! fails on any new one in production code under `src/`.
+//! Every env flag is read under `src/runtime_flags/`. Raw `env::var`,
+//! `env::var_os`, `env::vars` and `env::vars_os` reads elsewhere bypass the
+//! shared helpers (legacy `RETI_` alias, `--set`, profile, snapshot
+//! fingerprint), so this test fails on any new one under `src/`.
 //!
 //! Scope: test files (any path containing `test`) and everything after a
-//! `mod tests {` line are skipped. `env::var_os(` is not checked: test helpers
-//! use it to save and restore values.
+//! `mod tests {` line are skipped.
 
 use std::path::Path;
 
-/// Files allowed to read the environment directly: the helpers themselves,
+/// Files allowed to read the environment directly: `runtime_flags`,
 /// the relay handshake (inherited fds) and the Hugging Face cache lookup
 /// (`HF_HOME` and friends, not engine settings).
 fn allowed(rel: &str) -> bool {
@@ -45,7 +45,10 @@ fn scan(dir: &Path, root: &Path, hits: &mut Vec<String>) {
             if line.trim_start().starts_with("mod tests {") {
                 break;
             }
-            if line.contains("env::var(") {
+            if ["env::var(", "env::var_os(", "env::vars(", "env::vars_os("]
+                .iter()
+                .any(|read| line.contains(read))
+            {
                 hits.push(format!("src/{rel}:{}: {}", index + 1, line.trim()));
             }
         }
@@ -59,7 +62,7 @@ fn no_raw_env_var_reads_outside_runtime_flags() {
     scan(&root, &root, &mut hits);
     assert!(
         hits.is_empty(),
-        "use saragossa::runtime_flags::{{env_var, env_flag, env_var_exact}} instead:\n{}",
+        "read env flags through saragossa::runtime_flags instead:\n{}",
         hits.join("\n")
     );
 }

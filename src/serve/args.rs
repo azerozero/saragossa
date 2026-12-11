@@ -108,7 +108,7 @@ pub(super) fn with_env<R>(name: &'static str, value: &str, f: impl FnOnce() -> R
         }
     }
     let _write = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    let _restore = Restore(name, std::env::var_os(name));
+    let _restore = Restore(name, saragossa::runtime_flags::env_var_os_exact(name));
     ENV_OWNER.set(true);
     std::env::set_var(name, value);
     f()

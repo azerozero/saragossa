@@ -1066,7 +1066,7 @@ pub(crate) fn with_row_exact_matmuls<R>(encode: impl FnOnce() -> R) -> R {
 }
 
 /// True inside [`with_row_exact_matmuls`].
-pub(super) fn row_exact_scope() -> bool {
+pub(crate) fn row_exact_scope() -> bool {
     ROW_EXACT.with(Cell::get)
 }
 

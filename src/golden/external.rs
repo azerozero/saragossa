@@ -17,7 +17,7 @@ pub struct Header {
 /// `SARAGOSSA_GOLDEN_ROOT` juge un checkpoint candidat contre sa propre
 /// référence capturée hors du dépôt, avec les mêmes oracles et tolérances.
 pub fn root() -> PathBuf {
-    std::env::var_os("SARAGOSSA_GOLDEN_ROOT")
+    crate::runtime_flags::env_var_os_exact("SARAGOSSA_GOLDEN_ROOT")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goldens"))
@@ -111,7 +111,7 @@ pub fn check_model(name: &str, path: &Path) -> TestResult {
 pub fn local(env: &str) -> TestResult<Option<PathBuf>> {
     local_path(
         env,
-        std::env::var_os(env),
+        crate::runtime_flags::env_var_os_exact(env),
         crate::runtime_flags::env_var_exact("SARAGOSSA_REQUIRE_REAL_MODELS").as_deref()
             == Some("1"),
     )

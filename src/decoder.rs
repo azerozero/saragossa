@@ -2650,13 +2650,14 @@ impl CausalDecoder {
         // NOTE: sur un Qwen MoE, le plancher abaissé vaut pour tout l'executor,
         // semis de la tête MTP compris (batch ≥ 32) : sans effet sur la sortie,
         // la vérification greedy reste exacte ; seule l'acceptation peut bouger.
-        if flint {
-            if crate::runtime_flags::flint_small_nax_gemm_enabled() {
-                executor.enable_flint_small_nax_gemm();
-            }
-        } else if let Some(variant) = crate::runtime_flags::qwen_small_nax_gemm(
-            self.config.is_qwen && self.config.num_experts.is_some(),
-        ) {
+        let family = if flint {
+            crate::runtime_flags::SmallNaxFamily::Flint
+        } else if self.config.is_qwen && self.config.num_experts.is_some() {
+            crate::runtime_flags::SmallNaxFamily::QwenMoe
+        } else {
+            crate::runtime_flags::SmallNaxFamily::Other
+        };
+        if let Some(variant) = crate::runtime_flags::small_nax_gemm(family) {
             executor.enable_flint_small_nax_gemm();
             executor.set_small_nax_gemm_x4(variant == crate::runtime_flags::SmallNaxGemm::X4);
         }

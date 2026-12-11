@@ -3,8 +3,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-mod kernel_profile;
-pub use kernel_profile::{initialize_kernel_environment, KernelProfile};
+pub use crate::runtime_flags::kernel_profile::{initialize_kernel_environment, KernelProfile};
 
 /// Preset runtime connu pour un checkpoint local.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,7 +27,7 @@ const QWEN36_OQ8: RuntimePreset = RuntimePreset {
 
 // Le premier preset reconnu reste le défaut des anciens consommateurs.
 // Les profils résolus par modèle ne consultent jamais cet état.
-static LEGACY_PRESET: OnceLock<RuntimePreset> = OnceLock::new();
+pub(crate) static LEGACY_PRESET: OnceLock<RuntimePreset> = OnceLock::new();
 
 /// Detecte le preset runtime depuis le chemin du modele.
 #[must_use]

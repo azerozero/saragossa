@@ -1,5 +1,8 @@
 //! Flags runtime et instrumentation du décodeur.
 
+pub(crate) mod kernel_profile;
+#[cfg(gpu_metal)]
+pub(crate) mod metal;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod pairwise;
 
@@ -258,6 +261,11 @@ pub fn env_var_exact(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// `OsString` form of [`env_var_exact`]: the exact name only, no alias.
+pub fn env_var_os_exact(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
 /// Variante `OsString` de [`env_var`], pour les flags qui portent un chemin.
 pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     environment_sha256();
@@ -285,6 +293,34 @@ pub fn env_flag(name: &str, default: bool) -> bool {
     env_var(name)
         .and_then(|value| env_flag_value(&value))
         .unwrap_or(default)
+}
+
+/// Reads `canonical`, then each renamed `old` name with a one-time deprecation
+/// warning. The canonical name always wins.
+pub fn env_var_renamed(canonical: &str, old: &[&str]) -> Option<String> {
+    env_var(canonical).or_else(|| {
+        old.iter().find_map(|name| {
+            let value = env_var(name)?;
+            warn_legacy_env_once(name, canonical);
+            Some(value)
+        })
+    })
+}
+
+/// Boolean form of [`env_var_renamed`].
+pub fn env_flag_renamed(canonical: &str, old: &[&str], default: bool) -> bool {
+    env_var_renamed(canonical, old)
+        .and_then(|value| env_flag_value(&value))
+        .unwrap_or(default)
+}
+
+/// Old per-family switch `old`, merged into `canonical`. It is still honored,
+/// for its own family only and with a one-time warning, so that existing
+/// configurations keep their behavior. `None` when unset or not a boolean.
+pub(crate) fn family_alias(old: &str, canonical: &str) -> Option<bool> {
+    let value = env_var(old)?;
+    warn_legacy_env_once(old, canonical);
+    env_flag_value(&value)
 }
 
 /// Features STT relues par l'hôte au lieu de rester sur le GPU. Défaut OFF ;
@@ -1836,19 +1872,28 @@ pub(crate) fn prefill_kv_bf16_store_enabled() -> bool {
 /// Mesuré le 2026-10-30 en serve sur flint-int4, 7 contextes de 32k à 115k :
 /// intégrité 4/4 partout comme en f32, pic 31 → 26 Go à 32k, 39 → 30 Go à
 /// 64k, 52 → 35 Go à 115k, TTFT −3 à −8 %, decode inchangé. Écarts de logits
-/// cités par `flint_int4_prefill_kv_bf16_store_drift`. Kill-switch
-/// `SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE=0`.
+/// cités par `flint_int4_prefill_kv_bf16_store_drift`.
+///
+/// One flag for every family: `SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0` turns
+/// it off everywhere. The deprecated `SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE`
+/// still turns off the sinks models only.
 #[cfg(gpu_metal)]
 pub(crate) fn flint_prefill_kv_bf16_store_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE", true))
+    *ENABLED.get_or_init(|| {
+        family_alias(
+            "SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE",
+            "SARAGOSSA_RUST_PREFILL_KV_BF16_STORE",
+        )
+        .unwrap_or(true)
+    })
 }
 
 /// GEMM NA u4 tuilé bf16×3 pour les petites projections de flint (expert
 /// partagé 2048↔1024, k/v 2048→512) au prefill, au lieu du qmv f32. Le
 /// plancher 2048 reste en place pour Qwen et Gemma.
 ///
-/// Actif par défaut, kill-switch `SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM=0`.
+/// Active par défaut (bf16×3).
 /// NOTE: Mesuré le 31 oct. 2026 sur flint-int4 (M5 Max). Prefill seul : 32k
 /// 15,6 → 10,7 s, 64k 38,4 → 28,7 s. Serve, même binaire, flag 0 puis 1 :
 /// TTFT 32k 13,2 / 13,7 / 16,0 → 9,9 / 11,5 / 11,4 s, 64k 35,8 → 27,0 s,
@@ -1859,12 +1904,7 @@ pub(crate) fn flint_prefill_kv_bf16_store_enabled() -> bool {
 /// change au premier token, une quasi-égalité (marge 0,40) que le qmv seul
 /// tranche aussi autrement avec des morceaux de prefill de 2048 au lieu de
 /// 4096.
-#[cfg(gpu_metal)]
-pub(crate) fn flint_small_nax_gemm_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM", true))
-}
-
+///
 /// Petites projections u4 sous le plancher (512 au lieu de 2048) servies par
 /// le GEMM NA tuilé à lhs f32 scindé, pour les Qwen et Gemma
 /// (`SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM`). Au prefill du 35B-A3B, l'expert
@@ -1876,18 +1916,75 @@ pub(crate) fn flint_small_nax_gemm_enabled() -> bool {
 /// prefill 4096 1082 → 907 ms et 16384 5020 → 4223 ms (ABBA ×3), KL corpus
 /// 0,01037 → 0,01003, Δ apparié −3,3 % d'IC95 [−0,0020 ; +0,0013], dans le
 /// bruit des perturbations neutres (−6 % à +13 %).
+///
+/// One flag for every family, `SARAGOSSA_RUST_SMALL_NAX_GEMM=0|1|x3|x4`, with
+/// a per-family default: bf16×3 on Flint, bf16×4 on Qwen MoE, off elsewhere.
+/// `=1` picks the family variant (bf16×4 where the family has none). The
+/// deprecated `SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM` (Flint) and
+/// `SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM` (every other family) still apply to
+/// their own families when the canonical name is unset.
 #[cfg(gpu_metal)]
-pub(crate) fn qwen_small_nax_gemm(qwen_moe: bool) -> Option<SmallNaxGemm> {
-    static VALUE: OnceLock<Option<String>> = OnceLock::new();
-    let value = VALUE.get_or_init(|| env_var("SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM"));
-    match value.as_deref().map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("x3") => Some(SmallNaxGemm::X3),
-        Some(v) if v.eq_ignore_ascii_case("x4") => Some(SmallNaxGemm::X4),
-        Some(v) => env_flag_value(v)
-            .unwrap_or(qwen_moe)
-            .then_some(SmallNaxGemm::X4),
-        None => qwen_moe.then_some(SmallNaxGemm::X4),
+pub(crate) fn small_nax_gemm(family: SmallNaxFamily) -> Option<SmallNaxGemm> {
+    const CANONICAL: &str = "SARAGOSSA_RUST_SMALL_NAX_GEMM";
+    const FLINT: &str = "SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM";
+    const QWEN: &str = "SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM";
+    static CANONICAL_VALUE: OnceLock<Option<String>> = OnceLock::new();
+    static FLINT_VALUE: OnceLock<Option<bool>> = OnceLock::new();
+    static QWEN_VALUE: OnceLock<Option<String>> = OnceLock::new();
+    let default = match family {
+        SmallNaxFamily::Flint => Some(SmallNaxGemm::X3),
+        SmallNaxFamily::QwenMoe => Some(SmallNaxGemm::X4),
+        SmallNaxFamily::Other => None,
+    };
+    if let Some(value) = CANONICAL_VALUE.get_or_init(|| env_var(CANONICAL)) {
+        return parse_small_nax_gemm(value, default);
     }
+    if family == SmallNaxFamily::Flint {
+        // The old Flint switch was a plain boolean: `x3`/`x4` meant the default.
+        let enabled = FLINT_VALUE
+            .get_or_init(|| family_alias(FLINT, CANONICAL))
+            .unwrap_or(true);
+        return enabled.then_some(SmallNaxGemm::X3);
+    }
+    let legacy = QWEN_VALUE.get_or_init(|| {
+        let value = env_var(QWEN)?;
+        warn_legacy_env_once(QWEN, CANONICAL);
+        Some(value)
+    });
+    match legacy {
+        Some(value) => parse_small_nax_gemm(value, default),
+        None => default,
+    }
+}
+
+/// `x3`/`x4` pick a variant, `1` the family one (bf16×4 if the family has
+/// none), `0` turns it off, anything else keeps the family default.
+#[cfg(gpu_metal)]
+fn parse_small_nax_gemm(value: &str, default: Option<SmallNaxGemm>) -> Option<SmallNaxGemm> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("x3") {
+        Some(SmallNaxGemm::X3)
+    } else if value.eq_ignore_ascii_case("x4") {
+        Some(SmallNaxGemm::X4)
+    } else {
+        match env_flag_value(value) {
+            Some(true) => Some(default.unwrap_or(SmallNaxGemm::X4)),
+            Some(false) => None,
+            None => default,
+        }
+    }
+}
+
+/// Model family that sets the default of [`small_nax_gemm`].
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmallNaxFamily {
+    /// Learned sinks and an ungated shared expert.
+    Flint,
+    /// Qwen with routed experts.
+    QwenMoe,
+    /// Dense Qwen, Gemma and the rest.
+    Other,
 }
 
 /// Variante du GEMM tuilé u4 à lhs f32 scindé hi + lo.
@@ -2361,7 +2458,9 @@ pub(crate) fn override_prefill_resident_gemma4_for_test(
 /// 2048 et 4100 tokens. L'échec top-1 à 4100 est préexistant et commun aux
 /// deux chemins ; il reste à traiter séparément, sans relâcher les seuils
 /// ni régénérer les goldens (voir docs/perf/gemma4-prefill.md).
-/// Kill-switch : `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0` rétablit le per-op.
+/// Kill switch: `SARAGOSSA_RUST_PREFILL_RESIDENT=0`, for every family. The
+/// deprecated `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0` still restores the
+/// per-op path on Gemma 4 only.
 /// Une erreur d'exécution résidente est propagée, sans repli silencieux.
 #[cfg(gpu_metal)]
 pub(super) fn prefill_resident_gemma4_enabled() -> bool {
@@ -2370,7 +2469,13 @@ pub(super) fn prefill_resident_gemma4_enabled() -> bool {
         return forced;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4", true))
+    *ENABLED.get_or_init(|| {
+        family_alias(
+            "SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4",
+            "SARAGOSSA_RUST_PREFILL_RESIDENT",
+        )
+        .unwrap_or(true)
+    })
 }
 
 /// Admission Gemma 4 avant embedding/allocation, sans initialiser Metal.
@@ -3751,6 +3856,107 @@ mod tests {
         }
     }
 
+    #[cfg(gpu_metal)]
+    #[test]
+    fn small_nax_gemm_values_follow_the_family_default() {
+        use SmallNaxGemm::{X3, X4};
+        assert_eq!(parse_small_nax_gemm("x3", Some(X4)), Some(X3));
+        assert_eq!(parse_small_nax_gemm(" X4 ", None), Some(X4));
+        assert_eq!(parse_small_nax_gemm("1", Some(X3)), Some(X3));
+        assert_eq!(parse_small_nax_gemm("on", None), Some(X4));
+        assert_eq!(parse_small_nax_gemm("0", Some(X4)), None);
+        assert_eq!(parse_small_nax_gemm("bad", Some(X3)), Some(X3));
+        assert_eq!(parse_small_nax_gemm("bad", None), None);
+    }
+
+    /// Merged and renamed flags: defaults unchanged, every old name still
+    /// resolves (for its own family), the new name wins everywhere.
+    #[cfg(gpu_metal)]
+    #[test]
+    fn merged_flags_keep_defaults_and_old_names() {
+        use super::metal::{flint_moe_coop_enabled, flint_moe_coop_tiled_enabled};
+        use SmallNaxFamily::{Flint, Other, QwenMoe};
+        use SmallNaxGemm::{X3, X4};
+        const CHILD: &str = "MERGED_FLAGS_CHILD";
+        const OLD: [(&str, &str); 8] = [
+            ("SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE", "0"),
+            ("SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM", "0"),
+            ("SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM", "x3"),
+            ("SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4", "0"),
+            ("SARAGOSSA_RUST_FLINT_MOE_COOP", "0"),
+            ("SARAGOSSA_RUST_FLINT_MOE_COOP_TILED", "0"),
+            ("SARAGOSSA_SAMPLER_TOPK_SCAN", "0"),
+            ("SARAGOSSA_SAMPLING_TOPK_SCAN", "0"),
+        ];
+        const NEW: [(&str, &str); 4] = [
+            ("SARAGOSSA_RUST_SMALL_NAX_GEMM", "x4"),
+            ("SARAGOSSA_RUST_MOE_COOP_TILED", "0"),
+            ("SARAGOSSA_GPU_SAMPLER_TOPK_SCAN", "0"),
+            ("SARAGOSSA_CPU_SAMPLER_TOPK_SCAN", "0"),
+        ];
+        match std::env::var(CHILD).as_deref() {
+            Ok("default") => {
+                assert!(flint_prefill_kv_bf16_store_enabled());
+                assert_eq!(small_nax_gemm(Flint), Some(X3));
+                assert_eq!(small_nax_gemm(QwenMoe), Some(X4));
+                assert_eq!(small_nax_gemm(Other), None);
+                assert!(prefill_resident_gemma4_enabled());
+                assert!(flint_moe_coop_enabled());
+                assert!(flint_moe_coop_tiled_enabled());
+                assert!(sampler_topk_scan_enabled());
+                assert!(sampling_topk_scan_enabled());
+                return;
+            }
+            Ok("old") => {
+                assert!(!flint_prefill_kv_bf16_store_enabled());
+                assert_eq!(small_nax_gemm(Flint), None);
+                assert_eq!(small_nax_gemm(QwenMoe), Some(X3));
+                assert_eq!(small_nax_gemm(Other), Some(X3));
+                assert!(!prefill_resident_gemma4_enabled());
+                assert!(!flint_moe_coop_enabled());
+                assert!(!flint_moe_coop_tiled_enabled());
+                assert!(!sampler_topk_scan_enabled());
+                assert!(!sampling_topk_scan_enabled());
+                return;
+            }
+            Ok("new") => {
+                for family in [Flint, QwenMoe, Other] {
+                    assert_eq!(small_nax_gemm(family), Some(X4));
+                }
+                assert!(!flint_moe_coop_tiled_enabled());
+                assert!(!sampler_topk_scan_enabled());
+                assert!(!sampling_topk_scan_enabled());
+                return;
+            }
+            _ => {}
+        }
+        for (mode, set) in [("default", &[][..]), ("old", &OLD[..]), ("new", &NEW[..])] {
+            let mut command = std::process::Command::new(
+                std::env::current_exe().expect("invariant: test binary"),
+            );
+            command
+                .args([
+                    "--exact",
+                    "runtime_flags::tests::merged_flags_keep_defaults_and_old_names",
+                ])
+                .env(CHILD, mode);
+            for (name, _) in OLD.iter().chain(&NEW) {
+                command
+                    .env_remove(name)
+                    .env_remove(name.replacen("SARAGOSSA_", "RETI_", 1));
+            }
+            for (name, value) in set {
+                command.env(name, value);
+            }
+            let output = command.output().expect("invariant: test subprocess");
+            assert!(
+                output.status.success(),
+                "mode={mode}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
     /// These flags were once read only under `RETI_`, so the canonical
     /// `SARAGOSSA_` name was ignored. Both spellings must flip every default.
     #[cfg(gpu_metal)]
@@ -4224,8 +4430,8 @@ pub(crate) fn with_tts_sampler_partial_topk<T>(enabled: bool, work: impl FnOnce(
 /// logits par threadgroup, fusion en une simdgroup) au lieu des 20 réductions
 /// par bloc de 256 et de la fusion sérielle. Même top-k trié, donc même
 /// token ; un logit NaN, infini ou égal à -FLT_MAX rend la main aux kernels
-/// historiques sur le GPU. Défaut ON ; `SARAGOSSA_SAMPLER_TOPK_SCAN=0`
-/// rétablit le chemin historique.
+/// historiques sur le GPU. Défaut ON ; `SARAGOSSA_GPU_SAMPLER_TOPK_SCAN=0`
+/// rétablit le chemin historique (old name `SARAGOSSA_SAMPLER_TOPK_SCAN`).
 ///
 /// Contrat : la régularité est jugée sur la valeur classée, donc APRÈS le
 /// softcap (`cap * tanh(x / cap)`), comme le chemin historique qui classe
@@ -4238,7 +4444,13 @@ pub(crate) fn sampler_topk_scan_enabled() -> bool {
         return enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SAMPLER_TOPK_SCAN", true))
+    *ENABLED.get_or_init(|| {
+        env_flag_renamed(
+            "SARAGOSSA_GPU_SAMPLER_TOPK_SCAN",
+            &["SARAGOSSA_SAMPLER_TOPK_SCAN"],
+            true,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -4261,14 +4473,21 @@ pub(crate) fn with_sampler_topk_scan<T>(enabled: bool, work: impl FnOnce() -> T)
 /// probabilités (seuil sur la clé `total_cmp` du k-ième) au lieu de
 /// `select_nth_unstable` sur 248k couples. `by_rank` est un ordre total strict :
 /// mêmes rangs, même ordre, au bit près. Défaut ON ;
-/// `SARAGOSSA_SAMPLING_TOPK_SCAN=0` rétablit la sélection historique.
+/// `SARAGOSSA_CPU_SAMPLER_TOPK_SCAN=0` rétablit la sélection historique (old
+/// name `SARAGOSSA_SAMPLING_TOPK_SCAN`).
 pub(crate) fn sampling_topk_scan_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = SAMPLING_TOPK_SCAN_OVERRIDE.with(std::cell::Cell::get) {
         return enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SAMPLING_TOPK_SCAN", true))
+    *ENABLED.get_or_init(|| {
+        env_flag_renamed(
+            "SARAGOSSA_CPU_SAMPLER_TOPK_SCAN",
+            &["SARAGOSSA_SAMPLING_TOPK_SCAN"],
+            true,
+        )
+    })
 }
 
 #[cfg(test)]

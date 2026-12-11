@@ -49,7 +49,7 @@ impl KernelProfile {
 
     #[cfg(gpu_metal)]
     pub(crate) fn for_legacy_executor() -> Self {
-        environment().for_preset(super::LEGACY_PRESET.get().copied())
+        environment().for_preset(crate::runtime_preset::LEGACY_PRESET.get().copied())
     }
 
     #[cfg(test)]
@@ -149,10 +149,12 @@ impl KernelEnvironment {
     }
 
     fn for_model_dir(&self, model_dir: &Path) -> KernelProfile {
-        self.for_preset(super::runtime_preset_for_model_dir(model_dir))
+        self.for_preset(crate::runtime_preset::runtime_preset_for_model_dir(
+            model_dir,
+        ))
     }
 
-    fn for_preset(&self, preset: Option<super::RuntimePreset>) -> KernelProfile {
+    fn for_preset(&self, preset: Option<crate::runtime_preset::RuntimePreset>) -> KernelProfile {
         let profile = self.explicit.unwrap_or_else(|| {
             preset.map_or(KernelOptProfile::Default, |preset| {
                 KernelOptProfile::parse(preset.opt_profile)
