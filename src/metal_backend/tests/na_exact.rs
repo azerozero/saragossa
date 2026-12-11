@@ -99,6 +99,12 @@ fn na_exact_error_and_cost() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
+    // Same probe as the production selection: without the NA library
+    // (no `metal_tensor`, MPP), the exact path is never selected.
+    if executor.na_gemm_coop_qb_tiled.is_none() {
+        eprintln!("exact NA unavailable (no NA library / metal_tensor): test skipped");
+        return Ok(());
+    }
     let device = &executor.device;
     let library = super::pipelines::compile_library(
         device,
@@ -241,6 +247,12 @@ fn na_exact_encode_matches_f64() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
+    // Same probe as the production selection: without the NA library
+    // (no `metal_tensor`, MPP), the exact path is never selected.
+    if executor.na_gemm_coop_qb_tiled.is_none() {
+        eprintln!("exact NA unavailable (no NA library / metal_tensor): test skipped");
+        return Ok(());
+    }
     let (m, n, k) = (70, 128, 512);
     for (bits, gs) in [(8, 64), (4, 128), (5, 32)] {
         let (packed, scales, biases, dense) = na_exact_weight(n, k, bits, gs, 11);
