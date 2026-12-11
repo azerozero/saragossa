@@ -83,9 +83,9 @@ the 256k cells have no CI). Ratios D / u4ls on medians:
 | 256k | q8 | 0.84 | 1.01 | 63.4 / 67.9 | fail |
 
 D fails the E0 runtime criterion (decode >= 0.97 x u4ls) in all six cells,
-prefill stays within the 1.10 limit. The q8 cells show a lower peak-memory
-reading than bf16 in none of them (q8 is higher here); this is the raw
-`time -l` figure, and the cause was not investigated. KV bf16 vs q8 output ids
+prefill stays within the 1.10 limit. The q8 cells show a higher peak-memory
+reading than bf16 in every pair; this is the raw `time -l` figure and the
+cause was not investigated. KV bf16 vs q8 output ids
 are identical in 5 of 6 model/context pairs (D at 64k differs). Nothing is
 enabled from C4.
 
