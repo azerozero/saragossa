@@ -4140,6 +4140,111 @@ kernel void linear_attn_conv_norm_gates_k4_dk128_batch_f32(
     }
 }
 
+// Flash-Next (`qwen4_exp`) variant of the batched conv + norms + gates: per
+// token, the same arithmetic as the single-row sequence `linear_attn_conv_silu_k4_f32`
+// then `linear_attn_norm_gates_l2_dk128_f32` (l2 norm `x/√(Σx²+ε)`, ε = 1e-6
+// unscaled, q times `scales.x = d^-½`, k times `scales.y = 1`), so a batch of
+// rows gives the bits of the replay (rows_exact.rs). The conv taps follow the
+// single-row kernel's order: the three state rows, then the token itself.
+static inline float linear_attn_conv_k4_l2_batch_channel(
+    device const float* qkv,
+    device const float* conv_weight,
+    device const float* conv_state0,
+    uint conv_dim,
+    uint qkv_stride,
+    uint channel,
+    uint token
+) {
+    const uint w = channel * 4u;
+    float tap[4];
+    for (int k = 0; k < 4; k++) {
+        const int p = int(token) - 3 + k;
+        tap[k] = p >= 0 ? qkv[uint(p) * qkv_stride + channel]
+                        : conv_state0[uint(p + 3) * conv_dim + channel];
+    }
+    float acc = 0.0f;
+    acc += tap[0] * conv_weight[w];
+    acc += tap[1] * conv_weight[w + 1u];
+    acc += tap[2] * conv_weight[w + 2u];
+    acc += tap[3] * conv_weight[w + 3u];
+    return acc / (1.0f + exp(-acc));
+}
+
+kernel void linear_attn_conv_norm_gates_k4_dk128_l2_batch_f32(
+    device const float* qkv [[buffer(0)]],
+    device const float* beta_input [[buffer(1)]],
+    device const float* gate_input [[buffer(2)]],
+    device const float* conv_weight [[buffer(3)]],
+    device const float* conv_state0 [[buffer(4)]],
+    device const float* a_log [[buffer(5)]],
+    device const float* dt_bias [[buffer(6)]],
+    device float* conv_out [[buffer(7)]],
+    device float* q_norm [[buffer(8)]],
+    device float* k_norm [[buffer(9)]],
+    device float* beta [[buffer(10)]],
+    device float* decay [[buffer(11)]],
+    constant uint4& dims [[buffer(12)]],
+    constant float2& scales [[buffer(13)]],
+    constant uint& batch [[buffer(14)]],
+    constant uint2& strides [[buffer(15)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    const uint key_heads = dims.x;
+    const uint value_heads = dims.y;
+    if (dims.z != 128u || dims.w != 128u) {
+        return;
+    }
+    const uint item = tg.x;
+    const uint token = tg.y;
+    if (token >= batch) {
+        return;
+    }
+    const uint key_dim = key_heads * 128u;
+    const uint conv_dim = (2u * key_dim) + (value_heads * 128u);
+    const uint qrow = token * key_dim;
+    const uint crow = token * conv_dim;
+    const uint grow = token * value_heads;
+    const uint qkv_stride = strides.x;
+    const uint gin = token * strides.y;
+
+    if (item < key_heads) {
+        const uint base = item * 128u;
+        float q[4];
+        float k[4];
+        float q_ss = 0.0f;
+        float k_ss = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = base + lane + 32u * i;
+            q[i] = linear_attn_conv_k4_l2_batch_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, c, token);
+            k[i] = linear_attn_conv_k4_l2_batch_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, key_dim + c, token);
+            q_ss += q[i] * q[i];
+            k_ss += k[i] * k[i];
+        }
+        const float q_inv = rsqrt(simd_sum(q_ss) + 1.0e-6f) * scales.x;
+        const float k_inv = rsqrt(simd_sum(k_ss) + 1.0e-6f) * scales.y;
+        for (uint i = 0u; i < 4u; ++i) {
+            q_norm[qrow + base + lane + 32u * i] = q[i] * q_inv;
+            k_norm[qrow + base + lane + 32u * i] = k[i] * k_inv;
+        }
+    }
+
+    if (item < value_heads) {
+        const uint vbase = (2u * key_dim) + (item * 128u) + lane;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = vbase + 32u * i;
+            conv_out[crow + c] = linear_attn_conv_k4_l2_batch_channel(qkv, conv_weight, conv_state0, conv_dim, qkv_stride, c, token);
+        }
+        if (lane == 0u) {
+            const float b = beta_input[gin + item];
+            beta[grow + item] = 1.0f / (1.0f + exp(-b));
+            const float dt_arg = gate_input[gin + item] + dt_bias[item];
+            const float dt = (dt_arg > 20.0f) ? dt_arg : log(1.0f + exp(dt_arg));
+            decay[grow + item] = exp(-exp(a_log[item]) * dt);
+        }
+    }
+}
+
 // Fait glisser conv_state de `batch` tokens : fenêtre des 3 derniers tokens de la
 // séquence, les tokens négatifs venant de l'état d'entrée. `in_place` (dims.w) lit
 // l'état dans state_out même (chaque thread lit ses trois valeurs avant d'écrire) ;
@@ -5245,6 +5350,41 @@ kernel void linear_attn_rms_gate_batch_dv128_f32(
     gated[idx1] = y1 * inv * norm_weight[lane + 32u] * (z1 / (1.0f + exp(-z1)));
     gated[idx2] = y2 * inv * norm_weight[lane + 64u] * (z2 / (1.0f + exp(-z2)));
     gated[idx3] = y3 * inv * norm_weight[lane + 96u] * (z3 / (1.0f + exp(-z3)));
+}
+
+// Batched (grid.y = token) variant of `linear_attn_rms_gate_sigmoid_dv128_f32`,
+// same per-token arithmetic: `y·rsqrt(mean(y²)+ε)·w·σ(z)`.
+kernel void linear_attn_rms_gate_sigmoid_batch_dv128_f32(
+    device const float* y [[buffer(0)]],
+    device const float* z [[buffer(1)]],
+    device const float* norm_weight [[buffer(2)]],
+    device float* gated [[buffer(3)]],
+    constant uint3& dims [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant uint& z_stride [[buffer(6)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    #pragma METAL fp contract(off)
+    const uint value_head = tg.x;
+    const uint token = tg.y;
+    if (value_head >= dims.x || token >= dims.z || dims.y != 128u) {
+        return;
+    }
+    const uint base = token * dims.x * 128u + value_head * 128u;
+    const uint zbase = token * z_stride + value_head * 128u;
+    float v[4];
+    float ss = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = y[base + lane + 32u * i];
+        ss += v[i] * v[i];
+    }
+    const float inv = rsqrt(simd_sum(ss) / 128.0f + eps);
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint col = lane + 32u * i;
+        const float zg = z[zbase + col];
+        gated[base + col] = v[i] * inv * norm_weight[col] * (1.0f / (1.0f + exp(-zg)));
+    }
 }
 
 kernel void affine_gather_matmul_rhs_t_u32_f32(

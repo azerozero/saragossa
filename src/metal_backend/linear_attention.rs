@@ -2931,10 +2931,9 @@ impl MetalExecutor {
         // Chantier 3' : conv/normes/gates et rms-gate batchés sur les lignes (kernels
         // du prefill), delta et captures par ligne. La conv lit l'état initial et les
         // captures le glissent elles-mêmes ; l'état n'avance qu'après les captures.
-        // NOTE: The batched conv/norm/rms-gate kernels lack the Flash-Next l2/sigmoid
-        // variant; its rows take the per-row path, which supports it.
-        let batched = !spec.l2_qk_sigmoid_gate
-            && spec.conv_kernel_dim == 4
+        // Flash-Next (l2/σ) has its own batched conv/norm and rms-gate kernels,
+        // with the bits of the single-row sequence.
+        let batched = spec.conv_kernel_dim == 4
             && spec.key_head_dim == 128
             && spec.value_head_dim == 128
             && linear_delta_dk128_enabled()

@@ -876,7 +876,12 @@ impl MetalExecutor {
             checked_u32(spec.value_head_dim, "linear-attn batch value dim")?,
         ];
         let inv = (spec.key_head_dim as f32).powf(-0.5);
-        let scales = [inv * inv, inv];
+        // Same scales as the single-row kernels: l2 (Flash-Next) q·d^-½, k·1.
+        let scales = if spec.l2_qk_sigmoid_gate {
+            [inv, 1.0]
+        } else {
+            [inv * inv, inv]
+        };
         let groups = spec.num_key_heads.max(spec.num_value_heads);
         let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "lin batch key_dim")?;
         let value_dim = checked_len(
@@ -885,15 +890,16 @@ impl MetalExecutor {
             "lin batch value_dim",
         )?;
         let conv_dim = 2 * key_dim + value_dim;
-        if spec.l2_qk_sigmoid_gate {
+        if spec.l2_qk_sigmoid_gate && tree.is_some() {
             return Err(InferError::Metal(
-                "linear-attn : variante l2/σ (Flash-Next) non prise en charge par ce kernel"
-                    .to_string(),
+                "linear-attn : variante l2/σ (Flash-Next) sans kernel en arbre".to_string(),
             ));
         }
         let batch_u32 = checked_u32(batch, "linear-attn batch")?;
         encoder.set_compute_pipeline_state(if tree.is_some() {
             &self.linear_attn_conv_norm_gates_k4_dk128_tree_f32
+        } else if spec.l2_qk_sigmoid_gate {
+            &self.linear_attn_conv_norm_gates_k4_dk128_l2_batch_f32
         } else {
             &self.linear_attn_conv_norm_gates_k4_dk128_batch_f32
         });
@@ -1396,13 +1402,11 @@ impl MetalExecutor {
             checked_u32(spec.value_head_dim, "linear-attn value head dim")?,
             checked_u32(batch, "linear-attn rms batch")?,
         ];
-        if spec.l2_qk_sigmoid_gate {
-            return Err(InferError::Metal(
-                "linear-attn : variante l2/σ (Flash-Next) non prise en charge par ce kernel"
-                    .to_string(),
-            ));
-        }
-        encoder.set_compute_pipeline_state(&self.linear_attn_rms_gate_batch_dv128_f32);
+        encoder.set_compute_pipeline_state(if spec.l2_qk_sigmoid_gate {
+            &self.linear_attn_rms_gate_sigmoid_batch_dv128_f32
+        } else {
+            &self.linear_attn_rms_gate_batch_dv128_f32
+        });
         encoder.set_buffer(0, Some(y_buffer), 0);
         encoder.set_buffer(1, Some(z_buffer), z_offset);
         encoder.set_buffer(2, Some(norm_weight_buffer), 0);
