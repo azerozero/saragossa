@@ -521,6 +521,22 @@ impl MetalExecutor {
                     weight.group_size(),
                 )?;
             }
+            AffineMatmulKernel::QmmNaExact => self.encode_affine_qmm_na_exact_buffers(
+                encoder,
+                lhs_buffer,
+                &packed_buffer,
+                packed_offset,
+                &scales_buffer,
+                scales_offset,
+                &biases_buffer,
+                biases_offset,
+                output_buffer,
+                batch,
+                in_dim,
+                *out_dim,
+                weight.group_size(),
+                weight.bits(),
+            )?,
             AffineMatmulKernel::QmmNaU8Gs128 => self.encode_affine_qmm_na_qb_u8_buffers(
                 encoder,
                 lhs_buffer,
