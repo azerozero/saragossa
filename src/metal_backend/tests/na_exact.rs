@@ -194,6 +194,7 @@ fn na_exact_error_and_cost() -> Result<()> {
             ("a", "a: 3 bf16 pieces"),
             ("b", "b: 2 f16 pieces, 2^e prescale"),
             ("c", "c: 2 bf16 pieces"),
+            ("d", "d: 1 bf16 piece (epilogue cost)"),
         ] {
             let split = pso(&format!("na_exact_split_{variant}_gs{gs}"))?;
             let gemm = pso(&format!("gemm_nax_qb_exact_{variant}_u{bits}_gs{gs}"))?;

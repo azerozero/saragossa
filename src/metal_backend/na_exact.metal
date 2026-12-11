@@ -37,6 +37,13 @@ template <typename T> struct NaxExactT {
   static void load_a(thread metal::vec<T,8>& dst, const device T* src,
                      uint m_base, uint k_base, uint K, uint M) {
     short2 sc = NaxFrag::get_coord();
+    if (m_base + 16u <= M) {
+      const device T* p = src + (m_base + uint(sc.y)) * K + k_base + uint(sc.x);
+      for (short i = 0; i < 2; i++)
+        for (short j = 0; j < 4; j++)
+          dst[i * 4 + j] = p[(i * 8) * K + j];
+      return;
+    }
     for (short i = 0; i < 2; i++) {
       uint row = m_base + uint(sc.y) + uint(i) * 8u;
       const device T* p = src + row * K + k_base + uint(sc.x);
@@ -114,21 +121,27 @@ static void na_exact_load_codes(threadgroup T* Ws, const device uint* Bp, uint n
   uint nl = lid >> 1u;
   uint kl0 = (lid & 1u) * 32u;
   uint nn = n0 + nl;
-  threadgroup T* dst = Ws + nl * BKP + kl0;
+  threadgroup metal::vec<T,8>* dst = (threadgroup metal::vec<T,8>*)(Ws + nl * BKP + kl0);
   if (nn >= N) {
-    for (uint j = 0; j < 32u; j++) { dst[j] = T(0.0f); }
+    for (uint w = 0; w < 4u; w++) { dst[w] = metal::vec<T,8>(T(0.0f)); }
     return;
   }
   // 32 codes = BITS whole words (k0 + kl0 is a multiple of 32).
   const device uint* src = Bp + nn * (K * BITS / 32u) + (k0 + kl0) * BITS / 32u;
   uint words[BITS];
   for (uint i = 0; i < BITS; i++) { words[i] = src[i]; }
-  for (uint j = 0; j < 32u; j++) {
-    uint bit = j * BITS;
-    uint word = bit / 32u, shift = bit % 32u;
-    uint q = words[word] >> shift;
-    if (shift + BITS > 32u) { q |= words[word + 1u] << (32u - shift); }
-    dst[j] = T(float(q & ((1u << BITS) - 1u)));
+  _Pragma("clang loop unroll(full)")
+  for (uint w = 0; w < 4u; w++) {
+    metal::vec<T,8> out;
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 8u; j++) {
+      uint bit = (w * 8u + j) * BITS;
+      uint word = bit / 32u, shift = bit % 32u;
+      uint q = words[word] >> shift;
+      if (shift + BITS > 32u) { q |= words[word + 1u] << (32u - shift); }
+      out[j] = T(float(q & ((1u << BITS) - 1u)));
+    }
+    dst[w] = out;
   }
 }
 
@@ -175,6 +188,7 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
   uint groups = K / GS;
   metal::vec<float,8> c[4];
   metal::vec<float,8> pa[P][4];
+  _Pragma("clang loop unroll(full)")
   for (uint f = 0; f < 4u; f++) {
     c[f] = float(0);
     for (uint i = 0; i < P; i++) { pa[i][f] = float(0); }
@@ -182,10 +196,12 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
   for (uint k = 0; k < K; k += BK) {
     na_exact_load_codes<T, BITS>(Ws, Bp, n0, k, N, K, lid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
     for (uint kk = 0; kk < BK; kk += 16u) {
       metal::vec<T,8> b0, b1;
       NaxExactT<T>::load_b_tg(b0, Ws + ns * BKP + kk, int(BKP));
       NaxExactT<T>::load_b_tg(b1, Ws + (ns + 16u) * BKP + kk, int(BKP));
+      _Pragma("clang loop unroll(full)")
       for (uint i = 0; i < P; i++) {
         const device T* Xi = X + i * M * K;
         metal::vec<T,8> a0, a1;
@@ -197,12 +213,15 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
       uint end = k + kk + 16u;
       if (end % GS == 0u) {
         uint g = end / GS - 1u;
+        _Pragma("clang loop unroll(full)")
         for (uint f = 0; f < 4u; f++) {
           // Smallest piece first.
           metal::vec<float,8> sum = pa[P - 1u][f];
+          _Pragma("clang loop unroll(full)")
           for (int i = int(P) - 2; i >= 0; i--) { sum += pa[i][f]; }
           uint mb = m0 + (f >> 1u) * 16u, nb = n0 + ns + (f & 1u) * 16u;
           na_exact_affine(c[f], sum, sums, rscale, Bs, Bb, mb, nb, M, N, g, groups);
+          _Pragma("clang loop unroll(full)")
           for (uint i = 0; i < P; i++) { pa[i][f] = float(0); }
         }
       }
@@ -222,18 +241,21 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
     gemm_nax_qb_exact<T, BITS, GS, P>(device const T*, device const uint*, device const bfloat*, \
     device const bfloat*, device float*, constant uint3&, device const float*, \
     device const float*, uint2, uint, uint);
-// Variants: a = 3 bf16 pieces, b = 2 f16 pieces (prescaled), c = 2 bf16 pieces.
+// Variants: a = 3 bf16 pieces, b = 2 f16 pieces (prescaled), c = 2 bf16 pieces,
+// d = 1 bf16 piece (cost of the factored epilogue alone, not an exact path).
 #define NA_EXACT_GS(GS) \
   NA_EXACT_SPLIT(na_exact_split_a_gs##GS, bfloat, 3, GS) \
   NA_EXACT_SPLIT(na_exact_split_b_gs##GS, half, 2, GS) \
-  NA_EXACT_SPLIT(na_exact_split_c_gs##GS, bfloat, 2, GS)
+  NA_EXACT_SPLIT(na_exact_split_c_gs##GS, bfloat, 2, GS) \
+  NA_EXACT_SPLIT(na_exact_split_d_gs##GS, bfloat, 1, GS)
 NA_EXACT_GS(32)
 NA_EXACT_GS(64)
 NA_EXACT_GS(128)
 #define NA_EXACT_BITS_GS(BITS, GS) \
   NA_EXACT_GEMM(gemm_nax_qb_exact_a_u##BITS##_gs##GS, bfloat, BITS, GS, 3) \
   NA_EXACT_GEMM(gemm_nax_qb_exact_b_u##BITS##_gs##GS, half, BITS, GS, 2) \
-  NA_EXACT_GEMM(gemm_nax_qb_exact_c_u##BITS##_gs##GS, bfloat, BITS, GS, 2)
+  NA_EXACT_GEMM(gemm_nax_qb_exact_c_u##BITS##_gs##GS, bfloat, BITS, GS, 2) \
+  NA_EXACT_GEMM(gemm_nax_qb_exact_d_u##BITS##_gs##GS, bfloat, BITS, GS, 1)
 #define NA_EXACT_BITS(BITS) NA_EXACT_BITS_GS(BITS, 32) NA_EXACT_BITS_GS(BITS, 64) \
   NA_EXACT_BITS_GS(BITS, 128)
 NA_EXACT_BITS(3)
