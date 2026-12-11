@@ -42,8 +42,23 @@ pub(crate) struct PowerConfig {
     pub(crate) mode: Power,
     /// GPU target (°C): average in quiet/auto, readable maximum in guarded.
     pub(crate) temp_c: f64,
-    /// Plafond de puissance système moyenne (W).
-    pub(crate) watts: f64,
+    /// Mean system power cap (W) set by `--power-watts`; `None` = mode default
+    /// (see [`PowerConfig::cap_watts`]).
+    pub(crate) watts: Option<f64>,
+}
+
+impl PowerConfig {
+    /// Effective cap: explicit value, else [`DEFAULT_WATTS`] in quiet/auto and
+    /// no cap in guarded. `PSTR` is the whole machine (CPU, display, other
+    /// processes); under inference it reads 52-175 W on an M5 Max, so a default
+    /// 30 W cap in guarded mode held the share at 10-20 % for good (C3 v4).
+    pub(crate) fn cap_watts(&self) -> Option<f64> {
+        match (self.watts, self.mode) {
+            (Some(watts), _) => Some(watts),
+            (None, Power::Guarded) => None,
+            (None, _) => Some(DEFAULT_WATTS),
+        }
+    }
 }
 
 /// NOTE: calibrés sur M5 Max (27B-4bit, 6 à 13 min de génération, n = 3) :
@@ -57,7 +72,7 @@ impl Default for PowerConfig {
         Self {
             mode: Power::Default,
             temp_c: DEFAULT_TEMP_C,
-            watts: DEFAULT_WATTS,
+            watts: None,
         }
     }
 }
@@ -80,7 +95,7 @@ pub(crate) fn apply_flag(config: &mut PowerConfig, flag: &str, value: &str) -> R
     match flag {
         "--power" => config.mode = parse_mode(value)?,
         "--power-temp-c" => config.temp_c = parse_bounded(flag, value, 30.0, 105.0)?,
-        "--power-watts" => config.watts = parse_bounded(flag, value, 5.0, 300.0)?,
+        "--power-watts" => config.watts = Some(parse_bounded(flag, value, 5.0, 300.0)?),
         other => return Err(format!("option d'alimentation inconnue : {other}")),
     }
     Ok(())
@@ -148,12 +163,15 @@ impl Regulator {
             self.share = FALLBACK_SHARE;
             return self.share;
         }
+        let cap = config.cap_watts();
         let watts = (!self.watts.is_empty())
             .then(|| self.watts.iter().sum::<f64>() / self.watts.len() as f64);
         let hot = reading.temp_c.is_some_and(|t| t >= config.temp_c)
-            || watts.is_some_and(|w| w >= config.watts);
+            || watts.zip(cap).is_some_and(|(w, cap)| w >= cap);
         let cool = reading.temp_c.is_none_or(|t| t <= config.temp_c - HYST_C)
-            && watts.is_none_or(|w| w <= config.watts * POWER_MARGIN);
+            && watts
+                .zip(cap)
+                .is_none_or(|(w, cap)| w <= cap * POWER_MARGIN);
         self.share = if hot {
             self.share.saturating_sub(STEP_DOWN).max(MIN_SHARE)
         } else if cool {
@@ -391,10 +409,10 @@ mod sensors {
         }
         match &smc {
             Some(smc) => eprintln!(
-                "saragossa power: mode {:?}, GPU ≤ {} °C, système ≤ {} W ({} capteurs GPU, {} ventilateurs)",
+                "saragossa power: mode {:?}, GPU ≤ {} °C, système ≤ {:?} W ({} capteurs GPU, {} ventilateurs)",
                 config.mode,
                 config.temp_c,
-                config.watts,
+                config.cap_watts(),
                 smc.gpu_keys.len(),
                 smc.fan_keys.len()
             ),
@@ -520,7 +538,7 @@ mod tests {
     const QUIET: PowerConfig = PowerConfig {
         mode: Power::Quiet,
         temp_c: DEFAULT_TEMP_C,
-        watts: DEFAULT_WATTS,
+        watts: None,
     };
 
     fn reading(temp_c: Option<f64>, watts: Option<f64>) -> Reading {
@@ -584,6 +602,22 @@ mod tests {
             r.push(QUIET, reading(Some(50.0), None)),
             FALLBACK_SHARE + STEP_UP
         );
+    }
+
+    #[test]
+    fn cap_defaults_per_mode() {
+        let config = |mode, watts| PowerConfig {
+            mode,
+            temp_c: DEFAULT_TEMP_C,
+            watts,
+        };
+        assert_eq!(config(Power::Quiet, None).cap_watts(), Some(DEFAULT_WATTS));
+        assert_eq!(config(Power::Auto, None).cap_watts(), Some(DEFAULT_WATTS));
+        assert_eq!(config(Power::Guarded, None).cap_watts(), None);
+        assert_eq!(config(Power::Guarded, Some(40.0)).cap_watts(), Some(40.0));
+        let mut flagged = config(Power::Guarded, None);
+        assert_eq!(apply_flag(&mut flagged, "--power-watts", "45"), Ok(()));
+        assert_eq!(flagged.cap_watts(), Some(45.0));
     }
 
     #[test]

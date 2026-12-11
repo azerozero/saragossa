@@ -46,7 +46,11 @@ for thermal overshoot on real hardware.
 The controller uses the maximum of the readable SMC GPU sensors, its slope over
 the latest readings and `NSProcessInfo.thermalState`. It slows down before the
 target, suspends new Metal submissions close to it and resumes them gradually
-after two seconds below the target minus 5 °C. An Apple `critical` state also
+after two seconds below the target minus 5 °C. After a thermal pause it keeps
+the share its regulator reached; only a start, a sensor gap or a stale
+reading restarts at 10 %. Unlike quiet mode, guarded mode applies no system
+power cap unless `--power-watts` (`serve.power_watts`) is given: `PSTR`
+counts the whole machine and reads 52-175 W under inference on an M5 Max. An Apple `critical` state also
 closes admission. Fans stay managed by macOS. Kernels and numerical choices are
 unchanged.
 
