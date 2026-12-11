@@ -1,8 +1,8 @@
 //! Row prefill of the Flash-Next trunk: `rows` prompt tokens per command
 //! buffer. The MoE, the DeltaNet and the QSA projections run as row batches
 //! (weights read once per chunk); each hyper-connection phase is one dispatch
-//! over contiguous rows (row twins of the decode kernels); PLE and the causal
-//! QSA core stay per row, through the decode kernels.
+//! over contiguous rows (row twins of the decode kernels), and so is each step
+//! of the causal QSA core ([`super::super::qsa_rows`]); PLE stays per row.
 //! No head is computed: the last prompt token goes through [`FlashNextSession::step`].
 
 use metal::{Buffer, MTLResourceOptions};
@@ -16,6 +16,7 @@ use super::super::hc::{
     INJECT_CHUNKS,
 };
 use super::super::ple::{encode_ple_at, stage_rows};
+use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState};
 use crate::metal_backend::{commit_and_wait_with, post_dispatch_barrier, write_f32_buffer};
@@ -61,6 +62,8 @@ struct RowBuffers {
     /// QSA projections of all rows (`q|gate`, k, v, indexer qk), then the
     /// gated attention of each row before the batched `o_proj`.
     qsa: [Buffer; 5],
+    /// Intermediates of the batched QSA core.
+    qsa_rows: QsaRowsScratch,
 }
 
 impl FlashNextSession {
@@ -99,6 +102,13 @@ impl FlashNextSession {
             qsa: self
                 .qsa_row_scratch()
                 .map(|b| zeros(&self.executor, rows * b.length() as usize / 4)),
+            qsa_rows: QsaRowsScratch::new(
+                |n| zeros(&self.executor, n),
+                rows,
+                self.qsa_dims,
+                self.indexer_dims,
+                self.capacity,
+            ),
         }
     }
 
@@ -396,7 +406,30 @@ impl FlashNextSession {
                         [q_gate, k, v],
                         Some((&indexer.qk_proj, qk)),
                     )?;
-                    for r in 0..rows {
+                    let mut layer = QsaRowsLayer {
+                        arena: &self.arena,
+                        kernels: &self.kernels,
+                        executor: &self.executor,
+                        kv,
+                        weights: w,
+                        indexer,
+                        state: indexer_state,
+                        dims: self.qsa_dims,
+                        idx: self.indexer_dims,
+                    };
+                    let batched = qsa_rows_enabled() && layer.supported(base, rows);
+                    if batched {
+                        layer.encode(
+                            encoder,
+                            &buffers.qsa_rows,
+                            [q_gate, k, v, qk],
+                            gated,
+                            base,
+                            rows,
+                        )?;
+                    }
+                    let kv = layer.kv;
+                    for r in (0..rows).filter(|_| !batched) {
                         for (rows_buffer, one) in [q_gate, k, v, qk].into_iter().zip(&row_scratch) {
                             let len = one.length() as usize / 4;
                             self.executor.encode_copy_with_offsets(
