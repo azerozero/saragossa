@@ -1051,7 +1051,9 @@ thread_local! {
 /// the bits of the one-row kernel; not covered: the dense bf16 GEMM
 /// (`DenseBf16` weights) and the opt-in `SARAGOSSA_RUST_QMV_U8_DOT4` one-row
 /// kernel, whose sum order differs from the two-row qmm2.
-/// The Flash-Next row prefill runs in it to match the replay at any chunk size.
+/// The Flash-Next row prefill runs in it to match the replay at any chunk size;
+/// the exact NA GEMM (`b`, gated by K2) is its default inside the scope, and
+/// `SARAGOSSA_RUST_NA_EXACT=off` restores the bit identity with the replay.
 pub(crate) fn with_row_exact_matmuls<R>(encode: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {

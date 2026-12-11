@@ -165,6 +165,8 @@ use self::core::*;
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
 pub(crate) use self::eligibility::with_row_exact_matmuls;
 pub(crate) use self::flags::resident_concurrent_enabled;
+#[cfg(test)]
+pub(crate) use self::flags::with_na_exact_variant;
 pub(crate) use self::lightbatch_duo::{
     begin_expert_indices_collection, take_expert_indices_collection, DuoSampleParams,
 };

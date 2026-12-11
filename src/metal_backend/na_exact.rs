@@ -1,4 +1,5 @@
-//! Exact-weight NA GEMM, opt-in (`SARAGOSSA_RUST_NA_EXACT`), see
+//! Exact-weight NA GEMM (`SARAGOSSA_RUST_NA_EXACT`, default `b` in the row-exact
+//! scope of the Flash-Next row prefill, off elsewhere), see
 //! `na_exact.metal`. The integer codes go through the MMA, the affine factor
 //! is applied per group in f32, and the activations are split into residual
 //! pieces (f32-level error against an f64 reference). Not bit-equal to the
@@ -100,7 +101,7 @@ impl MetalExecutor {
         bits: usize,
     ) -> Result<()> {
         let variant = super::flags::na_exact_variant()
-            .ok_or_else(|| InferError::Config("na_exact: SARAGOSSA_RUST_NA_EXACT is off".into()))?;
+            .ok_or_else(|| InferError::Config("na_exact: exact NA is off on this path".into()))?;
         if !can_use_na_exact_buffers(batch, in_dim, out_dim, group_size, bits) {
             return Err(InferError::Dimension(format!(
                 "na_exact: unsupported shape batch={batch} in={in_dim} out={out_dim} gs={group_size} bits={bits}"
