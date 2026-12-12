@@ -1,20 +1,26 @@
 #[test]
 fn decision_noncausal_gqa_d256_reads_suffix() -> Result<()> {
-    if test_executor()?.is_none() { return Ok(()); }
+    if test_executor()?.is_none() {
+        return Ok(());
+    }
     crate::runtime_flags::with_decision_noncausal(|| {
         let executor = MetalExecutor::new()?;
         let unsupported = Tensor::from_vec(vec![1, 512], vec![0.0; 512])?;
-        assert!(executor.noncausal_attention_prefill(&unsupported, &unsupported, &unsupported, 1, 1).is_err());
-        // Non-multiple des tuiles NAX, GQA 4:1 comme THX-02. Q=K=0 rend
-        // le softmax uniforme ; seule la dernière clé contient une valeur.
+        assert!(executor
+            .noncausal_attention_prefill(&unsupported, &unsupported, &unsupported, 1, 1)
+            .is_err());
+        // Non-multiple of the NAX tiles, GQA 4:1 like THX-02. Q=K=0 makes
+        // the softmax uniform; only the last key holds a value.
         for seq in [128, 513] {
-            let q = Tensor::from_vec(vec![seq, 1024], vec![0.0;seq*1024])?;
-            let k = Tensor::from_vec(vec![seq, 256], vec![0.0;seq*256])?;
-            let mut values = vec![0.0;seq*256];
-            values[(seq-1)*256..].fill(2.0);
-            let v = Tensor::from_vec(vec![seq,256], values)?;
-            let got = executor.noncausal_attention_prefill(&q,&k,&v,4,1)?;
-            for &x in got.data() { assert!((x - 2.0/seq as f32).abs() < 1e-5); }
+            let q = Tensor::from_vec(vec![seq, 1024], vec![0.0; seq * 1024])?;
+            let k = Tensor::from_vec(vec![seq, 256], vec![0.0; seq * 256])?;
+            let mut values = vec![0.0; seq * 256];
+            values[(seq - 1) * 256..].fill(2.0);
+            let v = Tensor::from_vec(vec![seq, 256], values)?;
+            let got = executor.noncausal_attention_prefill(&q, &k, &v, 4, 1)?;
+            for &x in got.data() {
+                assert!((x - 2.0 / seq as f32).abs() < 1e-5);
+            }
         }
         Ok(())
     })
@@ -157,8 +163,8 @@ fn cpu_noncausal_attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize) -> 
     Tensor::from_vec(vec![seq, dim], out)
 }
 
-/// Référence CPU de l'attention prefill CAUSALE : chaque requête n'attend que les
-/// positions `row_k <= row_q` (masque causal), softmax complet, produit V.
+/// CPU reference of the CAUSAL prefill attention: each query only attends to the
+/// positions `row_k <= row_q` (causal mask), full softmax, product V.
 fn cpu_causal_attention(q: &Tensor, k: &Tensor, v: &Tensor, heads: usize) -> Result<Tensor> {
     cpu_causal_attention_gqa(q, k, v, heads, heads)
 }
@@ -175,7 +181,7 @@ fn cpu_causal_attention_gqa(
     let (v_seq, v_dim) = v.as_matrix()?;
     if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
-            "cpu causal attention heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
+            "cpu causal attention invalid heads q_heads={q_heads}, kv_heads={kv_heads}"
         )));
     }
     if k_seq != seq || v_seq != seq || kv_dim != v_dim {
@@ -188,13 +194,13 @@ fn cpu_causal_attention_gqa(
     }
     if dim % q_heads != 0 {
         return Err(InferError::Dimension(format!(
-            "cpu causal attention q_dim={dim} incompatible avec q_heads={q_heads}"
+            "cpu causal attention q_dim={dim} incompatible with q_heads={q_heads}"
         )));
     }
     let head_dim = dim / q_heads;
     if kv_dim != kv_heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "cpu causal attention kv_dim={kv_dim} incompatible avec kv_heads={kv_heads} head_dim={head_dim}"
+            "cpu causal attention kv_dim={kv_dim} incompatible with kv_heads={kv_heads} head_dim={head_dim}"
         )));
     }
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -246,7 +252,7 @@ fn cpu_causal_attention_selected_rows_gqa(
     let (v_seq, v_dim) = v.as_matrix()?;
     if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
-            "cpu causal selected heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
+            "cpu causal selected invalid heads q_heads={q_heads}, kv_heads={kv_heads}"
         )));
     }
     if k_seq != seq || v_seq != seq || kv_dim != v_dim {
@@ -259,13 +265,13 @@ fn cpu_causal_attention_selected_rows_gqa(
     }
     if dim % q_heads != 0 {
         return Err(InferError::Dimension(format!(
-            "cpu causal selected q_dim={dim} incompatible avec q_heads={q_heads}"
+            "cpu causal selected q_dim={dim} incompatible with q_heads={q_heads}"
         )));
     }
     let head_dim = dim / q_heads;
     if kv_dim != kv_heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "cpu causal selected kv_dim={kv_dim} incompatible avec kv_heads={kv_heads} head_dim={head_dim}"
+            "cpu causal selected kv_dim={kv_dim} incompatible with kv_heads={kv_heads} head_dim={head_dim}"
         )));
     }
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -320,7 +326,7 @@ fn assert_causal_rows_close(
     for (row, expected) in expected_rows {
         if *row >= seq || expected.len() != dim {
             return Err(InferError::Dimension(format!(
-                "ligne attendue row={row} len={} incompatible avec [{seq},{dim}]",
+                "row expected row={row} len={} incompatible with [{seq},{dim}]",
                 expected.len()
             )));
         }
@@ -361,7 +367,7 @@ fn causal_attention_inputs(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "helper Metal de test: tenseurs, têtes et pipeline testé restent explicites"
+    reason = "Metal test helper: tensors, heads and tested pipeline stay explicit"
 )]
 fn causal_attention_prefill_with_pipeline(
     executor: &MetalExecutor,
@@ -388,7 +394,7 @@ fn causal_attention_prefill_with_pipeline(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "helper Metal de test: grille et paramètres du pipeline restent explicites"
+    reason = "Metal test helper: grid and pipeline parameters stay explicit"
 )]
 fn causal_attention_prefill_with_pipeline_grid(
     executor: &MetalExecutor,
@@ -417,7 +423,7 @@ fn causal_attention_prefill_with_pipeline_grid(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "helper Metal de test: grille complète et tenseurs restent explicites"
+    reason = "Metal test helper: full grid and tensors stay explicit"
 )]
 fn causal_attention_prefill_with_pipeline_grid_rows(
     executor: &MetalExecutor,
@@ -436,7 +442,7 @@ fn causal_attention_prefill_with_pipeline_grid_rows(
     let (v_seq, v_dim) = v.as_matrix()?;
     if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
-            "test causal attention heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
+            "test causal attention invalid heads q_heads={q_heads}, kv_heads={kv_heads}"
         )));
     }
     if k_seq != seq || v_seq != seq || k_dim != v_dim {
@@ -449,7 +455,7 @@ fn causal_attention_prefill_with_pipeline_grid_rows(
     }
     if q_dim % q_heads != 0 || k_dim % kv_heads != 0 {
         return Err(InferError::Dimension(format!(
-            "test causal attention dims incompatibles q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
+            "test causal attention incompatible dims q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
         )));
     }
     let head_dim = q_dim / q_heads;
@@ -464,7 +470,7 @@ fn causal_attention_prefill_with_pipeline_grid_rows(
     let q_buffer = executor.upload_f32_buffer(q.data(), "test_causal_q")?;
     let k_buffer = executor.upload_f32_buffer(k.data(), "test_causal_k")?;
     let v_buffer = executor.upload_f32_buffer(v.data(), "test_causal_v")?;
-    let output_len = checked_len(seq, q_dim, "test sortie attention causale")?;
+    let output_len = checked_len(seq, q_dim, "test causal attention output")?;
     let output_buffer = executor.uncached_f32_buffer(output_len, "test_causal_out")?;
     let dims = [
         checked_u32(seq, "test causal seq")?,
@@ -512,7 +518,7 @@ fn causal_attention_prefill_with_steel_d256_pipeline(
     let (v_seq, v_dim) = v.as_matrix()?;
     if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
-            "test steel causal attention heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
+            "test steel causal attention invalid heads q_heads={q_heads}, kv_heads={kv_heads}"
         )));
     }
     if k_seq != seq || v_seq != seq || k_dim != v_dim {
@@ -525,7 +531,7 @@ fn causal_attention_prefill_with_steel_d256_pipeline(
     }
     if q_dim % q_heads != 0 || k_dim % kv_heads != 0 {
         return Err(InferError::Dimension(format!(
-            "test steel causal attention dims incompatibles q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
+            "test steel causal attention incompatible dims q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
         )));
     }
     let head_dim = q_dim / q_heads;
@@ -540,7 +546,7 @@ fn causal_attention_prefill_with_steel_d256_pipeline(
     let q_buffer = executor.upload_f32_buffer(q.data(), "test_steel_causal_q")?;
     let k_buffer = executor.upload_f32_buffer(k.data(), "test_steel_causal_k")?;
     let v_buffer = executor.upload_f32_buffer(v.data(), "test_steel_causal_v")?;
-    let output_len = checked_len(seq, q_dim, "test sortie steel attention causale")?;
+    let output_len = checked_len(seq, q_dim, "test causal attention steel output")?;
     let output_buffer = executor.uncached_f32_buffer(output_len, "test_steel_causal_out")?;
     let spec = PrefillAttentionSpec {
         seq,
@@ -586,11 +592,11 @@ fn causal_attention_prefill_with_steel_d256_pipeline(
     Tensor::from_vec(vec![seq, q_dim], output)
 }
 
-/// Verrouille le prefill causal aux frontières utiles :
-/// `seq <= 256` (court), `257..=2048` (mid scores[2048]) et `>2048` (long
-/// recalculé inchangé depuis le tronc). Le test CPU couvre les frontières
-/// 256/2048 ; le test bit-exact ci-dessous prouve que mid conserve l'ordre
-/// arithmétique du kernel court à la frontière commune.
+/// Locks the causal prefill at the useful boundaries:
+/// `seq <= 256` (short), `257..=2048` (mid scores[2048]) and `>2048` (long,
+/// recomputed, unchanged since the trunk). The CPU test covers the
+/// 256/2048 boundaries; the bit-exact test below proves that mid keeps the
+/// arithmetic order of the short kernel at the shared boundary.
 #[test]
 fn causal_attention_prefill_matches_cpu_across_256_boundary() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -640,21 +646,35 @@ fn causal_attention_prefill_mid_is_bit_identical_to_short_at_256() -> Result<()>
     Ok(())
 }
 
-/// Le long conserve les bits du mid et écrit aussi la moitié haute de d512.
+/// The long kernel keeps the bits of mid and also writes the upper half of d512.
 #[test]
 fn causal_attention_prefill_long_d512_matches_mid_and_cpu() -> Result<()> {
     let executor = MetalExecutor::new()?;
     for seq in [256, 257] {
         let (q, k, v) = causal_attention_inputs(seq, 2, 1, 512)?;
         let mid = causal_attention_prefill_with_pipeline(
-            &executor, &q, &k, &v, 2, 1, &executor.causal_attention_prefill_mid_f32, 256,
+            &executor,
+            &q,
+            &k,
+            &v,
+            2,
+            1,
+            &executor.causal_attention_prefill_mid_f32,
+            256,
         )?;
         let long = causal_attention_prefill_with_pipeline(
-            &executor, &q, &k, &v, 2, 1, &executor.causal_attention_prefill_long_d512_f32, 256,
+            &executor,
+            &q,
+            &k,
+            &v,
+            2,
+            1,
+            &executor.causal_attention_prefill_long_d512_f32,
+            256,
         )?;
         assert_bits_equal(mid.data(), long.data(), "prefill mid vs long");
     }
-    // Frontière du sélecteur puis longueur de la régression mesurée.
+    // Selector boundary, then the length of the measured regression.
     for seq in [2048, 2049, 4109] {
         let (q, k, v) = causal_attention_inputs(seq, 2, 1, 512)?;
         let got = executor.causal_attention_prefill(&q, &k, &v, 2, 1)?;
@@ -762,7 +782,7 @@ fn causal_attention_prefill_batch_long_is_scoped_to_27b_30b_35b() {
             ..base
         }
     ));
-    // 27B (24/4/256) : Steel depuis le 2026-10-21, au-delà de 256 tokens seulement.
+    // 27B (24/4/256): Steel since 2026-10-21, beyond 256 tokens only.
     assert!(attention::prefill_attn_steel_supported(
         PrefillAttentionSpec { ..base }
     ));
@@ -834,7 +854,7 @@ fn causal_attention_prefill_batch_long_matches_cpu_selected_rows_d128_d256() -> 
             &executor.causal_attention_prefill_batch_long_d256_f32,
             1.2e-3_f32,
         ),
-        // Facteur GQA 8 = celui du 35B (16 q-heads / 2 kv-heads), têtes réduites.
+        // GQA factor 8 = that of the 35B (16 q-heads / 2 kv-heads), reduced heads.
         (
             4096_usize,
             8_usize,
@@ -848,10 +868,10 @@ fn causal_attention_prefill_batch_long_matches_cpu_selected_rows_d128_d256() -> 
         let got = causal_attention_prefill_with_pipeline(
             &executor, &q, &k, &v, q_heads, kv_heads, pipeline, 32,
         )?;
-        // Lignes sondées selon le régime : frontières 2047/2048 quand la
-        // séquence les contient (cas long), sinon des lignes VALIDES du cas
-        // court/mid (seq=1024 : le levier 30B route aussi 257..=2048 sur ce
-        // kernel — conflit sémantique de rebase D-PLONG-B × D-NAPRE-2 corrigé).
+        // Rows probed according to the regime: boundaries 2047/2048 when the
+        // sequence contains them (long case), otherwise VALID rows of the
+        // short/mid case (seq=1024: the 30B lever also routes 257..=2048 to this
+        // kernel; semantic conflict of the rebase D-PLONG-B x D-NAPRE-2 fixed).
         let rows = if seq > 3000 {
             vec![0, 1, 2048, seq - 1]
         } else if seq > 2048 {
@@ -905,10 +925,10 @@ fn causal_attention_prefill_steel_d256_matches_cpu_selected_rows() -> Result<()>
     };
     let Some(pipeline) = executor.causal_attention_prefill_steel_d256_f32.as_ref() else {
         return Err(InferError::Metal(
-            "pipeline steel causal d256 indisponible".to_string(),
+            "causal steel d256 pipeline unavailable".to_string(),
         ));
     };
-    // (8, 1) couvre le 35B (facteur GQA 8), (24, 4) le 27B (facteur 6, head_dim 256).
+    // (8, 1) covers the 35B (GQA factor 8), (24, 4) the 27B (factor 6, head_dim 256).
     for (q_heads, kv_heads) in [(8_usize, 1_usize), (24, 4)] {
         for seq in [257_usize, 1025, 2049] {
             let (q, k, v) = causal_attention_inputs(seq, q_heads, kv_heads, 256)?;
@@ -928,9 +948,9 @@ fn causal_attention_prefill_steel_d256_matches_cpu_selected_rows() -> Result<()>
     Ok(())
 }
 
-/// Oracle CPU du scan GQA conservé après le retrait des kernels chunkés.
-/// Les longueurs 1,15,16,17,55 et l'état initial non nul restent couverts,
-/// avec la même tolérance absolue de 5e-4.
+/// CPU oracle of the GQA scan kept after the removal of the chunked kernels.
+/// The lengths 1,15,16,17,55 and the non-zero initial state stay covered,
+/// with the same absolute tolerance of 5e-4.
 #[test]
 fn gated_delta_seq_layout_gqa_matches_naive_oracle() -> Result<()> {
     use crate::linear_attention::tests::{
@@ -958,16 +978,16 @@ fn gated_delta_seq_layout_gqa_matches_naive_oracle() -> Result<()> {
         for (length_index, &steps) in CHUNK_BOUNDARY_LENGTHS.iter().enumerate() {
             let seed = 0x6d4a_0000 + (layout_index * 16 + length_index) as u64;
             let inputs = synthetic_gdn_inputs(config, steps, seed);
-            // conv_out interleavé [T, q̃‖k̃‖ṽ] : les zones q̃/k̃ restent du bruit
-            // (le kernel ne lit que la zone ṽ), la zone ṽ reçoit les v de l'oracle.
+            // interleaved conv_out [T, q̃‖k̃‖ṽ]: the q̃/k̃ zones stay noise
+            // (the kernel only reads the ṽ zone), the ṽ zone receives the oracle's v.
             let mut rng = DeterministicF32::new(seed ^ 0xc0de);
             let mut conv_out = rng.fill(steps * conv_dim, -1.0, 1.0);
             for t in 0..steps {
                 conv_out[t * conv_dim + 2 * key_dim..(t * conv_dim) + 2 * key_dim + value_dim]
                     .copy_from_slice(&inputs.v[t * value_dim..(t + 1) * value_dim]);
             }
-            // seq=17 traverse une frontière de chunk AVEC un S₀ non nul : le terme
-            // γ_i·(S₀·k_i) et le report d'état inter-chunk sont exercés ensemble.
+            // seq=17 crosses a chunk boundary WITH a non-zero S₀: the term
+            // γ_i·(S₀·k_i) and the inter-chunk state carry are exercised together.
             let initial_state = if steps == 17 {
                 rng.fill(state_len, -0.1, 0.1)
             } else {
@@ -1040,7 +1060,7 @@ fn gated_delta_seq_layout_gqa_matches_naive_oracle() -> Result<()> {
     Ok(())
 }
 
-// Conserver le cas long (300 pas) et sa tolérance de 5e-4 sur le scan sûr.
+// Keep the long case (300 steps) and its tolerance of 5e-4 on the safe scan.
 #[test]
 fn gated_delta_seq_layout_matches_scan_beyond_256() -> Result<()> {
     use crate::linear_attention::tests::{
@@ -1059,7 +1079,7 @@ fn gated_delta_seq_layout_matches_scan_beyond_256() -> Result<()> {
         conv_kernel_dim: 4,
         rms_eps: 1.0e-6,
     };
-    // seq=300 > 256 : traverse la frontière plafonnée par les autres tests de chunk.
+    // seq=300 > 256: crosses the boundary capped by the other chunk tests.
     let steps = 300_usize;
     let key_dim = config.key_dim()?;
     let value_dim = config.value_dim()?;
@@ -1067,14 +1087,14 @@ fn gated_delta_seq_layout_matches_scan_beyond_256() -> Result<()> {
     let state_len = config.num_value_heads * config.value_head_dim * config.key_head_dim;
     let seed = 0x0035_b300;
     let inputs = synthetic_gdn_inputs(config, steps, seed);
-    // conv_out interleavé [T, q̃‖k̃‖ṽ] : seule la zone ṽ est lue par le kernel.
+    // interleaved conv_out [T, q̃‖k̃‖ṽ]: only the ṽ zone is read by the kernel.
     let mut rng = DeterministicF32::new(seed ^ 0xc0de);
     let mut conv_out = rng.fill(steps * conv_dim, -1.0, 1.0);
     for t in 0..steps {
         conv_out[t * conv_dim + 2 * key_dim..(t * conv_dim) + 2 * key_dim + value_dim]
             .copy_from_slice(&inputs.v[t * value_dim..(t + 1) * value_dim]);
     }
-    // S₀ non nul : exerce le report d'état inter-chunk sur toute la longueur.
+    // Non-zero S₀: exercises the inter-chunk state carry over the whole length.
     let initial_state = rng.fill(state_len, -0.1, 0.1);
 
     let mut oracle_state = initial_state.clone();
@@ -1141,9 +1161,9 @@ fn gated_delta_seq_layout_matches_scan_beyond_256() -> Result<()> {
     Ok(())
 }
 
-// (e) Parité GPU vs CPU du gating top-k (« norm_topk_prob ») sur entrées
-// aléatoires seedées : mêmes tailles réalistes que le routage prod (jusqu'à
-// 128 experts / top-8), kernel réel via encode_topk_softmax.
+// (e) GPU vs CPU parity of the top-k gating ("norm_topk_prob") on seeded
+// random inputs: same realistic sizes as the prod routing (up to
+// 128 experts / top-8), real kernel via encode_topk_softmax.
 #[test]
 fn topk_softmax_gpu_matches_cpu_routing() -> Result<()> {
     use proptest::prelude::*;
@@ -1162,7 +1182,7 @@ fn topk_softmax_gpu_matches_cpu_routing() -> Result<()> {
                 Just(top_k),
             )
         });
-    // RNG déterministe : les cas sont seedés, la reproduction est exacte.
+    // Deterministic RNG: the cases are seeded, reproduction is exact.
     let mut runner = TestRunner::deterministic();
     runner
         .run(&cases, |(logits, top_k)| {
@@ -1170,21 +1190,21 @@ fn topk_softmax_gpu_matches_cpu_routing() -> Result<()> {
                 .map_err(|error| TestCaseError::fail(error.to_string()))?;
             let (cpu_indices, cpu_scores) = cpu_topk_softmax_reference(&logits, top_k);
             prop_assert_eq!(gpu_indices.len(), top_k);
-            // Les égalités se départagent par indice des deux côtés, mais ±0.0
-            // diverge (total_cmp ordonne -0.0 < +0.0, le kernel les traite
-            // égaux) : on compare les LOGITS sélectionnés rang par rang, et les
-            // indices exacts seulement quand tous les logits sont distincts.
+            // Ties are broken by index on both sides, but ±0.0
+            // diverges (total_cmp orders -0.0 < +0.0, the kernel treats them as
+            // equal): we compare the selected LOGITS rank by rank, and the exact
+            // indices only when all the logits are distinct.
             for (rank, (&gpu_idx, &cpu_idx)) in gpu_indices.iter().zip(&cpu_indices).enumerate() {
                 prop_assert!(
                     (gpu_idx as usize) < logits.len(),
-                    "indice GPU hors plage: {}",
+                    "GPU index out of range: {}",
                     gpu_idx
                 );
                 let gpu_value = logits[gpu_idx as usize];
                 let cpu_value = logits[cpu_idx];
                 prop_assert!(
                     gpu_value == cpu_value,
-                    "rang {}: logit GPU {} != CPU {}",
+                    "rank {}: GPU logit {} != CPU {}",
                     rank,
                     gpu_value,
                     cpu_value
@@ -1200,29 +1220,29 @@ fn topk_softmax_gpu_matches_cpu_routing() -> Result<()> {
                     .iter()
                     .map(|&idx| idx as usize)
                     .collect::<Vec<_>>();
-                prop_assert_eq!(&gpu_as_usize, &cpu_indices, "sélection GPU != CPU");
+                prop_assert_eq!(&gpu_as_usize, &cpu_indices, "GPU != CPU selection");
             }
             let mut sum = 0.0_f32;
             for (rank, (gpu, cpu)) in gpu_scores.iter().zip(&cpu_scores).enumerate() {
                 prop_assert!(
                     (gpu - cpu).abs() <= 1.0e-5,
-                    "rang {}: score GPU {} vs CPU {}",
+                    "rank {}: GPU score {} vs CPU {}",
                     rank,
                     gpu,
                     cpu
                 );
                 sum += gpu;
             }
-            prop_assert!((sum - 1.0).abs() <= 1.0e-4, "somme GPU = {}", sum);
+            prop_assert!((sum - 1.0).abs() <= 1.0e-4, "GPU sum = {}", sum);
             Ok(())
         })
         .map_err(|error| InferError::Metal(format!("proptest topk GPU: {error}")))?;
     Ok(())
 }
 
-/// Routage sigmoïde flint GPU (`topk_sigmoid_f32`) contre l'oracle CPU
-/// `sigmoid_top_weights` : 256 experts top-6 comme flint, logits distincts puis
-/// scores saturés à 1,0 (égalités départagées par indice des deux côtés).
+/// Flint GPU sigmoid routing (`topk_sigmoid_f32`) against the CPU oracle
+/// `sigmoid_top_weights`: 256 experts top-6 like flint, distinct logits then
+/// scores saturated at 1.0 (ties broken by index on both sides).
 #[test]
 fn topk_sigmoid_gpu_matches_cpu_routing() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1258,13 +1278,13 @@ fn topk_sigmoid_gpu_matches_cpu_routing() -> Result<()> {
             .collect::<Vec<_>>();
         let gpu_scores = read_f32_buffer(&scores_buffer, top_k)?;
         let (cpu_indices, cpu_scores) = crate::mlp::sigmoid_top_weights(&logits, top_k);
-        assert_eq!(gpu_indices, cpu_indices, "sélection sigmoïde GPU != CPU");
+        assert_eq!(gpu_indices, cpu_indices, "sigmoid GPU != CPU selection");
         assert_close_eps(&gpu_scores, &cpu_scores, 1.0e-6);
     }
     Ok(())
 }
 
-/// Encode le kernel top-k réel sur `logits` et relit indices + scores.
+/// Encodes the real top-k kernel on `logits` and reads back indices + scores.
 fn gpu_topk_softmax(
     executor: &MetalExecutor,
     logits: &[f32],
@@ -1294,8 +1314,8 @@ fn gpu_topk_softmax(
     ))
 }
 
-/// Référence CPU du gating : tri stable décroissant (`total_cmp`) puis softmax
-/// restreint aux k logits max — miroir de `mlp::top_weights` et du kernel.
+/// CPU reference of the gating: stable descending sort (`total_cmp`) then softmax
+/// restricted to the k max logits, mirror of `mlp::top_weights` and of the kernel.
 fn cpu_topk_softmax_reference(logits: &[f32], top_k: usize) -> (Vec<usize>, Vec<f32>) {
     let mut indices: Vec<usize> = (0..logits.len()).collect();
     indices.sort_by(|left, right| logits[*right].total_cmp(&logits[*left]));
@@ -1313,13 +1333,13 @@ fn cpu_topk_softmax_reference(logits: &[f32], top_k: usize) -> (Vec<usize>, Vec<
     (indices, scores)
 }
 
-/// Oracle CPU du kernel NAX (Q/K/V arrondis en bf16 côté oracle aussi : reste
-/// l'accumulation f32 et P converti pour le MMA). (16, 2) couvre le 35B, (24, 4)
-/// le 27B ; les longueurs ≡ 17 et 45 mod 64 et les lignes 64k+16/32/48/63
-/// exercent les quatre groupes de lignes, la tuile Q partielle et le dernier bloc
-/// K partiel (`kL_rem`). Écart mesuré 2,5e-4 (M5 Max) : tolérance 1e-3, sous
-/// le poids d'une colonne fantôme au dernier bloc K (≈ 1/seq, 3,7e-3 à 273).
-/// Sans accélérateur neuronal, pipeline absent : ignoré.
+/// CPU oracle of the NAX kernel (Q/K/V rounded to bf16 on the oracle side too: the
+/// f32 accumulation and P converted for the MMA remain). (16, 2) covers the 35B, (24, 4)
+/// the 27B; lengths = 17 and 45 mod 64 and rows 64k+16/32/48/63
+/// exercise the four row groups, the partial Q tile and the last partial
+/// K block (`kL_rem`). Measured gap 2.5e-4 (M5 Max): tolerance 1e-3, under
+/// the weight of a phantom column at the last K block (about 1/seq, 3.7e-3 at 273).
+/// Without a neural accelerator, pipeline absent: skipped.
 #[test]
 fn causal_attention_prefill_nax_d256_matches_cpu_selected_rows() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -1368,23 +1388,23 @@ fn causal_attention_prefill_nax_d256_matches_cpu_selected_rows() -> Result<()> {
             }
         }
     }
-    eprintln!("nax d256 écart max contre CPU (entrées bf16) : {worst:e}");
-    assert!(worst <= NAX_D256_TOLERANCE, "écart {worst:e}");
+    eprintln!("nax d256 max gap against CPU (bf16 inputs): {worst:e}");
+    assert!(worst <= NAX_D256_TOLERANCE, "gap {worst:e}");
     Ok(())
 }
 
 const NAX_D256_TOLERANCE: f32 = 1.0e-3;
 
-/// Dernières `rows` lignes de `tensor` : les requêtes d'un morceau final.
+/// Last `rows` rows of `tensor`: the queries of a final chunk.
 fn tail_rows(tensor: &Tensor, rows: usize) -> Result<Tensor> {
     let (total, dim) = tensor.as_matrix()?;
     let start = checked_len(total - rows, dim, "test tail rows")?;
     Tensor::from_vec(vec![rows, dim], tensor.data()[start..].to_vec())
 }
 
-/// Attention NAX d256 d'un morceau : `q` porte les dernières lignes, `k`/`v`
-/// tout le préfixe (`q_l_off = kv_rows - seq`), via le pipeline courant de
-/// l'exécuteur.
+/// NAX d256 attention of a chunk: `q` carries the last rows, `k`/`v`
+/// the whole prefix (`q_l_off = kv_rows - seq`), via the current pipeline of
+/// the executor.
 fn nax_chunk_attention(
     executor: &MetalExecutor,
     q: &Tensor,
@@ -1436,14 +1456,14 @@ fn nax_chunk_attention(
     read_f32_buffer(&output_buffer, output_len)
 }
 
-/// Variantes de tuilage du NAX d256 contre l'oracle CPU (entrées bf16, même
-/// tolérance que `bq64`) sur des morceaux 27B : requêtes et clés aux frontières
-/// 31/32/33 et 63/64/65 des tuiles, décalages non alignés et un bloc sans
-/// décalage. Chaque variante doit tenir dans 32 Kio de mémoire threadgroup et
-/// accepter ses `simdgroups × 32` threads ; sa grille head-major reste
-/// bit-identique. Écarts max mesurés (M5 Max) : contre le CPU 2,5e-4 pour les
-/// trois ; contre bq64, bk64 6,8e-5 (ordre du softmax online changé) et bq128
-/// 0 (mêmes tuiles K par ligne, blocs causaux en plus entièrement masqués).
+/// Tiling variants of the NAX d256 against the CPU oracle (bf16 inputs, same
+/// tolerance as `bq64`) on 27B chunks: queries and keys at the boundaries
+/// 31/32/33 and 63/64/65 of the tiles, unaligned offsets and a block with no
+/// offset. Each variant must fit in 32 KiB of threadgroup memory and
+/// accept its `simdgroups x 32` threads; its head-major grid stays
+/// bit-identical. Max gaps measured (M5 Max): against the CPU 2.5e-4 for the
+/// three; against bq64, bk64 6.8e-5 (online softmax order changed) and bq128
+/// 0 (same K tiles per row, plus fully masked causal blocks).
 #[test]
 fn nax_d256_variants_match_cpu_oracle() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -1495,8 +1515,10 @@ fn nax_d256_variants_match_cpu_oracle() -> Result<()> {
             &absolute,
         )?;
         assert!(
-            expected.iter().all(|(_, row)| row.iter().all(|value| value.is_finite())),
-            "oracle CPU non fini"
+            expected
+                .iter()
+                .all(|(_, row)| row.iter().all(|value| value.is_finite())),
+            "CPU oracle not finite"
         );
         let mut reference: Option<Vec<f32>> = None;
         for (index, (name, shape)) in variants.iter().enumerate() {
@@ -1512,19 +1534,19 @@ fn nax_d256_variants_match_cpu_oracle() -> Result<()> {
                         },
                     );
                 let Some(nax) = executor.causal_attention_prefill_steel_nax_d256.as_ref() else {
-                    // Seule la référence bq64 en grille normale peut manquer
-                    // (GPU sans accélérateur) ; une fois compilée, toute
-                    // spécialisation absente est une régression.
+                    // Only the reference bq64 on the normal grid may be missing
+                    // (GPU without an accelerator); once compiled, any
+                    // missing specialization is a regression.
                     assert!(
                         index == 0 && !head_major,
-                        "{name} head_major={head_major}: pipeline NAX non compilé"
+                        "{name} head_major={head_major}: NAX pipeline not compiled"
                     );
                     return Ok(());
                 };
                 let threads = shape.simdgroups * 32;
                 assert!(
                     nax.pipeline.static_threadgroup_memory_length() <= 32 * 1024,
-                    "{name}: mémoire threadgroup {}",
+                    "{name}: threadgroup memory {}",
                     nax.pipeline.static_threadgroup_memory_length()
                 );
                 assert!(
@@ -1536,18 +1558,18 @@ fn nax_d256_variants_match_cpu_oracle() -> Result<()> {
                     &executor, &q, &k, &v, q_heads, kv_heads,
                 )?);
             }
-            // `f32::max` ignore NaN : sans ce contrôle, une sortie NaN
-            // passerait les écarts à zéro.
+            // `f32::max` ignores NaN: without this check, a NaN output
+            // would bring the gaps to zero.
             assert!(
                 grids.iter().flatten().all(|value| value.is_finite()),
-                "{name}: sortie non finie (seq={seq} kv={kv_rows})"
+                "{name}: output not finite (seq={seq} kv={kv_rows})"
             );
             assert!(
                 grids[0]
                     .iter()
                     .zip(&grids[1])
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "{name}: grille head-major non bit-identique (seq={seq} kv={kv_rows})"
+                "{name}: head-major grid not bit-identical (seq={seq} kv={kv_rows})"
             );
             let got = grids.swap_remove(0);
             let dim = q_heads * 256;
@@ -1569,21 +1591,21 @@ fn nax_d256_variants_match_cpu_oracle() -> Result<()> {
     }
     for (index, (name, _)) in variants.iter().enumerate() {
         eprintln!(
-            "nax d256 {name}: écart max CPU {:e}, contre bq64 {:e}",
+            "nax d256 {name}: max CPU gap {:e}, against bq64 {:e}",
             worst_cpu[index], worst_bq64[index]
         );
         assert!(
             worst_cpu[index] <= NAX_D256_TOLERANCE,
-            "{name}: écart CPU {:e}",
+            "{name}: CPU gap {:e}",
             worst_cpu[index]
         );
     }
     Ok(())
 }
 
-/// La grille `(H, NQ)` ne change que l'ordre de lancement des threadgroups :
-/// sortie bit-identique à `(NQ, H)` sur un morceau 27B (24/4 têtes) de 1 100
-/// requêtes après 948 positions (tuile Q partielle, `q_l_off` non aligné).
+/// The `(H, NQ)` grid only changes the launch order of the threadgroups:
+/// output bit-identical to `(NQ, H)` on a 27B chunk (24/4 heads) of 1100
+/// queries after 948 positions (partial Q tile, unaligned `q_l_off`).
 #[test]
 fn nax_d256_head_major_grid_is_bit_identical() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -1604,8 +1626,8 @@ fn nax_d256_head_major_grid_is_bit_identical() -> Result<()> {
                 },
             );
         if executor.causal_attention_prefill_steel_nax_d256.is_none() {
-            // Seule la grille normale peut manquer (GPU sans accélérateur).
-            assert!(!head_major, "spécialisation head-major non compilée");
+            // Only the normal grid may be missing (GPU without an accelerator).
+            assert!(!head_major, "head-major specialization not compiled");
             return Ok(());
         }
         outputs.push(nax_chunk_attention(
@@ -1614,20 +1636,20 @@ fn nax_d256_head_major_grid_is_bit_identical() -> Result<()> {
     }
     assert!(
         outputs.iter().flatten().all(|value| value.is_finite()),
-        "sortie NAX non finie"
+        "NAX output not finite"
     );
     let differing = outputs[0]
         .iter()
         .zip(&outputs[1])
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    assert_eq!(differing, 0, "grille head-major non bit-identique");
+    assert_eq!(differing, 0, "head-major grid not bit-identical");
     Ok(())
 }
 
-/// Le gated delta NAX de MLX (16/32 et 16/48 têtes) suit la récurrence
-/// séquentielle `naive_gdn_reference`, y et état final, aux frontières de
-/// morceau et au-delà de 256 tokens, avec un état initial non nul.
+/// The MLX NAX gated delta (16/32 and 16/48 heads) follows the sequential
+/// recurrence `naive_gdn_reference`, y and final state, at the chunk
+/// boundaries and beyond 256 tokens, with a non-zero initial state.
 #[test]
 fn gated_delta_nax_matches_naive_oracle() -> Result<()> {
     use crate::linear_attention::tests::{
@@ -1650,14 +1672,14 @@ fn gated_delta_nax_matches_naive_oracle() -> Result<()> {
             executor.gated_delta_nax_hk16_hv48.is_some()
         };
         if !enabled {
-            assert!(!available, "NAX hv{hv} compilé malgré le flag désactivé");
-            eprintln!("oracle NAX hv{hv} désactivé par flag");
+            assert!(!available, "NAX hv{hv} compiled despite the disabled flag");
+            eprintln!("NAX hv{hv} oracle disabled by flag");
             continue;
         }
         if !available {
             assert!(
                 !executor.na_library_available_for_test(),
-                "NAX hv{hv} absent sur GPU compatible"
+                "NAX hv{hv} absent on a compatible GPU"
             );
             continue;
         }
@@ -1746,7 +1768,7 @@ fn gated_delta_nax_matches_naive_oracle() -> Result<()> {
                 spec,
             );
             encoder.end_encoding();
-            assert!(encoded?, "gated delta NAX hors périmètre");
+            assert!(encoded?, "NAX gated delta out of scope");
             commit_and_wait(cb)?;
             let gpu_y = read_f32_buffer(&y_buf, steps * value_dim)?;
             let gpu_state = read_f32_buffer(&state_buf, state_len)?;
@@ -1785,23 +1807,23 @@ fn gated_delta_nax_matches_naive_oracle() -> Result<()> {
             assert_close_eps(&gpu_y, &seq_y, 5.0e-4);
             assert_close_eps(&gpu_state, &seq_state, 5.0e-4);
         }
-        eprintln!("gated delta NAX hv{hv}: écart max {max_err:e}");
+        eprintln!("NAX gated delta hv{hv}: max gap {max_err:e}");
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "microbench NAX d256 du dernier morceau de prefill (GPU idle)"]
+#[ignore = "NAX d256 microbench of the last prefill chunk (idle GPU)"]
 fn nax_d256_chunk_microbench() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    // Forme du 27B : 24 têtes Q, 4 KV, d256, morceaux de 4096.
+    // 27B shape: 24 Q heads, 4 KV, d256, chunks of 4096.
     const SEQ: usize = 4096;
     const Q_HEADS: usize = 24;
     const HEAD_DIM: usize = 256;
-    // `SARAGOSSA_TEST_NAX_KV_HEADS=24` : une tête KV par tête Q (six fois plus
-    // de K/V distinct, même calcul) pour départager mémoire et calcul.
+    // `SARAGOSSA_TEST_NAX_KV_HEADS=24`: one KV head per Q head (six times more
+    // distinct K/V, same compute) to separate memory from compute.
     let kv_heads: usize = crate::runtime_flags::env_var("SARAGOSSA_TEST_NAX_KV_HEADS")
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(4);
@@ -1844,12 +1866,15 @@ fn nax_d256_chunk_microbench() -> Result<()> {
             enc.end_encoding();
             commit_and_wait(cb)?;
         }
-        // Requêtes aux positions [kv_rows - SEQ, kv_rows) : clés vues en moyenne.
+        // Queries at positions [kv_rows - SEQ, kv_rows): keys seen on average.
         let attended = (kv_rows - SEQ / 2) as f64;
         let flops = 4.0 * (Q_HEADS * HEAD_DIM * SEQ) as f64 * attended;
         for (label, bf16_kv) in [
-            ("conversion + noyau", None),
-            ("noyau seul (miroir)", Some([mirror[0].as_ref(), mirror[1].as_ref()])),
+            ("conversion + kernel", None),
+            (
+                "kernel alone (mirror)",
+                Some([mirror[0].as_ref(), mirror[1].as_ref()]),
+            ),
         ] {
             let mut best = f64::MAX;
             for _ in 0..4 {

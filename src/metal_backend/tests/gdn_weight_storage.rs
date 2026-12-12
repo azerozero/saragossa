@@ -32,7 +32,7 @@ fn gdn_storage_weights<'a>(
 }
 
 #[test]
-#[ignore = "device Metal requis ; exécuter aussi avec SARAGOSSA_RUST_LINEAR_FULL_CONCAT=0"]
+#[ignore = "requires a Metal device; also run with SARAGOSSA_RUST_LINEAR_FULL_CONCAT=0"]
 fn gdn_storage_full_or_z_beta_gate() -> Result<()> {
     let metal = MetalExecutor::new()?;
     metal.prepare_cpu_weight_release();
@@ -59,7 +59,7 @@ fn gdn_storage_full_or_z_beta_gate() -> Result<()> {
     );
     drop(cache);
 
-    // QKV u8 et z/b/a u4 : full échoue, mais le concat de repli reste valide.
+    // QKV u8 and z/b/a u4: full fails, but the fallback concat stays valid.
     let mut qkv_u8 = gdn_storage_linear(8)?;
     qkv_u8.move_packed_to_metal_shared(&metal)?;
     let mixed = metal
@@ -98,31 +98,31 @@ fn gdn_storage_views(weight: &AffineQuantizedTensor) -> [Buffer; 3] {
         weight.biases_metal_view(),
     ]
     .map(|view| {
-        let (buffer, _) = view.expect("invariant: poids partagé");
+        let (buffer, _) = view.expect("invariant: shared weight");
         buffer.clone()
     })
 }
 
 #[expect(
     unsafe_code,
-    reason = "vérifie que seul le test retient l'ancienne allocation"
+    reason = "checks that only the test retains the old allocation"
 )]
 fn gdn_storage_retain_count(buffer: &Buffer) -> Result<NSUInteger> {
     use metal::objc::Message;
-    // SAFETY: le buffer retient un objet Metal vivant ; retainCount ne prend
-    // aucun argument et retourne un NSUInteger. Aucun envoi GPU n'est en vol.
+    // SAFETY: the buffer retains a live Metal object; retainCount takes no
+    // argument and returns an NSUInteger. No GPU submission is in flight.
     unsafe { (*buffer.as_ptr().cast::<Object>()).send_message(Sel::register("retainCount"), ()) }
-        .map_err(|error| InferError::Metal(format!("retainCount : {error:?}")))
+        .map_err(|error| InferError::Metal(format!("retainCount: {error:?}")))
 }
 
 #[test]
-#[ignore = "device Metal requis ; exécuter aussi avec SARAGOSSA_RUST_LINEAR_FULL_CONCAT=0"]
+#[ignore = "requires a Metal device; also run with SARAGOSSA_RUST_LINEAR_FULL_CONCAT=0"]
 fn gdn_storage_qkv_z_alias_bytes_and_owners() -> Result<()> {
     for (bits, is_z) in [(4, false), (4, true), (8, false), (8, true)] {
         let metal = MetalExecutor::new()?;
         metal.prepare_cpu_weight_release();
         let mut attention = gdn_storage_attention(bits)?;
-        // Remplit les trois caches historiques avant le passage single-copy.
+        // Fills the three historical caches before the single-copy switch.
         let _ = metal.resolve_linear_weight_buffers(
             if is_z {
                 attention.resident_weights().in_proj_z.weight()
@@ -234,10 +234,10 @@ fn gdn_storage_qkv_z_alias_bytes_and_owners() -> Result<()> {
         } = &resolved
             .full
             .as_ref()
-            .expect("invariant: concat retenu")
+            .expect("invariant: retained concat")
             .in_proj
         else {
-            return Err(InferError::Config("concat non affine".to_string()));
+            return Err(InferError::Config("non-affine concat".to_string()));
         };
         if linear_full_concat_enabled() {
             for (unit, concat) in after.iter().zip([packed, scales, biases]) {
@@ -245,7 +245,7 @@ fn gdn_storage_qkv_z_alias_bytes_and_owners() -> Result<()> {
             }
             let MetalLinearAttnResidentPairWeights::Split { first, second } = &resolved.qkv_z
             else {
-                return Err(InferError::Config("QKV/z n'est plus split".to_string()));
+                return Err(InferError::Config("QKV/z is no longer split".to_string()));
             };
             let MetalLinearWeightBuffers::AffineQuantized {
                 packed,
@@ -256,7 +256,7 @@ fn gdn_storage_qkv_z_alias_bytes_and_owners() -> Result<()> {
                 ..
             } = (if is_z { second } else { first })
             else {
-                return Err(InferError::Config("QKV/z non affine".to_string()));
+                return Err(InferError::Config("QKV/z non-affine".to_string()));
             };
             assert_eq!(packed.as_ptr(), after[0].as_ptr());
             assert_eq!(
@@ -276,8 +276,8 @@ fn gdn_storage_qkv_z_alias_bytes_and_owners() -> Result<()> {
                     }
                 }
             }
-            // Les seuls propriétaires restants des six anciennes allocations
-            // sont nos témoins : les lâcher libère réellement leur stockage.
+            // The only remaining owners of the six old allocations
+            // are our witnesses: dropping them really frees their storage.
             for old in before.iter().chain(&old_cache) {
                 assert_eq!(gdn_storage_retain_count(old)?, 1);
             }
@@ -302,11 +302,11 @@ fn gdn_storage_qkv_z_alias_bytes_and_owners() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis"]
+#[ignore = "Metal device required"]
 fn gdn_storage_no_alias_without_retained_full() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let mut attention = gdn_storage_attention(4)?;
-    // Le stockage CPU ne doit pas devenir bf16 à l'occasion de l'alias.
+    // CPU storage must not become bf16 because of the alias.
     metal.resolve_linear_attn_resident_dense_weights(attention.resident_weights())?;
     assert!(metal
         .retained_linear_attn_qkv_z_aliases(attention.resident_weights())?
@@ -318,7 +318,7 @@ fn gdn_storage_no_alias_without_retained_full() -> Result<()> {
         .clear();
     attention.move_packed_to_metal_shared(&metal)?;
     super::matmul::with_concat_vram_fraction_override(0.0, || -> Result<()> {
-        // Même un concat valide construit transitoirement n'autorise pas l'alias.
+        // Even a valid concat built transiently does not allow the alias.
         let _ = metal.resolve_linear_attn_resident_weights(attention.resident_weights())?;
         assert!(metal
             .concat_buffers
@@ -347,7 +347,7 @@ fn gdn_storage_no_alias_without_retained_full() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis ; validation transactionnelle des vues"]
+#[ignore = "requires a Metal device; transactional validation of the views"]
 fn gdn_storage_alias_failure_keeps_caches_and_owners() -> Result<()> {
     let metal = MetalExecutor::new()?;
     metal.prepare_cpu_weight_release();
@@ -377,8 +377,8 @@ fn gdn_storage_alias_failure_keeps_caches_and_owners() -> Result<()> {
         .lock()
         .expect("invariant: cache sain")
         .clone();
-    // QKV tient encore, mais la dernière vue de z échoue : aucune publication
-    // partielle des cinq premières vues ne doit atteindre le cache unitaire.
+    // QKV still fits, but the last view of z fails: no partial publication
+    // of the first five views may reach the unit cache.
     for entry in metal
         .concat_buffers
         .lock()

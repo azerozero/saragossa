@@ -1,14 +1,14 @@
-//! Dispatch des matmuls dont les poids sont déjà résidents sur le GPU.
+//! Dispatch of the matmuls whose weights are already resident on the GPU.
 
 use super::matmul_select::AffineMatmulKernel;
 use super::*;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatch Metal: buffers, dimensions et paramètres quantifiés restent explicites"
+    reason = "Metal dispatch: buffers, dimensions and quantized parameters stay explicit"
 )]
 impl MetalExecutor {
-    /// Encode un matmul résident avec des buffers de poids pré-résolus.
+    /// Encodes a resident matmul with pre-resolved weight buffers.
     #[inline]
     pub(crate) fn encode_matmul_weight_buffers(
         &self,
@@ -103,7 +103,7 @@ impl MetalExecutor {
     ) -> Result<usize> {
         if in_dim != rhs_in_dim {
             return Err(InferError::Dimension(format!(
-                "matmul Metal résolu x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
+                "resolved Metal matmul x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
             )));
         }
         if can_use_dense_qmv_fast(batch, in_dim, out_dim) {
@@ -222,7 +222,7 @@ impl MetalExecutor {
     ) -> Result<usize> {
         if in_dim != weight_in_dim {
             return Err(InferError::Dimension(format!(
-                "matmul Metal résolu quantifié x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
+                "resolved quantized Metal matmul x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
             )));
         }
         let dims = [
@@ -745,10 +745,10 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode `out = residual + W·x` (batch 1, u4/gs64, `in_dim % 512 == 0`,
-    /// `out_dim % 8 == 0`, offsets alignés) via le qmv u4 aligné résiduel (pairwise p2).
-    /// `Ok(false)` sans rien encoder si désactivé ou non éligible : l'appelant garde
-    /// qmv + `weighted_sum_add_topk`. Égalité exacte seulement avec un score 1.0.
+    /// Encodes `out = residual + W·x` (batch 1, u4/gs64, `in_dim % 512 == 0`,
+    /// `out_dim % 8 == 0`, aligned offsets) through the residual aligned u4 qmv (pairwise p2).
+    /// `Ok(false)` with nothing encoded if disabled or not eligible: the caller keeps
+    /// qmv + `weighted_sum_add_topk`. Exact equality only with a score of 1.0.
     pub(crate) fn encode_qmv_u4_residual_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1058,7 +1058,7 @@ impl MetalExecutor {
     }
 }
 
-/// Indique si `buffer` contient au moins `n` f32.
+/// Tells whether `buffer` holds at least `n` f32.
 #[cfg(feature = "tts")]
 fn f32_buffer_fits(buffer: &BufferRef, n: usize) -> bool {
     (n as u64)
@@ -1066,11 +1066,11 @@ fn f32_buffer_fits(buffer: &BufferRef, n: usize) -> bool {
         .is_some_and(|bytes| buffer.length() >= bytes)
 }
 
-/// Vue u6 gs64 alignée d'un poids : `(packed, scales, biases, offsets, dims)`
-/// si le qmv aligné u6 la traiterait, `None` sinon.
+/// Aligned u6 gs64 view of a weight: `(packed, scales, biases, offsets, dims)`
+/// if the aligned u6 qmv would handle it, `None` otherwise.
 #[allow(
     clippy::type_complexity,
-    reason = "vue locale des bindings du qmv aligné u6"
+    reason = "local view of the aligned u6 qmv bindings"
 )]
 #[cfg(feature = "tts")]
 fn aligned_u6_view(
@@ -1109,10 +1109,10 @@ fn aligned_u6_view(
         return Ok(None);
     }
     let dims = [
-        checked_u32(*out_dim, "qmv u6 fusionné out_dim")?,
-        checked_u32(in_dim, "qmv u6 fusionné in_dim")?,
-        checked_u32(*packed_cols, "qmv u6 fusionné packed_cols")?,
-        checked_u32(*groups, "qmv u6 fusionné groups")?,
+        checked_u32(*out_dim, "fused qmv u6 out_dim")?,
+        checked_u32(in_dim, "fused qmv u6 in_dim")?,
+        checked_u32(*packed_cols, "fused qmv u6 packed_cols")?,
+        checked_u32(*groups, "fused qmv u6 groups")?,
     ];
     Ok(Some((
         [
@@ -1126,22 +1126,22 @@ fn aligned_u6_view(
 }
 
 impl MetalExecutor {
-    /// Indique si `weight` est u6 gs64 aligné en entrée `in_dim`, condition des
-    /// qmv u6 fusionnés ci-dessous.
+    /// Tells whether `weight` is aligned u6 gs64 on input `in_dim`, the condition of the
+    /// fused u6 qmv below.
     #[cfg(feature = "tts")]
     pub(crate) fn is_aligned_u6_weight(weight: &MetalLinearWeightBuffers, in_dim: usize) -> bool {
         matches!(aligned_u6_view(weight, in_dim), Ok(Some(_)))
     }
 
-    /// qmv u6 gs64 aligné écrit à `output_offset` octets de `output_buffer`
-    /// (une ligne `[1, out_dim]` f32). Renvoie `false` sans rien encoder si le
-    /// poids sort du périmètre. Chaque ligne est calculée comme dans la
-    /// projection seule : trois appels sur q, k, v remplacent le QKV concaténé
-    /// sans copier les poids.
+    /// Aligned u6 gs64 qmv written at `output_offset` bytes of `output_buffer`
+    /// (one `[1, out_dim]` f32 row). Returns `false` with nothing encoded if the
+    /// weight is out of scope. Each row is computed as in the
+    /// projection alone: three calls on q, k, v replace the concatenated QKV
+    /// without copying the weights.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde `u32`.
+    /// Returns an error if a dimension overflows `u32`.
     #[cfg(feature = "tts")]
     pub(crate) fn encode_qmv_u6_at(
         &self,
@@ -1172,19 +1172,19 @@ impl MetalExecutor {
         Ok(true)
     }
 
-    /// gate + up + SwiGLU u6 en un dispatch (trame TTS du code predictor).
+    /// gate + up + SwiGLU u6 in one dispatch (TTS frame of the code predictor).
     ///
-    /// Chaque sortie vaut au bit près `swiglu(qmv(gate), qmv(up))` des kernels
-    /// séparés. Renvoie `false` sans rien encoder si un poids n'est pas u6 gs64
-    /// aligné, si les formes de gate et up diffèrent ou ne sortent pas
-    /// `out_dim`, ou si un buffer est trop court.
+    /// Each output equals, bit for bit, `swiglu(qmv(gate), qmv(up))` of the
+    /// separate kernels. Returns `false` with nothing encoded if a weight is not aligned
+    /// u6 gs64, if the gate and up shapes differ or do not output
+    /// `out_dim`, or if a buffer is too short.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde `u32`.
+    /// Returns an error if a dimension overflows `u32`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodeur Metal: buffers liés et dimensions vérifiées"
+        reason = "Metal encoder: bound buffers and checked dimensions"
     )]
     #[cfg(feature = "tts")]
     pub(crate) fn encode_gate_up_swiglu_u6_buffers(
@@ -1231,17 +1231,17 @@ impl MetalExecutor {
         Ok(true)
     }
 
-    /// qmv u6 suivi de `output = residual + qmv` en un dispatch, au bit près
-    /// le qmv aligné puis `weighted_sum_add_topk` à score 1. Renvoie `false`
-    /// sans rien encoder si le poids n'est pas u6 gs64 aligné, ne sort pas
-    /// `out_dim`, ou si un buffer est trop court.
+    /// u6 qmv followed by `output = residual + qmv` in one dispatch, bit for bit
+    /// the aligned qmv then `weighted_sum_add_topk` at score 1. Returns `false`
+    /// with nothing encoded if the weight is not aligned u6 gs64, does not output
+    /// `out_dim`, or if a buffer is too short.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde `u32`.
+    /// Returns an error if a dimension overflows `u32`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodeur Metal: buffers liés et dimensions vérifiées"
+        reason = "Metal encoder: bound buffers and checked dimensions"
     )]
     #[cfg(feature = "tts")]
     pub(crate) fn encode_qmv_u6_residual_buffers(
@@ -1287,15 +1287,15 @@ impl MetalExecutor {
         Ok(true)
     }
 
-    /// q, k et v u6 gs64 alignés (trois vues non concaténées) en un dispatch,
-    /// lignes écrites bout à bout dans `output_buffer`. Chaque ligne vaut au bit
-    /// près celle de [`Self::encode_qmv_u6_at`]. Renvoie `None` sans rien
-    /// encoder si un poids sort du périmètre, si les trois diffèrent en entrée
-    /// ou si le buffer de sortie est trop court ; sinon le nombre de lignes.
+    /// Aligned u6 gs64 q, k and v (three non-concatenated views) in one dispatch,
+    /// rows written back to back in `output_buffer`. Each row equals, bit for bit,
+    /// that of [`Self::encode_qmv_u6_at`]. Returns `None` with nothing
+    /// encoded if a weight is out of scope, if the three differ in input
+    /// or if the output buffer is too short; otherwise the number of rows.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde `u32`.
+    /// Returns an error if a dimension overflows `u32`.
     #[cfg(feature = "tts")]
     pub(crate) fn encode_qkv3_u6_buffers(
         &self,
@@ -1312,7 +1312,7 @@ impl MetalExecutor {
             let Some((bind, dims, out_dim)) = aligned_u6_view(part, in_dim)? else {
                 return Ok(None);
             };
-            // Mêmes entrée, colonnes empaquetées et groupes : seul dims.x diffère.
+            // Same input, packed columns and groups: only dims.x differs.
             if shared.is_some_and(|seen| seen[1..] != dims[1..]) {
                 return Ok(None);
             }
@@ -1327,7 +1327,7 @@ impl MetalExecutor {
         if !f32_buffer_fits(lhs_buffer, in_dim) || !f32_buffer_fits(output_buffer, total) {
             return Ok(None);
         }
-        dims[0] = checked_u32(total, "qkv3 u6 lignes")?;
+        dims[0] = checked_u32(total, "qkv3 u6 rows")?;
         let split = [
             checked_u32(rows[0], "qkv3 u6 fin q")?,
             checked_u32(rows[0] + rows[1], "qkv3 u6 fin k")?,

@@ -195,7 +195,7 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
     };
     let gpu_per_op = match load_gpu() {
         Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return,
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return,
         Err(error) => panic!("runtime Metal indisponible: {error:?}"),
     };
     let gpu_resident = load_gpu().expect("invariant: second Metal runtime available");

@@ -1,6 +1,6 @@
-// Les deux poids ont les mêmes octets, jamais deux quantifications distinctes.
-// Les sentinelles changent entre deux essais : une lecture du préfixe ou des
-// blocs voisins qui contribue au résultat doit rompre l'égalité bit à bit.
+// Both weights have the same bytes, never two distinct quantizations.
+// The sentinels change between two attempts: a read of the prefix or of
+// neighboring blocks that contributes to the result must break the bit-exact equality.
 fn offset_weight(
     metal: &MetalExecutor,
     weight: &AffineQuantizedTensor,
@@ -125,13 +125,13 @@ fn affine_offsets_alignment_without_device() {
 }
 
 #[test]
-#[ignore = "device Metal avec pipelines NA requis ; aucun modèle"]
+#[ignore = "Metal device with NA pipelines required; no model"]
 fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
     use AffineMatmulKernel::*;
     let metal = MetalExecutor::new()?;
     let _reset = OffsetKernelGuard;
-    // (kernel, bits, group_size, M, N, K). Tailles minimales, bords N et K
-    // compris ; les deux branches bf16/x3 du tuilé u4 sont distinctes.
+    // (kernel, bits, group_size, M, N, K). Minimal sizes, N and K edges
+    // included; the two bf16/x3 branches of tiled u4 are distinct.
     for (kernel, bits, gs, m, n, k) in [
         (Qmm2, 4, 64, 2, 64, 512),
         (Qmm2, 3, 64, 2, 64, 512),
@@ -184,7 +184,7 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
         (QmmNaDequant, 6, 64, 33, 64, 512),
     ] {
         let weight = match (kernel, bits) {
-            // Le GEMM tuilé u3/u5/u6 partage le poids de l'oracle CPU dédié.
+            // The tiled u3/u5/u6 GEMM shares the weight of the dedicated CPU oracle.
             (QmmNaFusedTiledUb, _) => test_affine_varied_u356(bits, n, k)?,
             (_, 2) => test_affine_mlx_u2(n, k)?,
             (_, 3) => test_affine_mlx_u3(n, k)?,
@@ -195,8 +195,8 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
         };
         super::matmul_select::OFFSET_TEST_KERNEL.with(|value| value.set(Some(kernel)));
         for resident in [false, true] {
-            // QmmNaDequant est un chemin owned uniquement ; le résident garde son
-            // repli historique. Le tester comme rapide masquerait une régression.
+            // QmmNaDequant is an owned path only; the resident path keeps its
+            // historical fallback. Testing it as fast would hide a regression.
             if resident && kernel == QmmNaDequant {
                 continue;
             }
@@ -240,12 +240,12 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
                 kernel,
                 QmmBatchedU6 | FastQmvU5 | FastQmvU6 | QmmNaDequant | Skinny | QmmNaFusedTiledUb
             ) {
-                // Alignement minimal uint/bfloat, sans alignement vectoriel.
+                // Minimal uint/bfloat alignment, no vector alignment.
                 let shifted = offset_weight(&metal, &weight, [4, 2, 6], 0xdead)?;
                 assert_eq!(offset_dispatch(&metal, &shifted, m, resident)?, reference);
             }
             if matches!(kernel, QmmNaFusedTiledU4 | QmmNaFusedTiledU4Align64) {
-                // 4 est valide pour le repli uint*, mais pas pour le uint4 NA.
+                // 4 is valid for the uint* fallback, but not for the NA uint4.
                 let misaligned = offset_weight(&metal, &weight, [4, 2, 6], 0x7fc1)?;
                 let result = offset_dispatch(&metal, &misaligned, m, resident)?;
                 assert_eq!(
@@ -262,7 +262,7 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis ; sélection réelle sans surcharge"]
+#[ignore = "Metal device required; real selection with no override"]
 fn affine_offsets_natural_selection_and_standalone() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let _reset = OffsetKernelGuard;
@@ -307,11 +307,11 @@ fn affine_offsets_natural_selection_and_standalone() -> Result<()> {
             assert_eq!(standalone(&weight)?, standalone(&shifted)?);
         }
     }
-    // Forme de z suffisamment grande pour le prefill NA nominal (pas x3).
+    // Shape of z large enough for the nominal NA prefill (not x3).
     let weight = test_affine_varied(2048, 5120)?;
     let shifted = offset_weight(&metal, &weight, [64, 128, 192], 0xdead)?;
     for resident in [false, true] {
-        // Le sélecteur réserve le GEMM NA aux lots d'au moins une tuile.
+        // The selector reserves the NA GEMM for batches of at least one tile.
         let reference = offset_dispatch(&metal, &weight, 128, resident)?;
         assert!(reference
             .1
@@ -324,7 +324,7 @@ fn affine_offsets_natural_selection_and_standalone() -> Result<()> {
 
 #[cfg(feature = "devtools")]
 #[test]
-#[ignore = "device Metal requis ; chemin résiduel pairwise p2"]
+#[ignore = "Metal device required; residual pairwise p2 path"]
 fn affine_offsets_residual_bit_exact() -> Result<()> {
     use crate::runtime_flags::pairwise::{Case, Guard};
     let metal = MetalExecutor::new()?;

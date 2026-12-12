@@ -1,25 +1,25 @@
-//! Prefill flint : attention avec sinks appris (pleine et fenêtrée, Steel
-//! tuilé et kernel F3, en un bloc et par morceaux) et routage sigmoïde en
-//! lignes contre l'oracle CPU, et équivalence bit à bit du kernel F3 à sink
-//! neutre avec le kernel d128 sans sink de Qwen.
+//! Flint prefill: attention with learned sinks (full and windowed, tiled Steel
+//! and F3 kernel, in one block and in chunks) and row-wise sigmoid routing
+//! against the CPU oracle, and bit-for-bit equivalence of the F3 kernel with a
+//! neutral sink against the Qwen d128 kernel without sink.
 
 use super::*;
 use crate::decoder::attention_probs_in_place;
 
-/// GQA 8 et d = 128 comme flint, avec moins de têtes Q pour garder l'oracle
-/// CPU rapide en debug : le kernel ne dépend du nombre de têtes que par la grille.
+/// GQA 8 and d = 128 like flint, with fewer Q heads to keep the CPU oracle
+/// fast in debug: the kernel depends on the number of heads only through the grid.
 const Q_HEADS: usize = 8;
 const KV_HEADS: usize = 1;
 const HEAD_DIM: usize = 128;
 const WINDOW: usize = 513;
-/// Sink assez négatif pour un `exp` nul et un max inchangé, sans `-inf`
-/// (les kernels sont compilés en fast-math).
+/// Sink negative enough for a null `exp` and an unchanged max, without `-inf`
+/// (the kernels are compiled with fast-math).
 const NEUTRAL_SINK: f32 = -1.0e30;
 
 fn test_executor() -> Result<Option<MetalExecutor>> {
     match MetalExecutor::new() {
         Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("aucun device") => Ok(None),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -30,8 +30,8 @@ fn pattern(len: usize, modulo: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Sinks variés ; la tête 3 domine les scores pour exercer le recalage quand
-/// le sink porte le maximum.
+/// Varied sinks; head 3 dominates the scores to exercise the rescaling when
+/// the sink holds the maximum.
 fn sinks(heads: usize) -> Vec<f32> {
     (0..heads)
         .map(|head| {
@@ -67,10 +67,10 @@ fn spec(
     }
 }
 
-/// Oracle CPU : scores `q·k/√d` sur la fenêtre causale, probabilités par
-/// `attention_probs_in_place` (le noyau de l'oracle CPU flint), somme pondérée.
-/// La requête locale `pos` est à la position absolue `q_off + pos` ; seules
-/// les lignes `rows` sont calculées, les autres restent nulles.
+/// CPU oracle: `q·k/√d` scores over the causal window, probabilities through
+/// `attention_probs_in_place` (the kernel of the flint CPU oracle), weighted sum.
+/// The local query `pos` is at absolute position `q_off + pos`; only
+/// the `rows` rows are computed, the others stay zero.
 fn cpu_sink_attention(
     q: &[f32],
     (keys, values): (&[f32], &[f32]),
@@ -110,8 +110,8 @@ fn cpu_sink_attention(
     out
 }
 
-/// Arrondi bf16 (RNE) d'un K/V f32, élargi en f32 : ce que lit un kernel sur
-/// le même K/V stocké en bf16.
+/// bf16 rounding (RNE) of an f32 K/V, widened back to f32: what a kernel reads on
+/// the same K/V stored in bf16.
 fn bf16_rounded(data: &[f32]) -> Vec<f32> {
     crate::metal_backend::buffers::f32_slice_to_bf16(data)
         .into_iter()
@@ -119,7 +119,7 @@ fn bf16_rounded(data: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// K ou V de test, en f32 ou arrondi et stocké en bf16.
+/// Test K or V, in f32 or rounded and stored in bf16.
 fn upload_kv(
     executor: &MetalExecutor,
     data: &[f32],
@@ -138,9 +138,9 @@ fn upload_kv(
     Ok(buffer)
 }
 
-/// Attention prefill GPU : kernel à sinks si `sinks` (Steel ou F3 selon
-/// `executor.prefill_sink_steel`, K/V stockés en bf16 si `kv_bf16`), sinon le
-/// d128 sans sink. Les `spec.seq` requêtes sont les dernières des lignes de
+/// GPU prefill attention: kernel with sinks if `sinks` (Steel or F3 depending on
+/// `executor.prefill_sink_steel`, K/V stored in bf16 if `kv_bf16`), otherwise the
+/// d128 without sink. The `spec.seq` queries are the last of the rows of
 /// `keys`/`values`.
 fn gpu_attention(
     executor: &MetalExecutor,
@@ -194,8 +194,8 @@ fn inputs(seq: usize, q_heads: usize, kv_heads: usize) -> (Vec<f32>, Vec<f32>, V
     )
 }
 
-/// Lignes comparées à l'oracle CPU : toutes jusqu'à 1100, puis un
-/// échantillon régulier et la fin (l'oracle CPU est en O(n²) en debug).
+/// Rows compared to the CPU oracle: all up to 1100, then a
+/// regular sample and the end (the CPU oracle is O(n²) in debug).
 fn oracle_rows(seq: usize) -> Vec<usize> {
     if seq <= 1100 {
         return (0..seq).collect();
@@ -214,36 +214,36 @@ fn row_gap(got: &[f32], want: &[f32], rows: &[usize], q_dim: usize) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-/// Les Steel d128 avec sinks (K/V f32 et bf16) doivent compiler : sinon les
-/// tests ci-dessous ne mesureraient que le kernel F3.
+/// The Steel d128 with sinks (f32 and bf16 K/V) must compile: otherwise the
+/// tests below would only measure the F3 kernel.
 fn steel_executor() -> Result<Option<MetalExecutor>> {
     let mut executor = test_executor()?;
     if let Some(executor) = executor.as_mut() {
-        // Le NAX (opt-in) passerait devant le Steel bf16 : ces tests
-        // mesurent le Steel et le F3 quel que soit l'environnement.
+        // NAX (opt-in) would take precedence over the bf16 Steel: these tests
+        // measure Steel and F3 whatever the environment.
         executor.attention_prefill_nax_sink_d128 = None;
         executor.attention_prefill_nax_sink_d128_window = None;
         assert!(
             executor.attention_prefill_steel_sink_d128_f32.is_some(),
-            "pipeline Steel d128 avec sinks absent"
+            "Steel d128 pipeline with sinks missing"
         );
         assert!(
             executor.attention_prefill_steel_sink_d128_kv_bf16.is_some(),
-            "pipeline Steel d128 avec sinks et K/V bf16 absent"
+            "Steel d128 pipeline with sinks and bf16 K/V missing"
         );
     }
     Ok(executor)
 }
 
-/// Longueurs autour de la fenêtre flint (513, token courant compris), d'un
-/// bord de tuile Steel (BQ32, BK16) et au-delà des seuils 256/2048 des kernels
-/// sans sink, en plein et fenêtré, par le Steel et par le F3 : chacun contre
-/// le CPU, et le Steel contre le F3 sur toutes les lignes. Deux régimes : les
-/// scores doux de `inputs`, puis des scores ×10 avec des sinks ±8, où le
-/// maximum passe tour à tour du sink aux scores et force le recalage.
-/// K/V bf16 (sauf à 4000, pour la durée de l'oracle) : contre le CPU sur le
-/// K/V arrondi, et bit à bit contre la variante f32 nourrie du même K/V
-/// arrondi, puisque l'élargissement `float(bfloat)` est exact.
+/// Lengths around the flint window (513, current token included), a
+/// Steel tile edge (BQ32, BK16) and beyond the 256/2048 thresholds of the
+/// kernels without sink, full and windowed, through Steel and through F3: each against
+/// the CPU, and Steel against F3 on all rows. Two regimes: the
+/// soft scores of `inputs`, then ×10 scores with ±8 sinks, where the
+/// maximum alternates between the sink and the scores and forces the rescaling.
+/// bf16 K/V (except at 4000, for the oracle duration): against the CPU on the
+/// rounded K/V, and bit for bit against the f32 variant fed with the same
+/// rounded K/V, since the `float(bfloat)` widening is exact.
 #[test]
 fn prefill_sink_attention_matches_cpu_oracle() -> Result<()> {
     let Some(mut executor) = steel_executor()? else {
@@ -278,11 +278,11 @@ fn prefill_sink_attention_matches_cpu_oracle() -> Result<()> {
                     let got =
                         gpu_attention(&executor, (&q, keys, values), spec, Some(&sinks), kv_bf16)?;
                     let gap = row_gap(&got, &want, &rows, q_dim);
-                    // Sorties d'ordre 1e-2 : seuls l'ordre d'accumulation
-                    // (softmax en ligne, simd_sum ou MMA) et `fast::exp`/`exp2`
-                    // séparent le GPU du CPU.
-                    assert!(gap <= 1.0e-5, "{label} steel={steel}: écart CPU {gap}");
-                    println!("{label} steel={steel}: écart CPU {gap:.2e}");
+                    // Outputs of order 1e-2: only the accumulation order
+                    // (online softmax, simd_sum or MMA) and `fast::exp`/`exp2`
+                    // separate the GPU from the CPU.
+                    assert!(gap <= 1.0e-5, "{label} steel={steel}: CPU gap {gap}");
+                    println!("{label} steel={steel}: CPU gap {gap:.2e}");
                     if kv_bf16 {
                         let widened = gpu_attention(
                             &executor,
@@ -295,7 +295,7 @@ fn prefill_sink_attention_matches_cpu_oracle() -> Result<()> {
                             got.iter()
                                 .zip(&widened)
                                 .all(|(a, b)| a.to_bits() == b.to_bits()),
-                            "{label} steel={steel}: K/V bf16 != f32 arrondi"
+                            "{label} steel={steel}: K/V bf16 != f32 rounded"
                         );
                     }
                     outputs.push(got);
@@ -310,11 +310,11 @@ fn prefill_sink_attention_matches_cpu_oracle() -> Result<()> {
     Ok(())
 }
 
-/// Requêtes par morceaux (positions absolues `kv_rows - seq + pos`, K/V du
-/// préfixe déjà écrit) contre le même calcul en un bloc, coupes alignées ou
-/// non sur les tuiles Steel et sur la fenêtre : mêmes octets, puisque chaque
-/// ligne refait les mêmes opérations (les tuiles K entièrement masquées
-/// n'ajoutent que des zéros exacts au Steel).
+/// Chunked queries (absolute positions `kv_rows - seq + pos`, K/V of the
+/// prefix already written) against the same computation in one block, cuts aligned or
+/// not on the Steel tiles and on the window: same bytes, since each
+/// row repeats the same operations (the fully masked K tiles
+/// only add exact zeros in Steel).
 #[test]
 fn prefill_sink_attention_chunks_match_single_block() -> Result<()> {
     let Some(mut executor) = steel_executor()? else {
@@ -355,7 +355,7 @@ fn prefill_sink_attention_chunks_match_single_block() -> Result<()> {
                         .iter()
                         .zip(&chunked)
                         .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "steel={steel} kv_bf16={kv_bf16} window={window:?} morceaux de {chunk} != un bloc"
+                    "steel={steel} kv_bf16={kv_bf16} window={window:?} chunks of {chunk} != one block"
                 );
             }
         }
@@ -363,10 +363,10 @@ fn prefill_sink_attention_chunks_match_single_block() -> Result<()> {
     Ok(())
 }
 
-/// Un sink neutre et aucune fenêtre rendent, par le kernel F3, les octets
-/// exacts du kernel d128 sans sink de Qwen
-/// (`causal_attention_prefill_batch_long_d128_f32`, choisi pour 32/4/128 entre
-/// 257 et 2048 positions), resté textuellement inchangé.
+/// A neutral sink and no window yield, through the F3 kernel, the exact
+/// bytes of the Qwen d128 kernel without sink
+/// (`causal_attention_prefill_batch_long_d128_f32`, chosen for 32/4/128 between
+/// 257 and 2048 positions), which stayed textually unchanged.
 #[test]
 fn prefill_sink_attention_neutral_is_bit_identical_to_d128() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -376,8 +376,8 @@ fn prefill_sink_attention_neutral_is_bit_identical_to_d128() -> Result<()> {
         return Ok(());
     }
     executor.prefill_sink_steel = false;
-    // Cet oracle compare les deux kernels naïfs f32 ; le NAX convertit ses
-    // entrées en bf16 et possède ses propres oracles contre le naïf et le CPU.
+    // This oracle compares the two naive f32 kernels; NAX converts its
+    // inputs to bf16 and has its own oracles against the naive kernel and the CPU.
     executor.causal_attention_prefill_nax_d128 = None;
     let (q_heads, kv_heads, seq) = (32, 4, 300);
     let (q, keys, values) = inputs(seq, q_heads, kv_heads);
@@ -390,13 +390,13 @@ fn prefill_sink_attention_neutral_is_bit_identical_to_d128() -> Result<()> {
             .iter()
             .zip(&without)
             .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "sink neutre != d128 sans sink"
+        "neutral sink != d128 without sink"
     );
     Ok(())
 }
 
-/// Routage sigmoïde en lignes (prefill) contre `sigmoid_top_weights` : 256
-/// experts top-6 comme flint, dont des scores saturés à 1,0 départagés par indice.
+/// Row-wise sigmoid routing (prefill) against `sigmoid_top_weights`: 256
+/// experts top-6 like flint, including scores saturated at 1.0 tie-broken by index.
 #[test]
 fn topk_sigmoid_rows_matches_cpu_routing() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -435,15 +435,15 @@ fn topk_sigmoid_rows_matches_cpu_routing() -> Result<()> {
             .iter()
             .map(|&index| index as usize)
             .collect::<Vec<_>>();
-        assert_eq!(got_indices, want_indices, "ligne {row}: sélection");
+        assert_eq!(got_indices, want_indices, "row {row}: selection");
         for (got, want) in scores[row * top_k..][..top_k].iter().zip(&want_scores) {
-            assert!((got - want).abs() <= 1.0e-6, "ligne {row}: {got} != {want}");
+            assert!((got - want).abs() <= 1.0e-6, "row {row}: {got} != {want}");
         }
     }
     Ok(())
 }
 
-/// Oracle f64 de l'attention à sinks pleine (sans fenêtre), toutes lignes.
+/// f64 oracle of full attention with sinks (no window), all rows.
 fn f64_sink_attention(
     q: &[f32],
     (keys, values): (&[f32], &[f32]),
@@ -488,11 +488,11 @@ fn f64_sink_attention(
     out
 }
 
-/// Scores réels de grande amplitude (jusqu'à ~700 en nats) : Steel et F3
-/// contre un oracle f64, en écart relatif par ligne. Mesuré le 2026-10-30 :
-/// F3 ≤ 3,9e-6, Steel ≤ 1,5e-5 (l'échelle appliquée après le produit, en
-/// base 2, perd un peu plus sur les grands scores), très en deçà de l'écart
-/// GPU/CPU de 5,5e-3 relevé en sortie de la couche 0 de flint-int4.
+/// Real scores of large amplitude (up to ~700 nats): Steel and F3
+/// against an f64 oracle, in per-row relative gap. Measured on 2026-10-30:
+/// F3 ≤ 3.9e-6, Steel ≤ 1.5e-5 (the scale applied after the product, in
+/// base 2, loses a bit more on large scores), well below the
+/// 5.5e-3 GPU/CPU gap seen at the output of layer 0 of flint-int4.
 #[test]
 fn prefill_sink_attention_large_scores_match_f64() -> Result<()> {
     let Some(mut executor) = steel_executor()? else {
@@ -528,15 +528,15 @@ fn prefill_sink_attention_large_scores_match_f64() -> Result<()> {
                     num / want.iter().map(|b| b * b).sum::<f64>().sqrt().max(1e-30)
                 })
                 .fold(0.0_f64, f64::max);
-            println!("amp={amp} steel={steel}: écart relatif f64 {worst:.2e}");
+            println!("amp={amp} steel={steel}: f64 relative gap {worst:.2e}");
             assert!(worst <= 5.0e-5, "amp={amp} steel={steel}: {worst}");
         }
     }
     Ok(())
 }
 
-/// Pipeline NAX d128 avec sinks, fenêtré si `window` ; `None` sans
-/// accélérateur (MPP, macOS 26).
+/// NAX d128 pipeline with sinks, windowed if `window`; `None` without
+/// accelerator (MPP, macOS 26).
 fn nax_sink_pipeline(
     executor: &MetalExecutor,
     window: bool,
@@ -547,32 +547,32 @@ fn nax_sink_pipeline(
         super::super::attention::NAX_SINK_ATTN_D128,
         window,
     );
-    // Le GEMM NAX compile dès que MPP est là (macOS 26 et accélérateur) :
-    // l'attention NAX doit alors compiler aussi, sinon le test échoue au
-    // lieu de passer en silence.
+    // The NAX GEMM compiles as soon as MPP is there (macOS 26 and accelerator):
+    // NAX attention must then compile too, otherwise the test fails
+    // instead of passing silently.
     assert!(
         nax.is_some() || executor.na_gemm_bf16.is_none(),
-        "MPP disponible mais le NAX d128 avec sinks (fenêtre={window}) ne compile pas"
+        "MPP available but the NAX d128 with sinks (window={window}) does not compile"
     );
     if nax.is_none() {
-        eprintln!("NAX d128 avec sinks non supporté (MPP absent) : test sauté");
+        eprintln!("NAX d128 with sinks unsupported (no MPP): test skipped");
     }
     nax
 }
 
-/// Écart absolu toléré du NAX d128 avec sinks (sorties d'ordre 1e-2) :
-/// l'arrondi bf16 de P avant P·V domine. Mesuré le 2026-10-30 : pire 1,06e-4
-/// contre le CPU comme contre le Steel bf16.
+/// Absolute gap tolerated for the NAX d128 with sinks (outputs of order 1e-2):
+/// the bf16 rounding of P before P·V dominates. Measured on 2026-10-30: worst 1.06e-4
+/// against the CPU as against bf16 Steel.
 const NAX_SINK_TOL: f32 = 5.0e-4;
 
-/// NAX d128 avec sinks à entrées bf16 identiques — Q arrondi comme le NAX le
-/// convertit, K/V stockés en bf16 — contre l'oracle CPU et contre le Steel
-/// d128 bf16 : un bloc de 1, 300, 513, 1100 et 4133 requêtes, puis des
-/// morceaux finaux (1, 300, 1100 requêtes) derrière un préfixe de 4133 clés.
-/// GQA 8 (une tête KV) en scores doux puis ×10 avec des sinks ±8 (le maximum
-/// passe du sink aux scores), et GQA 2 sur quatre têtes KV en scores ×10 pour
-/// les transitions de groupe (`kv_head_idx`). Seules différences attendues :
-/// P arrondi en bf16 avant P·V et l'ordre des MMA.
+/// NAX d128 with sinks on identical bf16 inputs (Q rounded the way NAX
+/// converts it, K/V stored in bf16) against the CPU oracle and against bf16 Steel
+/// d128: a block of 1, 300, 513, 1100 and 4133 queries, then
+/// final chunks (1, 300, 1100 queries) behind a 4133-key prefix.
+/// GQA 8 (one KV head) on soft scores then ×10 with ±8 sinks (the maximum
+/// moves from the sink to the scores), and GQA 2 over four KV heads on ×10 scores for
+/// the group transitions (`kv_head_idx`). Only expected differences:
+/// P rounded to bf16 before P·V and the MMA order.
 #[test]
 fn prefill_sink_nax_matches_steel_and_cpu() -> Result<()> {
     const KV_TOTAL: usize = 4133;
@@ -595,7 +595,7 @@ fn prefill_sink_nax_matches_steel_and_cpu() -> Result<()> {
         let (q, keys, values) = inputs(KV_TOTAL, Q_HEADS, kv_heads);
         let q = bf16_rounded(&q.iter().map(|value| value * q_scale).collect::<Vec<_>>());
         let (keys, values) = (bf16_rounded(&keys), bf16_rounded(&values));
-        // (requêtes, clés) : `kv_rows > seq` place les requêtes en fin de préfixe.
+        // (queries, keys): `kv_rows > seq` puts the queries at the end of the prefix.
         for (seq, kv_rows) in [
             (1, 1),
             (300, 300),
@@ -621,12 +621,12 @@ fn prefill_sink_nax_matches_steel_and_cpu() -> Result<()> {
             let got = got?;
             let gap_cpu = row_gap(&got, &want, &rows, q_dim);
             let gap_steel = row_gap(&got, &steel, &(0..seq).collect::<Vec<_>>(), q_dim);
-            println!("{label}: écart CPU {gap_cpu:.2e}, NAX vs Steel {gap_steel:.2e}");
+            println!("{label}: CPU gap {gap_cpu:.2e}, NAX vs Steel {gap_steel:.2e}");
             assert!(
                 got.iter().all(|value| value.is_finite()),
                 "{label}: NaN/inf"
             );
-            assert!(gap_cpu <= NAX_SINK_TOL, "{label}: écart CPU {gap_cpu}");
+            assert!(gap_cpu <= NAX_SINK_TOL, "{label}: CPU gap {gap_cpu}");
             assert!(
                 gap_steel <= NAX_SINK_TOL,
                 "{label}: NAX vs Steel {gap_steel}"
@@ -636,15 +636,15 @@ fn prefill_sink_nax_matches_steel_and_cpu() -> Result<()> {
     Ok(())
 }
 
-/// NAX d128 fenêtré avec sinks (fenêtre flint de 513) à entrées bf16
-/// identiques contre l'oracle CPU et contre le naïf bf16
-/// (`attention_prefill_sink_bf16`, le chemin qu'il remplace). Un bloc de 1,
-/// 300, 512, 513, 514, 1100 et 4133 requêtes ; puis des morceaux derrière un
-/// préfixe comme le K/V borné de F6 : `q_off = 513` (après compaction, non
-/// aligné sur BK = 32), `q_off = 1100` ou `3833` (avant compaction), avec des
-/// queues non alignées sur BQ = 64. GQA 8 sur une tête KV en scores doux,
-/// puis ×10 avec des sinks ±8, puis GQA 2 sur quatre têtes KV avec des sinks
-/// ±30 (sink seul maître d'une tête sur deux).
+/// Windowed NAX d128 with sinks (flint window of 513) on identical
+/// bf16 inputs against the CPU oracle and against the bf16 naive kernel
+/// (`attention_prefill_sink_bf16`, the path it replaces). A block of 1,
+/// 300, 512, 513, 514, 1100 and 4133 queries; then chunks behind a
+/// prefix like the bounded K/V of F6: `q_off = 513` (after compaction, not
+/// aligned on BK = 32), `q_off = 1100` or `3833` (before compaction), with
+/// tails not aligned on BQ = 64. GQA 8 on one KV head with soft scores,
+/// then ×10 with ±8 sinks, then GQA 2 over four KV heads with ±30 sinks
+/// (a sink alone dominating every other head).
 #[test]
 fn prefill_sink_nax_window_matches_naive_and_cpu() -> Result<()> {
     const KV_TOTAL: usize = 4133;
@@ -669,7 +669,7 @@ fn prefill_sink_nax_window_matches_naive_and_cpu() -> Result<()> {
         let (q, keys, values) = inputs(KV_TOTAL, Q_HEADS, kv_heads);
         let q = bf16_rounded(&q.iter().map(|value| value * q_scale).collect::<Vec<_>>());
         let (keys, values) = (bf16_rounded(&keys), bf16_rounded(&values));
-        // (requêtes, clés) : `kv_rows > seq` place les requêtes en fin de buffer.
+        // (queries, keys): `kv_rows > seq` puts the queries at the end of the buffer.
         for (seq, kv_rows) in [
             (1, 1),
             (300, 300),
@@ -699,26 +699,26 @@ fn prefill_sink_nax_window_matches_naive_and_cpu() -> Result<()> {
             let got = got?;
             let gap_cpu = row_gap(&got, &want, &rows, q_dim);
             let gap_naive = row_gap(&got, &naive, &(0..seq).collect::<Vec<_>>(), q_dim);
-            println!("{label}: écart CPU {gap_cpu:.2e}, NAX vs naïf {gap_naive:.2e}");
+            println!("{label}: CPU gap {gap_cpu:.2e}, NAX vs naive {gap_naive:.2e}");
             assert!(
                 got.iter().all(|value| value.is_finite()),
                 "{label}: NaN/inf"
             );
-            assert!(gap_cpu <= NAX_SINK_TOL, "{label}: écart CPU {gap_cpu}");
+            assert!(gap_cpu <= NAX_SINK_TOL, "{label}: CPU gap {gap_cpu}");
             assert!(
                 gap_naive <= NAX_SINK_TOL,
-                "{label}: NAX vs naïf {gap_naive}"
+                "{label}: NAX vs naive {gap_naive}"
             );
         }
     }
     Ok(())
 }
 
-/// Microbench des couches pleines flint (32 têtes Q, 4 KV, d128, morceau de
-/// 4096 requêtes derrière 16k-64k clés, K/V bf16) : Steel d128 bf16 contre
-/// NAX, conversion de Q comprise, meilleur temps de 4 exécutions (GPU au repos).
+/// Microbench of the flint full layers (32 Q heads, 4 KV, d128, chunk of
+/// 4096 queries behind 16k-64k keys, bf16 K/V): Steel d128 bf16 against
+/// NAX, Q conversion included, best time of 4 runs (idle GPU).
 #[test]
-#[ignore = "microbench NAX d128 avec sinks (GPU au repos)"]
+#[ignore = "microbench of NAX d128 with sinks (idle GPU)"]
 fn nax_sink_d128_chunk_microbench() -> Result<()> {
     let Some(mut executor) = steel_executor()? else {
         return Ok(());

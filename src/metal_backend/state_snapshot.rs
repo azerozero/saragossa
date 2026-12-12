@@ -1,4 +1,4 @@
-//! Transport disque des états récurrents, sans pointeur ni réserve GPU.
+//! Disk transport of recurrent states, with no GPU pointer or reserve.
 use super::*;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -26,7 +26,7 @@ impl LinearSnapshotLayout {
 }
 
 impl LinearAttentionMetalState {
-    /// Le blit synchronisé isole l'état avant toute lecture CPU des buffers.
+    /// The synchronized blit isolates the state before any CPU read of the buffers.
     pub(crate) fn disk_parts(
         &self,
         metal: &MetalExecutor,
@@ -65,10 +65,9 @@ impl MetalExecutor {
         conv: &[f32],
         ssm: &[u8],
     ) -> Result<LinearAttentionMetalState> {
-        let invalid =
-            || InferError::Dimension("instantané linear-attn : dimensions invalides".into());
-        // Les chemins par opérations gardent K-1 lignes, les chemins fusionnés
-        // gardent K lignes : conserver cette géométrie évite un faux rejet.
+        let invalid = || InferError::Dimension("linear-attn snapshot: invalid dimensions".into());
+        // The per-op paths keep K-1 rows and the fused paths keep K rows.
+        // Preserving this geometry avoids a false rejection.
         let (short, full, ssm_len) = crate::linear_attention::snapshot_geometry(
             layout.conv_dim,
             layout.conv_kernel_dim,

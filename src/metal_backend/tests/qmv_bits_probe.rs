@@ -1,9 +1,9 @@
-// Sonde qmv par largeur de bits via le vrai sélecteur résident
-// (`encode_matmul_weight_buffers`) : chaque forme et chaque M passe par le
-// kernel que le decode/verify dispatcherait. Les poids tournent sur plusieurs
-// copies (≥ 192 Mo) pour que le SLC ne serve pas les petites formes.
+// qmv probe per bit width through the real resident selector
+// (`encode_matmul_weight_buffers`): every shape and every M goes through the
+// kernel that decode/verify would dispatch. The weights rotate over several
+// copies (>= 192 MB) so the SLC does not serve the small shapes.
 #[test]
-#[ignore = "sonde bande passante qmv u2..u8 par M, GPU au repos"]
+#[ignore = "qmv u2..u8 bandwidth probe per M, idle GPU"]
 fn qmv_bits_bandwidth_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     eprintln!("device={}", metal.device.name());
@@ -56,7 +56,8 @@ fn qmv_bits_bandwidth_probe() -> Result<()> {
                 };
                 for idx in order {
                     let (_, _, set) = &weights[idx];
-                    super::profiling::OFFSET_TEST_DISPATCHES.with(|t| *t.borrow_mut() = Some(Vec::new()));
+                    super::profiling::OFFSET_TEST_DISPATCHES
+                        .with(|t| *t.borrow_mut() = Some(Vec::new()));
                     let cb = metal.queue.new_command_buffer();
                     let enc = cb.new_compute_command_encoder();
                     for rep in 0..REPS {

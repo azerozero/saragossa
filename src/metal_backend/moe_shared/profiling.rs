@@ -1,22 +1,22 @@
-//! Profilage des segments du MoE shared.
+//! Profiling of the MoE shared segments.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Microbenche les segments du MoE shared (route, gate/up, down, tails).
+    /// Microbenchmarks the MoE shared segments (route, gate/up, down, tails).
     ///
-    /// Mesure chaque segment isolé (warmup 8, 64 itérations, un command
-    /// buffer par itération) sur une route figée par le premier top-k ;
-    /// `overhead_ms` (coût commit+wait à vide) est soustrait pour la
-    /// colonne « pur » du rapport.
+    /// Measures each segment in isolation (warmup 8, 64 iterations, one command
+    /// buffer per iteration) on a route frozen by the first top-k;
+    /// `overhead_ms` (empty commit+wait cost) is subtracted for the
+    /// "pure" column of the report.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `input` n'est pas batch=1, si une dimension est
-    /// incompatible ou si un encodage échoue.
+    /// Returns an error if `input` is not batch=1, if a dimension is
+    /// incompatible or if an encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "microbench MoE: dimensions, poids et overhead restent explicites"
+        reason = "MoE microbench: dimensions, weights and overhead stay explicit"
     )]
     pub(crate) fn profile_moe_shared_segments(
         &self,
@@ -31,7 +31,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "MoE split attend batch=1, reçu {batch}"
+                "MoE split expects batch=1, got {batch}"
             )));
         }
         let weights =
@@ -63,7 +63,7 @@ impl MetalExecutor {
             )?;
             if router_out_dim != shape.expert_count {
                 return Err(InferError::Dimension(format!(
-                    "split routeur sort {router_out_dim}, attendu {}",
+                    "split router outputs {router_out_dim}, expected {}",
                     shape.expert_count
                 )));
             }
@@ -134,7 +134,7 @@ impl MetalExecutor {
             )?;
             if projected_gate_dim != 1 {
                 return Err(InferError::Dimension(format!(
-                    "split shared gate sort {projected_gate_dim}, attendu 1"
+                    "split shared gate outputs {projected_gate_dim}, expected 1"
                 )));
             }
             Ok(())
@@ -176,7 +176,7 @@ impl MetalExecutor {
                 || projected_shared_up_dim != shape.shared_inter_dim
             {
                 return Err(InferError::Dimension(format!(
-                    "split shared expert gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, attendu {}",
+                    "split shared expert gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, expected {}",
                     shape.shared_inter_dim
                 )));
             }
@@ -215,7 +215,7 @@ impl MetalExecutor {
             )?;
             if projected_shared_down_dim != shape.out_dim {
                 return Err(InferError::Dimension(format!(
-                    "split shared down sort {projected_shared_down_dim}, attendu {}",
+                    "split shared down outputs {projected_shared_down_dim}, expected {}",
                     shape.out_dim
                 )));
             }
@@ -257,7 +257,7 @@ impl MetalExecutor {
 
         let pure = |segment_ms: f64| (segment_ms - overhead_ms).max(0.0);
         Ok(format!(
-            "split MoE fixed-route ({iters} itér, ms+CB/pur): route {route_topk:.3}/{route_pure:.3}, \
+            "split MoE fixed-route ({iters} iters, ms+CB/pure): route {route_topk:.3}/{route_pure:.3}, \
              routed_gate_up {routed_gate_up:.3}/{routed_gate_up_pure:.3}, \
              shared_gate {shared_gate_ms:.3}/{shared_gate_pure:.3}, \
              shared_gate_up {shared_gate_up:.3}/{shared_gate_up_pure:.3}, \
@@ -277,11 +277,11 @@ impl MetalExecutor {
     }
 }
 
-/// Mesure la durée moyenne (ms) d'un segment encodé, commit+wait inclus.
+/// Measures the mean duration (ms) of an encoded segment, commit+wait included.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `iters == 0` ou si l'encodage/le commit échoue.
+/// Returns an error if `iters == 0` or if the encoding/commit fails.
 fn profile_moe_segment<F>(
     metal: &MetalExecutor,
     warmup: u32,

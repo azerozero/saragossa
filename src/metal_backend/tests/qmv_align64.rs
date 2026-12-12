@@ -7,13 +7,13 @@ fn fast_qmv_align64_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -40,7 +40,7 @@ fn fast_qmv_align64_reference(
         8 => &executor.affine_qmv_fast_u8_gs64_align64_f32,
         bits => {
             return Err(InferError::Dimension(format!(
-                "{label}: qmv align64 ne supporte pas bits={bits}"
+                "{label}: qmv align64 does not support bits={bits}"
             )));
         }
     };
@@ -71,19 +71,19 @@ fn cpu_qmv_align64_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "qmv align64 CPU: poids attendu rang 2, reçu {:?}",
+            "qmv align64 CPU: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "qmv align64 CPU: packed_shape attendu rang 2, reçu {:?}",
+            "qmv align64 CPU: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
     if !matches!(weight.bits(), FAST_QMV_BITS | 8) {
         return Err(InferError::Dimension(format!(
-            "qmv align64 CPU attend bits=4 ou bits=8, reçu {}",
+            "qmv align64 CPU expects bits=4 or bits=8, got {}",
             weight.bits()
         )));
     }
@@ -131,7 +131,7 @@ fn routed_affine_outputs(
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let [out_dim, in_dim] = linear.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             linear.shape()
         )));
     };
@@ -181,7 +181,7 @@ fn qmm_na_tiled_u4_align64_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
@@ -201,18 +201,7 @@ fn qmm_na_tiled_u4_align64_reference(
     let command_buffer = executor.queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
     executor.encode_affine_qmm_na_fused_tiled_u4_align64_buffers(
-        encoder,
-        &lhs_buf,
-        &packed,
-        0,
-        &scales,
-        0,
-        &biases,
-        0,
-        &out_buf,
-        batch,
-        *in_dim,
-        *out_dim,
+        encoder, &lhs_buf, &packed, 0, &scales, 0, &biases, 0, &out_buf, batch, *in_dim, *out_dim,
     )?;
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
@@ -223,13 +212,13 @@ fn qmm_na_tiled_u4_align64_reference(
 #[test]
 fn affine_qmv_u8_gs64_align64_matches_generic_and_routes() -> Result<()> {
     let Some(executor) = test_executor()? else {
-        eprintln!("skip: aucun device Metal pour l'oracle qmv u8 align64");
+        eprintln!("skip: no Metal device for the qmv u8 align64 oracle");
         return Ok(());
     };
 
-    // Les deux formes ont les mêmes longueurs packed/scales/biases. Les garder
-    // vivantes empêche l'allocateur de recycler leurs adresses, qui identifient
-    // les poids dans le cache de buffers Metal de l'exécuteur.
+    // Both shapes have the same packed/scales/biases lengths. Keeping them
+    // alive stops the allocator from recycling their addresses, which identify
+    // the weights in the executor's Metal buffer cache.
     let cases = [(704_usize, 2816_usize), (2816, 704)]
         .into_iter()
         .map(|(out_dim, in_dim)| {
@@ -245,7 +234,7 @@ fn affine_qmv_u8_gs64_align64_matches_generic_and_routes() -> Result<()> {
         let (out_dim, in_dim) = (*out_dim, *in_dim);
         let LinearWeight::AffineQuantized(weight) = linear else {
             return Err(InferError::Dimension(
-                "oracle qmv u8 align64 construit avec un poids non affine".to_string(),
+                "qmv u8 align64 oracle built with a non-affine weight".to_string(),
             ));
         };
         assert!(matches!(
@@ -258,13 +247,7 @@ fn affine_qmv_u8_gs64_align64_matches_generic_and_routes() -> Result<()> {
         ));
 
         let cpu = cpu_qmv_align64_reference(weight, lhs, 1)?;
-        let fast = fast_qmv_align64_reference(
-            &executor,
-            weight,
-            lhs,
-            1,
-            "qmv_u8_align64_fast",
-        )?;
+        let fast = fast_qmv_align64_reference(&executor, weight, lhs, 1, "qmv_u8_align64_fast")?;
         let (owned, resident) =
             routed_affine_outputs(&executor, linear, lhs, 1, "qmv_u8_align64_routes")?;
         assert_close_eps(&fast, &cpu, 1.0e-3);
@@ -277,7 +260,7 @@ fn affine_qmv_u8_gs64_align64_matches_generic_and_routes() -> Result<()> {
 #[test]
 fn affine_qmv_u4_gs64_align64_matches_generic_and_routes() -> Result<()> {
     let Some(executor) = test_executor()? else {
-        eprintln!("skip: aucun device Metal pour l'oracle qmv u4 align64");
+        eprintln!("skip: no Metal device for the qmv u4 align64 oracle");
         return Ok(());
     };
     let cases = [2048_usize, 4096, 10_240]
@@ -296,7 +279,7 @@ fn affine_qmv_u4_gs64_align64_matches_generic_and_routes() -> Result<()> {
         let (out_dim, in_dim) = (*out_dim, *in_dim);
         let LinearWeight::AffineQuantized(weight) = linear else {
             return Err(InferError::Dimension(
-                "oracle qmv u4 align64 construit avec un poids non affine".to_string(),
+                "qmv u4 align64 oracle built with a non-affine weight".to_string(),
             ));
         };
         assert!(matches!(
@@ -316,19 +299,13 @@ fn affine_qmv_u4_gs64_align64_matches_generic_and_routes() -> Result<()> {
         ));
 
         let cpu = cpu_qmv_align64_reference(weight, lhs, 1)?;
-        let fast = fast_qmv_align64_reference(
-            &executor,
-            weight,
-            lhs,
-            1,
-            "qmv_u4_align64_fast",
-        )?;
+        let fast = fast_qmv_align64_reference(&executor, weight, lhs, 1, "qmv_u4_align64_fast")?;
         let (owned, resident) =
             routed_affine_outputs(&executor, linear, lhs, 1, "qmv_u4_align64_routes")?;
 
-        // Le kernel rapide regroupe les 16 termes d'une lane avant la réduction
-        // SIMD. Cette association diffère de la somme CPU ; ε=1e-3 borne l'arrondi
-        // f32 tout en restant très inférieur à l'écart d'une lane u4 mal décodée.
+        // The fast kernel groups the 16 terms of a lane before the SIMD
+        // reduction. That association differs from the CPU sum; ε=1e-3 bounds the
+        // f32 rounding while staying far below the gap of a misdecoded u4 lane.
         const EPS: f32 = 1.0e-3;
         assert_close_eps(&fast, &cpu, EPS);
         assert_close_eps(&owned, &cpu, EPS);
@@ -382,27 +359,23 @@ fn affine_qmm_na_fused_tiled_u4_align64_matches_generic_and_routes() -> Result<(
     ));
 
     let Some(executor) = test_executor()? else {
-        eprintln!("skip: aucun device Metal pour l'oracle GEMM u4 align64");
+        eprintln!("skip: no Metal device for the GEMM u4 align64 oracle");
         return Ok(());
     };
     if executor.na_gemm_coop_qb_tiled_u4.is_none() {
-        eprintln!("skip: Neural Accelerators indisponibles pour l'oracle GEMM u4 align64");
+        eprintln!("skip: Neural Accelerators unavailable for the GEMM u4 align64 oracle");
         return Ok(());
     }
     assert!(
         executor.na_gemm_coop_qb_tiled_u4_align64.is_some(),
-        "la pipeline GEMM u4 align64 doit compiler quand le GEMM u4 nominal compile"
+        "the GEMM u4 align64 pipeline must compile when the nominal GEMM u4 compiles"
     );
 
     for out_dim in [2048_usize, 4096] {
-        let linear = LinearWeight::AffineQuantized(test_affine(
-            out_dim,
-            IN_DIM,
-            1.0 / 256.0,
-        )?);
+        let linear = LinearWeight::AffineQuantized(test_affine(out_dim, IN_DIM, 1.0 / 256.0)?);
         let LinearWeight::AffineQuantized(weight) = &linear else {
             return Err(InferError::Dimension(
-                "oracle GEMM u4 align64 construit avec un poids non affine".to_string(),
+                "GEMM u4 align64 oracle built with a non-affine weight".to_string(),
             ));
         };
         let lhs = (0..BATCH * IN_DIM)
@@ -424,13 +397,8 @@ fn affine_qmm_na_fused_tiled_u4_align64_matches_generic_and_routes() -> Result<(
             AffineMatmulKernel::QmmNaFusedTiledU4Align64
         ));
 
-        let generic = generic_affine_reference(
-            &executor,
-            weight,
-            &lhs,
-            BATCH,
-            "qmm_u4_align64_generic",
-        )?;
+        let generic =
+            generic_affine_reference(&executor, weight, &lhs, BATCH, "qmm_u4_align64_generic")?;
         let tiled = qmm_na_tiled_u4_align64_reference(
             &executor,
             weight,
@@ -438,16 +406,11 @@ fn affine_qmm_na_fused_tiled_u4_align64_matches_generic_and_routes() -> Result<(
             BATCH,
             "qmm_u4_align64_tiled",
         )?;
-        let (owned, resident) = routed_affine_outputs(
-            &executor,
-            &linear,
-            &lhs,
-            BATCH,
-            "qmm_u4_align64_routes",
-        )?;
+        let (owned, resident) =
+            routed_affine_outputs(&executor, &linear, &lhs, BATCH, "qmm_u4_align64_routes")?;
 
-        // Activations et poids sont exactement représentables en bf16 : ε ne
-        // couvre que l'association différente des réductions f32 du GEMM tuilé.
+        // Activations and weights are exactly representable in bf16: ε only
+        // covers the different association of the tiled GEMM's f32 reductions.
         assert_close_eps(&tiled, &generic, EPS);
         assert_close_eps(&owned, &generic, EPS);
         assert_close_eps(&resident, &generic, EPS);

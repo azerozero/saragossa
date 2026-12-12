@@ -1,5 +1,5 @@
-//! Oracle synthétique de l'empaquetage des décisions : N séquences dans un
-//! prefill contre N prefills séparés, couches gated-delta et pleine gated.
+//! Synthetic oracle for decision packing: N sequences in one
+//! prefill against N separate prefills, gated-delta and full gated layers.
 
 use super::tests::{assert_bit_exact, deterministic_norm, deterministic_tensor, test_executor};
 use super::*;
@@ -12,7 +12,7 @@ fn decision_segments_match_separate_prefills_bit_exact() -> Result<()> {
     const HIDDEN: usize = 64;
     const INTER: usize = 32;
     let (q_heads, kv_heads, head_dim) = (16, 2, 256);
-    // Formes du chemin de production : dk128/dv128, noyau conv 4, d256 gated.
+    // Shapes of the production path: dk128/dv128, conv kernel 4, d256 gated.
     let linear_spec = LinearAttentionStepSpec {
         num_key_heads: 1,
         num_value_heads: 2,
@@ -118,8 +118,8 @@ fn decision_segments_match_separate_prefills_bit_exact() -> Result<()> {
             },
             ..linear
         };
-        // Gated-delta, pleine, gated-delta : l'état d'une séquence ne doit
-        // pas fuir vers la suivante, ni avant ni après l'attention.
+        // Gated-delta, full, gated-delta: the state of one sequence must
+        // not leak into the next, neither before nor after attention.
         [linear, full, linear]
     };
     let prefill = |input: &Tensor| -> Result<Tensor> {
@@ -136,7 +136,7 @@ fn decision_segments_match_separate_prefills_bit_exact() -> Result<()> {
         )?;
         hidden.into_tensor(HIDDEN)
     };
-    // Longueurs inégales, hors multiples des tuiles de 64.
+    // Unequal lengths, off multiples of the 64 tiles.
     let lengths = [97, 130, 64];
     let inputs = lengths
         .iter()
@@ -159,11 +159,11 @@ fn decision_segments_match_separate_prefills_bit_exact() -> Result<()> {
             assert_bit_exact(
                 &Tensor::from_vec(vec![len, HIDDEN], rows)?,
                 expected,
-                &format!("séquence {i}"),
+                &format!("sequence {i}"),
             );
             first += len;
         }
-        // Le découpage doit couvrir le prefill entier.
+        // The split must cover the whole prefill.
         assert!(with_decision_segments(&[97, 130], || prefill(&packed_input)).is_err());
         Ok(())
     })

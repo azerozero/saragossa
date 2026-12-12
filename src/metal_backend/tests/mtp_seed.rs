@@ -1,7 +1,7 @@
-/// Kernels du semis MTP GPU sur données synthétiques : deux normes à pas de
-/// sortie remplissent les moitiés d'une concat `[rows, 2·dim]` comme
-/// `concat_rows(rms_norm(a), rms_norm(b))`, puis `copy_cols` en extrait la
-/// seconde moitié (découpe K|V).
+/// MTP GPU seed kernels on synthetic data: two norms with a stride of
+/// output fill the halves of a `[rows, 2·dim]` concat like
+/// `concat_rows(rms_norm(a), rms_norm(b))`, then `copy_cols` extracts the
+/// second half (K|V split).
 #[test]
 fn mtp_seed_strided_norm_and_copy_cols_match_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -26,7 +26,7 @@ fn mtp_seed_strided_norm_and_copy_cols_match_cpu() -> Result<()> {
     let encoder = command_buffer.new_compute_command_encoder();
     let guard = EncoderEndGuard::new(encoder);
     let mut inputs = Vec::new();
-    // Labels distincts : `upload_f32_buffer` recycle le scratch par label.
+    // Distinct labels: `upload_f32_buffer` recycles the scratch per label.
     for (input, weight, labels) in [
         (&left, &left_w, ["test_left", "test_left_w"]),
         (&right, &right_w, ["test_right", "test_right_w"]),

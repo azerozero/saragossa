@@ -1,4 +1,4 @@
-/// Profondeurs d'un arbre donné par ses parents (ordre topologique).
+/// Depths of a tree given by its parents (topological order).
 fn tree_depths(parents: &[u32]) -> Vec<u32> {
     let mut depths = vec![0u32; parents.len()];
     for row in 1..parents.len() {
@@ -7,7 +7,7 @@ fn tree_depths(parents: &[u32]) -> Vec<u32> {
     depths
 }
 
-/// Lignes du chemin racine → `row`.
+/// Rows of the root -> `row` path.
 fn tree_path(parents: &[u32], row: usize) -> Vec<usize> {
     let mut path = vec![row];
     let mut node = row;
@@ -25,12 +25,12 @@ fn gather_rows(data: &[f32], cols: usize, rows: &[usize]) -> Vec<f32> {
         .collect()
 }
 
-/// Kernels linéaires de la vérification en arbre : pour chaque ligne d'arbres
-/// variés (chaîne comprise), conv/normes/gates, sortie `y`, fenêtre conv et état
-/// rejoué le long du chemin égalent AU BIT PRÈS les kernels en chaîne appliqués
-/// aux seules lignes de ce chemin (kernels validés contre la boucle par pas par
-/// `linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states`). L'état
-/// d'entrée reste intact après le scan arbre.
+/// Linear kernels of tree verification: for each row of various trees
+/// (chain included), conv/norms/gates, output `y`, conv window and state
+/// replayed along the path equal, BIT FOR BIT, the chain kernels applied
+/// to the rows of that path only (kernels validated against the per-step loop by
+/// `linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states`). The input
+/// state stays intact after the tree scan.
 #[test]
 fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -45,8 +45,8 @@ fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
         rms_eps: 1.0e-6,
         l2_qk_sigmoid_gate: false,
     };
-    // Entrées pour 16 lignes (journal plein, B = 15) ; chaque arbre en prend
-    // ses premières lignes.
+    // Inputs for 16 rows (full journal, B = 15); each tree takes its
+    // first rows.
     let max_rows = 16_usize;
     let heads = spec.num_value_heads;
     let key_dim = spec.num_key_heads * spec.key_head_dim;
@@ -81,7 +81,7 @@ fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
     let layout = LinearAttnBatchLayout::contiguous(spec);
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
 
-    // Sorties d'un passage (chaîne ou arbre) sur `count` lignes.
+    // Outputs of one pass (chain or tree) over `count` rows.
     struct Pass {
         conv_out: Buffer,
         q_norm: Buffer,
@@ -174,7 +174,7 @@ fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
         assert_eq!(
             bits(&read_f32_buffer(&tree.ssm, state_len)?),
             bits(&state_seed),
-            "scan arbre : état d'entrée modifié"
+            "tree scan: input state modified"
         );
         let read_row = |buffer: &Buffer, cols: usize, row: usize| -> Result<Vec<f32>> {
             Ok(read_f32_buffer(buffer, (row + 1) * cols)?[row * cols..].to_vec())
@@ -183,8 +183,8 @@ fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
         for (row, conv_capture) in conv_captures.iter().enumerate() {
             let path = tree_path(&parents, row);
             let len = path.len();
-            let label = format!("arbre {parents:?} ligne {row} chemin {path:?}");
-            // Référence : kernels en chaîne sur les seules lignes du chemin.
+            let label = format!("tree {parents:?} row {row} path {path:?}");
+            // Reference: chain kernels over the rows of the path only.
             let chain = new_pass(len)?;
             let chain_qkv = upload(&gather_rows(&qkv, conv_dim, &path), "chain_qkv")?;
             let chain_beta = upload(&gather_rows(&beta_in, heads, &path), "chain_beta")?;
@@ -237,7 +237,7 @@ fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
                 conv_dim,
                 len,
             )?;
-            // Rollback arbre : replay en place le long du chemin.
+            // Tree rollback: in-place replay along the path.
             executor.encode_linear_attn_gated_delta_replay_dk128(
                 encoder,
                 &replayed,
@@ -267,16 +267,16 @@ fn linear_attn_tree_kernels_match_chain_per_path() -> Result<()> {
             assert_eq!(
                 bits(&read_f32_buffer(conv_capture, 3 * conv_dim)?),
                 bits(&read_f32_buffer(&chain_conv_state, 3 * conv_dim)?),
-                "{label}: fenêtre conv"
+                "{label}: conv window"
             );
             assert_eq!(
                 bits(&read_f32_buffer(&replayed, state_len)?),
                 bits(&read_f32_buffer(&chain.ssm, state_len)?),
-                "{label}: état rejoué"
+                "{label}: replayed state"
             );
         }
     }
-    // Garde-fous : replay hors journal, fenêtre conv en place, conv arbre mal formé.
+    // Guards: replay outside the journal, in-place conv window, malformed tree conv.
     let buffer = executor.uncached_f32_buffer(state_len, "tree_guard")?;
     let command_buffer = executor.queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();

@@ -1,11 +1,12 @@
-/// Coût T(R) des matmuls u6 gs64 du TTS Qwen3 1,7B pour R flux, sur des poids
-/// synthétiques aux formes du talker (28 couches, d 2048, MLP 6144) et du code
-/// predictor (5 couches, d 1024, MLP 3072) : R × qmv mono, qmv à R lignes
-/// (défaut, bit-exact contre le mono dès R ≥ 3) et `QmmBatchedU6`
-/// (`SARAGOSSA_RUST_QMM_U6=1`). Durée GPU d'un command buffer par passe,
-/// médiane de 7. Borne le gain d'un TTS en lignes entre moteurs (carte C6).
+/// Cost T(R) of the u6 gs64 matmuls of the Qwen3 1.7B TTS for R streams, on
+/// synthetic weights with the shapes of the talker (28 layers, d 2048, MLP 6144)
+/// and the code predictor (5 layers, d 1024, MLP 3072): R x single-row qmv,
+/// R-row qmv (default, bit-exact against the single-row one from R >= 3) and
+/// `QmmBatchedU6` (`SARAGOSSA_RUST_QMM_U6=1`). GPU duration of one command
+/// buffer per pass, median of 7. Bounds the gain of a row-batched TTS across
+/// engines (card C6).
 #[test]
-#[ignore = "bench GPU (≈ 1,2 Go de poids synthétiques), lancer avec --ignored --release --nocapture"]
+#[ignore = "GPU bench (about 1.2 GB of synthetic weights), run with --ignored --release --nocapture"]
 fn tts_u6_rows_cost_bench() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -37,9 +38,17 @@ fn tts_u6_rows_cost_bench() -> Result<()> {
             groups,
         })
     };
-    // (out, in) d'une couche : q, k, v, o, gate, up, down.
+    // (out, in) of a layer: q, k, v, o, gate, up, down.
     let layer = |d: usize, kv: usize, mlp: usize| {
-        [(2048, d), (kv, d), (kv, d), (d, 2048), (mlp, d), (mlp, d), (d, mlp)]
+        [
+            (2048, d),
+            (kv, d),
+            (kv, d),
+            (d, 2048),
+            (mlp, d),
+            (mlp, d),
+            (d, mlp),
+        ]
     };
     let models = [
         ("talker", 28_usize, layer(2048, 1024, 6144)),
@@ -55,13 +64,18 @@ fn tts_u6_rows_cost_bench() -> Result<()> {
         let bytes: usize = weights
             .iter()
             .map(|w| match w {
-                MetalLinearWeightBuffers::AffineQuantized { packed, scales, biases, .. } => {
-                    (packed.length() + scales.length() + biases.length()) as usize
-                }
+                MetalLinearWeightBuffers::AffineQuantized {
+                    packed,
+                    scales,
+                    biases,
+                    ..
+                } => (packed.length() + scales.length() + biases.length()) as usize,
                 _ => 0,
             })
             .sum();
-        let lhs: Vec<f32> = (0..6 * 6144).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+        let lhs: Vec<f32> = (0..6 * 6144)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+            .collect();
         let lhs = executor.upload_f32_buffer(&lhs, "tts_rows_bench_lhs")?;
         let out = executor.uncached_f32_buffer(6 * 6144, "tts_rows_bench_out")?;
         let pass = |rows: usize, mono: bool| -> Result<f64> {
@@ -87,14 +101,16 @@ fn tts_u6_rows_cost_bench() -> Result<()> {
             samples.sort_by(f64::total_cmp);
             Ok(samples[samples.len() / 2])
         };
-        // NOTE: le « mono×R » ci-dessus relit chaque poids R fois de suite, donc
-        // chaud en cache. Le serve multi-moteur fait plutôt R passes complètes,
-        // une par moteur, sur R files concurrentes, chacune avec sa sortie
-        // (comme les scratchs des moteurs). `wall(files, batch)` chronomètre en
-        // temps mur, du commit des command buffers à la fin du dernier : R
-        // files à 1 ligne (serve actuel) ou 1 file à R lignes, même horloge.
-        // `sequential` enchaîne les R passes complètes (durée GPU).
-        let queues: Vec<_> = (0..6).map(|_| executor.device.new_command_queue()).collect();
+        // NOTE: the "mono x R" above re-reads each weight R times in a row, so it
+        // is cache-hot. A multi-engine serve instead runs R complete passes, one
+        // per engine, on R concurrent queues, each with its own output (like the
+        // engines' scratches). `wall(queues, batch)` times in wall clock, from the
+        // commit of the command buffers to the end of the last: R queues of 1 row
+        // (current serve) or 1 queue of R rows, same clock.
+        // `sequential` chains the R complete passes (GPU duration).
+        let queues: Vec<_> = (0..6)
+            .map(|_| executor.device.new_command_queue())
+            .collect();
         let outs = (0..6)
             .map(|_| executor.uncached_f32_buffer(6 * 6144, "tts_rows_bench_out"))
             .collect::<Result<Vec<_>>>()?;
@@ -127,8 +143,10 @@ fn tts_u6_rows_cost_bench() -> Result<()> {
                     .collect::<Result<Vec<_>>>()?;
                 let started = std::time::Instant::now();
                 buffers.iter().for_each(|buffer| buffer.commit());
-                buffers.iter().for_each(|buffer| buffer.wait_until_completed());
-                // Un buffer en erreur donnerait un temps sans calcul.
+                buffers
+                    .iter()
+                    .for_each(|buffer| buffer.wait_until_completed());
+                // A buffer in error would give a time without compute.
                 for buffer in &buffers {
                     crate::metal_backend::byte_helpers::ensure_completed(buffer.status())?;
                 }
@@ -152,22 +170,22 @@ fn tts_u6_rows_cost_bench() -> Result<()> {
             samples.sort_by(f64::total_cmp);
             Ok(samples[samples.len() / 2])
         };
-        // Passe de chauffe : la première mesure paie la montée en fréquence du GPU.
+        // Warm-up pass: the first measurement pays for the GPU clock ramp-up.
         pass(6, true)?;
         let one = pass(1, true)?;
         eprintln!(
-            "tts_rows {name} poids={:.0} Mo R=1 {one:.3} ms ({:.0} Go/s)",
+            "tts_rows {name} weights={:.0} MB R=1 {one:.3} ms ({:.0} GB/s)",
             bytes as f64 / 1e6,
             bytes as f64 / one / 1e6
         );
         for rows in [2_usize, 4, 6] {
             let mono = pass(rows, true)?;
-            // Override explicite : un SARAGOSSA_RUST_QMM_U6=1 ambiant mesurerait déjà le QMM.
+            // Explicit override: an ambient SARAGOSSA_RUST_QMM_U6=1 would already measure the QMM.
             let lines = super::flags::with_qmm_u6_override(false, || pass(rows, false))?;
             let qmm = super::flags::with_qmm_u6_override(true, || pass(rows, false))?;
             eprintln!(
-                "tts_rows {name} R={rows} mono×R={mono:.3} lignes={lines:.3} qmm_u6={qmm:.3} ms \
-                 T(R)/T(1) lignes={:.2} qmm={:.2}",
+                "tts_rows {name} R={rows} mono x R={mono:.3} rows={lines:.3} qmm_u6={qmm:.3} ms \
+                 T(R)/T(1) rows={:.2} qmm={:.2}",
                 lines / one,
                 qmm / one
             );

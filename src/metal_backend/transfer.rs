@@ -1,18 +1,18 @@
-//! Transferts explicites CPU↔GPU pour les buffers sans pointeur CPU (K/V
-//! sparse privé) : blit vers ou depuis un staging partagé réutilisé, par
-//! plages bornées à sa taille. Le pic mémoire reste celui du staging, quel que
-//! soit le volume transféré.
+//! Explicit CPU↔GPU transfers for buffers without a CPU pointer (private
+//! sparse K/V): blit to or from a reused shared staging buffer, in
+//! ranges bounded by its size. Peak memory stays that of the staging buffer,
+//! whatever the transferred volume.
 
 use super::shared_rows::SharedRows;
 use super::*;
 use metal::{CommandQueueRef, DeviceRef};
 
-/// Taille du staging : 4 Mio, assez pour amortir un commit par plage sans
-/// retenir de mémoire notable.
+/// Staging size: 4 MiB, enough to amortize one commit per range without
+/// holding notable memory.
 const STAGING_BYTES: u64 = 4 << 20;
 
-/// Buffer partagé de transit. `&mut` à chaque transfert : un seul transfert à
-/// la fois l'utilise.
+/// Shared transit buffer. `&mut` on each transfer: only one transfer at a
+/// time uses it.
 pub(crate) struct Staging {
     buffer: Buffer,
 }
@@ -20,8 +20,8 @@ pub(crate) struct Staging {
 impl Staging {
     /// # Errors
     ///
-    /// Renvoie une erreur si Metal refuse le staging ou ne lui donne pas de
-    /// pointeur CPU.
+    /// Returns an error if Metal refuses the staging buffer or gives it no
+    /// CPU pointer.
     pub(crate) fn new(device: &DeviceRef) -> Result<Self> {
         let buffer = super::sparse::checked_buffer(
             device,
@@ -30,7 +30,7 @@ impl Staging {
         )?;
         if buffer.contents().is_null() {
             return Err(InferError::Metal(
-                "staging de transfert sans pointeur CPU".to_string(),
+                "transfer staging without CPU pointer".to_string(),
             ));
         }
         Ok(Self { buffer })
@@ -43,14 +43,14 @@ fn check_range(buffer: &BufferRef, offset: u64, len: usize) -> Result<()> {
         .and_then(|len| offset.checked_add(len));
     if end.is_none_or(|end| end > buffer.length()) {
         return Err(InferError::Dimension(format!(
-            "transfert {offset}+{len} octets hors du buffer de {} octets",
+            "transfer {offset}+{len} bytes outside the {}-byte buffer",
             buffer.length()
         )));
     }
     Ok(())
 }
 
-/// Blit de `len` octets puis attente : `source` → `target`.
+/// Blit of `len` bytes then wait: `source` → `target`.
 fn blit(
     queue: &CommandQueueRef,
     (source, source_offset): (&BufferRef, u64),
@@ -64,13 +64,13 @@ fn blit(
     commit_and_wait(command_buffer)
 }
 
-/// Lit `out.len()` octets de `source` depuis `offset`, après toutes les
-/// commandes déjà soumises sur `queue`.
+/// Reads `out.len()` bytes of `source` from `offset`, after all the
+/// commands already submitted on `queue`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la plage déborde ou si un blit échoue.
-#[expect(unsafe_code, reason = "lecture CPU du staging partagé")]
+/// Returns an error if the range overflows or if a blit fails.
+#[expect(unsafe_code, reason = "CPU read of the shared staging buffer")]
 pub(crate) fn read_bytes(
     queue: &CommandQueueRef,
     staging: &mut Staging,
@@ -87,9 +87,9 @@ pub(crate) fn read_bytes(
             (&staging.buffer, 0),
             chunk.len() as u64,
         )?;
-        // SAFETY: le staging partagé a un pointeur CPU (vérifié à sa création)
-        // et au moins `chunk.len()` octets ; le blit qui l'écrivait est
-        // terminé et `&mut Staging` exclut tout autre usage concurrent.
+        // SAFETY: the shared staging buffer has a CPU pointer (checked at creation)
+        // and at least `chunk.len()` bytes; the blit that wrote it has
+        // finished and `&mut Staging` excludes any other concurrent use.
         let staged = unsafe { SharedRows::<u8>::borrow(&staging.buffer, 0, chunk.len())? };
         chunk.copy_from_slice(staged);
         done += chunk.len();
@@ -97,12 +97,12 @@ pub(crate) fn read_bytes(
     Ok(())
 }
 
-/// Écrit `data` dans `target` depuis `offset` ; terminé au retour.
+/// Writes `data` into `target` from `offset`; complete on return.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la plage déborde ou si un blit échoue.
-#[expect(unsafe_code, reason = "écriture CPU du staging partagé")]
+/// Returns an error if the range overflows or if a blit fails.
+#[expect(unsafe_code, reason = "CPU write of the shared staging buffer")]
 pub(crate) fn write_bytes(
     queue: &CommandQueueRef,
     staging: &mut Staging,
@@ -113,9 +113,9 @@ pub(crate) fn write_bytes(
     check_range(target, offset, data.len())?;
     let mut done = 0usize;
     for chunk in data.chunks(STAGING_BYTES as usize) {
-        // SAFETY: staging partagé d'au moins `chunk.len()` octets avec
-        // pointeur CPU ; aucun blit ne le lit (le précédent est attendu) et
-        // `&mut Staging` exclut tout autre usage.
+        // SAFETY: shared staging buffer of at least `chunk.len()` bytes with
+        // a CPU pointer; no blit reads it (the previous one is awaited) and
+        // `&mut Staging` excludes any other use.
         unsafe {
             SharedRows::<u8>::with_mut_slice(&staging.buffer, 0, chunk.len(), |staged| {
                 staged.copy_from_slice(chunk);
@@ -137,7 +137,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "nécessite un device Metal"]
+    #[ignore = "requires a Metal device"]
     fn shared_rows_staging_preserves_bytes_across_chunks() -> Result<()> {
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("device Metal absent".to_string()))?;

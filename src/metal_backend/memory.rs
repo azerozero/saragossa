@@ -1,4 +1,4 @@
-//! Comptabilité physique des caches Metal pour les sondes TTS.
+//! Physical accounting of Metal caches for the TTS probes.
 
 use super::*;
 

@@ -1,12 +1,12 @@
-//! Encodage du tail FFN dense Gemma 4 pour le prefill résident.
+//! Encoding of the Gemma 4 dense FFN tail for the resident prefill.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Encode une branche dense Gemma 4 normalisée, sans ajout résiduel.
+    /// Encodes a normalized Gemma 4 dense branch, without the residual add.
     #[expect(
         clippy::too_many_arguments,
-        reason = "branche dense Gemma batchée: buffers, poids et dimensions restent explicites"
+        reason = "batched Gemma dense branch: buffers, weights and dimensions stay explicit"
     )]
     pub(super) fn encode_gemma_dense_branch_rows(
         &self,
@@ -46,7 +46,7 @@ impl MetalExecutor {
             .encode_matmul_weight_buffers(encoder, ffn_input, rows, hidden, up_proj, up, false)?;
         if gate_dim != inter_dim || up_dim != inter_dim {
             return Err(InferError::Dimension(format!(
-                "prefill Gemma dense gate/up sortent gate={gate_dim} up={up_dim}, attendu {inter_dim}"
+                "prefill Gemma dense gate/up output gate={gate_dim} up={up_dim}, expected {inter_dim}"
             )));
         }
         self.encode_geglu_tanh(encoder, owned, gate, up, geglu, inter_len)?;
@@ -55,7 +55,7 @@ impl MetalExecutor {
         )?;
         if down_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "prefill Gemma dense down sort {down_dim}, attendu {hidden}"
+                "prefill Gemma dense down outputs {down_dim}, expected {hidden}"
             )));
         }
         self.encode_rms_norm_rows(
@@ -69,10 +69,10 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le tail dense Gemma 4 sur toutes les lignes du prefill.
+    /// Encodes the Gemma 4 dense tail over all prefill rows.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail Gemma dense batché: buffers, poids et dimensions restent explicites"
+        reason = "batched Gemma dense tail: buffers, weights and dimensions stay explicit"
     )]
     pub(super) fn encode_gemma_dense_tail_rows(
         &self,
@@ -140,11 +140,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Exécute le tail dense Gemma 4 standalone dans un command buffer.
+    /// Runs the standalone Gemma 4 dense tail in one command buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la variante, les dimensions ou Metal sont invalides.
+    /// Returns an error if the variant, the dimensions or Metal are invalid.
     #[cfg(test)]
     pub(crate) fn gemma_dense_tail_prefill_resident(
         &self,
@@ -164,7 +164,7 @@ impl MetalExecutor {
         } = tail
         else {
             return Err(InferError::Config(
-                "tail standalone attendu GemmaDense".to_string(),
+                "standalone tail expected GemmaDense".to_string(),
             ));
         };
         let shape = self.check_prefill_gemma_dense_tail_shape(
@@ -189,7 +189,7 @@ impl MetalExecutor {
         } = shape
         else {
             return Err(InferError::Config(
-                "shape standalone GemmaDense incohérent".to_string(),
+                "inconsistent standalone GemmaDense shape".to_string(),
             ));
         };
         let PrefillResidentTailScratch::GemmaDense {
@@ -202,7 +202,7 @@ impl MetalExecutor {
         } = scratch
         else {
             return Err(InferError::Config(
-                "scratch standalone GemmaDense incohérent".to_string(),
+                "inconsistent standalone GemmaDense scratch".to_string(),
             ));
         };
         let hidden_len = checked_len(rows, hidden, "standalone Gemma dense hidden")?;

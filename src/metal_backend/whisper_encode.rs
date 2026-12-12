@@ -1,25 +1,25 @@
-//! Ops encode-form de l'encodeur Whisper résident : LayerNorm, GELU, biais.
+//! Encode-form ops of the resident Whisper encoder: LayerNorm, GELU, bias.
 //!
-//! Le LLM résident a RMSNorm/SwiGLU ; Whisper a LayerNorm (moyenne + biais) et
-//! GELU exact. Ces kernels reproduisent `norm.rs::layer_norm` et
-//! `activation.rs::gelu_scalar`. Chaque op existe en deux formes : `encode_*`
-//! (dans un command buffer PARTAGÉ, zéro readback — pour le chemin résident) et
-//! un wrapper standalone (commit+wait+readback — pour les tests `==CPU`).
+//! The resident LLM has RMSNorm/SwiGLU; Whisper has LayerNorm (mean + bias) and
+//! exact GELU. These kernels reproduce `norm.rs::layer_norm` and
+//! `activation.rs::gelu_scalar`. Each op exists in two forms: `encode_*`
+//! (in a SHARED command buffer, zero readback, for the resident path) and
+//! a standalone wrapper (commit+wait+readback, for the `==CPU` tests).
 
 use super::*;
 use std::ffi::c_void;
 
 impl MetalExecutor {
-    /// Vrai si l'encodeur Whisper résident passe ses projections par le GEMM
-    /// NA bf16 : leurs poids f32 GPU sont alors inutiles.
+    /// True if the resident Whisper encoder routes its projections through the bf16
+    /// NA GEMM: their f32 GPU weights are then useless.
     pub(crate) fn whisper_encoder_na_available(&self) -> bool {
         self.na_gemm_bf16.is_some() && super::whisper_bf16_gemm_enabled()
     }
 
-    /// Encode une LayerNorm ligne par ligne : `out = (x-µ)/σ · weight + bias`.
+    /// Encodes a row-by-row LayerNorm: `out = (x-µ)/σ · weight + bias`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "encodeur Whisper chaud: buffers et dimensions reflètent les bindings du kernel LayerNorm"
+        reason = "hot Whisper encoder: buffers and dimensions mirror the LayerNorm kernel bindings"
     )]
     pub(crate) fn encode_layer_norm_rows(
         &self,
@@ -51,7 +51,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(crate) fn encode_layer_norm_rows_bf16out(
         &self,
@@ -83,11 +83,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode `summed = left + right` puis `normed = LayerNorm(summed)` (fusion
-    /// résiduel + norm).
+    /// Encodes `summed = left + right` then `normed = LayerNorm(summed)` (residual
+    /// + norm fusion).
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(crate) fn encode_add_layer_norm_rows(
         &self,
@@ -123,7 +123,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(crate) fn encode_add_layer_norm_rows_bf16out(
         &self,
@@ -159,7 +159,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode la GELU exacte élément par élément `out = gelu(input)`.
+    /// Encodes the exact element-wise GELU `out = gelu(input)`.
     pub(crate) fn encode_gelu(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -206,8 +206,8 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode l'im2col conv1d : `input [frames, in_ch]` → `output [out_frames,
-    /// in_ch·kernel]` (zéro-pad), pour un GEMM tuilé conv1d résident.
+    /// Encodes the conv1d im2col: `input [frames, in_ch]` → `output [out_frames,
+    /// in_ch·kernel]` (zero-pad), for a resident tiled conv1d GEMM.
     #[expect(
         clippy::too_many_arguments,
         reason = "signature im2col: buffers + dimensions conv"
@@ -250,11 +250,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode l'attention single-query `out = softmax(q·Kᵀ·scale)·V` (decode
-    /// Whisper, self ou cross), une tête par threadgroup.
+    /// Encodes the single-query attention `out = softmax(q·Kᵀ·scale)·V` (Whisper
+    /// decode, self or cross), one head per threadgroup.
     #[allow(
         clippy::too_many_arguments,
-        reason = "encodeur Whisper chaud: QKV, sortie et dimensions correspondent au kernel d'attention"
+        reason = "hot Whisper encoder: QKV, output and dimensions match the attention kernel"
     )]
     pub(crate) fn encode_whisper_attn_decode(
         &self,
@@ -296,15 +296,15 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Frontend conv mel Whisper RÉSIDENT : `conv1(im2col)→GELU→conv2(im2col)→GELU
-    /// →+positions` dans UN command buffer (zéro readback), via le GEMM tuilé.
-    /// `nlc` = mel transposé `[frames, num_mel_bins]` (frames-major). Renvoie
-    /// `h [out_frames2, d_model]` prêt pour l'encodeur. Conv en GEMM ⇒ ordre
-    /// d'accumulation différent du conv CPU (drift ~1e-6, vérifié au golden).
+    /// RESIDENT Whisper mel conv frontend: `conv1(im2col)→GELU→conv2(im2col)→GELU
+    /// →+positions` in ONE command buffer (zero readback), through the tiled GEMM.
+    /// `nlc` = transposed mel `[frames, num_mel_bins]` (frames-major). Returns
+    /// `h [out_frames2, d_model]` ready for the encoder. Conv as GEMM ⇒ different
+    /// accumulation order from the CPU conv (drift ~1e-6, checked against the golden).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si Metal échoue.
+    /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_whisper_conv(
         &self,
         nlc: &Tensor,
@@ -320,11 +320,11 @@ impl MetalExecutor {
         )
     }
 
-    /// Frontend conv mel Whisper en buffer GPU résident.
+    /// Whisper mel conv frontend into a resident GPU buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si Metal échoue.
+    /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_whisper_conv_resident(
         &self,
         nlc: &Tensor,
@@ -333,7 +333,7 @@ impl MetalExecutor {
         let (frames1, in_ch1) = nlc.as_matrix()?;
         if in_ch1 != w.num_mel_bins {
             return Err(InferError::Dimension(format!(
-                "conv résident: nlc in_ch={in_ch1}, attendu {}",
+                "resident conv: nlc in_ch={in_ch1}, expected {}",
                 w.num_mel_bins
             )));
         }
@@ -343,11 +343,11 @@ impl MetalExecutor {
         // conv1 stride 1, conv2 stride 2 (Whisper).
         let out1 = (frames1 + 2 * pad)
             .checked_sub(k)
-            .ok_or_else(|| InferError::Dimension("conv1 kernel > entrée".to_string()))?
+            .ok_or_else(|| InferError::Dimension("conv1 kernel > input".to_string()))?
             + 1;
         let out2 = (out1 + 2 * pad)
             .checked_sub(k)
-            .ok_or_else(|| InferError::Dimension("conv2 kernel > entrée".to_string()))?
+            .ok_or_else(|| InferError::Dimension("conv2 kernel > input".to_string()))?
             / 2
             + 1;
         let cols1 = in_ch1 * k;
@@ -376,7 +376,7 @@ impl MetalExecutor {
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
 
-        // conv1 : im2col → GEMM(+biais) → GELU.
+        // conv1 : im2col → GEMM(+bias) → GELU.
         self.encode_im2col(encoder, &nlc_buf, &im1, out1, in_ch1, k, frames1, 1, pad)?;
         if let (true, Some(conv1_weight_na)) = (use_na, w.conv1_weight_na.as_ref()) {
             let im1_bf16 =
@@ -388,7 +388,7 @@ impl MetalExecutor {
         }
         self.encode_add_row_bias(encoder, &x1, 0, &w.conv1_bias, out1, d)?;
         self.encode_gelu(encoder, &x1, &g1, n1)?;
-        // conv2 : im2col(g1) → GEMM(+biais) → GELU.
+        // conv2 : im2col(g1) → GEMM(+bias) → GELU.
         self.encode_im2col(encoder, &g1, &im2, out2, d, k, out1, 2, pad)?;
         if let (true, Some(conv2_weight_na)) = (use_na, w.conv2_weight_na.as_ref()) {
             let im2_bf16 =
@@ -412,17 +412,17 @@ impl MetalExecutor {
         })
     }
 
-    /// Encodeur Whisper RÉSIDENT : déroule les `n` couches dans UN command buffer,
-    /// buffers GPU résidents, ZÉRO readback entre ops (vs ~7 `commit_and_wait`/
-    /// couche du chemin per-op). Math f32 inchangée (mêmes GEMM/attention ; seuls
-    /// LayerNorm/GELU/add migrent GPU) ⇒ transcription byte-identique au golden.
+    /// RESIDENT Whisper encoder: unrolls the `n` layers in ONE command buffer,
+    /// resident GPU buffers, ZERO readback between ops (vs ~7 `commit_and_wait`/
+    /// layer on the per-op path). f32 math unchanged (same GEMM/attention; only
+    /// LayerNorm/GELU/add move to the GPU) ⇒ transcription byte-identical to the golden.
     ///
-    /// `h_input` = sortie conv + positions `[seq, d_model]` (conv reste CPU,
-    /// un upload). Renvoie les features encodeur `[seq, d_model]` (un readback).
+    /// `h_input` = conv output + positions `[seq, d_model]` (conv stays on the CPU,
+    /// one upload). Returns the encoder features `[seq, d_model]` (one readback).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si Metal échoue.
+    /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_whisper_encoder(
         &self,
         h_input: &Tensor,
@@ -432,12 +432,12 @@ impl MetalExecutor {
         self.encode_whisper_encoder_keys(h_input, enc, seq)
     }
 
-    /// Comme [`Self::encode_whisper_encoder`], mais seules les `key_rows`
-    /// premières trames servent de clés (trames de queue masquées).
+    /// Like [`Self::encode_whisper_encoder`], but only the first `key_rows`
+    /// frames serve as keys (tail frames masked).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si Metal échoue.
+    /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_whisper_encoder_keys(
         &self,
         h_input: &Tensor,
@@ -456,23 +456,23 @@ impl MetalExecutor {
         )
     }
 
-    /// Frontend conv puis encodeur, sortie laissée sur le GPU : supprime le
-    /// readback de la conv, son ré-upload, le readback des features et leur
-    /// ré-upload pour le KV cross. Copies f32 exactes en moins : les features
-    /// sont identiques au bit à [`Self::encode_whisper_conv`] suivi de
+    /// Conv frontend then encoder, output left on the GPU: removes the conv
+    /// readback, its re-upload, the features readback and their
+    /// re-upload for the cross KV. Fewer exact f32 copies: the features
+    /// are bit-identical to [`Self::encode_whisper_conv`] followed by
     /// [`Self::encode_whisper_encoder`].
     ///
-    /// NOTE: le buffer rendu est mémoïsé par label (`we_normed`) ; il doit être
-    /// consommé avant le prochain encodage Whisper sur cet exécuteur. Invariant
-    /// tenu par serve : `AudioState::with_stt` prend `&mut self` (src/serve/audio.rs:208)
-    /// depuis `ServeState::audio_mut(&mut self)` (src/serve/state.rs:152), tous deux
-    /// sur l'unique thread moteur (`assert_engine_thread`, src/serve/state.rs:211),
-    /// et l'exécuteur STT (src/serve/audio.rs:244) n'est partagé avec aucun autre
-    /// modèle (la diarisation a le sien, audio.rs:260) : deux STT ne se chevauchent pas.
+    /// NOTE: the returned buffer is memoized by label (`we_normed`); it must be
+    /// consumed before the next Whisper encoding on this executor. Invariant
+    /// upheld by serve: `AudioState::with_stt` takes `&mut self` (src/serve/audio.rs:208)
+    /// from `ServeState::audio_mut(&mut self)` (src/serve/state.rs:152), both
+    /// on the single engine thread (`assert_engine_thread`, src/serve/state.rs:211),
+    /// and the STT executor (src/serve/audio.rs:244) is shared with no other
+    /// model (diarization has its own, audio.rs:260): two STTs never overlap.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si Metal échoue.
+    /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_whisper_features_resident(
         &self,
         nlc: &Tensor,
@@ -483,12 +483,12 @@ impl MetalExecutor {
         self.encode_whisper_encoder_buffer(&h.buffer, h.rows, h.cols, enc, h.rows)
     }
 
-    /// KV decode depuis des features restées sur le GPU
+    /// Decode KV from features left on the GPU
     /// ([`Self::encode_whisper_features_resident`]).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes divergent ou si Metal échoue.
+    /// Returns an error if the shapes diverge or if Metal fails.
     pub(crate) fn build_whisper_decode_kv_from_resident(
         &self,
         features: &WhisperResidentMatrix,
@@ -514,13 +514,13 @@ impl MetalExecutor {
     ) -> Result<WhisperResidentMatrix> {
         if dim != enc.d_model {
             return Err(InferError::Dimension(format!(
-                "encodeur résident: h dim={dim}, attendu {}",
+                "resident encoder: h dim={dim}, expected {}",
                 enc.d_model
             )));
         }
         if enc.heads == 0 || !dim.is_multiple_of(enc.heads) {
             return Err(InferError::Dimension(format!(
-                "encodeur résident: d_model={dim} non divisible par heads={}",
+                "resident encoder: d_model={dim} not divisible by heads={}",
                 enc.heads
             )));
         }
@@ -530,12 +530,12 @@ impl MetalExecutor {
         let nf = checked_len(seq, ffn, "we nf")?;
         let eps = enc.eps;
 
-        // Buffers résidents (mémoïsés par label ; réutilisés entre énoncés).
+        // Resident buffers (memoized by label; reused across utterances).
         let normed = self.new_f32_buffer(nd, "we_normed")?;
         let q = self.new_f32_buffer(nd, "we_q")?;
         let k = self.new_f32_buffer(nd, "we_k")?;
         let v = self.new_f32_buffer(nd, "we_v")?;
-        // Alloué seulement si une couche fusionne q/k/v.
+        // Allocated only if a layer fuses q/k/v.
         #[cfg(feature = "diar")]
         let qkv_buf = if enc.layers.iter().any(|l| l.qkv.is_some()) {
             self.new_f32_buffer(3 * nd, "we_qkv")?
@@ -547,9 +547,9 @@ impl MetalExecutor {
         let f1 = self.new_f32_buffer(nf, "we_f1")?;
         let g = self.new_f32_buffer(nf, "we_g")?;
 
-        // Chemin bf16 matmul2d NA (`SARAGOSSA_STT_BF16`) : opérandes lhs convertis bf16,
-        // poids déjà cachés en bf16 (`weight_na`). Accumulation f32 → transcription
-        // préservée (vérifié golden). Sinon : GEMM dense f32 byte-identique.
+        // bf16 matmul2d NA path (`SARAGOSSA_STT_BF16`): lhs operands converted to bf16,
+        // weights already cached in bf16 (`weight_na`). f32 accumulation → transcription
+        // preserved (checked against the golden). Otherwise: byte-identical dense f32 GEMM.
         let na = self.whisper_encoder_na_available()
             && enc.layers.iter().all(|l| {
                 l.q.weight_na.is_some()
@@ -586,7 +586,7 @@ impl MetalExecutor {
         let first = enc
             .layers
             .first()
-            .ok_or_else(|| InferError::Config("encodeur résident: zéro couche".to_string()))?;
+            .ok_or_else(|| InferError::Config("resident encoder: zero layers".to_string()))?;
         if na {
             self.encode_layer_norm_rows_bf16out(
                 encoder,
@@ -613,7 +613,7 @@ impl MetalExecutor {
         }
 
         for (i, layer) in enc.layers.iter().enumerate() {
-            // Self-attention : q/k/v depuis `normed`.
+            // Self-attention: q/k/v from `normed`.
             match (&layer.qkv, na) {
                 #[cfg(feature = "diar")]
                 (Some(qkv), false) => {
@@ -709,7 +709,7 @@ impl MetalExecutor {
             }
             self.encode_proj_gemm(encoder, na, &g, &g_bf16, &layer.fc2, &proj, seq, dim, ffn)?;
             self.encode_proj_bias(encoder, &proj, layer.fc2.bias.as_ref(), seq, dim)?;
-            // h += ff ; normed = norm de la couche suivante (ou LayerNorm encodeur final).
+            // h += ff; normed = norm of the next layer (or the final encoder LayerNorm).
             let next = if i + 1 < enc.layers.len() {
                 &enc.layers[i + 1].self_ln
             } else {
@@ -747,7 +747,7 @@ impl MetalExecutor {
 
         guard.end();
         commit_and_wait(command_buffer)?;
-        // `normed` porte le LayerNorm encodeur final (dernière fusion add+norm).
+        // `normed` carries the final encoder LayerNorm (last add+norm fusion).
         Ok(WhisperResidentMatrix {
             buffer: normed,
             rows: seq,
@@ -755,7 +755,7 @@ impl MetalExecutor {
         })
     }
 
-    /// `[seq, 3d]` → trois buffers `[seq, d]` (copie exacte).
+    /// `[seq, 3d]` → three `[seq, d]` buffers (exact copy).
     #[cfg(feature = "diar")]
     fn encode_split_qkv(
         &self,
@@ -788,7 +788,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// RoPE rotate-half en place sur `[seq, heads * head_dim]`, positions `0..seq`.
+    /// In-place rotate-half RoPE on `[seq, heads * head_dim]`, positions `0..seq`.
     #[cfg(feature = "diar")]
     fn encode_rope_heads_inplace(
         &self,
@@ -801,7 +801,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !head_dim.is_multiple_of(2) {
             return Err(InferError::Dimension(format!(
-                "RoPE encodeur: head_dim={head_dim} impair"
+                "encoder RoPE: head_dim={head_dim} is odd"
             )));
         }
         let dims = [
@@ -827,12 +827,9 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// GEMM d'une projection encodeur : matmul2d NA (`na`, lhs bf16 + `weight_na`)
-    /// ou GEMM dense f32 byte-identique. `out[m,n] = lhs[m,k]·weight[n,k]^T`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "GEMM bas niveau (dims + buffers)"
-    )]
+    /// GEMM of an encoder projection: NA matmul2d (`na`, bf16 lhs + `weight_na`)
+    /// or byte-identical dense f32 GEMM. `out[m,n] = lhs[m,k]·weight[n,k]^T`.
+    #[expect(clippy::too_many_arguments, reason = "low-level GEMM (dims + buffers)")]
     fn encode_proj_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -849,7 +846,7 @@ impl MetalExecutor {
             let wna = proj
                 .weight_na
                 .as_ref()
-                .ok_or_else(|| InferError::Config("encodeur NA: weight_na manquant".to_string()))?;
+                .ok_or_else(|| InferError::Config("NA encoder: weight_na missing".to_string()))?;
             self.encode_na_gemm(encoder, lhs_bf16, wna, out, m, n, k)
         } else {
             self.encode_dense_gemm(encoder, lhs_f32, proj.f32_weight()?, out, m, n, k)
@@ -881,10 +878,10 @@ impl MetalExecutor {
         self.encode_dense_qmv(encoder, lhs, proj.f32_weight()?, out, 0, 1, out_dim, in_dim)
     }
 
-    /// QMV d'une projection d'attention decode : poids bf16 en opt-in
-    /// (`SARAGOSSA_STT_DEC_ATTN_BF16`), sinon f32 inchangé. `out_offset` sert à
-    /// l'append K/V.
-    #[expect(clippy::too_many_arguments, reason = "qmv bas niveau (dims + buffers)")]
+    /// QMV of a decode attention projection: bf16 weights opt-in
+    /// (`SARAGOSSA_STT_DEC_ATTN_BF16`), otherwise unchanged f32. `out_offset` is used
+    /// for the K/V append.
+    #[expect(clippy::too_many_arguments, reason = "low-level qmv (dims + buffers)")]
     fn encode_decode_attn_qmv(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -921,7 +918,7 @@ impl MetalExecutor {
         )
     }
 
-    /// Ajoute le biais si présent (k_proj est biasless dans Whisper).
+    /// Adds the bias if present (k_proj is biasless in Whisper).
     fn encode_proj_bias(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -936,17 +933,17 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Decode Whisper RÉSIDENT d'UN token : couches + head greedy dans UN command
-    /// buffer, KV self **résident** (append device-side à `kv.len`), KV cross
-    /// **résident** (statique), zéro readback entre ops, un seul readback final de
-    /// l'id token (`u32`). Cela supprime le readback complet des logits et le
-    /// deuxième command buffer `decoder_head` du chemin per-op. Incrémente
+    /// RESIDENT Whisper decode of ONE token: layers + greedy head in ONE command
+    /// buffer, **resident** self KV (device-side append at `kv.len`), **resident**
+    /// (static) cross KV, zero readback between ops, a single final readback of
+    /// the token id (`u32`). This removes the full logits readback and the
+    /// second `decoder_head` command buffer of the per-op path. Increments
     /// `kv.len`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde, si la capacité KV est atteinte
-    /// ou si Metal échoue.
+    /// Returns an error if a dimension overflows, if the KV capacity is reached
+    /// or if Metal fails.
     pub(crate) fn encode_whisper_decode_step(
         &self,
         h_input: &Tensor,
@@ -958,28 +955,28 @@ impl MetalExecutor {
         let (rows, dim) = h_input.as_matrix()?;
         if rows != 1 || dim != dec.d_model {
             return Err(InferError::Dimension(format!(
-                "decode résident: h=[{rows},{dim}], attendu [1,{}]",
+                "resident decode: h=[{rows},{dim}], expected [1,{}]",
                 dec.d_model
             )));
         }
         if kv.len >= kv.capacity {
             return Err(InferError::Dimension(format!(
-                "decode résident: capacité KV {} atteinte",
+                "resident decode: KV capacity {} reached",
                 kv.capacity
             )));
         }
         let n = dec.layers.len();
         if kv.self_keys.len() != n || kv.cross_keys.len() != n {
             return Err(InferError::Dimension(
-                "decode résident: nombre de couches KV incohérent".to_string(),
+                "resident decode: inconsistent number of KV layers".to_string(),
             ));
         }
         let head_dim = dim / dec.heads;
         let ffn = dec.ffn_dim;
         let eps = dec.eps;
-        let self_len = kv.len + 1; // append puis attention sur [0..=len]
+        let self_len = kv.len + 1; // append then attention over [0..=len]
         let kv_off = u64::try_from(kv.len * dim * std::mem::size_of::<f32>()).map_err(|_| {
-            InferError::Dimension("decode résident: offset KV hors u64".to_string())
+            InferError::Dimension("resident decode: KV offset exceeds u64".to_string())
         })?;
 
         let h = self.upload_f32_buffer(h_input.data(), "wd_h")?;
@@ -1016,7 +1013,7 @@ impl MetalExecutor {
         for (i, layer) in dec.layers.iter().enumerate() {
             let self_keys = &kv.self_keys[i];
             let self_values = &kv.self_values[i];
-            // Self-attn : q→scratch, k/v→append device-side dans le KV à la ligne `len`.
+            // Self-attn: q→scratch, k/v→device-side append into the KV at row `len`.
             self.encode_decode_attn_qmv(encoder, &normed, &layer.q, &q, 0, dim, dim)?;
             self.encode_proj_bias(encoder, &q, layer.q.bias.as_ref(), 1, dim)?;
             self.encode_decode_attn_qmv(encoder, &normed, &layer.k, self_keys, kv_off, dim, dim)?;
@@ -1049,7 +1046,7 @@ impl MetalExecutor {
                 dim,
                 eps,
             )?;
-            // Cross-attn sur le KV statique.
+            // Cross-attn over the static KV.
             self.encode_decode_attn_qmv(encoder, &normed, &layer.cross_q, &cross_q, 0, dim, dim)?;
             self.encode_proj_bias(encoder, &cross_q, layer.cross_q.bias.as_ref(), 1, dim)?;
             self.encode_whisper_attn_decode(
@@ -1083,8 +1080,8 @@ impl MetalExecutor {
             self.encode_gelu(encoder, &f1, &g, ffn)?;
             self.encode_decode_ffn_qmv(encoder, &g, &layer.fc2, &proj, dim, ffn)?;
             self.encode_proj_bias(encoder, &proj, layer.fc2.bias.as_ref(), 1, dim)?;
-            // h += ff ; normed = self_ln de la couche suivante (sinon add nu : le
-            // LayerNorm décodeur final est appliqué par l'appelant `decoder_head`).
+            // h += ff; normed = self_ln of the next layer (otherwise bare add: the
+            // final decoder LayerNorm is applied by the caller `decoder_head`).
             if i + 1 < n {
                 self.encode_add_layer_norm_rows(
                     encoder,
@@ -1131,19 +1128,21 @@ impl MetalExecutor {
                 .into_iter()
                 .next()
                 .map(WhisperStepOutput::Token)
-                .ok_or_else(|| InferError::Metal("decode résident: argmax sans token".to_string())),
-            // `h` précède le LayerNorm final : l'appelant applique la tête complète.
+                .ok_or_else(|| {
+                    InferError::Metal("resident decode: argmax without token".to_string())
+                }),
+            // `h` precedes the final LayerNorm: the caller applies the full head.
             (WhisperStepEmit::Hidden, _) => read_f32_buffer(&h, dim).map(WhisperStepOutput::Hidden),
             _ => Ok(WhisperStepOutput::Advanced),
         }
     }
 
-    /// Prépare le KV decode Whisper directement sur GPU : self KV vide et cross
-    /// KV projeté depuis `audio_features` sans readback hôte intermédiaire.
+    /// Prepares the Whisper decode KV directly on the GPU: empty self KV and cross
+    /// KV projected from `audio_features` without an intermediate host readback.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes divergent ou si Metal échoue.
+    /// Returns an error if the shapes diverge or if Metal fails.
     pub(crate) fn build_whisper_decode_kv_resident(
         &self,
         audio_features: &Tensor,
@@ -1153,7 +1152,7 @@ impl MetalExecutor {
         let (frames, dim) = audio_features.as_matrix()?;
         if dim != dec.d_model {
             return Err(InferError::Dimension(format!(
-                "decode KV résident: audio dim={dim}, attendu {}",
+                "resident KV decode: audio dim={dim}, expected {}",
                 dec.d_model
             )));
         }
@@ -1171,7 +1170,7 @@ impl MetalExecutor {
     ) -> Result<WhisperDecodeKv> {
         if dim != dec.d_model {
             return Err(InferError::Dimension(format!(
-                "decode KV résident: audio dim={dim}, attendu {}",
+                "resident KV decode: audio dim={dim}, expected {}",
                 dec.d_model
             )));
         }
@@ -1253,11 +1252,11 @@ impl MetalExecutor {
         })
     }
 
-    /// Alloue un buffer résident `[len]` f32 (non mémoïsé) pour l'état KV décodeur.
+    /// Allocates a resident `[len]` f32 buffer (not memoized) for the decoder KV state.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `len` déborde.
+    /// Returns an error if `len` overflows.
     pub(crate) fn alloc_resident_f32(&self, len: usize) -> Result<Buffer> {
         Ok(self
             .device
@@ -1265,9 +1264,9 @@ impl MetalExecutor {
     }
 }
 
-/// Poids GPU (mémoïsés) du frontend conv mel Whisper.
+/// GPU weights (memoized) of the Whisper mel conv frontend.
 pub(crate) struct WhisperConvWeights {
-    /// conv1 `[d_model, num_mel_bins·kernel]` (mémoire conv1_weight `[out,in,k]`).
+    /// conv1 `[d_model, num_mel_bins·kernel]` (memory conv1_weight `[out,in,k]`).
     pub conv1_weight: Buffer,
     pub conv1_weight_na: Option<Buffer>,
     pub conv1_bias: Buffer,
@@ -1275,35 +1274,35 @@ pub(crate) struct WhisperConvWeights {
     pub conv2_weight: Buffer,
     pub conv2_weight_na: Option<Buffer>,
     pub conv2_bias: Buffer,
-    /// Table de positions encodeur `[≥out_frames2, d_model]`.
+    /// Encoder position table `[≥out_frames2, d_model]`.
     pub positions: Buffer,
     pub num_mel_bins: usize,
     pub d_model: usize,
     pub kernel: usize,
 }
 
-/// Matrice f32 Whisper déjà matérialisée dans un buffer Metal.
+/// Whisper f32 matrix already materialized in a Metal buffer.
 pub(crate) struct WhisperResidentMatrix {
     pub buffer: Buffer,
     pub rows: usize,
     pub cols: usize,
 }
 
-/// Poids GPU (mémoïsés) d'une norme Whisper.
+/// GPU weights (memoized) of a Whisper norm.
 pub(crate) struct WhisperResidentNorm {
     pub weight: Buffer,
     pub bias: Buffer,
 }
 
-/// Poids GPU d'une projection dense Whisper (biais optionnel).
+/// GPU weights of a Whisper dense projection (optional bias).
 pub(crate) struct WhisperResidentProj {
-    /// Poids f32 row-major `[N,K]` ; `None` quand le GEMM NA bf16 le remplace
-    /// toujours (encodeur), pour ne pas garder une copie GPU jamais lue.
+    /// Row-major f32 weights `[N,K]`; `None` when the bf16 NA GEMM always
+    /// replaces it (encoder), to avoid keeping a never-read GPU copy.
     pub weight: Option<Buffer>,
     pub bias: Option<Buffer>,
-    /// Poids transposé bf16 `rhs^T [K,N]` pour le GEMM NA (Some si `SARAGOSSA_STT_BF16`).
+    /// bf16 transposed weights `rhs^T [K,N]` for the NA GEMM (Some if `SARAGOSSA_STT_BF16`).
     pub weight_na: Option<Buffer>,
-    /// Poids bf16 row-major `[N,K]` pour le QMV decode M=1.
+    /// Row-major bf16 weights `[N,K]` for the M=1 decode QMV.
     pub weight_bf16: Option<Buffer>,
 }
 
@@ -1311,18 +1310,18 @@ impl WhisperResidentProj {
     fn f32_weight(&self) -> Result<&Buffer> {
         self.weight
             .as_ref()
-            .ok_or_else(|| InferError::Config("projection Whisper sans poids f32".to_string()))
+            .ok_or_else(|| InferError::Config("Whisper projection without f32 weights".to_string()))
     }
 }
 
-/// Poids GPU d'une couche encodeur Whisper.
+/// GPU weights of a Whisper encoder layer.
 pub(crate) struct WhisperResidentLayer {
     pub self_ln: WhisperResidentNorm,
     pub q: WhisperResidentProj,
     pub k: WhisperResidentProj,
     pub v: WhisperResidentProj,
-    /// `[q; k; v]` empilés `[3d, d]` (diarisation, `SARAGOSSA_DIAR_FUSED_QKV=1`) :
-    /// un seul GEMM remplace les trois. Ignoré par le chemin bf16 NA.
+    /// Stacked `[q; k; v]` `[3d, d]` (diarization, `SARAGOSSA_DIAR_FUSED_QKV=1`):
+    /// a single GEMM replaces the three. Ignored by the bf16 NA path.
     pub qkv: Option<WhisperResidentProj>,
     pub o: WhisperResidentProj,
     pub final_ln: WhisperResidentNorm,
@@ -1330,7 +1329,7 @@ pub(crate) struct WhisperResidentLayer {
     pub fc2: WhisperResidentProj,
 }
 
-/// Poids GPU de l'encodeur Whisper résident (préparés une fois par `whisper.rs`).
+/// GPU weights of the resident Whisper encoder (prepared once by `whisper.rs`).
 pub(crate) struct WhisperResidentEncoder {
     pub layers: Vec<WhisperResidentLayer>,
     pub encoder_ln: WhisperResidentNorm,
@@ -1338,13 +1337,13 @@ pub(crate) struct WhisperResidentEncoder {
     pub heads: usize,
     pub ffn_dim: usize,
     pub eps: f32,
-    /// RoPE rotate-half sur q et k avant l'attention (diarisation Nemotron) ;
-    /// `None` pour Whisper, dont les positions sont apprises.
+    /// Rotate-half RoPE on q and k before attention (Nemotron diarization);
+    /// `None` for Whisper, whose positions are learned.
     #[cfg(feature = "diar")]
     pub rope_theta: Option<f32>,
 }
 
-/// Poids GPU d'une couche décodeur Whisper (self-attn + cross-attn + FFN).
+/// GPU weights of a Whisper decoder layer (self-attn + cross-attn + FFN).
 pub(crate) struct WhisperDecodeLayer {
     pub self_ln: WhisperResidentNorm,
     pub q: WhisperResidentProj,
@@ -1361,7 +1360,7 @@ pub(crate) struct WhisperDecodeLayer {
     pub fc2: WhisperResidentProj,
 }
 
-/// Poids GPU du décodeur Whisper résident (préparés une fois par `whisper.rs`).
+/// GPU weights of the resident Whisper decoder (prepared once by `whisper.rs`).
 pub(crate) struct WhisperResidentDecoder {
     pub layers: Vec<WhisperDecodeLayer>,
     pub final_ln: WhisperResidentNorm,
@@ -1372,8 +1371,8 @@ pub(crate) struct WhisperResidentDecoder {
     pub eps: f32,
 }
 
-/// État KV résident du décodeur (self append-only + cross statique), mutable
-/// entre tokens. Buffers GPU mémoïsés, alloués une fois par énoncé.
+/// Resident decoder KV state (append-only self + static cross), mutable
+/// between tokens. Memoized GPU buffers, allocated once per utterance.
 pub(crate) struct WhisperDecodeKv {
     pub self_keys: Vec<Buffer>,
     pub self_values: Vec<Buffer>,
@@ -1384,18 +1383,18 @@ pub(crate) struct WhisperDecodeKv {
     pub capacity: usize,
 }
 
-/// Sortie demandée à un pas de decode Whisper résident.
+/// Output requested at a resident Whisper decode step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WhisperStepEmit {
-    /// Avance le KV sans sortie (préfixe).
+    /// Advances the KV without output (prefix).
     Nothing,
-    /// Argmax GPU de la tête : seul l'id du token est relu.
+    /// GPU argmax of the head: only the token id is read back.
     Argmax,
-    /// Relit l'état caché avant LayerNorm final, pour des logits complets.
+    /// Reads back the hidden state before the final LayerNorm, for full logits.
     Hidden,
 }
 
-/// Résultat d'un pas de decode Whisper résident.
+/// Result of a resident Whisper decode step.
 #[derive(Debug)]
 pub(crate) enum WhisperStepOutput {
     Advanced,

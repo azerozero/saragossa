@@ -1,4 +1,4 @@
-//! Timestamps GPU opt-in du prefill resident.
+//! Opt-in GPU timestamps for the resident prefill.
 
 use std::collections::HashMap;
 
@@ -33,7 +33,7 @@ struct TimingAccum {
     calls: u64,
 }
 
-/// Agrege les timestamps GPU d'un prefill resident.
+/// Aggregates the GPU timestamps of a resident prefill.
 pub(super) struct PrefillKernelTiming {
     sample_buffer: CounterSampleBuffer,
     resolved_buffer: Buffer,
@@ -41,12 +41,12 @@ pub(super) struct PrefillKernelTiming {
     next_sample: usize,
     mode: SamplingMode,
     pairs: Vec<SamplePair>,
-    /// Sections encodées sans timestamps une fois le tampon plein.
+    /// Sections encoded without timestamps once the buffer is full.
     dropped: usize,
 }
 
 impl PrefillKernelTiming {
-    /// Construit le compteur timestamp si le device l'expose.
+    /// Builds the timestamp counter if the device exposes it.
     pub(super) fn try_new(device: &Device, layers: usize) -> Option<Self> {
         if !crate::runtime_flags::gpu_timestamps_enabled() {
             return None;
@@ -64,9 +64,9 @@ impl PrefillKernelTiming {
         let (counter_set, available) = select_timestamp_counter_set(device);
         let counter_set = counter_set.ok_or_else(|| {
             InferError::Metal(format!(
-                "aucun MTLCounterSet timestamp disponible (sets: {})",
+                "no timestamp MTLCounterSet available (sets: {})",
                 if available.is_empty() {
-                    "<aucun>".to_string()
+                    "<none>".to_string()
                 } else {
                     available.join(",")
                 }
@@ -83,21 +83,21 @@ impl PrefillKernelTiming {
             SamplingMode::StageBoundary
         } else {
             return Err(InferError::Metal(
-                "counter sampling indisponible aux frontieres dispatch/stage".to_string(),
+                "counter sampling unavailable at dispatch/stage boundaries".to_string(),
             ));
         };
         let sample_count = layers
             .checked_mul(96)
             .and_then(|count| count.checked_add(128))
-            .ok_or_else(|| InferError::Metal("sample_count GPU timing deborde".to_string()))?;
-        // NOTE: Metal refuse un MTLCounterSampleBuffer de plus de 32 Kio, soit
-        // 4096 timestamps u64 ; 8192 faisait échouer les modèles de 64 couches.
+            .ok_or_else(|| InferError::Metal("sample_count GPU timing overflows".to_string()))?;
+        // NOTE: Metal refuses an MTLCounterSampleBuffer larger than 32 KiB, i.e.
+        // 4096 u64 timestamps; 8192 made the 64-layer models fail.
         let sample_count = sample_count.clamp(256, 4096);
         let descriptor = CounterSampleBufferDescriptor::new();
         descriptor.set_counter_set(&counter_set);
         descriptor.set_sample_count(u64::try_from(sample_count).map_err(|_| {
             InferError::Metal(format!(
-                "sample_count GPU timing hors plage: {sample_count}"
+                "sample_count GPU timing out of range: {sample_count}"
             ))
         })?);
         descriptor.set_storage_mode(MTLStorageMode::Shared);
@@ -128,8 +128,8 @@ impl PrefillKernelTiming {
         matches!(self.mode, SamplingMode::DispatchBoundary)
     }
 
-    /// Réserve deux échantillons ; `None` une fois le tampon plein (le profil
-    /// est alors tronqué, les sections suivantes ne sont pas chronométrées).
+    /// Reserves two samples; `None` once the buffer is full (the profile is then
+    /// truncated and the following sections are not timed).
     fn reserve_pair(&mut self, label: &'static str) -> Option<SamplePair> {
         let end = self.next_sample.checked_add(1)?;
         if end >= self.sample_count {
@@ -168,7 +168,7 @@ impl PrefillKernelTiming {
         self.pairs.push(pair);
     }
 
-    /// Encode la resolution des timestamps vers un buffer CPU-lisible.
+    /// Encodes the resolution of the timestamps into a CPU-readable buffer.
     pub(super) fn encode_resolve(&self, command_buffer: &CommandBufferRef) -> Result<()> {
         let blit = command_buffer.new_blit_command_encoder();
         blit.resolve_counters(
@@ -181,21 +181,21 @@ impl PrefillKernelTiming {
         Ok(())
     }
 
-    /// Imprime la table par label apres `wait_until_completed`.
+    /// Prints the per-label table after `wait_until_completed`.
     #[allow(
         unsafe_code,
-        reason = "lecture d'un MTLBuffer Shared de resultats de compteurs apres wait GPU"
+        reason = "reads a Shared MTLBuffer of counter results after the GPU wait"
     )]
     pub(super) fn dump_report(&self) -> Result<()> {
         let ptr = self.resolved_buffer.contents().cast::<u64>();
         if ptr.is_null() {
             return Err(InferError::Metal(
-                "MTLBuffer resultats GPU timing sans pointeur CPU".to_string(),
+                "GPU timing results MTLBuffer has no CPU pointer".to_string(),
             ));
         }
-        // SAFETY: `resolved_buffer` est en StorageModeShared, dimensionne pour
-        // `sample_count` valeurs u64, et le command buffer qui a appele
-        // `resolveCounters` est termine avant cette lecture.
+        // SAFETY: `resolved_buffer` is StorageModeShared and sized for
+        // `sample_count` u64 values, and the command buffer that called
+        // `resolveCounters` has completed before this read.
         let samples = unsafe { std::slice::from_raw_parts(ptr, self.sample_count) };
         let mut rows: HashMap<&'static str, TimingAccum> = HashMap::new();
         for pair in &self.pairs {
@@ -236,7 +236,7 @@ impl PrefillKernelTiming {
     }
 }
 
-/// Execute `encode` entre deux echantillons GPU si le timer est actif.
+/// Runs `encode` between two GPU samples if the timer is active.
 pub(super) fn time_prefill_pass<F>(
     timing: Option<&mut PrefillKernelTiming>,
     command_buffer: &CommandBufferRef,
@@ -250,7 +250,7 @@ where
     time_prefill_value(timing, command_buffer, fallback_encoder, label, encode)
 }
 
-/// Execute `encode` entre deux echantillons GPU et renvoie sa valeur.
+/// Runs `encode` between two GPU samples and returns its value.
 pub(super) fn time_prefill_value<T, F>(
     timing: Option<&mut PrefillKernelTiming>,
     command_buffer: &CommandBufferRef,
@@ -262,13 +262,14 @@ where
     F: FnOnce(&ComputeCommandEncoderRef) -> Result<T>,
 {
     let Some(timer) = timing else {
-        let encoder = fallback_encoder
-            .ok_or_else(|| InferError::Metal("encodeur prefill absent hors timing".to_string()))?;
+        let encoder = fallback_encoder.ok_or_else(|| {
+            InferError::Metal("prefill encoder missing outside timing".to_string())
+        })?;
         return encode(encoder);
     };
 
     let Some(pair) = timer.reserve_pair(label) else {
-        // Tampon plein : encode sans timestamps plutôt que d'échouer.
+        // Buffer full: encode without timestamps instead of failing.
         if let Some(encoder) = fallback_encoder {
             return encode(encoder);
         }
@@ -280,7 +281,7 @@ where
     match timer.mode {
         SamplingMode::DispatchBoundary => {
             let encoder = fallback_encoder.ok_or_else(|| {
-                InferError::Metal("encodeur prefill absent pour timestamps dispatch".to_string())
+                InferError::Metal("prefill encoder missing for dispatch timestamps".to_string())
             })?;
             timer.begin_dispatch_sample(encoder, pair);
             let result = encode(encoder);
