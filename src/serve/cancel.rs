@@ -46,8 +46,6 @@ impl Turns {
     /// Makes the tokens of the current turn stale.
     pub(super) fn cancel(&self) {
         self.current.fetch_add(1, Ordering::AcqRel);
-        // NOTE: a decode callback may be seconds away during prefill duty sleep.
-        saragossa::runtime_flags::duty_wake();
     }
 
     /// Makes all tokens stale, present and future.
@@ -100,30 +98,58 @@ fn interrupted() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use super::super::duty::{assert_pays_debt, assert_wakes, watch, TEST_LOCK};
     use super::*;
+    use saragossa::runtime_flags::{duty_request_interrupted, duty_sleep_with, duty_wake_epoch};
 
     #[test]
-    fn cancel_wakes_duty_sleep() {
+    fn cancel_interrupts_its_own_sleep_within_one_slice() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let turns = Turns::default();
-        super::super::duty::assert_wakes(|| turns.cancel());
+        let token = turns.token();
+        let _duty = watch(move || token.is_stale());
+        let epoch = duty_wake_epoch();
+        assert_wakes(|| turns.cancel(), duty_request_interrupted);
+        assert_eq!(duty_wake_epoch(), epoch);
     }
 
     #[test]
-    fn session_disconnect_wakes_duty_sleep() {
+    fn session_disconnect_interrupts_its_own_sleep_within_one_slice() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let turns = Turns::default();
-        super::super::duty::assert_wakes(|| turns.close());
+        let token = turns.session_token();
+        let _duty = watch(move || token.is_stale());
+        let epoch = duty_wake_epoch();
+        assert_wakes(|| turns.close(), duty_request_interrupted);
+        assert_eq!(duty_wake_epoch(), epoch);
+    }
+
+    #[test]
+    fn unrelated_cancel_or_close_does_not_forgive_duty_debt() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        for finish in [Turns::cancel, Turns::close] {
+            let session_a = Turns::default();
+            let token_a = session_a.token();
+            let session_b = Turns::default();
+            let token_b = session_b.token();
+            let _duty = watch(move || token_b.is_stale());
+            assert_pays_debt(|| finish(&session_a));
+            assert!(token_a.is_stale());
+            assert!(!duty_request_interrupted());
+        }
     }
 
     #[test]
     fn cancellation_during_command_buffer_interrupts_the_following_sleep() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let turns = Turns::default();
         let token = turns.token();
-        let _duty = super::super::duty::watch(move || token.is_stale());
+        let _duty = watch(move || token.is_stale());
         turns.cancel();
-        assert!(saragossa::runtime_flags::duty_sleep_with(
+        assert!(duty_sleep_with(
             12_000_000_000,
             |_| unreachable!("cancelled before sleep"),
-            saragossa::runtime_flags::duty_request_interrupted,
+            duty_request_interrupted,
         ));
     }
 

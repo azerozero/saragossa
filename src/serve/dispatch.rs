@@ -860,7 +860,7 @@ fn guarded(state: &mut ServeState, work: impl FnOnce(&mut ServeState)) -> bool {
 /// half-close (`shutdown(Write)` after the request, client still
 /// listening), both seen as EOF. When streaming, the first
 /// SSE writes fail fast (EPIPE) and cut the generation. During duty sleep,
-/// an EOF probe only wakes the pause once; it never cancels a half-closed job.
+/// only a confirmed socket error interrupts the pause; EOF does not shorten it.
 fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     let job = match job {
         Job::Http(job) => job,

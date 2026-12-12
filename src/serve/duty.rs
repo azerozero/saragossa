@@ -5,7 +5,7 @@ use saragossa::runtime_flags::DutyInterruptGuard;
 use super::dispatch::ServeStream;
 
 /// A persistent cancellation or drain must also interrupt sleeps started after
-/// its wake epoch, for example when it arrived during a running command buffer.
+/// the event, for example when it arrived during a running command buffer.
 pub(super) fn watch(check: impl Fn() -> bool + 'static) -> DutyInterruptGuard {
     DutyInterruptGuard::new(move || {
         #[cfg(unix)]
@@ -17,30 +17,20 @@ pub(super) fn watch(check: impl Fn() -> bool + 'static) -> DutyInterruptGuard {
 }
 
 /// Keep owned socket handles so the engine can probe disconnects during sleep.
-/// EOF only wakes once: a write-half-closed HTTP client may still want its reply.
+/// EOF is not abandonment: a write-half-closed HTTP client may still want its reply.
 pub(super) fn watch_http<'a, S: ServeStream>(
     streams: impl Iterator<Item = &'a S>,
 ) -> DutyInterruptGuard {
     let streams: Vec<_> = streams
         .filter_map(|stream| match stream.try_clone_stream() {
-            Ok(stream) => Some((stream, std::cell::Cell::new(false))),
+            Ok(stream) => Some(stream),
             Err(error) => {
                 eprintln!("saragossa serve: cannot watch duty disconnect: {error}");
                 None
             }
         })
         .collect();
-    watch(move || {
-        streams.iter().any(|(stream, seen)| {
-            if !seen.get() && stream.duty_disconnected() {
-                seen.set(true);
-                saragossa::runtime_flags::duty_wake();
-                true
-            } else {
-                false
-            }
-        })
-    })
+    watch(move || streams.iter().any(|stream| stream.duty_disconnected()))
 }
 
 /// Peek without consuming request bytes or changing the socket's blocking mode.
@@ -58,76 +48,135 @@ pub(super) fn disconnected(fd: std::os::fd::RawFd) -> bool {
             libc::MSG_PEEK | libc::MSG_DONTWAIT,
         )
     };
-    read == 0
-        || (read < 0
-            && matches!(
-                std::io::Error::last_os_error().kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected
-            ))
+    read < 0
+        && matches!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
+        )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-pub(super) fn assert_wakes(trigger: impl FnOnce()) {
-    use saragossa::runtime_flags::{duty_request_interrupted, duty_sleep_with, duty_wake_epoch};
-    use std::cell::Cell;
+pub(super) fn assert_wakes(trigger: impl FnOnce(), check: impl FnMut() -> bool) {
+    use saragossa::runtime_flags::duty_sleep_with;
     use std::time::Duration;
 
-    let epoch = Cell::new(duty_wake_epoch());
-    let fired = Cell::new(false);
-    let slept = Cell::new(Duration::ZERO);
+    let mut slept = Duration::ZERO;
     let mut trigger = Some(trigger);
     let interrupted = duty_sleep_with(
         12_000_000_000,
         |slice| {
-            slept.set(slept.get() + slice);
+            slept += slice;
             if let Some(trigger) = trigger.take() {
-                epoch.set(duty_wake_epoch());
                 trigger();
-                fired.set(true);
             }
         },
-        || fired.get() && (duty_request_interrupted() || duty_wake_epoch() != epoch.get()),
+        check,
     );
     assert!(interrupted, "serve event did not wake the duty sleep");
-    assert_ne!(
-        duty_wake_epoch(),
-        epoch.get(),
-        "serve event did not bump the epoch"
+    assert!(slept <= Duration::from_millis(100));
+    assert_eq!(slept, Duration::from_millis(20));
+}
+
+#[cfg(test)]
+pub(super) fn assert_pays_debt(trigger: impl FnOnce()) {
+    use saragossa::runtime_flags::{duty_request_interrupted, duty_sleep_with, duty_wake_epoch};
+    use std::time::Duration;
+
+    let epoch = duty_wake_epoch();
+    let mut slept = Duration::ZERO;
+    let mut trigger = Some(trigger);
+    let interrupted = duty_sleep_with(
+        12_000_000_000,
+        |slice| {
+            slept += slice;
+            if let Some(trigger) = trigger.take() {
+                trigger();
+            }
+        },
+        || duty_request_interrupted() || duty_wake_epoch() != epoch,
     );
-    assert!(slept.get() <= Duration::from_millis(100));
-    assert_eq!(slept.get(), Duration::from_millis(20));
+    assert!(!interrupted, "serve event forgave the remaining duty debt");
+    assert_eq!(slept, Duration::from_secs(12));
+    assert_eq!(duty_wake_epoch(), epoch);
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use saragossa::runtime_flags::duty_request_interrupted;
+    use saragossa::runtime_flags::{duty_request_interrupted, duty_wake_epoch};
     use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     #[test]
-    fn http_disconnect_wakes_the_sleep() -> std::io::Result<()> {
+    #[allow(unsafe_code)]
+    fn http_reset_interrupts_its_own_sleep() -> std::io::Result<()> {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let (client, server) = UnixStream::pair()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the connected socket stays open and `linger` has the size,
+        // alignment and lifetime required by SO_LINGER for this call.
+        let result = unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of_val(&linger) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         let _watch = watch_http(std::iter::once(&server));
-        assert!(!duty_request_interrupted());
-        assert_wakes(|| drop(client));
-        assert!(!duty_request_interrupted(), "EOF only wakes once");
+        let epoch = duty_wake_epoch();
+        assert_wakes(
+            || {
+                drop(client);
+                let mut socket = libc::pollfd {
+                    fd: server.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `socket` is a live, aligned pollfd and the server
+                // stays open. Poll waits for the reset without consuming it.
+                assert_eq!(unsafe { libc::poll(&mut socket, 1, 1000) }, 1);
+            },
+            duty_request_interrupted,
+        );
+        assert_eq!(duty_wake_epoch(), epoch);
         Ok(())
     }
 
     #[test]
-    fn http_half_close_wakes_without_losing_the_reply() -> std::io::Result<()> {
+    fn http_quiet_close_pays_the_full_debt() -> std::io::Result<()> {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let (client, server) = UnixStream::pair()?;
+        let _watch = watch_http(std::iter::once(&server));
+        assert!(!duty_request_interrupted());
+        assert_pays_debt(|| drop(client));
+        assert!(!duty_request_interrupted());
+        Ok(())
+    }
+
+    #[test]
+    fn http_half_close_pays_the_full_debt_and_delivers_the_reply() -> std::io::Result<()> {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let (mut client, mut server) = UnixStream::pair()?;
         let _watch = watch_http(std::iter::once(&server));
-        assert_wakes(|| {
+        assert_pays_debt(|| {
             client
                 .shutdown(std::net::Shutdown::Write)
                 .expect("invariant: connected socket")

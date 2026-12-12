@@ -546,7 +546,10 @@ mod tests {
             }
         }
         let _reset = Reset;
-        super::super::duty::assert_wakes(begin_drain);
+        let epoch = saragossa::runtime_flags::duty_wake_epoch();
+        super::super::duty::assert_wakes(begin_drain, || {
+            saragossa::runtime_flags::duty_wake_epoch() != epoch
+        });
         assert!(draining());
         // A drain that began during a GPU buffer must also skip its later pause.
         let _duty = super::super::duty::watch(|| false);

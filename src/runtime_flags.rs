@@ -913,7 +913,8 @@ pub(crate) fn gpu_share_generation() -> u64 {
 
 static DUTY_WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Interrupts GPU duty sleeps after cancellation, client disconnect or relay drain.
+/// Interrupts all GPU duty sleeps for the SIGUSR2 relay drain.
+/// Request cancellation and disconnect checks belong in [`DutyInterruptGuard`].
 pub fn duty_wake() {
     DUTY_WAKE_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
 }
