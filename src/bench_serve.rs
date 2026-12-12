@@ -5,7 +5,6 @@ mod sse;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::env;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::fs;
@@ -79,7 +78,8 @@ impl BenchServeArgs {
         let mut socket = PathBuf::from(DEFAULT_SOCKET);
         let mut socket_seen = false;
         let mut url = None;
-        let mut api_key = env::var(API_KEY_ENV).ok().filter(|value| !value.is_empty());
+        let mut api_key =
+            saragossa::runtime_flags::env_var_exact(API_KEY_ENV).filter(|value| !value.is_empty());
         let mut model = DEFAULT_MODEL.to_string();
         let mut requests = DEFAULT_REQUESTS;
         let mut concurrency = DEFAULT_CONCURRENCY;

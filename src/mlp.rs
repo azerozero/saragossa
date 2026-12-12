@@ -741,7 +741,7 @@ impl MoeMlp {
     fn release_affine_cpu_data(&mut self, released: &mut Vec<(u64, usize)>) {
         self.router.release_affine_cpu_data(released);
         // Le seul appelant est le drop du décodeur, qui garde les modèles MoE
-        // derrière RETI_RUST_FREE_CPU_WEIGHTS_MOE=1. Les stacks ont été
+        // derrière SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE=1. Les stacks ont été
         // matérialisées juste avant ; l'opt-in doit libérer aussi leur source,
         // sinon l'essentiel de la copie CPU MoE resterait résident.
         for expert in &mut self.experts {
@@ -966,7 +966,7 @@ mod tests {
     #[cfg(gpu_metal)]
     /// CONTRAT (depuis le drop MoE opt-in) : `release_affine_cpu_data` libère
     /// TOUT le MoE, experts routés compris — c'est ce qui rend le drop
-    /// `RETI_RUST_FREE_CPU_WEIGHTS_MOE=1` effectif (avant : les experts
+    /// `SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE=1` effectif (avant : les experts
     /// conservés rendaient le gate MoE presque sans effet). La protection des
     /// modèles MoE en défaut vit UN NIVEAU AU-DESSUS : le gate de
     /// `warmup_and_release_cpu_weights` (decoder.rs) ne déclenche la release

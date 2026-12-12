@@ -1,6 +1,5 @@
 //! Parsing des options de `saragossa serve`.
 
-use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -132,7 +131,8 @@ impl ServeArgs {
         let mut host = DEFAULT_HOST.to_string();
         let mut port = None;
         let mut socket = PathBuf::from(DEFAULT_SOCKET);
-        let mut api_key = env::var(API_KEY_ENV).ok().filter(|value| !value.is_empty());
+        let mut api_key =
+            saragossa::runtime_flags::env_var_exact(API_KEY_ENV).filter(|value| !value.is_empty());
         let mut models = Vec::new();
         let mut stt_model = None;
         let mut tts_model = None;

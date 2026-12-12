@@ -2975,11 +2975,9 @@ impl CausalDecoder {
     /// incompatible avec `target` ou si la quantification demandée est invalide.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub fn with_dflash_draft_from_env(self, target: &crate::ModelConfig) -> Result<Self> {
-        match crate::runtime_flags::env_var_os(crate::devtools::DFLASH_DRAFT_DIR_ENV) {
-            Some(dir) if !dir.is_empty() && dir != "0" => {
-                self.with_dflash_draft_dir(target, std::path::PathBuf::from(dir))
-            }
-            _ => Ok(self),
+        match crate::runtime_flags::dflash_draft_dir() {
+            Some(dir) => self.with_dflash_draft_dir(target, dir),
+            None => Ok(self),
         }
     }
 

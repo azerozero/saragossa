@@ -42,8 +42,7 @@ pub(crate) fn active_for(assets: &ModelAssets, backend: crate::RuntimeKind) -> b
         eprintln!("saragossa MTP: {head} (speculative decoding)");
         return true;
     };
-    let dflash = saragossa::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
-        .is_some_and(|value| !value.is_empty() && value != "0");
+    let dflash = saragossa::runtime_flags::dflash_draft_dir().is_some();
     eprintln!(
         "saragossa MTP inactive model_dir={} reason={reason}{} : AR decode{}",
         assets.model_dir.display(),

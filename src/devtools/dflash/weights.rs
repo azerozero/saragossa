@@ -92,7 +92,7 @@ impl<'a> DraftWeights<'a> {
     pub(super) fn codebook(&self, key: &str) -> Result<super::DFlashCodebook> {
         self.codebook_with_storage(
             key,
-            crate::runtime_flags::env_flag("RETI_RUST_SINGLE_COPY_WEIGHTS", true),
+            crate::runtime_flags::env_flag("SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS", true),
         )
     }
 

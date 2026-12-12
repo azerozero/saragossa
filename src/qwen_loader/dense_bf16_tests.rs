@@ -43,7 +43,7 @@ fn dense_bf16_cpu_fallback_preserves_file_bits() {
 
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "requiert un device Metal, RETI_RUST_SINGLE_COPY_WEIGHTS=1"]
+#[ignore = "requiert un device Metal, SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=1"]
 fn dense_bf16_file_storage_has_no_f32_copy() -> Result<()> {
     let metal = crate::MetalExecutor::new()?;
     let bits: Vec<u16> = (0..=u16::MAX).collect();
@@ -80,7 +80,7 @@ fn dense_bf16_file_storage_has_no_f32_copy() -> Result<()> {
 
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "requiert un device Metal, RETI_RUST_SINGLE_COPY_WEIGHTS=0"]
+#[ignore = "requiert un device Metal, SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=0"]
 fn dense_bf16_kill_switch_keeps_f32() -> Result<()> {
     let metal = crate::MetalExecutor::new()?;
     let DecoderTensor::Dense(tensor) =

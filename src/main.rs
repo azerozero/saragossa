@@ -181,12 +181,10 @@ fn run() -> CliResult<()> {
         let contract = verify_decoder_contract(&assets)?;
         print_contract(&contract);
         #[cfg(feature = "devtools")]
-        if let Some(draft_dir) =
-            saragossa::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
-        {
+        if let Some(draft_dir) = saragossa::runtime_flags::dflash_draft_dir() {
             let draft = saragossa::devtools::load_dflash_draft_weights_quantized(
                 &assets.config,
-                PathBuf::from(draft_dir),
+                draft_dir,
                 saragossa::devtools::DFlashQuant::from_env()?,
             )?;
             saragossa::devtools::print_dflash_draft(&draft);
@@ -402,15 +400,12 @@ fn run() -> CliResult<()> {
     }
     #[cfg(feature = "devtools")]
     if saragossa::devtools::dflash_acceptance_enabled() {
-        let draft_dir = saragossa::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
-            .ok_or_else(|| {
-                cli_error(
-                    "SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 requiert SARAGOSSA_RUST_DFLASH_DRAFT_DIR",
-                )
-            })?;
+        let draft_dir = saragossa::runtime_flags::dflash_draft_dir().ok_or_else(|| {
+            cli_error("SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 requiert SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
+        })?;
         let draft = saragossa::devtools::load_dflash_draft_weights_quantized(
             &assets.config,
-            PathBuf::from(draft_dir),
+            draft_dir,
             saragossa::devtools::DFlashQuant::from_env()?,
         )?;
         let options = generation_options(&args, &assets, 1.0)?;

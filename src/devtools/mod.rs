@@ -292,10 +292,10 @@ pub fn run_mtp_acceptance(
     if env_flag("SARAGOSSA_RUST_PAIRWISE", false) {
         // Phase 7: the DFlash drafter is loaded only when the directory is set; MTP-only
         // campaigns stay unchanged.
-        let draft = match crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR") {
+        let draft = match crate::runtime_flags::dflash_draft_dir() {
             Some(dir) => Some(load_dflash_draft_weights_quantized(
                 &assets.config,
-                std::path::PathBuf::from(dir),
+                dir,
                 DFlashQuant::from_env()?,
             )?),
             None => None,
