@@ -38,8 +38,8 @@ fn validate(fixture: &Fixture) {
     }
 }
 
-/// KL sur une partition de 21 catégories : top-20 de référence + masse restante.
-/// Ce n'est ni la KL du vocabulaire entier, ni une renormalisation du top-20.
+/// KL over a 21-category partition: reference top-20 + remaining mass.
+/// It is neither the KL of the full vocabulary nor a renormalization of the top-20.
 fn metrics(logits: &[f32], step: &Step) -> (f64, f64) {
     assert!(logits.iter().all(|v| v.is_finite()));
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -69,7 +69,7 @@ fn metrics(logits: &[f32], step: &Step) -> (f64, f64) {
     (kl, delta)
 }
 
-/// Seuils calibrés dans tools/goldens/README.md (« Calibration des seuils KL et Δp »).
+/// Thresholds calibrated in tools/goldens/README.md ("Calibration des seuils KL et Δp").
 const MAX_KL21: f64 = 0.02;
 const MAX_DELTA_P: f64 = 0.05;
 
@@ -92,15 +92,15 @@ fn load_fixture(name: &str, float32: bool) -> TestResult<Fixture> {
     Ok(fixture)
 }
 
-/// Une capture en attente ne peut manquer que si les deux fichiers sont absents.
+/// A pending capture can only be missing if both files are absent.
 fn capture_present(stem: &std::path::Path, status: &str) -> TestResult<bool> {
     assert!(matches!(status, "captured" | "pending_capture"));
     let header = stem.with_extension("json").try_exists()?;
     let payload = stem.with_extension("bin").try_exists()?;
-    assert_eq!(header, payload, "{}: capture incomplète", stem.display());
+    assert_eq!(header, payload, "{}: incomplete capture", stem.display());
     assert!(
         header || status == "pending_capture",
-        "capture obligatoire absente"
+        "required capture missing"
     );
     Ok(header)
 }
@@ -111,7 +111,7 @@ fn external_logits_inventory_is_complete() -> TestResult {
         serde_json::from_slice(&std::fs::read(root().join("logits/inventory.json"))?)?;
     let captures = manifest["captures"]
         .as_object()
-        .ok_or("inventaire absent")?;
+        .ok_or("inventory missing")?;
     assert_eq!(captures.len(), CHAT_MODELS.len() + FLOAT32_MODELS.len());
     for (name, _) in CHAT_MODELS {
         assert_eq!(captures[name], "captured");
@@ -119,11 +119,11 @@ fn external_logits_inventory_is_complete() -> TestResult {
     }
     for name in FLOAT32_MODELS {
         let stem = format!("{name}_f32");
-        let status = captures[&stem].as_str().ok_or("statut f32 absent")?;
+        let status = captures[&stem].as_str().ok_or("f32 status missing")?;
         if capture_present(&root().join("logits").join(&stem), status)? {
             load_fixture(name, true)?;
         } else {
-            eprintln!("logits/{stem}: capture float32 en attente");
+            eprintln!("logits/{stem}: float32 capture pending");
         }
     }
     Ok(())
@@ -195,11 +195,11 @@ fn external_logits_comparison_keeps_strict_gates_and_bounds_bf16() {
 
 #[cfg(gpu_metal)]
 fn compare(name: &str, env: &str, comparison: Comparison) -> TestResult {
-    // POURQUOI : le GEMM groupé coop du prefill MoE est un chemin bf16 tensor-core
-    // (classe near-tie, cf. `moe_routed_coop_prefill_enabled`) ; face à la référence
-    // float32, seul le qmv par ligne est exact. Mesuré le 21 nov. : coop 1/96 écart
-    // greedy et KL21 0,0267, qmv 0/96 et 0,0078. Même résultat à efc72e6 : ce
-    // contrôle n'avait jamais été validé sur GPU (tools/goldens/README.md).
+    // WHY: the grouped coop GEMM of the MoE prefill is a bf16 tensor-core path
+    // (near-tie class, see `moe_routed_coop_prefill_enabled`); against the
+    // float32 reference, only the per-row qmv is exact. Measured on 21 Nov: coop
+    // 1/96 greedy gap and KL21 0.0267, qmv 0/96 and 0.0078. Same result at
+    // efc72e6: this check had never been validated on GPU (tools/goldens/README.md).
     if matches!(comparison, Comparison::Float32) && name == "qwen36_moe" {
         return crate::metal_backend::with_moe_coop_override(false, || {
             compare_inner(name, env, comparison)
@@ -245,7 +245,7 @@ fn compare_inner(name: &str, env: &str, comparison: Comparison) -> TestResult {
             if mismatch || failed {
                 failures.push(format!("{case_index}/{index}: greedy={actual}/{} margin={margin} near_tie={} KL21={kl} delta_p={delta}", step.token, margin <= 0.01));
             }
-            // Même préfixe : une divergence ne doit pas polluer toutes les mesures suivantes.
+            // Same prefix: one divergence must not pollute all the following measurements.
             if index + 1 < case.steps.len() {
                 logits = model.next_logits_cached(&mut cache, step.token)?;
             }
@@ -264,7 +264,7 @@ fn compare_inner(name: &str, env: &str, comparison: Comparison) -> TestResult {
 macro_rules! oracle {
     ($test:ident, $name:literal, $env:literal, $comparison:expr) => {
         #[test]
-        #[ignore = "oracle GPU externe: poids locaux et capture mlx-lm requis, lancer sous verrou"]
+        #[ignore = "external GPU oracle: local weights and mlx-lm capture required, run under the lock"]
         fn $test() -> TestResult {
             compare($name, $env, $comparison)
         }

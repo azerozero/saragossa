@@ -1,4 +1,4 @@
-//! Overrides privés du harnais pairwise ; aucun défaut de production modifié.
+//! Private overrides of the pairwise harness; no production default is changed.
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -15,8 +15,8 @@ pub(crate) enum Mode {
     AdaptiveFresh,
     Block2,
     Ar,
-    /// Drafter DFlash 2 résident (phase 7) : boucle `generate_greedy_dflash_resident`,
-    /// aucune variante MTP applicable.
+    /// Resident DFlash 2 drafter (phase 7): `generate_greedy_dflash_resident` loop,
+    /// no MTP variant applies.
     Dflash,
 }
 
@@ -29,11 +29,11 @@ pub(crate) struct Case {
     pub p1: bool,
     pub p2: bool,
     pub p3: bool,
-    /// Drafts par lookup n-grammes (0 = tête MTP seule), cf.
+    /// N-gram lookup drafts (0 = MTP head only), see
     /// `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT`.
     #[serde(default)]
     pub lookup: usize,
-    /// Plafond de profondeur de draft (0 = celui du mode : 2 en adaptatif, 1 sinon).
+    /// Draft depth cap (0 = the mode's own: 2 when adaptive, 1 otherwise).
     #[serde(default)]
     pub cap: usize,
 }
@@ -72,13 +72,12 @@ impl Case {
             && (self.hidden || self.embedding || self.overlap)
         {
             return Err(crate::InferError::Config(
-                "les variantes MTP ne sont pas applicables au contrôle AR ni au drafter DFlash"
-                    .into(),
+                "MTP variants do not apply to the AR control or the DFlash drafter".into(),
             ));
         }
         if self.mode == Mode::Block2 && (self.hidden || !self.embedding || self.overlap) {
             return Err(crate::InferError::Config(
-                "bloc2 archivé : embedding GPU requis, hidden/overlap ordinaires non câblés".into(),
+                "block2 is archived: GPU embedding required, plain hidden/overlap not wired".into(),
             ));
         }
         Ok(())
@@ -137,7 +136,7 @@ pub(crate) fn mark(hit: Hit) {
     }
 }
 
-/// Ne peut pas être déplacé vers un autre thread : le Drop restaure son TLS.
+/// Must not move to another thread: its Drop restores the TLS.
 pub(crate) struct Guard {
     previous: Option<Active>,
     hits: [u64; 7],

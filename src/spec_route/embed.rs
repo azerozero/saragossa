@@ -1,11 +1,11 @@
-//! Classifieur code/prose sur embeddings `multilingual-e5-small` (opt-in
-//! `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR=<snapshot local>`), pour router aussi
-//! la prose non latine vers MTP. Aucun téléchargement : sans dossier valide,
-//! la règle « écriture latine » reste en place.
+//! Code/prose classifier on `multilingual-e5-small` embeddings (opt-in
+//! `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR=<local snapshot>`), to route
+//! non-Latin prose to MTP as well. No download: without a valid directory,
+//! the "Latin script" rule stays in place.
 //!
-//! Exemples de référence par classe et par langue (`refs.json`), score =
-//! moyenne des `K` meilleurs cosinus côté code moins côté prose. MTP seulement
-//! si le score passe sous `-MARGIN` : l'ambigu reste à DFlash.
+//! Reference examples per class and per language (`refs.json`), score =
+//! mean of the `K` best cosines on the code side minus the prose side. MTP only
+//! if the score falls below `-MARGIN`: the ambiguous case stays on DFlash.
 
 use std::sync::OnceLock;
 
@@ -13,15 +13,15 @@ use crate::text_embedder::{TextEmbedError, TextEmbedder, TEXT_EMBED_DIM};
 
 const REFS: &str = include_str!("refs.json");
 const K: usize = 5;
-/// Écart de cosinus moyen en dessous duquel la consigne est jugée ambiguë.
+/// Mean cosine gap below which the instruction is considered ambiguous.
 const MARGIN: f32 = 0.01;
-/// Seule la fin du message est encodée : la consigne y est, et le coût du
-/// forward croît avec la longueur (512 tokens au plus pour E5).
+/// Only the end of the message is encoded: the instruction is there, and the cost of the
+/// forward grows with length (at most 512 tokens for E5).
 const TAIL_CHARS: usize = 600;
 
 type Embedding = [f32; TEXT_EMBED_DIM];
 
-/// Embedder et références encodées une fois au chargement.
+/// Embedder and references, encoded once at load.
 pub struct EmbedRouter {
     embedder: TextEmbedder,
     code: Vec<Embedding>,
@@ -29,11 +29,11 @@ pub struct EmbedRouter {
 }
 
 impl EmbedRouter {
-    /// Charge l'embedder local et encode les références.
+    /// Loads the local embedder and encodes the references.
     ///
     /// # Errors
     ///
-    /// Erreur de chargement de l'embedder, d'encodage ou de références mal formées.
+    /// Embedder loading error, encoding error or malformed references.
     pub fn load(model_dir: &std::path::Path) -> Result<Self, TextEmbedError> {
         let embedder = TextEmbedder::load_local(model_dir)?;
         let refs: serde_json::Value = serde_json::from_str(REFS)
@@ -62,11 +62,11 @@ impl EmbedRouter {
         })
     }
 
-    /// Score code moins prose, positif quand la consigne ressemble au code.
+    /// Code score minus prose score, positive when the instruction looks like code.
     ///
     /// # Errors
     ///
-    /// Erreur d'encodage du texte.
+    /// Text encoding error.
     pub fn score(&self, text: &str) -> Result<f32, TextEmbedError> {
         let start = text
             .char_indices()
@@ -77,8 +77,8 @@ impl EmbedRouter {
         Ok(top_k_mean(&query, &self.code) - top_k_mean(&query, &self.prose))
     }
 
-    /// Vrai seulement si la consigne est nettement de la prose ; une erreur
-    /// d'encodage compte comme ambiguë.
+    /// True only if the instruction is clearly prose; an encoding
+    /// error counts as ambiguous.
     pub fn is_prose(&self, text: &str) -> bool {
         self.score(text).is_ok_and(|score| score < -MARGIN)
     }
@@ -94,8 +94,8 @@ fn top_k_mean(query: &Embedding, refs: &[Embedding]) -> f32 {
     top.iter().sum::<f32>() / top.len().max(1) as f32
 }
 
-/// Routeur chargé au premier usage depuis `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR`,
-/// `None` sans la variable ou si le chargement échoue (message sur stderr).
+/// Router loaded on first use from `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR`,
+/// `None` without the variable or if loading fails (message on stderr).
 pub fn router() -> Option<&'static EmbedRouter> {
     static ROUTER: OnceLock<Option<EmbedRouter>> = OnceLock::new();
     ROUTER
@@ -103,10 +103,7 @@ pub fn router() -> Option<&'static EmbedRouter> {
             let dir = crate::runtime_flags::spec_route_embed_dir()?;
             EmbedRouter::load(&dir)
                 .map_err(|error| {
-                    eprintln!(
-                        "routage par embeddings désactivé ({}) : {error}",
-                        dir.display()
-                    );
+                    eprintln!("embedding routing disabled ({}): {error}", dir.display());
                 })
                 .ok()
         })
@@ -117,11 +114,11 @@ pub fn router() -> Option<&'static EmbedRouter> {
 mod tests {
     use super::EmbedRouter;
 
-    /// Exactitude et latence sur le jeu multilingue tenu à part
-    /// (`tools/fixtures/spec_route_embed_test.json`, distinct de `refs.json`).
-    /// Requiert `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR` (snapshot local d'e5-small).
+    /// Accuracy and latency on the held-out multilingual set
+    /// (`tools/fixtures/spec_route_embed_test.json`, distinct from `refs.json`).
+    /// Requires `SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR` (local e5-small snapshot).
     #[test]
-    #[ignore = "poids multilingual-e5-small locaux requis"]
+    #[ignore = "local multilingual-e5-small weights required"]
     fn embed_router_accuracy_and_latency() -> Result<(), Box<dyn std::error::Error>> {
         let Some(dir) = crate::runtime_flags::spec_route_embed_dir() else {
             eprintln!("skip : SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR absent");
@@ -145,22 +142,19 @@ mod tests {
                 (false, false) => prose_to_dflash += 1,
                 (true, true) => {
                     code_to_mtp += 1;
-                    eprintln!("code classé prose : {text}");
+                    eprintln!("code classified as prose: {text}");
                 }
             }
         }
         latencies.sort_by(f64::total_cmp);
         eprintln!(
-            "embed_router n={} justes={right} prose→DFlash={prose_to_dflash} code→MTP={code_to_mtp} \
-             latence médiane={:.2} ms p95={:.2} ms",
+            "embed_router n={} correct={right} prose→DFlash={prose_to_dflash} code→MTP={code_to_mtp} \
+             median latency={:.2} ms p95={:.2} ms",
             cases.len(),
             latencies[latencies.len() / 2],
             latencies[latencies.len() * 95 / 100]
         );
-        assert_eq!(
-            code_to_mtp, 0,
-            "un code envoyé vers MTP perd le gain DFlash"
-        );
+        assert_eq!(code_to_mtp, 0, "code sent to MTP loses the DFlash gain");
         Ok(())
     }
 }

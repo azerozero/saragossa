@@ -69,7 +69,7 @@ enum Phase {
     Start,
     Reasoning,
     Content,
-    /// Recherche du prochain `<tool_call>`.
+    /// Search for the next `<tool_call>`.
     SeekCall,
     /// Nom de l'outil, depuis `start`.
     Name {
@@ -243,7 +243,7 @@ impl FlintOutputParser {
                     self.cursor += THINK_OPEN.len();
                     self.phase = Phase::Reasoning;
                 } else if !done && THINK_OPEN.starts_with(trimmed) {
-                    // `<thi` peut encore ouvrir un raisonnement.
+                    // `<thi` can still open a reasoning block.
                     return false;
                 } else {
                     self.phase = Phase::Content;

@@ -1,14 +1,14 @@
-//! Oracles CPU du DFlash échantillonné, sans modèle : une cible synthétique
-//! p(· | préfixe) sur 6 tokens remplace le vérifieur, chaque ligne de l'arbre
-//! est tirée à l'aléa de son indice de sortie (`rng_state_for_draw`, comme la
-//! tête `Sample`), et le parcours de production (`walk_tree_tour`, `commit_token`)
-//! décide. La boucle externe reproduit celle de `generate_greedy_dflash_resident_tree`.
+//! CPU oracles of sampled DFlash, without a model: a synthetic target
+//! p(· | prefix) over 6 tokens replaces the verifier, each row of the tree
+//! is drawn with the randomness of its output index (`rng_state_for_draw`, like the
+//! `Sample` head), and the production walk (`walk_tree_tour`, `commit_token`)
+//! decides. The outer loop reproduces that of `generate_greedy_dflash_resident_tree`.
 //!
-//! Preuve testée : la ligne visitée à la profondeur `d` est fixée par les tirages
-//! d'indices `< n + d` (arbre construit avant le tour, descente selon les cibles
-//! précédentes) ; son tirage d'indice `n + d` suit donc p(· | préfixe) et vaut,
-//! à logits identiques, celui de l'AR de même graine. D'où l'identité stricte de
-//! la sortie avec l'AR, arrêts compris, et la loi jointe exacte (χ²).
+//! Tested proof: the row visited at depth `d` is fixed by the draws
+//! of indices `< n + d` (tree built before the tour, descent following the previous
+//! targets); its draw of index `n + d` therefore follows p(· | prefix) and equals,
+//! with identical logits, that of AR with the same seed. Hence strict identity of
+//! the output with AR, stops included, and the exact joint law (χ²).
 
 use super::*;
 use crate::sampling::{
@@ -25,7 +25,7 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Logits synthétiques dans [−2, 2], fonction du préfixe entier.
+/// Synthetic logits in [−2, 2], a function of the whole prefix.
 fn logits(prefix: &[usize]) -> Vec<f32> {
     let hash = prefix
         .iter()
@@ -44,10 +44,10 @@ fn sample_at(prefix: &[usize], options: &GenerationOptions, draw: usize) -> usiz
         options.top_k,
         &mut sampler,
     )
-    .expect("invariant: logits synthétiques valides")
+    .expect("invariant: valid synthetic logits")
 }
 
-/// Callback qui arrête après `limit` tokens émis (le dernier compris).
+/// Callback that stops after `limit` emitted tokens (the last included).
 fn stop_after(limit: usize) -> impl FnMut(usize) -> bool {
     let mut seen = 0;
     move |_| {
@@ -56,8 +56,8 @@ fn stop_after(limit: usize) -> impl FnMut(usize) -> bool {
     }
 }
 
-/// AR échantillonné de référence : même boucle que l'AR résident (un tirage par
-/// token, le premier au prefill, stop token exclu, stop sequence incluse).
+/// Reference sampled AR: same loop as the resident AR (one draw per
+/// token, the first at prefill, stop token excluded, stop sequence included).
 fn ar(
     prompt: &[usize],
     max_new: usize,
@@ -91,8 +91,8 @@ struct Coverage {
     later_sibling: usize,
 }
 
-/// Arbre du tour, indépendant du flux d'aléas : candidats = top-3 de la cible
-/// le long de sa chaîne argmax, perturbés par `tree_seed` pour rater parfois.
+/// Tour tree, independent of the randomness stream: candidates = target top-3
+/// along its argmax chain, perturbed by `tree_seed` to sometimes miss.
 fn tour_tree(
     prefix: &[usize],
     anchor: usize,
@@ -126,10 +126,10 @@ fn tour_tree(
                 .collect())
         },
     )
-    .expect("invariant: arbre synthétique valide")
+    .expect("invariant: valid synthetic tree")
 }
 
-/// Boucle DFlash en arbre sur la cible synthétique (budget 0 : chaîne).
+/// DFlash tree loop on the synthetic target (budget 0: chain).
 fn dflash(
     prompt: &[usize],
     max_new: usize,
@@ -167,7 +167,7 @@ fn dflash(
                     Some(token)
                 })
                 .collect();
-            DFlashTree::chain(primary, &drafts).expect("invariant: chaîne valide")
+            DFlashTree::chain(primary, &drafts).expect("invariant: valid chain")
         } else {
             tour_tree(&prefix, primary, budget, draft_limit, max_depth, tree_seed)
         };
@@ -196,7 +196,7 @@ fn dflash(
             break;
         };
         coverage.tours += 1;
-        let last = *path.last().expect("invariant: chemin avec racine");
+        let last = *path.last().expect("invariant: path with root");
         let has_children = |node: usize| tree.parents()[node + 1..].contains(&node);
         if path.len() == 1 && has_children(0) && tree.child(0, pending).is_none() {
             coverage.root_rejects += 1;
@@ -230,9 +230,9 @@ fn options(temperature: f32, top_p: f32, top_k: usize, seed: u64) -> GenerationO
     }
 }
 
-/// À graine fixée, la sortie DFlash (chaîne et arbres B = 1..15) est celle de
-/// l'AR échantillonné, token pour token, avec stop token, stop sequence,
-/// callback qui arrête en milieu de tour et limite de sortie en milieu d'arbre.
+/// With a fixed seed, the DFlash output (chain and trees B = 1..15) is that of
+/// sampled AR, token for token, with stop token, stop sequence,
+/// callback that stops mid-tour and output limit mid-tree.
 #[test]
 fn sampled_tree_matches_ar_for_every_seed() {
     let prompt = [1, 4, 2];
@@ -247,7 +247,7 @@ fn sampled_tree_matches_ar_for_every_seed() {
     for (index, &(temperature, top_p, top_k)) in configs.iter().enumerate() {
         for seed in 0..400_u64 {
             let mut options = options(temperature, top_p, top_k, seed);
-            // Arrêts variés selon la graine : stop token, stop sequence, callback.
+            // Varied stops by seed: stop token, stop sequence, callback.
             if seed % 3 == 1 {
                 options.stop_token_ids = vec![5];
             }
@@ -265,25 +265,25 @@ fn sampled_tree_matches_ar_for_every_seed() {
                 let got = dflash(&prompt, max_new, &options, callback, budget, &mut coverage);
                 assert_eq!(
                     got, expected,
-                    "config {index} graine {seed} B={budget} max_new={max_new}"
+                    "config {index} seed {seed} B={budget} max_new={max_new}"
                 );
             }
         }
     }
-    // L'oracle exerce bien tous les cas du parcours.
+    // The oracle does exercise all the cases of the walk.
     assert!(coverage.tours > 1000, "tours={}", coverage.tours);
     for (name, count) in [
-        ("rejet racine", coverage.root_rejects),
-        ("acceptation profonde", coverage.deep_accepts),
-        ("bonus de feuille", coverage.leaf_bonus),
-        ("enfant non premier", coverage.later_sibling),
+        ("root reject", coverage.root_rejects),
+        ("deep accept", coverage.deep_accepts),
+        ("leaf bonus", coverage.leaf_bonus),
+        ("non-first child", coverage.later_sibling),
     ] {
         assert!(count > 50, "{name}: {count}");
     }
 }
 
-/// Probabilité exacte d'une séquence sous la cible filtrée (même convention
-/// top-k/top-p que le sampler).
+/// Exact probability of a sequence under the filtered target (same
+/// top-k/top-p convention as the sampler).
 fn sequence_probability(prompt: &[usize], sequence: &[usize], options: &GenerationOptions) -> f64 {
     let mut prefix = prompt.to_vec();
     let mut probability = 1.0_f64;
@@ -294,7 +294,7 @@ fn sequence_probability(prompt: &[usize], sequence: &[usize], options: &Generati
             options.top_p,
             options.top_k,
         )
-        .expect("invariant: logits synthétiques valides");
+        .expect("invariant: valid synthetic logits");
         probability *= distribution
             .iter()
             .find(|(candidate, _)| *candidate == token)
@@ -304,8 +304,8 @@ fn sequence_probability(prompt: &[usize], sequence: &[usize], options: &Generati
     probability
 }
 
-/// χ² de `counts` contre `expected` (probabilités), cases d'effectif attendu
-/// < 5 regroupées ; rend (χ², degrés de liberté).
+/// χ² of `counts` against `expected` (probabilities), cells with expected
+/// count < 5 pooled; returns (χ², degrees of freedom).
 fn chi_square(counts: &[usize], expected: &[f64], total: usize) -> (f64, usize) {
     let mut chi2 = 0.0;
     let mut cells = 0_usize;
@@ -327,8 +327,8 @@ fn chi_square(counts: &[usize], expected: &[f64], total: usize) -> (f64, usize) 
     (chi2, cells.saturating_sub(1))
 }
 
-/// Loi jointe des 3 premiers tokens de l'arbre B = 8, 100 000 graines, contre la
-/// loi exacte : χ² sous le seuil, aucune sortie de probabilité nulle.
+/// Joint law of the first 3 tokens of the B = 8 tree, 100 000 seeds, against the
+/// exact law: χ² below the threshold, no output of zero probability.
 #[test]
 fn sampled_tree_joint_law_matches_target() {
     let prompt = [3, 0];
@@ -351,7 +351,7 @@ fn sampled_tree_joint_law_matches_target() {
             };
             let got = dflash(&prompt, 3, &options, usize::MAX, 8, &mut coverage);
             let cell = got[0] * 36 + got[1] * 6 + got[2];
-            assert!(expected[cell] > 0.0, "séquence impossible {got:?}");
+            assert!(expected[cell] > 0.0, "impossible sequence {got:?}");
             counts[cell] += 1;
         }
         let (chi2, dof) = chi_square(&counts, &expected, samples);
@@ -360,19 +360,19 @@ fn sampled_tree_joint_law_matches_target() {
         } else {
             dof as f64 + 6.0 * (2.0 * dof as f64).sqrt()
         };
-        eprintln!("dflash_sampled_chi2 T={temperature} top_k={top_k} chi2={chi2:.1} ddl={dof}");
+        eprintln!("dflash_sampled_chi2 T={temperature} top_k={top_k} chi2={chi2:.1} dof={dof}");
         assert!(
             chi2 < threshold,
-            "χ²={chi2:.1} ≥ {threshold:.1} (ddl {dof})"
+            "χ²={chi2:.1} ≥ {threshold:.1} (dof {dof})"
         );
     }
 }
 
-/// Contrôle négatif (puissance de l'oracle) : le rejet récursif SpecInfer
-/// appliqué à des enfants déterministes, avec q uniforme sur ces enfants comme
-/// s'ils avaient été tirés de q, biaise la loi : p = (0,6 ; 0,2 ; 0,1 ; …),
-/// enfants {1, 2}, q(1) = 0,5 → token 1 accepté avec 0,4 au lieu de 0,2. Le
-/// même χ² dépasse 1000, le tirage puis descente retenu passe.
+/// Negative control (power of the oracle): SpecInfer recursive rejection
+/// applied to deterministic children, with q uniform over those children as
+/// if they had been drawn from q, biases the law: p = (0.6, 0.2, 0.1, …),
+/// children {1, 2}, q(1) = 0.5 → token 1 accepted with 0.4 instead of 0.2. The
+/// same χ² exceeds 1000, the retained draw-then-descend passes.
 #[test]
 fn specinfer_on_deterministic_children_fails_the_oracle() {
     let target: Vec<(usize, f32)> = vec![
@@ -392,8 +392,8 @@ fn specinfer_on_deterministic_children_fails_the_oracle() {
         let mut residual = target.clone();
         let mut token = None;
         for &child in &children {
-            // SpecInfer avec remise : q uniforme sur les enfants, accepté avec
-            // min(1, p/q), sinon p ← norm((p − q)+).
+            // SpecInfer with replacement: q uniform over the children, accepted with
+            // min(1, p/q), otherwise p ← norm((p − q)+).
             let q = 1.0 / children.len() as f32;
             let p = residual
                 .iter()
@@ -402,7 +402,7 @@ fn specinfer_on_deterministic_children_fails_the_oracle() {
             let accept = (p / q).min(1.0);
             let coin =
                 sample_from_token_distribution(&[(1, accept), (0, 1.0 - accept)], &mut sampler)
-                    .expect("invariant: pièce valide");
+                    .expect("invariant: valid piece");
             if coin == 1 {
                 token = Some(child);
                 break;
@@ -420,19 +420,19 @@ fn specinfer_on_deterministic_children_fails_the_oracle() {
         let token = match token {
             Some(token) => token,
             None => sample_from_token_distribution(&residual, &mut sampler)
-                .expect("invariant: résidu valide"),
+                .expect("invariant: valid residual"),
         };
         biased[token] += 1;
-        // Schéma retenu : tirage selon p, descente si c'est un enfant ; le token
-        // émis est le tirage dans tous les cas.
+        // Retained scheme: draw from p, descend if it is a child; the emitted
+        // token is the draw in all cases.
         let mut sampler = DeterministicSampler::new(mix(seed));
         retained[sample_from_token_distribution(&target, &mut sampler)
-            .expect("invariant: cible valide")] += 1;
+            .expect("invariant: valid target")] += 1;
     }
     let expected: Vec<f64> = target.iter().map(|(_, p)| f64::from(*p)).collect();
     let (biased_chi2, _) = chi_square(&biased, &expected, samples);
     let (retained_chi2, dof) = chi_square(&retained, &expected, samples);
-    eprintln!("specinfer_negative_control chi2={biased_chi2:.0} retenu={retained_chi2:.1}");
-    assert!(biased_chi2 > 1000.0, "χ² du biais {biased_chi2:.1}");
+    eprintln!("specinfer_negative_control chi2={biased_chi2:.0} retained={retained_chi2:.1}");
+    assert!(biased_chi2 > 1000.0, "bias χ² {biased_chi2:.1}");
     assert!(retained_chi2 < dof as f64 + 6.0 * (2.0 * dof as f64).sqrt());
 }

@@ -1,4 +1,4 @@
-//! Validation des formes logiques du chargeur Qwen.
+//! Logical shape validation for the Qwen loader.
 
 use super::*;
 
@@ -230,7 +230,7 @@ fn validate_qk_norm_shapes(
         }
         (false, false) => Ok(()),
         _ => Err(InferError::Config(format!(
-            "q_norm/k_norm partiels pour couche {layer}"
+            "partial q_norm/k_norm for layer {layer}"
         ))),
     }
 }
@@ -256,7 +256,7 @@ fn expect_conv1d_shape(
             Ok(())
         }
         shape => Err(InferError::Dimension(format!(
-            "{name} attendu [{channels},{kernel},1] ou [{channels},1,{kernel}], reçu {shape:?}"
+            "{name} expected [{channels},{kernel},1] or [{channels},1,{kernel}], got {shape:?}"
         ))),
     }
 }
@@ -281,7 +281,7 @@ fn validate_mlp_shapes(
     let intermediate = config.mlp_intermediate_size();
     if intermediate == 0 {
         return Err(InferError::Config(
-            "MLP présent sans intermediate_size exploitable".to_string(),
+            "MLP present without a usable intermediate_size".to_string(),
         ));
     }
     expect_shape(
@@ -326,10 +326,10 @@ fn validate_moe_shapes(
     let hidden = config.hidden_size;
     let experts = config
         .num_experts
-        .ok_or_else(|| InferError::Config("MoE présent sans num_experts".to_string()))?;
-    let intermediate = config
-        .moe_intermediate_size
-        .ok_or_else(|| InferError::Config("MoE présent sans moe_intermediate_size".to_string()))?;
+        .ok_or_else(|| InferError::Config("MoE present without num_experts".to_string()))?;
+    let intermediate = config.moe_intermediate_size.ok_or_else(|| {
+        InferError::Config("MoE present without moe_intermediate_size".to_string())
+    })?;
     expect_shape(
         tensors,
         &layer_target(layer, "post_attention_layernorm.weight"),
@@ -390,9 +390,9 @@ fn validate_gemma4_parallel_moe_shapes(
     let hidden = config.hidden_size;
     let experts = config
         .num_experts
-        .ok_or_else(|| InferError::Config("MoE Gemma4 présent sans num_experts".to_string()))?;
+        .ok_or_else(|| InferError::Config("Gemma4 MoE present without num_experts".to_string()))?;
     let intermediate = config.moe_intermediate_size.ok_or_else(|| {
-        InferError::Config("MoE Gemma4 présent sans moe_intermediate_size".to_string())
+        InferError::Config("Gemma4 MoE present without moe_intermediate_size".to_string())
     })?;
     for suffix in [
         "pre_feedforward_layernorm_2.weight",
@@ -436,7 +436,7 @@ fn expect_shape(tensors: &impl TensorShapes, name: &str, expected: &[usize]) -> 
         .ok_or_else(|| InferError::MissingWeight(name.to_string()))?;
     if shape != expected {
         return Err(InferError::Dimension(format!(
-            "{name} attendu {:?}, reçu {:?}",
+            "{name} expected {:?}, got {:?}",
             expected, shape
         )));
     }

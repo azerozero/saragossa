@@ -1,4 +1,4 @@
-//! Disponibilité de la sous-commande suivant la modalité compilée.
+//! Availability of the subcommand depending on the compiled modality.
 use std::process::Command;
 
 #[test]

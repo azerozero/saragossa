@@ -68,9 +68,9 @@ const CONFIG_DROPPED: &[&str] = &[
     "vision_start_token_id",
     "vision_end_token_id",
 ];
-const PARAMS: &str = "experts u4 gs64 (FP8 b128 déquantifié) ; denses u8 gs64 ; lm_head u6 gs64 ; \
-scales/biais bf16 (biais vers −∞, scale vers +∞, étendue en f64) ; codes round((w − b) / s) en f64 ; \
-copies à l'octet ; n-gram E4M3 compact";
+const PARAMS: &str = "experts u4 gs64 (FP8 b128 dequantized); dense u8 gs64; lm_head u6 gs64; \
+scales/biases bf16 (bias rounded toward −∞, scale toward +∞, range in f64); codes round((w − b) / s) in f64; \
+byte copies; compact E4M3 n-gram";
 
 /// Converter options.
 #[derive(Clone, Debug)]

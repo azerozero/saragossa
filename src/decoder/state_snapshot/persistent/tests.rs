@@ -58,7 +58,7 @@ fn payload(model: &CausalDecoder, request: &Request, state: &CausalDecoderPrompt
 fn wait(store: &Store) {
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
     while store.busy.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "worker bloqué");
+        assert!(Instant::now() < deadline, "worker stuck");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
@@ -184,7 +184,7 @@ fn budget_priority_and_lru_survive_restart() {
     let store = Store::open(root.path(), size * 2, 2).unwrap();
     let (_, mut second, _) = fixture(&store, 2);
     let (_, mut third, _) = fixture(&store, 3);
-    // La priorité est une décision du serveur ; le contenu n'est pas chargé ici.
+    // Priority is a server decision; the content is not loaded here.
     second.key.tokens = 3;
     third.key.tokens = 3;
     publish(&store, &first, payload(&model, &first, &state));
@@ -193,7 +193,7 @@ fn budget_priority_and_lru_survive_restart() {
     assert!(first.root.exists());
     assert!(!second.root.exists());
     assert!(third.root.exists());
-    assert!(tree_bytes(root.path()).is_err()); // profondeur supérieure au format d'une entrée
+    assert!(tree_bytes(root.path()).is_err()); // depth above the entry format
     let used: u64 = store
         .disk
         .lock()
@@ -310,16 +310,13 @@ fn startup_ignores_entries_that_cannot_be_removed() {
                 _ => {}
             }
         }
-        // Le verrou existe déjà. La racine reste lisible, mais ses enfants ne
-        // peuvent pas être supprimés : l'ouverture doit conserver l'entrée saine.
+        // The lock already exists. The root stays readable, but its children
+        // cannot be removed: opening must keep the healthy entry.
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500)).unwrap();
         let restarted = Store::open(root.path(), budget, 0);
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let restarted = restarted.unwrap_or_else(|error| panic!("{failure}: {error}"));
-        assert!(
-            rejected.exists(),
-            "{failure}: suppression réellement refusée"
-        );
+        assert!(rejected.exists(), "{failure}: removal actually refused");
         assert_eq!(restarted.disk.lock().unwrap().entries.len(), 1, "{failure}");
         assert!(restarted.read(&model, &request).is_some(), "{failure}");
     }
@@ -416,8 +413,8 @@ fn hybrid_recurrence_survives_background_publication() {
     );
 }
 
-/// Lance chaque phase dans un processus neuf : le cache SSD est global, et un
-/// redémarrage vide le cache RAM.
+/// Runs each phase in a fresh process: the SSD cache is global, and a
+/// restart empties the RAM cache.
 fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
     let root = private_dir();
     fs::write(root.path().join("weights"), b"synthetic weights identity").unwrap();
@@ -442,7 +439,7 @@ fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
     }
 }
 
-/// Phase courante et racine ; le SSD n'est configuré qu'hors phase `cold`.
+/// Current phase and root; the SSD is only configured outside the `cold` phase.
 fn phase_root() -> Option<(String, PathBuf)> {
     let phase = std::env::var("SSD_TEST_PHASE").ok()?;
     let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
@@ -452,7 +449,7 @@ fn phase_root() -> Option<(String, PathBuf)> {
     Some((phase, root))
 }
 
-/// Octets du cache, de l'état final et de l'historique MTP, segments concaténés.
+/// Bytes of the cache, the final state and the MTP history, segments concatenated.
 fn mtp_state_bytes(
     cache: &CausalDecoderCache,
     final_state: &Tensor,
@@ -473,9 +470,9 @@ fn mtp_state_bytes(
     bytes
 }
 
-/// Tour d'agent après redémarrage : le prompt N+1 prolonge le prompt N
-/// persisté sur SSD, sa clé exacte n'y est pas. Le préfixe relu puis prolongé
-/// doit donner les octets d'un prefill à froid.
+/// Agent turn after a restart: prompt N+1 extends prompt N
+/// persisted on SSD, and its exact key is not there. The prefix read back then extended
+/// must give the bytes of a cold prefill.
 #[test]
 fn process_restart_mtp_extends_shorter_ssd_boundary() {
     const NAME: &str =
@@ -500,7 +497,7 @@ fn process_restart_mtp_extends_shorter_ssd_boundary() {
     let (cache, final_state, history, reused) = model
         .prefill_cache_state_with_mtp_history(turn, &mut |_| Ok(true))
         .unwrap();
-    assert_eq!(history.len(), turn.len() - 1, "historique MTP complet");
+    assert_eq!(history.len(), turn.len() - 1, "full MTP history");
     let bytes = mtp_state_bytes(&cache, &final_state, &history);
     match phase.as_str() {
         "cold" => {
@@ -512,20 +509,20 @@ fn process_restart_mtp_extends_shorter_ssd_boundary() {
             assert_eq!(reused, 0);
         }
         _ => {
-            assert_eq!(reused, 4, "frontière SSD du tour N relue");
+            assert_eq!(reused, 4, "SSD boundary of turn N read back");
             assert!(
                 fs::read(root.join("cold.bin")).unwrap() == bytes,
-                "cache, état final ou historique MTP différent du froid"
+                "cache, final state or MTP history differs from cold"
             );
         }
     }
 }
 
-/// Même tour d'agent sur Metal : ancre alignée relue du SSD après
-/// redémarrage, reprise MTP, sortie greedy identique au chemin à froid.
+/// Same agent turn on Metal: aligned anchor read back from the SSD after
+/// a restart, MTP resume, greedy output identical to the cold path.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "requires a Metal device, synthetic data"]
 fn process_restart_mtp_aligned_resume_matches_cold_greedy_synthetic() {
     const NAME: &str = "decoder::state_snapshot::persistent::tests::process_restart_mtp_aligned_resume_matches_cold_greedy_synthetic";
     let Some((phase, root)) = phase_root() else {
@@ -563,11 +560,11 @@ fn process_restart_mtp_aligned_resume_matches_cold_greedy_synthetic() {
         _ => {
             assert!(
                 reused > 0 && reused <= prompt.len(),
-                "frontière SSD du tour N attendue, reprise={reused}"
+                "SSD boundary of turn N expected, resume={reused}"
             );
             let cold: Vec<usize> =
                 serde_json::from_slice(&fs::read(root.join("cold.json")).unwrap()).unwrap();
-            assert_eq!(output.tokens, cold, "reprise SSD différente du froid");
+            assert_eq!(output.tokens, cold, "SSD resume differs from cold");
         }
     }
 }
@@ -632,7 +629,7 @@ fn process_oracle(dflash: bool) {
                 .load_persistent_prefix(&[0, 1, 2], 1, 0)
                 .unwrap()
                 .unwrap();
-            assert_eq!(prefix.position(), 2, "frontière SSD après éviction RAM");
+            assert_eq!(prefix.position(), 2, "SSD boundary after RAM eviction");
             {
                 let _other = PrefixDiskSession::enter(Some("session-B"));
                 assert!(
@@ -640,7 +637,7 @@ fn process_oracle(dflash: bool) {
                         .load_persistent_prefix(&[0, 1, 2], 1, 0)
                         .unwrap()
                         .is_none(),
-                    "la frontière de session A doit être invisible à B"
+                    "session A boundary must be invisible to B"
                 );
             }
             assert!(
@@ -648,7 +645,7 @@ fn process_oracle(dflash: bool) {
                     .load_persistent_prefix(&[0, 1, 2], 1, 0)
                     .unwrap()
                     .is_some(),
-                "le retour en session A doit retrouver la même frontière"
+                "returning to session A must find the same boundary"
             );
             assert!(model
                 .load_persistent_prefix(&[0, 1, 2], 1, 2)
@@ -719,7 +716,7 @@ fn concurrent_producers_admit_only_one_snapshot() {
 
 #[test]
 fn default_staging_admits_32k_and_128k_on_128_gib_host() {
-    // Tailles seules : aucune allocation de plusieurs Gio ni accès GPU.
+    // Sizes only: no multi-GiB allocation and no GPU access.
     let host = 128 << 30;
     let staging = crate::runtime_flags::prefix_ssd_staging_bytes(None, Some(host), None).unwrap();
     assert_eq!(staging, 32 << 30);
@@ -734,8 +731,8 @@ fn default_staging_admits_32k_and_128k_on_128_gib_host() {
         Arc::new(|| Some(48 << 30)),
     );
     for scale in [1, 4] {
-        // 5,3 Gio à 32k, puis quatre fois plus à 128k ; inclure la marge
-        // manifeste et 1 Gio de temporaires supplémentaires dans le pic RAM.
+        // 5.3 GiB at 32k, then four times more at 128k; include the manifest
+        // margin and 1 GiB of extra temporaries in the RAM peak.
         let blobs = (53 * (1u64 << 30) / 10) * scale;
         let disk = blobs + MAX_MANIFEST_BYTES + 64;
         let ram = blobs + MAX_MANIFEST_BYTES * 8 + (1 << 30);
@@ -785,7 +782,7 @@ fn staging_reclaims_lru_space_without_counting_protected_entries() {
     publish(&store, &second, payload(&model, &second, &state));
     store.disk.lock().unwrap().entries[0].used = SystemTime::UNIX_EPOCH;
 
-    // Le volume est plein, mais l'éviction précédant l'écriture libère le LRU.
+    // The volume is full, but eviction before the write frees the LRU.
     let reservation = store
         .admit_staging_with_space(&candidate, size, 1, 0)
         .unwrap();
@@ -795,8 +792,8 @@ fn staging_reclaims_lru_space_without_counting_protected_entries() {
     assert!(second.root.exists());
     assert!(store.read(&model, &candidate).is_some());
 
-    // Isoler la capacité physique de la limite du cache : même avec un budget
-    // disponible, un candidat ordinaire ne peut pas récupérer les prioritaires.
+    // Isolate physical capacity from the cache limit: even with an available
+    // budget, an ordinary candidate cannot reclaim the priority ones.
     store.budget = size * 4;
     for entry in &mut store.disk.lock().unwrap().entries {
         entry.priority = true;
@@ -804,7 +801,7 @@ fn staging_reclaims_lru_space_without_counting_protected_entries() {
     let error = store
         .admit_staging_with_space(&candidate, size, 1, 0)
         .unwrap_err();
-    assert!(error.to_string().contains("espace libre"));
+    assert!(error.to_string().contains("free space"));
     candidate.key.tokens = 0;
     assert!(store
         .admit_staging_with_space(&candidate, size, 1, 0)
@@ -888,7 +885,7 @@ fn negative_memo_is_bounded_expires_and_covers_worker_refusals() {
         assert!(disk
             .refusal(&request.root, now)
             .unwrap()
-            .contains("budget SSD"));
+            .contains("SSD budget"));
         assert!(disk.refusal(&request.root, now + REFUSAL_TTL).is_none());
         for index in 0..REFUSAL_CAPACITY + 10 {
             disk.remember_refusal(&PathBuf::from(format!("entry-{index}")), "priority", now);
@@ -899,7 +896,7 @@ fn negative_memo_is_bounded_expires_and_covers_worker_refusals() {
     }
     assert!(
         store.skip_save(&request),
-        "écrivain arrêté, même après expiration"
+        "writer stopped, even after expiry"
     );
 }
 
@@ -914,7 +911,7 @@ fn priority_refusal_is_memoized_before_staging() {
     let error = store
         .admit_staging(&candidate, store.budget, 1)
         .unwrap_err();
-    assert!(error.to_string().contains("prioritaires"));
+    assert!(error.to_string().contains("priority"));
     store.refuse(&candidate, &error.to_string());
     for _ in 0..5 {
         assert!(store.skip_save(&candidate));
@@ -923,11 +920,11 @@ fn priority_refusal_is_memoized_before_staging() {
     assert_eq!(store.disk.lock().unwrap().refused.len(), 1);
 }
 
-/// Sans poids externes : le KV est arrondi une seule fois puis placé en
-/// mémoire Metal partagée. Baseline et reprise voient les mêmes bits bf16.
+/// Without external weights: the KV is rounded once then placed in
+/// shared Metal memory. Baseline and resume see the same bf16 bits.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal et verrou GPU requis, modèle hybride synthétique"]
+#[ignore = "requires a Metal device and the GPU lock, synthetic hybrid model"]
 fn synthetic_metal_bf16_greedy_survives_restart() -> Result<()> {
     crate::force_resident_full_linear_decode();
     let root = private_dir();
@@ -981,9 +978,9 @@ fn synthetic_metal_bf16_greedy_survives_restart() -> Result<()> {
                 })
                 .collect();
             let buffer = metal.weight_buffer_from_bf16_bytes(bytemuck::cast_slice(&bits))?;
-            // SAFETY: buffer partagé de bits.len() u16 initialisés, alignés ;
-            // aucune écriture GPU en vol ni autre vue, la vue possède le buffer.
-            #[expect(unsafe_code, reason = "vue partagée sur les bits bf16 de la fixture")]
+            // SAFETY: shared buffer of bits.len() initialized, aligned u16;
+            // no GPU write in flight and no other view, the view owns the buffer.
+            #[expect(unsafe_code, reason = "shared view over the fixture's bf16 bits")]
             let shared =
                 unsafe { crate::metal_backend::SharedBf16Rows::new(buffer, 0, bits.len())? };
             *rows = kv_rows::KvRows::default();
@@ -1026,11 +1023,11 @@ fn synthetic_metal_bf16_greedy_survives_restart() -> Result<()> {
     let model = load()?;
     let restored = restarted
         .read(&model, &request)
-        .expect("invariant: snapshot Metal valide");
+        .expect("invariant: valid Metal snapshot");
     let restored_linear = restored.cache.layers[0]
         .linear
         .metal_state()
-        .expect("invariant: récurrence reconstruite sur Metal")
+        .expect("invariant: recurrence rebuilt on Metal")
         .disk_parts(model.forward_runtime().metal_executor().unwrap())?;
     assert_eq!(expected_linear.1, restored_linear.1);
     assert_eq!(expected_linear.2, restored_linear.2);
@@ -1083,7 +1080,7 @@ fn transient_read_error_keeps_entry_for_retry() {
     let inaccessible = fs::read(&checksum).is_err();
     let restored = store.read(&model, &request);
     fs::set_permissions(&checksum, permissions).unwrap();
-    // Sous root, les permissions ne provoquent pas de refus de lecture.
+    // Under root, permissions do not cause read denials.
     if inaccessible {
         assert!(restored.is_none());
     }
@@ -1100,7 +1097,7 @@ fn transient_read_error_keeps_entry_for_retry() {
         }));
     }
     assert!(!invalidates_entry(&InferError::Metal(
-        "device temporairement indisponible".into()
+        "device temporarily unavailable".into()
     )));
     let json_io =
         serde_json::from_reader::<_, serde_json::Value>(std::io::Read::take(UnavailableReader, 1))
@@ -1164,7 +1161,7 @@ fn repeated_persistent_hits_do_not_copy_refused_states() {
         assert_eq!(
             storage::BUFFERED_BYTES.get(),
             0,
-            "aucun octet copié pour {failure}"
+            "no byte copied for {failure}"
         );
         assert!(!request.root.exists());
         if failure != "writer" {
@@ -1173,7 +1170,7 @@ fn repeated_persistent_hits_do_not_copy_refused_states() {
             assert!(disk.refused[0].reason.contains(if failure == "budget" {
                 "budget"
             } else {
-                "prioritaires"
+                "priority"
             }));
         }
         return;

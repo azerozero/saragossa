@@ -1,12 +1,12 @@
-//! Pas de decode multi-flux dense (light-batch à N flux) : N tokens de N
-//! séquences différentes dans UN command buffer.
+//! Dense multi-stream decode step (light-batch with N streams): N tokens from N
+//! different sequences in ONE command buffer.
 //!
-//! Les projections (q/k/v/o, in/out-proj linear-attn, MLP dense, lm_head) sont
-//! batchées sur N lignes — les poids sont lus une fois par pas au lieu de N —
-//! tandis que RoPE, append K/V, attention et conv/SSM restent des dispatches
-//! PAR FLUX sur l'état de chaque flux, avec les kernels du solo. Les matmuls en
-//! lignes ne sont pas bit-identiques au qmv mono-ligne du solo : la dérive
-//! (~1e-6) est mesurée par l'oracle multi-flux, d'où l'activation explicite.
+//! The projections (q/k/v/o, linear-attn in/out-proj, dense MLP, lm_head) are
+//! batched over N rows, so the weights are read once per step instead of N times,
+//! while RoPE, K/V append, attention and conv/SSM stay as dispatches
+//! PER STREAM on each stream's state, with the solo kernels. The row
+//! matmuls are not bit-identical to the solo single-row qmv: the drift
+//! (~1e-6) is measured by the multi-stream oracle, hence the explicit opt-in.
 
 #[cfg(gpu_metal)]
 use super::*;
@@ -16,10 +16,10 @@ use crate::decode_resident::MultiFullAttnStream;
 
 #[cfg(gpu_metal)]
 impl CausalDecoder {
-    /// Renvoie `true` si le pas multi-flux dense s'applique au cache résident :
-    /// couches full-attn denses (porte de sortie, sans fenêtre glissante, sinks,
-    /// normes Gemma ni MoE flint) et linear-attn denses, buffers résidents
-    /// `FullDense`/`LinearDense` — exactement ceux que le pas encode.
+    /// Returns `true` if the dense multi-stream step applies to the resident cache:
+    /// dense full-attn layers (exit gate, no sliding window, sinks,
+    /// Gemma norms or flint MoE) and dense linear-attn layers, resident buffers
+    /// `FullDense`/`LinearDense`, exactly those the step encodes.
     pub(crate) fn supports_resident_multi_dense(&self, cache: &CausalDecoderCache) -> bool {
         let Some(arena) = cache.resident.as_ref() else {
             return false;
@@ -46,9 +46,9 @@ impl CausalDecoder {
         })
     }
 
-    /// Partie de [`Self::supports_resident_multi_dense`] indépendante de
-    /// l'arène : executor, config et forme des couches. `serve` l'interroge
-    /// avant d'avoir un cache pour décider de former un lot.
+    /// Part of [`Self::supports_resident_multi_dense`] independent of
+    /// the arena: executor, config and layer shapes. `serve` queries it
+    /// before it has a cache, to decide whether to form a batch.
     pub(super) fn multi_dense_layers_eligible(&self) -> bool {
         if self.forward_runtime().metal_executor().is_none()
             || self.config.metal_unsupported_reason().is_some()
@@ -63,8 +63,8 @@ impl CausalDecoder {
                 return false;
             }
             if self.plan.layers[index].resident_full {
-                // `v_proj` absent (k_eq_v) : le solo prend la disposition `[q|k|v]`
-                // sans porte, alors que le pas multi suppose `[q+gate|k|v]`.
+                // `v_proj` missing (k_eq_v): the solo takes the `[q|k|v]` layout
+                // without a gate, while the multi step assumes `[q+gate|k|v]`.
                 matches!(&layer.attention, AttentionBlock::Full(attention) if attention.v_proj.is_some())
                     && self.plan.layers[index].resident.sliding_window.is_none()
             } else {
@@ -73,17 +73,17 @@ impl CausalDecoder {
         })
     }
 
-    /// Décode UN token pour CHACUN des `caches.len()` flux (au moins 2) dans un
-    /// command buffer unique, argmax on-device par ligne. Renvoie les tokens
-    /// dans l'ordre des caches (ligne compacte = rang dans `caches`).
+    /// Decodes ONE token for EACH of the `caches.len()` streams (at least 2) in a
+    /// single command buffer, on-device argmax per row. Returns the tokens
+    /// in cache order (compact row = rank in `caches`).
     ///
-    /// Les poids et le scratch batché viennent de l'arène du premier flux ; le
-    /// scratch par flux est namespacé par le slot de l'arène de chaque flux.
+    /// The weights and the batched scratch come from the arena of the first stream; the
+    /// per-stream scratch is namespaced by the arena slot of each stream.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une précondition manque (arène, état par couche,
-    /// dimensions, couche hors périmètre) ou si un encodage Metal échoue.
+    /// Returns an error if a precondition is missing (arena, per-layer state,
+    /// dimensions, layer out of scope) or if a Metal encoding fails.
     pub(super) fn decode_tokens_resident_multi(
         &self,
         caches: &mut [&mut CausalDecoderCache],
@@ -92,19 +92,19 @@ impl CausalDecoder {
         let rows = caches.len();
         if rows < 2 || tokens.len() != rows {
             return Err(InferError::Dimension(format!(
-                "decode multi: {rows} flux pour {} tokens (au moins 2)",
+                "multi decode: {rows} streams for {} tokens (at least 2)",
                 tokens.len()
             )));
         }
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Metal(
-                "decode multi sans executor Metal".to_string(),
+                "multi decode without a Metal executor".to_string(),
             ));
         };
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (decode multi)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (multi decode)".to_string()))?;
         let eps = self.config.rms_eps;
         let hidden = self.final_norm.data().len();
         let linear_dims = if self.has_resident_linear_attention_layer() {
@@ -123,7 +123,9 @@ impl CausalDecoder {
             let conv_dim = key_dim
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
-                .ok_or_else(|| InferError::Shape("conv_dim déborde (decode multi)".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Shape("conv_dim overflows (multi decode)".to_string())
+                })?;
             Some((
                 la_spec,
                 LinearAttnResidentDims {
@@ -137,7 +139,7 @@ impl CausalDecoder {
             None
         };
 
-        // Borrows disjoints par flux : états par couche (mutables) vs arène.
+        // Disjoint borrows per stream: per-layer states (mutable) vs arena.
         let rope_positions = caches
             .iter()
             .map(|cache| cache.current_pos())
@@ -152,7 +154,7 @@ impl CausalDecoder {
             } = &mut **cache;
             let arena = resident
                 .as_ref()
-                .ok_or_else(|| InferError::Metal("arène résidente absente (multi)".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident arena missing (multi)".to_string()))?;
             parts.push((layers, position, arena));
         }
         let slots: Vec<u64> = parts
@@ -162,18 +164,18 @@ impl CausalDecoder {
         let arena = parts
             .first()
             .map(|(_, _, arena)| *arena)
-            .ok_or_else(|| InferError::Metal("decode multi sans flux".to_string()))?;
+            .ok_or_else(|| InferError::Metal("multi decode without streams".to_string()))?;
 
         let embed = self.embed_scaled(tokens)?;
         let (batch, embed_hidden) = embed.as_matrix()?;
         if batch != rows || embed_hidden != hidden {
             return Err(InferError::Dimension(format!(
-                "embedding multi [{batch},{embed_hidden}], attendu [{rows},{hidden}]"
+                "multi embedding [{batch},{embed_hidden}], expected [{rows},{hidden}]"
             )));
         }
         let elements = rows
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("decode multi hidden déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi decode hidden overflows".to_string()))?;
         let rows_a = arena.state.scratch().lease(elements, GpuElement::F32)?;
         let rows_b = arena.state.scratch().lease(elements, GpuElement::F32)?;
         arena.state.upload(rows_a.tensor(), embed.data())?;
@@ -192,7 +194,7 @@ impl CausalDecoder {
         for (index, layer) in self.layers.iter().enumerate() {
             if !matches!(layer.mlp.as_ref(), Some(FeedForward::Dense(_))) {
                 return Err(InferError::Config(format!(
-                    "decode multi: MLP dense attendu couche {index}"
+                    "multi decode: dense MLP expected at layer {index}"
                 )));
             }
             match arena.layers.get(index) {
@@ -201,7 +203,7 @@ impl CausalDecoder {
                 {
                     let AttentionBlock::Full(attention) = &layer.attention else {
                         return Err(InferError::Config(format!(
-                            "decode multi: couche full-attn {index} attendue"
+                            "multi decode: full-attn layer {index} expected"
                         )));
                     };
                     let weights = FullAttnDenseLayerWeights {
@@ -233,7 +235,7 @@ impl CausalDecoder {
                         parts.iter_mut().zip(&slots).zip(&rope_positions)
                     {
                         let kv = layers[index].full.as_mut().ok_or_else(|| {
-                            InferError::Metal("KV full-attn absent (multi)".to_string())
+                            InferError::Metal("full-attn KV missing (multi)".to_string())
                         })?;
                         let dims = self.plan.layers[index]
                             .resident
@@ -271,7 +273,7 @@ impl CausalDecoder {
                         .iter()
                         .map(|(layers, _, _)| {
                             layers[index].linear.metal_state().ok_or_else(|| {
-                                InferError::Metal("état linear-attn absent (multi)".to_string())
+                                InferError::Metal("linear-attn state missing (multi)".to_string())
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -301,7 +303,7 @@ impl CausalDecoder {
                 }
                 _ => {
                     return Err(InferError::Config(format!(
-                        "decode multi: buffers résidents denses absents couche {index}"
+                        "multi decode: dense resident buffers missing for layer {index}"
                     )));
                 }
             }
@@ -336,7 +338,7 @@ impl CausalDecoder {
         let raw = crate::metal_backend::read_u32_buffer(indices.tensor().buffer(), rows)?;
         if raw.len() != rows {
             return Err(InferError::Metal(format!(
-                "decode multi: {} tokens relus pour {rows} flux",
+                "multi decode: {} tokens read back for {rows} streams",
                 raw.len()
             )));
         }
@@ -345,16 +347,17 @@ impl CausalDecoder {
         }
         raw.into_iter()
             .map(|token| {
-                usize::try_from(token)
-                    .map_err(|_| InferError::Metal(format!("token multi hors usize: {token}")))
+                usize::try_from(token).map_err(|_| {
+                    InferError::Metal(format!("multi token out of usize range: {token}"))
+                })
             })
             .collect()
     }
 }
 
-/// Oracles multi-flux sur le modèle dense hybride réel (Qwen3.8-27B) :
-/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` pointe vers ses poids. Mode strict
-/// conseillé : `SARAGOSSA_RUST_QMM_SKINNY=0`.
+/// Multi-stream oracles on the real hybrid dense model (Qwen3.8-27B):
+/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` points to its weights. Strict mode
+/// recommended: `SARAGOSSA_RUST_QMM_SKINNY=0`.
 #[cfg(all(test, gpu_metal))]
 mod tests {
     use super::*;
@@ -365,18 +368,18 @@ mod tests {
             .filter(|path| path.is_dir());
         let model_dir = crate::test_support::require_real_model(
             model_dir,
-            "SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL pointant vers le modèle dense hybride",
+            "SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL pointing to the hybrid dense model",
         )?;
         let assets =
-            crate::ModelAssets::load_local(&model_dir).expect("invariant: assets du modèle réel");
+            crate::ModelAssets::load_local(&model_dir).expect("invariant: real model assets");
         Some(
             crate::load_causal_decoder(&assets)
                 .and_then(CausalDecoder::with_metal_runtime)
-                .expect("invariant: modèle réel chargé avec Metal"),
+                .expect("invariant: real model loaded with Metal"),
         )
     }
 
-    /// Prompt synthétique déterministe de `len` tokens (ids du vocabulaire courant).
+    /// Deterministic synthetic prompt of `len` tokens (ids from the current vocabulary).
     fn prompt(seed: usize, len: usize) -> Vec<usize> {
         (0..len)
             .map(|index| 1_000 + (seed * 7_919 + index * 104_729) % 30_000)
@@ -393,10 +396,10 @@ mod tests {
         })
     }
 
-    /// Gate 1 : N flux au prompt identique sortent les mêmes octets (aucune
-    /// fuite d'état entre flux), par le pas multi-flux réellement exercé.
+    /// Gate 1: N streams with an identical prompt output the same bytes (no
+    /// state leak between streams), through the multi-stream step actually exercised.
     #[test]
-    #[ignore = "modèle dense hybride réel requis"]
+    #[ignore = "real hybrid dense model required"]
     fn multi_dense_identical_prompts_give_identical_streams() {
         let Some(model) = real_model() else {
             return;
@@ -407,7 +410,10 @@ mod tests {
             let (outputs, profile) = model
                 .generate_greedy_lightbatch_profiled(&prompts, &vec![32; streams], &options)
                 .expect("invariant: light-batch multi");
-            assert!(profile.multi_steps > 0, "N={streams}: pas multi non exercé");
+            assert!(
+                profile.multi_steps > 0,
+                "N={streams}: multi step not exercised"
+            );
             for (stream, output) in outputs.iter().enumerate() {
                 assert_eq!(
                     output.tokens, outputs[0].tokens,
@@ -417,11 +423,11 @@ mod tests {
         }
     }
 
-    /// Gate 2 : prompts de longueurs différentes, chaque flux comparé à son
-    /// solo. La première divergence par flux est imprimée ; une divergence avant
-    /// le 16e token est un bug (une dérive near-tie tardive est tolérée).
+    /// Gate 2: prompts of different lengths, each stream compared to its
+    /// solo. The first divergence per stream is printed; a divergence before
+    /// the 16th token is a bug (a late near-tie drift is tolerated).
     #[test]
-    #[ignore = "modèle dense hybride réel requis"]
+    #[ignore = "real hybrid dense model required"]
     fn multi_dense_streams_track_their_solo() {
         let Some(model) = real_model() else {
             return;
@@ -436,17 +442,20 @@ mod tests {
             let (outputs, profile) = model
                 .generate_greedy_lightbatch_profiled(&prompts, &vec![max_new; streams], &options)
                 .expect("invariant: light-batch multi");
-            assert!(profile.multi_steps > 0, "N={streams}: pas multi non exercé");
+            assert!(
+                profile.multi_steps > 0,
+                "N={streams}: multi step not exercised"
+            );
             for (stream, (output, prompt)) in outputs.iter().zip(&prompts).enumerate() {
                 let solo = model
                     .generate_greedy_timed_with_options(prompt, max_new, &options)
                     .expect("invariant: solo")
                     .tokens;
                 let divergence = first_divergence(&output.tokens, &solo);
-                eprintln!("multi N={streams} flux={stream} première_divergence={divergence:?}");
-                // Aucune divergence observée (défaut et QMM_SKINNY=0) : l'oracle exige
-                // l'identité ; une dérive de kernel future devra être justifiée par
-                // un quasi ex aequo mesuré, pas absorbée par une tolérance d'indice.
+                eprintln!("multi N={streams} stream={stream} first_divergence={divergence:?}");
+                // No divergence observed (default and QMM_SKINNY=0): the oracle requires
+                // identity; a future kernel drift will have to be justified by
+                // a measured near-tie, not absorbed by an index tolerance.
                 assert!(
                     divergence.is_none(),
                     "N={streams} flux {stream}: divergence {divergence:?}"
@@ -455,21 +464,21 @@ mod tests {
         }
     }
 
-    /// Transitions 5 → 4 → 3 → 2 → 1 : budgets distincts (le flux 0 finit le
-    /// premier, fins non contiguës) et un stop-token ; chaque flux suit son solo
-    /// avec le même budget et N décroît pas à pas jusqu'au solo.
+    /// Transitions 5 → 4 → 3 → 2 → 1: distinct budgets (stream 0 finishes
+    /// first, non-contiguous endings) and a stop token; each stream follows its solo
+    /// with the same budget and N decreases step by step down to the solo.
     #[test]
-    #[ignore = "modèle dense hybride réel requis"]
+    #[ignore = "real hybrid dense model required"]
     fn multi_dense_shrinks_as_streams_finish() {
         let Some(model) = real_model() else {
             return;
         };
         let prompts: Vec<Vec<usize>> = (0..5).map(|stream| prompt(10 + stream, 32)).collect();
         let budgets = [3_usize, 14, 6, 20, 9];
-        // Stop-token tiré du solo du flux 3 : il l'arrête avant son budget.
+        // Stop token taken from the solo of stream 3: it stops it before its budget.
         let free = model
             .generate_greedy_timed_with_options(&prompts[3], budgets[3], &Default::default())
-            .expect("invariant: solo libre")
+            .expect("invariant: free solo")
             .tokens;
         let options = GenerationOptions {
             stop_token_ids: vec![free[11]],
@@ -478,12 +487,12 @@ mod tests {
         let (outputs, profile) = model
             .generate_greedy_lightbatch_profiled(&prompts, &budgets, &options)
             .expect("invariant: light-batch multi");
-        assert!(profile.multi_steps > 0, "pas multi non exercé");
+        assert!(profile.multi_steps > 0, "multi step not exercised");
         let widths: Vec<usize> = profile.steps.iter().map(|(width, _)| *width).collect();
-        eprintln!("multi transitions largeurs={widths:?}");
+        eprintln!("multi transitions widths={widths:?}");
         assert!(
             widths.windows(2).all(|pair| pair[1] <= pair[0]),
-            "la largeur ne doit que décroître: {widths:?}"
+            "width must only decrease: {widths:?}"
         );
         assert_eq!(widths.first(), Some(&5), "{widths:?}");
         assert_eq!(widths.last(), Some(&1), "{widths:?}");
@@ -492,7 +501,7 @@ mod tests {
                 .generate_greedy_timed_with_options(prompt, budgets[stream], &options)
                 .expect("invariant: solo")
                 .tokens;
-            assert_eq!(output.tokens.len(), solo.len(), "flux {stream}: longueur");
+            assert_eq!(output.tokens.len(), solo.len(), "stream {stream}: length");
             assert!(
                 first_divergence(&output.tokens, &solo).is_none_or(|index| index >= 16),
                 "flux {stream}: {:?} != {solo:?}",

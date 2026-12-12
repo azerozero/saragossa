@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Seuils figés avant la première comparaison aux vrais poids (docs/vision-spec.md,
-/// « Encodeur CPU f32 ») ; ne jamais les élargir pour faire passer un écart.
+/// Thresholds frozen before the first comparison with the real weights (docs/vision-spec.md,
+/// "CPU f32 encoder"); never widen them to make a gap pass.
 const MAX_REL_RMS: f64 = 1e-4;
 const MAX_ABS_OVER_PEAK: f64 = 1e-3;
 
@@ -25,7 +25,7 @@ fn read_le<const N: usize, T>(path: &Path, decode: fn([u8; N]) -> T) -> TestResu
     assert_eq!(bytes.len() % N, 0);
     Ok(bytes
         .chunks_exact(N)
-        .map(|b| decode(b.try_into().expect("invariant: chunk de N octets")))
+        .map(|b| decode(b.try_into().expect("invariant: N-byte chunk")))
         .collect())
 }
 
@@ -54,7 +54,7 @@ fn interpolation_tables_match_transformers_bit_for_bit() -> TestResult {
                 assert_eq!(
                     ours_w[k][p].to_bits(),
                     weights[k * n + p].to_bits(),
-                    "{name} poids {k}/{p}"
+                    "{name} weights {k}/{p}"
                 );
             }
         }
@@ -64,8 +64,8 @@ fn interpolation_tables_match_transformers_bit_for_bit() -> TestResult {
 
 #[test]
 fn linspace_matches_torch_2_12_for_every_grid_side_up_to_1024() {
-    // Empreinte de `torch.linspace(0, 47, n)` f32 concaténé, n = 2..=1024,
-    // capturée avec PyTorch 2.12.0 CPU arm64 (le FMA de la moitié haute compte).
+    // Fingerprint of concatenated f32 `torch.linspace(0, 47, n)`, n = 2..=1024,
+    // captured with PyTorch 2.12.0 CPU arm64 (the FMA of the upper half matters).
     let mut bytes = Vec::new();
     for n in 2..=1024 {
         bytes.extend(torch_linspace(n).iter().flat_map(|v| v.to_le_bytes()));
@@ -158,14 +158,14 @@ fn synthetic_encoder_is_shaped_and_thread_invariant() -> TestResult {
     let mut missing = tiny_weights();
     missing.remove("merger.norm.bias");
     assert!(VisionEncoder::from_weights(&tiny_config(), missing).is_err());
-    // Position (0,0) : RoPE identité.
+    // Position (0,0): identity RoPE.
     let (cos, sin) = rope_tables(2, 2, 8);
     assert!(cos[..8].iter().all(|&c| c == 1.0) && sin[..8].iter().all(|&s| s == 0.0));
     Ok(())
 }
 
-/// Identifie le checkpoint des fixtures par le SHA256 de chaque payload BF16,
-/// reconstruit exactement depuis les f32 promus.
+/// Identifies the fixtures checkpoint by the SHA256 of each BF16 payload,
+/// rebuilt exactly from the promoted f32.
 fn identify(weights: &HashMap<String, Vec<f32>>) -> TestResult<(String, bool)> {
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures().join("manifest.json"))?)?;
@@ -179,8 +179,8 @@ fn identify(weights: &HashMap<String, Vec<f32>>) -> TestResult<(String, bool)> {
     }
     for checkpoint in manifest["checkpoints"].as_array().ok_or("checkpoints")? {
         let tensors = checkpoint["tensors"].as_array().ok_or("tensors")?;
-        // NOTE: la convolution MLX est transposée au chargement ; son SHA
-        // d'origine n'est pas recalculé (Qwen3.6 absent des poids locaux).
+        // NOTE: the MLX convolution is transposed at load; its original SHA
+        // is not recomputed (Qwen3.6 absent from the local weights).
         let mlx = checkpoint["conv_layout"] == "OTHWI";
         let mut same = 0;
         for tensor in tensors {
@@ -202,11 +202,11 @@ fn identify(weights: &HashMap<String, Vec<f32>>) -> TestResult<(String, bool)> {
             return Ok((name.to_string(), false));
         }
     }
-    Err("aucun checkpoint des fixtures ne partage ces poids vision".into())
+    Err("no fixtures checkpoint shares these vision weights".into())
 }
 
 #[test]
-#[ignore = "poids locaux requis (SARAGOSSA_VISION_VIT_DIR), ≈ 2 Go de RAM"]
+#[ignore = "local weights required (SARAGOSSA_VISION_VIT_DIR), about 2 GB of RAM"]
 fn vit_matches_transformers_embeddings() -> TestResult {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_VISION_VIT_DIR") else {
         return Ok(());
@@ -217,7 +217,7 @@ fn vit_matches_transformers_embeddings() -> TestResult {
     let (checkpoint, identical) = identify(&weights)?;
     assert!(
         identical,
-        "{}: poids ViT différents des fixtures {checkpoint}, comparaison refusée",
+        "{}: ViT weights differ from the fixtures {checkpoint}, comparison refused",
         dir.display()
     );
     let encoder = VisionEncoder::from_weights(&assets.config, weights)?;

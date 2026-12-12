@@ -1,4 +1,4 @@
-//! Automate JSON byte-level pour sorties structurées JSON.
+//! Byte-level JSON automaton for structured JSON outputs.
 
 use std::sync::{Arc, Mutex};
 
@@ -6,23 +6,25 @@ use crate::{InferError, Result, RustTokenizer};
 
 use super::TokenConstraint;
 
-/// Catalogue immutable des bytes visibles de chaque token.
+/// Immutable catalog of the visible bytes of each token.
 #[derive(Debug)]
 pub struct JsonTokenCatalog {
     tokens: Vec<TokenBytes>,
 }
 
 impl JsonTokenCatalog {
-    /// Construit le catalogue depuis le tokenizer du modèle.
+    /// Builds the catalog from the model's tokenizer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un token ne peut pas être décodé.
+    /// Returns an error if a token cannot be decoded.
     pub fn from_tokenizer(tokenizer: &RustTokenizer) -> Result<Self> {
         let mut tokens = Vec::with_capacity(tokenizer.vocab_size());
         for token in 0..tokenizer.vocab_size() {
             let token_id = u32::try_from(token).map_err(|_| {
-                InferError::Config(format!("token id hors u32 pour le tokenizer: {token}"))
+                InferError::Config(format!(
+                    "token id out of u32 range for the tokenizer: {token}"
+                ))
             })?;
             tokens.push(TokenBytes {
                 bytes: tokenizer.decode_token_bytes(token_id)?,
@@ -62,7 +64,7 @@ struct TokenBytes {
     bytes: Vec<u8>,
 }
 
-/// Contraint un ou plusieurs objets JSON racine complets.
+/// Constrains output to one or more complete root JSON objects.
 #[derive(Debug)]
 pub struct JsonTokenConstraint {
     catalog: Arc<JsonTokenCatalog>,
@@ -71,10 +73,10 @@ pub struct JsonTokenConstraint {
 }
 
 impl JsonTokenConstraint {
-    /// Crée une contrainte JSON pour une requête.
+    /// Creates a JSON constraint for a request.
     ///
-    /// `repeat=false` impose un seul objet racine (`json_object`). `repeat=true`
-    /// autorise une suite NDJSON saragossa (`json_lines`) séparée par `\n`.
+    /// `repeat=false` requires a single root object (`json_object`). `repeat=true`
+    /// allows a saragossa NDJSON sequence (`json_lines`) separated by `\n`.
     #[must_use]
     pub fn new(catalog: Arc<JsonTokenCatalog>, eot_token_ids: &[usize], repeat: bool) -> Self {
         let mut eot_tokens = eot_token_ids.to_vec();
@@ -90,7 +92,7 @@ impl JsonTokenConstraint {
     fn state_snapshot(&self) -> Result<JsonAutomaton> {
         self.state
             .lock()
-            .map_err(|_| InferError::Config("structured output JSON: état empoisonné".to_string()))
+            .map_err(|_| InferError::Config("structured output JSON: poisoned state".to_string()))
             .map(|state| state.clone())
     }
 
@@ -111,9 +113,9 @@ impl TokenConstraint for JsonTokenConstraint {
             let token_allowed = if self.is_eot(token) {
                 final_state
             } else if final_state && !state.repeat {
-                // La grammaire accepte les espaces dans le token qui ferme
-                // l'objet, mais aucun nouveau token de contenu après lui.
-                // Sinon un logit d'espace supérieur à EOS boucle sans limite.
+                // The grammar accepts whitespace in the token that closes
+                // the object, but no new content token after it.
+                // Otherwise a whitespace logit above EOS loops without limit.
                 false
             } else {
                 self.catalog
@@ -133,8 +135,7 @@ impl TokenConstraint for JsonTokenConstraint {
 
         if allowed == 0 {
             return Err(InferError::Config(
-                "structured output JSON: aucun token admissible pour prolonger le préfixe"
-                    .to_string(),
+                "structured output JSON: no allowed token to extend the prefix".to_string(),
             ));
         }
         Ok(())
@@ -142,24 +143,24 @@ impl TokenConstraint for JsonTokenConstraint {
 
     fn accept_token(&self, token: usize) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| {
-            InferError::Config("structured output JSON: état empoisonné".to_string())
+            InferError::Config("structured output JSON: poisoned state".to_string())
         })?;
         if self.is_eot(token) {
             if state.is_final() {
                 return Ok(());
             }
             return Err(InferError::Config(
-                "structured output JSON: EOT refusé avant l'objet racine fermé".to_string(),
+                "structured output JSON: EOT rejected before the root object is closed".to_string(),
             ));
         }
         let Some(bytes) = self.catalog.token_bytes(token) else {
             return Err(InferError::Config(format!(
-                "structured output JSON: token {token} hors catalogue"
+                "structured output JSON: token {token} not in catalog"
             )));
         };
         if (state.is_final() && !state.repeat) || bytes.is_empty() || !state.advance_bytes(bytes) {
             return Err(InferError::Config(format!(
-                "structured output JSON: token {token} inadmissible"
+                "structured output JSON: token {token} not allowed"
             )));
         }
         Ok(())
@@ -489,9 +490,9 @@ impl JsonAutomaton {
                         expect_low,
                     }
                 } else if expect_low {
-                    // Complète une paire : la deuxième moitié doit être un
-                    // surrogate bas, sinon serde_json (l'oracle de validité)
-                    // refuse la chaîne.
+                    // Completes a pair: the second half must be a low
+                    // surrogate, otherwise serde_json (the validity oracle)
+                    // rejects the string.
                     if !is_low_surrogate(value) {
                         return false;
                     }
@@ -499,7 +500,7 @@ impl JsonAutomaton {
                 } else if is_high_surrogate(value) {
                     StringEscape::PairBackslash
                 } else if is_low_surrogate(value) {
-                    // Surrogate bas isolé : invalide hors paire.
+                    // Lone low surrogate: invalid outside a pair.
                     return false;
                 } else {
                     StringEscape::None
@@ -599,16 +600,16 @@ enum StringAfter {
 enum StringEscape {
     None,
     Escaped,
-    /// Collecte les 4 hexa d'un `\uXXXX`. `expect_low` impose que la valeur
-    /// obtenue soit un surrogate bas (complétion d'une paire déjà ouverte).
+    /// Collects the 4 hex digits of a `\uXXXX`. `expect_low` requires the
+    /// resulting value to be a low surrogate (completing an already open pair).
     Unicode {
         value: u16,
         remaining: u8,
         expect_low: bool,
     },
-    /// Après un surrogate haut : exige le `\` d'un `\uXXXX` bas apparié.
+    /// After a high surrogate: requires the `\` of a matching low `\uXXXX`.
     PairBackslash,
-    /// Après le `\` d'une paire : exige le `u`.
+    /// After the `\` of a pair: requires the `u`.
     PairMarker,
 }
 

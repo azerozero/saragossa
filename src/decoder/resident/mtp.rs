@@ -5,7 +5,7 @@ use crate::metal_backend::MetalExecutor;
 #[cfg(gpu_metal)]
 type ResidentMtpSpecOneOutput = (usize, usize, MtpFinalState, Option<(usize, MtpFinalState)>);
 
-/// Sortie d'un pas de draft MTP résident : l'argmax GPU ou la ligne de logits.
+/// Output of a resident MTP draft step: the GPU argmax or the logits row.
 #[cfg(gpu_metal)]
 enum MtpDraftResident {
     Token(usize),
@@ -14,11 +14,11 @@ enum MtpDraftResident {
 
 #[cfg(gpu_metal)]
 impl ResidentMtpLayer {
-    /// Encode la couche de la tête sur une ligne : seul point de dispatch
-    /// dense/MoE de tous les cycles MTP (draft, historique, oracles).
+    /// Encodes the head layer on one row: the only dense/MoE dispatch point
+    /// of all MTP cycles (draft, history, oracles).
     #[allow(
         clippy::too_many_arguments,
-        reason = "mêmes entrées que les encodeurs mono-ligne du tronc"
+        reason = "same inputs as the trunk single-row encoders"
     )]
     pub(in crate::decoder) fn encode(
         &self,
@@ -115,7 +115,7 @@ impl CausalDecoder {
         let (rows, hidden) = final_state.as_matrix()?;
         if rows != 1 || hidden != self.final_norm.data().len() {
             return Err(InferError::Dimension(format!(
-                "MTP résident final_state=[{rows},{hidden}], attendu [1,{}]",
+                "resident MTP final_state=[{rows},{hidden}], expected [1,{}]",
                 self.final_norm.data().len()
             )));
         }
@@ -154,11 +154,11 @@ impl CausalDecoder {
         let head_dim = self
             .config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (resident MTP)".to_string()))?;
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (resident MTP)".to_string()))?;
         let hidden = self.final_norm.data().len();
         let CausalDecoderCache { resident, .. } = cache;
         let Some(arena) = resident.as_mut() else {
@@ -233,7 +233,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage interne MTP: executor, arène, encoder, dims et liveness scratch"
+        reason = "internal MTP encoding: executor, arena, encoder, dims and scratch liveness"
     )]
     fn encode_mtp_pending_append_rows(
         &self,
@@ -256,14 +256,14 @@ impl CausalDecoder {
         let pending_start = mtp.pending_append_start;
         let pending_end = pending_start
             .checked_add(pending_count)
-            .ok_or_else(|| InferError::Dimension("MTP pending append déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP pending append overflows".to_string()))?;
         if pending_count > 2 || pending_end != expected_history_len {
             return Err(InferError::Dimension(format!(
-                "MTP pending append incohérent start={pending_start} count={pending_count} attendu_end={expected_history_len}"
+                "MTP pending append inconsistent start={pending_start} count={pending_count} expected_end={expected_history_len}"
             )));
         }
-        // Une activation tardive ne doit ni tronquer le KV ni modifier les
-        // lignes en attente si le budget refuse l'oracle supplémentaire.
+        // A late activation must neither truncate the KV nor modify the
+        // pending rows if the budget refuses the extra oracle.
         #[cfg(feature = "devtools")]
         let oracle_enabled =
             crate::decoder::flags::env_flag("SARAGOSSA_RUST_MTP_APPEND_KV_ORACLE", false);
@@ -282,7 +282,7 @@ impl CausalDecoder {
             #[cfg(feature = "devtools")]
             if oracle_enabled {
                 let oracle = mtp.append_oracle_kv.as_mut().ok_or_else(|| {
-                    InferError::Config("KV oracle MTP absent après allocation".to_string())
+                    InferError::Config("MTP oracle KV missing after allocation".to_string())
                 })?;
                 Self::encode_copy_mtp_kv_prefix(metal, encoder, &mtp.kv, oracle, pending_start)?;
                 oracle.truncate(pending_start)?;
@@ -347,7 +347,7 @@ impl CausalDecoder {
         use crate::decode_resident::KvFormat;
         let cells = rows
             .checked_mul(source.kv_dim())
-            .ok_or_else(|| InferError::Dimension("MTP oracle KV prefix déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP oracle KV prefix overflows".to_string()))?;
         if cells == 0 {
             return Ok(());
         }
@@ -393,11 +393,11 @@ impl CausalDecoder {
                     cells,
                 )?;
             }
-            // L'arène de tête MTP est construite dense (`full_attention_dense`) :
-            // une copie brute d'un KV quantifié omettrait ses échelles.
+            // The MTP head arena is built dense (`full_attention_dense`):
+            // a raw copy of a quantized KV would omit its scales.
             format @ (KvFormat::Q8 | KvFormat::K8V4 | KvFormat::Q4) => {
                 return Err(InferError::Config(format!(
-                    "MTP oracle KV: format {format:?} non supporté (dense seulement)"
+                    "MTP oracle KV: format {format:?} unsupported (dense only)"
                 )));
             }
         }
@@ -407,7 +407,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "oracle bit-identique de l'ancien append MTP série"
+        reason = "bit-identical oracle of the former serial MTP append"
     )]
     fn encode_mtp_append_rows_serial_to_kv(
         metal: &MetalExecutor,
@@ -431,20 +431,20 @@ impl CausalDecoder {
         let hidden = dims.hidden;
         let concat_width = hidden
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("MTP oracle concat déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP oracle concat overflows".to_string()))?;
         for row in 0..rows {
             let row_offset = row
                 .checked_mul(hidden)
                 .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                 .and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| {
-                    InferError::Metal("MTP oracle append row offset déborde".to_string())
+                    InferError::Metal("MTP oracle append row offset overflows".to_string())
                 })?;
             let token_offset = row
                 .checked_mul(std::mem::size_of::<u32>())
                 .and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| {
-                    InferError::Metal("MTP oracle append token offset déborde".to_string())
+                    InferError::Metal("MTP oracle append token offset overflows".to_string())
                 })?;
             let embed_row = state.scratch().lease(hidden, GpuElement::F32)?;
             let hidden_row = state.scratch().lease(hidden, GpuElement::F32)?;
@@ -498,7 +498,9 @@ impl CausalDecoder {
             let hidden_offset = hidden
                 .checked_mul(std::mem::size_of::<f32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP oracle concat offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP oracle concat offset overflows".to_string())
+                })?;
             metal.encode_copy_with_offsets(
                 encoder,
                 hidden_norm.tensor().buffer(),
@@ -518,13 +520,13 @@ impl CausalDecoder {
             )?;
             if fc_dim != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP oracle fc sort {fc_dim}, attendu {hidden}"
+                    "MTP oracle fc yields {fc_dim}, expected {hidden}"
                 )));
             }
 
             let mut row_dims = dims;
             row_dims.position = start_position.checked_add(row).ok_or_else(|| {
-                InferError::Dimension("MTP oracle append position déborde".to_string())
+                InferError::Dimension("MTP oracle append position overflows".to_string())
             })?;
             layer.encode(
                 state,
@@ -559,15 +561,15 @@ impl CausalDecoder {
         }
         if mtp.append_oracle_len != expected_len {
             return Err(InferError::Dimension(format!(
-                "MTP oracle KV len={} attendu={expected_len}",
+                "MTP oracle KV len={} expected={expected_len}",
                 mtp.append_oracle_len
             )));
         }
         let cells = expected_len
             .checked_mul(mtp.kv.kv_dim())
-            .ok_or_else(|| InferError::Dimension("MTP oracle compare déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP oracle compare overflows".to_string()))?;
         let oracle = mtp.append_oracle_kv.as_ref().ok_or_else(|| {
-            InferError::Config("KV oracle MTP absent pour la comparaison".to_string())
+            InferError::Config("MTP oracle KV missing for the comparison".to_string())
         })?;
         Self::compare_mtp_kv_buffer_bits("keys", mtp.kv.keys(), oracle.keys(), cells)?;
         Self::compare_mtp_kv_buffer_bits("values", mtp.kv.values(), oracle.values(), cells)?;
@@ -618,7 +620,7 @@ impl CausalDecoder {
             }
             element @ (GpuElement::U32 | GpuElement::U8) => {
                 return Err(InferError::Metal(format!(
-                    "MTP oracle KV {element:?} inattendu (dense seulement)"
+                    "MTP oracle KV {element:?} unexpected (dense only)"
                 )));
             }
         }
@@ -641,11 +643,11 @@ impl CausalDecoder {
         let head_dim = self
             .config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (resident MTP)".to_string()))?;
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (resident MTP)".to_string()))?;
         let eps = self.config.rms_eps;
         let rope_dims = self.config.rope_dims.unwrap_or(head_dim);
         let q_heads = self.config.num_attention_heads;
@@ -653,15 +655,15 @@ impl CausalDecoder {
         let hidden = self.final_norm.data().len();
         let CausalDecoderCache { resident, .. } = cache;
         let arena = resident.as_mut().ok_or_else(|| {
-            InferError::Metal("arène résidente absente (MTP history résident)".to_string())
+            InferError::Metal("resident arena missing (resident MTP history)".to_string())
         })?;
         let mtp = arena
             .mtp
             .as_mut()
-            .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
         if entries.len() > mtp.draft_indices.len() {
             return Err(InferError::Dimension(format!(
-                "MTP history batch={} > capacité résidente {}",
+                "MTP history batch={} > resident capacity {}",
                 entries.len(),
                 mtp.draft_indices.len()
             )));
@@ -672,13 +674,13 @@ impl CausalDecoder {
             let (rows, cols) = state.as_matrix()?;
             if rows != 1 || cols != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP history hidden={:?}, attendu [1,{hidden}]",
+                    "MTP history hidden={:?}, expected [1,{hidden}]",
                     state.shape()
                 )));
             }
             hidden_rows.extend_from_slice(state.as_row()?);
             token_ids.push(u32::try_from(*token).map_err(|_| {
-                InferError::Dimension(format!("token MTP history hors u32: {token}"))
+                InferError::Dimension(format!("MTP history token out of u32 range: {token}"))
             })?);
         }
         arena.state.upload_u32(&mtp.draft_indices, &token_ids)?;
@@ -703,14 +705,18 @@ impl CausalDecoder {
                 .checked_mul(hidden)
                 .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP history state offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP history state offset overflows".to_string())
+                })?;
             let token_offset = index
                 .checked_mul(std::mem::size_of::<u32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP history token offset déborde".to_string()))?;
-            let position = start_position
-                .checked_add(index)
-                .ok_or_else(|| InferError::Dimension("MTP history position déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP history token offset overflows".to_string())
+                })?;
+            let position = start_position.checked_add(index).ok_or_else(|| {
+                InferError::Dimension("MTP history position overflows".to_string())
+            })?;
             let embedding_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let hidden_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let layer_out = arena.state.scratch().lease(hidden, GpuElement::F32)?;
@@ -759,7 +765,9 @@ impl CausalDecoder {
             let hidden_offset = hidden
                 .checked_mul(std::mem::size_of::<f32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP concat hidden offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP concat hidden offset overflows".to_string())
+                })?;
             metal.encode_copy_with_offsets(
                 encoder_guard.encoder(),
                 hidden_norm.tensor().buffer(),
@@ -773,7 +781,7 @@ impl CausalDecoder {
                 mtp.concat.buffer(),
                 1,
                 hidden.checked_mul(2).ok_or_else(|| {
-                    InferError::Dimension("MTP fc input hidden déborde".to_string())
+                    InferError::Dimension("MTP fc input hidden overflows".to_string())
                 })?,
                 &mtp.fc,
                 mtp.fc_out.buffer(),
@@ -781,7 +789,7 @@ impl CausalDecoder {
             )?;
             if fc_dim != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP fc sort {fc_dim}, attendu {hidden}"
+                    "MTP fc yields {fc_dim}, expected {hidden}"
                 )));
             }
 
@@ -841,14 +849,14 @@ impl CausalDecoder {
         match self.next_mtp_draft_resident_with(cache, token_id, position, false)? {
             MtpDraftResident::Token(token) => Ok(token),
             MtpDraftResident::Logits(_) => Err(InferError::Metal(
-                "draft MTP résident : logits reçus, token attendu".to_string(),
+                "resident MTP draft: logits received, token expected".to_string(),
             )),
         }
     }
 
-    /// Draft MTP résident dont la tête rend la ligne de logits complète (lue
-    /// sur le CPU) au lieu de l'argmax GPU : l'échantillonnage lossless à T>0
-    /// a besoin de la distribution du draft.
+    /// Resident MTP draft whose head returns the full logits row (read
+    /// on the CPU) instead of the GPU argmax: lossless sampling at T>0
+    /// needs the draft distribution.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn next_mtp_draft_resident_logits(
         &self,
@@ -859,7 +867,7 @@ impl CausalDecoder {
         match self.next_mtp_draft_resident_with(cache, token_id, position, true)? {
             MtpDraftResident::Logits(logits) => Ok(logits),
             MtpDraftResident::Token(_) => Err(InferError::Metal(
-                "draft MTP résident : token reçu, logits attendus".to_string(),
+                "resident MTP draft: token received, logits expected".to_string(),
             )),
         }
     }
@@ -874,33 +882,34 @@ impl CausalDecoder {
     ) -> Result<MtpDraftResident> {
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Metal(
-                "executor Metal absent pour MTP résident".to_string(),
+                "Metal executor missing for resident MTP".to_string(),
             ));
         };
         let head_dim = self
             .config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (resident MTP)".to_string()))?;
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (resident MTP)".to_string()))?;
         let eps = self.config.rms_eps;
         let rope_dims = self.config.rope_dims.unwrap_or(head_dim);
         let q_heads = self.config.num_attention_heads;
         let kv_heads = self.config.num_key_value_heads;
         let hidden = self.final_norm.data().len();
-        let token_u32 = u32::try_from(token_id)
-            .map_err(|_| InferError::Dimension(format!("token MTP hors u32: {token_id}")))?;
+        let token_u32 = u32::try_from(token_id).map_err(|_| {
+            InferError::Dimension(format!("MTP token out of u32 range: {token_id}"))
+        })?;
 
         let CausalDecoderCache { resident, .. } = cache;
         let arena = resident.as_mut().ok_or_else(|| {
-            InferError::Metal("arène résidente absente (MTP résident)".to_string())
+            InferError::Metal("resident arena missing (resident MTP)".to_string())
         })?;
         let mtp = arena
             .mtp
             .as_mut()
-            .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
 
         arena.state.upload_u32(&mtp.index, &[token_u32])?;
         let (input_hidden, output_hidden) = if mtp.current_is_a {
@@ -955,7 +964,7 @@ impl CausalDecoder {
         let hidden_offset = hidden
             .checked_mul(std::mem::size_of::<f32>())
             .and_then(|value| u64::try_from(value).ok())
-            .ok_or_else(|| InferError::Metal("MTP concat hidden offset déborde".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP concat hidden offset overflows".to_string()))?;
         metal.encode_copy_with_offsets(
             encoder,
             hidden_norm.tensor().buffer(),
@@ -968,16 +977,16 @@ impl CausalDecoder {
             encoder,
             mtp.concat.buffer(),
             1,
-            hidden
-                .checked_mul(2)
-                .ok_or_else(|| InferError::Dimension("MTP fc input hidden déborde".to_string()))?,
+            hidden.checked_mul(2).ok_or_else(|| {
+                InferError::Dimension("MTP fc input hidden overflows".to_string())
+            })?,
             &mtp.fc,
             mtp.fc_out.buffer(),
             false,
         )?;
         if fc_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "MTP fc sort {fc_dim}, attendu {hidden}"
+                "MTP fc yields {fc_dim}, expected {hidden}"
             )));
         }
 
@@ -1051,10 +1060,10 @@ impl CausalDecoder {
         let raw = crate::metal_backend::read_u32_buffer(mtp.index.buffer(), 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("MTP résident sans index".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident MTP without index".to_string()))?;
         usize::try_from(raw)
             .map(MtpDraftResident::Token)
-            .map_err(|_| InferError::Metal(format!("index MTP trop grand: {raw}")))
+            .map_err(|_| InferError::Metal(format!("MTP index too large: {raw}")))
     }
 
     #[cfg(gpu_metal)]
@@ -1074,30 +1083,31 @@ impl CausalDecoder {
         let head_dim = self
             .config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (resident MTP)".to_string()))?;
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (resident MTP)".to_string()))?;
         let eps = self.config.rms_eps;
         let rope_dims = self.config.rope_dims.unwrap_or(head_dim);
         let q_heads = self.config.num_attention_heads;
         let kv_heads = self.config.num_key_value_heads;
         let hidden = self.final_norm.data().len();
-        let token_u32 = u32::try_from(first_token_id)
-            .map_err(|_| InferError::Dimension(format!("token MTP hors u32: {first_token_id}")))?;
+        let token_u32 = u32::try_from(first_token_id).map_err(|_| {
+            InferError::Dimension(format!("MTP token out of u32 range: {first_token_id}"))
+        })?;
 
         let CausalDecoderCache { resident, .. } = cache;
         let arena = resident.as_mut().ok_or_else(|| {
-            InferError::Metal("arène résidente absente (MTP résident)".to_string())
+            InferError::Metal("resident arena missing (resident MTP)".to_string())
         })?;
         let mtp = arena
             .mtp
             .as_mut()
-            .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
         if max_draft_tokens > mtp.draft_indices.len() {
             return Err(InferError::Dimension(format!(
-                "draft MTP max={max_draft_tokens} > capacité résidente {}",
+                "MTP draft max={max_draft_tokens} > resident capacity {}",
                 mtp.draft_indices.len()
             )));
         }
@@ -1128,7 +1138,7 @@ impl CausalDecoder {
                     .and_then(|value| value.checked_mul(std::mem::size_of::<u32>()))
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or_else(|| {
-                        InferError::Metal("MTP draft input index offset déborde".to_string())
+                        InferError::Metal("MTP draft input index offset overflows".to_string())
                     })?;
                 (mtp.draft_indices.buffer(), offset)
             };
@@ -1136,7 +1146,7 @@ impl CausalDecoder {
                 .checked_mul(std::mem::size_of::<u32>())
                 .and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| {
-                    InferError::Metal("MTP draft output index offset déborde".to_string())
+                    InferError::Metal("MTP draft output index offset overflows".to_string())
                 })?;
             let embedding_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let hidden_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
@@ -1179,7 +1189,9 @@ impl CausalDecoder {
             let hidden_offset = hidden
                 .checked_mul(std::mem::size_of::<f32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP concat hidden offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP concat hidden offset overflows".to_string())
+                })?;
             metal.encode_copy_with_offsets(
                 encoder_guard.encoder(),
                 hidden_norm.tensor().buffer(),
@@ -1193,7 +1205,7 @@ impl CausalDecoder {
                 mtp.concat.buffer(),
                 1,
                 hidden.checked_mul(2).ok_or_else(|| {
-                    InferError::Dimension("MTP fc input hidden déborde".to_string())
+                    InferError::Dimension("MTP fc input hidden overflows".to_string())
                 })?,
                 &mtp.fc,
                 mtp.fc_out.buffer(),
@@ -1201,7 +1213,7 @@ impl CausalDecoder {
             )?;
             if fc_dim != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP fc sort {fc_dim}, attendu {hidden}"
+                    "MTP fc yields {fc_dim}, expected {hidden}"
                 )));
             }
 
@@ -1214,7 +1226,7 @@ impl CausalDecoder {
                 rope_dims,
                 rope_frequency_dim: rope_dims,
                 position: position_offset.checked_add(position).ok_or_else(|| {
-                    InferError::Dimension("MTP position résidente déborde".to_string())
+                    InferError::Dimension("resident MTP position overflows".to_string())
                 })?,
                 window_start: 0,
                 eps,
@@ -1266,7 +1278,7 @@ impl CausalDecoder {
         raw.into_iter()
             .map(|index| {
                 usize::try_from(index)
-                    .map_err(|_| InferError::Metal(format!("index MTP trop grand: {index}")))
+                    .map_err(|_| InferError::Metal(format!("MTP index too large: {index}")))
             })
             .collect::<Result<Vec<_>>>()
             .map(Some)
@@ -1275,7 +1287,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "cycle MTP : cache, état, historique, arrêt et callback après soumission explicites"
+        reason = "MTP cycle: cache, state, history, stop and callback after submission, all explicit"
     )]
     pub(in crate::decoder) fn next_mtp_spec_one_resident(
         &self,
@@ -1293,28 +1305,28 @@ impl CausalDecoder {
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Ok(None);
         };
-        // Cycle fusionné : greedy seulement (température nulle).
+        // Fused cycle: greedy only (zero temperature).
         let _greedy_guard = crate::metal_backend::install_verify_greedy_scope(true);
         let head_dim = self
             .config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (resident MTP)".to_string()))?;
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (resident MTP)".to_string()))?;
         let eps = self.config.rms_eps;
         let rope_dims = self.config.rope_dims.unwrap_or(head_dim);
         let q_heads = self.config.num_attention_heads;
         let kv_heads = self.config.num_key_value_heads;
         let hidden = self.final_norm.data().len();
-        // Fresh est opt-in : cache MTP self-only (position 0, vidé par pas),
-        // sans draft#2 préparatoire. Il change les propositions, pas l'oracle AR.
-        // Le défaut reste l'historique committed.
+        // Fresh is opt-in: self-only MTP cache (position 0, emptied per step),
+        // without the preparatory draft#2. It changes the proposals, not the AR oracle.
+        // The default stays the committed history.
         let fresh = crate::decoder::flags::mtp_fresh_cache_enabled();
         let mtp_history = if fresh { 0 } else { history_len };
         let primary_u32 = u32::try_from(primary)
-            .map_err(|_| InferError::Dimension(format!("token MTP hors u32: {primary}")))?;
+            .map_err(|_| InferError::Dimension(format!("MTP token out of u32 range: {primary}")))?;
         let linear_dims = if self.has_resident_linear_attention_layer() {
             let la_config = self.config.linear_attention_config()?;
             let la_spec = LinearAttentionStepSpec {
@@ -1332,7 +1344,7 @@ impl CausalDecoder {
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
                 .ok_or_else(|| {
-                    InferError::Shape("conv_dim déborde (MTP verify résident)".to_string())
+                    InferError::Shape("conv_dim overflows (resident MTP verify)".to_string())
                 })?;
             Some((la_spec, key_dim, value_dim, conv_dim))
         } else {
@@ -1348,8 +1360,8 @@ impl CausalDecoder {
         let Some(arena) = resident.as_mut() else {
             return Ok(None);
         };
-        // Tronc dense, ou MoE sous `MOE_VERIFY_ROWS` et `PREFILL_MOE_ROWS` :
-        // même contrat que le vérifieur général en lignes.
+        // Dense trunk, or MoE under `MOE_VERIFY_ROWS` and `PREFILL_MOE_ROWS`:
+        // same contract as the general row verifier.
         if !self.resident_layer_batch_supported(arena) {
             return Ok(None);
         }
@@ -1361,7 +1373,7 @@ impl CausalDecoder {
                 let (rows, state_hidden) = state.as_matrix()?;
                 if rows != 1 || state_hidden != hidden {
                     return Err(InferError::Dimension(format!(
-                        "MTP fused final_state=[{rows},{state_hidden}], attendu [1,{hidden}]"
+                        "MTP fused final_state=[{rows},{state_hidden}], expected [1,{hidden}]"
                     )));
                 }
                 arena.state.upload(&mtp.hidden_a, state.as_row()?)?;
@@ -1377,7 +1389,7 @@ impl CausalDecoder {
                 crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::Hidden);
                 if lease.tensor().len() != hidden || lease.tensor().element() != GpuElement::F32 {
                     return Err(InferError::Dimension(
-                        "état MTP résident incompatible".into(),
+                        "resident MTP state incompatible".into(),
                     ));
                 }
             }
@@ -1386,9 +1398,9 @@ impl CausalDecoder {
         mtp.kv.truncate(mtp_history)?;
         mtp.current_is_a = true;
 
-        // Embedding GPU : ligne 0 du verify gathered depuis `mtp.index` dans le CB.
-        // `arena.hidden_a` n'est lu par aucun consommateur sans réécriture
-        // préalable : ON ne le remplit pas. OFF : chemin CPU historique inchangé.
+        // GPU embedding: verify row 0 gathered from `mtp.index` in the CB.
+        // `arena.hidden_a` is read by no consumer without a prior
+        // rewrite: ON does not fill it. OFF: historical CPU path unchanged.
         let gpu_embedding = crate::runtime_flags::mtp_gpu_embedding_enabled();
         let embed = if gpu_embedding {
             None
@@ -1397,7 +1409,7 @@ impl CausalDecoder {
             let (_, embed_hidden) = embed.as_matrix()?;
             if embed_hidden != hidden {
                 return Err(InferError::Dimension(format!(
-                    "embedding hidden={embed_hidden}, attendu {hidden}"
+                    "embedding hidden={embed_hidden}, expected {hidden}"
                 )));
             }
             arena.state.upload(&arena.hidden_a, embed.data())?;
@@ -1421,14 +1433,14 @@ impl CausalDecoder {
         } else {
             None
         };
-        // Baux du verify pris AVANT d'encoder la tête : un slot libéré par la
-        // couche MTP serait encore écrit par le GPU de ce même command buffer, et
-        // l'upload CPU de la ligne 0 ci-dessous serait écrasé (35B : verify de
-        // 2 × 2048 = q_dim, même classe de taille que les scratch de la tête).
+        // Verify leases taken BEFORE encoding the head: a slot freed by the
+        // MTP layer would still be written by the GPU of this same command buffer, and
+        // the CPU upload of row 0 below would be overwritten (35B: verify of
+        // 2 × 2048 = q_dim, same size class as the head scratch).
         let verify_rows = 2usize;
         let verify_elements = verify_rows
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("verify MTP rows déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP verify rows overflows".to_string()))?;
         let verify_a = arena
             .state
             .scratch()
@@ -1455,7 +1467,7 @@ impl CausalDecoder {
             let mtp = arena
                 .mtp
                 .as_mut()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             let embedding_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let hidden_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let layer_out = arena.state.scratch().lease(hidden, GpuElement::F32)?;
@@ -1508,7 +1520,9 @@ impl CausalDecoder {
             let hidden_offset = hidden
                 .checked_mul(std::mem::size_of::<f32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP concat hidden offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP concat hidden offset overflows".to_string())
+                })?;
             metal.encode_copy_with_offsets(
                 encoder_guard.encoder(),
                 hidden_norm.tensor().buffer(),
@@ -1522,7 +1536,7 @@ impl CausalDecoder {
                 mtp.concat.buffer(),
                 1,
                 hidden.checked_mul(2).ok_or_else(|| {
-                    InferError::Dimension("MTP fc input hidden déborde".to_string())
+                    InferError::Dimension("MTP fc input hidden overflows".to_string())
                 })?,
                 &mtp.fc,
                 mtp.fc_out.buffer(),
@@ -1530,7 +1544,7 @@ impl CausalDecoder {
             )?;
             if fc_dim != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP fc sort {fc_dim}, attendu {hidden}"
+                    "MTP fc yields {fc_dim}, expected {hidden}"
                 )));
             }
 
@@ -1587,9 +1601,9 @@ impl CausalDecoder {
             let mtp = arena
                 .mtp
                 .as_ref()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             if gpu_embedding {
-                // Ligne 0 du verify = embedding mis à l'échelle du token primaire.
+                // Verify row 0 = embedding scaled for the primary token.
                 metal.encode_embedding_from_index_buffers_scaled(
                     encoder_guard.encoder(),
                     &arena.embed_tokens,
@@ -1604,9 +1618,9 @@ impl CausalDecoder {
                     crate::runtime_flags::pairwise::Hit::Embedding,
                 );
             }
-            // Même gather que l'AR (échelle et recast bf16 Qwen) : la ligne du
-            // draft doit être l'embedding exact que le decode aurait lu, sinon le
-            // bonus et le KV de cette position dérivent (35B, embedding u4).
+            // Same gather as AR (Qwen scale and bf16 recast): the
+            // draft row must be the exact embedding that decode would have read, otherwise the
+            // bonus and the KV of this position drift (35B, u4 embedding).
             metal.encode_embedding_from_index_buffers_scaled(
                 encoder_guard.encoder(),
                 &arena.embed_tokens,
@@ -1620,7 +1634,7 @@ impl CausalDecoder {
         let draft_row_offset = hidden
             .checked_mul(std::mem::size_of::<f32>())
             .and_then(|value| u64::try_from(value).ok())
-            .ok_or_else(|| InferError::Metal("verify draft row offset déborde".to_string()))?;
+            .ok_or_else(|| InferError::Metal("verify draft row offset overflows".to_string()))?;
         metal.encode_copy_with_offsets(
             encoder_guard.encoder(),
             draft_embed.tensor().buffer(),
@@ -1655,7 +1669,7 @@ impl CausalDecoder {
             } else {
                 let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                     return Err(InferError::Config(
-                        "dims linear-attn résidentes absentes".to_string(),
+                        "resident linear-attn dims missing".to_string(),
                     ));
                 };
                 let res_dims = LinearAttnResidentDims {
@@ -1736,7 +1750,7 @@ impl CausalDecoder {
             let mtp = arena
                 .mtp
                 .as_mut()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             let embedding_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let hidden_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
             let layer_out = arena.state.scratch().lease(hidden, GpuElement::F32)?;
@@ -1776,7 +1790,9 @@ impl CausalDecoder {
             let hidden_offset = hidden
                 .checked_mul(std::mem::size_of::<f32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("MTP concat hidden offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("MTP concat hidden offset overflows".to_string())
+                })?;
             metal.encode_copy_with_offsets(
                 encoder_guard.encoder(),
                 hidden_norm.tensor().buffer(),
@@ -1790,7 +1806,7 @@ impl CausalDecoder {
                 mtp.concat.buffer(),
                 1,
                 hidden.checked_mul(2).ok_or_else(|| {
-                    InferError::Dimension("MTP fc input hidden déborde".to_string())
+                    InferError::Dimension("MTP fc input hidden overflows".to_string())
                 })?,
                 &mtp.fc,
                 mtp.fc_out.buffer(),
@@ -1798,7 +1814,7 @@ impl CausalDecoder {
             )?;
             if fc_dim != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP fc sort {fc_dim}, attendu {hidden}"
+                    "MTP fc yields {fc_dim}, expected {hidden}"
                 )));
             }
 
@@ -1811,7 +1827,7 @@ impl CausalDecoder {
                 rope_dims,
                 rope_frequency_dim: rope_dims,
                 position: history_len.checked_add(1).ok_or_else(|| {
-                    InferError::Dimension("MTP append position déborde".to_string())
+                    InferError::Dimension("MTP append position overflows".to_string())
                 })?,
                 window_start: 0,
                 eps,
@@ -1866,31 +1882,31 @@ impl CausalDecoder {
         }
         let draft_raw = {
             let arena = resident.as_ref().ok_or_else(|| {
-                InferError::Metal("arène résidente absente après MTP fused".to_string())
+                InferError::Metal("resident arena missing after fused MTP".to_string())
             })?;
             crate::metal_backend::read_u32_buffer(
                 arena
                     .mtp
                     .as_ref()
-                    .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?
+                    .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?
                     .draft_indices
                     .buffer(),
                 1,
             )?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused sans draft".to_string()))?
+            .ok_or_else(|| InferError::Metal("MTP fused without draft".to_string()))?
         };
         let mut target_rows =
             crate::metal_backend::read_u32_buffer(target_indices.tensor().buffer(), verify_rows)?
                 .into_iter();
         let target_raw = target_rows
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused sans target".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP fused without target".to_string()))?;
         let bonus_raw = target_rows
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused sans bonus".to_string()))?;
-        // Oracle O2 : lignes du cycle fusionné D1 (`verify_final`, dernier bail).
+            .ok_or_else(|| InferError::Metal("MTP fused without bonus".to_string()))?;
+        // O2 oracle: rows of the fused D1 cycle (`verify_final`, last lease).
         #[cfg(all(test, feature = "devtools"))]
         if super::verify::verify_recorder_active() {
             if let Some(verify_final) = scratch.last() {
@@ -1908,26 +1924,26 @@ impl CausalDecoder {
                 );
             }
         }
-        // Le wait ci-dessus couvre les écritures des deux états. En mode résident,
-        // leurs baux survivent au retour et empêchent toute réutilisation du scratch.
+        // The wait above covers the writes of both states. In resident mode,
+        // their leases survive the return and prevent any reuse of the scratch.
         let state = MtpFinalState::from_lease(target_final, retain_hidden)?;
         let bonus_state = MtpFinalState::from_lease(bonus_final, retain_hidden)?;
         drop(scratch);
         drop(target_indices);
         let draft = usize::try_from(draft_raw)
-            .map_err(|_| InferError::Metal(format!("draft MTP trop grand: {draft_raw}")))?;
+            .map_err(|_| InferError::Metal(format!("MTP draft too large: {draft_raw}")))?;
         let target = usize::try_from(target_raw)
-            .map_err(|_| InferError::Metal(format!("target MTP trop grand: {target_raw}")))?;
+            .map_err(|_| InferError::Metal(format!("MTP target too large: {target_raw}")))?;
         let bonus = usize::try_from(bonus_raw)
-            .map_err(|_| InferError::Metal(format!("bonus MTP trop grand: {bonus_raw}")))?;
+            .map_err(|_| InferError::Metal(format!("MTP bonus too large: {bonus_raw}")))?;
         let keep_bonus = draft == target && !stop_token_ids.contains(&target);
         if keep_bonus {
             *cache_position = target_position.checked_add(verify_rows).ok_or_else(|| {
-                InferError::Dimension("position verify MTP batch déborde".to_string())
+                InferError::Dimension("MTP batch verify position overflows".to_string())
             })?;
         } else {
             let committed_position = target_position.checked_add(1).ok_or_else(|| {
-                InferError::Dimension("position rollback MTP batch déborde".to_string())
+                InferError::Dimension("MTP batch rollback position overflows".to_string())
             })?;
             *cache_position = committed_position;
             for layer in layers.iter_mut() {
@@ -1948,7 +1964,7 @@ impl CausalDecoder {
             if let Some(arena) = resident.as_mut() {
                 if let Some(mtp) = arena.mtp.as_mut() {
                     mtp.kv.truncate(mtp_history.checked_add(1).ok_or_else(|| {
-                        InferError::Dimension("taille historique MTP déborde".to_string())
+                        InferError::Dimension("MTP history size overflows".to_string())
                     })?)?;
                 }
             }
@@ -1960,7 +1976,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "cycle MTP : cache, état, historique, arrêt et callback après soumission explicites"
+        reason = "MTP cycle: cache, state, history, stop and callback after submission, all explicit"
     )]
     pub(in crate::decoder) fn next_mtp_spec_two_resident(
         &self,
@@ -1980,23 +1996,23 @@ impl CausalDecoder {
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Ok(None);
         };
-        // Cycle fusionné : greedy seulement (température nulle).
+        // Fused cycle: greedy only (zero temperature).
         let _greedy_guard = crate::metal_backend::install_verify_greedy_scope(true);
         let head_dim = self
             .config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (resident MTP)".to_string()))?;
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (MTP résident)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (resident MTP)".to_string()))?;
         let eps = self.config.rms_eps;
         let rope_dims = self.config.rope_dims.unwrap_or(head_dim);
         let q_heads = self.config.num_attention_heads;
         let kv_heads = self.config.num_key_value_heads;
         let hidden = self.final_norm.data().len();
         let primary_u32 = u32::try_from(primary)
-            .map_err(|_| InferError::Dimension(format!("token MTP hors u32: {primary}")))?;
+            .map_err(|_| InferError::Dimension(format!("MTP token out of u32 range: {primary}")))?;
         let linear_dims = if self.has_resident_linear_attention_layer() {
             let la_config = self.config.linear_attention_config()?;
             let la_spec = LinearAttentionStepSpec {
@@ -2014,7 +2030,7 @@ impl CausalDecoder {
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
                 .ok_or_else(|| {
-                    InferError::Shape("conv_dim déborde (MTP verify résident)".to_string())
+                    InferError::Shape("conv_dim overflows (resident MTP verify)".to_string())
                 })?;
             Some((la_spec, key_dim, value_dim, conv_dim))
         } else {
@@ -2030,8 +2046,8 @@ impl CausalDecoder {
         let Some(arena) = resident.as_mut() else {
             return Ok(None);
         };
-        // Tronc dense, ou MoE sous `MOE_VERIFY_ROWS` et `PREFILL_MOE_ROWS` :
-        // même contrat que le vérifieur général en lignes.
+        // Dense trunk, or MoE under `MOE_VERIFY_ROWS` and `PREFILL_MOE_ROWS`:
+        // same contract as the general row verifier.
         if !self.resident_layer_batch_supported(arena) {
             return Ok(None);
         }
@@ -2045,7 +2061,7 @@ impl CausalDecoder {
             let (rows, state_hidden) = state.as_matrix()?;
             if rows != 1 || state_hidden != hidden {
                 return Err(InferError::Dimension(format!(
-                    "MTP fused D2 final_state=[{rows},{state_hidden}], attendu [1,{hidden}]"
+                    "MTP fused D2 final_state=[{rows},{state_hidden}], expected [1,{hidden}]"
                 )));
             }
             arena.state.upload(&mtp.hidden_a, state.as_row()?)?;
@@ -2056,7 +2072,7 @@ impl CausalDecoder {
         let verify_rows = 3usize;
         let verify_elements = verify_rows
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("verify MTP rows déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP verify rows overflows".to_string()))?;
         let linear_captures = if linear_dims.is_some() {
             let capture_rows = verify_rows.saturating_sub(1);
             let linear_states = layers
@@ -2072,8 +2088,8 @@ impl CausalDecoder {
         } else {
             None
         };
-        // Baux du verify pris avant la tête : l'upload CPU de la ligne 0 ne doit
-        // pas tomber dans un slot que la couche MTP écrit encore (cf. D1).
+        // Verify leases taken before the head: the CPU upload of row 0 must
+        // not land in a slot that the MTP layer still writes (see D1).
         let verify_a = arena
             .state
             .scratch()
@@ -2090,8 +2106,8 @@ impl CausalDecoder {
             crate::metal_backend::install_scratch_namespace(arena.state.scratch_namespace());
         let encoder = new_resident_compute_encoder(command_buffer);
         let mut encoder_guard = crate::metal_backend::EncoderEndGuard::new(encoder);
-        // Compteurs GPU : le cycle est coupé en command buffers chronométrés CPU
-        // (append, tête, chaque couche de vérification, queue), état GPU inchangé.
+        // GPU counters: the cycle is cut into command buffers timed on the CPU
+        // (append, head, each verification layer, tail), GPU state unchanged.
         let timer = arena.state.gpu_timer();
         let mut segments = crate::decode_resident::MtpD2Segments::default();
         let mut owned: Vec<metal::Buffer> = Vec::new();
@@ -2115,7 +2131,7 @@ impl CausalDecoder {
             let mtp = arena
                 .mtp
                 .as_mut()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             self.encode_mtp_pending_append_rows(
                 metal,
                 &arena.state,
@@ -2140,7 +2156,7 @@ impl CausalDecoder {
             let mtp = arena
                 .mtp
                 .as_mut()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             mtp.current_is_a = true;
         }
 
@@ -2148,9 +2164,9 @@ impl CausalDecoder {
             let mtp = arena
                 .mtp
                 .as_mut()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
-            // L'append différé précède la copie : il peut réutiliser les buffers MTP.
-            // Le bail du verify précédent garde la ligne choisie intacte.
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
+            // The deferred append precedes the copy: it can reuse the MTP buffers.
+            // The previous verify lease keeps the chosen row intact.
             final_state.encode_resident_copy(
                 metal,
                 encoder_guard.encoder(),
@@ -2173,7 +2189,7 @@ impl CausalDecoder {
                     .checked_mul(std::mem::size_of::<u32>())
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or_else(|| {
-                        InferError::Metal("MTP draft output index offset déborde".to_string())
+                        InferError::Metal("MTP draft output index offset overflows".to_string())
                     })?;
                 let embedding_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
                 let hidden_norm = arena.state.scratch().lease(hidden, GpuElement::F32)?;
@@ -2216,7 +2232,7 @@ impl CausalDecoder {
                     .checked_mul(std::mem::size_of::<f32>())
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or_else(|| {
-                        InferError::Metal("MTP concat hidden offset déborde".to_string())
+                        InferError::Metal("MTP concat hidden offset overflows".to_string())
                     })?;
                 metal.encode_copy_with_offsets(
                     encoder_guard.encoder(),
@@ -2231,7 +2247,7 @@ impl CausalDecoder {
                     mtp.concat.buffer(),
                     1,
                     hidden.checked_mul(2).ok_or_else(|| {
-                        InferError::Dimension("MTP fc input hidden déborde".to_string())
+                        InferError::Dimension("MTP fc input hidden overflows".to_string())
                     })?,
                     &mtp.fc,
                     mtp.fc_out.buffer(),
@@ -2239,7 +2255,7 @@ impl CausalDecoder {
                 )?;
                 if fc_dim != hidden {
                     return Err(InferError::Dimension(format!(
-                        "MTP fc sort {fc_dim}, attendu {hidden}"
+                        "MTP fc yields {fc_dim}, expected {hidden}"
                     )));
                 }
 
@@ -2252,7 +2268,7 @@ impl CausalDecoder {
                     rope_dims,
                     rope_frequency_dim: rope_dims,
                     position: history_len.checked_add(draft_pos).ok_or_else(|| {
-                        InferError::Dimension("MTP position résidente déborde".to_string())
+                        InferError::Dimension("resident MTP position overflows".to_string())
                     })?,
                     window_start: 0,
                     eps,
@@ -2304,14 +2320,14 @@ impl CausalDecoder {
         }
 
         if crate::runtime_flags::mtp_gpu_embedding_enabled() {
-            // D2 : ligne 0 du verify gathered depuis `mtp.index` (token primaire).
+            // D2: verify row 0 gathered from `mtp.index` (primary token).
             metal.encode_embedding_from_index_buffers_scaled(
                 encoder_guard.encoder(),
                 &arena.embed_tokens,
                 arena
                     .mtp
                     .as_ref()
-                    .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?
+                    .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?
                     .index
                     .buffer(),
                 verify_a.tensor().buffer(),
@@ -2326,7 +2342,7 @@ impl CausalDecoder {
             let embed_hidden = embed.data().len();
             if embed_hidden != hidden {
                 return Err(InferError::Dimension(format!(
-                    "embedding hidden={embed_hidden}, attendu {hidden}"
+                    "embedding hidden={embed_hidden}, expected {hidden}"
                 )));
             }
             arena.state.upload(verify_a.tensor(), embed.data())?;
@@ -2338,16 +2354,16 @@ impl CausalDecoder {
                 .and_then(|value| value.checked_mul(std::mem::size_of::<u32>()))
                 .and_then(|value| u64::try_from(value).ok())
                 .ok_or_else(|| {
-                    InferError::Metal("verify draft index offset déborde".to_string())
+                    InferError::Metal("verify draft index offset overflows".to_string())
                 })?;
-            // Gather de l'AR (échelle, recast bf16) : cf. D1.
+            // AR gather (scale, bf16 recast): see D1.
             metal.encode_embedding_from_index_buffers_with_offset_scaled(
                 encoder_guard.encoder(),
                 &arena.embed_tokens,
                 arena
                     .mtp
                     .as_ref()
-                    .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?
+                    .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?
                     .draft_indices
                     .buffer(),
                 source_index_offset,
@@ -2361,7 +2377,9 @@ impl CausalDecoder {
                 .checked_mul(hidden)
                 .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("verify draft row offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("verify draft row offset overflows".to_string())
+                })?;
             metal.encode_copy_with_offsets(
                 encoder_guard.encoder(),
                 draft_embed.tensor().buffer(),
@@ -2399,7 +2417,7 @@ impl CausalDecoder {
             } else {
                 let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                     return Err(InferError::Config(
-                        "dims linear-attn résidentes absentes".to_string(),
+                        "resident linear-attn dims missing".to_string(),
                     ));
                 };
                 let res_dims = LinearAttnResidentDims {
@@ -2473,20 +2491,20 @@ impl CausalDecoder {
         )?;
 
         let committed_base_len = history_len.checked_add(1).ok_or_else(|| {
-            InferError::Dimension("taille historique MTP append déborde".to_string())
+            InferError::Dimension("MTP append history size overflows".to_string())
         })?;
         {
             let mtp = arena
                 .mtp
                 .as_mut()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             for row in 0..verify_rows {
                 let row_offset = row
                     .checked_mul(hidden)
                     .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or_else(|| {
-                        InferError::Metal("MTP verify hidden row offset déborde".to_string())
+                        InferError::Metal("MTP verify hidden row offset overflows".to_string())
                     })?;
                 metal.encode_copy_with_offsets(
                     encoder_guard.encoder(),
@@ -2527,12 +2545,12 @@ impl CausalDecoder {
 
         let (draft_values, target_values) = {
             let arena = resident.as_ref().ok_or_else(|| {
-                InferError::Metal("arène résidente absente après MTP fused D2".to_string())
+                InferError::Metal("resident arena missing after fused MTP D2".to_string())
             })?;
             let mtp = arena
                 .mtp
                 .as_ref()
-                .ok_or_else(|| InferError::Metal("arène MTP résidente absente".to_string()))?;
+                .ok_or_else(|| InferError::Metal("resident MTP arena missing".to_string()))?;
             (
                 crate::metal_backend::read_u32_buffer(mtp.draft_indices.buffer(), 2)?,
                 crate::metal_backend::read_u32_buffer(
@@ -2549,7 +2567,7 @@ impl CausalDecoder {
                 verify_elements,
             )?)
         };
-        // Oracle O2 : lignes du cycle fusionné (entrée puis deux drafts).
+        // O2 oracle: rows of the fused cycle (input then two drafts).
         #[cfg(all(test, feature = "devtools"))]
         if super::verify::verify_recorder_active() {
             let states = crate::metal_backend::read_f32_buffer(
@@ -2575,33 +2593,33 @@ impl CausalDecoder {
         let mut draft_iter = draft_values.into_iter();
         let draft0 = draft_iter
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused D2 sans draft0".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP fused D2 without draft0".to_string()))?;
         let draft1 = draft_iter
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused D2 sans draft1".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP fused D2 without draft1".to_string()))?;
         let mut target_iter = target_values.into_iter();
         let target0 = target_iter
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused D2 sans target0".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP fused D2 without target0".to_string()))?;
         let target1 = target_iter
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused D2 sans target1".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP fused D2 without target1".to_string()))?;
         let target2 = target_iter
             .next()
-            .ok_or_else(|| InferError::Metal("MTP fused D2 sans target2".to_string()))?;
+            .ok_or_else(|| InferError::Metal("MTP fused D2 without target2".to_string()))?;
         let drafts = [
             usize::try_from(draft0)
-                .map_err(|_| InferError::Metal(format!("draft MTP trop grand: {draft0}")))?,
+                .map_err(|_| InferError::Metal(format!("MTP draft too large: {draft0}")))?,
             usize::try_from(draft1)
-                .map_err(|_| InferError::Metal(format!("draft MTP trop grand: {draft1}")))?,
+                .map_err(|_| InferError::Metal(format!("MTP draft too large: {draft1}")))?,
         ];
         let targets = [
             usize::try_from(target0)
-                .map_err(|_| InferError::Metal(format!("target MTP trop grand: {target0}")))?,
+                .map_err(|_| InferError::Metal(format!("MTP target too large: {target0}")))?,
             usize::try_from(target1)
-                .map_err(|_| InferError::Metal(format!("target MTP trop grand: {target1}")))?,
+                .map_err(|_| InferError::Metal(format!("MTP target too large: {target1}")))?,
             usize::try_from(target2)
-                .map_err(|_| InferError::Metal(format!("target MTP trop grand: {target2}")))?,
+                .map_err(|_| InferError::Metal(format!("MTP target too large: {target2}")))?,
         ];
 
         let accepted0 = drafts[0] == targets[0];
@@ -2631,7 +2649,7 @@ impl CausalDecoder {
 
         let committed_position = target_position
             .checked_add(committed_rows)
-            .ok_or_else(|| InferError::Dimension("position verify MTP D2 déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP D2 verify position overflows".to_string()))?;
         *cache_position = committed_position;
         if committed_rows < verify_rows {
             for layer in layers.iter_mut() {
@@ -2641,7 +2659,7 @@ impl CausalDecoder {
             }
             if let Some(linear_captures) = linear_captures.as_ref() {
                 let capture_row = committed_rows.checked_sub(1).ok_or_else(|| {
-                    InferError::Dimension("rollback MTP D2 sans position".to_string())
+                    InferError::Dimension("MTP D2 rollback without position".to_string())
                 })?;
                 let captured = layers
                     .iter()
@@ -2678,13 +2696,13 @@ impl CausalDecoder {
 
         let final_offset = final_row
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("offset final_state MTP déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP final_state offset overflows".to_string()))?;
         let final_end = final_offset
             .checked_add(hidden)
-            .ok_or_else(|| InferError::Dimension("fin final_state MTP déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP final_state end overflows".to_string()))?;
         let final_state = if let Some(values) = state_values {
             let final_slice = values.get(final_offset..final_end).ok_or_else(|| {
-                InferError::Dimension("final_state MTP fused D2 incomplet".to_string())
+                InferError::Dimension("MTP fused D2 final_state incomplete".to_string())
             })?;
             MtpFinalState::Cpu(Tensor::row(final_slice.to_vec())?)
         } else {
@@ -2710,9 +2728,9 @@ impl CausalDecoder {
     }
 }
 
-/// Compteurs GPU (`SARAGOSSA_RUST_GPU_COUNTERS`) : clôt le command buffer courant du
-/// cycle fusionné, attend sa fin (chronométrée CPU) et repart sur un neuf. Mêmes
-/// kernels, même ordre, état GPU persistant : résultat numérique identique.
+/// GPU counters (`SARAGOSSA_RUST_GPU_COUNTERS`): closes the current command buffer of the
+/// fused cycle, waits for its end (timed on the CPU) and restarts on a new one. Same
+/// kernels, same order, persistent GPU state: identical numerical result.
 #[cfg(gpu_metal)]
 fn cut_fused_segment<'q>(
     queue: &'q metal::CommandQueue,
@@ -2733,11 +2751,11 @@ fn cut_fused_segment<'q>(
     Ok((elapsed, gpu))
 }
 
-/// Trace par tour du cycle D2 fusionné (`SARAGOSSA_RUST_MTP_TOUR_TRACE`) : une
-/// ligne stderr par tour, sans toucher aux kernels ni au découpage en command
-/// buffers. Le nombre de CB et le GPU de la restauration exigent en plus
-/// `SARAGOSSA_RUST_DECODE_PROFILE` (zéros sinon) ; `seg_gpu_us` n'est rempli
-/// que sous `SARAGOSSA_RUST_GPU_COUNTERS` (append, tête, full, linear).
+/// Per-turn trace of the fused D2 cycle (`SARAGOSSA_RUST_MTP_TOUR_TRACE`): one
+/// stderr line per turn, without touching the kernels or the split into command
+/// buffers. The CB count and the restore GPU time additionally require
+/// `SARAGOSSA_RUST_DECODE_PROFILE` (zeros otherwise); `seg_gpu_us` is only filled
+/// under `SARAGOSSA_RUST_GPU_COUNTERS` (append, head, full, linear).
 #[cfg(all(gpu_metal, feature = "devtools"))]
 struct TourTrace {
     started: std::time::Instant,
@@ -2858,8 +2876,8 @@ impl TourTraceExt for Option<TourTrace> {
     }
 }
 
-/// Réserve l'oracle une seule fois, après contrôle du budget courant. Le
-/// majorant f32 reste sûr même si le format runtime change depuis le setup.
+/// Reserves the oracle only once, after checking the current budget. The
+/// f32 upper bound stays safe even if the runtime format changes after setup.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn ensure_mtp_append_oracle(
     oracle: &mut Option<FullAttentionMetalState>,
@@ -2877,7 +2895,7 @@ fn ensure_mtp_append_oracle(
             .checked_mul(kv.kv_dim())
             .and_then(|cells| cells.checked_mul(2 * std::mem::size_of::<f32>()))
             .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| InferError::Dimension("KV oracle MTP déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP oracle KV overflows".to_string()))?;
         guard
             .check_allocation(bytes)
             .map_err(InferError::MemoryGuard)?;
@@ -2899,7 +2917,7 @@ mod tests {
     #[test]
     fn late_append_oracle_checks_budget_before_allocation() -> Result<()> {
         let Some(device) = metal::Device::system_default() else {
-            eprintln!("budget oracle MTP non exécuté : aucun device Metal");
+            eprintln!("MTP oracle budget not run: no Metal device");
             return Ok(());
         };
         let state = DecodeResidentState::new(device)?;
@@ -2918,7 +2936,7 @@ mod tests {
             },
             std::sync::Arc::new(move || Some(usage.load(std::sync::atomic::Ordering::Relaxed))),
         );
-        // Le setup admet un KV f32 ; ensuite il ne reste plus de budget.
+        // The setup admits an f32 KV; after that no budget is left.
         budget
             .check_allocation(bytes)
             .map_err(InferError::MemoryGuard)?;
@@ -2943,12 +2961,12 @@ mod tests {
         assert!(oracle.is_none());
         assert_eq!(kv.len(), 1);
         assert_eq!(kv.read_rows(0, 1)?.0, vec![0.25; dims.1 * dims.2]);
-        // Une nouvelle tentative avec le budget exact peut allouer.
+        // A new attempt with the exact budget can allocate.
         current.store(0, std::sync::atomic::Ordering::Relaxed);
         ensure_mtp_append_oracle(&mut oracle, &state, &kv, dims, Some(&budget))?;
         let allocation = oracle
             .as_ref()
-            .expect("invariant: oracle alloué")
+            .expect("invariant: oracle allocated")
             .keys()
             .buffer()
             .contents();
@@ -2957,7 +2975,7 @@ mod tests {
         assert_eq!(
             oracle
                 .as_ref()
-                .expect("invariant: oracle conservé")
+                .expect("invariant: oracle kept")
                 .keys()
                 .buffer()
                 .contents(),

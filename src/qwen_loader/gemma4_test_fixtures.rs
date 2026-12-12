@@ -1,4 +1,4 @@
-//! Fixtures Gemma 4 synthétiques du loader.
+//! Synthetic Gemma 4 fixtures for the loader.
 
 use super::*;
 use safetensors::{serialize, Dtype, View};
@@ -23,9 +23,9 @@ pub(crate) fn gemma4_moe_config() -> ModelConfig {
     config.num_experts_per_tok = Some(1);
     config.top_k_experts = Some(1);
     config.moe_intermediate_size = Some(INTERMEDIATE);
-    // NOTE: le prefill résident MoE n'accepte que des experts affines quantifiés
-    // (StackedAffineBuffers) ; sans quantification le gate retombe sur le per-op et
-    // le test ne couvre jamais le chemin résident. group_size=cols → un groupe/ligne.
+    // NOTE: the resident MoE prefill only accepts quantized affine experts
+    // (StackedAffineBuffers). Without quantization the gate falls back to the per-op path and
+    // the test never covers the resident path. group_size=cols gives one group per row.
     config.quantization = Some(QuantConfig {
         group_size: Some(HIDDEN),
         bits: Some(8),
@@ -107,8 +107,8 @@ fn write_gemma4_safetensors(path: &Path, moe: bool, explicit_lm_head: bool) {
             tensors.extend(gemma4_parallel_moe_layer(layer));
         }
     }
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 fn gemma4_attention_layer(layer: usize) -> Vec<(String, TensorFixture)> {
@@ -247,13 +247,13 @@ fn projection(rows: usize, cols: usize, scale: f32) -> TensorFixture {
     TensorFixture::f32(vec![rows, cols], values)
 }
 
-/// Émet les trois tenseurs (poids u32 empaqueté, scales, biases) d'une projection
-/// experte diagonale quantifiée 8 bits sans perte.
+/// Emits the three tensors (packed u32 weights, scales, biases) of a lossless
+/// 8-bit quantized diagonal expert projection.
 ///
-/// Chaque expert est diagonal (`row % cols == col`) de valeur `scale·(expert+1)`.
-/// On encode la diagonale au niveau 1 avec `scale = valeur` et `bias = 0`, si bien
-/// que la déquantification affine `q·scale + bias` reproduit la valeur exacte : le
-/// résident (gather-qmv), le per-op et le CPU partent donc de poids bit-identiques.
+/// Each expert is diagonal (`row % cols == col`) with value `scale·(expert+1)`.
+/// The diagonal is encoded at level 1 with `scale = value` and `bias = 0`, so the
+/// affine dequantization `q·scale + bias` reproduces the exact value. The
+/// resident path (gather-qmv), the per-op path and the CPU start from bit-identical weights.
 fn quantized_diagonal_experts(
     prefix: &str,
     experts: usize,
@@ -263,7 +263,7 @@ fn quantized_diagonal_experts(
 ) -> Vec<(String, TensorFixture)> {
     assert!(
         cols <= 4,
-        "fixture experte: cols>4 déborderait un lane u32 8 bits"
+        "expert fixture: cols>4 would overflow an 8-bit u32 lane"
     );
     let mut packed = Vec::with_capacity(experts * rows);
     let mut scales = Vec::with_capacity(experts * rows);

@@ -6,7 +6,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage résident: état couche + arena + ping-pong + encoder"
+        reason = "resident routing: layer state + arena + ping-pong + encoder"
     )]
     pub(super) fn encode_resident_full_layer(
         &self,
@@ -23,25 +23,25 @@ impl CausalDecoder {
     ) -> Result<()> {
         let AttentionBlock::Full(attention) = &layer.attention else {
             return Err(InferError::Config(
-                "couche full-attn attendue (decode résident)".to_string(),
+                "full-attn layer expected (resident decode)".to_string(),
             ));
         };
-        // Sans QK-norm, les noyaux RoPE reçoivent `None` : rotation seule.
+        // Without QK-norm, the RoPE kernels receive `None`: rotation only.
         if attention.q_norm.is_some() != attention.k_norm.is_some() {
             return Err(InferError::Config(
-                "q_norm/k_norm dépareillés (decode résident)".to_string(),
+                "q_norm/k_norm mismatched (resident decode)".to_string(),
             ));
         }
         if layer.post_attention_norm.is_none() {
             return Err(InferError::Config(
-                "post_norm manquant (decode résident)".to_string(),
+                "post_norm missing (resident decode)".to_string(),
             ));
         }
         let kv = layer_cache.full.as_mut().ok_or_else(|| {
-            InferError::Metal("KV full-attn résident absent (decode résident)".to_string())
+            InferError::Metal("resident full-attn KV missing (resident decode)".to_string())
         })?;
-        // Une couche MoE flint est résolue en `FullDense` (expert partagé sans
-        // gate + MoE sigmoïde) : elle prend le chemin dense.
+        // A flint MoE layer is resolved as `FullDense` (shared expert without
+        // gate + sigmoid MoE): it takes the dense path.
         let dense_buffers = matches!(
             arena.layers.get(index),
             Some(ResidentLayerBuffers::FullDense(_))
@@ -49,7 +49,7 @@ impl CausalDecoder {
         match layer.mlp.as_ref() {
             Some(FeedForward::Moe(_)) if !dense_buffers => {
                 match arena.layers.get(index).ok_or_else(|| {
-                    InferError::Config(format!("poids résidents couche {index} absents"))
+                    InferError::Config(format!("resident weights missing for layer {index}"))
                 })? {
                     ResidentLayerBuffers::FullMoe(resolved) => {
                         let weights = FullAttnLayerWeights {
@@ -93,18 +93,18 @@ impl CausalDecoder {
                         )
                     }
                     _ => Err(InferError::Config(format!(
-                        "poids full-attn MoE résidents absents couche {index}"
+                        "resident full-attn MoE weights missing for layer {index}"
                     ))),
                 }
             }
             Some(_) => {
                 let ResidentLayerBuffers::FullDense(resolved) =
                     arena.layers.get(index).ok_or_else(|| {
-                        InferError::Config(format!("poids résidents couche {index} absents"))
+                        InferError::Config(format!("resident weights missing for layer {index}"))
                     })?
                 else {
                     return Err(InferError::Config(format!(
-                        "poids full-attn dense résidents absents couche {index}"
+                        "resident full-attn dense weights missing for layer {index}"
                     )));
                 };
                 let weights = FullAttnDenseLayerWeights {
@@ -136,7 +136,7 @@ impl CausalDecoder {
                 )
             }
             None => Err(InferError::Config(
-                "MLP attendu (decode résident)".to_string(),
+                "MLP expected (resident decode)".to_string(),
             )),
         }
     }
@@ -144,7 +144,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage résident: état couche + arena + ping-pong + encoder"
+        reason = "resident routing: layer state + arena + ping-pong + encoder"
     )]
     pub(super) fn encode_resident_linear_layer(
         &self,
@@ -164,26 +164,26 @@ impl CausalDecoder {
     ) -> Result<()> {
         let AttentionBlock::Linear(_) = &layer.attention else {
             return Err(InferError::Config(
-                "couche linear-attn attendue (decode résident)".to_string(),
+                "linear-attn layer expected (resident decode)".to_string(),
             ));
         };
         if layer.post_attention_norm.is_none() {
             return Err(InferError::Config(
-                "post_norm manquant (decode résident)".to_string(),
+                "post_norm missing (resident decode)".to_string(),
             ));
         }
         let state = layer_cache.linear.metal_state().ok_or_else(|| {
-            InferError::Metal("état linear-attn résident absent (decode résident)".to_string())
+            InferError::Metal("resident linear-attn state missing (resident decode)".to_string())
         })?;
         match layer.mlp.as_ref() {
             Some(FeedForward::Moe(_)) => {
                 let ResidentLayerBuffers::LinearMoe(resolved) =
                     arena.layers.get(index).ok_or_else(|| {
-                        InferError::Config(format!("poids résidents couche {index} absents"))
+                        InferError::Config(format!("resident weights missing for layer {index}"))
                     })?
                 else {
                     return Err(InferError::Config(format!(
-                        "poids linear-attn MoE résidents absents couche {index}"
+                        "resident linear-attn MoE weights missing for layer {index}"
                     )));
                 };
                 let weights = LinearAttnLayerWeights {
@@ -201,11 +201,11 @@ impl CausalDecoder {
             Some(FeedForward::Dense(_)) => {
                 let ResidentLayerBuffers::LinearDense(resolved) =
                     arena.layers.get(index).ok_or_else(|| {
-                        InferError::Config(format!("poids résidents couche {index} absents"))
+                        InferError::Config(format!("resident weights missing for layer {index}"))
                     })?
                 else {
                     return Err(InferError::Config(format!(
-                        "poids linear-attn dense résidents absents couche {index}"
+                        "resident linear-attn dense weights missing for layer {index}"
                     )));
                 };
                 let weights = LinearAttnDenseLayerWeights {
@@ -223,17 +223,17 @@ impl CausalDecoder {
                 )
             }
             None => Err(InferError::Config(
-                "MLP attendu (decode résident)".to_string(),
+                "MLP expected (resident decode)".to_string(),
             )),
         }
     }
 
-    /// Couche full-attn du tronc sur `rows` lignes, dense ou MoE shared selon
-    /// les buffers résidents : boucle commune des cycles MTP fusionnés.
+    /// Full-attn trunk layer over `rows` rows, dense or shared MoE depending on
+    /// the resident buffers: common loop of the fused MTP cycles.
     #[cfg(gpu_metal)]
     #[allow(
         clippy::too_many_arguments,
-        reason = "mêmes entrées que les encodeurs en lignes dense et MoE"
+        reason = "same inputs as the dense and MoE row encoders"
     )]
     pub(super) fn encode_resident_full_any_layer_rows(
         &self,
@@ -249,8 +249,8 @@ impl CausalDecoder {
         layer_in: &metal::BufferRef,
         layer_out: &metal::BufferRef,
     ) -> Result<()> {
-        // flint (MoE sigmoïde) est résolu en `FullDense` : seul le type des
-        // buffers choisit la queue MoE shared, comme dans le vérifieur général.
+        // flint (sigmoid MoE) is resolved as `FullDense`: only the buffer type
+        // selects the shared MoE tail, as in the general verifier.
         if matches!(
             arena.layers.get(index),
             Some(ResidentLayerBuffers::FullMoe(_))
@@ -284,11 +284,11 @@ impl CausalDecoder {
         }
     }
 
-    /// Couche linear-attn du tronc sur `rows` lignes, queue dense ou MoE.
+    /// Linear-attn trunk layer over `rows` rows, dense or MoE tail.
     #[cfg(gpu_metal)]
     #[allow(
         clippy::too_many_arguments,
-        reason = "mêmes entrées que les encodeurs en lignes dense et MoE"
+        reason = "same inputs as the dense and MoE row encoders"
     )]
     pub(super) fn encode_resident_linear_any_layer_rows(
         &self,
@@ -347,13 +347,13 @@ impl CausalDecoder {
         }
     }
 
-    /// Couche full-attn MoE shared (`FullMoe`, Qwen3.5/3.6 MoE) sur `rows`
-    /// positions contiguës de la vérification résidente : attention en lignes,
-    /// puis queue MoE shared en lignes (routeur et top-k par ligne).
+    /// Full-attn shared MoE layer (`FullMoe`, Qwen3.5/3.6 MoE) over `rows`
+    /// contiguous positions of the resident verification: row attention,
+    /// then row shared MoE tail (router and top-k per row).
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage full-attn MoE résident batché: état couche + arena + ping-pong + encoder"
+        reason = "batched resident full-attn MoE routing: layer state + arena + ping-pong + encoder"
     )]
     pub(super) fn encode_resident_full_moe_layer_rows(
         &self,
@@ -369,15 +369,14 @@ impl CausalDecoder {
         layer_out: &metal::BufferRef,
     ) -> Result<()> {
         let kv = layer_cache.full.as_mut().ok_or_else(|| {
-            InferError::Metal("KV full-attn résident absent (verify MoE batché)".to_string())
+            InferError::Metal("resident full-attn KV missing (batched MoE verify)".to_string())
         })?;
-        let ResidentLayerBuffers::FullMoe(resolved) = arena
-            .layers
-            .get(index)
-            .ok_or_else(|| InferError::Config(format!("poids résidents couche {index} absents")))?
+        let ResidentLayerBuffers::FullMoe(resolved) = arena.layers.get(index).ok_or_else(|| {
+            InferError::Config(format!("resident weights missing for layer {index}"))
+        })?
         else {
             return Err(InferError::Config(format!(
-                "poids full-attn MoE shared résidents absents couche {index}"
+                "resident full-attn shared MoE weights missing for layer {index}"
             )));
         };
         let weights = FullAttnLayerWeights {
@@ -405,11 +404,11 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[allow(
         dead_code,
-        reason = "prototype full-attn batché gardé hors hot path après mesure défavorable"
+        reason = "batched full-attn prototype kept off the hot path after an unfavorable measurement"
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage full-attn résident batché: état couche + arena + ping-pong + encoder"
+        reason = "batched resident full-attn routing: layer state + arena + ping-pong + encoder"
     )]
     pub(super) fn encode_resident_full_dense_layer_rows(
         &self,
@@ -441,15 +440,15 @@ impl CausalDecoder {
         )
     }
 
-    /// Adapter position GPU de [`Self::encode_resident_full_dense_layer_rows`] :
-    /// ligne `row` à `ctrl[slot] + row`, attention sur `ctrl[slot] + row + 1`.
-    /// `dims.position` et `kv.len()` ignorés ; `kv.len()` inchangé (resync
-    /// `truncate` par l'appelant après le bloc). Préconditions : cf.
+    /// GPU-position adapter of [`Self::encode_resident_full_dense_layer_rows`]:
+    /// row `row` at `ctrl[slot] + row`, attention over `ctrl[slot] + row + 1`.
+    /// `dims.position` and `kv.len()` are ignored; `kv.len()` is unchanged (the caller
+    /// resyncs with `truncate` after the block). Preconditions: see
     /// `DecodeResidentState::encode_full_attn_dense_layer_rows_gpu_position`.
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage full-attn résident batché: état couche + arena + position GPU + encoder"
+        reason = "batched resident full-attn routing: layer state + arena + GPU position + encoder"
     )]
     pub(super) fn encode_resident_full_dense_layer_rows_gpu_position(
         &self,
@@ -485,7 +484,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage full-attn résident batché: état couche + arena + ping-pong + encoder"
+        reason = "batched resident full-attn routing: layer state + arena + ping-pong + encoder"
     )]
     fn encode_resident_full_dense_layer_rows_impl(
         &self,
@@ -504,34 +503,34 @@ impl CausalDecoder {
     ) -> Result<()> {
         let AttentionBlock::Full(attention) = &layer.attention else {
             return Err(InferError::Config(
-                "couche full-attn attendue (verify résident batché)".to_string(),
+                "full-attn layer expected (batched resident verify)".to_string(),
             ));
         };
         if attention.q_norm.is_some() != attention.k_norm.is_some() {
             return Err(InferError::Config(
-                "q_norm/k_norm dépareillés (verify résident batché)".to_string(),
+                "q_norm/k_norm mismatched (batched resident verify)".to_string(),
             ));
         }
         if !matches!(layer.mlp.as_ref(), Some(FeedForward::Dense(_))) {
             return Err(InferError::Config(
-                "MLP dense attendu (verify full résident batché)".to_string(),
+                "dense MLP expected (batched full resident verify)".to_string(),
             ));
         }
         if layer.post_attention_norm.is_none() {
             return Err(InferError::Config(
-                "post_norm manquant (verify full résident batché)".to_string(),
+                "post_norm missing (batched full resident verify)".to_string(),
             ));
         }
         let kv = layer_cache.full.as_mut().ok_or_else(|| {
-            InferError::Metal("KV full-attn résident absent (verify batché)".to_string())
+            InferError::Metal("resident full-attn KV missing (batched verify)".to_string())
         })?;
-        let ResidentLayerBuffers::FullDense(resolved) = arena
-            .layers
-            .get(index)
-            .ok_or_else(|| InferError::Config(format!("poids résidents couche {index} absents")))?
+        let ResidentLayerBuffers::FullDense(resolved) =
+            arena.layers.get(index).ok_or_else(|| {
+                InferError::Config(format!("resident weights missing for layer {index}"))
+            })?
         else {
             return Err(InferError::Config(format!(
-                "poids full-attn dense résidents absents couche {index}"
+                "resident full-attn dense weights missing for layer {index}"
             )));
         };
         let weights = FullAttnDenseLayerWeights {
@@ -570,7 +569,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage résident batché: état couche + arena + ping-pong + encoder"
+        reason = "batched resident routing: layer state + arena + ping-pong + encoder"
     )]
     pub(super) fn encode_resident_linear_layer_rows(
         &self,
@@ -592,29 +591,29 @@ impl CausalDecoder {
     ) -> Result<()> {
         let AttentionBlock::Linear(_) = &layer.attention else {
             return Err(InferError::Config(
-                "couche linear-attn attendue (verify résident batché)".to_string(),
+                "linear-attn layer expected (batched resident verify)".to_string(),
             ));
         };
         if !matches!(layer.mlp.as_ref(), Some(FeedForward::Moe(_))) {
             return Err(InferError::Config(
-                "MLP MoE attendu (verify résident batché)".to_string(),
+                "MoE MLP expected (batched resident verify)".to_string(),
             ));
         }
         if layer.post_attention_norm.is_none() {
             return Err(InferError::Config(
-                "post_norm manquant (verify résident batché)".to_string(),
+                "post_norm missing (batched resident verify)".to_string(),
             ));
         }
         let state = layer_cache.linear.metal_state().ok_or_else(|| {
-            InferError::Metal("état linear-attn résident absent (verify batché)".to_string())
+            InferError::Metal("resident linear-attn state missing (batched verify)".to_string())
         })?;
-        let ResidentLayerBuffers::LinearMoe(resolved) = arena
-            .layers
-            .get(index)
-            .ok_or_else(|| InferError::Config(format!("poids résidents couche {index} absents")))?
+        let ResidentLayerBuffers::LinearMoe(resolved) =
+            arena.layers.get(index).ok_or_else(|| {
+                InferError::Config(format!("resident weights missing for layer {index}"))
+            })?
         else {
             return Err(InferError::Config(format!(
-                "poids linear-attn MoE résidents absents couche {index}"
+                "resident linear-attn MoE weights missing for layer {index}"
             )));
         };
         let weights = LinearAttnLayerWeights {
@@ -633,7 +632,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage résident batché: état couche + arena + ping-pong + encoder"
+        reason = "batched resident routing: layer state + arena + ping-pong + encoder"
     )]
     pub(super) fn encode_resident_linear_dense_layer_rows(
         &self,
@@ -655,29 +654,29 @@ impl CausalDecoder {
     ) -> Result<()> {
         let AttentionBlock::Linear(_) = &layer.attention else {
             return Err(InferError::Config(
-                "couche linear-attn attendue (verify résident batché)".to_string(),
+                "linear-attn layer expected (batched resident verify)".to_string(),
             ));
         };
         if !matches!(layer.mlp.as_ref(), Some(FeedForward::Dense(_))) {
             return Err(InferError::Config(
-                "MLP dense attendu (verify résident batché)".to_string(),
+                "dense MLP expected (batched resident verify)".to_string(),
             ));
         }
         if layer.post_attention_norm.is_none() {
             return Err(InferError::Config(
-                "post_norm manquant (verify résident batché)".to_string(),
+                "post_norm missing (batched resident verify)".to_string(),
             ));
         }
         let state = layer_cache.linear.metal_state().ok_or_else(|| {
-            InferError::Metal("état linear-attn résident absent (verify batché)".to_string())
+            InferError::Metal("resident linear-attn state missing (batched verify)".to_string())
         })?;
-        let ResidentLayerBuffers::LinearDense(resolved) = arena
-            .layers
-            .get(index)
-            .ok_or_else(|| InferError::Config(format!("poids résidents couche {index} absents")))?
+        let ResidentLayerBuffers::LinearDense(resolved) =
+            arena.layers.get(index).ok_or_else(|| {
+                InferError::Config(format!("resident weights missing for layer {index}"))
+            })?
         else {
             return Err(InferError::Config(format!(
-                "poids linear-attn dense résidents absents couche {index}"
+                "resident linear-attn dense weights missing for layer {index}"
             )));
         };
         let weights = LinearAttnDenseLayerWeights {
@@ -695,15 +694,15 @@ impl CausalDecoder {
         )
     }
 
-    /// Microbench (tranche 3, `SARAGOSSA_RUST_GPU_COUNTERS`) isolant le **MoE** et le
-    /// **surcoût commit/wait par command buffer** — les deux inconnues que la
-    /// segmentation per-couche ne sépare pas (chaque couche = attn + MoE + 1 CB).
+    /// Microbench (slice 3, `SARAGOSSA_RUST_GPU_COUNTERS`) isolating the **MoE** and the
+    /// **commit/wait overhead per command buffer**, the two unknowns that the
+    /// per-layer segmentation does not separate (each layer = attn + MoE + 1 CB).
     ///
-    /// `overhead` = K command buffers VIDES (commit/wait seul). `moe` = K MoE
-    /// résidents (couche 0) via [`MetalExecutor::moe_gated_router_topk_shared`]
-    /// (1 CB chacun). `MoE pur ≈ moe − overhead` ; permet de retrancher le MoE des
-    /// temps de couche pour isoler le mécanisme d'attention. Mesure pure (aucun
-    /// effet sur la génération). `None` si le modèle/backend ne s'y prête pas.
+    /// `overhead` = K EMPTY command buffers (commit/wait only). `moe` = K resident
+    /// MoEs (layer 0) via [`MetalExecutor::moe_gated_router_topk_shared`]
+    /// (1 CB each). `pure MoE ≈ moe − overhead`; this lets us subtract the MoE from the
+    /// layer times to isolate the attention mechanism. Pure measurement (no
+    /// effect on generation). `None` if the model/backend does not lend itself to it.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn profile_moe_and_overhead(
         &self,
@@ -714,9 +713,9 @@ impl CausalDecoder {
             return None;
         };
         let (router, experts, top_k, shared_expert, shared_gate) = mlp.shared_metal_parts()?;
-        // Entrées VARIÉES (embeddings de tokens distincts) → le routeur sélectionne
-        // des experts différents à chaque itération → lectures de poids FROIDES
-        // (réalistes) au lieu d'un seul jeu d'experts cache-résident.
+        // VARIED inputs (distinct token embeddings) → the router selects
+        // different experts at each iteration → COLD weight reads
+        // (realistic) instead of a single cache-resident expert set.
         let inputs: Vec<Tensor> = (0..64_usize)
             .filter_map(|token| embed_weight_tokens(&self.embed_tokens, &[token]).ok())
             .collect();
@@ -769,7 +768,7 @@ impl CausalDecoder {
                 overhead_ms,
             ) {
                 Ok(report) => format!(" | {report}"),
-                Err(error) => format!(" | split MoE erreur: {error}"),
+                Err(error) => format!(" | MoE split error: {error}"),
             }
         } else {
             String::new()
@@ -813,20 +812,20 @@ impl CausalDecoder {
                         dims,
                         overhead_ms,
                     ) {
-                        Ok(report) => format!(" | couche linear-attn {layer_index}: {report}"),
-                        Err(error) => format!(" | split linear-attn erreur: {error}"),
+                        Ok(report) => format!(" | linear-attn layer {layer_index}: {report}"),
+                        Err(error) => format!(" | linear-attn split error: {error}"),
                     },
                 )
             })()
-            .unwrap_or_else(|| " | split linear-attn indisponible".to_string());
+            .unwrap_or_else(|| " | linear-attn split unavailable".to_string());
             report
         } else {
             String::new()
         };
         Some(format!(
-            "gpu microbench (couche 0, {iters} itér) : overhead/CB {overhead_ms:.3} ms | \
-             MoE+CB {moe_ms:.3} ms | MoE pur ≈ {moe_pure:.3} ms/couche → \
-             MoE total ≈ {total:.3} ms/token (×{n}){split}{linear_split}",
+            "gpu microbench (layer 0, {iters} iters): overhead/CB {overhead_ms:.3} ms | \
+             MoE+CB {moe_ms:.3} ms | pure MoE ≈ {moe_pure:.3} ms/layer → \
+             total MoE ≈ {total:.3} ms/token (×{n}){split}{linear_split}",
             total = moe_pure * layers,
             n = self.layers.len(),
         ))

@@ -1,4 +1,4 @@
-//! Contrat historique : aucune fixture ne charge de poids externes.
+//! Historical contract: no fixture loads external weights.
 use super::*;
 
 fn fixtures() -> Vec<(&'static str, ModelConfig)> {
@@ -72,7 +72,7 @@ struct Decisions {
     local: bool,
     head_dim: std::result::Result<usize, String>,
     kv_heads: usize,
-    // Plusieurs replis figent aussi l'appel avec une dimension inférée depuis Q.
+    // Several fallbacks also freeze the call with a dimension inferred from Q.
     rope_dims: [usize; 3],
     rope_frequency_dim: [usize; 3],
     theta_bits: Option<u32>,
@@ -90,11 +90,11 @@ fn historical_layer_decisions() {
     for (family, model) in fixtures() {
         snapshot.push_str(&format!("{family}\n"));
         let config = CausalDecoderConfig::from(&model);
-        // Inclut la première couche hors de la liste déclarée.
+        // Includes the first layer outside the declared list.
         for index in 0..=config.num_hidden_layers {
             snapshot.push_str(&format!("{:?}\n", planned(&config, index)));
             let loader = layer_plan::LoaderLayerPlan::build(&model, index);
-            // Les façades publiques doivent aussi respecter l'oracle historique.
+            // The public facades must also respect the historical oracle.
             assert_eq!(
                 (
                     model.is_gemma4_full_layer(index),
@@ -110,7 +110,7 @@ fn historical_layer_decisions() {
                     loader.kv_heads,
                     loader.rope_dims(),
                 ),
-                "{family}, couche {index}",
+                "{family}, layer {index}",
             );
             snapshot.push_str(&format!(
                 "loader {:?}\n",
@@ -143,8 +143,8 @@ fn historical_layer_decisions() {
 
 #[test]
 fn historical_loader_v_shared_with_k() {
-    // Valeurs du prédicat historique du chargeur, sans les recalculer depuis
-    // le plan ni les façades. La dernière entrée est hors des couches déclarées.
+    // Values of the loader's historical predicate, without recomputing them from
+    // the plan or the facades. The last entry is outside the declared layers.
     for (family, model) in fixtures() {
         let expected: &[bool] = match family {
             "qwen_dense" | "qwen_moe" => &[false, false],
@@ -154,17 +154,17 @@ fn historical_loader_v_shared_with_k() {
                 &[false, true, false]
             }
             "flint" => &[false; 4],
-            _ => panic!("fixture sans oracle K=V"),
+            _ => panic!("fixture without K=V oracle"),
         };
         assert_eq!(expected.len(), model.num_hidden_layers + 1, "{family}");
         for (index, &v_shared) in expected.iter().enumerate() {
             let loader = layer_plan::LoaderLayerPlan::build(&model, index);
-            assert_eq!(loader.v_shared_with_k, v_shared, "{family}, couche {index}");
+            assert_eq!(loader.v_shared_with_k, v_shared, "{family}, layer {index}");
         }
         if family == "qwen_labels_divergent" {
             let loader = layer_plan::LoaderLayerPlan::build(&model, 1);
             let decoder = LayerPlan::build(&CausalDecoderConfig::from(&model), 1);
-            // Le chargeur n'a jamais eu la garde familiale du décodeur.
+            // The loader never had the decoder's family guard.
             assert_eq!(
                 (loader.v_shared_with_k, decoder.resident.v_shared_with_k),
                 (true, false),
@@ -204,11 +204,11 @@ fn historical_attention_errors_and_inferred_dimension() {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "config modèle invalide: q_norm/k_norm partiels pour layers.0.self_attn"
+            "config modèle invalide: partial q_norm/k_norm for layers.0.self_attn"
         );
     }
-    // Même avec une dimension configurée, l'inférence depuis Q reste évaluée
-    // avant le repli : déplacer sa validation changerait l'erreur observable.
+    // Even with a configured dimension, the inference from Q is still evaluated
+    // before the fallback: moving its validation would change the observable error.
     let invalid = CausalDecoderConfig {
         num_attention_heads: 0,
         head_dim: Some(2),
@@ -223,7 +223,7 @@ fn historical_attention_errors_and_inferred_dimension() {
     .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "dimension incompatible: num_attention_heads nul pour inférer head_dim"
+        "dimension incompatible: num_attention_heads is zero, cannot infer head_dim"
     );
     let AttentionBlock::Full(attention) = full_attention_from_tensors(
         &config,
@@ -232,7 +232,7 @@ fn historical_attention_errors_and_inferred_dimension() {
         &LayerPlan::build(&config, 0).resident,
     )
     .unwrap() else {
-        panic!("full attendu")
+        panic!("expected full")
     };
     assert_eq!(attention.head_dim, Some(2));
 }
@@ -367,7 +367,7 @@ fn model_plan_debug_snapshots() {
             "gemma4_partial_options" => {
                 include_str!("layer_plan_snapshots/gemma4_partial_options.txt")
             }
-            _ => panic!("fixture sans snapshot"),
+            _ => panic!("fixture without snapshot"),
         };
         assert_eq!(actual, expected, "{family}");
     }

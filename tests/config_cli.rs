@@ -40,7 +40,7 @@ fn check_and_print() {
         "{text}"
     );
     assert!(
-        text.contains("serve.max_tokens_cap = 4096  # défaut"),
+        text.contains("serve.max_tokens_cap = 4096  # default"),
         "{text}"
     );
     // Empty or invalid env: no env origin; valid legacy alias: env origin.
@@ -53,8 +53,8 @@ fn check_and_print() {
             .expect("launch");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    assert!(print_with("SARAGOSSA_SERVE_QUEUE", "").contains("serve.queue = 32  # défaut"));
-    assert!(print_with("SARAGOSSA_SERVE_QUEUE", "abc").contains("serve.queue = 32  # défaut"));
+    assert!(print_with("SARAGOSSA_SERVE_QUEUE", "").contains("serve.queue = 32  # default"));
+    assert!(print_with("SARAGOSSA_SERVE_QUEUE", "abc").contains("serve.queue = 32  # default"));
     assert!(print_with("RETI_SERVE_QUEUE", "7").contains("serve.queue = 7  # env RETI_SERVE_QUEUE"));
     let _ = std::fs::remove_dir_all(dir);
 }

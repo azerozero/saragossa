@@ -1,11 +1,11 @@
-//! Arrival-Order Speaker Cache (AOSC) et file FIFO de Streaming Sortformer.
+//! Arrival-Order Speaker Cache (AOSC) and FIFO queue of Streaming Sortformer.
 //!
-//! Port ligne à ligne de `Nemotron3DiarizationSpeakerCache` (transformers 5.22),
-//! batch 1. Le mode hors ligne l'utilise aussi : un enregistrement plus long
-//! qu'un morceau (340 trames de 80 ms) est découpé et chaque morceau voit le
-//! cache des locuteurs et la FIFO des précédents.
+//! Line-by-line port of `Nemotron3DiarizationSpeakerCache` (transformers 5.22),
+//! batch 1. Offline mode uses it too: a recording longer than one chunk
+//! (340 frames of 80 ms) is split, and each chunk sees the speaker cache and
+//! the FIFO left by the previous ones.
 
-/// Politique du cache, lue dans `streaming_config` et les tailles hors ligne.
+/// Cache policy, read from `streaming_config` and the offline sizes.
 #[derive(Clone, Debug)]
 pub(super) struct CachePolicy {
     pub cache_length: usize,
@@ -20,7 +20,7 @@ pub(super) struct CachePolicy {
     pub num_speakers: usize,
 }
 
-/// État du cache : embeddings d'entrée de l'encodeur (avant LayerNorm).
+/// Cache state: encoder input embeddings (before LayerNorm).
 pub(super) struct SpeakerCache {
     policy: CachePolicy,
     hidden: usize,
@@ -50,7 +50,7 @@ impl SpeakerCache {
         self.fifo.len() / self.hidden
     }
 
-    /// Trames mises en tête de l'entrée : cache puis FIFO.
+    /// Frames prepended to the input: cache then FIFO.
     pub fn prefix(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.cache_embeds.len() + self.fifo.len());
         out.extend_from_slice(&self.cache_embeds);
@@ -58,10 +58,10 @@ impl SpeakerCache {
         out
     }
 
-    /// Pousse le morceau dans la FIFO et déverse son trop-plein dans le cache.
+    /// Pushes the chunk into the FIFO and spills its overflow into the cache.
     ///
-    /// `input` est l'entrée complète du pas (préfixe, retour arrière, morceau,
-    /// anticipation), `probs` ses probabilités par trame encodeur `[frames, S]`.
+    /// `input` is the full input of the step (prefix, left context, chunk,
+    /// lookahead), `probs` its probabilities per encoder frame `[frames, S]`.
     pub fn update(
         &mut self,
         input: &[f32],
@@ -87,7 +87,7 @@ impl SpeakerCache {
         if popped > 0 {
             let mut fifo_probs = probs[nc * s..(nc + nf) * s].to_vec();
             fifo_probs.extend_from_slice(&probs[chunk_start * s..(chunk_start + chunk_frames) * s]);
-            // Un cache non compressé garde des trames ordinaires, réestimées à ce pas.
+            // An uncompressed cache keeps ordinary frames, re-estimated at this step.
             let mut cache_probs = if self.compressed {
                 std::mem::take(&mut self.cache_probs)
             } else {
@@ -140,7 +140,7 @@ impl SpeakerCache {
         scores
     }
 
-    /// Ajoute `boost` aux `count` meilleurs scores de chaque locuteur.
+    /// Adds `boost` to the `count` best scores of each speaker.
     fn boost(&self, scores: &mut [f32], frames: usize, count: usize, boost: f32) {
         let s = self.policy.num_speakers;
         for k in 0..s {
@@ -156,8 +156,8 @@ impl SpeakerCache {
         }
     }
 
-    /// Garde les `cache_length` trames les plus utiles, groupées par locuteur
-    /// dans leur ordre d'origine ; les créneaux de silence prennent `silence`.
+    /// Keeps the `cache_length` most useful frames, grouped by speaker
+    /// in their original order; silence slots take `silence`.
     fn compress(&self, embeds: &[f32], probs: &[f32], silence: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let (h, s) = (self.hidden, self.policy.num_speakers);
         let frames = probs.len() / s;
@@ -175,7 +175,7 @@ impl SpeakerCache {
         );
         self.boost(&mut scores, frames, self.policy.weak_boosted, -ln_half);
         let scored = frames + self.policy.silence_frames;
-        // Aplatissement locuteur-majeur, comme `scores.transpose(1, 2).reshape`.
+        // Speaker-major flattening, like `scores.transpose(1, 2).reshape`.
         let flat_score = |i: usize| {
             let (k, t) = (i / scored, i % scored);
             if t < frames {

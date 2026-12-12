@@ -1,4 +1,4 @@
-//! Flags runtime et instrumentation du décodeur.
+//! Runtime flags and instrumentation of the decoder.
 
 pub(crate) mod kernel_profile;
 #[cfg(gpu_metal)]
@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-// NOTE: posé par `serve` (multi-modèle) pour forcer le résident linear-attn
-// indépendamment de l'env gelé par OnceLock — porté depuis decoder/flags.rs
-// lors de l'extraction du module (rebase serve × tangle-quickwins).
+// NOTE: set by `serve` (multi-model) to force resident linear-attn
+// regardless of the env frozen by OnceLock; ported from decoder/flags.rs
+// during the module extraction (rebase serve × tangle-quickwins).
 #[cfg(gpu_metal)]
 static FORCE_RESIDENT_FULL_LINEAR: AtomicBool = AtomicBool::new(false);
 
@@ -31,14 +31,14 @@ pub(crate) fn force_resident_full_linear_decode() {
 #[cfg(not(gpu_metal))]
 pub(crate) fn force_resident_full_linear_decode() {}
 
-/// Préfixe canonique des variables d'environnement du moteur.
+/// Canonical prefix of the engine environment variables.
 const ENV_PREFIX: &str = "SARAGOSSA_";
 
-/// Kill-switch vision : `VISION=0` (défaut) maintient le chargement texte.
-/// `VISION=1` demande la vision, refusée tant que le moteur ne l'implémente pas.
+/// Vision kill-switch: `VISION=0` (default) keeps text-only loading.
+/// `VISION=1` requests vision, rejected until the engine implements it.
 ///
 /// # Errors
-/// Refuse les valeurs mal formées au lieu d'activer un chemin par accident.
+/// Rejects malformed values instead of enabling a path by accident.
 pub fn vision_enabled() -> crate::Result<bool> {
     vision_flag_value(env_var_exact("VISION").as_deref())
 }
@@ -47,11 +47,11 @@ fn vision_flag_value(value: Option<&str>) -> crate::Result<bool> {
     match value {
         None => Ok(false),
         Some(value) => env_flag_value(value)
-            .ok_or_else(|| crate::InferError::Config("VISION : booléen invalide".into())),
+            .ok_or_else(|| crate::InferError::Config("VISION: invalid boolean".into())),
     }
 }
 
-/// Diarisation : q, k, v en un seul matmul (`SARAGOSSA_DIAR_FUSED_QKV=1`, défaut 0).
+/// Diarization: q, k, v in a single matmul (`SARAGOSSA_DIAR_FUSED_QKV=1`, default 0).
 #[cfg(feature = "diar")]
 pub(crate) fn diar_fused_qkv() -> bool {
     env_flag("SARAGOSSA_DIAR_FUSED_QKV", false)
@@ -62,8 +62,8 @@ thread_local! {
     static DECISION_HEADLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Chargement d'un modèle de décision : la tête de vocabulaire n'est ni
-/// chargée, ni liée aux embeddings ; le readout la remplace.
+/// Loading of a decision model: the vocabulary head is neither
+/// loaded nor tied to the embeddings; the readout replaces it.
 pub(crate) fn decision_headless() -> bool {
     DECISION_HEADLESS.with(std::cell::Cell::get)
 }
@@ -80,7 +80,7 @@ pub(crate) fn with_decision_headless<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
-/// Masque propre à un appel joint, sans modifier les autres threads de génération.
+/// Mask specific to a joint call, without changing the other generation threads.
 pub(crate) fn decision_noncausal() -> bool {
     DECISION_NONCAUSAL.with(std::cell::Cell::get)
 }
@@ -90,26 +90,26 @@ pub(crate) fn decision_nax_enabled() -> bool {
     env_flag("SARAGOSSA_DECISION_NAX", true)
 }
 
-/// GEMM matmul2d bf16 (activation arrondie en bf16) pendant une décision ;
-/// `SARAGOSSA_DECISION_GEMM_BF16=0` rétablit le GEMM NAX hi + lo f32.
+/// bf16 matmul2d GEMM (activation rounded to bf16) during a decision;
+/// `SARAGOSSA_DECISION_GEMM_BF16=0` restores the NAX hi + lo f32 GEMM.
 #[cfg(gpu_metal)]
 pub(crate) fn decision_gemm_bf16_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     decision_noncausal() && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_DECISION_GEMM_BF16", true))
 }
 
-/// Trace par tour du cycle MTP D2 (`SARAGOSSA_RUST_MTP_TOUR_TRACE`, devtools) ;
-/// gelée au premier appel pour rester hors du chemin chaud.
+/// Per-turn trace of the MTP D2 cycle (`SARAGOSSA_RUST_MTP_TOUR_TRACE`, devtools);
+/// frozen at first call to stay out of the hot path.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) fn mtp_tour_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_TOUR_TRACE", false))
 }
 
-/// Nombre de threads du débruitage (`SARAGOSSA_DENOISE_THREADS`, défaut 1 :
-/// chemin trame par trame historique). Au-delà, encodeur et décodeurs tournent
-/// en parallèle par blocs de 2,56 s, les GRU restant séquentiels : sortie
-/// identique bit à bit, latence de flux d'un bloc (opt-in).
+/// Number of denoising threads (`SARAGOSSA_DENOISE_THREADS`, default 1:
+/// historical frame-by-frame path). Above 1, encoder and decoders run
+/// in parallel over blocks of 2.56 s, the GRUs staying sequential: bit-identical
+/// output, stream latency of one block (opt-in).
 #[cfg(feature = "denoise")]
 pub fn denoise_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
@@ -121,29 +121,29 @@ pub fn denoise_threads() -> usize {
     })
 }
 
-/// Variante mathématique commune (`exp`/`tanh`/sigmoïde `exact_math`) pour le
-/// débruitage CPU (`SARAGOSSA_DENOISE_COMMON=1`, défaut 0 : libm). Sortie
-/// identique au bit entre CPU 1 thread, multi-cœur et GPU, pour environ 4 % de
-/// temps CPU en plus (mesuré).
+/// Common math variant (`exp`/`tanh`/sigmoid `exact_math`) for the
+/// CPU denoising (`SARAGOSSA_DENOISE_COMMON=1`, default 0: libm). Output
+/// bit-identical between 1-thread CPU, multi-core and GPU, for about 4% more
+/// CPU time (measured).
 #[cfg(feature = "denoise")]
 pub fn denoise_common() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_DENOISE_COMMON", false))
 }
 
-/// Réseau DFN3 en lot sur GPU Metal pour `saragossa enhance`
-/// (`SARAGOSSA_DENOISE_GPU`, défaut 0). Garde le fichier entier en mémoire ;
-/// sortie identique au bit au CPU en variante `exp`/`tanh` communes, à quelques
-/// ulp près du chemin CPU historique.
+/// Batched DFN3 network on Metal GPU for `saragossa enhance`
+/// (`SARAGOSSA_DENOISE_GPU`, default 0). Keeps the whole file in memory;
+/// output bit-identical to the CPU in the common `exp`/`tanh` variant, within a few
+/// ulp of the historical CPU path.
 #[cfg(all(feature = "denoise", gpu_metal))]
 pub fn denoise_gpu() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_DENOISE_GPU", false))
 }
 
-/// Tokens au plus par prefill empaqueté des lectures TTA d'une décision
-/// (`SARAGOSSA_DECISION_PACK_TOKENS`, 0 : un prefill par lecture). Au-delà,
-/// le GEMM est déjà saturé et l'empaquetage ne gagne plus rien (mesuré).
+/// At most this many tokens per packed prefill of the TTA reads of a decision
+/// (`SARAGOSSA_DECISION_PACK_TOKENS`, 0: one prefill per read). Beyond this,
+/// the GEMM is already saturated and packing gains nothing more (measured).
 #[cfg(feature = "decision")]
 pub(crate) fn decision_pack_tokens() -> usize {
     static TOKENS: OnceLock<usize> = OnceLock::new();
@@ -166,33 +166,35 @@ pub(crate) fn with_decision_noncausal<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
-/// Préfixe historique, hérité de l'époque où le moteur vivait dans le binaire
-/// `reti`. Conservé en repli pour ne casser ni les scripts de bench, ni les
-/// presets machine, ni les canaries déjà déployés.
+/// Legacy prefix, inherited from when the engine lived in the `reti`
+/// binary. Kept as a fallback so as not to break the bench scripts, the
+/// machine presets or the canaries already deployed.
 const LEGACY_ENV_PREFIX: &str = "RETI_";
 
-/// Traduit un nom canonique `SARAGOSSA_*` vers son alias historique `RETI_*`.
+/// Translates a canonical `SARAGOSSA_*` name to its historical `RETI_*` alias.
 ///
-/// Renvoie `None` pour les noms qui ne portent pas le préfixe canonique : ils
-/// n'ont pas d'alias et sont lus tels quels.
+/// Returns `None` for names that do not carry the canonical prefix: they have no
+/// alias and are read as is.
 fn legacy_alias(name: &str) -> Option<String> {
     name.strip_prefix(ENV_PREFIX)
         .map(|suffix| format!("{LEGACY_ENV_PREFIX}{suffix}"))
 }
 
-/// Avertit une seule fois par variable qu'un nom hérité a servi.
+/// Warns once per variable that a legacy name was used.
 ///
-/// Le repli est silencieux par conception (il ne doit rien casser), mais sans
-/// ce signal une configuration reposant sur l'ancien préfixe casserait sans
-/// prévenir le jour de son retrait. L'avertissement part sur `stderr` une fois
-/// par nom, pour ne pas polluer une boucle de decode.
+/// The fallback is silent by design (it must not break anything), but without
+/// this signal a configuration relying on the old prefix would break
+/// without warning the day it is removed. The warning goes to `stderr` once
+/// per name, to avoid polluting a decode loop.
 fn warn_legacy_env_once(legacy: &str, canonical: &str) {
     if claim_legacy_warning(legacy) {
-        eprintln!("saragossa: {legacy} est déprécié, utiliser {canonical} (le repli sera retiré)");
+        eprintln!(
+            "saragossa: {legacy} is deprecated, use {canonical} (the fallback will be removed)"
+        );
     }
 }
 
-/// Réserve l'avertissement pour `legacy` ; vrai la première fois seulement.
+/// Reserves the warning for `legacy`; true the first time only.
 fn claim_legacy_warning(legacy: &str) -> bool {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
@@ -205,11 +207,11 @@ fn claim_legacy_warning(legacy: &str) -> bool {
     seen.insert(legacy.to_string())
 }
 
-/// Lit une variable d'environnement du moteur, nom canonique d'abord.
+/// Reads an engine environment variable, canonical name first.
 ///
-/// `SARAGOSSA_FOO` gagne toujours ; à défaut on retombe sur `SARAGOSSA_FOO`. C'est
-/// le point de passage unique pour que le contrat public du crate cesse de
-/// dépendre du nom de son consommateur (cf. ADR 0011, dette « namespace »).
+/// `SARAGOSSA_FOO` always wins; otherwise it falls back to `SARAGOSSA_FOO`. This is
+/// the single point of passage so that the crate's public contract stops
+/// depending on the name of its consumer (see ADR 0011, "namespace" debt).
 pub fn env_var(name: &str) -> Option<String> {
     environment_sha256();
     if let Some(value) = profile::forced(name) {
@@ -230,11 +232,11 @@ pub fn env_var(name: &str) -> Option<String> {
     Some(value)
 }
 
-// Un état de préfixe peut survivre au retrait du diagnostic qui l'a produit.
-// Mémoriser dès la lecture du flag, même sans demande d'instantané en cours.
+// A prefix state can outlive the removal of the diagnostic that produced it.
+// Memoize as soon as the flag is read, even with no snapshot request in progress.
 static SNAPSHOT_ABLATION: OnceLock<&'static str> = OnceLock::new();
 
-/// Les trois premiers flags agissent par présence, les suivants par booléen.
+/// The first three flags act by presence, the following ones by boolean.
 pub(crate) const SNAPSHOT_ABLATION_FLAGS: [&str; 5] = [
     "SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM",
     "SARAGOSSA_RUST_MOE_COOP_SKIP_SHARED",
@@ -254,9 +256,9 @@ fn record_snapshot_ablation(name: &str, value: &str) {
     }
 }
 
-/// Lit uniquement le nom demandé, sans alias ni avertissement.
+/// Reads only the requested name, with no alias or warning.
 ///
-/// Préserve le contrat des réglages qui n'ont jamais accepté de préfixe hérité.
+/// Preserves the contract of settings that never accepted a legacy prefix.
 pub fn env_var_exact(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
@@ -266,7 +268,7 @@ pub fn env_var_os_exact(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
-/// Variante `OsString` de [`env_var`], pour les flags qui portent un chemin.
+/// `OsString` variant of [`env_var`], for flags that carry a path.
 pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     environment_sha256();
     if let Some(value) = std::env::var_os(name) {
@@ -284,7 +286,7 @@ pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     Some(value)
 }
 
-/// Vrai si la variable est définie sous l'un ou l'autre des deux préfixes.
+/// True if the variable is defined under either of the two prefixes.
 pub fn env_present(name: &str) -> bool {
     env_var_os(name).is_some()
 }
@@ -323,21 +325,21 @@ pub(crate) fn family_alias(old: &str, canonical: &str) -> Option<bool> {
     env_flag_value(&value)
 }
 
-/// Features STT relues par l'hôte au lieu de rester sur le GPU. Défaut OFF ;
-/// `SARAGOSSA_STT_FEATURES_HOST=1` rétablit le readback.
+/// STT features read back by the host instead of staying on the GPU. Default OFF;
+/// `SARAGOSSA_STT_FEATURES_HOST=1` restores the readback.
 #[cfg(all(feature = "stt", gpu_metal))]
 pub(crate) fn stt_features_host() -> bool {
     env_flag("SARAGOSSA_STT_FEATURES_HOST", false)
 }
 
-/// Log-mel séquentiel. Défaut OFF ; `SARAGOSSA_STT_MEL_SERIAL=1` désactive rayon.
+/// Sequential log-mel. Default OFF; `SARAGOSSA_STT_MEL_SERIAL=1` disables rayon.
 #[cfg(feature = "stt")]
 pub(crate) fn stt_mel_serial() -> bool {
     env_flag("SARAGOSSA_STT_MEL_SERIAL", false)
 }
 
-/// Poids bf16 pour l'attention du decode Whisper. Défaut OFF ;
-/// `SARAGOSSA_STT_DEC_ATTN_BF16=1` l'active.
+/// bf16 weights for the Whisper decode attention. Default OFF;
+/// `SARAGOSSA_STT_DEC_ATTN_BF16=1` enables it.
 #[cfg(any(feature = "stt", feature = "diar"))]
 pub(crate) fn stt_dec_attn_bf16() -> bool {
     env_flag("SARAGOSSA_STT_DEC_ATTN_BF16", false)
@@ -372,62 +374,62 @@ pub fn dflash_draft_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Active expérimentalement la libération CPU des poids MoE.
+/// Experimental release of the MoE weights on the CPU.
 ///
-/// Défaut OFF : le chemin dense qualifié reste inchangé. L'activation demande
-/// `SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE=1` et reste soumise aux gates byte-id GPU.
+/// Default OFF: the qualified dense path stays unchanged. Enabling it requires
+/// `SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE=1` and remains subject to the GPU byte-id gates.
 #[cfg(gpu_metal)]
 pub(crate) fn free_cpu_weights_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE", false))
 }
 
-/// Active le stockage single-copy des poids quantifiés et denses bf16 en mémoire unifiée.
+/// Enables single-copy storage of quantized and dense bf16 weights in unified memory.
 ///
-/// **Défaut ON** : les MTLBuffer partagés stockent les codes `u32` et les
-/// paramètres affines et matrices denses bf16 natifs. `SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=0` restaure
-/// strictement le chemin historique f32 CPU puis copies Metal (kill-switch).
+/// **Default ON**: the shared MTLBuffers store the `u32` codes and the native bf16
+/// affine parameters and dense matrices. `SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=0` strictly
+/// restores the historical f32 CPU path followed by Metal copies (kill-switch).
 #[cfg(gpu_metal)]
 pub(crate) fn single_copy_weights_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS", true))
 }
 
-/// Partage les pages de poids quantifiés entre processus (opt-in).
+/// Shares the quantized weight pages across processes (opt-in).
 ///
-/// `SARAGOSSA_RUST_MMAP_WEIGHTS=1` : un payload single-copy dont l'offset
-/// fichier est aligné sur 16 octets devient un buffer Metal sans copie sur un
-/// mmap lecture seule du shard. Les pages restent celles du cache de fichiers,
-/// communes au parent et à l'enfant d'un relais. Les shards MLX ont un en-tête
-/// non aligné : les réaligner d'abord (`tools/quant/safetensors_align.py`),
-/// sinon le chargement retombe sur la copie. Un shard tronqué ou réécrit en
-/// place pendant qu'il est mappé provoque un SIGBUS.
+/// `SARAGOSSA_RUST_MMAP_WEIGHTS=1`: a single-copy payload whose file
+/// offset is aligned on 16 bytes becomes a zero-copy Metal buffer over a
+/// read-only mmap of the shard. The pages stay those of the file cache,
+/// shared by the parent and the child of a relay. MLX shards have an
+/// unaligned header: realign them first (`tools/quant/safetensors_align.py`),
+/// otherwise loading falls back to the copy. A shard truncated or rewritten in
+/// place while mapped causes a SIGBUS.
 #[cfg(gpu_metal)]
 pub(crate) fn mmap_weights_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MMAP_WEIGHTS", false))
 }
 
-/// Active la trace des résolutions de stacks MoE autour du drop CPU.
+/// Enables the trace of MoE stack resolutions around the CPU drop.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_drop_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_DROP_TRACE", false))
 }
 
-/// Active les traces d'allocation GPU autour des prefills et générations.
+/// Enables GPU allocation traces around prefills and generations.
 ///
-/// Défaut OFF (`SARAGOSSA_RUST_TRACE_GPU_ALLOC=1` pour l'activer). Le flag est gelé
-/// au premier accès afin que le chemin désactivé ne fasse aucune lecture d'env,
-/// aucun appel Metal et aucune prise du mutex du cache scratch après démarrage.
+/// Default OFF (`SARAGOSSA_RUST_TRACE_GPU_ALLOC=1` to enable it). The flag is frozen
+/// at first access so that the disabled path does no env read,
+/// no Metal call and no lock of the scratch cache mutex after startup.
 #[cfg(gpu_metal)]
 pub(crate) fn trace_gpu_alloc_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_GPU_ALLOC", false))
 }
 
-// Le working set scratch 8k mesuré tient dans 3,44 Gio ; 4 Gio le conserve,
-// tandis que 12 Gio laissait encore le premier decode 32k à 19,8 tok/s.
+// The measured 8k scratch working set fits in 3.44 GiB; 4 GiB keeps it,
+// whereas 12 GiB still left the first 32k decode at 19.8 tok/s.
 const DEFAULT_SCRATCH_CAP_GB: u64 = 4;
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -439,10 +441,10 @@ fn scratch_cap_bytes_from_env(value: Option<&str>) -> u64 {
         .saturating_mul(GIB_BYTES)
 }
 
-/// Renvoie le plafond logique du cache scratch Metal en octets.
+/// Returns the logical cap of the Metal scratch cache in bytes.
 ///
-/// `SARAGOSSA_RUST_SCRATCH_CAP_GB` accepte un nombre entier de Gio. Une valeur
-/// absente, nulle ou invalide retombe sur 4 Gio.
+/// `SARAGOSSA_RUST_SCRATCH_CAP_GB` accepts an integer number of GiB. A missing,
+/// zero or invalid value falls back to 4 GiB.
 #[cfg(gpu_metal)]
 pub(crate) fn scratch_cap_bytes() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
@@ -452,9 +454,9 @@ pub(crate) fn scratch_cap_bytes() -> u64 {
     })
 }
 
-/// Plafond du poids bf16 matérialisé par le GEMM NA avec déquantification.
-/// `SARAGOSSA_RUST_QMM_NA_DEQUANT_MAX_BYTES` est exprimé en octets :
-/// défaut 512 Mio, zéro désactive ce chemin. Une valeur invalide garde le défaut.
+/// Cap on the bf16 weight materialized by the NA GEMM with dequantization.
+/// `SARAGOSSA_RUST_QMM_NA_DEQUANT_MAX_BYTES` is expressed in bytes:
+/// default 512 MiB, zero disables this path. An invalid value keeps the default.
 #[cfg(gpu_metal)]
 pub(crate) fn qmm_na_dequant_max_bytes() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
@@ -480,10 +482,10 @@ fn qmm_na_dequant_budget_flag_parsing() {
     assert_eq!(qmm_na_dequant_cap_from_env(Some(" 65536 ")), 65536);
 }
 
-/// Active le recast bf16 de la sortie d'embedding Qwen. **Défaut ON** :
-/// aligne la sortie d'embedding sur oMLX (accord teacher-forced 98,04 → 99,35 %),
-/// l'arrondi se fait dans le gather résident sans dispatch ajouté (coût decode/prefill nul).
-/// `SARAGOSSA_RUST_QWEN_EMBED_BF16=0` rétablit le contrat f32 historique (coupe-circuit).
+/// Enables the bf16 recast of the Qwen embedding output. **Default ON**:
+/// aligns the embedding output with oMLX (teacher-forced agreement 98.04 → 99.35%),
+/// the rounding happens in the resident gather with no added dispatch (zero decode/prefill cost).
+/// `SARAGOSSA_RUST_QWEN_EMBED_BF16=0` restores the historical f32 contract (circuit breaker).
 pub(super) fn qwen_embed_bf16_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_QWEN_EMBED_BF16", true))
@@ -503,11 +505,11 @@ pub(super) fn mtp_history_policy() -> MtpHistoryPolicy {
             .and_then(|value| match value.as_str() {
                 "committed" | "full" => Some(MtpHistoryPolicy::Committed),
                 "cycle" | "reset" => Some(MtpHistoryPolicy::Cycle),
-                // POURQUOI : une valeur inconnue retombait en silence sur le défaut.
-                // Une simple coquille faisait donc tourner la configuration par
-                // défaut en croyant mesurer l'autre — un A/B vide, sans aucun signal
-                // pour l'opérateur. On prévient, sans paniquer : ce flag est lu au
-                // démarrage d'un binaire de mesure, pas dans une boucle chaude.
+                // WHY: an unknown value used to fall back silently on the default.
+                // A simple typo therefore ran the default configuration while
+                // believing to measure the other one: an empty A/B, with no signal
+                // for the operator. We warn, without panicking: this flag is read at
+                // startup of a measurement binary, not in a hot loop.
                 other => {
                     eprintln!(
                         "SARAGOSSA_RUST_MTP_HISTORY: valeur inconnue {other:?} \
@@ -520,22 +522,22 @@ pub(super) fn mtp_history_policy() -> MtpHistoryPolicy {
     })
 }
 
-/// Chemin MTP fused SANS historique committed ni pré-draft spéculatif (draft#2).
-/// **Défaut ON depuis le 2026-10-15** (`SARAGOSSA_RUST_MTP_FRESH_CACHE=0` pour
-/// revenir au D1 committed) : la campagne pairwise `models/pairwise` (PW04,
-/// `docs/perf/mtp-pairwise.md`) a confirmé, avec l'adaptatif en profondeur 2,
-/// +5,8 % T0 et +17,0 % T1 après Holm15, et la non-infériorité à -2 % sur T2
-/// (n96, médiane +0,2 %). La mesure ci-dessous est antérieure (depth-1 seul).
+/// Fused MTP path WITHOUT committed history or speculative pre-draft (draft#2).
+/// **Default ON since 2026-10-15** (`SARAGOSSA_RUST_MTP_FRESH_CACHE=0` to
+/// go back to the committed D1): the `models/pairwise` pairwise campaign (PW04,
+/// `docs/perf/mtp-pairwise.md`) confirmed, with adaptive depth 2,
+/// +5.8% T0 and +17.0% T1 after Holm15, and non-inferiority at -2% on T2
+/// (n96, median +0.2%). The measurement below predates it (depth-1 only).
 ///
-/// En mode fresh : cache MTP vidé par pas (attention self-only, position 0,
-/// comme `generate_mtp1` de MTPLX) et draft#2 supprimé → un forward de tête MTP
-/// en moins par pas, sortie byte-identique (gate oracle greedy AR ≡ MTP).
+/// In fresh mode: MTP cache cleared per step (self-only attention, position 0,
+/// like MTPLX `generate_mtp1`) and draft#2 removed → one fewer MTP head forward
+/// per step, byte-identical output (greedy AR ≡ MTP oracle gate).
 ///
-/// MESURE (27B, greedy, 256 tok, gpu_lock) : draft#2 alimente l'historique MTP
-/// committed qui AMÉLIORE l'acceptance (code α 0,94 committed vs 0,79 fresh),
-/// et son coût par pas (~5 ms) est ~exactement compensé par le gain d'acceptance
-/// → spec/AR quasi identique (code 1,015× committed vs 1,019× fresh ; prose
-/// 0,920× vs 0,953×). draft#2 « se paie » : garder l'historique (défaut OFF).
+/// MEASUREMENT (27B, greedy, 256 tok, gpu_lock): draft#2 feeds the committed
+/// MTP history, which IMPROVES acceptance (code α 0.94 committed vs 0.79 fresh),
+/// and its per-step cost (~5 ms) is ~exactly offset by the acceptance gain
+/// → spec/AR almost identical (code 1.015× committed vs 1.019× fresh; prose
+/// 0.920× vs 0.953×). draft#2 "pays for itself": keep the history (default OFF).
 #[cfg(gpu_metal)]
 pub(super) fn mtp_fresh_cache_enabled() -> bool {
     #[cfg(feature = "devtools")]
@@ -554,16 +556,16 @@ fn mtp_fresh_cache_env() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_FRESH_CACHE", true))
 }
 
-/// Longueur de prompt (tokens) au-delà de laquelle le decode MTP garde
-/// l'historique committed même avec le cache fresh activé. Défaut 128.
+/// Prompt length (tokens) beyond which the MTP decode keeps
+/// the committed history even with the fresh cache enabled. Default 128.
 ///
-/// MESURE (phase 5 pairwise du 2026-10-15, `models/pairwise/length-plan.md`,
-/// PW03 contre PW04 apparié, n48 par longueur, Holm6) : le cache fresh gagne sur
-/// prompt court et l'historique committed sur prompt long, la bascule se situe
-/// entre 33 et 204 tokens. Mécanisme : en fresh la tête MTP n'attend que sur
-/// elle-même ; sur un long prompt, l'historique lui rend du contexte et relève
-/// l'acceptance en position 2. `SARAGOSSA_RUST_MTP_FRESH_MAX_PROMPT=0` :
-/// committed partout ; `SARAGOSSA_RUST_MTP_FRESH_CACHE=0` reste prioritaire.
+/// MEASUREMENT (pairwise phase 5 of 2026-10-15, `models/pairwise/length-plan.md`,
+/// PW03 against paired PW04, n48 per length, Holm6): the fresh cache wins on
+/// short prompts and the committed history on long prompts, the switch lies
+/// between 33 and 204 tokens. Mechanism: in fresh mode the MTP head only waits on
+/// itself; on a long prompt, the history gives it context back and raises
+/// acceptance at position 2. `SARAGOSSA_RUST_MTP_FRESH_MAX_PROMPT=0`:
+/// committed everywhere; `SARAGOSSA_RUST_MTP_FRESH_CACHE=0` still takes priority.
 #[cfg(gpu_metal)]
 pub(super) fn mtp_fresh_max_prompt_tokens() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
@@ -579,16 +581,16 @@ thread_local! {
     static MTP_FRESH_FOR_PROMPT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Choix fresh/committed d'une génération : fresh seulement si activé par l'env
-/// et si le prompt ne dépasse pas [`mtp_fresh_max_prompt_tokens`].
+/// Fresh/committed choice of a generation: fresh only if enabled by the env
+/// and if the prompt does not exceed [`mtp_fresh_max_prompt_tokens`].
 #[cfg(gpu_metal)]
 fn fresh_for_prompt(env_fresh: bool, max_prompt_tokens: usize, prompt_tokens: usize) -> bool {
     env_fresh && prompt_tokens <= max_prompt_tokens
 }
 
-/// Fixe, pour la durée d'une génération MTP sur ce thread, le choix
-/// fresh/committed selon la longueur du prompt. Le Drop restaure l'état précédent ;
-/// un cas pairwise actif garde la priorité (le harnais mesure une configuration fixe).
+/// Fixes, for the duration of an MTP generation on this thread, the
+/// fresh/committed choice according to the prompt length. The Drop restores the previous state;
+/// an active pairwise case keeps priority (the harness measures a fixed configuration).
 #[cfg(gpu_metal)]
 pub(crate) struct MtpHistoryForPrompt {
     previous: Option<bool>,
@@ -617,9 +619,9 @@ impl Drop for MtpHistoryForPrompt {
     }
 }
 
-/// Sidecar MTP désigné explicitement (`SARAGOSSA_RUST_MTP_SIDECAR=<fichier>`,
-/// opt-in) : remplace la détection dans le répertoire du modèle, qui peut être
-/// en lecture seule. Aucun repli silencieux (cf. `assets::detect_mtp_weights`).
+/// Explicitly designated MTP sidecar (`SARAGOSSA_RUST_MTP_SIDECAR=<file>`,
+/// opt-in): replaces detection in the model directory, which may be
+/// read-only. No silent fallback (see `assets::detect_mtp_weights`).
 pub fn mtp_sidecar_override() -> Option<std::path::PathBuf> {
     env_var_os("SARAGOSSA_RUST_MTP_SIDECAR").map(std::path::PathBuf::from)
 }
@@ -656,17 +658,17 @@ pub(crate) fn mtp_gpu_block_enabled() -> bool {
     false
 }
 
-/// Drafts par pas du lookup n-grammes (`decoder::lookup`), 0 = désactivé.
-/// `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT=n` force la valeur, bornée à 15 (16 lignes de
-/// vérification au plus). Sans variable : 8 quand l'historique MTP reste committed
-/// (prompt long, cf. [`mtp_fresh_cache_enabled`]), 0 avec le cache fresh.
+/// Drafts per step of the n-gram lookup (`decoder::lookup`), 0 = disabled.
+/// `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT=n` forces the value, capped at 15 (16 rows of
+/// verification at most). Without the variable: 8 when the MTP history stays committed
+/// (long prompt, see [`mtp_fresh_cache_enabled`]), 0 with the fresh cache.
 ///
-/// MESURE (phase 6 pairwise du 2026-10-16, `models/pairwise/lookup-plan.md`,
-/// lookup 8 contre le défaut par longueur, n48 par cellule, Holm8) : T6 (424
-/// tokens, code qui recopie) +21 %, T2 (732, prose) −0,2 % sans proposition ;
-/// T0 (26) −0,1 %, T1 (33) −4,2 % : une proposition de deux tokens moins bonne
-/// que la tête MTP au dernier pas coûte une vérification. D'où la coupure sur la
-/// même longueur que le choix fresh/committed.
+/// MEASUREMENT (pairwise phase 6 of 2026-10-16, `models/pairwise/lookup-plan.md`,
+/// lookup 8 against the length default, n48 per cell, Holm8): T6 (424
+/// tokens, copying code) +21%, T2 (732, prose) −0.2% with no proposal;
+/// T0 (26) −0.1%, T1 (33) −4.2%: a two-token proposal worse
+/// than the MTP head at the last step costs a verification. Hence the cut at the
+/// same length as the fresh/committed choice.
 pub(super) fn mtp_lookup_draft_tokens() -> usize {
     #[cfg(all(test, gpu_metal))]
     if let Some(forced) = MTP_LOOKUP_DRAFT_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -690,22 +692,22 @@ pub(super) fn mtp_lookup_draft_tokens() -> usize {
     0
 }
 
-/// Profondeur de draft MTP **adaptative** (GammaTune-style) : choisie PAR PAS
-/// entre 1 et le plafond `SARAGOSSA_RUST_MTP_MAX_DRAFT` selon une EMA de la
-/// deep-acceptance récente (cf. `decoder::mtp_adaptive`). La séquence générée
-/// reste identique au bit : le vérifieur exact décide *lesquels* des tokens
-/// proposés sont acceptés, pas *combien* on en propose.
+/// **Adaptive** MTP draft depth (GammaTune-style): chosen PER STEP
+/// between 1 and the cap `SARAGOSSA_RUST_MTP_MAX_DRAFT` according to an EMA of the
+/// recent deep-acceptance (see `decoder::mtp_adaptive`). The generated sequence
+/// stays bit-identical: the exact verifier decides *which* of the proposed
+/// tokens are accepted, not *how many* are proposed.
 ///
-/// Rend le choix explicite (pairwise, réglage de test, puis
-/// `SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=0|1`) ; `None` laisse le défaut à
-/// `decoder::generation` : profondeur fixe en greedy dense avec historique
-/// committed, adaptatif ailleurs (cache fresh, PW04 de la campagne pairwise du
-/// 2026-10-15 ; échantillonné et MoE non remesurés).
+/// Makes the choice explicit (pairwise, test setting, then
+/// `SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=0|1`); `None` leaves the default to
+/// `decoder::generation`: fixed depth in dense greedy with committed
+/// history, adaptive elsewhere (fresh cache, PW04 of the pairwise campaign of
+/// 2026-10-15; sampled and MoE not remeasured).
 ///
-/// MESURE (2026-11-21, ABBA 2×2, serve, Qwen3.8-27B, prompts 512/4096/16384,
-/// 256 tokens greedy, historique committed) : profondeur fixe 2 contre
-/// l'adaptatif plafonné à 2, qui reste presque toujours en D1 : +3,7/+4,8/+4,5 %
-/// en 4 bits, sorties identiques au bit.
+/// MEASUREMENT (2026-11-21, ABBA 2×2, serve, Qwen3.8-27B, prompts 512/4096/16384,
+/// 256 greedy tokens, committed history): fixed depth 2 against
+/// adaptive capped at 2, which almost always stays at D1: +3.7/+4.8/+4.5%
+/// in 4 bits, bit-identical outputs.
 pub(super) fn mtp_adaptive_depth_override() -> Option<bool> {
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if let Some(case) = pairwise::current() {
@@ -730,11 +732,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Profondeur MTP fixe sur ce thread le temps de `run` : adaptatif et lookup
-/// coupés (oracles de profondeur).
+/// Fixed MTP depth on this thread for the duration of `run`: adaptive and lookup
+/// off (depth oracles).
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn with_mtp_fixed_depth_override<R>(run: impl FnOnce() -> R) -> R {
-    /// Rétablit les réglages précédents, panique comprise.
+    /// Restores the previous settings, including on panic.
     struct Restore(Option<bool>, Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -749,27 +751,27 @@ pub(crate) fn with_mtp_fixed_depth_override<R>(run: impl FnOnce() -> R) -> R {
     run()
 }
 
-/// Tête de draft MTP u4 gs64 quantifiée au chargement depuis un lm_head bf16
-/// (`decoder::mtp::quantize_draft_lm_head_u4`). Défaut ON ;
-/// `SARAGOSSA_RUST_MTP_DRAFT_LM_HEAD_U4=0` garde le lm_head bf16 du tronc.
+/// MTP u4 gs64 draft head quantized at load from a bf16 lm_head
+/// (`decoder::mtp::quantize_draft_lm_head_u4`). Default ON;
+/// `SARAGOSSA_RUST_MTP_DRAFT_LM_HEAD_U4=0` keeps the bf16 lm_head of the trunk.
 ///
-/// MESURE (2026-11-21, ABBA 2×2, serve, Qwen3.8-27B BF16, D2 fixe) : +6,9/+4,4/
-/// +3,3 % à 512/4096/16384 tokens de prompt, sorties identiques au bit.
+/// MEASUREMENT (2026-11-21, ABBA 2×2, serve, Qwen3.8-27B BF16, fixed D2): +6.9/+4.4/
+/// +3.3% at 512/4096/16384 prompt tokens, bit-identical outputs.
 pub(crate) fn mtp_draft_lm_head_u4_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_DRAFT_LM_HEAD_U4", true))
 }
 
-/// Normes `1 + weight` pour une tête MTP dense à clés `mtp.*` (disposition
-/// transformers, dont la tête embarquée du 27B BF16). Défaut ON ;
-/// `SARAGOSSA_RUST_MTP_HF_NORM_OFFSET=0` rend l'heuristique de moyenne.
+/// `1 + weight` norms for a dense MTP head with `mtp.*` keys (transformers
+/// layout, including the embedded head of the 27B BF16). Default ON;
+/// `SARAGOSSA_RUST_MTP_HF_NORM_OFFSET=0` restores the mean heuristic.
 pub(crate) fn mtp_hf_norm_offset_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_HF_NORM_OFFSET", true))
 }
 
-/// Lissage EMA (`alpha`) de la deep-acceptance MTP adaptative. Défaut 0,3, borné
-/// dans `]0,1]` par le contrôleur. Lu depuis `SARAGOSSA_RUST_MTP_ADAPTIVE_ALPHA`.
+/// EMA smoothing (`alpha`) of the adaptive MTP deep-acceptance. Default 0.3, bounded
+/// to `]0,1]` by the controller. Read from `SARAGOSSA_RUST_MTP_ADAPTIVE_ALPHA`.
 pub(super) fn mtp_adaptive_alpha() -> f32 {
     static ALPHA: OnceLock<f32> = OnceLock::new();
     *ALPHA.get_or_init(|| {
@@ -780,8 +782,8 @@ pub(super) fn mtp_adaptive_alpha() -> f32 {
     })
 }
 
-/// Seuil de deep-acceptance au-delà duquel drafter profond « paie ». Défaut 0,5
-/// (la pos-2 globale mesurée ≈ 0,47 pour un D2 ≈ D1 → break-even ~0,5). Lu depuis
+/// Deep-acceptance threshold above which drafting deeper "pays". Default 0.5
+/// (the measured global pos-2 ≈ 0.47 for a D2 ≈ D1 → break-even ~0.5). Read from
 /// `SARAGOSSA_RUST_MTP_ADAPTIVE_THRESHOLD`.
 pub(super) fn mtp_adaptive_threshold() -> f32 {
     static THRESHOLD: OnceLock<f32> = OnceLock::new();
@@ -793,8 +795,8 @@ pub(super) fn mtp_adaptive_threshold() -> f32 {
     })
 }
 
-/// Période de sondage forcé d'un pas profond (rafraîchit l'EMA en régime court).
-/// Défaut 8, min 1. Lu depuis `SARAGOSSA_RUST_MTP_ADAPTIVE_PROBE`.
+/// Forced probe period of a deep step (refreshes the EMA in short regime).
+/// Default 8, min 1. Read from `SARAGOSSA_RUST_MTP_ADAPTIVE_PROBE`.
 pub(super) fn mtp_adaptive_probe_period() -> u32 {
     static PROBE: OnceLock<u32> = OnceLock::new();
     *PROBE.get_or_init(|| {
@@ -812,12 +814,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Force l'argmax GPU et les drafts lookup du MTP sur ce thread le temps de
-/// `run` (oracle O2 du repli `Skip` : vérification sans argmax GPU d'une
-/// proposition lookup multiligne).
+/// Forces the GPU argmax and the MTP lookup drafts on this thread for the duration of
+/// `run` (O2 oracle of the `Skip` fallback: verification without GPU argmax of a
+/// multi-row lookup proposal).
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 pub(crate) fn with_mtp_skip_override<R>(lookup_drafts: usize, run: impl FnOnce() -> R) -> R {
-    /// Rétablit les réglages précédents, panique comprise.
+    /// Restores the previous settings, including on panic.
     struct Restore(Option<bool>, Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -848,8 +850,8 @@ pub(super) fn gpu_sampler_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_GPU_SAMPLER", true))
 }
 
-// NOTE: Sans Metal, aucun chemin GPU n'existe : les flags retombent sur false
-// pour que le decode reste sur l'argmax/sampler CPU.
+// NOTE: Without Metal, no GPU path exists: the flags fall back to false
+// so that the decode stays on the CPU argmax/sampler.
 #[cfg(not(gpu_metal))]
 pub(super) fn gpu_argmax_enabled() -> bool {
     false
@@ -864,26 +866,26 @@ const DECODE_INTERVAL_UNINITIALIZED_NS: u64 = u64::MAX;
 const DECODE_INTERVAL_MAX_NS: u64 = u64::MAX / 2;
 static DECODE_MIN_INTERVAL_NS: AtomicU64 = AtomicU64::new(DECODE_INTERVAL_UNINITIALIZED_NS);
 
-/// Intervalle minimum entre deux tokens, dérivé de `SARAGOSSA_RUST_MAX_TOK_S` (cap
-/// tok/s du mode eco/silencieux). `None` = pas de throttle (défaut, pleine
-/// vitesse). Quand actif, le decode est rate-limité pour réduire la charge GPU
-/// soutenue (moins de ventilo, moins de conso) — sans coût en latence ressentie
-/// car la voice loop est TTS-bound. Le pipeline résident est désactivé dans ce
-/// mode (le rate-limit sérialise de toute façon).
+/// Minimum interval between two tokens, derived from `SARAGOSSA_RUST_MAX_TOK_S` (cap
+/// tok/s of the eco/quiet mode). `None` = no throttle (default, full
+/// speed). When active, the decode is rate-limited to reduce the sustained
+/// GPU load (less fan, less power) without perceived latency cost
+/// since the voice loop is TTS-bound. The resident pipeline is disabled in this
+/// mode (the rate limit serializes anyway).
 pub(super) fn decode_min_interval() -> Option<Duration> {
     decode_min_interval_ns().map(Duration::from_nanos)
 }
 
-/// Renvoie le plafond courant de decode, si le pacing est actif.
+/// Returns the current decode cap, if pacing is active.
 pub fn decode_max_tokens_per_s() -> Option<f64> {
     decode_min_interval_ns().map(|nanos| 1_000_000_000.0 / nanos as f64)
 }
 
-/// Configure à chaud le plafond de decode en tokens par seconde.
+/// Live-configures the decode cap in tokens per second.
 ///
-/// `None` désactive le pacing. Les valeurs non finies ou nulles/négatives sont
-/// ignorées pour éviter qu'une configuration invalide désactive un réglage
-/// actif par accident.
+/// `None` disables pacing. Non-finite or zero/negative values are
+/// ignored so that an invalid configuration does not disable an
+/// active setting by accident.
 pub fn set_decode_max_tokens_per_s(rate: Option<f64>) {
     match rate {
         Some(rate) => {
@@ -897,33 +899,33 @@ pub fn set_decode_max_tokens_per_s(rate: Option<f64>) {
     }
 }
 
-/// Plancher du réglage : en dessous, le decode paraîtrait figé.
+/// Floor of the setting: below it, the decode would look frozen.
 const MIN_GPU_SHARE: u8 = 10;
 static GPU_SHARE: AtomicU8 = AtomicU8::new(100);
-/// Incrémentée à chaque réglage de la part : le report de sommeil d'un
-/// command buffer ne survit pas à un changement, même aller-retour.
+/// Incremented on every share setting: the sleep debt of a
+/// command buffer does not survive a change, even a round trip.
 static GPU_SHARE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Génération courante du réglage de la part (voir [`set_gpu_duty_share`]).
+/// Current generation of the share setting (see [`set_gpu_duty_share`]).
 pub(crate) fn gpu_share_generation() -> u64 {
     GPU_SHARE_GENERATION.load(AtomicOrdering::Relaxed)
 }
 
-/// Part imposée par le mode silencieux (`--power quiet|auto`), 100 hors mode.
+/// Share imposed by quiet mode (`--power quiet|auto`), 100 outside the mode.
 static POWER_SHARE: AtomicU8 = AtomicU8::new(100);
 
-/// Part de GPU visée en pourcentage (100 = pas de bridage) : la plus basse de
-/// `--gpu-share` (ou du cédage automatique) et du mode silencieux.
+/// Target GPU share in percent (100 = no throttling): the lowest of
+/// `--gpu-share` (or of the automatic yielding) and of quiet mode.
 pub fn gpu_share() -> u8 {
     GPU_SHARE
         .load(AtomicOrdering::Relaxed)
         .min(POWER_SHARE.load(AtomicOrdering::Relaxed))
 }
 
-/// Règle la part du mode silencieux (10 à 100, borné), composée par minimum
-/// avec [`set_gpu_duty_share`]. La génération n'avance que si la part change :
-/// le régulateur publie chaque seconde et ne doit pas effacer le report de
-/// sommeil à chaque tour. Renvoie la part retenue.
+/// Sets the quiet-mode share (10 to 100, clamped), combined by minimum
+/// with [`set_gpu_duty_share`]. The generation only advances if the share changes:
+/// the regulator publishes every second and must not erase the sleep
+/// debt at every turn. Returns the share kept.
 pub fn set_power_share(share: u8) -> u8 {
     let share = share.clamp(MIN_GPU_SHARE, 100);
     if POWER_SHARE.swap(share, AtomicOrdering::Relaxed) != share {
@@ -932,30 +934,30 @@ pub fn set_power_share(share: u8) -> u8 {
     share
 }
 
-/// Kill-switch du mode silencieux. Défaut ON (le mode reste opt-in via
-/// `--power`) ; `SARAGOSSA_RUST_POWER_QUIET=0` ignore `--power quiet|auto`.
+/// Quiet-mode kill-switch. Default ON (the mode stays opt-in via
+/// `--power`); `SARAGOSSA_RUST_POWER_QUIET=0` ignores `--power quiet|auto`.
 pub fn power_quiet_enabled() -> bool {
     env_flag("SARAGOSSA_RUST_POWER_QUIET", true)
 }
 
-/// Règle à chaud la part de GPU visée (10 à 100, borné) : après chaque command
-/// buffer, le thread dort `busy * (100 / share - 1)`. En dessous de 100, limite
-/// aussi le pool rayon à `share` % des cœurs ; ce pool global se règle une seule
-/// fois par processus, un rechargement ne le redimensionne pas.
+/// Live-sets the target GPU share (10 to 100, clamped): after each command
+/// buffer, the thread sleeps `busy * (100 / share - 1)`. Below 100, it also
+/// limits the rayon pool to `share` % of the cores; this global pool is set only once
+/// per process, a reload does not resize it.
 pub fn set_gpu_share(share: u8) {
     let share = set_gpu_duty_share(share);
     if share < 100 {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        // NOTE: l'erreur « pool déjà construit » est attendue au rechargement.
+        // NOTE: the "pool already built" error is expected on reload.
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads((cores * usize::from(share) / 100).max(1))
             .build_global();
     }
 }
 
-/// Règle seulement le rapport cyclique GPU (10 à 100, borné), sans toucher au
-/// pool rayon : le cédage automatique de `serve` bascule souvent et ne doit pas
-/// figer le pool global à sa part basse. Renvoie la part retenue.
+/// Sets only the GPU duty cycle (10 to 100, clamped), without touching the
+/// rayon pool: the automatic yielding of `serve` toggles often and must not
+/// freeze the global pool at its low share. Returns the share kept.
 pub fn set_gpu_duty_share(share: u8) -> u8 {
     let share = share.clamp(MIN_GPU_SHARE, 100);
     GPU_SHARE.store(share, AtomicOrdering::Relaxed);
@@ -963,32 +965,32 @@ pub fn set_gpu_duty_share(share: u8) -> u8 {
     share
 }
 
-/// Part des threads de classe « fond » tant qu'une requête temps réel tourne.
+/// Share of "background" class threads while a realtime request runs.
 static BACKGROUND_SHARE: AtomicU8 = AtomicU8::new(10);
-/// Requêtes temps réel en cours (voir [`RealtimeGuard`]).
+/// Realtime requests in progress (see [`RealtimeGuard`]).
 static REALTIME_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
-    /// Le thread sert une requête de classe « fond » (voir [`BackgroundGuard`]).
+    /// The thread serves a "background" class request (see [`BackgroundGuard`]).
     static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Classes de priorité de `serve` (`SARAGOSSA_SERVE_PRIORITY`, défaut ON).
-/// Coupé, les gardes ne changent plus aucune part : comportement d'avant.
+/// `serve` priority classes (`SARAGOSSA_SERVE_PRIORITY`, default ON).
+/// When off, the guards no longer change any share: previous behavior.
 pub fn serve_priority_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_PRIORITY", true))
 }
 
-/// Règle la part des requêtes « fond » pendant le temps réel (10 à 100, borné).
+/// Sets the share of "background" requests during realtime (10 to 100, clamped).
 pub fn set_background_share(share: u8) {
     BACKGROUND_SHARE.store(share.clamp(MIN_GPU_SHARE, 100), AtomicOrdering::Relaxed);
 }
 
-/// Part effective du thread courant : la part globale (`--gpu-share`,
-/// cédage automatique), abaissée à la part « fond » si ce thread sert une
-/// requête de fond pendant qu'une requête temps réel tourne. Le minimum des
-/// deux : aucune classe ne relève une part déjà plus basse.
+/// Effective share of the current thread: the global share (`--gpu-share`,
+/// automatic yielding), lowered to the "background" share if this thread serves a
+/// background request while a realtime request runs. The minimum of the
+/// two: no class raises a share that is already lower.
 pub(crate) fn effective_gpu_share() -> u8 {
     effective_share(
         gpu_share(),
@@ -1006,15 +1008,15 @@ fn effective_share(global: u8, background: bool, realtime: usize, background_sha
     }
 }
 
-/// Requête temps réel en cours, comptée jusqu'à sa libération (panique et
-/// erreur comprises). Le passage de 0 à 1 et le retour à 0 changent la
-/// génération de la part : un thread de fond qui dort se réveille aussitôt
-/// et son report de sommeil repart de zéro.
+/// Realtime request in progress, counted until its release (panic and
+/// error included). The 0 to 1 transition and the return to 0 change the
+/// share generation: a sleeping background thread wakes up at once
+/// and its sleep debt restarts from zero.
 #[derive(Debug)]
 pub struct RealtimeGuard(());
 
 impl RealtimeGuard {
-    /// Compte une requête temps réel ; `None` si le kill-switch est coupé.
+    /// Counts a realtime request; `None` if the kill-switch is off.
     pub fn begin() -> Option<Self> {
         if !serve_priority_enabled() {
             return None;
@@ -1034,13 +1036,13 @@ impl Drop for RealtimeGuard {
     }
 }
 
-/// Marque le thread courant comme servant une requête « fond » jusqu'à la
-/// libération, qui rétablit l'état précédent.
+/// Marks the current thread as serving a "background" request until
+/// release, which restores the previous state.
 #[derive(Debug)]
 pub struct BackgroundGuard(bool);
 
 impl BackgroundGuard {
-    /// Marque le thread ; `None` si le kill-switch est coupé.
+    /// Marks the thread; `None` if the kill-switch is off.
     pub fn begin() -> Option<Self> {
         serve_priority_enabled().then(|| Self(BACKGROUND.replace(true)))
     }
@@ -1052,43 +1054,43 @@ impl Drop for BackgroundGuard {
     }
 }
 
-/// Analyse `--gpu-share` (entier de 10 à 100).
+/// Parses `--gpu-share` (integer from 10 to 100).
 pub fn parse_gpu_share(value: &str) -> Result<u8, String> {
     value
         .parse::<u8>()
         .ok()
         .filter(|v| (MIN_GPU_SHARE..=100).contains(v))
-        .ok_or_else(|| format!("--gpu-share doit être un entier de 10 à 100, reçu {value}"))
+        .ok_or_else(|| format!("--gpu-share must be an integer from 10 to 100, got {value}"))
 }
 
-/// Analyse `--max-tok-s` (flottant fini > 0).
+/// Parses `--max-tok-s` (finite float > 0).
 pub fn parse_max_tok_s(value: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or_else(|| format!("--max-tok-s doit être un flottant > 0, reçu {value}"))
+        .ok_or_else(|| format!("--max-tok-s must be a float > 0, got {value}"))
 }
 
-/// Sommeil qui ramène un temps GPU occupé `busy_ns` à `share` % de rapport cyclique.
+/// Sleep that brings a busy GPU time `busy_ns` down to a duty cycle of `share` %.
 pub(crate) fn duty_sleep_ns(busy_ns: u64, share: u8) -> u64 {
     let share = u128::from(share.clamp(1, 100));
     u64::try_from(u128::from(busy_ns) * (100 - share) / share).unwrap_or(u64::MAX)
 }
 
-/// Bornes du sommeil reporté d'un command buffer au suivant : au plus 1 s
-/// due (l'ancien plafond par command buffer), au plus 250 ms d'avance.
+/// Bounds of the sleep carried over from one command buffer to the next: at most 1 s
+/// owed (the old per-command-buffer cap), at most 250 ms ahead.
 const DUTY_DEBT_MAX_NS: i64 = 1_000_000_000;
 const DUTY_CREDIT_MAX_NS: i64 = 250_000_000;
-/// Au-delà de ce délai depuis le dernier command buffer bridé (fin de requête,
-/// inactivité), le report est oublié.
+/// Beyond this delay since the last throttled command buffer (end of request,
+/// inactivity), the debt is forgotten.
 const DUTY_DEBT_TTL_NS: u64 = 1_000_000_000;
 
-/// Report du sommeil `--gpu-share` d'un command buffer au suivant, pour un
-/// thread : `debt_ns` > 0 reste dû, < 0 a déjà été dormi en trop. Sans ce
-/// report, chaque dépassement du sommeil (granularité des timers, coalescence
-/// en QoS background) s'ajoutait et la part réelle tombait sous la part visée.
-/// Horloge (`now_ns`, monotone) et génération du réglage injectées.
+/// Carry-over of the `--gpu-share` sleep from one command buffer to the next, for a
+/// thread: `debt_ns` > 0 is still owed, < 0 was already slept too much. Without this
+/// carry-over, every sleep overshoot (timer granularity, coalescing
+/// under background QoS) accumulated and the real share fell below the target.
+/// Clock (`now_ns`, monotonic) and setting generation injected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DutyDebt {
     debt_ns: i64,
@@ -1097,9 +1099,9 @@ pub(crate) struct DutyDebt {
 }
 
 impl DutyDebt {
-    /// Sommeil à faire après `busy_ns` de GPU à la part `share`. Le report
-    /// repart de zéro si la génération a changé ou si le dernier command
-    /// buffer bridé date de plus de [`DUTY_DEBT_TTL_NS`].
+    /// Sleep to do after `busy_ns` of GPU at share `share`. The debt
+    /// restarts from zero if the generation changed or if the last throttled
+    /// command buffer is older than [`DUTY_DEBT_TTL_NS`].
     pub(crate) fn plan(&mut self, now_ns: u64, generation: u64, busy_ns: u64, share: u8) -> u64 {
         let stale = self
             .last_ns
@@ -1116,8 +1118,8 @@ impl DutyDebt {
         self.debt_ns.max(0).unsigned_abs()
     }
 
-    /// Enregistre le sommeil effectif `slept_ns` terminé à `now_ns`. Un
-    /// sommeil interrompu par un changement de réglage efface le report.
+    /// Records the effective sleep `slept_ns` ended at `now_ns`. A
+    /// sleep interrupted by a setting change clears the debt.
     pub(crate) fn settle(&mut self, now_ns: u64, slept_ns: u64, interrupted: bool) {
         self.debt_ns = if interrupted {
             0
@@ -1167,38 +1169,38 @@ fn decode_interval_nanos_for_rate(rate: f64) -> Option<u64> {
     Some(nanos.round().clamp(1.0, DECODE_INTERVAL_MAX_NS as f64) as u64)
 }
 
-/// Active le decode full-attn résident GPU (tranche 1b). **Défaut OFF** : opt-in
-/// `SARAGOSSA_RUST_DECODE_RESIDENT=1` tant que non prouvé plus rapide ET correct.
-/// Le flag n'est lu qu'au setup post-prefill ;
-/// le chemin résident s'active ensuite via la présence de `LayerKvCache::full`.
-/// Ce repli 1b reste vivant pour diagnostic et sera retiré avec le split de
-/// `decoder/resident.rs`, pas dans le tri des flags DG.
+/// Enables the GPU resident full-attn decode (slice 1b). **Default OFF**: opt-in
+/// `SARAGOSSA_RUST_DECODE_RESIDENT=1` until proven faster AND correct.
+/// The flag is only read at the post-prefill setup;
+/// the resident path then activates through the presence of `LayerKvCache::full`.
+/// This 1b fallback stays alive for diagnostics and will be removed with the split of
+/// `decoder/resident.rs`, not in the DG flag triage.
 #[cfg(gpu_metal)]
 pub(super) fn decode_resident_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_RESIDENT", false))
 }
 
-/// Active le decode résident COMPLET (tranche 1c) : tout le forward d'un token
-/// en UN command buffer. **Défaut ON**, kill-switch `SARAGOSSA_RUST_DECODE_RESIDENT_FULL=0`.
-/// Distinct du flag 1b (`SARAGOSSA_RUST_DECODE_RESIDENT`, qui n'active que l'attention
-/// full-attn) pour tester 1c indépendamment ; ils fusionneront à la fin de 1c.
+/// Enables the FULL resident decode (slice 1c): the whole forward of a token
+/// in ONE command buffer. **Default ON**, kill-switch `SARAGOSSA_RUST_DECODE_RESIDENT_FULL=0`.
+/// Distinct from the 1b flag (`SARAGOSSA_RUST_DECODE_RESIDENT`, which only enables full-attn
+/// attention) to test 1c independently; they will merge at the end of 1c.
 ///
-/// Bascule justifiée par l'oracle 1c.4 sur le 27B `qwen3_5` (256 tokens greedy) :
-/// sortie BYTE-IDENTIQUE vs le per-op, command buffers/token 273 → 1, decode
-/// ~10 → ~25 tok/s (×2.3-2.6). Le chemin est tout-ou-rien
-/// ([`crate::decoder::CausalDecoder::supports_resident_full_decode`]) :
+/// Switch justified by the 1c.4 oracle on the 27B `qwen3_5` (256 greedy tokens):
+/// BYTE-IDENTICAL output vs per-op, command buffers/token 273 → 1, decode
+/// ~10 → ~25 tok/s (×2.3-2.6). The path is all-or-nothing
+/// ([`crate::decoder::CausalDecoder::supports_resident_full_decode`]):
 /// `temperature > 0`,
-/// lm_head biaisé ou modèle non supporté retombent automatiquement sur le per-op.
+/// biased lm_head or unsupported model automatically fall back to per-op.
 #[cfg(gpu_metal)]
 pub(super) fn decode_resident_full_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL", true))
 }
 
-/// Autorise les couches linear-attn dans le decode résident complet. **Défaut
-/// ON** après oracle greedy 35B-oQ8 byte-identique vs per-op ; kill-switch
-/// `SARAGOSSA_RUST_DECODE_RESIDENT_FULL_LINEAR=0` pour replier sur le per-op.
+/// Allows linear-attn layers in the full resident decode. **Default
+/// ON** after a byte-identical 35B-oQ8 greedy oracle vs per-op; kill-switch
+/// `SARAGOSSA_RUST_DECODE_RESIDENT_FULL_LINEAR=0` to fall back to per-op.
 #[cfg(gpu_metal)]
 pub(super) fn decode_resident_full_linear_enabled() -> bool {
     if FORCE_RESIDENT_FULL_LINEAR.load(Ordering::Relaxed) {
@@ -1208,9 +1210,9 @@ pub(super) fn decode_resident_full_linear_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL_LINEAR", true))
 }
 
-/// Autorise la projection QKV concaténée dans les couches full-attn résidentes.
-/// Défaut ON ; kill-switch de diagnostic/tuning pour comparer avec les trois
-/// projections séparées sans recompiler.
+/// Allows the concatenated QKV projection in the resident full-attn layers.
+/// Default ON; diagnostic/tuning kill-switch to compare with the three
+/// separate projections without recompiling.
 #[cfg(gpu_metal)]
 pub(super) fn decode_resident_full_qkv_concat_enabled() -> bool {
     #[cfg(test)]
@@ -1221,9 +1223,9 @@ pub(super) fn decode_resident_full_qkv_concat_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL_QKV_CONCAT", true))
 }
 
-/// Fusionne rotation de K et append K/V du decode résident en un dispatch
-/// (au lieu de trois), aux mêmes bits. Défaut ON ; kill-switch
-/// `SARAGOSSA_RUST_DECODE_ROPE_APPEND_KV=0` pour l'A/B.
+/// Fuses the K rotation and the K/V append of the resident decode into one dispatch
+/// (instead of three), with the same bits. Default ON; kill-switch
+/// `SARAGOSSA_RUST_DECODE_ROPE_APPEND_KV=0` for A/B.
 #[cfg(gpu_metal)]
 pub(super) fn decode_resident_rope_append_kv_enabled() -> bool {
     #[cfg(test)]
@@ -1236,23 +1238,23 @@ pub(super) fn decode_resident_rope_append_kv_enabled() -> bool {
 
 #[cfg(all(test, gpu_metal))]
 thread_local! {
-    // Par thread : les tests comparent les chemins fusionné et historique en
-    // parallèle (`OnceLock` non réglable dans le processus de test).
+    // Per thread: the tests compare the fused and historical paths in
+    // parallel (`OnceLock` cannot be set in the test process).
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static TTS_TALKER_FUSED_KERNELS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Force la rotation de K fusionnée à l'append K/V sur ce thread le temps
-/// de `run`.
+/// Forces the K rotation fused with the K/V append on this thread for the duration
+/// of `run`.
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn with_rope_append_kv_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     with_test_override(&ROPE_APPEND_KV_TEST_OVERRIDE, enabled, run)
 }
 
-/// Exécute `run` avec `cell` forcé à `Some(enabled)` sur ce thread, puis
-/// rétablit le réglage précédent, panique comprise.
+/// Runs `run` with `cell` forced to `Some(enabled)` on this thread, then
+/// restores the previous setting, including on panic.
 #[cfg(all(test, gpu_metal))]
 fn with_test_override<R>(
     cell: &'static std::thread::LocalKey<Cell<Option<bool>>>,
@@ -1272,7 +1274,7 @@ fn with_test_override<R>(
     run()
 }
 
-/// Force le QKV concaténé résident sur ce thread le temps de `run`.
+/// Forces the resident concatenated QKV on this thread for the duration of `run`.
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn with_qkv_concat_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     with_test_override(&QKV_CONCAT_TEST_OVERRIDE, enabled, run)
@@ -1284,7 +1286,7 @@ pub(super) fn decode_pipeline_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PIPELINE", true))
 }
 
-/// Diagnostics MoE figés au premier accès, actifs par présence même pour "0".
+/// MoE diagnostics frozen at first access, active by presence even for "0".
 #[cfg(gpu_metal)]
 pub(crate) fn moe_coop_skip_gemm() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1297,11 +1299,11 @@ pub(crate) fn moe_coop_skip_shared() -> bool {
     *ENABLED.get_or_init(|| env_var(SNAPSHOT_ABLATION_FLAGS[1]).is_some())
 }
 
-/// Diagnostic C1B (hors chemin prod) : `SARAGOSSA_RUST_ORACLE_DUMP_LOGITS=k` dump sur
-/// stderr les `k` plus grands logits (`id:valeur_f32`) à chaque pas de decode
-/// résident, pour classer les near-ties bf16 vs une vraie dégradation. Renvoie
-/// `None` si l'env est absent, non entier ou nul. Quand actif, le decode résident
-/// est forcé en non-pipeliné (une complétion GPU par token pour relire l'état).
+/// C1B diagnostic (off the prod path): `SARAGOSSA_RUST_ORACLE_DUMP_LOGITS=k` dumps to
+/// stderr the `k` largest logits (`id:f32_value`) at each resident decode
+/// step, to sort bf16 near-ties from a real degradation. Returns
+/// `None` if the env is absent, non-integer or zero. When active, the resident decode
+/// is forced to non-pipelined (one GPU completion per token to reread the state).
 #[cfg(gpu_metal)]
 pub(super) fn oracle_dump_logits_topk() -> Option<usize> {
     static TOPK: OnceLock<Option<usize>> = OnceLock::new();
@@ -1312,51 +1314,51 @@ pub(super) fn oracle_dump_logits_topk() -> Option<usize> {
     })
 }
 
-/// Active le pas duo qmm2 du light-batch (E2.2) : 2 flux dans UN command
-/// buffer, projections denses batchées. **Défaut ON** quand le modèle le
-/// supporte (gate [`crate::decoder::CausalDecoder::supports_resident_duo`]),
+/// Enables the qmm2 duo step of the light-batch (E2.2): 2 streams in ONE command
+/// buffer, batched dense projections. **Default ON** when the model
+/// supports it (gate [`crate::decoder::CausalDecoder::supports_resident_duo`]),
 /// kill-switch
-/// `SARAGOSSA_RUST_LIGHTBATCH_QMM2=0` → retombe sur le time-slicing E2.1.
+/// `SARAGOSSA_RUST_LIGHTBATCH_QMM2=0` → falls back to the E2.1 time-slicing.
 #[cfg(gpu_metal)]
 pub(super) fn lightbatch_qmm2_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LIGHTBATCH_QMM2", true))
 }
 
-/// Active le pas multi-flux dense du light-batch (N flux dans UN command
-/// buffer, projections batchées sur N lignes) pour les modèles denses hybrides
-/// éligibles (gate [`crate::decoder::CausalDecoder::supports_resident_multi_dense`]).
-/// **Défaut OFF** : les projections en lignes dérivent de ~1e-6 par rapport au
-/// qmv du solo (near-ties possibles) ; `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`
-/// l'active, sinon le time-slicing E2.1 reste servi.
+/// Enables the dense multi-stream step of the light-batch (N streams in ONE command
+/// buffer, projections batched over N rows) for eligible hybrid dense models
+/// (gate [`crate::decoder::CausalDecoder::supports_resident_multi_dense`]).
+/// **Default OFF**: the row projections drift by ~1e-6 from the solo
+/// qmv (near-ties possible); `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`
+/// enables it, otherwise the E2.1 time-slicing keeps being served.
 #[cfg(gpu_metal)]
 pub(super) fn lightbatch_multi_dense_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LIGHTBATCH_MULTI", false))
 }
 
-/// Active le tail MoE duo du light-batch (E2.3) : router + shared expert
-/// batchés qmm2, topk/gathers routés par flux. **Défaut ON** quand les poids
-/// MoE sont qmm2-éligibles, kill-switch `SARAGOSSA_RUST_LIGHTBATCH_MOE2=0` →
-/// retombe sur le tail MoE par flux (composition solo).
+/// Enables the duo MoE tail of the light-batch (E2.3): router + shared expert
+/// batched qmm2, topk/gathers routed per stream. **Default ON** when the MoE
+/// weights are qmm2-eligible, kill-switch `SARAGOSSA_RUST_LIGHTBATCH_MOE2=0` →
+/// falls back to the per-stream MoE tail (solo composition).
 #[cfg(gpu_metal)]
 pub(crate) fn lightbatch_moe2_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LIGHTBATCH_MOE2", true))
 }
 
-/// Trace le mode effectif du light-batch (duo qmm2 vs time-slicing, MoE duo)
-/// sur stderr — diagnostic du repli silencieux (`SARAGOSSA_RUST_TRACE_LIGHTBATCH=1`).
+/// Traces the effective light-batch mode (qmm2 duo vs time-slicing, MoE duo)
+/// on stderr — diagnostic of the silent fallback (`SARAGOSSA_RUST_TRACE_LIGHTBATCH=1`).
 #[cfg(gpu_metal)]
 pub(crate) fn trace_lightbatch_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_LIGHTBATCH", false))
 }
 
-/// Priorité du flux principal (light-batch E2.5) : le flux de fond (index > 0)
-/// n'est décodé qu'un pas sur N (`SARAGOSSA_RUST_LIGHTBATCH_BG_STRIDE`, défaut 1 =
-/// même cadence). N'altère pas la byte-identité par flux (la séquence d'un
-/// flux ne dépend que de son propre état, pas de QUAND ses pas s'exécutent).
+/// Priority of the main stream (light-batch E2.5): the background stream (index > 0)
+/// is decoded only one step in N (`SARAGOSSA_RUST_LIGHTBATCH_BG_STRIDE`, default 1 =
+/// same cadence). Does not alter per-stream byte identity (the sequence of a
+/// stream depends only on its own state, not on WHEN its steps run).
 #[cfg(gpu_metal)]
 pub(super) fn lightbatch_background_stride() -> u64 {
     static STRIDE: OnceLock<u64> = OnceLock::new();
@@ -1368,11 +1370,11 @@ pub(super) fn lightbatch_background_stride() -> u64 {
     })
 }
 
-/// Mesure la disjonction d'experts réelle à M=2
-/// (`SARAGOSSA_RUST_LIGHTBATCH_EXPERT_STATS=1`, **défaut OFF**) : readback des
-/// indices top-k des 2 flux par couche MoE duo, synthèse n(2) en fin de run.
-/// Diagnostic pur (readback après wait) — ne change AUCUN résultat ; coût
-/// readback non nul → jamais actif en prod ni pendant un bench.
+/// Measures the real expert disjunction at M=2
+/// (`SARAGOSSA_RUST_LIGHTBATCH_EXPERT_STATS=1`, **default OFF**): readback of the
+/// top-k indices of the 2 streams per duo MoE layer, n(2) summary at the end of the run.
+/// Pure diagnostic (readback after wait) — changes NO result; the nonzero
+/// readback cost → never active in prod nor during a bench.
 #[cfg(gpu_metal)]
 pub(crate) fn lightbatch_expert_stats_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1389,13 +1391,13 @@ pub(super) fn prefill_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_BATCH", true))
 }
 
-// Défaut ON : routent le prefill des hybrides linéaire+full (qwen3_5_moe) vers le
-// chemin batché GPU — couches linear via `linear_attention_cached_batch_resident`,
-// couches full via `full_attention_prefill_tail_moe_shared_gated` (attention causale
-// batchée GPU + MoE shared rows), MoE batché par lignes. Sans eux le prefill retombe
-// tokenwise per-op (`causal_attention` CPU O(seq²)) → 16 tok/s @32k. Avec → ~322 tok/s
-// (×20), byte-équivalent. No-op pour les modèles SANS couche linear (30B/27B : déjà
-// batchés via les couches full ; le MoE rows n'affecte que les couches linear/le verify).
+// Default ON: route the prefill of linear+full hybrids (qwen3_5_moe) to the
+// GPU batched path — linear layers via `linear_attention_cached_batch_resident`,
+// full layers via `full_attention_prefill_tail_moe_shared_gated` (GPU batched causal
+// attention + MoE shared rows), MoE batched by rows. Without them the prefill falls back to
+// tokenwise per-op (`causal_attention` CPU O(seq²)) → 16 tok/s @32k. With them → ~322 tok/s
+// (×20), byte-equivalent. No-op for models WITHOUT a linear layer (30B/27B: already
+// batched via the full layers; rows MoE only affects the linear layers/the verify).
 pub(super) fn prefill_linear_batched_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_LINEAR_BATCH", true))
@@ -1406,13 +1408,13 @@ pub(crate) fn prefill_moe_rows_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_MOE_ROWS", true))
 }
 
-/// Vérification résidente en lignes des couches full-attn MoE shared
-/// (`FullMoe`, Qwen3.5/3.6 MoE) : `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`. Défaut OFF,
-/// sauf tête MTP MoE chargée (`CausalDecoder::moe_verify_rows`) : `None` quand
-/// la variable est absente.
-/// Sur le 35B, ρ(2) = 1,26 et ρ(3) = 1,36 depuis la queue MoE calquée sur le
-/// mono-ligne (1,83 et 1,85 avant, docs/perf/mtp-pairwise.md). Les couches
-/// `LinearMoe` restent sous `SARAGOSSA_RUST_PREFILL_MOE_ROWS`, comme avant.
+/// Resident row verification of the MoE shared full-attn layers
+/// (`FullMoe`, Qwen3.5/3.6 MoE): `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`. Default OFF,
+/// except when an MoE MTP head is loaded (`CausalDecoder::moe_verify_rows`): `None` when
+/// the variable is absent.
+/// On the 35B, ρ(2) = 1.26 and ρ(3) = 1.36 since the MoE tail modeled on the
+/// single-row path (1.83 and 1.85 before, docs/perf/mtp-pairwise.md). The
+/// `LinearMoe` layers stay under `SARAGOSSA_RUST_PREFILL_MOE_ROWS`, as before.
 pub(crate) fn moe_verify_rows_override() -> Option<bool> {
     static VALUE: OnceLock<Option<bool>> = OnceLock::new();
     *VALUE.get_or_init(|| {
@@ -1420,14 +1422,14 @@ pub(crate) fn moe_verify_rows_override() -> Option<bool> {
     })
 }
 
-/// Queue MoE de la vérification en lignes (`SARAGOSSA_RUST_MOE_VERIFY_TAIL`) :
-/// 0 = chemin batché générique du prefill (11 dispatches, top-k un thread par
-/// ligne), 1 = top-k parallèle du mono par ligne seul, 2 (défaut) = structure
-/// du mono en 8 dispatches (gate+up partagé fusionné, combine avec partagé).
-/// Niveaux gardés comme référence et pour les ablations. NOTE: le niveau 2 est
-/// actif par défaut sur les couches `LinearMoe` de toute vérification en lignes
-/// (chemin sous `SARAGOSSA_RUST_PREFILL_MOE_ROWS`, défaut ON), pas seulement
-/// sous `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1` ; `=0` rend l'ancien chemin.
+/// MoE tail of the row verification (`SARAGOSSA_RUST_MOE_VERIFY_TAIL`):
+/// 0 = generic batched prefill path (11 dispatches, top-k one thread per
+/// row), 1 = single-row parallel top-k per row only, 2 (default) = single-row
+/// structure in 8 dispatches (fused shared gate+up, combine with shared).
+/// Levels kept as a reference and for ablations. NOTE: level 2 is
+/// on by default on the `LinearMoe` layers of any row verification
+/// (path under `SARAGOSSA_RUST_PREFILL_MOE_ROWS`, default ON), not only
+/// under `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`; `=0` restores the old path.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_verify_tail_level() -> u8 {
     static LEVEL: OnceLock<u8> = OnceLock::new();
@@ -1447,9 +1449,9 @@ pub(crate) fn moe_slot_order_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_SLOT_ORDER", true))
 }
 
-/// Lignes maximales pour le gate+up+SwiGLU partagé fusionné de la vérification
-/// (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`) : un threadgroup par ligne
-/// relit les poids partagés, au-delà le qmm2/skinny (lecture unique) reprend.
+/// Maximum rows for the fused shared gate+up+SwiGLU of the verification
+/// (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`): one threadgroup per row
+/// rereads the shared weights, beyond that the qmm2/skinny (single read) takes over.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_verify_shared_fused_max_rows() -> usize {
     static ROWS: OnceLock<usize> = OnceLock::new();
@@ -1460,14 +1462,14 @@ pub(crate) fn moe_verify_shared_fused_max_rows() -> usize {
     })
 }
 
-/// Ablation de diagnostic du pas de vérification résidente
-/// (`SARAGOSSA_RUST_VERIFY_SKIP=moe_full,moe_linear,linear_attn,full_layer,head`) :
-/// la partie nommée est remplacée par une copie de son entrée (la tête ne rend
-/// aucun token), pour attribuer le temps mural par poste. Compilée sous
-/// `devtools` (feature par défaut), mais active seulement dans la portée
-/// `VerifySkipScope` (tests seulement) que seul le bench de vérification
-/// installe : le decode AR, `serve` et les oracles l'ignorent même si la
-/// variable est posée.
+/// Diagnostic ablation of the resident verification step
+/// (`SARAGOSSA_RUST_VERIFY_SKIP=moe_full,moe_linear,linear_attn,full_layer,head`):
+/// the named part is replaced by a copy of its input (the head returns
+/// no token), to attribute wall time per stage. Compiled under
+/// `devtools` (default feature), but active only within the
+/// `VerifySkipScope` (tests only) that only the verification bench
+/// installs: the AR decode, `serve` and the oracles ignore it even if the
+/// variable is set.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) fn verify_skip(part: &str) -> bool {
     static PARTS: OnceLock<Vec<String>> = OnceLock::new();
@@ -1483,7 +1485,7 @@ pub(crate) fn verify_skip(part: &str) -> bool {
                     .unwrap_or_default();
                 if !parts.is_empty() {
                     eprintln!(
-                        "SARAGOSSA_RUST_VERIFY_SKIP={parts:?} : ablation active, sorties fausses"
+                        "SARAGOSSA_RUST_VERIFY_SKIP={parts:?}: ablation active, outputs are wrong"
                     );
                 }
                 parts
@@ -1497,15 +1499,15 @@ thread_local! {
     static VERIFY_SKIP_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Portée où [`verify_skip`] lit `SARAGOSSA_RUST_VERIFY_SKIP` (thread courant,
-/// restaurée au drop). Réservée au bench de vérification : compilée pour les
-/// tests seulement, aucun binaire ne peut l'installer.
+/// Scope where [`verify_skip`] reads `SARAGOSSA_RUST_VERIFY_SKIP` (current thread,
+/// restored at drop). Reserved for the verification bench: compiled for
+/// tests only, no binary can install it.
 #[cfg(all(gpu_metal, feature = "devtools", test))]
 pub(crate) struct VerifySkipScope(bool);
 
 #[cfg(all(gpu_metal, feature = "devtools", test))]
 impl VerifySkipScope {
-    /// Active l'ablation sur ce thread jusqu'au drop.
+    /// Enables the ablation on this thread until drop.
     pub(crate) fn install() -> Self {
         Self(VERIFY_SKIP_SCOPE.with(|scope| scope.replace(true)))
     }
@@ -1518,25 +1520,25 @@ impl Drop for VerifySkipScope {
     }
 }
 
-/// Sans devtools, aucune ablation : constante pour que l'appel disparaisse.
+/// Without devtools, no ablation: constant so that the call disappears.
 #[cfg(all(gpu_metal, not(feature = "devtools")))]
 #[inline(always)]
 pub(crate) const fn verify_skip(_part: &str) -> bool {
     false
 }
 
-/// Drafts par pas de la boucle greedy « lookup seul » (lookup n-grammes sans
-/// tête MTP ni drafter, vérification résidente en lignes) :
-/// `SARAGOSSA_RUST_LOOKUP_GREEDY=n`, borné à 8 (neuf lignes, limite des captures
-/// linéaires en journal). Défaut 0 = désactivé. Exige la vérification en lignes
-/// de tout le modèle (MoE : `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`). CLI seulement :
-/// les entrées depuis un état pré-rempli (`serve`) n'ont pas le prompt et
-/// gardent le decode habituel. Inactif sous plafond de débit
+/// Drafts per step of the "lookup only" greedy loop (n-gram lookup without
+/// MTP head or drafter, resident row verification):
+/// `SARAGOSSA_RUST_LOOKUP_GREEDY=n`, capped at 8 (nine rows, limit of the
+/// linear captures in journal). Default 0 = disabled. Requires row verification
+/// of the whole model (MoE: `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`). CLI only:
+/// entries from a prefilled state (`serve`) do not have the prompt and
+/// keep the usual decode. Inactive under a throughput cap
 /// (`SARAGOSSA_RUST_MAX_TOK_S`, `set_decode_max_tokens_per_s`).
 ///
-/// MESURE (2 nov. 2026, Qwen3.6-35B-A3B 4 bits, ABBA 3 paires contre le greedy
-/// AR, 400 tokens, sorties identiques à l'AR partout) : T6 (code qui recopie)
-/// +19,6 % à 2 drafts, +87 % à 8 ; T0, T1, T2, T7 entre −2,5 et +2,1 %.
+/// MEASUREMENT (2 Nov 2026, Qwen3.6-35B-A3B 4 bits, ABBA 3 pairs against the AR
+/// greedy, 400 tokens, outputs identical to AR everywhere): T6 (copying code)
+/// +19.6% at 2 drafts, +87% at 8; T0, T1, T2, T7 between −2.5 and +2.1%.
 pub(crate) fn lookup_greedy_draft_tokens() -> usize {
     #[cfg(test)]
     if let Some(forced) = LOOKUP_GREEDY_OVERRIDE.with(std::cell::Cell::get) {
@@ -1551,12 +1553,12 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
     })
 }
 
-/// Source suffixe (SuffixDecoding, `decoder::suffix`) à la place des n-grammes
-/// pour les deux lookups (boucle greedy `SARAGOSSA_RUST_LOOKUP_GREEDY` et drafts
-/// lookup du MTP `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT`), opt-in :
-/// `SARAGOSSA_RUST_SUFFIX_DRAFT=1` (correspondance 4, probabilité 0,1 du papier)
-/// ou `=m:p` (correspondance `m`, probabilité cumulée minimale `p` ; `p = 1`
-/// coupe le brouillon où les occurrences divergent). Défaut : n-grammes.
+/// Suffix source (SuffixDecoding, `decoder::suffix`) in place of the n-grams
+/// for both lookups (greedy loop `SARAGOSSA_RUST_LOOKUP_GREEDY` and MTP
+/// lookup drafts `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT`), opt-in:
+/// `SARAGOSSA_RUST_SUFFIX_DRAFT=1` (match 4, probability 0.1 of the paper)
+/// or `=m:p` (match `m`, minimum cumulative probability `p`; `p = 1`
+/// cuts the draft where occurrences diverge). Default: n-grams.
 pub(crate) fn suffix_draft() -> Option<crate::decoder::SuffixParams> {
     static PARAMS: OnceLock<Option<crate::decoder::SuffixParams>> = OnceLock::new();
     *PARAMS
@@ -1587,8 +1589,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Exécute `run` avec `n` drafts de lookup greedy sur ce thread (bench A/B dans
-/// un même processus), puis rétablit la valeur précédente.
+/// Runs `run` with `n` greedy lookup drafts on this thread (A/B bench in
+/// a single process), then restores the previous value.
 #[cfg(all(test, feature = "devtools"))]
 pub(crate) fn with_lookup_greedy_override<R>(drafts: usize, run: impl FnOnce() -> R) -> R {
     let previous = LOOKUP_GREEDY_OVERRIDE.with(|cell| cell.replace(Some(drafts)));
@@ -1607,106 +1609,106 @@ pub(super) fn prefill_chunk_size() -> usize {
     })
 }
 
-/// Active l'attention causale longue batchée du prefill résident (27B/30B,
-/// seq > 2048 uniquement ; le 35B garde son chemin propre).
+/// Enables the batched long causal attention of the resident prefill (27B/30B,
+/// seq > 2048 only; the 35B keeps its own path).
 ///
-/// Défaut ON (décision produit 2026-07-04, politique near-tie actée) : l'ordre
-/// de réduction softmax diffère du fallback long → déviation possible de la
-/// classe near-tie UNIQUEMENT (dossier C1b sur texte réel : 27B ids identiques
-/// à 6,3k/8,8k tokens ; 30B un near-tie à ~4k — marge 0,0084 vs 0,46, texte
-/// équivalent — ids identiques à 9,2k). Gain mesuré : 27B @8k 48→268 tok/s
-/// (×5,6), 30B @9k réel 13→306 (×23) ; le régime 32k devient exploitable.
-/// Kill-switch : `SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG=0` (fallback long
-/// byte-identique).
+/// Default ON (product decision 2026-07-04, near-tie policy settled): the
+/// softmax reduction order differs from the long fallback → possible deviation of the
+/// near-tie class ONLY (C1b file on real text: 27B identical ids
+/// at 6.3k/8.8k tokens; 30B one near-tie at ~4k — margin 0.0084 vs 0.46, equivalent
+/// text — identical ids at 9.2k). Measured gain: 27B @8k 48→268 tok/s
+/// (×5.6), 30B @9k real 13→306 (×23); the 32k regime becomes usable.
+/// Kill-switch: `SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG=0` (byte-identical
+/// long fallback).
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_batch_long_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG", true))
 }
 
-/// Active l'attention causale batchée du prefill résident 30B et 35B sur la
-/// fenêtre `257..=2048`.
+/// Enables the batched causal attention of the 30B and 35B resident prefill over the
+/// window `257..=2048`.
 ///
-/// Défaut ON (décision produit 2026-07-05, D-NAPRE-2) : le profileur prouve que
-/// `causal_attention` est le poste n°1 du 30B à 1k (~85 %) ; même dossier pour
-/// le 35B (régression ×2,7 @2k tant qu'il restait sur le `mid` per-query, fix
-/// 2026-07-06). Les kernels réutilisés sont les variantes online-softmax déjà
-/// qualifiées pour le long (d128 pour le 30B, d256 pour le 35B) ; l'ordre de
-/// réduction n'est pas byte-identique au `mid`, donc le flag reste un
-/// kill-switch explicite.
-/// Kill-switch : `SARAGOSSA_RUST_PREFILL_ATTN_BATCH_MID_30B=0`.
+/// Default ON (product decision 2026-07-05, D-NAPRE-2): the profiler proves that
+/// `causal_attention` is the #1 cost of the 30B at 1k (~85%); same file for
+/// the 35B (×2.7 regression @2k while it stayed on the per-query `mid`, fixed
+/// 2026-07-06). The reused kernels are the online-softmax variants already
+/// qualified for the long path (d128 for the 30B, d256 for the 35B); the
+/// reduction order is not byte-identical to `mid`, so the flag stays an
+/// explicit kill-switch.
+/// Kill-switch: `SARAGOSSA_RUST_PREFILL_ATTN_BATCH_MID_30B=0`.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_batch_mid_30b_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_ATTN_BATCH_MID_30B", true))
 }
 
-/// Active le prefill causal Steel/NAX d128/d256 sans sinks, pour tout GQA
-/// entier. Le nom historique du flag reste le kill-switch global.
+/// Enables the Steel/NAX d128/d256 causal prefill without sinks, for any integer
+/// GQA. The historical flag name stays the global kill-switch.
 ///
-/// Défaut ON : cette voie reprend le kernel Steel tuilé (Q/K/V en blocs,
-/// softmax online par tuile KV, causalité par tuile diagonale) pour remplacer le
-/// repli GQA8x4 quand la spécialisation d256 compile sur le GPU courant. Sur le
-/// 27B elle remplace le `mid` per-query (257..=2048) et le `batch_long_d256` :
-/// attention causale 491 → 20 ms à 732 tokens, 9,2 → 1,6 s à 8,3k (M5 Max),
-/// prefill −16 % et −25 %, suites greedy identiques (oracle CPU à 2e-3).
-/// Kill-switch dédié : `SARAGOSSA_RUST_PREFILL_ATTN_STEEL_D256=0`.
+/// Default ON: this path takes the tiled Steel kernel (Q/K/V in blocks,
+/// online softmax per KV tile, causality per diagonal tile) to replace the
+/// GQA8x4 fallback when the d256 specialization compiles on the current GPU. On the
+/// 27B it replaces the per-query `mid` (257..=2048) and the `batch_long_d256`:
+/// causal attention 491 → 20 ms at 732 tokens, 9.2 → 1.6 s at 8.3k (M5 Max),
+/// prefill −16% and −25%, identical greedy sequences (CPU oracle at 2e-3).
+/// Dedicated kill-switch: `SARAGOSSA_RUST_PREFILL_ATTN_STEEL_D256=0`.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_steel_d256_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_ATTN_STEEL_D256", true))
 }
 
-/// Attention causale d128/d256 du prefill sans sinks, pour tout GQA entier, sur les
-/// accélérateurs neuronaux : kernels NAX de MLX (plein d128, dsplit d256),
-/// Q/K/V bf16, accumulation f32. Défaut d256 ON depuis le 2026-10-23
-/// (M5 Max, 27B) : attention 26,6 → 6,7 s
-/// à 32k, TTFT 83 → 63 s ; oracle CPU 2,05e-3. Textes greedy identiques sur 4
-/// contextes sur 7 (4k-32k), les 3 autres divergent sur un near-tie (marges
-/// 0,0001-0,011 contre 2,3 en médiane), même politique que le `batch_long`.
-/// Kill-switch `SARAGOSSA_RUST_PREFILL_ATTN_NAX=0` (Steel f32 en d256, naïf
-/// en d128). La variante d128 compile avec 302=false ; même tolérance oracle
-/// de 1e-3 à entrées bf16 que le d256. Identité greedy d128 non qualifiée
-/// faute de modèle local.
+/// Causal d128/d256 attention of the prefill without sinks, for any integer GQA, on
+/// neural accelerators: MLX NAX kernels (full d128, dsplit d256),
+/// bf16 Q/K/V, f32 accumulation. d256 ON by default since 2026-10-23
+/// (M5 Max, 27B): attention 26.6 → 6.7 s
+/// at 32k, TTFT 83 → 63 s; CPU oracle 2.05e-3. Identical greedy texts on 4
+/// contexts out of 7 (4k-32k), the other 3 diverge on a near-tie (margins
+/// 0.0001-0.011 against 2.3 median), same policy as `batch_long`.
+/// Kill-switch `SARAGOSSA_RUST_PREFILL_ATTN_NAX=0` (Steel f32 at d256, naive
+/// at d128). The d128 variant compiles with 302=false; same oracle tolerance
+/// of 1e-3 at bf16 inputs as d256. d128 greedy identity not qualified
+/// for lack of a local model.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_nax_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_ATTN_NAX", true))
 }
 
-/// Attention des couches pleines flint (sinks, sans fenêtre, d128) sur les
-/// accélérateurs neuronaux quand le K/V de prefill est stocké en bf16 (≥ 16k
-/// par morceaux) : NAX de MLX avec sinks f32, Q converti en bf16, sortie f32.
-/// Défaut ON pour le gain, pas pour la précision. Mesuré le 2026-10-30
-/// (M5 Max, flint-int4) : attention pleine 9,2-10,1 → 2,1-2,4 s et prefill
-/// 38,9-44,3 → 31,0-33,0 s à 29 201 tokens (ABBA) ; 41,3 → 10,3 s et
-/// 109,1 → 76,6 s (−30 %) à 58 829 tokens. À entrées bf16 égales, écart de
-/// 1,1e-4 au CPU et au Steel bf16 (`prefill_sink_nax_matches_steel_and_cpu`),
-/// dû à P arrondi en bf16 et à Q converti. Dérive totale contre le K/V f32 à
-/// 16 400 tokens (`flint_int4_prefill_kv_bf16_store_drift`) : NAX max 5,44
-/// et pire moyenne 0,86 (ligne 3280), contre 2,02 et 0,34 pour le Steel
-/// bf16 : le NAX l'augmente (×2,7 sur la pire ligne), sous l'écart propre de
-/// mlx bf16 à mlx f32 (17 et 2,6), argmax 18/18 et greedy identique. Si le
-/// pipeline ne compile pas (MPP absent avant macOS 26), repli sur le Steel
-/// d128 bf16. Kill-switch `SARAGOSSA_RUST_PREFILL_ATTN_NAX_SINKS=0`.
+/// Attention of the flint full layers (sinks, no window, d128) on
+/// neural accelerators when the prefill K/V is stored in bf16 (≥ 16k
+/// in chunks): MLX NAX with f32 sinks, Q converted to bf16, f32 output.
+/// Default ON for the gain, not for precision. Measured on 2026-10-30
+/// (M5 Max, flint-int4): full attention 9.2-10.1 → 2.1-2.4 s and prefill
+/// 38.9-44.3 → 31.0-33.0 s at 29,201 tokens (ABBA); 41.3 → 10.3 s and
+/// 109.1 → 76.6 s (−30%) at 58,829 tokens. At equal bf16 inputs, a gap of
+/// 1.1e-4 to the CPU and to the bf16 Steel (`prefill_sink_nax_matches_steel_and_cpu`),
+/// due to P rounded to bf16 and to Q converted. Total drift against the f32 K/V at
+/// 16,400 tokens (`flint_int4_prefill_kv_bf16_store_drift`): NAX max 5.44
+/// and worst mean 0.86 (row 3280), against 2.02 and 0.34 for the bf16
+/// Steel: the NAX increases it (×2.7 on the worst row), under the own gap of
+/// mlx bf16 to mlx f32 (17 and 2.6), argmax 18/18 and identical greedy. If the
+/// pipeline does not compile (MPP absent before macOS 26), falls back to the bf16
+/// d128 Steel. Kill-switch `SARAGOSSA_RUST_PREFILL_ATTN_NAX_SINKS=0`.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_nax_sinks_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_ATTN_NAX_SINKS", true))
 }
 
-/// Attention des couches glissantes flint (sinks, fenêtre de 513, d128, K/V
-/// bf16) par le NAX d128 avec fenêtre (constante 305) au lieu du naïf bf16
-/// `attention_prefill_sink_bf16`. Un K/V f32 (prompt sous le seuil du
-/// stockage bf16) garde le naïf f32. Indépendant de
-/// [`prefill_attn_nax_sinks_enabled`]. Mesuré le 2026-10-31 (M5 Max,
-/// flint-int4, sections de profil) : couches glissantes 2,40 → 0,38 s et
-/// prefill 17,7 → 15,7 s à 29 201 tokens (deux passes de chaque),
-/// 5,13 → 0,79 s et 41,5 → 37,3 s à 58 829 tokens. À entrées bf16 égales,
-/// écart ≤ 1,1e-4 au CPU et au naïf bf16
-/// (`prefill_sink_nax_window_matches_naive_and_cpu`). Dérive contre le naïf
-/// bf16 à 16 400 tokens (`flint_int4_prefill_nax_window_drift`) : max 3,57
-/// et pire moyenne 0,34 sur les logits, argmax 18/18, greedy identique.
+/// Attention of the flint sliding layers (sinks, window of 513, d128, bf16
+/// K/V) through the d128 NAX with window (constant 305) instead of the bf16 naive
+/// `attention_prefill_sink_bf16`. An f32 K/V (prompt under the bf16
+/// storage threshold) keeps the f32 naive. Independent of
+/// [`prefill_attn_nax_sinks_enabled`]. Measured on 2026-10-31 (M5 Max,
+/// flint-int4, profile sections): sliding layers 2.40 → 0.38 s and
+/// prefill 17.7 → 15.7 s at 29,201 tokens (two passes of each),
+/// 5.13 → 0.79 s and 41.5 → 37.3 s at 58,829 tokens. At equal bf16 inputs,
+/// gap ≤ 1.1e-4 to the CPU and to the bf16 naive
+/// (`prefill_sink_nax_window_matches_naive_and_cpu`). Drift against the bf16
+/// naive at 16,400 tokens (`flint_int4_prefill_nax_window_drift`): max 3.57
+/// and worst mean 0.34 on the logits, argmax 18/18, identical greedy.
 /// Kill-switch
 /// `SARAGOSSA_RUST_PREFILL_ATTN_NAX_WINDOW=0`.
 #[cfg(gpu_metal)]
@@ -1715,69 +1717,69 @@ pub(crate) fn prefill_attn_nax_window_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_ATTN_NAX_WINDOW", true))
 }
 
-/// Attention full en lignes de la vérification (MTP, lookup, DFlash) sur les
-/// accélérateurs neuronaux (défaut ON depuis le 2026-11-02, mesures des 1er
-/// et 2 nov., kill-switch `SARAGOSSA_RUST_VERIFY_ROWS_NAX=0`) : le préfixe
-/// passe par le NAX du prefill en split-K (Q packé en bf16, une tuile par
-/// tête KV), la diagonale et la fusion par un kernel scalaire. Périmètre :
-/// d128/d256, KV bf16 dense, sans fenêtre ni sinks, longueur ≥ seuil du
-/// 2-passes et ≥ [`verify_rows_nax_min_len`], au moins 2 lignes (à 1 ligne le 2-passes,
-/// limité par la bande passante, reste plus rapide). Hors périmètre, ou si
-/// le NAX ne compile pas, repli sur le 2-passes en lignes. Attention seule
-/// (bench `bench_rows_attention_long_context`, 16 couches, M5 Max) à 32k :
-/// 2 lignes 7,5 → 6,7 ms, 3 lignes 10,0 → 6,8, 8 lignes 24,6 → 7,4 ; à 64k,
-/// 8 lignes 48,1 → 12,8 ms. De bout en bout (27B, 400 tokens greedy, même
-/// binaire, 2026-11-01) : DFlash code 32k 37,7 → 46,2 tok/s (vérification
-/// 86 → 68 ms par tour), prose 32k 34,9 → 44,2, code 64k 18,5 → 28,8
-/// (117 → 73 ms) ; MTP 39,8 → 40,3, 37,1 → 38,1 et 28,4 → 30,5 tok/s.
-/// Textes identiques dans les 6 cas. Écart à l'oracle CPU f64 à entrées
-/// égales ≤ 2,3e-5 (`verify_rows_nax_matches_cpu_oracle`) ; flag actif, le
-/// chemin en lignes n'est plus bit-identique à la boucle par ligne.
-/// Matrice serve (MTP, 27B 4 bits, même binaire, flag 0 → 1) : intégrité
-/// 4/4 dans les 12 runs 32k/64k/115k × 2 contextes, TTFT inchangé, decode
-/// 32k 33,9 → 34,4 et 32,7 → 33,9, 64k 27,4 → 29,5 et 26,9 → 28,6, 115k
-/// 21,6 → 24,0 et 22,9 → 25,1 tok/s ; textes identiques dans 4 cas, les deux
-/// autres divergent après ~670 caractères sur un quasi-ex aequo.
-/// Sous [`verify_rows_nax_min_len`] (16k), le 2-passes reste en place : le MTP
-/// échantillonné à 4k y perdait jusqu'à 7 %. Lookup non mesuré à part.
+/// Row full attention of the verification (MTP, lookup, DFlash) on
+/// neural accelerators (default ON since 2026-11-02, measurements of 1 and
+/// 2 Nov, kill-switch `SARAGOSSA_RUST_VERIFY_ROWS_NAX=0`): the prefix
+/// goes through the prefill NAX in split-K (Q packed in bf16, one tile per
+/// KV head), the diagonal and the merge through a scalar kernel. Scope:
+/// d128/d256, dense bf16 KV, no window or sinks, length ≥ the
+/// 2-pass threshold and ≥ [`verify_rows_nax_min_len`], at least 2 rows (at 1 row the 2-pass,
+/// bandwidth-bound, stays faster). Outside the scope, or if
+/// the NAX does not compile, falls back to the row 2-pass. Attention alone
+/// (bench `bench_rows_attention_long_context`, 16 layers, M5 Max) at 32k:
+/// 2 rows 7.5 → 6.7 ms, 3 rows 10.0 → 6.8, 8 rows 24.6 → 7.4; at 64k,
+/// 8 rows 48.1 → 12.8 ms. End to end (27B, 400 greedy tokens, same
+/// binary, 2026-11-01): DFlash code 32k 37.7 → 46.2 tok/s (verification
+/// 86 → 68 ms per turn), prose 32k 34.9 → 44.2, code 64k 18.5 → 28.8
+/// (117 → 73 ms); MTP 39.8 → 40.3, 37.1 → 38.1 and 28.4 → 30.5 tok/s.
+/// Identical texts in all 6 cases. Gap to the f64 CPU oracle at equal inputs
+/// ≤ 2.3e-5 (`verify_rows_nax_matches_cpu_oracle`); with the flag on, the
+/// row path is no longer bit-identical to the per-row loop.
+/// Serve matrix (MTP, 27B 4 bits, same binary, flag 0 → 1): integrity
+/// 4/4 in the 12 runs 32k/64k/115k × 2 contexts, TTFT unchanged, decode
+/// 32k 33.9 → 34.4 and 32.7 → 33.9, 64k 27.4 → 29.5 and 26.9 → 28.6, 115k
+/// 21.6 → 24.0 and 22.9 → 25.1 tok/s; identical texts in 4 cases, the other
+/// two diverge after ~670 characters on a near-tie.
+/// Under [`verify_rows_nax_min_len`] (16k), the 2-pass stays in place: the sampled
+/// MTP at 4k lost up to 7% there. Lookup not measured separately.
 #[cfg(gpu_metal)]
 pub(crate) fn verify_rows_nax_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_VERIFY_ROWS_NAX", true))
 }
 
-/// Préfixe NAX en lignes pour les vérifications **greedy**
-/// (`SARAGOSSA_RUST_VERIFY_ROWS_NAX_GREEDY`, défaut ON, comportement
-/// inchangé). Coupé, une vérification greedy (tête argmax, cycles MTP
-/// fusionnés) garde le 2-passes en lignes, bit-identique au pas mono-ligne,
-/// tandis que l'échantillonné garde le NAX. La politique est posée par
-/// requête (portée `install_verify_greedy_scope` à l'encodage), pas par
-/// variable d'environnement. Coût attendu d'après les mesures du 1er nov.
-/// ci-dessus : DFlash greedy −18 à −36 % à partir de 32k, MTP −1 à −7 %.
+/// NAX row prefix for **greedy** verifications
+/// (`SARAGOSSA_RUST_VERIFY_ROWS_NAX_GREEDY`, default ON, behavior
+/// unchanged). When off, a greedy verification (argmax head, merged
+/// MTP cycles) keeps the row 2-pass, bit-identical to the single-row step,
+/// while the sampled one keeps the NAX. The policy is set per
+/// request (scope `install_verify_greedy_scope` at encoding), not by
+/// environment variable. Expected cost from the measurements of 1 Nov
+/// above: DFlash greedy −18 to −36% from 32k, MTP −1 to −7%.
 #[cfg(gpu_metal)]
 pub(crate) fn verify_rows_nax_greedy_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_VERIFY_ROWS_NAX_GREEDY", true))
 }
 
-/// Vérification greedy stricte (`SARAGOSSA_RUST_VERIFY_STRICT=1`, défaut OFF) :
-/// sous la portée greedy, chaque ligne vérifiée rend les bits du pas mono-ligne.
-/// Le préfixe NAX en lignes est coupé et les matmuls u4 gs64 de 3 à 16 lignes
-/// passent par le qmv-T exact au lieu du skinny (MMA bf16 hi+lo, non exact dès
-/// 5 lignes). Sans `SARAGOSSA_RUST_DFLASH_TREE`, l'arbre DFlash greedy passe à B = 3
-/// ([`DFLASH_TREE_STRICT_DEFAULT_BUDGET`]). Le défaut reste le chemin rapide, à
-/// identité greedy approchée.
+/// Strict greedy verification (`SARAGOSSA_RUST_VERIFY_STRICT=1`, default OFF):
+/// under the greedy scope, each verified row returns the bits of the single-row step.
+/// The NAX row prefix is off and the u4 gs64 matmuls of 3 to 16 rows
+/// go through the exact qmv-T instead of the skinny (bf16 hi+lo MMA, not exact from
+/// 5 rows). Without `SARAGOSSA_RUST_DFLASH_TREE`, the greedy DFlash tree goes to B = 3
+/// ([`DFLASH_TREE_STRICT_DEFAULT_BUDGET`]). The default stays the fast path, with
+/// approximate greedy identity.
 #[cfg(gpu_metal)]
 pub(crate) fn verify_strict_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_VERIFY_STRICT", false))
 }
 
-/// Contexte minimal du préfixe NAX en lignes
-/// (`SARAGOSSA_RUST_VERIFY_ROWS_NAX_MIN_LEN`, défaut 16384, le seuil greedy
-/// bf16) : MTP échantillonné à 4k (KV bf16 dès le prompt court, même binaire,
-/// 2026-11-02) code 47,4/45,0 → 44,1/41,7 tok/s, prose inchangée ; le gain
-/// n'est mesuré qu'à partir de 32k. Le 2-passes reste en deçà.
+/// Minimum context of the NAX row prefix
+/// (`SARAGOSSA_RUST_VERIFY_ROWS_NAX_MIN_LEN`, default 16384, the greedy
+/// bf16 threshold): sampled MTP at 4k (bf16 KV from the short prompt, same binary,
+/// 2026-11-02) code 47.4/45.0 → 44.1/41.7 tok/s, prose unchanged; the gain
+/// is only measured from 32k. The 2-pass stays below.
 #[cfg(gpu_metal)]
 pub(crate) fn verify_rows_nax_min_len() -> usize {
     static TOKENS: OnceLock<usize> = OnceLock::new();
@@ -1788,13 +1790,13 @@ pub(crate) fn verify_rows_nax_min_len() -> usize {
     })
 }
 
-/// Nombre visé de blocs split-K du préfixe NAX en lignes
-/// (`SARAGOSSA_RUST_VERIFY_ROWS_NAX_BLOCKS`, défaut 128) : assez de
-/// threadgroups pour remplir le GPU, sans que les partiels f32 pèsent autant
-/// que le K/V relu (25 Mo contre 128 Mo de K/V par couche à 32k, 8 lignes).
-/// Mesuré le 2026-11-01 (M5 Max, 24/4 têtes d256, 16 couches, 8 lignes) :
-/// 32 → 8,45 ms, 64 → 7,62, 128 → 7,43, 256 → 8,59 à 32k ; 128 aussi le
-/// meilleur à 64k (12,8 ms).
+/// Target number of split-K blocks of the NAX row prefix
+/// (`SARAGOSSA_RUST_VERIFY_ROWS_NAX_BLOCKS`, default 128): enough
+/// threadgroups to fill the GPU, without the f32 partials weighing as much
+/// as the reread K/V (25 MB against 128 MB of K/V per layer at 32k, 8 rows).
+/// Measured on 2026-11-01 (M5 Max, 24/4 d256 heads, 16 layers, 8 rows):
+/// 32 → 8.45 ms, 64 → 7.62, 128 → 7.43, 256 → 8.59 at 32k; 128 also the
+/// best at 64k (12.8 ms).
 #[cfg(gpu_metal)]
 pub(crate) fn verify_rows_nax_blocks() -> usize {
     static BLOCKS: OnceLock<usize> = OnceLock::new();
@@ -1806,12 +1808,12 @@ pub(crate) fn verify_rows_nax_blocks() -> usize {
     })
 }
 
-/// Ordre de la grille du NAX d256 : `SARAGOSSA_RUST_PREFILL_ATTN_NAX_GRID` =
-/// `head` (défaut, `(H, NQ)`, la tête la plus rapide : les têtes Q d'un groupe
-/// KV partent côte à côte et partagent les tuiles K/V en cache) ou `seq`
-/// (`(NQ, H)`, ancien ordre). Calcul par threadgroup identique, sortie
-/// bit-identique (`nax_d256_head_major_grid_is_bit_identical`). Mesuré sur le
-/// 27B : TTFT 256k 756,4 → 750,0 s, neutre à 64k, textes identiques.
+/// Grid order of the d256 NAX: `SARAGOSSA_RUST_PREFILL_ATTN_NAX_GRID` =
+/// `head` (default, `(H, NQ)`, the fastest head: the Q heads of a KV
+/// group start side by side and share the K/V tiles in cache) or `seq`
+/// (`(NQ, H)`, old order). Same per-threadgroup computation, bit-identical
+/// output (`nax_d256_head_major_grid_is_bit_identical`). Measured on the
+/// 27B: TTFT 256k 756.4 → 750.0 s, neutral at 64k, identical texts.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_nax_head_major() -> bool {
     static HEAD: OnceLock<bool> = OnceLock::new();
@@ -1821,11 +1823,11 @@ pub(crate) fn prefill_attn_nax_head_major() -> bool {
     })
 }
 
-/// Tuilage du NAX d256 : `SARAGOSSA_RUST_PREFILL_ATTN_NAX_VARIANT` = `bq64`
-/// (défaut, BQ=64 BK=32), `bk64` (BK=64) ou `bq128` (BQ=128, WM=8) ; toute
-/// autre valeur garde `bq64`. Écarts à l'oracle CPU et à `bq64` mesurés par
-/// `nax_d256_variants_match_cpu_oracle`. Écartés au bench 64k du 27B : `bk64`
-/// +27 % de TTFT et texte différent, `bq128` +1 %.
+/// Tiling of the d256 NAX: `SARAGOSSA_RUST_PREFILL_ATTN_NAX_VARIANT` = `bq64`
+/// (default, BQ=64 BK=32), `bk64` (BK=64) or `bq128` (BQ=128, WM=8); any
+/// other value keeps `bq64`. Gaps to the CPU oracle and to `bq64` measured by
+/// `nax_d256_variants_match_cpu_oracle`. Discarded in the 27B 64k bench: `bk64`
+/// +27% TTFT and different text, `bq128` +1%.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_attn_nax_variant() -> Option<&'static str> {
     static VARIANT: OnceLock<Option<String>> = OnceLock::new();
@@ -1837,32 +1839,32 @@ pub(crate) fn prefill_attn_nax_variant() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Miroir bf16 persistant du K/V full-attention pendant le prefill résident
-/// par morceaux : `SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR=1` ne convertit que
-/// les lignes nouvelles au lieu de tout le préfixe à chaque morceau (~1,7 To
-/// de trafic à 256k). Même conversion après RoPE : sorties et K/V
-/// bit-identiques (`prefill_resident_chunked_matches_single_chunk`). Coûte
-/// 1 Gio par couche full-attention à 256k sur le 27B (16 Gio) pour un gain
-/// mesuré de 3,4 s sur 750 s à 256k, neutre à 64k : reste opt-in.
+/// Persistent bf16 mirror of the full-attention K/V during the chunked
+/// resident prefill: `SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR=1` converts only
+/// the new rows instead of the whole prefix at each chunk (~1.7 TB
+/// of traffic at 256k). Same conversion after RoPE: outputs and K/V
+/// bit-identical (`prefill_resident_chunked_matches_single_chunk`). Costs
+/// 1 GiB per full-attention layer at 256k on the 27B (16 GiB) for a
+/// measured gain of 3.4 s out of 750 s at 256k, neutral at 64k: stays opt-in.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_kv_bf16_mirror_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR", false))
 }
 
-/// Stocke en bf16 le K/V full-attention du prefill résident par morceaux,
-/// au lieu du f32. Seulement si le NAX causal (d256, ou d128 sans sinks) lit
-/// déjà ce K/V en bf16 et que
-/// l'arène de decode sera bf16 (prompt ≥ [`kv_bf16_greedy_min_tokens`], ni
-/// `SARAGOSSA_RUST_KV_BF16=0` ni KV quantifié) : sorties du prefill et arène
-/// bit-identiques, 2 octets au lieu de 4 par valeur. Défaut ON depuis le
-/// 2026-10-29 (serve AR, M5 Max, 27B 4 bits, empreinte `footprint`) : pic
-/// 32k 25 → 23 Go, 115k 41 → 34 Go, 256k 67 → 51 Go ; TTFT et decode
-/// inchangés au bruit près, textes identiques. Les lecteurs f32 (attention
-/// CPU de repli, arène f32 d'une queue de moins de
-/// [`prefix_extend_resident_min_tokens`] tokens ou boucle DFlash CPU) voient alors le
-/// préfixe arrondi ; l'attention CPU élargit alors tout le KV à chaque token.
-/// Les couches à sinks (flint) n'y entrent qu'avec
+/// Stores the full-attention K/V of the chunked resident prefill in bf16,
+/// instead of f32. Only if the causal NAX (d256, or d128 without sinks) already
+/// reads this K/V in bf16 and
+/// the decode arena will be bf16 (prompt ≥ [`kv_bf16_greedy_min_tokens`], neither
+/// `SARAGOSSA_RUST_KV_BF16=0` nor quantized KV): prefill outputs and arena
+/// bit-identical, 2 bytes instead of 4 per value. Default ON since
+/// 2026-10-29 (serve AR, M5 Max, 27B 4 bits, `footprint` footprint): peak
+/// 32k 25 → 23 GB, 115k 41 → 34 GB, 256k 67 → 51 GB; TTFT and decode
+/// unchanged within noise, identical texts. The f32 readers (fallback CPU
+/// attention, f32 arena of a tail shorter than
+/// [`prefix_extend_resident_min_tokens`] tokens or CPU DFlash loop) then see the
+/// rounded prefix; the CPU attention then widens the whole KV at every token.
+/// The sink layers (flint) only enter with
 /// [`flint_prefill_kv_bf16_store_enabled`].
 /// Kill-switch `SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0`.
 #[cfg(gpu_metal)]
@@ -1871,17 +1873,17 @@ pub(crate) fn prefill_kv_bf16_store_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_KV_BF16_STORE", true))
 }
 
-/// Étend le stockage bf16 du K/V de prefill
-/// ([`prefill_kv_bf16_store_enabled`], qui reste un kill-switch global) aux
-/// modèles à sinks (flint), lus par les jumeaux bf16 des kernels à sinks ;
-/// l'arène de decode adopte alors ce K/V au lieu de le recopier. Contrairement
-/// au NAX, qui lisait déjà ces octets en bf16, l'arrondi change les K/V lus,
-/// le morceau courant compris : le greedy peut diverger sur des quasi-égalités
-/// (5 prompts de 32k à 64k, divergences de formulation dans le raisonnement).
-/// Mesuré le 2026-10-30 en serve sur flint-int4, 7 contextes de 32k à 115k :
-/// intégrité 4/4 partout comme en f32, pic 31 → 26 Go à 32k, 39 → 30 Go à
-/// 64k, 52 → 35 Go à 115k, TTFT −3 à −8 %, decode inchangé. Écarts de logits
-/// cités par `flint_int4_prefill_kv_bf16_store_drift`.
+/// Extends the bf16 storage of the prefill K/V
+/// ([`prefill_kv_bf16_store_enabled`], which stays a global kill-switch) to
+/// sink models (flint), read by the bf16 twins of the sink kernels;
+/// the decode arena then adopts this K/V instead of copying it. Unlike
+/// the NAX, which already read these bytes in bf16, the rounding changes the K/V read,
+/// the current chunk included: greedy can diverge on near-ties
+/// (5 prompts from 32k to 64k, phrasing divergences in the reasoning).
+/// Measured on 2026-10-30 in serve on flint-int4, 7 contexts from 32k to 115k:
+/// integrity 4/4 everywhere as in f32, peak 31 → 26 GB at 32k, 39 → 30 GB at
+/// 64k, 52 → 35 GB at 115k, TTFT −3 to −8%, decode unchanged. Logit gaps
+/// cited by `flint_int4_prefill_kv_bf16_store_drift`.
 ///
 /// One flag for every family: `SARAGOSSA_RUST_PREFILL_KV_BF16_STORE=0` turns
 /// it off everywhere. The deprecated `SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE`
@@ -1898,33 +1900,33 @@ pub(crate) fn flint_prefill_kv_bf16_store_enabled() -> bool {
     })
 }
 
-/// GEMM NA u4 tuilé bf16×3 pour les petites projections de flint (expert
-/// partagé 2048↔1024, k/v 2048→512) au prefill, au lieu du qmv f32. Le
-/// plancher 2048 reste en place pour Qwen et Gemma.
+/// Tiled bf16×3 NA u4 GEMM for the small flint projections (shared
+/// expert 2048↔1024, k/v 2048→512) at prefill, instead of the f32 qmv. The
+/// 2048 floor stays in place for Qwen and Gemma.
 ///
-/// Active par défaut (bf16×3).
-/// NOTE: Mesuré le 31 oct. 2026 sur flint-int4 (M5 Max). Prefill seul : 32k
-/// 15,6 → 10,7 s, 64k 38,4 → 28,7 s. Serve, même binaire, flag 0 puis 1 :
-/// TTFT 32k 13,2 / 13,7 / 16,0 → 9,9 / 11,5 / 11,4 s, 64k 35,8 → 27,0 s,
-/// 115k 77,9 → 62,1 s, intégrité 4/4 sur les six contextes, decode et pic
-/// mémoire inchangés. Le bf16×3 colle à la référence f32 (écart relatif
-/// ~5e-7) ; oracle mlx du prompt long 2,32 / 0,33 au pire contre 2,51 / 0,42
-/// pour le qmv (11,8 / 1,92 avec l'ancien GEMM bf16). Le greedy de code 16k
-/// change au premier token, une quasi-égalité (marge 0,40) que le qmv seul
-/// tranche aussi autrement avec des morceaux de prefill de 2048 au lieu de
+/// On by default (bf16×3).
+/// NOTE: Measured on 31 Oct 2026 on flint-int4 (M5 Max). Prefill only: 32k
+/// 15.6 → 10.7 s, 64k 38.4 → 28.7 s. Serve, same binary, flag 0 then 1:
+/// TTFT 32k 13.2 / 13.7 / 16.0 → 9.9 / 11.5 / 11.4 s, 64k 35.8 → 27.0 s,
+/// 115k 77.9 → 62.1 s, integrity 4/4 on the six contexts, decode and peak
+/// memory unchanged. The bf16×3 sticks to the f32 reference (relative gap
+/// ~5e-7); long-prompt mlx oracle 2.32 / 0.33 at worst against 2.51 / 0.42
+/// for the qmv (11.8 / 1.92 with the old bf16 GEMM). The 16k code greedy
+/// changes at the first token, a near-tie (margin 0.40) that the qmv alone
+/// also settles differently with prefill chunks of 2048 instead of
 /// 4096.
 ///
-/// Petites projections u4 sous le plancher (512 au lieu de 2048) servies par
-/// le GEMM NA tuilé à lhs f32 scindé, pour les Qwen et Gemma
-/// (`SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM`). Au prefill du 35B-A3B, l'expert
-/// partagé (2048→512→2048) et k/v (2048→512) quittent le qmv ligne à ligne.
+/// Small u4 projections under the floor (512 instead of 2048) served by
+/// the tiled NA GEMM with split f32 lhs, for Qwen and Gemma
+/// (`SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM`). At the 35B-A3B prefill, the shared
+/// expert (2048→512→2048) and k/v (2048→512) leave the row-by-row qmv.
 ///
-/// Défaut bf16×4 sur les Qwen MoE seuls (`qwen_moe`), désactivé ailleurs.
-/// `=0` coupe, `=1` ou `=x4` force le bf16×4 (lo·lo compris), `=x3` le
-/// bf16×3. Mesures 35B-A3B (M5 Max, 2026-11-20, docs/perf/qwen-small-nax-gemm.md) :
-/// prefill 4096 1082 → 907 ms et 16384 5020 → 4223 ms (ABBA ×3), KL corpus
-/// 0,01037 → 0,01003, Δ apparié −3,3 % d'IC95 [−0,0020 ; +0,0013], dans le
-/// bruit des perturbations neutres (−6 % à +13 %).
+/// Default bf16×4 on Qwen MoE only (`qwen_moe`), off elsewhere.
+/// `=0` turns it off, `=1` or `=x4` forces bf16×4 (lo·lo included), `=x3`
+/// bf16×3. 35B-A3B measurements (M5 Max, 2026-11-20, docs/perf/qwen-small-nax-gemm.md):
+/// prefill 4096 1082 → 907 ms and 16384 5020 → 4223 ms (ABBA ×3), corpus KL
+/// 0.01037 → 0.01003, paired Δ −3.3% with 95% CI [−0.0020; +0.0013], within the
+/// noise of neutral perturbations (−6% to +13%).
 ///
 /// One flag for every family, `SARAGOSSA_RUST_SMALL_NAX_GEMM=0|1|x3|x4`, with
 /// a per-family default: bf16×3 on Flint, bf16×4 on Qwen MoE, off elsewhere.
@@ -1996,45 +1998,45 @@ pub(crate) enum SmallNaxFamily {
     Other,
 }
 
-/// Variante du GEMM tuilé u4 à lhs f32 scindé hi + lo.
+/// Variant of the tiled u4 GEMM with split hi + lo f32 lhs.
 #[cfg(gpu_metal)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SmallNaxGemm {
-    /// hi·hi + hi·lo + lo·hi (lo·lo abandonné, ~2⁻¹⁶).
+    /// hi·hi + hi·lo + lo·hi (lo·lo dropped, ~2⁻¹⁶).
     X3,
-    /// Les quatre produits.
+    /// The four products.
     X4,
 }
 
-/// GEMM NA u4 tuilé bf16×3, au lieu du qmv f32, pour les seules projections
-/// k/v des couches full-attention du modèle cible quand c'est un Qwen dense
-/// (sans experts ni sinks) à k/v 5120→1024 en u4 gs64, comme Qwen3.8 27B.
-/// L'autorisation suit l'identité des poids k/v, pas leur forme : tête MTP,
-/// drafter DFlash, beta/alpha et experts partagés de Qwen 30B et Qwen3-Next
-/// gardent le qmv. Seul le chemin owned (prefill cible) la consulte.
+/// Tiled bf16×3 NA u4 GEMM, instead of the f32 qmv, for only the k/v
+/// projections of the full-attention layers of the target model when it is a dense Qwen
+/// (no experts or sinks) with k/v 5120→1024 in u4 gs64, like Qwen3.8 27B.
+/// The authorization follows the identity of the k/v weights, not their shape: MTP head,
+/// DFlash drafter, beta/alpha and shared experts of Qwen 30B and Qwen3-Next
+/// keep the qmv. Only the owned path (target prefill) consults it.
 ///
-/// Actif par défaut, kill-switch `SARAGOSSA_RUST_QWEN_KV_NAX_X3=0`.
-/// NOTE: Mesuré le 31 oct. 2026 sur Qwen3.8-27B-4bit (M5 Max), prefill seul
-/// 32k : section qkv 4,0 → 2,3-2,4 s ; prefill 53,6 → 51,5 s en moyenne sur
-/// trois paires sans profil (bruit ±1,5 s). Le bf16×3 colle à la référence
-/// f64 (écart relatif 1,7e-7). Greedy 128 tokens identiques à 4k et 16k ; à
-/// 32k, divergence au pas 17 sur une quasi-égalité (marge qmv 0,013, dérive
-/// du pas 0,09), dérive max 1,32 et argmax forcé 127/128. Le qmv seul est
-/// bit-identique entre morceaux de 4096 et 2048 : ce bruit ne situe rien ici.
+/// On by default, kill-switch `SARAGOSSA_RUST_QWEN_KV_NAX_X3=0`.
+/// NOTE: Measured on 31 Oct 2026 on Qwen3.8-27B-4bit (M5 Max), prefill only
+/// 32k: qkv section 4.0 → 2.3-2.4 s; prefill 53.6 → 51.5 s on average over
+/// three pairs without profile (noise ±1.5 s). The bf16×3 sticks to the
+/// f64 reference (relative gap 1.7e-7). 128 identical greedy tokens at 4k and 16k; at
+/// 32k, divergence at step 17 on a near-tie (qmv margin 0.013, step
+/// drift 0.09), max drift 1.32 and forced argmax 127/128. The qmv alone is
+/// bit-identical between chunks of 4096 and 2048: this noise locates nothing here.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen_kv_nax_x3_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_QWEN_KV_NAX_X3", true))
 }
 
-/// K/V des couches glissantes à sinks (flint) borné à leur fenêtre : le
-/// prefill résident ne garde que les `window` dernières lignes de chaque
-/// couche fenêtrée (buffer de `2 × window + morceau` lignes, queue recopiée
-/// entre morceaux, base absolue tenue côté hôte), et le cache CPU, ses
-/// snapshots et l'arène de decode n'en tiennent que la queue. Les kernels
-/// lisent les mêmes lignes dans le même ordre : sortie bit-identique au K/V
-/// plein, en f32 comme en bf16. Sur flint-int4 (35 couches glissantes), le
-/// K/V bf16 retenu passe de ≈ 7,7 Gio à ≈ 0,3 Gio à 115k tokens.
+/// K/V of the sliding sink layers (flint) bounded to their window: the
+/// resident prefill keeps only the last `window` rows of each
+/// windowed layer (buffer of `2 × window + chunk` rows, tail copied
+/// between chunks, absolute base held on the host side), and the CPU cache, its
+/// snapshots and the decode arena only hold the tail. The kernels
+/// read the same rows in the same order: output bit-identical to the full
+/// K/V, in f32 as in bf16. On flint-int4 (35 sliding layers), the retained
+/// bf16 K/V goes from ≈ 7.7 GiB to ≈ 0.3 GiB at 115k tokens.
 /// Kill-switch `SARAGOSSA_RUST_FLINT_WINDOW_KV=0`.
 #[cfg(gpu_metal)]
 pub(crate) fn flint_window_kv_enabled() -> bool {
@@ -2042,11 +2044,11 @@ pub(crate) fn flint_window_kv_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FLINT_WINDOW_KV", true))
 }
 
-/// Suffixe minimal (tokens) pour prolonger un préfixe en cache par le prefill
-/// résident par morceaux plutôt que par l'extension en lignes. Mesuré le
-/// 2026-10-25 (serve AR, 27B 4 bits, préfixe ~10k) : égalité jusqu'à 16 tokens
-/// (recopie du KV du préfixe vers le GPU), puis 342 contre 372 ms à 32, 450
-/// contre 591 ms à 128 et 5,7 contre 12,4 s à 3,5k.
+/// Minimum suffix (tokens) to extend a cached prefix through the chunked
+/// resident prefill rather than the row extension. Measured on
+/// 2026-10-25 (serve AR, 27B 4 bits, prefix ~10k): equal up to 16 tokens
+/// (copy of the prefix KV to the GPU), then 342 against 372 ms at 32, 450
+/// against 591 ms at 128 and 5.7 against 12.4 s at 3.5k.
 /// `SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT_MIN`.
 #[cfg(gpu_metal)]
 pub(crate) fn prefix_extend_resident_min_tokens() -> usize {
@@ -2058,12 +2060,12 @@ pub(crate) fn prefix_extend_resident_min_tokens() -> usize {
     })
 }
 
-/// Réglage `SARAGOSSA_RUST_PREFIX_ALIGN` des reprises du prefill résident.
-/// `None` : alignement automatique, choisi par modèle
-/// ([`prefix_align_for_model`]). `Some(None)` : coupé (`0`), reprises à la
-/// longueur exacte du préfixe (écart au near-tie près). `Some(Some(n))` :
-/// alignement explicite, multiple de 16. Une valeur invalide avertit une fois
-/// sur stderr et garde le choix automatique.
+/// Setting `SARAGOSSA_RUST_PREFIX_ALIGN` of the resident prefill resumes.
+/// `None`: automatic alignment, chosen per model
+/// ([`prefix_align_for_model`]). `Some(None)`: off (`0`), resumes at the
+/// exact prefix length (gap down to the near-tie). `Some(Some(n))`:
+/// explicit alignment, multiple of 16. An invalid value warns once
+/// on stderr and keeps the automatic choice.
 fn prefix_align_setting() -> Option<Option<usize>> {
     #[cfg(test)]
     if let Some(align) = PREFIX_ALIGN_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -2084,12 +2086,12 @@ fn prefix_align_setting() -> Option<Option<usize>> {
             {
                 Some(rows) => Some(Some(rows)),
                 None => {
-                    // Lu une seule fois (OnceLock) : l'avertissement l'est aussi.
+                    // Read only once (OnceLock): the warning is too.
                     use std::io::Write as _;
                     let _ = writeln!(
                         std::io::stderr(),
-                        "saragossa: SARAGOSSA_RUST_PREFIX_ALIGN={value:?} invalide \
-                         (0, ou multiple de 16 d'au moins 16) : alignement automatique"
+                        "saragossa: SARAGOSSA_RUST_PREFIX_ALIGN={value:?} invalid \
+                         (0, or a multiple of 16 that is at least 16): automatic alignment"
                     );
                     None
                 }
@@ -2098,9 +2100,9 @@ fn prefix_align_setting() -> Option<Option<usize>> {
     })
 }
 
-/// Alignement et queue minimale (tokens) des frontières de morceaux du
-/// prefill résident : 64 et 64, sauf alignement coupé. Un multiple de 64 est
-/// aussi aligné pour un modèle à 16.
+/// Alignment and minimum tail (tokens) of the chunk boundaries of the
+/// resident prefill: 64 and 64, unless alignment is off. A multiple of 64 is
+/// also aligned for a model at 16.
 #[must_use]
 pub fn prefix_align() -> Option<(usize, usize)> {
     match prefix_align_setting() {
@@ -2109,14 +2111,14 @@ pub fn prefix_align() -> Option<(usize, usize)> {
     }
 }
 
-/// Alignement et queue minimale (tokens) des reprises du cache de préfixe et
-/// des blocs de serve pour un modèle. Le gated delta NAX découpe la récurrence
-/// en blocs de 16 depuis le début de chaque appel, et les GEMM changent de
-/// noyau sous 32 (quantifié) ou 64 (dense bf16, `dense_bf16_gemm`) lignes :
-/// une reprise alignée suivie d'au moins `tail` lignes calcule chaque position
-/// avec les mêmes noyaux, dans le même ordre, que le prefill à froid. Auto :
-/// (64, 64) si une projection dense bf16 prend le GEMM, (16, 32) sinon ; une
-/// valeur explicite `n` donne (n, max(n, 32)).
+/// Alignment and minimum tail (tokens) of the prefix cache resumes and
+/// of the serve blocks for a model. The NAX gated delta splits the recurrence
+/// into blocks of 16 from the start of each call, and the GEMMs change
+/// kernel under 32 (quantized) or 64 (dense bf16, `dense_bf16_gemm`) rows:
+/// an aligned resume followed by at least `tail` rows computes each position
+/// with the same kernels, in the same order, as the cold prefill. Auto:
+/// (64, 64) if a dense bf16 projection takes the GEMM, (16, 32) otherwise; an explicit
+/// value `n` gives (n, max(n, 32)).
 #[must_use]
 pub fn prefix_align_for_model(dense_bf16_gemm: bool) -> Option<(usize, usize)> {
     let align = match prefix_align_setting() {
@@ -2133,8 +2135,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Exécute `run` avec l'alignement `align` (`None` : reprises à la longueur
-/// exacte, comme `SARAGOSSA_RUST_PREFIX_ALIGN=0`) sur le thread courant.
+/// Runs `run` with alignment `align` (`None`: resumes at the exact
+/// length, like `SARAGOSSA_RUST_PREFIX_ALIGN=0`) on the current thread.
 #[cfg(test)]
 pub(crate) fn with_prefix_align_for_test<R>(align: Option<usize>, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<Option<usize>>);
@@ -2147,29 +2149,29 @@ pub(crate) fn with_prefix_align_for_test<R>(align: Option<usize>, run: impl FnOn
     run()
 }
 
-/// Alignement par défaut de [`prefix_align`].
+/// Default alignment of [`prefix_align`].
 pub const PREFIX_ALIGN_ROWS: usize = 64;
 
-/// Récurrence gated delta du prefill linéaire (16/48 têtes, dk = dv =
-/// 128, état f32) sur les accélérateurs neuronaux : noyau
-/// `gated_delta_fused_nax` de MLX figé. Défaut ON depuis le 2026-10-25 (M5 Max,
-/// 27B 4 bits) : prefill 32k 588-598 → 630-651 tok/s, TTFT serve 32k 55,8 →
-/// 52,2 s ; oracle naïf 3,8e-4. Textes greedy AR identiques à 16k et 32k, celui
-/// de 8k diverge au 1 775e caractère sur 1 783 (fin de phrase, near-tie
-/// présumé). Kill-switch `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` (retour au
-/// séquentiel). Le cas 16/32 exige aussi `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1`.
+/// Gated delta recurrence of the linear prefill (16/48 heads, dk = dv =
+/// 128, f32 state) on neural accelerators: frozen MLX kernel
+/// `gated_delta_fused_nax`. Default ON since 2026-10-25 (M5 Max,
+/// 27B 4 bits): prefill 32k 588-598 → 630-651 tok/s, serve TTFT 32k 55.8 →
+/// 52.2 s; naive oracle 3.8e-4. Identical AR greedy texts at 16k and 32k, the
+/// 8k one diverges at character 1,775 of 1,783 (end of sentence, presumed
+/// near-tie). Kill-switch `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` (back to
+/// sequential). The 16/32 case also requires `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1`.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_linear_nax_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_LINEAR_NAX", true))
 }
 
-/// Active le gated delta NAX expérimental hk16/hv32, dk = dv = 128, état f32.
-/// Opt-in `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1`, défaut OFF : sur le 35B
-/// à 4 709 tokens, KL forcée 2,3e-3 et accord top-1 98,4 % contre main,
-/// avec divergence greedy malgré les oracles synthétiques. Le remède
-/// d'identité reste à l'étude (docs/perf/moe-bm32-hv32.md).
-/// Le kill-switch global `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` reste prioritaire.
+/// Enables the experimental hk16/hv32 NAX gated delta, dk = dv = 128, f32 state.
+/// Opt-in `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1`, default OFF: on the 35B
+/// at 4,709 tokens, forced KL 2.3e-3 and top-1 agreement 98.4% against main,
+/// with greedy divergence despite the synthetic oracles. The identity
+/// remedy is still under study (docs/perf/moe-bm32-hv32.md).
+/// The global kill-switch `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0` still takes priority.
 #[cfg(gpu_metal)]
 pub(crate) fn gated_delta_nax_hv32_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2177,46 +2179,46 @@ pub(crate) fn gated_delta_nax_hv32_enabled() -> bool {
         && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_GATED_DELTA_NAX_HV32", false))
 }
 
-/// Émet le premier token MTP au retour du prefill, avant la mise en place des
-/// arènes (`SARAGOSSA_RUST_MTP_EARLY_FIRST_TOKEN=0` pour l'émettre après le
-/// premier cycle). Le semis intégré au prefill est déjà terminé ; sur le
-/// chemin de repli, l'émission précède aussi le semis de l'historique.
+/// Emits the first MTP token on return from the prefill, before the arenas are set
+/// up (`SARAGOSSA_RUST_MTP_EARLY_FIRST_TOKEN=0` to emit it after the
+/// first cycle). The seeding integrated in the prefill is already done; on the
+/// fallback path, emission also precedes the history seeding.
 pub(crate) fn mtp_early_first_token_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_EARLY_FIRST_TOKEN", true))
 }
 
-/// Sème l'historique MTP committed sur GPU, dans le prefill par morceaux ou
-/// dans un command buffer par bloc sur le chemin de repli
-/// (`SARAGOSSA_RUST_MTP_SEED_GPU=0` pour le chemin CPU, qui reste l'oracle).
+/// Seeds the committed MTP history on the GPU, in the chunked prefill or
+/// in one command buffer per block on the fallback path
+/// (`SARAGOSSA_RUST_MTP_SEED_GPU=0` for the CPU path, which stays the oracle).
 #[cfg(gpu_metal)]
 pub(crate) fn mtp_seed_gpu_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_SEED_GPU", true))
 }
 
-/// Garde le K/V d'un prefill résident complet dans ses buffers GPU partagés,
-/// relus en place par le cache CPU et copiés sur GPU vers l'arène de decode
-/// (`SARAGOSSA_RUST_PREFILL_KV_SHARED=0` pour la relecture vers des `Vec`).
+/// Keeps the K/V of a complete resident prefill in its shared GPU buffers,
+/// reread in place by the CPU cache and copied on the GPU to the decode arena
+/// (`SARAGOSSA_RUST_PREFILL_KV_SHARED=0` for the readback into `Vec`s).
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_kv_shared_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_KV_SHARED", true))
 }
 
-/// QMV bf16 à lectures vectorisées et transposition threadgroup, identique au
-/// bit au qmv par ligne. Actif par défaut ; `SARAGOSSA_RUST_DENSE_BF16_QMV_STAGE=0` rend l'ancien noyau.
+/// bf16 QMV with vectorized reads and threadgroup transposition, bit-identical to the
+/// per-row qmv. On by default; `SARAGOSSA_RUST_DENSE_BF16_QMV_STAGE=0` restores the old kernel.
 #[cfg(gpu_metal)]
 pub(crate) fn dense_bf16_qmv_stage_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DENSE_BF16_QMV_STAGE", true))
 }
 
-/// qmv bf16 en lignes : sous le plancher du GEMM (vérification MTP/DFlash),
-/// chaque bloc de poids chargé sert 16 lignes d'activation au lieu d'être relu
-/// par ligne. Même arithmétique par ligne que le qmv à blocs (égalité au bit,
-/// test `dense_bf16_qmv_stage_rows_matches_stage_bitwise`). Actif par défaut ;
-/// `SARAGOSSA_RUST_DENSE_BF16_QMV_ROWS=0` rend une relecture par ligne.
+/// Row bf16 qmv: under the GEMM floor (MTP/DFlash verification),
+/// each loaded weight block serves 16 activation rows instead of being reread
+/// per row. Same per-row arithmetic as the block qmv (bit equality,
+/// test `dense_bf16_qmv_stage_rows_matches_stage_bitwise`). On by default;
+/// `SARAGOSSA_RUST_DENSE_BF16_QMV_ROWS=0` restores one reread per row.
 #[cfg(gpu_metal)]
 pub(crate) fn dense_bf16_qmv_rows_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2228,16 +2230,16 @@ thread_local! {
     static DENSE_BF16_X1_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// GEMM matmul2d bf16 à un seul produit sur les poids bf16 denses :
-/// l'activation est arrondie une fois en bf16 au lieu d'être scindée hi + lo,
-/// deux fois moins de MMA (prefill 27B BF16 −36 à −44 %, KL moyen ≤ 3e-5,
-/// docs/perf/prefill-bf16.md). Change l'arithmétique (voir
-/// docs/perf/greedy-identity.md). Par défaut, seulement dans la portée
-/// [`DenseBf16X1Scope`] : couches du prefill résident d'un LLM Qwen
-/// dense entièrement bf16. `SARAGOSSA_RUST_DENSE_BF16_GEMM_X1=1` le force
-/// partout (tête MTP, drafter, Gemma, tenseurs bf16 des modèles quantifiés,
-/// decode et vérification si le plancher M descend sous 64) ; `=0` le coupe
-/// partout (GEMM hi + lo).
+/// Single-product bf16 matmul2d GEMM on dense bf16 weights:
+/// the activation is rounded once to bf16 instead of being split hi + lo,
+/// half as many MMAs (27B BF16 prefill −36 to −44%, mean KL ≤ 3e-5,
+/// docs/perf/prefill-bf16.md). Changes the arithmetic (see
+/// docs/perf/greedy-identity.md). By default, only within the scope
+/// [`DenseBf16X1Scope`]: layers of the resident prefill of an all-bf16
+/// dense Qwen LLM. `SARAGOSSA_RUST_DENSE_BF16_GEMM_X1=1` forces it
+/// everywhere (MTP head, drafter, Gemma, bf16 tensors of quantized models,
+/// decode and verification if the M floor drops under 64); `=0` turns it off
+/// everywhere (hi + lo GEMM).
 #[cfg(gpu_metal)]
 pub(crate) fn dense_bf16_gemm_x1_enabled() -> bool {
     static FORCED: OnceLock<Option<bool>> = OnceLock::new();
@@ -2248,13 +2250,13 @@ pub(crate) fn dense_bf16_gemm_x1_enabled() -> bool {
         .unwrap_or_else(|| DENSE_BF16_X1_SCOPE.with(std::cell::Cell::get))
 }
 
-/// Portée par défaut du GEMM bf16 à un produit, refermée au `drop`.
+/// Default scope of the single-product bf16 GEMM, closed at `drop`.
 #[cfg(gpu_metal)]
 pub(crate) struct DenseBf16X1Scope(bool);
 
 #[cfg(gpu_metal)]
 impl DenseBf16X1Scope {
-    /// Ouvre (ou ferme, avec `false`) la portée sur ce thread.
+    /// Opens (or closes, with `false`) the scope on this thread.
     pub(crate) fn enter(enabled: bool) -> Self {
         Self(DENSE_BF16_X1_SCOPE.with(|value| value.replace(enabled)))
     }
@@ -2267,20 +2269,20 @@ impl Drop for DenseBf16X1Scope {
     }
 }
 
-/// MLP bf16 dense fusionné au prefill : gate et up dans un seul dispatch
-/// matmul2d, SwiGLU en épilogue et H écrit en bf16, sans les trois tampons
-/// f32 intermédiaires. Même arithmétique que le chemin X1 (égalité au bit,
+/// Fused dense bf16 MLP at prefill: gate and up in a single matmul2d
+/// dispatch, SwiGLU in the epilogue and H written in bf16, without the three
+/// intermediate f32 buffers. Same arithmetic as the X1 path (bit equality,
 /// test `dense_bf16_fused_mlp_matches_x1`). Opt-in
-/// `SARAGOSSA_RUST_DENSE_BF16_FUSED_MLP=1` ; exige le GEMM X1.
+/// `SARAGOSSA_RUST_DENSE_BF16_FUSED_MLP=1`; requires the X1 GEMM.
 #[cfg(gpu_metal)]
 pub(crate) fn dense_bf16_fused_mlp_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DENSE_BF16_FUSED_MLP", false))
 }
 
-/// Projections b/a de la linear attention bf16 dense au prefill : un seul
-/// GEMM hi + lo sur `[b; a]` au lieu de deux qmv par ligne (N = 48).
-/// Change l'ordre d'accumulation (KL dans docs/perf/prefill-bf16.md).
+/// b/a projections of the dense bf16 linear attention at prefill: a single
+/// hi + lo GEMM on `[b; a]` instead of two per-row qmv (N = 48).
+/// Changes the accumulation order (KL in docs/perf/prefill-bf16.md).
 /// Opt-in `SARAGOSSA_RUST_DENSE_BF16_LA_BA_GEMM=1`.
 #[cfg(gpu_metal)]
 pub(crate) fn dense_bf16_la_ba_gemm_enabled() -> bool {
@@ -2288,23 +2290,23 @@ pub(crate) fn dense_bf16_la_ba_gemm_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DENSE_BF16_LA_BA_GEMM", false))
 }
 
-/// GEMM NA tuilé des poids bf16 denses au prefill (batch ≥ 64). Défaut ON ;
-/// `SARAGOSSA_RUST_DENSE_BF16_GEMM=0` rétablit le qmv par ligne.
+/// Tiled NA GEMM of the dense bf16 weights at prefill (batch ≥ 64). Default ON;
+/// `SARAGOSSA_RUST_DENSE_BF16_GEMM=0` restores the per-row qmv.
 #[cfg(gpu_metal)]
 pub(crate) fn dense_bf16_gemm_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DENSE_BF16_GEMM", true))
 }
 
-/// Taille cible, en tokens, d'un morceau du prefill résident. Les buffers
-/// intermédiaires sont dimensionnés sur un morceau au lieu du prompt entier ;
-/// le KV et l'état linéaire passent d'un morceau au suivant. Le prompt est
-/// découpé en morceaux égaux (au plus cette taille, au moins 512). Les modèles
-/// hors périmètre Steel/NAX d128/d256 (fenêtre glissante, GQA invalide ou
-/// pipeline absent) restent en un seul morceau.
-/// `SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=0` désactive.
-/// Avec l'état SSM bf16 (opt-in), l'état est arrondi à chaque frontière de
-/// morceau au lieu d'une fois : dérive non mesurée.
+/// Target size, in tokens, of a resident prefill chunk. The intermediate
+/// buffers are sized on a chunk instead of the whole prompt;
+/// the KV and the linear state pass from one chunk to the next. The prompt is
+/// split into equal chunks (at most this size, at least 512). Models
+/// outside the Steel/NAX d128/d256 scope (sliding window, invalid GQA or
+/// missing pipeline) stay in a single chunk.
+/// `SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=0` disables it.
+/// With the bf16 SSM state (opt-in), the state is rounded at each chunk
+/// boundary instead of once: drift not measured.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     static CHUNK: OnceLock<usize> = OnceLock::new();
@@ -2315,10 +2317,10 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     })
 }
 
-/// Kernels Olala exacts (`SARAGOSSA_OLALA_EXACT=1`) : poids f32, sommes
-/// séquentielles et ordre f32 de la référence CPU, identiques au bit au token
-/// par token ; oracle des kernels rapides (défaut), tenus à des tolérances
-/// pré-enregistrées.
+/// Exact Olala kernels (`SARAGOSSA_OLALA_EXACT=1`): f32 weights, sequential
+/// sums and f32 order of the CPU reference, bit-identical token
+/// by token; oracle of the fast kernels (default), held to
+/// pre-registered tolerances.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_exact_kernels() -> bool {
     static EXACT: OnceLock<bool> = OnceLock::new();
@@ -2338,10 +2340,10 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Leviers Olala imposés (`SARAGOSSA_OLALA_FAST`, liste séparée par des
-/// virgules parmi `weights`, `attention`, `reductions`, `reorg` ; vide :
-/// aucun levier) : `[weights, attention, reductions, reorg]`, `None` sans la
-/// variable (défaut de la session). `SARAGOSSA_OLALA_EXACT=1` prime.
+/// Forced Olala levers (`SARAGOSSA_OLALA_FAST`, comma-separated list
+/// among `weights`, `attention`, `reductions`, `reorg`; empty:
+/// no lever): `[weights, attention, reductions, reorg]`, `None` without the
+/// variable (session default). `SARAGOSSA_OLALA_EXACT=1` takes priority.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<[bool; 4]> {
     static LEVERS: OnceLock<Option<[bool; 4]>> = OnceLock::new();
@@ -2358,9 +2360,9 @@ pub(crate) fn olala_fast_levers() -> Option<[bool; 4]> {
     })
 }
 
-/// Tokens au plus par command buffer du prefill Olala
-/// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, défaut 256, borné à [1, 1024]). `1`
-/// rejoue le prefill token par token, oracle du prefill par morceaux.
+/// At most this many tokens per command buffer of the Olala prefill
+/// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, default 256, clamped to [1, 1024]). `1`
+/// replays the prefill token by token, oracle of the chunked prefill.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_prefill_chunk_tokens() -> usize {
     static CHUNK: OnceLock<usize> = OnceLock::new();
@@ -2371,23 +2373,23 @@ pub(crate) fn olala_prefill_chunk_tokens() -> usize {
     })
 }
 
-/// Plafond imposé de longueur d'un prompt flint, prefill à froid ou préfixe
-/// prolongé (`SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS`), prioritaire sur le
-/// plafond dérivé de la mémoire.
+/// Forced cap on the length of a flint prompt, cold prefill or extended
+/// prefix (`SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS`), taking priority over the
+/// cap derived from memory.
 ///
-/// Sans lui, le plafond vaut `(working set Metal recommandé − empreinte du
-/// processus au premier prefill (poids) − 2 Gio de scratch d'un morceau) /
-/// octets par token`, borné à [4096, 262 144] (`max_position_embeddings` de
-/// flint). Octets par token : K/V f32 du prefill (4 octets) plus arène de
-/// decode bf16 (2 octets), K et V, sur chaque couche d'attention, soit
-/// 49 × 2 × 512 × 6 = 301 056 octets pour flint-int4 : ≈ 39 Go à 128k
-/// (26 Go de K/V f32, 13 Go d'arène). Avec [`flint_window_kv_enabled`]
-/// (défaut), les 35 couches glissantes bornées à leur fenêtre sortent du
-/// compte : 14 × 2 × 512 × 6 = 86 016 octets par token. Le scratch, ≈ 0,25 Mo par token
-/// (activations, Q/K/V, MoE top-6 en f32), est borné par le morceau de
-/// [`prefill_resident_chunk_tokens`] : ≈ 1 Go à 4096. Mesuré le 2026-10-30
-/// (M5 Max 128 Go) : working set 115,4 Go, poids 23,7 Go, soit ≈ 297k, borné
-/// à 262 144 ; un Mac de 64 Go (≈ 48 Go de working set) tomberait vers 73k.
+/// Without it, the cap is `(recommended Metal working set − process footprint
+/// at the first prefill (weights) − 2 GiB of scratch for a chunk) /
+/// bytes per token`, clamped to [4096, 262,144] (`max_position_embeddings` of
+/// flint). Bytes per token: prefill f32 K/V (4 bytes) plus bf16 decode
+/// arena (2 bytes), K and V, on each attention layer, i.e.
+/// 49 × 2 × 512 × 6 = 301,056 bytes for flint-int4: ≈ 39 GB at 128k
+/// (26 GB of f32 K/V, 13 GB of arena). With [`flint_window_kv_enabled`]
+/// (default), the 35 sliding layers bounded to their window drop out of the
+/// count: 14 × 2 × 512 × 6 = 86,016 bytes per token. The scratch, ≈ 0.25 MB per token
+/// (activations, Q/K/V, MoE top-6 in f32), is bounded by the chunk of
+/// [`prefill_resident_chunk_tokens`]: ≈ 1 GB at 4096. Measured on 2026-10-30
+/// (M5 Max 128 GB): working set 115.4 GB, weights 23.7 GB, i.e. ≈ 297k, clamped
+/// to 262,144; a 64 GB Mac (≈ 48 GB of working set) would land around 73k.
 #[cfg(gpu_metal)]
 pub(crate) fn flint_prefill_max_tokens_override() -> Option<usize> {
     static MAX: OnceLock<Option<usize>> = OnceLock::new();
@@ -2398,15 +2400,15 @@ pub(crate) fn flint_prefill_max_tokens_override() -> Option<usize> {
     })
 }
 
-/// Attention des couches pleines flint (sinks, sans fenêtre, d128) par le
-/// template Steel tuilé de MLX (`has_sinks`, BQ32/BK16) au lieu du kernel F3
-/// `attention_prefill_sink_f32`, une simdgroup par requête. Les couches
-/// glissantes gardent le F3, déjà en O(n·513). Mesuré le 2026-10-30 (M5 Max,
-/// flint-int4, sections de profil) : 14 couches pleines 965 → 195 ms à 4k,
-/// 20,3 → 3,8 s à 16k (46 % du prefill avant). Sorties à 6e-8 près du F3 et
-/// du CPU (`sink_tests`). Kill-switch `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`.
-/// Le NAX ([`prefill_attn_nax_sinks_enabled`]) passe avant le Steel sur un
-/// K/V bf16 : pour le kernel naïf F3 avec K/V bf16, il faut aussi
+/// Attention of the flint full layers (sinks, no window, d128) through the
+/// MLX tiled Steel template (`has_sinks`, BQ32/BK16) instead of the F3 kernel
+/// `attention_prefill_sink_f32`, one simdgroup per query. The sliding
+/// layers keep the F3, already O(n·513). Measured on 2026-10-30 (M5 Max,
+/// flint-int4, profile sections): 14 full layers 965 → 195 ms at 4k,
+/// 20.3 → 3.8 s at 16k (46% of the prefill before). Outputs within 6e-8 of the F3 and
+/// of the CPU (`sink_tests`). Kill-switch `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`.
+/// The NAX ([`prefill_attn_nax_sinks_enabled`]) comes before the Steel on a
+/// bf16 K/V: for the naive F3 kernel with bf16 K/V, you also need
 /// `SARAGOSSA_RUST_PREFILL_ATTN_NAX_SINKS=0`.
 #[cfg(gpu_metal)]
 pub(crate) fn flint_prefill_steel_enabled() -> bool {
@@ -2434,11 +2436,11 @@ thread_local! {
     static PREFILL_RESIDENT_GEMMA4_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Restaure la bascule Gemma 4 précédente à la fin d'un test.
+/// Restores the previous Gemma 4 switch at the end of a test.
 #[cfg(all(test, gpu_metal))]
 pub(crate) struct PrefillResidentGemma4TestOverride {
     previous: Option<bool>,
-    // Une garde locale ne doit pas être restaurée par un autre thread.
+    // A local guard must not be restored by another thread.
     _thread: std::marker::PhantomData<*const ()>,
 }
 
@@ -2449,7 +2451,7 @@ impl Drop for PrefillResidentGemma4TestOverride {
     }
 }
 
-/// Force temporairement la bascule Gemma 4 pour un oracle.
+/// Temporarily forces the Gemma 4 switch for an oracle.
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn override_prefill_resident_gemma4_for_test(
     enabled: bool,
@@ -2461,16 +2463,16 @@ pub(crate) fn override_prefill_resident_gemma4_for_test(
     }
 }
 
-/// Active le prefill résident Gemma 4.
+/// Enables the Gemma 4 resident prefill.
 ///
-/// Défaut ON jusqu'à 4100 tokens : mêmes verdicts que le per-op à 1024,
-/// 2048 et 4100 tokens. L'échec top-1 à 4100 est préexistant et commun aux
-/// deux chemins ; il reste à traiter séparément, sans relâcher les seuils
-/// ni régénérer les goldens (voir docs/perf/gemma4-prefill.md).
+/// Default ON up to 4100 tokens: same verdicts as the per-op at 1024,
+/// 2048 and 4100 tokens. The top-1 failure at 4100 is pre-existing and common to
+/// both paths; it remains to be handled separately, without loosening the thresholds
+/// or regenerating the goldens (see docs/perf/gemma4-prefill.md).
 /// Kill switch: `SARAGOSSA_RUST_PREFILL_RESIDENT=0`, for every family. The
 /// deprecated `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0` still restores the
 /// per-op path on Gemma 4 only.
-/// Une erreur d'exécution résidente est propagée, sans repli silencieux.
+/// A resident runtime error is propagated, with no silent fallback.
 #[cfg(gpu_metal)]
 pub(super) fn prefill_resident_gemma4_enabled() -> bool {
     #[cfg(test)]
@@ -2487,22 +2489,22 @@ pub(super) fn prefill_resident_gemma4_enabled() -> bool {
     })
 }
 
-/// Admission Gemma 4 avant embedding/allocation, sans initialiser Metal.
+/// Gemma 4 admission before embedding/allocation, without initializing Metal.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_resident_gemma4_eligible(tokens: usize) -> bool {
     prefill_resident_gemma4_enabled() && tokens <= prefill_resident_gemma4_max_tokens()
 }
 
-/// Longueur maximale du prefill résident Gemma 4, enveloppe chat comprise.
-/// `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS` vaut 4100 par défaut.
-/// Ce plafond borne les allocations à la longueur mesurée, sans garantir
-/// la qualification numérique de tous les prompts de cette plage : voir
-/// `docs/perf/gemma4-prefill.md`. Zéro, valeur invalide ou absente gardent
-/// cette borne ; une valeur positive la remplace explicitement.
-/// Au-delà, le résident est inéligible AVANT embedding/allocation : `Ok(None)`
-/// laisse l'appelant choisir le per-op. Les erreurs après admission remontent.
-/// Le découpage résident ne couvre pas d512 :
-/// `SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK` ne borne pas ces allocations.
+/// Maximum length of the Gemma 4 resident prefill, chat envelope included.
+/// `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS` is 4100 by default.
+/// This cap bounds the allocations to the measured length, without guaranteeing
+/// the numerical qualification of every prompt in this range: see
+/// `docs/perf/gemma4-prefill.md`. Zero, an invalid or absent value keep
+/// this bound; a positive value explicitly replaces it.
+/// Beyond it, the resident path is ineligible BEFORE embedding/allocation: `Ok(None)`
+/// lets the caller choose the per-op. Errors after admission propagate.
+/// The resident chunking does not cover d512:
+/// `SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK` does not bound these allocations.
 #[cfg(gpu_metal)]
 pub(crate) fn prefill_resident_gemma4_max_tokens() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
@@ -2521,14 +2523,14 @@ fn parse_gemma4_prefill_max_tokens(value: Option<&str>) -> usize {
         .unwrap_or(4100)
 }
 
-/// Active le tail MLP dense du prefill résident (27B hybride `qwen3_5`).
+/// Enables the dense MLP tail of the resident prefill (hybrid 27B `qwen3_5`).
 ///
-/// Défaut ON (décision produit 2026-07-04) : BYTE-IDENTIQUE au chemin per-op
-/// prouvé @312/524/1036 tokens (NA OFF, déterministe) après le fix du plafond
-/// 256 de `causal_attention_prefill` — la divergence initiale venait de ce
-/// kernel (sortie non écrite au-delà de seq 256), pas du tail dense. Gain
-/// mesuré 27B : prefill @1k 29,7 → 192,4 tok/s (×6,5), @8k timeout 900 s →
-/// 48,5 tok/s. Kill-switch : `SARAGOSSA_RUST_PREFILL_DENSE_RESIDENT=0`.
+/// Default ON (product decision 2026-07-04): BYTE-IDENTICAL to the per-op path
+/// proven @312/524/1036 tokens (NA OFF, deterministic) after the fix of the 256
+/// cap of `causal_attention_prefill` — the initial divergence came from this
+/// kernel (output not written beyond seq 256), not from the dense tail. Measured
+/// gain 27B: prefill @1k 29.7 → 192.4 tok/s (×6.5), @8k timeout 900 s →
+/// 48.5 tok/s. Kill-switch: `SARAGOSSA_RUST_PREFILL_DENSE_RESIDENT=0`.
 #[cfg(gpu_metal)]
 pub(super) fn prefill_dense_resident_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2611,35 +2613,35 @@ pub(crate) fn trace_resident_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_RESIDENT", false))
 }
 
-/// Active le cache process-global des concaténations de poids linéaires résidents
-/// (qkv, linear-attn). **Défaut ON** : le buffer concaténé est une fonction pure
-/// des poids sources invariants → mémoïsé une fois au lieu d'être re-concaténé et
-/// ré-uploadé à chaque génération (poste dominant du setup MTP, ~1,2 s → ~0). La
-/// sortie est byte-identique (mêmes octets). `SARAGOSSA_RUST_RESIDENT_CONCAT_CACHE=0`
-/// rétablit le rebuild par génération (coupe-circuit / preuve A/B).
+/// Enables the process-global cache of the concatenations of resident linear weights
+/// (qkv, linear-attn). **Default ON**: the concatenated buffer is a pure function
+/// of the invariant source weights → memoized once instead of being re-concatenated and
+/// re-uploaded at each generation (dominant cost of the MTP setup, ~1.2 s → ~0). The
+/// output is byte-identical (same bytes). `SARAGOSSA_RUST_RESIDENT_CONCAT_CACHE=0`
+/// restores the per-generation rebuild (circuit breaker / A/B proof).
 #[cfg(gpu_metal)]
 pub(crate) fn resident_concat_cache_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_RESIDENT_CONCAT_CACHE", true))
 }
 
-/// Route le prefill principal du decode MTP (historique committed) par le chemin
-/// résident fusionné (celui de l'AR) au lieu de la boucle per-op `forward_prefill`
-/// (≈ 2× plus lente). **Défaut ON**. À valider byte-identique : mêmes tokens ET
-/// acceptance inchangée (le hidden résident sert aussi à semer l'historique MTP).
-/// `SARAGOSSA_RUST_MTP_PREFILL_RESIDENT=0` rétablit le prefill per-op (coupe-circuit).
+/// Routes the main prefill of the MTP decode (committed history) through the fused
+/// resident path (the AR one) instead of the per-op `forward_prefill` loop
+/// (≈ 2× slower). **Default ON**. To validate byte-identical: same tokens AND
+/// unchanged acceptance (the resident hidden also serves to seed the MTP history).
+/// `SARAGOSSA_RUST_MTP_PREFILL_RESIDENT=0` restores the per-op prefill (circuit breaker).
 #[cfg(gpu_metal)]
 pub(crate) fn mtp_prefill_resident_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_PREFILL_RESIDENT", true))
 }
 
-/// Trace chiffrée des sous-postes du setup decode MTP (prefill, résolution des
-/// buffers de poids, compilation des kernels résidents, seed KV, arène MTP).
+/// Quantified trace of the sub-stages of the MTP decode setup (prefill, resolution of the
+/// weight buffers, compilation of the resident kernels, KV seed, MTP arena).
 ///
-/// Diagnostic de la Phase 2 MTP (time-to-first-token) : distingue ce qui est
-/// invariant (poolable entre générations) de ce qui dépend du prompt. Hors
-/// chemin prod, aucun effet quand `SARAGOSSA_RUST_MTP_SETUP_TRACE=0` (défaut).
+/// MTP Phase 2 diagnostic (time-to-first-token): separates what is
+/// invariant (poolable across generations) from what depends on the prompt. Off the
+/// prod path, no effect when `SARAGOSSA_RUST_MTP_SETUP_TRACE=0` (default).
 #[cfg(gpu_metal)]
 pub(crate) fn mtp_setup_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2656,9 +2658,9 @@ pub(crate) fn attention_parallel_threshold() -> usize {
 }
 
 #[cfg(gpu_metal)]
-/// Active les kernels QMV u5 gs64 alignés et tail. Défaut ON ;
-/// `SARAGOSSA_RUST_QMV_U5=0` rétablit le QMV générique, comme le kill-switch u6.
-/// Lu une fois au premier usage. Le prefill NA garde son flag `SARAGOSSA_RUST_QMM_NA`.
+/// Enables the aligned and tail u5 gs64 QMV kernels. Default ON;
+/// `SARAGOSSA_RUST_QMV_U5=0` restores the generic QMV, like the u6 kill-switch.
+/// Read once at first use. The NA prefill keeps its flag `SARAGOSSA_RUST_QMM_NA`.
 pub(crate) fn qmv_u5_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_QMV_U5", true))
@@ -2684,20 +2686,20 @@ pub(super) fn prefix_cache_enabled() -> bool {
         && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFIX_CACHE", true))
 }
 
-/// Coupe pour tout le process les caches portés par les poids partagés.
+/// Turns off for the whole process the caches carried by the shared weights.
 static SHARED_MODEL_CACHES_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// `serve --engines N` (N > 1) : coupe le cache de préfixe interne du décodeur
-/// (MTP, DFlash) et le mémo de prefill TTS. Ils vivent dans les poids
-/// partagés : un moteur changerait les reprises, donc le chemin numérique, d'un
-/// autre. Irréversible, à appeler avant la première requête.
+/// `serve --engines N` (N > 1): turns off the decoder's internal prefix cache
+/// (MTP, DFlash) and the TTS prefill memo. They live in the shared
+/// weights: one engine would change the resumes, hence the numerical path, of
+/// another. Irreversible, call before the first request.
 pub fn disable_shared_model_caches() {
     SHARED_MODEL_CACHES_OFF.store(true, AtomicOrdering::Relaxed);
 }
 
-/// Un cache porté par les poids partagés (préfixe décodeur, mémo TTS) est-il
-/// actif ?
+/// Is a cache carried by the shared weights (decoder prefix, TTS memo)
+/// active?
 #[must_use]
 pub fn shared_model_caches_active() -> bool {
     #[cfg(feature = "tts")]
@@ -2707,11 +2709,11 @@ pub fn shared_model_caches_active() -> bool {
     prefix_cache_enabled() || tts
 }
 
-/// Autorise `QmmNaDequant` dans le talker et le code_predictor TTS.
-/// `SARAGOSSA_TTS_QMM_NA_DEQUANT=1`, défaut OFF : l'arrondi bf16 avant GEMM
-/// fait diverger le golden clone cb0 u6. Lu une fois au premier usage.
-/// Le LLM reste inchangé ; les conditions habituelles, dont
-/// `SARAGOSSA_RUST_QMM_NA`, restent nécessaires même avec cet opt-in.
+/// Allows `QmmNaDequant` in the TTS talker and code_predictor.
+/// `SARAGOSSA_TTS_QMM_NA_DEQUANT=1`, default OFF: bf16 rounding before GEMM
+/// makes the cb0 u6 clone golden diverge. Read once at first use.
+/// The LLM stays unchanged; the usual conditions, including
+/// `SARAGOSSA_RUST_QMM_NA`, are still required even with this opt-in.
 pub(crate) fn tts_qmm_na_dequant_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_QMM_NA_DEQUANT", false))
@@ -2721,7 +2723,7 @@ thread_local! {
     static QMM_NA_DEQUANT_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// Restaure la politique de déquantification sur le thread d'origine, même sur erreur.
+/// Restores the dequantization policy on the original thread, even on error.
 #[must_use]
 pub(crate) struct QmmNaDequantScopeGuard {
     previous: bool,
@@ -2734,8 +2736,8 @@ impl Drop for QmmNaDequantScopeGuard {
     }
 }
 
-/// Limite `QmmNaDequant` aux appels encodés dans cette portée TTS.
-/// Une portée imbriquée restaure la politique précédente à sa sortie.
+/// Limits `QmmNaDequant` to calls encoded within this TTS scope.
+/// A nested scope restores the previous policy on exit.
 pub(crate) fn install_tts_qmm_na_dequant_scope(enabled: bool) -> QmmNaDequantScopeGuard {
     QmmNaDequantScopeGuard {
         previous: QMM_NA_DEQUANT_ALLOWED.replace(enabled),
@@ -2748,8 +2750,8 @@ pub(crate) fn qmm_na_dequant_allowed() -> bool {
     QMM_NA_DEQUANT_ALLOWED.get()
 }
 
-/// Mémoïsation du préfixe VoiceDesign. Opt-in jusqu'à validation de l'oracle
-/// Metal ; `SARAGOSSA_TTS_PREFILL_CACHE=0` conserve le prefill complet.
+/// Memoization of the VoiceDesign prefix. Opt-in until the Metal
+/// oracle is validated; `SARAGOSSA_TTS_PREFILL_CACHE=0` keeps the full prefill.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_prefill_cache_enabled() -> bool {
     #[cfg(test)]
@@ -2780,16 +2782,16 @@ pub(crate) fn with_tts_prefill_cache_for_test<T>(enabled: bool, run: impl FnOnce
     run()
 }
 
-/// Extension d'un préfixe caché par le chemin résident en lignes (arène
-/// temporaire seedée depuis le KV CPU) au lieu du forward per-op. Kill-switch
+/// Extension of a cached prefix through the resident row path (temporary
+/// arena seeded from the CPU KV) instead of the per-op forward. Kill-switch
 /// `SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT=0`.
 pub(super) fn prefix_extend_resident_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT", true))
 }
 
-/// Lignes par passage du forward résident d'extension (`SARAGOSSA_RUST_PREFIX_EXTEND_ROWS`,
-/// défaut 256) : borne le scratch par couche, chaque passage relit les poids.
+/// Rows per pass of the resident extension forward (`SARAGOSSA_RUST_PREFIX_EXTEND_ROWS`,
+/// default 256): bounds the scratch per layer, each pass rereads the weights.
 pub(super) fn prefix_extend_rows() -> usize {
     static ROWS: OnceLock<usize> = OnceLock::new();
     *ROWS.get_or_init(|| {
@@ -2800,9 +2802,9 @@ pub(super) fn prefix_extend_rows() -> usize {
     })
 }
 
-/// Seuil de bascule DFlash → MTP (`SARAGOSSA_RUST_DFLASH_SWITCH_MIN`, tokens
-/// acceptés par tour en moyenne) ; 0 = pas de bascule. Lu à chaque appel : le
-/// harnais d'acceptance le fait varier entre deux runs d'un même processus.
+/// DFlash → MTP switch threshold (`SARAGOSSA_RUST_DFLASH_SWITCH_MIN`, tokens
+/// accepted per turn on average); 0 = no switch. Read at each call: the
+/// acceptance harness varies it between two runs of the same process.
 #[cfg(feature = "devtools")]
 pub(super) fn dflash_switch_min() -> f64 {
     crate::runtime_flags::env_var("SARAGOSSA_RUST_DFLASH_SWITCH_MIN")
@@ -2810,75 +2812,75 @@ pub(super) fn dflash_switch_min() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Attention fenêtrée du drafter DFlash en lignes (défaut) ;
-/// `SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0` rétablit la boucle naïve ligne par
-/// ligne, référence de dérive et de débit.
+/// Windowed attention of the DFlash drafter in rows (default);
+/// `SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0` restores the naive row-by-row
+/// loop, reference for drift and throughput.
 #[cfg(feature = "devtools")]
 pub(crate) fn dflash_windowed_rows() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS", true))
 }
 
-/// KV du drafter DFlash à base fixe (défaut ON), seulement si toutes les couches
-/// sont fenêtrées et leurs types complets. `SARAGOSSA_RUST_DFLASH_DRAFTER_BASE=0`
-/// conserve la capacité pleine et `skip_context`. Lu à chaque génération pour
-/// les comparaisons plein/base fixe dans les harnais d'identité.
+/// DFlash drafter KV with fixed base (default ON), only if all layers
+/// are windowed and their types complete. `SARAGOSSA_RUST_DFLASH_DRAFTER_BASE=0`
+/// keeps the full capacity and `skip_context`. Read at each generation for
+/// the full/fixed-base comparisons in the identity harnesses.
 #[cfg(feature = "devtools")]
 pub(crate) fn dflash_drafter_base() -> bool {
     env_flag("SARAGOSSA_RUST_DFLASH_DRAFTER_BASE", true)
 }
 
-/// Vérification en arbre DFlash 2 (`SARAGOSSA_RUST_DFLASH_TREE=B`) : `B` nœuds
-/// best-first sur le treillis du sélecteur au lieu de la chaîne gloutonne,
-/// vérifiés en `B + 1` lignes ; `0` = chaîne historique. `None` (variable
-/// absente) : défaut `DFLASH_TREE_DEFAULT_BUDGET` quand le modèle le supporte,
-/// chaîne sinon. Lu à chaque génération ; une valeur explicite invalide ou hors
-/// périmètre est refusée avant la boucle.
+/// DFlash 2 tree verification (`SARAGOSSA_RUST_DFLASH_TREE=B`): `B` best-first
+/// nodes on the selector lattice instead of the greedy chain,
+/// verified in `B + 1` rows; `0` = historical chain. `None` (variable
+/// absent): default `DFLASH_TREE_DEFAULT_BUDGET` when the model supports it,
+/// chain otherwise. Read at each generation; an explicit value that is invalid or outside
+/// the scope is rejected before the loop.
 #[cfg(feature = "devtools")]
 pub(crate) fn dflash_tree_budget() -> Option<Result<usize, String>> {
     let value = crate::runtime_flags::env_var("SARAGOSSA_RUST_DFLASH_TREE")?;
-    // Une coquille ne doit pas faire mesurer la chaîne en croyant mesurer
-    // l'arbre : la valeur invalide est rendue telle quelle et refusée.
+    // A typo must not make us measure the chain while believing we measure
+    // the tree: the invalid value is returned as is and rejected.
     Some(parse_dflash_tree_budget(&value).ok_or(value))
 }
 
-/// Budget de l'arbre DFlash 2 sans `SARAGOSSA_RUST_DFLASH_TREE` en échantillonné :
-/// B = 8 garde les 9 lignes de la chaîne (même coût de vérification) et gagnait
-/// +12 à +35 % de decode en pairwise (`docs/perf/mtp-pairwise.md`).
+/// DFlash 2 tree budget without `SARAGOSSA_RUST_DFLASH_TREE` when sampled:
+/// B = 8 keeps the 9 rows of the chain (same verification cost) and gained
+/// +12 to +35% decode in pairwise (`docs/perf/mtp-pairwise.md`).
 #[cfg(feature = "devtools")]
 pub(crate) const DFLASH_TREE_DEFAULT_BUDGET: usize = 8;
 
-/// Budget de l'arbre DFlash 2 par défaut en vérification stricte
-/// (`SARAGOSSA_RUST_VERIFY_STRICT=1`) : B = 3, le plus rapide des deux chemins
-/// exacts. Mesuré le 5 nov. 2026 (27B, ABBA, M5 Max, tok/s) : B = 3 strict
-/// 52,4-53,8 à 4k et 44,9-45,1 à 32k, contre 39,1-39,5 et 29,6-30,1 pour
-/// B = 8 strict en qmv-T, et 55,1-56,5 et 50,3-51,3 pour le défaut rapide.
+/// Default DFlash 2 tree budget under strict verification
+/// (`SARAGOSSA_RUST_VERIFY_STRICT=1`): B = 3, the fastest of the two exact
+/// paths. Measured on 5 Nov 2026 (27B, ABBA, M5 Max, tok/s): B = 3 strict
+/// 52.4-53.8 at 4k and 44.9-45.1 at 32k, against 39.1-39.5 and 29.6-30.1 for
+/// B = 8 strict in qmv-T, and 55.1-56.5 and 50.3-51.3 for the fast default.
 #[cfg(feature = "devtools")]
 pub(crate) const DFLASH_TREE_STRICT_DEFAULT_BUDGET: usize = 3;
 
-/// Budget de l'arbre DFlash 2 par défaut en greedy sur une cible quantifiée
-/// (MLP dense ou MoE hors bf16) : B = 3. La vérification de 4 lignes reste au
-/// qmv-T exact ; à 5 lignes et plus, le skinny coûte ~15 ms de plus par tour sur
-/// le 27B 4 bits, que les nœuds supplémentaires ne rachètent pas. ABBA du
-/// 21 nov. 2026 (M5 Max, serve, 256 tokens, tok/s B = 8 → B = 3, prompts
-/// 512 / 4096 / 16384) : 27B 4 bits 49,1 → 52,6, 51,3 → 50,7, 40,5 → 46,1 ;
-/// 35B-A3B 138,6 → 145,8, 136,1 → 151,2, 104,0 → 135,2. Sorties identiques en
-/// md5. `SARAGOSSA_RUST_DFLASH_TREE=8` rétablit l'ancien défaut.
+/// Default DFlash 2 tree budget in greedy on a quantized target
+/// (dense MLP or MoE, non-bf16): B = 3. The 4-row verification stays on the exact
+/// qmv-T; at 5 rows and more, the skinny costs ~15 ms more per turn on
+/// the 27B 4 bits, which the extra nodes do not make up for. ABBA of
+/// 21 Nov 2026 (M5 Max, serve, 256 tokens, tok/s B = 8 → B = 3, prompts
+/// 512 / 4096 / 16384): 27B 4 bits 49.1 → 52.6, 51.3 → 50.7, 40.5 → 46.1;
+/// 35B-A3B 138.6 → 145.8, 136.1 → 151.2, 104.0 → 135.2. Identical outputs in
+/// md5. `SARAGOSSA_RUST_DFLASH_TREE=8` restores the old default.
 #[cfg(feature = "devtools")]
 pub(crate) const DFLASH_TREE_QUANT_DEFAULT_BUDGET: usize = 3;
 
-/// Budget de l'arbre DFlash 2 par défaut en greedy quand le MLP de la cible est
-/// en bf16 dense : B = 4. La vérification lit les poids bf16 (~54 Go sur le
-/// 27B) au débit mémoire jusqu'à 5-6 lignes, puis le coût croît vite (27B BF16,
-/// ms par tour : 5 lignes ~105-110, 9 lignes ~220). `SARAGOSSA_RUST_DFLASH_TREE=8`
-/// rétablit l'ancien défaut. Mesures : docs/perf/greedy-identity.md.
+/// Default DFlash 2 tree budget in greedy when the target MLP is
+/// dense bf16: B = 4. The verification reads the bf16 weights (~54 GB on the
+/// 27B) at memory throughput up to 5-6 rows, then the cost grows fast (27B BF16,
+/// ms per turn: 5 rows ~105-110, 9 rows ~220). `SARAGOSSA_RUST_DFLASH_TREE=8`
+/// restores the old default. Measurements: docs/perf/greedy-identity.md.
 #[cfg(feature = "devtools")]
 pub(crate) const DFLASH_TREE_BF16_DEFAULT_BUDGET: usize = 4;
 
-/// Budget de l'arbre DFlash 2 sans `SARAGOSSA_RUST_DFLASH_TREE`, pour une requête
-/// greedy (`greedy`, température nulle) : B = 3 en mode strict, B = 4 sur une
-/// cible bf16 dense (`dense_bf16`), B = 3 sur une cible quantifiée ; B = 8 en
-/// échantillonné.
+/// DFlash 2 tree budget without `SARAGOSSA_RUST_DFLASH_TREE`, for a
+/// greedy request (`greedy`, zero temperature): B = 3 in strict mode, B = 4 on a
+/// dense bf16 target (`dense_bf16`), B = 3 on a quantized target; B = 8 when
+/// sampled.
 #[cfg(feature = "devtools")]
 pub(crate) fn dflash_tree_default_budget(greedy: bool, dense_bf16: bool) -> usize {
     #[cfg(gpu_metal)]
@@ -2888,8 +2890,8 @@ pub(crate) fn dflash_tree_default_budget(greedy: bool, dense_bf16: bool) -> usiz
     select_dflash_tree_default_budget(greedy, strict, dense_bf16)
 }
 
-/// Règle de [`dflash_tree_default_budget`] sans lecture de l'environnement
-/// (`strict` : `SARAGOSSA_RUST_VERIFY_STRICT=1`).
+/// Rule of [`dflash_tree_default_budget`] without reading the environment
+/// (`strict`: `SARAGOSSA_RUST_VERIFY_STRICT=1`).
 #[cfg(feature = "devtools")]
 pub(crate) fn select_dflash_tree_default_budget(
     greedy: bool,
@@ -2904,18 +2906,18 @@ pub(crate) fn select_dflash_tree_default_budget(
     }
 }
 
-/// Parse `SARAGOSSA_RUST_DFLASH_TREE` (entier, espaces ignorés) ; `None` si
-/// invalide.
+/// Parses `SARAGOSSA_RUST_DFLASH_TREE` (integer, whitespace ignored); `None` if
+/// invalid.
 #[cfg(feature = "devtools")]
 pub(crate) fn parse_dflash_tree_budget(value: &str) -> Option<usize> {
     value.trim().parse::<usize>().ok()
 }
 
-/// Diagnostic hors chemin prod : `SARAGOSSA_RUST_DFLASH_TREE_TRACE=<chemin>` écrit en
-/// JSONL, à chaque tour DFlash 2 résident, les candidats et le treillis des scores du
-/// sélecteur, puis la séquence générée ; sert à estimer hors ligne une vérification
-/// en arbre. Chaque génération recrée le fichier (sous `serve`, la dernière requête
-/// gagne). Absent (défaut) : aucune trace, aucun calcul supplémentaire.
+/// Diagnostic off the prod path: `SARAGOSSA_RUST_DFLASH_TREE_TRACE=<path>` writes in
+/// JSONL, at each resident DFlash 2 turn, the candidates and the lattice of selector
+/// scores, then the generated sequence; used to estimate a tree verification
+/// offline. Each generation recreates the file (under `serve`, the last request
+/// wins). Absent (default): no trace, no extra computation.
 #[cfg(feature = "devtools")]
 pub(crate) fn dflash_tree_trace_path() -> Option<std::path::PathBuf> {
     crate::runtime_flags::env_var("SARAGOSSA_RUST_DFLASH_TREE_TRACE")
@@ -2932,8 +2934,8 @@ pub(super) fn prefix_cache_capacity() -> usize {
     })
 }
 
-/// Taille de prompt à partir de laquelle le decode greedy passe en KV résident
-/// bf16 (`SARAGOSSA_RUST_KV_BF16_MIN_TOKENS`, 16k par défaut), cf.
+/// Prompt size from which the greedy decode switches to a resident bf16 KV
+/// (`SARAGOSSA_RUST_KV_BF16_MIN_TOKENS`, 16k by default), see
 /// `CausalDecoder::resident_kv_bf16`.
 pub(crate) fn kv_bf16_greedy_min_tokens() -> usize {
     static TOKENS: OnceLock<usize> = OnceLock::new();
@@ -2944,19 +2946,19 @@ pub(crate) fn kv_bf16_greedy_min_tokens() -> usize {
     })
 }
 
-/// Format du KV résident full-attn là où le dtype résolu est bf16
-/// (`SARAGOSSA_RUST_KV_QUANT`) : `bf16` (défaut), `8`, `k8v4` ou `4`. Les
-/// arènes f32 (greedy court, extension, TTS, boucle DFlash CPU,
-/// `SARAGOSSA_RUST_KV_BF16=0`) ne sont jamais quantifiées ; le DFlash résident
-/// long suit la règle bf16 du greedy, donc ce réglage ; une couche sans attention quantifiée (fenêtre
-/// glissante, head_dim ≠ 128/256, GQA 1, flash ou 2-passes coupés) reste bf16.
-/// Une valeur inconnue garde bf16, avec un avertissement.
+/// Format of the full-attn resident KV where the resolved dtype is bf16
+/// (`SARAGOSSA_RUST_KV_QUANT`): `bf16` (default), `8`, `k8v4` or `4`. The
+/// f32 arenas (short greedy, extension, TTS, CPU DFlash loop,
+/// `SARAGOSSA_RUST_KV_BF16=0`) are never quantized; the long resident DFlash
+/// follows the greedy bf16 rule, hence this setting; a layer without quantized attention (sliding
+/// window, head_dim ≠ 128/256, GQA 1, flash or 2-pass off) stays bf16.
+/// An unknown value keeps bf16, with a warning.
 ///
-/// NOTE: bf16 reste le défaut. Mesuré sur M5 Max avec Qwen3.8 27B en AR, le
-/// decode ne gagne que 2 à 3 % à 115k/256k et perd 1 % à 32k : le 2-passes
-/// est borné par la latence de sa boucle ligne à ligne, pas par les octets
-/// lus. Q8 change le texte à 32k (intégrité intacte) et ne réduit pas le pic
-/// RSS à 256k.
+/// NOTE: bf16 stays the default. Measured on M5 Max with Qwen3.8 27B in AR, the
+/// decode only gains 2 to 3% at 115k/256k and loses 1% at 32k: the 2-pass
+/// is bound by the latency of its row-by-row loop, not by the bytes
+/// read. Q8 changes the text at 32k (integrity intact) and does not reduce the peak
+/// RSS at 256k.
 #[cfg(gpu_metal)]
 pub(crate) fn kv_quant_format() -> crate::decode_resident::KvFormat {
     static FORMAT: OnceLock<crate::decode_resident::KvFormat> = OnceLock::new();
@@ -2966,14 +2968,14 @@ pub(crate) fn kv_quant_format() -> crate::decode_resident::KvFormat {
         };
         parse_kv_quant(&value).unwrap_or_else(|| {
             eprintln!(
-                "saragossa: SARAGOSSA_RUST_KV_QUANT={value:?} inconnu (bf16|8|k8v4|4), KV bf16"
+                "saragossa: SARAGOSSA_RUST_KV_QUANT={value:?} unknown (bf16|8|k8v4|4), using bf16 KV"
             );
             crate::decode_resident::KvFormat::Bf16
         })
     })
 }
 
-/// Parse `SARAGOSSA_RUST_KV_QUANT` (insensible à la casse, espaces ignorés).
+/// Parses `SARAGOSSA_RUST_KV_QUANT` (case-insensitive, whitespace ignored).
 #[cfg(gpu_metal)]
 pub(crate) fn parse_kv_quant(value: &str) -> Option<crate::decode_resident::KvFormat> {
     use crate::decode_resident::KvFormat;
@@ -2986,12 +2988,12 @@ pub(crate) fn parse_kv_quant(value: &str) -> Option<crate::decode_resident::KvFo
     }
 }
 
-/// Plafond en octets du prefix-cache du décodeur
-/// (`SARAGOSSA_RUST_PREFIX_CACHE_BYTES`, 16 Gio par défaut). Les segments KV
-/// partagés entre entrées comptent une fois ; sans ce plafond, 4 conversations
-/// distinctes de 64k gardaient ~35 Gio de KV f32. Il s'ajoute à celui de serve
-/// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`) : MTP remplit ce cache, l'AR celui de
-/// serve, soit jusqu'à 32 Gio de KV CPU sur un serveur qui sert les deux.
+/// Byte cap of the decoder prefix cache
+/// (`SARAGOSSA_RUST_PREFIX_CACHE_BYTES`, 16 GiB by default). KV segments
+/// shared between entries count once; without this cap, 4 distinct
+/// 64k conversations kept ~35 GiB of f32 KV. It adds to the serve one
+/// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`): MTP fills this cache, AR the serve
+/// one, i.e. up to 32 GiB of CPU KV on a server that serves both.
 pub(super) fn prefix_cache_max_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -3001,70 +3003,70 @@ pub(super) fn prefix_cache_max_bytes() -> u64 {
     })
 }
 
-/// Route les requêtes échantillonnées (température > 0) vers le decode MTP
-/// (drafts résidents avec distribution, accept/reject lossless) sur `serve`,
-/// `run` et la CLI. Actif par défaut depuis le 2026-10-21 : 43,8 / 39,4 / 52,4
-/// tok/s contre 32,2 / 32,5 / 31,5 en AR (T0 / T2 / T6, T = 0,7, 27B 4 bits),
-/// oracle réel à T = 0,05 identique à l'AR échantillonné. Kill-switch
+/// Routes sampled requests (temperature > 0) to the MTP decode
+/// (resident drafts with distribution, lossless accept/reject) on `serve`,
+/// `run` and the CLI. On by default since 2026-10-21: 43.8 / 39.4 / 52.4
+/// tok/s against 32.2 / 32.5 / 31.5 in AR (T0 / T2 / T6, T = 0.7, 27B 4 bits),
+/// real oracle at T = 0.05 identical to the sampled AR. Kill-switch
 /// `SARAGOSSA_RUST_MTP_SAMPLED=0`.
 pub fn mtp_sampled_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MTP_SAMPLED", true))
 }
 
-/// Routage spéculatif par classe de prompt, actif par défaut : avec un drafter
-/// DFlash chargé, le greedy dont la conversation ne montre aucun indice de code
-/// passe par la tête MTP, le reste garde DFlash (`crate::spec_route`).
-/// Campagne du 16 novembre : prose +5 à +29 % sur DFlash seul, code inchangé à
-/// ±1 % (docs/perf/spec-route.md). Kill-switch `SARAGOSSA_RUST_SPEC_ROUTE=0`.
+/// Speculative routing by prompt class, on by default: with a DFlash drafter
+/// loaded, a greedy request whose conversation shows no sign of code
+/// goes through the MTP head, the rest keeps DFlash (`crate::spec_route`).
+/// Campaign of 16 November: prose +5 to +29% over DFlash alone, code unchanged within
+/// ±1% (docs/perf/spec-route.md). Kill-switch `SARAGOSSA_RUST_SPEC_ROUTE=0`.
 pub fn spec_route_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_SPEC_ROUTE", true))
 }
 
-/// Dossier local de `multilingual-e5-small` pour le routage par embeddings
-/// (`SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR`, opt-in, jamais téléchargé) : le
-/// classifieur code/prose remplace la règle « écriture latine ».
+/// Local directory of `multilingual-e5-small` for embedding routing
+/// (`SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR`, opt-in, never downloaded): the
+/// code/prose classifier replaces the "Latin script" rule.
 pub fn spec_route_embed_dir() -> Option<std::path::PathBuf> {
     env_var_os("SARAGOSSA_RUST_SPEC_ROUTE_EMBED_DIR").map(std::path::PathBuf::from)
 }
 
-/// Route les requêtes échantillonnées (température > 0) vers le drafter DFlash
-/// quand il est configuré (`SARAGOSSA_RUST_DFLASH_DRAFT_DIR`), au lieu de la tête
-/// MTP : chaque ligne de vérification (chaîne ou arbre) est tirée sur le GPU par
-/// le sampler de l'AR, à l'aléa du token qu'elle produirait, et le parcours
-/// greedy descend vers l'enfant tiré. Actif par défaut, `SARAGOSSA_RUST_DFLASH_SAMPLED=0`
-/// rend l'échantillonné à la tête MTP.
+/// Routes sampled requests (temperature > 0) to the DFlash drafter
+/// when it is configured (`SARAGOSSA_RUST_DFLASH_DRAFT_DIR`), instead of the
+/// MTP head: each verification row (chain or tree) is drawn on the GPU by
+/// the AR sampler, with the randomness of the token it would produce, and the greedy
+/// walk descends to the drawn child. On by default, `SARAGOSSA_RUST_DFLASH_SAMPLED=0`
+/// gives sampled requests back to the MTP head.
 pub fn dflash_sampled_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DFLASH_SAMPLED", true))
 }
 
-/// Active le prefix-cache par blocs de `saragossa serve`.
+/// Enables the block prefix cache of `saragossa serve`.
 ///
-/// Voir aussi le flag indépendant de journalisation de l'empreinte du prompt.
+/// See also the independent flag for logging the prompt fingerprint.
 pub fn serve_prefix_cache_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_PREFIX_CACHE", true))
 }
 
-/// Journalise l'empreinte des ids du prompt, uniquement sur activation explicite.
-/// Cette empreinte permet d'identifier un prompt connu ; défaut désactivé.
+/// Logs the fingerprint of the prompt ids, only on explicit activation.
+/// This fingerprint makes it possible to identify a known prompt; default off.
 pub fn serve_log_prompt_fingerprint_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_LOG_PROMPT_FINGERPRINT", false))
 }
 
-/// Active le pool LRU de modèles de `saragossa serve`.
+/// Enables the LRU model pool of `saragossa serve`.
 pub fn serve_lru_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_LRU", true))
 }
 
-/// Plafond de connexions de `saragossa serve` en cours de lecture
-/// (`SARAGOSSA_SERVE_MAX_CONNECTIONS`, 64 par défaut). Chaque connexion lit sa
-/// requête dans son propre thread : le plafond borne les threads qu'un client
-/// au goutte-à-goutte peut épingler ; au-delà, le serveur répond 503.
+/// Cap on `saragossa serve` connections being read
+/// (`SARAGOSSA_SERVE_MAX_CONNECTIONS`, 64 by default). Each connection reads its
+/// request in its own thread: the cap bounds the threads that a drip-feeding
+/// client can pin; beyond it, the server answers 503.
 pub fn serve_max_connections() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -3081,15 +3083,15 @@ pub fn enhance_webtransport_addr() -> Option<String> {
     env_var("SARAGOSSA_ENHANCE_WEBTRANSPORT_ADDR").filter(|s| !s.is_empty())
 }
 
-/// Listener h2c DFN3 opt-in (`SARAGOSSA_ENHANCE_H2_ADDR`, par exemple
-/// `127.0.0.1:8082`). Aucune écoute supplémentaire sans cette variable.
+/// Opt-in DFN3 h2c listener (`SARAGOSSA_ENHANCE_H2_ADDR`, for example
+/// `127.0.0.1:8082`). No additional listening without this variable.
 #[must_use]
 pub fn enhance_h2_addr() -> Option<String> {
     env_var("SARAGOSSA_ENHANCE_H2_ADDR").filter(|s| !s.is_empty())
 }
 
-/// Flux DFN3 simultanés (`SARAGOSSA_ENHANCE_MAX_STREAMS`, défaut 2).
-/// Une admission refusée répond 503 sans lire le corps.
+/// Simultaneous DFN3 streams (`SARAGOSSA_ENHANCE_MAX_STREAMS`, default 2).
+/// A refused admission answers 503 without reading the body.
 pub fn enhance_max_streams() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -3100,8 +3102,8 @@ pub fn enhance_max_streams() -> usize {
     })
 }
 
-/// Inactivité maximale par lecture ou écriture DFN3, en secondes
-/// (`SARAGOSSA_ENHANCE_IDLE_TIMEOUT_SECS`, défaut 30). Aucun plafond de durée.
+/// Maximum inactivity per DFN3 read or write, in seconds
+/// (`SARAGOSSA_ENHANCE_IDLE_TIMEOUT_SECS`, default 30). No cap on duration.
 pub fn enhance_idle_timeout() -> Duration {
     static TIMEOUT: OnceLock<Duration> = OnceLock::new();
     *TIMEOUT.get_or_init(|| {
@@ -3114,10 +3116,10 @@ pub fn enhance_idle_timeout() -> Duration {
     })
 }
 
-/// Profondeur de la file de requêtes en attente du thread moteur de
-/// `saragossa serve` (`SARAGOSSA_SERVE_QUEUE`, 32 par défaut). L'inférence
-/// reste sérielle : une file pleine répond 503 plutôt que d'accumuler des
-/// sockets ouvertes sans borne.
+/// Depth of the queue of pending requests of the `saragossa serve` engine
+/// thread (`SARAGOSSA_SERVE_QUEUE`, 32 by default). Inference
+/// stays serial: a full queue answers 503 rather than accumulating
+/// unbounded open sockets.
 pub fn serve_queue_depth() -> usize {
     static DEPTH: OnceLock<usize> = OnceLock::new();
     *DEPTH.get_or_init(|| {
@@ -3128,26 +3130,26 @@ pub fn serve_queue_depth() -> usize {
     })
 }
 
-/// Active les lots multi-flux de `saragossa serve` (`SARAGOSSA_SERVE_BATCH=1`,
-/// défaut OFF). Les requêtes chat streamées greedy déjà en file pour le même
-/// modèle dense sont décodées ensemble par le light-batch ; exige aussi
-/// `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`, sans quoi le lot n'apporterait rien.
+/// Enables the multi-stream batches of `saragossa serve` (`SARAGOSSA_SERVE_BATCH=1`,
+/// default OFF). Greedy streamed chat requests already queued for the same
+/// dense model are decoded together by the light-batch; also requires
+/// `SARAGOSSA_RUST_LIGHTBATCH_MULTI=1`, otherwise the batch would bring nothing.
 pub fn serve_batch_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_BATCH", false))
 }
 
-/// Voies STT et TTS dédiées de `saragossa serve` (défaut ON) :
-/// `SARAGOSSA_SERVE_AUDIO_LANES=0` rétablit le moteur sériel historique, une
-/// seule file et un seul `ServeState` pour toutes les modalités.
+/// Dedicated STT and TTS lanes of `saragossa serve` (default ON):
+/// `SARAGOSSA_SERVE_AUDIO_LANES=0` restores the historical serial engine, a
+/// single queue and a single `ServeState` for all modalities.
 pub fn serve_audio_lanes_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_SERVE_AUDIO_LANES", true))
 }
 
-/// Plafond de flux d'un lot de `saragossa serve`
-/// (`SARAGOSSA_SERVE_MAX_STREAMS`, 8 par défaut, au moins 1). Le gain mesuré
-/// du pas multi-flux dense (×3,2 à 8 flux sur le 27B) plafonne au-delà.
+/// Cap on streams of a `saragossa serve` batch
+/// (`SARAGOSSA_SERVE_MAX_STREAMS`, 8 by default, at least 1). The measured gain
+/// of the dense multi-stream step (×3.2 at 8 streams on the 27B) levels off beyond.
 pub fn serve_max_streams() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -3158,10 +3160,10 @@ pub fn serve_max_streams() -> usize {
     })
 }
 
-/// Budget global d'octets de corps de requête lus ou en attente du moteur de
-/// `saragossa serve` (`SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES`, 256 Mio par
-/// défaut). Sans lui, 64 connexions × 16 Mio de corps retiendraient ~1 Gio ;
-/// au-delà, 503 avant de lire le corps.
+/// Global budget of request body bytes read or waiting for the
+/// `saragossa serve` engine (`SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES`, 256 MiB by
+/// default). Without it, 64 connections × 16 MiB of body would hold ~1 GiB;
+/// beyond it, 503 before reading the body.
 pub fn serve_max_inflight_bytes() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -3171,19 +3173,19 @@ pub fn serve_max_inflight_bytes() -> usize {
     })
 }
 
-/// Active la garde OOM prédictive de `saragossa serve`.
+/// Enables the predictive OOM guard of `saragossa serve`.
 pub fn serve_oom_guard_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| memory_guard_enabled() && env_flag("SARAGOSSA_SERVE_OOM_GUARD", true))
 }
 
-/// Active la garde mémoire partagée Saragossa.
+/// Enables the shared Saragossa memory guard.
 pub fn memory_guard_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_MEMORY_GUARD", true))
 }
 
-/// Renvoie le plafond mémoire statique global, en octets.
+/// Returns the global static memory cap, in bytes.
 pub fn memory_static_cap_bytes() -> Option<u64> {
     static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
@@ -3193,7 +3195,7 @@ pub fn memory_static_cap_bytes() -> Option<u64> {
     })
 }
 
-/// Renvoie la marge mémoire globale conservée hors du process.
+/// Returns the global memory margin kept outside the process.
 pub fn memory_headroom_bytes() -> u64 {
     static HEADROOM: OnceLock<u64> = OnceLock::new();
     *HEADROOM.get_or_init(|| {
@@ -3203,7 +3205,7 @@ pub fn memory_headroom_bytes() -> u64 {
     })
 }
 
-/// Renvoie la taille des blocs du prefix-cache serveur.
+/// Returns the block size of the server prefix cache.
 pub fn serve_prefix_block_tokens() -> usize {
     static TOKENS: OnceLock<usize> = OnceLock::new();
     *TOKENS.get_or_init(|| {
@@ -3214,10 +3216,10 @@ pub fn serve_prefix_block_tokens() -> usize {
     })
 }
 
-/// Renvoie le plafond en octets des snapshots du prefix-cache serveur
-/// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`, 16 Gio par défaut). Une entrée porte
-/// tout le KV f32 de son préfixe, ~4 Gio en 32k sur le 27B : le plafond en
-/// blocs seul laissait le cache monter jusqu'à la garde OOM du process.
+/// Returns the byte cap of the server prefix-cache snapshots
+/// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`, 16 GiB by default). An entry carries
+/// the whole f32 KV of its prefix, ~4 GiB at 32k on the 27B: the cap in
+/// blocks alone let the cache grow up to the process OOM guard.
 pub fn serve_prefix_cache_bytes() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -3227,7 +3229,7 @@ pub fn serve_prefix_cache_bytes() -> usize {
     })
 }
 
-/// Renvoie la capacité du prefix-cache serveur en blocs.
+/// Returns the capacity of the server prefix cache in blocks.
 pub fn serve_prefix_cache_blocks() -> usize {
     static BLOCKS: OnceLock<usize> = OnceLock::new();
     *BLOCKS.get_or_init(|| {
@@ -3237,7 +3239,7 @@ pub fn serve_prefix_cache_blocks() -> usize {
     })
 }
 
-/// Renvoie le plafond de blocs du prefix-cache par session.
+/// Returns the per-session block cap of the prefix cache.
 pub fn serve_prefix_blocks_per_session() -> usize {
     static BLOCKS: OnceLock<usize> = OnceLock::new();
     *BLOCKS.get_or_init(|| {
@@ -3247,7 +3249,7 @@ pub fn serve_prefix_blocks_per_session() -> usize {
     })
 }
 
-/// Renvoie le nombre cible de modèles résidents dans `serve`.
+/// Returns the target number of resident models in `serve`.
 pub fn serve_model_pool_size() -> usize {
     static MODELS: OnceLock<usize> = OnceLock::new();
     *MODELS.get_or_init(|| {
@@ -3258,7 +3260,7 @@ pub fn serve_model_pool_size() -> usize {
     })
 }
 
-/// Renvoie le plafond mémoire statique explicite, en octets.
+/// Returns the explicit static memory cap, in bytes.
 pub fn serve_memory_static_cap_bytes() -> Option<u64> {
     static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
@@ -3268,7 +3270,7 @@ pub fn serve_memory_static_cap_bytes() -> Option<u64> {
     })
 }
 
-/// Renvoie la marge mémoire conservée hors du process.
+/// Returns the memory margin kept outside the process.
 pub fn serve_memory_headroom_bytes() -> u64 {
     static HEADROOM: OnceLock<u64> = OnceLock::new();
     *HEADROOM.get_or_init(|| {
@@ -3305,30 +3307,30 @@ pub(super) fn print_layer_profile(
     );
 }
 
-/// Diagnostic C1B (hors prod) : arrondit **seulement K** au seed prefill (V reste
-/// f32 exact), pour isoler l'effet de la précision des clés (→ scores) sur la
-/// divergence. `SARAGOSSA_RUST_KV_BF16_SIM_KONLY=1`, défaut OFF. À utiliser avec
-/// `SARAGOSSA_RUST_KV_BF16=0` (buffers f32). N'arrondit que le seed, pas les lignes
-/// appendées en decode (négligeables devant le prompt).
+/// C1B diagnostic (off prod): rounds **only K** at the prefill seed (V stays
+/// exact f32), to isolate the effect of key precision (→ scores) on the
+/// divergence. `SARAGOSSA_RUST_KV_BF16_SIM_KONLY=1`, default OFF. To be used with
+/// `SARAGOSSA_RUST_KV_BF16=0` (f32 buffers). Only rounds the seed, not the rows
+/// appended in decode (negligible next to the prompt).
 #[cfg(gpu_metal)]
 pub(crate) fn kv_bf16_sim_konly() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag(SNAPSHOT_ABLATION_FLAGS[3], false))
 }
 
-/// Diagnostic C1B (hors prod) : arrondit **seulement V** au seed prefill (K reste
-/// f32 exact), pour isoler l'effet de la précision des valeurs (→ sortie) sur la
-/// divergence. `SARAGOSSA_RUST_KV_BF16_SIM_VONLY=1`, défaut OFF.
+/// C1B diagnostic (off prod): rounds **only V** at the prefill seed (K stays
+/// exact f32), to isolate the effect of value precision (→ output) on the
+/// divergence. `SARAGOSSA_RUST_KV_BF16_SIM_VONLY=1`, default OFF.
 #[cfg(gpu_metal)]
 pub(crate) fn kv_bf16_sim_vonly() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag(SNAPSHOT_ABLATION_FLAGS[4], false))
 }
 
-/// Refus conservateur des diagnostics qui retirent un calcul ou altèrent le seed.
-/// Les flags MoE sont actifs par présence, y compris "0" ou une chaîne vide,
-/// exactement comme dans moe_na. VERIFY_SKIP est refusé même hors de sa portée
-/// de bench, pour ne jamais mêler cette expérience à un instantané complet.
+/// Conservative refusal of diagnostics that remove a computation or alter the seed.
+/// The MoE flags are active by presence, including "0" or an empty string,
+/// exactly as in moe_na. VERIFY_SKIP is refused even outside its bench
+/// scope, so as never to mix this experiment into a full snapshot.
 pub(crate) fn state_snapshot_ablation() -> Option<&'static str> {
     if SNAPSHOT_ABLATION.get().is_none() {
         for flag in SNAPSHOT_ABLATION_FLAGS {
@@ -3342,17 +3344,17 @@ thread_local! {
     static SNAPSHOT_WARMUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Exclut les prompts de chauffe des instantanés sur le thread courant.
-/// Les portées imbriquées restaurent l'état précédent, y compris sur erreur.
+/// Excludes warm-up prompts from snapshots on the current thread.
+/// Nested scopes restore the previous state, including on error.
 #[must_use]
 pub struct StateSnapshotWarmup {
     previous: bool,
-    // La restauration doit avoir lieu sur le thread qui a ouvert la portée.
+    // Restoration must happen on the thread that opened the scope.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl StateSnapshotWarmup {
-    /// Ouvre une portée de chauffe sans lecture ni écriture d'instantané.
+    /// Opens a warm-up scope with no snapshot read or write.
     pub fn enter() -> Self {
         Self {
             previous: SNAPSHOT_WARMUP.replace(true),
@@ -3371,7 +3373,7 @@ pub(crate) fn state_snapshot_warmup() -> bool {
     SNAPSHOT_WARMUP.get()
 }
 
-/// Répertoire fixé au premier accès ; l'absence ne crée même pas l'alias historique.
+/// Directory fixed at first access; its absence does not even create the legacy alias.
 pub(crate) fn state_snapshot_dir() -> Option<&'static std::path::Path> {
     environment_sha256();
     static ROOT: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -3383,7 +3385,7 @@ pub(crate) fn state_snapshot_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
-/// Surcharges hors environnement, relues uniquement à la demande d'instantané.
+/// Overrides outside the environment, reread only on snapshot request.
 pub(crate) fn state_snapshot_overrides() -> String {
     #[cfg(gpu_metal)]
     let force_resident_full_linear = FORCE_RESIDENT_FULL_LINEAR.load(Ordering::Relaxed);
@@ -3396,16 +3398,16 @@ pub(crate) fn state_snapshot_overrides() -> String {
     format!("force_resident_full_linear={force_resident_full_linear};pairwise={pairwise:?}")
 }
 
-/// Empreinte de tout l'environnement moteur au premier accès runtime.
-/// Les longueurs séparent les noms/valeurs sans ambiguïté ; le binaire couvre les défauts.
+/// Fingerprint of the whole engine environment at first runtime access.
+/// Lengths separate names/values unambiguously; the binary covers the defaults.
 pub(crate) fn environment_sha256() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| hash_environment(std::env::vars_os()))
 }
 
-/// Réglages serve purement opérationnels, sans effet sur le contenu des états.
-/// Liste fermée (suffixes communs à SARAGOSSA_ et RETI_) ; les flags inconnus,
-/// le batching et la géométrie des blocs restent dans l'empreinte par prudence.
+/// Purely operational serve settings, with no effect on the content of the states.
+/// Closed list (suffixes common to SARAGOSSA_ and RETI_); unknown flags,
+/// batching and block geometry stay in the fingerprint out of caution.
 const SNAPSHOT_OPERATIONAL_SERVE_FLAGS: &[&str] = &[
     "ENHANCE_WEBTRANSPORT_ADDR",
     "ENHANCE_H2_ADDR",
@@ -3453,8 +3455,8 @@ fn hash_environment(
     let mut hash = Sha256::new();
     for (name, value) in variables {
         for field in [name, value] {
-            // Encodage sans perte, stable sur la plateforme du binaire qui fait
-            // aussi partie de la clé ; aucune conversion Unicode, même au filtre.
+            // Lossless encoding, stable on the platform of the binary, which is
+            // also part of the key; no Unicode conversion, even in the filter.
             let bytes = field.as_encoded_bytes();
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
@@ -3475,8 +3477,8 @@ mod tests {
         assert_eq!(sleep(u64::MAX, 1), u64::MAX);
     }
 
-    /// Simule `n` command buffers de `busy` ns à la part `share` avec un
-    /// sommeil qui dépasse de `over` % : renvoie (sommeil total, sommeil dû).
+    /// Simulates `n` command buffers of `busy` ns at share `share` with a
+    /// sleep that overshoots by `over` %: returns (total sleep, owed sleep).
     fn simulate(
         duty: &mut super::DutyDebt,
         now: &mut u64,
@@ -3502,12 +3504,12 @@ mod tests {
     #[test]
     fn background_share_is_the_min_while_realtime_runs() {
         use super::effective_share as share;
-        // Sans temps réel, ou thread temps réel : la part globale reste.
+        // Without realtime, or realtime thread: the global share stays.
         assert_eq!(share(100, true, 0, 10), 100);
         assert_eq!(share(100, false, 3, 10), 100);
-        // Fond pendant le temps réel : la part basse.
+        // Background during realtime: the low share.
         assert_eq!(share(100, true, 1, 10), 10);
-        // Composition avec le cédage automatique : le minimum des deux.
+        // Composition with the automatic yielding: the minimum of the two.
         assert_eq!(share(25, true, 1, 40), 25);
         assert_eq!(share(25, true, 1, 10), 10);
         assert_eq!(share(25, true, 0, 10), 25);
@@ -3520,32 +3522,35 @@ mod tests {
             REALTIME_ACTIVE,
         };
         use std::sync::atomic::Ordering::Relaxed;
-        // NOTE: d'autres tests règlent la part globale ; ici seul le compte
-        // et l'état du thread comptent, la part globale est relue.
+        // NOTE: other tests set the global share; here only the count
+        // and the thread state matter, the global share is reread.
         let base = REALTIME_ACTIVE.load(Relaxed);
-        let background = BackgroundGuard::begin().expect("activé par défaut");
+        let background = BackgroundGuard::begin().expect("enabled by default");
         let before = gpu_share_generation();
-        let first = RealtimeGuard::begin().expect("activé par défaut");
-        let second = RealtimeGuard::begin().expect("activé par défaut");
+        let first = RealtimeGuard::begin().expect("enabled by default");
+        let second = RealtimeGuard::begin().expect("enabled by default");
         assert_eq!(REALTIME_ACTIVE.load(Relaxed), base + 2);
-        assert!(effective_gpu_share() <= 10, "fond bridé");
+        assert!(effective_gpu_share() <= 10, "background throttled");
         if base == 0 {
-            assert!(gpu_share_generation() > before, "réveil au passage 0 -> 1");
+            assert!(
+                gpu_share_generation() > before,
+                "wake-up on the 0 -> 1 transition"
+            );
         }
         drop(second);
-        assert!(effective_gpu_share() <= 10, "encore un temps réel");
-        // Une requête qui panique rend son compte et l'état du thread.
+        assert!(effective_gpu_share() <= 10, "still a realtime request");
+        // A request that panics returns its count and the thread state.
         let unwound = std::panic::catch_unwind(|| {
             let _realtime = RealtimeGuard::begin();
             let _nested = BackgroundGuard::begin();
-            panic!("requête en erreur");
+            panic!("request failed");
         });
         assert!(unwound.is_err());
         assert_eq!(REALTIME_ACTIVE.load(Relaxed), base + 1);
         drop(first);
         assert_eq!(REALTIME_ACTIVE.load(Relaxed), base);
         drop(background);
-        assert!(!super::BACKGROUND.get(), "état du thread rétabli");
+        assert!(!super::BACKGROUND.get(), "thread state restored");
         assert_eq!(effective_gpu_share(), super::gpu_share());
     }
 
@@ -3554,26 +3559,26 @@ mod tests {
         let ms = 1_000_000_u64;
         let mut duty = super::DutyDebt::default();
         let mut now = 0;
-        // Part 25 : 10 ms de GPU doivent 30 ms ; dormir 50 ms laisse 20 ms
-        // d'avance, rendue au command buffer suivant (30 - 20 = 10 ms).
+        // Share 25: 10 ms of GPU owe 30 ms; sleeping 50 ms leaves 20 ms
+        // of advance, returned to the next command buffer (30 - 20 = 10 ms).
         assert_eq!(duty.plan(now, 1, 10 * ms, 25), 30 * ms);
         now += 50 * ms;
         duty.settle(now, 50 * ms, false);
         now += 10 * ms;
         assert_eq!(duty.plan(now, 1, 10 * ms, 25), 10 * ms);
         duty.settle(now + 10 * ms, 10 * ms, false);
-        // Sur une longue suite, le sommeil total vaut le sommeil dû malgré
-        // +70 % de dépassement, à la dernière avance près.
+        // Over a long sequence, the total sleep equals the owed sleep despite
+        // +70% overshoot, within the last advance.
         let (slept, owed) = simulate(&mut duty, &mut now, 1, 25, 1000, 70);
         assert!(slept.abs_diff(owed) <= 250 * ms, "{slept} vs {owed}");
-        // Une veille de 10 s n'offre que 250 ms d'avance, et pas au-delà de
-        // l'expiration.
+        // A 10 s idle only offers 250 ms of advance, and none beyond
+        // expiry.
         let mut fresh = super::DutyDebt::default();
         fresh.plan(0, 1, 0, 25);
         fresh.settle(0, 10_000 * ms, false);
         assert_eq!(fresh.debt_ns, -250 * ms as i64);
         assert_eq!(fresh.plan(100 * ms, 1, 100 * ms, 25), 50 * ms);
-        // La dette plafonne à 1 s.
+        // The debt caps at 1 s.
         assert_eq!(
             super::DutyDebt::default().plan(0, 1, u64::MAX, 10),
             1_000 * ms
@@ -3585,49 +3590,49 @@ mod tests {
         let ms = 1_000_000_u64;
         let mut duty = super::DutyDebt::default();
         let mut now = 0;
-        // Avance accumulée à la part 25 (génération 1).
+        // Advance accumulated at share 25 (generation 1).
         simulate(&mut duty, &mut now, 1, 25, 10, 70);
         duty.plan(now, 1, 10 * ms, 25);
         duty.settle(now + 60 * ms, 60 * ms, false);
         now += 60 * ms;
-        assert!(duty.debt_ns < 0, "avance : {}", duty.debt_ns);
-        // Nouvelle génération (part 50, ou aller-retour 25 -> 100 -> 25) :
-        // pas d'avance héritée, le sommeil dû est intégral.
+        assert!(duty.debt_ns < 0, "advance: {}", duty.debt_ns);
+        // New generation (share 50, or round trip 25 -> 100 -> 25):
+        // no inherited advance, the owed sleep is complete.
         assert_eq!(duty.plan(now + ms, 2, 10 * ms, 50), 10 * ms);
         duty.settle(now + 11 * ms, 10 * ms, false);
         now += 11 * ms;
-        // Sommeil interrompu (réglage changé pendant le sommeil) : la dette
-        // restante est effacée, pas repayée plus tard.
+        // Interrupted sleep (setting changed during the sleep): the remaining
+        // debt is erased, not repaid later.
         assert_eq!(duty.plan(now, 2, 100 * ms, 10), 900 * ms);
         duty.settle(now + 20 * ms, 20 * ms, true);
         now += 20 * ms;
         assert_eq!(duty.debt_ns, 0);
         assert_eq!(duty.plan(now + ms, 2, 10 * ms, 50), 10 * ms);
-        // Avance puis plus d'1 s sans command buffer bridé (nouvelle requête) :
-        // expirée.
+        // Advance, then more than 1 s with no throttled command buffer (new request):
+        // expired.
         duty.settle(now + 40 * ms, 39 * ms, false);
         now += 40 * ms;
         assert!(duty.debt_ns < 0);
         now += 1_001 * ms;
         assert_eq!(duty.plan(now, 2, 10 * ms, 50), 10 * ms);
-        // Le même délai sans dépasser l'expiration garde le report.
+        // The same delay without exceeding expiry keeps the debt.
         duty.settle(now + 30 * ms, 30 * ms, false);
         now += 30 * ms + 999 * ms;
         assert_eq!(duty.plan(now, 2, 10 * ms, 50), 0);
     }
 
-    /// Valeurs littérales du budget d'arbre DFlash par défaut : une régression
-    /// de constante (par exemple 8 au lieu de 3) doit échouer ici.
+    /// Literal values of the default DFlash tree budget: a constant regression
+    /// (for example 8 instead of 3) must fail here.
     #[test]
     #[cfg(feature = "devtools")]
     fn dflash_tree_default_budget_literals() {
         use super::select_dflash_tree_default_budget as select;
-        assert_eq!(select(true, false, false), 3, "greedy, cible quantifiée");
-        assert_eq!(select(true, false, true), 4, "greedy, cible bf16 dense");
-        assert_eq!(select(false, false, false), 8, "échantillonné, quantifiée");
-        assert_eq!(select(false, false, true), 8, "échantillonné, bf16");
-        assert_eq!(select(false, true, true), 8, "échantillonné, strict");
-        assert_eq!(select(true, true, false), 3, "greedy strict, quantifiée");
+        assert_eq!(select(true, false, false), 3, "greedy, quantized target");
+        assert_eq!(select(true, false, true), 4, "greedy, dense bf16 target");
+        assert_eq!(select(false, false, false), 8, "sampled, quantized");
+        assert_eq!(select(false, false, true), 8, "sampled, bf16");
+        assert_eq!(select(false, true, true), 8, "sampled, strict");
+        assert_eq!(select(true, true, false), 3, "greedy strict, quantized");
         assert_eq!(select(true, true, true), 3, "greedy strict, bf16");
         assert_eq!(super::parse_dflash_tree_budget(" 8 "), Some(8));
         assert_eq!(super::parse_dflash_tree_budget("huit"), None);
@@ -3658,10 +3663,10 @@ mod tests {
             }
             return;
         }
-        // Chaque processus isole les OnceLock et l'environnement, sans GPU.
+        // Each process isolates the OnceLocks and the environment, without a GPU.
         for (value, enabled) in [(None, true), (Some("1"), true), (Some("0"), false)] {
             let mut command = std::process::Command::new(
-                std::env::current_exe().expect("invariant: binaire de test"),
+                std::env::current_exe().expect("invariant: test binary"),
             );
             command
                 .args([
@@ -3680,9 +3685,9 @@ mod tests {
             if let Some(value) = value {
                 command.env("SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4", value);
             }
-            let output = command.output().expect("invariant: sous-processus de test");
+            let output = command.output().expect("invariant: test subprocess");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            // Un filtre --exact périmé lancerait 0 test avec un code de sortie nul.
+            // A stale --exact filter would run 0 tests with a zero exit code.
             assert!(
                 output.status.success() && stdout.contains("1 passed"),
                 "{stdout}\n{}",
@@ -3747,7 +3752,7 @@ mod tests {
                 assert!(QMM_NA_DEQUANT_ALLOWED.get());
             }
             assert!(!QMM_NA_DEQUANT_ALLOWED.get());
-            panic!("sortie anticipée de la portée TTS");
+            panic!("early exit from the TTS scope");
         });
         assert!(result.is_err());
         assert!(QMM_NA_DEQUANT_ALLOWED.get());
@@ -3844,7 +3849,7 @@ mod tests {
         for value in [None, Some(""), Some("0"), Some("1")] {
             for legacy in [false, true] {
                 let mut command = std::process::Command::new(
-                    std::env::current_exe().expect("invariant: binaire de test"),
+                    std::env::current_exe().expect("invariant: test binary"),
                 );
                 command.args(["--exact", "runtime_flags::tests::moe_ablation_flags_cache_presence_and_legacy_aliases"])
                     .env(CHILD, value.is_some().to_string());
@@ -3855,7 +3860,7 @@ mod tests {
                         command.env(if legacy { alias.as_str() } else { *flag }, value);
                     }
                 }
-                let output = command.output().expect("invariant: sous-processus de test");
+                let output = command.output().expect("invariant: test subprocess");
                 assert!(
                     output.status.success(),
                     "{}",
@@ -4038,7 +4043,7 @@ mod tests {
             legacy_alias("SARAGOSSA_RUST_TRUC").as_deref(),
             Some("RETI_RUST_TRUC")
         );
-        // Un nom hors préfixe canonique n'a pas d'alias : il est lu tel quel.
+        // A name outside the canonical prefix has no alias: it is read as is.
         assert_eq!(legacy_alias("HF_HOME"), None);
         assert_eq!(legacy_alias("RETI_RUST_TRUC"), None);
     }
@@ -4052,8 +4057,8 @@ mod tests {
             assert_eq!(prefill_linear_nax_enabled(), expected != "off");
             return Ok(());
         }
-        // Un processus neuf par cas évite de partager les OnceLock ou de
-        // modifier l'environnement global des autres oracles GPU.
+        // A fresh process per case avoids sharing the OnceLocks or
+        // modifying the global environment of the other GPU oracles.
         for (hv32, global, expected) in [
             (None, None, "hv48"),
             (Some("0"), None, "hv48"),
@@ -4089,8 +4094,8 @@ mod tests {
         Ok(())
     }
 
-    // Les tests d'env passent par `test_support::env_guard` : verrou unique,
-    // restauration à la sortie.
+    // Env tests go through `test_support::env_guard`: single lock,
+    // restored on exit.
 
     #[test]
     fn env_var_exact_preserves_values_without_legacy_fallback() {
@@ -4214,40 +4219,40 @@ mod tests {
 
     #[test]
     fn legacy_warning_fires_once_per_variable() {
-        // L'avertissement doit rester un signal de dépréciation, pas un bruit
-        // répété à chaque lecture : une boucle de decode lit ces flags souvent.
+        // The warning must stay a deprecation signal, not noise
+        // repeated on every read: a decode loop reads these flags often.
         assert!(claim_legacy_warning("RETI_TEST_UNIQUE"));
         assert!(!claim_legacy_warning("RETI_TEST_UNIQUE"));
         assert!(claim_legacy_warning("RETI_TEST_AUTRE"));
     }
 }
 
-/// Options du second niveau SSD de `serve`, désactivé sans répertoire explicite.
-/// `SARAGOSSA_SERVE_PREFIX_SSD_DIR` désigne un répertoire privé dédié ;
-/// `SARAGOSSA_SERVE_PREFIX_SSD_GIB` borne les octets persistants (32 Gio par défaut).
-/// Le staging RAM a son propre plafond, voir [`serve_prefix_ssd_staging_bytes`]. Les préfixes courts, jusqu'à
-/// `SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS` (4096), sont évincés après les
-/// autres ; chaque classe suit un LRU. Aucune priorité n'est reçue du réseau.
+/// Options of the second SSD level of `serve`, disabled without an explicit directory.
+/// `SARAGOSSA_SERVE_PREFIX_SSD_DIR` designates a dedicated private directory;
+/// `SARAGOSSA_SERVE_PREFIX_SSD_GIB` bounds the persistent bytes (32 GiB by default).
+/// The RAM staging has its own cap, see [`serve_prefix_ssd_staging_bytes`]. Short prefixes, up to
+/// `SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS` (4096), are evicted after the
+/// others; each class follows an LRU. No priority is received from the network.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServePrefixSsdOptions {
-    /// Répertoire privé sous contrôle de l'opérateur.
+    /// Private directory under operator control.
     pub directory: Option<std::path::PathBuf>,
-    /// Budget disque en Gio entiers, strictement positif.
+    /// Disk budget in whole GiB, strictly positive.
     pub gib: u64,
-    /// Longueur maximale des préfixes prioritaires ; zéro désactive la priorité.
+    /// Maximum length of priority prefixes; zero disables the priority.
     pub priority_tokens: usize,
 }
 impl ServePrefixSsdOptions {
-    /// Lit les options ; une valeur mal formée est refusée, jamais ignorée.
+    /// Reads the options; a malformed value is rejected, never ignored.
     ///
     /// # Errors
-    /// Renvoie une erreur pour un entier invalide, nul ou trop grand.
+    /// Returns an error for an invalid, zero or too large integer.
     pub fn from_env() -> crate::Result<Self> {
         let number = |name: &str, default: u64| -> crate::Result<u64> {
             env_var(name).map_or(Ok(default), |value| {
                 value
                     .parse()
-                    .map_err(|_| crate::InferError::Config(format!("{name}: entier invalide")))
+                    .map_err(|_| crate::InferError::Config(format!("{name}: invalid integer")))
             })
         };
         let options = Self {
@@ -4259,30 +4264,30 @@ impl ServePrefixSsdOptions {
                 "SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS",
                 4096,
             )?)
-            .map_err(|_| crate::InferError::Config("priorité SSD trop grande".into()))?,
+            .map_err(|_| crate::InferError::Config("SSD priority too large".into()))?,
         };
         options.bytes()?;
         Ok(options)
     }
-    /// Convertit le budget en octets sans débordement.
+    /// Converts the budget to bytes without overflow.
     ///
     /// # Errors
-    /// Refuse zéro et les dépassements de capacité.
+    /// Rejects zero and capacity overflows.
     pub fn bytes(&self) -> crate::Result<u64> {
         self.gib
             .checked_mul(1024 * 1024 * 1024)
             .filter(|&bytes| bytes > 0)
-            .ok_or_else(|| crate::InferError::Config("budget SSD invalide".into()))
+            .ok_or_else(|| crate::InferError::Config("invalid SSD budget".into()))
     }
 }
 
-/// Plafond RAM de préparation SSD, indépendant du disque : un quart du minimum
-/// entre RAM physique et budget mémoire explicite de `serve` (512 Mio si tous
-/// deux sont inconnus). `SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB` le remplace en Mio.
-/// La garde mémoire vérifie séparément l'empreinte courante avant toute copie.
+/// RAM cap for SSD staging, independent of the disk: a quarter of the minimum
+/// of physical RAM and the explicit `serve` memory budget (512 MiB if both
+/// are unknown). `SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB` replaces it, in MiB.
+/// The memory guard separately checks the current footprint before any copy.
 ///
 /// # Errors
-/// Refuse une valeur nulle, mal formée ou dépassant la capacité en octets.
+/// Rejects a zero, malformed value or one exceeding the capacity in bytes.
 pub fn serve_prefix_ssd_staging_bytes() -> crate::Result<u64> {
     let value = env_var("SARAGOSSA_SERVE_PREFIX_SSD_STAGING_MIB");
     prefix_ssd_staging_bytes(
@@ -4292,15 +4297,15 @@ pub fn serve_prefix_ssd_staging_bytes() -> crate::Result<u64> {
     )
 }
 
-/// Résout le plafond sans accéder à l'environnement ni sonder la machine.
+/// Resolves the cap without accessing the environment or probing the machine.
 pub(crate) fn prefix_ssd_staging_bytes(
     explicit_mib: Option<&str>,
     host_bytes: Option<u64>,
     serve_cap_bytes: Option<u64>,
 ) -> crate::Result<u64> {
     let Some(value) = explicit_mib else {
-        // Une seule copie en vol : réserver au plus un quart du budget de base
-        // laisse la majorité aux poids, au cache actif et au décodage.
+        // A single copy in flight: reserving at most a quarter of the base budget
+        // leaves the majority to the weights, the active cache and the decoding.
         return Ok(host_bytes
             .into_iter()
             .chain(serve_cap_bytes)
@@ -4309,46 +4314,46 @@ pub(crate) fn prefix_ssd_staging_bytes(
     };
     let mib = value
         .parse::<u64>()
-        .map_err(|_| crate::InferError::Config("staging SSD : entier invalide".into()))?;
+        .map_err(|_| crate::InferError::Config("SSD staging: invalid integer".into()))?;
     mib.checked_mul(1 << 20)
         .filter(|&bytes| bytes > 0)
-        .ok_or_else(|| crate::InferError::Config("staging SSD : plafond invalide".into()))
+        .ok_or_else(|| crate::InferError::Config("SSD staging: invalid cap".into()))
 }
 
-/// Trame échantillonnée du code predictor TTS en un command buffer : projection,
-/// 15 têtes, tirage top-k/top-p et gather d'embedding sur GPU, un seul
-/// readback par trame. Défaut ON ; `SARAGOSSA_TTS_CP_FUSED=0` rétablit le
-/// chemin pas à pas (projection et tirage CPU). Sans effet sur le glouton.
+/// Sampled frame of the TTS code predictor in one command buffer: projection,
+/// 15 heads, top-k/top-p draw and embedding gather on the GPU, a single
+/// readback per frame. Default ON; `SARAGOSSA_TTS_CP_FUSED=0` restores the
+/// step-by-step path (CPU projection and draw). No effect on greedy.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_cp_fused_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CP_FUSED", true))
 }
 
-/// Couches du code predictor en 8 dispatches dans la trame fusionnée (QKV
-/// concaténé, norm+RoPE de Q et K avec append K/V, gate+up+SwiGLU et
-/// down+résiduel u6). Sorties identiques au bit au chemin général. Défaut ON ;
-/// `SARAGOSSA_TTS_CP_FUSED_KERNELS=0` rétablit les 16 dispatches par couche.
+/// Code predictor layers in 8 dispatches in the fused frame (concatenated
+/// QKV, norm+RoPE of Q and K with K/V append, gate+up+SwiGLU and
+/// down+residual u6). Outputs bit-identical to the general path. Default ON;
+/// `SARAGOSSA_TTS_CP_FUSED_KERNELS=0` restores the 16 dispatches per layer.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_cp_fused_kernels_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CP_FUSED_KERNELS", true))
 }
 
-/// Dispatches fusionnés de la trame TTS, identiques au bit : q, k et v non
-/// concaténés en un seul qmv u6 (trois dispatches → un, talker compris) et
-/// biais de la projection du code predictor dans son qmv. Défaut ON ;
-/// `SARAGOSSA_TTS_MERGED_DISPATCHES=0` rétablit les dispatches séparés.
+/// Fused dispatches of the TTS frame, bit-identical: q, k and v not
+/// concatenated into a single u6 qmv (three dispatches → one, talker included) and
+/// bias of the code predictor projection in its qmv. Default ON;
+/// `SARAGOSSA_TTS_MERGED_DISPATCHES=0` restores the separate dispatches.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_merged_dispatches_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_MERGED_DISPATCHES", true))
 }
 
-/// Couches du talker TTS dans la même couche fusionnée à 8 dispatches que le
-/// code predictor (QKV concaténé copié une fois, ~190 Mo en u6 sur le 1.7B).
-/// Sorties identiques au bit au chemin général. Défaut ON ;
-/// `SARAGOSSA_TTS_TALKER_FUSED_KERNELS=0` rétablit les 16 dispatches par couche.
+/// TTS talker layers in the same fused 8-dispatch layer as the
+/// code predictor (concatenated QKV copied once, ~190 MB in u6 on the 1.7B).
+/// Outputs bit-identical to the general path. Default ON;
+/// `SARAGOSSA_TTS_TALKER_FUSED_KERNELS=0` restores the 16 dispatches per layer.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_talker_fused_kernels_enabled() -> bool {
     #[cfg(all(test, gpu_metal))]
@@ -4361,12 +4366,12 @@ pub(crate) fn tts_talker_fused_kernels_enabled() -> bool {
 
 #[cfg(all(test, gpu_metal, feature = "tts"))]
 thread_local! {
-    /// Couches encodées par la voie TTS fusionnée sur ce thread, pour prouver
-    /// qu'un test compare bien deux chemins distincts.
+    /// Layers encoded by the fused TTS path on this thread, to prove
+    /// that a test really compares two distinct paths.
     pub(crate) static TTS_FUSED_LAYER_ENCODES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Force les couches du talker sur ce thread, puis rétablit le réglage précédent.
+/// Forces the talker layers on this thread, then restores the previous setting.
 #[cfg(all(test, gpu_metal, feature = "tts"))]
 pub(crate) fn with_tts_talker_fused_kernels_override<R>(
     enabled: bool,
@@ -4375,42 +4380,42 @@ pub(crate) fn with_tts_talker_fused_kernels_override<R>(
     with_test_override(&TTS_TALKER_FUSED_KERNELS_TEST_OVERRIDE, enabled, run)
 }
 
-/// Codec TTS streaming sur un thread dédié, en recouvrement de la génération
-/// des trames suivantes ; les lots en attente sont fusionnés quand le codec
-/// prend du retard. Défaut ON ; `SARAGOSSA_TTS_CODEC_OVERLAP=0` rétablit le
-/// décodage synchrone dans le callback de trame. PCM identique par causalité.
+/// Streaming TTS codec on a dedicated thread, overlapping the generation
+/// of the following frames; pending batches are merged when the codec
+/// falls behind. Default ON; `SARAGOSSA_TTS_CODEC_OVERLAP=0` restores
+/// synchronous decoding in the frame callback. PCM identical by causality.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_codec_overlap_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CODEC_OVERLAP", true))
 }
 
-/// Préfixe du codec TTS (projections RVQ, `pre_conv`, `pre_transformer`,
-/// upsampling) sur GPU, dans le command buffer de la section `decoder.decoder`.
-/// Le CPU ne garde que la somme des embeddings RVQ. Écart au préfixe CPU mesuré
-/// par `codec_gpu_prefix_matches_cpu_prefix`. Défaut ON ;
-/// `SARAGOSSA_TTS_CODEC_GPU_PREFIX=0` rétablit le préfixe CPU (oracle).
+/// Prefix of the TTS codec (RVQ projections, `pre_conv`, `pre_transformer`,
+/// upsampling) on GPU, in the command buffer of the `decoder.decoder` section.
+/// The CPU only keeps the sum of the RVQ embeddings. Gap to the CPU prefix measured
+/// by `codec_gpu_prefix_matches_cpu_prefix`. Default ON;
+/// `SARAGOSSA_TTS_CODEC_GPU_PREFIX=0` restores the CPU prefix (oracle).
 #[cfg(feature = "tts")]
 pub(crate) fn tts_codec_gpu_prefix_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CODEC_GPU_PREFIX", true))
 }
 
-/// Convolutions du codec TTS GPU en tuiles (im2col implicite en mémoire
-/// threadgroup, conv2 + raccord résiduel fusionnés) au lieu du kernel gather
-/// un thread par sortie. Même ordre d'accumulation par sortie : PCM identique
-/// au bit (`codec_gpu_tiled_conv_matches_gather`). Défaut ON ;
-/// `SARAGOSSA_TTS_CODEC_CONV_TILED=0` rétablit le kernel gather.
+/// GPU TTS codec convolutions in tiles (implicit im2col in threadgroup
+/// memory, conv2 + residual join fused) instead of the one-thread-per-output
+/// gather kernel. Same accumulation order per output: PCM bit-identical
+/// (`codec_gpu_tiled_conv_matches_gather`). Default ON;
+/// `SARAGOSSA_TTS_CODEC_CONV_TILED=0` restores the gather kernel.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_codec_conv_tiled_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_CODEC_CONV_TILED", true))
 }
 
-/// Tirage TTS GPU : sélection partielle exacte des 64 premiers rangs (tri
-/// par blocs de 64 puis fusions) au lieu du tri bitonique complet, quand
-/// `top_k <= 64`. Mêmes rangs au bit près. Défaut ON ;
-/// `SARAGOSSA_TTS_SAMPLER_TOPK=0` rétablit le tri complet.
+/// GPU TTS draw: exact partial selection of the first 64 ranks (sort
+/// by blocks of 64 then merges) instead of the full bitonic sort, when
+/// `top_k <= 64`. Same ranks bit for bit. Default ON;
+/// `SARAGOSSA_TTS_SAMPLER_TOPK=0` restores the full sort.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_sampler_partial_topk_enabled() -> bool {
     if let Some(enabled) = TTS_SAMPLER_TOPK_OVERRIDE.with(std::cell::Cell::get) {
@@ -4426,7 +4431,7 @@ thread_local! {
     };
 }
 
-/// Force la sélection partielle du tirage TTS pendant `work` (oracles).
+/// Forces the partial selection of the TTS draw during `work` (oracles).
 #[cfg(all(test, feature = "tts"))]
 pub(crate) fn with_tts_sampler_partial_topk<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
     let previous = TTS_SAMPLER_TOPK_OVERRIDE.with(|flag| flag.replace(Some(enabled)));
@@ -4435,18 +4440,18 @@ pub(crate) fn with_tts_sampler_partial_topk<T>(enabled: bool, work: impl FnOnce(
     out
 }
 
-/// Sampler GPU top-k/top-p : balayage simdgroup (`sample_topk_scan_*`, 8192
-/// logits par threadgroup, fusion en une simdgroup) au lieu des 20 réductions
-/// par bloc de 256 et de la fusion sérielle. Même top-k trié, donc même
-/// token ; un logit NaN, infini ou égal à -FLT_MAX rend la main aux kernels
-/// historiques sur le GPU. Défaut ON ; `SARAGOSSA_GPU_SAMPLER_TOPK_SCAN=0`
-/// rétablit le chemin historique (old name `SARAGOSSA_SAMPLER_TOPK_SCAN`).
+/// GPU top-k/top-p sampler: simdgroup sweep (`sample_topk_scan_*`, 8192
+/// logits per threadgroup, merge in one simdgroup) instead of the 20 reductions
+/// per block of 256 and the serial merge. Same sorted top-k, hence same
+/// token; a NaN, infinite or -FLT_MAX logit hands control back to the historical
+/// kernels on the GPU. Default ON; `SARAGOSSA_GPU_SAMPLER_TOPK_SCAN=0`
+/// restores the historical path (old name `SARAGOSSA_SAMPLER_TOPK_SCAN`).
 ///
-/// Contrat : la régularité est jugée sur la valeur classée, donc APRÈS le
-/// softcap (`cap * tanh(x / cap)`), comme le chemin historique qui classe
-/// les logits plafonnés. Un ±inf brut devient ±cap, fini, et reste sur le
-/// balayage ; un NaN reste NaN et part en repli. Sans softcap, la valeur
-/// classée est le logit brut.
+/// Contract: regularity is judged on the ranked value, hence AFTER the
+/// softcap (`cap * tanh(x / cap)`), like the historical path that ranks
+/// the capped logits. A raw ±inf becomes ±cap, finite, and stays on the
+/// sweep; a NaN stays NaN and falls back. Without softcap, the ranked value
+/// is the raw logit.
 pub(crate) fn sampler_topk_scan_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = SAMPLER_TOPK_SCAN_OVERRIDE.with(std::cell::Cell::get) {
@@ -4469,7 +4474,7 @@ thread_local! {
     };
 }
 
-/// Force le balayage du sampler GPU top-k pendant `work` (oracles).
+/// Forces the sweep of the GPU top-k sampler during `work` (oracles).
 #[cfg(test)]
 pub(crate) fn with_sampler_topk_scan<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
     let previous = SAMPLER_TOPK_SCAN_OVERRIDE.with(|flag| flag.replace(Some(enabled)));
@@ -4478,11 +4483,11 @@ pub(crate) fn with_sampler_topk_scan<T>(enabled: bool, work: impl FnOnce() -> T)
     out
 }
 
-/// Tirage CPU top-k : sélection des `k` premiers rangs en un balayage des
-/// probabilités (seuil sur la clé `total_cmp` du k-ième) au lieu de
-/// `select_nth_unstable` sur 248k couples. `by_rank` est un ordre total strict :
-/// mêmes rangs, même ordre, au bit près. Défaut ON ;
-/// `SARAGOSSA_CPU_SAMPLER_TOPK_SCAN=0` rétablit la sélection historique (old
+/// CPU top-k draw: selection of the first `k` ranks in one sweep of the
+/// probabilities (threshold on the `total_cmp` key of the k-th) instead of
+/// `select_nth_unstable` over 248k pairs. `by_rank` is a strict total order:
+/// same ranks, same order, bit for bit. Default ON;
+/// `SARAGOSSA_CPU_SAMPLER_TOPK_SCAN=0` restores the historical selection (old
 /// name `SARAGOSSA_SAMPLING_TOPK_SCAN`).
 pub(crate) fn sampling_topk_scan_enabled() -> bool {
     #[cfg(test)]
@@ -4506,7 +4511,7 @@ thread_local! {
     };
 }
 
-/// Force la sélection top-k par balayage pendant `work` (oracles).
+/// Forces the top-k selection by sweep during `work` (oracles).
 #[cfg(test)]
 pub(crate) fn with_sampling_topk_scan<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
     let previous = SAMPLING_TOPK_SCAN_OVERRIDE.with(|flag| flag.replace(Some(enabled)));
@@ -4515,38 +4520,38 @@ pub(crate) fn with_sampling_topk_scan<T>(enabled: bool, work: impl FnOnce() -> T
     out
 }
 
-/// Active les mesures mémoire TTS, séparées des mesures de latence.
+/// Enables the TTS memory measurements, separate from the latency measurements.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_memory_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_TTS_MEMORY_PROFILE", false))
 }
 
-/// Lance la sonde externe `footprint` à chaque nouvelle phase du profil mémoire.
+/// Launches the external `footprint` probe at each new phase of the memory profile.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_memory_probe_enabled() -> bool {
     env_flag("SARAGOSSA_TTS_MEMORY_PROBE", false)
 }
 
-/// Évite la copie CPU et l'upload de la table texte inutilisée par le talker.
+/// Avoids the CPU copy and the upload of the text table unused by the talker.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_compact_talker_embedding_enabled() -> bool {
     env_flag("SARAGOSSA_TTS_COMPACT_TALKER_EMBEDDING", true)
 }
 
-/// Ne charge pas les poids d'encodage audio dans le décodeur de synthèse.
+/// Does not load the audio encoding weights in the synthesis decoder.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_codec_decoder_only_enabled() -> bool {
     env_flag("SARAGOSSA_TTS_CODEC_DECODER_ONLY", true)
 }
 
-/// Relit les poids CPU du codec à leur premier usage après l'upload Metal.
+/// Rereads the CPU weights of the codec at first use after the Metal upload.
 #[cfg(feature = "tts")]
 pub(crate) fn tts_codec_lazy_cpu_enabled() -> bool {
     env_flag("SARAGOSSA_TTS_CODEC_LAZY_CPU", true)
 }
 
-/// Force le décodage glouton TTS historique pour les oracles.
+/// Forces the historical TTS greedy decoding for the oracles.
 #[must_use]
 pub fn tts_greedy_enabled() -> bool {
     #[cfg(test)]

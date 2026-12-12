@@ -1321,7 +1321,7 @@ mod tests {
         page.extend_from_slice(&sequence.to_le_bytes());
         page.extend_from_slice(&[0; 4]);
         page.push(1);
-        page.push(u8::try_from(packet.len()).expect("invariant: paquet < 255 octets"));
+        page.push(u8::try_from(packet.len()).expect("invariant: packet < 255 bytes"));
         page.extend_from_slice(packet);
         let crc = ogg_crc(&page);
         page[22..26].copy_from_slice(&crc.to_le_bytes());

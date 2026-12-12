@@ -1,26 +1,26 @@
-//! Rendu du `chat_template.jinja` d'Olala-v1.0 (OVH), transcrit à la main.
+//! Renders the Olala-v1.0 (OVH) `chat_template.jinja`, transcribed by hand.
 //!
-//! Le Jinja tel que transformers l'exécute (`trim_blocks`, `lstrip_blocks`,
-//! `tojson` à séparateurs `", "` / `": "`) : `<|endoftext|>` puis la consigne
-//! système fixe ; un premier message `system`/`developer` (contenu `strip`) et
-//! les outils passent dans un tour `developer` suivi d'un saut de ligne ;
-//! chaque tour s'écrit `<|im_start|>rôle` puis ses canaux
-//! `<|channel_start|>nom<|content|>…<|channel_end|>` et `<|im_end|>`, collés.
-//! Un tour assistant porte `analysis` (raisonnement gardé seulement pour le
-//! dernier message), `final` et, s'il appelle des outils, `tools`. L'invite de
-//! génération ouvre le canal `analysis`, fermé vide si l'effort de raisonnement
-//! vaut `none` ou `disabled`.
+//! The Jinja as transformers runs it (`trim_blocks`, `lstrip_blocks`,
+//! `tojson` with `", "` / `": "` separators): `<|endoftext|>`, then the fixed
+//! system instruction; a first `system`/`developer` message (`strip`ped
+//! content) and the tools go in a `developer` turn followed by a newline;
+//! each turn is written `<|im_start|>role` then its channels
+//! `<|channel_start|>name<|content|>…<|channel_end|>` and `<|im_end|>`, glued
+//! together. An assistant turn carries `analysis` (reasoning kept only for the
+//! last message), `final` and, if it calls tools, `tools`. The generation
+//! prompt opens the `analysis` channel, closed empty if the reasoning effort
+//! is `none` or `disabled`.
 //!
-//! Écart assumé : des `arguments` en chaîne JSON (forme OpenAI) sont rendus
-//! comme l'objet qu'ils encodent, la forme que montre la consigne, là où le
-//! Jinja les citerait en chaîne. `preserve_thinking` et les `metadata` de
-//! résultat d'outil ne sont pas exposés.
+//! Deliberate difference: `arguments` given as a JSON string (OpenAI form) are
+//! rendered as the object they encode, the form the instruction shows, where
+//! the Jinja would quote them as a string. `preserve_thinking` and the tool
+//! result `metadata` are not exposed.
 
 use super::python_json::{JsonObject, JsonValue};
 use super::ChatTemplateMessage;
 
-/// Consigne système du template, `{reasoning_effort}` et `{tools}` à remplacer
-/// (rendu `trim_blocks`/`lstrip_blocks` du Jinja, commentaire de date retiré).
+/// System instruction of the template, with `{reasoning_effort}` and `{tools}` to
+/// substitute (Jinja `trim_blocks`/`lstrip_blocks` output, date comment removed).
 const SYSTEM: &str = r#"You are Olala, a helpful AI assistant created by the French company OVHai LLM.
 
 Reasoning effort: {reasoning_effort}
@@ -71,7 +71,7 @@ General behavior:
 - Keep responses proportional to the request.
 - Never invent citations, sources, memories, or tool outputs."#;
 
-/// Section `### tools` quand la requête porte des outils.
+/// `### tools` section when the request carries tools.
 const TOOLS_SECTION: &str = r#"Purpose:
 - Interact with external tools such as APIs, databases, search engines, retrieval systems, or code interpreters.
 
@@ -122,10 +122,10 @@ Tool safety:
 - Respect tool permissions and capabilities.
 "#;
 
-/// Effort de raisonnement par défaut du template.
+/// Default reasoning effort of the template.
 pub const OLALA_DEFAULT_REASONING_EFFORT: &str = "medium";
 
-/// `str.strip()` de Python : espaces Unicode et séparateurs `\x1c`..`\x1f`.
+/// Python's `str.strip()`: Unicode whitespace and `\x1c`..`\x1f` separators.
 fn python_strip(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
@@ -138,12 +138,12 @@ fn push_channel(out: &mut String, name: &str, content: &str) {
     out.push_str("<|channel_end|>");
 }
 
-/// `tojson` d'un texte JSON brut ; recopié tel quel s'il est illisible.
+/// `tojson` of raw JSON text; copied verbatim if unreadable.
 fn tojson(raw: &str) -> String {
     serde_json::from_str::<JsonValue>(raw).map_or_else(|_| raw.to_owned(), |v| v.to_python_json())
 }
 
-/// `render_tools` : signature (`function` si présente) puis saut de ligne.
+/// `render_tools`: signature (`function` if present) then a newline.
 fn render_tools(tools: &[String]) -> String {
     let mut out = String::new();
     for tool in tools {
@@ -190,7 +190,7 @@ fn render_tool_calls(calls: &[String]) -> String {
     out
 }
 
-/// Rend `messages` au format Olala ; `tools` porte le JSON brut de chaque
+/// Renders `messages` in the Olala format; `tools` carries the raw JSON of each
 /// outil, `reasoning_effort` vaut [`OLALA_DEFAULT_REASONING_EFFORT`] si absent.
 pub fn render_olala_chat(
     messages: &[ChatTemplateMessage],
@@ -267,7 +267,7 @@ pub fn render_olala_chat(
                 );
                 push_channel(&mut out, "tool_output", content);
             }
-            // Le template ignore tout autre rôle.
+            // The template ignores any other role.
             _ => continue,
         }
         out.push_str("<|im_end|>");
@@ -294,7 +294,7 @@ mod tests {
     fn message(value: &serde_json::Value) -> ChatTemplateMessage {
         let text = |key: &str| value[key].as_str().map(str::to_owned);
         ChatTemplateMessage {
-            role: text("role").expect("invariant: rôle"),
+            role: text("role").expect("invariant: role"),
             content: text("content"),
             reasoning_content: text("reasoning_content"),
             tool_calls: value["tool_calls"]
@@ -307,7 +307,7 @@ mod tests {
         }
     }
 
-    /// `(nom, rendu, texte transcrit à la main, ids du tokenizer HF)`.
+    /// `(name, rendering, hand-transcribed text, HF tokenizer ids)`.
     fn cases() -> Vec<(String, String, String, Vec<u32>)> {
         let dir = fixtures();
         let cases: serde_json::Value = serde_json::from_slice(
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "tokenizer réel : SARAGOSSA_OLALA_DIR"]
+    #[ignore = "real tokenizer: SARAGOSSA_OLALA_DIR"]
     fn real_tokenizer_matches_hf_ids() {
         let dir = PathBuf::from(
             std::env::var("SARAGOSSA_OLALA_DIR").expect("SARAGOSSA_OLALA_DIR requis"),

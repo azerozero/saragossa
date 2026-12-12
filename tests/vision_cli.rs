@@ -1,4 +1,4 @@
-//! Le prétraitement RGB n'ouvre pas encore le transport média CLI.
+//! RGB preprocessing does not yet open the CLI media transport.
 use std::process::Command;
 
 #[test]

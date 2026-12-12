@@ -1,4 +1,4 @@
-//! Contrats de la boucle MTP sans appareil GPU ni poids externes.
+//! Contracts of the MTP loop without a GPU device or external weights.
 
 use super::*;
 
@@ -7,7 +7,7 @@ fn model() -> Result<CausalDecoder> {
     let layer = &model.layers[0];
     let AttentionBlock::Full(attention) = &layer.attention else {
         return Err(InferError::Config(
-            "fixture MTP sans attention complète".into(),
+            "MTP fixture without full attention".into(),
         ));
     };
     let projection = || Linear::new(identity2()?, None);
@@ -54,7 +54,7 @@ fn mtp_cpu_greedy_depths_budgets_and_rejections_match_ar() -> Result<()> {
                     output.tokens, ar,
                     "prompt={prompt:?}, budget={budget}, D{depth}"
                 );
-                assert_eq!(seen, output.tokens, "streaming dupliqué ou incomplet");
+                assert_eq!(seen, output.tokens, "streaming duplicated or incomplete");
                 assert_eq!(
                     output.stats.proposed,
                     output.stats.accepted + output.stats.rejected
@@ -72,8 +72,8 @@ fn mtp_cpu_greedy_depths_budgets_and_rejections_match_ar() -> Result<()> {
             }
         }
     }
-    assert!(accepted > 0, "fixture sans acceptation");
-    assert!(rejected > 0, "fixture sans rejet");
+    assert!(accepted > 0, "fixture without acceptance");
+    assert!(rejected > 0, "fixture without rejection");
     Ok(())
 }
 
@@ -114,7 +114,7 @@ fn mtp_cpu_cancellation_and_stop_sequences_match_the_stream() -> Result<()> {
             ..options.clone()
         };
         let out = model.generate_greedy_mtp_core(&prompt, 12, &eos, depth, |_| {
-            panic!("un EOS ne doit pas être streamé")
+            panic!("an EOS must not be streamed")
         })?;
         assert!(out.tokens.is_empty());
     }
@@ -167,8 +167,8 @@ fn mtp_cpu_sampling_replay_and_prefix_reuse() -> Result<()> {
     Ok(())
 }
 
-/// Snapshots relevés sur a7ecf8b avant extraction : ordre des tirages et
-/// compteurs du chemin CPU, avec les flags runtime par défaut.
+/// Snapshots taken on a7ecf8b before extraction: draw order and
+/// counters of the CPU path, with the default runtime flags.
 #[cfg(not(gpu_metal))]
 #[test]
 fn mtp_cpu_sampled_baseline_tokens_and_stats() -> Result<()> {

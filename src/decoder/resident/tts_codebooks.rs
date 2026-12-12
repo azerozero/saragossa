@@ -1,20 +1,20 @@
-//! Trame échantillonnée du code predictor Qwen3-TTS dans un command buffer.
+//! Sampled frame of the Qwen3-TTS code predictor in one command buffer.
 //!
-//! Le chemin pas à pas fait 16 allers-retours CPU↔GPU par trame : projection
-//! `small_to_mtp` sur CPU, un command buffer par pas, relecture des logits et
-//! tirage CPU. Ici les 16 pas (amorce `final_state`, puis cb0 et 14 codebooks)
-//! s'enchaînent dans un seul command buffer : projection et biais, 5 couches,
-//! norme finale, tête, tirage top-k/top-p GPU et gather de l'embedding du code
-//! tiré, qui devient l'entrée du pas suivant. Le CPU relit 15 `u32` par trame.
+//! The step-by-step path makes 16 CPU↔GPU round trips per frame: `small_to_mtp`
+//! projection on CPU, one command buffer per step, logits read back and
+//! CPU sampling. Here the 16 steps (`final_state` seed, then cb0 and 14 codebooks)
+//! chain in a single command buffer: projection and bias, 5 layers,
+//! final norm, head, GPU top-k/top-p sampling and gather of the embedding of the
+//! sampled code, which becomes the input of the next step. The CPU reads back 15 `u32` per frame.
 //!
-//! Arithmétique : couches et têtes sont les mêmes kernels que le chemin pas à
-//! pas ; la projection passe du CPU au GPU (arrondi d'ordre de réduction) et
-//! le tirage suit `tts_sampler`. Le glouton n'emprunte jamais ce chemin.
+//! Arithmetic: layers and heads are the same kernels as the step-by-step
+//! path; the projection moves from CPU to GPU (reduction-order rounding) and
+//! sampling follows `tts_sampler`. Greedy never takes this path.
 
 use super::super::*;
 use crate::decode_resident::{TtsCodebookSample, TTS_SAMPLER_MAX_VOCAB, TTS_SAMPLER_TRACE_K};
 
-/// Poids GPU d'une trame fusionnée, résolus une fois par génération.
+/// GPU weights of a fused frame, resolved once per generation.
 pub(crate) struct TtsCodebookWeights {
     projection: MetalLinearWeightBuffers,
     projection_bias: Option<metal::Buffer>,
@@ -22,44 +22,44 @@ pub(crate) struct TtsCodebookWeights {
     embeddings: Vec<MetalEmbeddingWeightBuffers>,
     talker_hidden: usize,
     vocab: usize,
-    /// QKV concaténé par couche pour [`DecodeResidentState::encode_tts_cp_layer`] ;
-    /// `None` : chemin général (kill-switch ou couche non éligible).
+    /// Concatenated QKV per layer for [`DecodeResidentState::encode_tts_cp_layer`];
+    /// `None`: general path (kill-switch or ineligible layer).
     fused_qkv: Option<Vec<Vec<MetalLinearWeightBuffers>>>,
 }
 
-/// Distributions et logits relus pour l'oracle des tests.
+/// Distributions and logits read back for the test oracle.
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "relu par l'oracle fused_codebooks_match_cpu_oracle"
+        reason = "read by the fused_codebooks_match_cpu_oracle oracle"
     )
 )]
 pub(crate) struct TtsCodebookTrace {
-    /// Logits de chaque tête, `[têtes, vocab]`.
+    /// Logits of each head, `[heads, vocab]`.
     pub(crate) logits: Vec<f32>,
-    /// Distribution retenue par tirage : (token, probabilité normalisée), par rang.
+    /// Distribution retained by sampling: (token, normalized probability), by rank.
     pub(crate) distributions: Vec<Vec<(usize, f32)>>,
 }
 
 impl TtsCodebookWeights {
-    /// Taille du vocabulaire de chaque tête.
+    /// Vocabulary size of each head.
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
     }
 
-    /// Retire les couches fusionnées (référence des tests) ; `true` si elles
-    /// étaient actives.
+    /// Removes the fused layers (test reference); `true` if they
+    /// were active.
     #[cfg(test)]
     pub(crate) fn take_fused_kernels(&mut self) -> bool {
         self.fused_qkv.take().is_some()
     }
 }
 
-/// Couche relevant de la trame TTS fusionnée : le noyau applique toujours la
-/// QK-norm, n'a pas de norme de V et ne code que SwiGLU. Une couche sans
-/// QK-norm (Llama, Mistral) garde le chemin général au lieu d'échouer à
-/// l'encodage.
+/// Layer eligible for the fused TTS frame: the kernel always applies
+/// QK-norm, has no V norm and only encodes SwiGLU. A layer without
+/// QK-norm (Llama, Mistral) keeps the general path instead of failing at
+/// encoding.
 pub(in crate::decoder) fn tts_cp_fused_layer_eligible(
     attention: &FullAttention,
     mlp: &GatedMlp,
@@ -71,15 +71,15 @@ pub(in crate::decoder) fn tts_cp_fused_layer_eligible(
 }
 
 impl CausalDecoder {
-    /// Résout les poids du code predictor pour [`Self::decode_tts_codebooks_resident`].
+    /// Resolves the code predictor weights for [`Self::decode_tts_codebooks_resident`].
     ///
-    /// Renvoie `Ok(None)` sans executor Metal, sans arène résidente possible, si
-    /// une couche n'est pas full-attn résidente ou si le vocabulaire dépasse le
-    /// tri du kernel de tirage : l'appelant garde alors le chemin pas à pas.
+    /// Returns `Ok(None)` without a Metal executor, without a possible resident arena, if
+    /// a layer is not resident full-attn or if the vocabulary exceeds the
+    /// sort of the sampling kernel: the caller then keeps the step-by-step path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une forme est incohérente ou si un upload échoue.
+    /// Returns an error if a shape is inconsistent or an upload fails.
     pub(crate) fn resolve_tts_codebook_weights(
         &self,
         projection: &Linear,
@@ -118,7 +118,7 @@ impl CausalDecoder {
             .map(|head| {
                 if head.bias().is_some() {
                     return Err(InferError::Config(
-                        "tête code predictor avec biais non supportée".into(),
+                        "code predictor head with bias unsupported".into(),
                     ));
                 }
                 metal.resolve_linear_weight_buffers(head.weight(), "tts_cp_head")
@@ -139,10 +139,10 @@ impl CausalDecoder {
                 let (rows, dim) = table.as_matrix()?;
                 if rows != vocab || dim != *talker_hidden {
                     return Err(InferError::Dimension(format!(
-                        "embedding code predictor [{rows}, {dim}], attendu [{vocab}, {talker_hidden}]"
+                        "code predictor embedding [{rows}, {dim}], expected [{vocab}, {talker_hidden}]"
                     )));
                 }
-                // L'appelant vérifie au chargement que les tables sont exactes en bf16.
+                // The caller checks at load that the tables are exact in bf16.
                 Ok(MetalEmbeddingWeightBuffers::DenseBf16 {
                     table: metal.cached_buffer_from_f32_as_bf16(table.data(), "tts_cp_embedding")?,
                     vocab: rows,
@@ -166,17 +166,17 @@ impl CausalDecoder {
         }))
     }
 
-    /// Fait encoder les pas embedding de `cache` (talker TTS) par la couche
-    /// fusionnée à 8 dispatches, identique au bit au chemin général. Renvoie
-    /// `false` sans rien changer si une couche sort du périmètre, sans arène
-    /// résidente ou sans Metal.
+    /// Has the embedding steps of `cache` (TTS talker) encoded by the
+    /// fused 8-dispatch layer, bit-identical to the general path. Returns
+    /// `false` without changing anything if a layer is out of scope, without a resident
+    /// arena or without Metal.
     ///
-    /// NOTE: le QKV n'est concaténé (copie des poids libérée avec l'arène) que si
-    /// les poids ne sont pas adossés au stockage ; sinon trois qmv lisent les vues.
+    /// NOTE: the QKV is only concatenated (weight copy freed with the arena) if
+    /// the weights are not backed by storage; otherwise three qmv read the views.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une forme est incohérente ou si un upload échoue.
+    /// Returns an error if a shape is inconsistent or an upload fails.
     pub(crate) fn enable_tts_fused_layers(&self, cache: &mut CausalDecoderCache) -> Result<bool> {
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Ok(false);
@@ -191,9 +191,9 @@ impl CausalDecoder {
         Ok(arena.tts_fused_qkv.is_some())
     }
 
-    /// QKV concaténé de chaque couche si toutes relèvent de la couche TTS
-    /// fusionnée : Qwen3 sans gate de sortie, sans sinks ni norme de V, MLP
-    /// dense et projections u6 gs64 alignées. `None` sinon.
+    /// Concatenated QKV of each layer if all belong to the fused
+    /// TTS layer: Qwen3 without output gate, sinks or V norm, dense MLP
+    /// and aligned u6 gs64 projections. `None` otherwise.
     fn resolve_tts_cp_fused_qkv(
         &self,
         metal: &crate::metal_backend::MetalExecutor,
@@ -222,8 +222,8 @@ impl CausalDecoder {
                 attention.k_proj.weight(),
                 v_proj.weight(),
             ];
-            // Poids adossés au stockage : un concat les copierait (≈ 190 Mo sur le
-            // talker 1.7B), q, k, v restent donc trois vues lues sans copie.
+            // Weights backed by storage: a concat would copy them (≈ 190 MB on the
+            // 1.7B talker), so q, k, v stay three views read without a copy.
             let qkv = if metal.concat_would_duplicate_affine_storage(&sources) {
                 sources
                     .iter()
@@ -261,20 +261,20 @@ impl CausalDecoder {
         Ok(Some(fused))
     }
 
-    /// Décode les codebooks d'une trame en un command buffer et renvoie les
-    /// `heads.len()` codes tirés. `final_state` et `first_embedding` sont des
-    /// lignes talker (non projetées). Le tirage `i` utilise l'état RNG
-    /// `rng_state_for_draw(rng_state, i)` : l'appelant avance ensuite son
-    /// sampler d'autant de tirages. Le cache est remis à zéro au début.
+    /// Decodes the codebooks of a frame in one command buffer and returns the
+    /// `heads.len()` sampled codes. `final_state` and `first_embedding` are
+    /// talker rows (not projected). Draw `i` uses the RNG state
+    /// `rng_state_for_draw(rng_state, i)`: the caller then advances its
+    /// sampler by that many draws. The cache is zeroed at the start.
     ///
-    /// Renvoie `Ok(None)` si l'arène résidente est absente.
+    /// Returns `Ok(None)` if the resident arena is missing.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une forme est invalide ou si un encodage échoue.
+    /// Returns an error if a shape is invalid or an encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "cache, poids, deux lignes d'entrée, paramètres de tirage et trace"
+        reason = "cache, weights, two input rows, sampling parameters and trace"
     )]
     pub(crate) fn decode_tts_codebooks_resident(
         &self,
@@ -293,7 +293,7 @@ impl CausalDecoder {
             || first_embedding.len() != weights.talker_hidden
         {
             return Err(InferError::Dimension(format!(
-                "entrées code predictor attendues de {} éléments",
+                "code predictor inputs expected to have {} elements",
                 weights.talker_hidden
             )));
         }
@@ -301,7 +301,7 @@ impl CausalDecoder {
         let vocab = weights.vocab;
         let hidden = self.final_norm.len();
         let theta = self.config.rope_theta.ok_or_else(|| {
-            InferError::Config("rope_theta manquant (trame TTS résidente)".to_string())
+            InferError::Config("rope_theta missing (resident TTS frame)".to_string())
         })?;
         let eps = self.config.rms_eps;
         self.reset_resident_decode_cache(cache)?;
@@ -345,7 +345,7 @@ impl CausalDecoder {
                 1 => first.tensor().buffer(),
                 _ => embed.tensor().buffer(),
             };
-            // `bias + qmv` du qmv résiduel vaut au bit `qmv` puis `+= bias`.
+            // `bias + qmv` of the residual qmv equals `qmv` bit-exactly, then `+= bias`.
             let biased = match &weights.projection_bias {
                 Some(bias) if merged => metal.encode_qmv_u6_residual_buffers(
                     encoder,
@@ -370,7 +370,7 @@ impl CausalDecoder {
                 )?;
                 if projected != hidden {
                     return Err(InferError::Dimension(format!(
-                        "projection code predictor sort {projected}, attendu {hidden}"
+                        "code predictor projection yields {projected}, expected {hidden}"
                     )));
                 }
                 if let Some(bias) = &weights.projection_bias {
@@ -424,7 +424,7 @@ impl CausalDecoder {
             }
             *cache_position += 1;
             if step == 0 {
-                // L'amorce ne produit qu'un KV : ni norme, ni tête.
+                // The seed produces only a KV: no norm, no head.
                 continue;
             }
             let head = step - 1;
@@ -504,11 +504,11 @@ impl CausalDecoder {
         };
         Ok(Some((codes, trace)))
     }
-    /// Couche `index` par [`DecodeResidentState::encode_tts_cp_layer`] avec les
-    /// poids résidents de l'arène et le QKV concaténé de la trame.
+    /// Layer `index` through [`DecodeResidentState::encode_tts_cp_layer`] with the
+    /// arena's resident weights and the frame's concatenated QKV.
     #[expect(
         clippy::too_many_arguments,
-        reason = "routage résident: état couche + arena + ping-pong + encoder"
+        reason = "resident routing: layer state + arena + ping-pong + encoder"
     )]
     pub(in crate::decoder) fn encode_tts_cp_fused_layer(
         &self,
@@ -525,12 +525,12 @@ impl CausalDecoder {
     ) -> Result<bool> {
         let Some(ResidentLayerBuffers::FullDense(resolved)) = arena.layers.get(index) else {
             return Err(InferError::Config(format!(
-                "poids full-attn dense résidents absents couche {index} (trame TTS)"
+                "resident full-attn dense weights missing for layer {index} (TTS frame)"
             )));
         };
         let (Some(q_norm), Some(k_norm)) = (resolved.q_norm.as_ref(), resolved.k_norm.as_ref())
         else {
-            // Sans QK-norm (Llama, Mistral) : le chemin général encode la couche.
+            // Without QK-norm (Llama, Mistral): the general path encodes the layer.
             return Ok(false);
         };
         if resolved.pre_feedforward_norm.is_some()
@@ -538,11 +538,11 @@ impl CausalDecoder {
             || resolved.sigmoid_moe.is_some()
             || resolved.value_norm
         {
-            // Hors périmètre : le chemin général encode la couche.
+            // Out of scope: the general path encodes the layer.
             return Ok(false);
         }
         let kv = layer_cache.full.as_mut().ok_or_else(|| {
-            InferError::Metal("KV full-attn résident absent (trame TTS)".to_string())
+            InferError::Metal("resident full-attn KV missing (TTS frame)".to_string())
         })?;
         let weights = crate::decode_resident::TtsCpLayerWeights {
             rope_frequencies: &resolved.rope_frequencies,

@@ -1,5 +1,5 @@
-//! KL sur corpus contre mlx-lm float32, rapportée au bruit propre de mlx-lm bf16.
-//! Protocole et calibration : tools/goldens/README.md, section « KL sur corpus ».
+//! Corpus KL against mlx-lm float32, relative to the intrinsic noise of mlx-lm bf16.
+//! Protocol and calibration: tools/goldens/README.md, section "KL sur corpus".
 use super::external::*;
 use serde::Deserialize;
 
@@ -21,13 +21,13 @@ struct Stats {
     same_top: f64,
 }
 
-/// saragossa bf16 peut s'écarter de la référence float32 jusqu'à 1,5 fois le
-/// bruit de mlx-lm bf16 ; au-delà, l'écart vient du moteur et non de la précision.
+/// saragossa bf16 may deviate from the float32 reference by up to 1.5 times the
+/// mlx-lm bf16 noise; beyond that, the gap comes from the engine, not the precision.
 const MAX_NOISE_RATIO: f64 = 1.5;
 
 struct Reference {
     meta: Meta,
-    /// Par position notée : ids top-K puis logprobs top-K float32.
+    /// Per scored position: top-K ids then float32 top-K logprobs.
     rows: Vec<(Vec<usize>, Vec<f64>)>,
 }
 
@@ -54,12 +54,12 @@ fn load(name: &str) -> TestResult<Reference> {
             )
         })
         .collect();
-    // Morceaux de largeur variable en régime chat (gemma4) : voir kld.py.
+    // Variable-width chunks in chat mode (gemma4): see kld.py.
     assert!(meta.chunks.iter().all(|c| c.len() > meta.scored));
     Ok(Reference { meta, rows })
 }
 
-/// KL et Δp max sur la partition top-K de référence + masse restante.
+/// KL and max Δp over the reference top-K partition + remaining mass.
 fn metrics(logits: &[f32], ids: &[usize], reference: &[f64]) -> (f64, f64) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     let log_z = max
@@ -102,7 +102,7 @@ fn summarize(kls: &[f64], deltas: &mut [f64], same: usize) -> Stats {
 fn within_noise(engine: Stats, noise: Stats) -> bool {
     engine.mean_kl <= MAX_NOISE_RATIO * noise.mean_kl
         && engine.p99_delta_p <= MAX_NOISE_RATIO * noise.p99_delta_p
-        // Un ratio borne mal un bruit déjà élevé ; le top-1 ne doit jamais régresser.
+        // A ratio bounds an already high noise poorly; top-1 must never regress.
         && engine.same_top >= noise.same_top
 }
 
@@ -136,7 +136,7 @@ fn external_kld_gemma4_long_protocol() -> TestResult {
         assert_eq!(header.source["versions"]["mlx-lm"], "0.32.2");
         assert!(!header.source["weight_sha256"]
             .as_object()
-            .ok_or("empreintes des poids longues absentes")?
+            .ok_or("long weight digests missing")?
             .is_empty());
         assert_eq!(reference.meta.scored, 128);
         assert_eq!(reference.meta.top_k, 64);
@@ -144,7 +144,7 @@ fn external_kld_gemma4_long_protocol() -> TestResult {
         let chunk = &reference.meta.chunks[0];
         assert_eq!(chunk.len(), length + 128);
         for ((ids, _), token) in reference.rows.iter().zip(&chunk[length..]) {
-            assert_eq!(ids[0], *token, "la continuation doit être greedy f32");
+            assert_eq!(ids[0], *token, "the continuation must be greedy f32");
         }
     }
     Ok(())
@@ -185,27 +185,27 @@ fn compare(name: &str, env: &str) -> TestResult {
     compare_with_prefill(name, env, |model, prompt| model.prefill_cache(prompt))
 }
 
-/// Même oracle, decode par le chemin résident complet sans repli per-op.
+/// Same oracle, decode through the full resident path without per-op fallback.
 #[cfg(gpu_metal)]
 fn compare_resident(name: &str, env: &str) -> TestResult {
     compare_decode(name, env, true, |model, prompt| model.prefill_cache(prompt))
 }
 
-/// Même référence, provenance et seuils que l'oracle externe ; les deux chemins
-/// doivent réellement s'exécuter. Une absence de poids ou un refus résident
-/// fait échouer cette qualification même sans SARAGOSSA_REQUIRE_REAL_MODELS.
+/// Same reference, provenance and thresholds as the external oracle; both paths
+/// must really run. Missing weights or a resident refusal fail this
+/// qualification even without SARAGOSSA_REQUIRE_REAL_MODELS.
 #[cfg(gpu_metal)]
 pub(crate) fn compare_gemma4_prefill(resident: bool) -> TestResult {
     let env = "SARAGOSSA_GEMMA4_DIR";
-    local(env)?.ok_or("SARAGOSSA_GEMMA4_DIR requis pour cet oracle")?;
+    local(env)?.ok_or("SARAGOSSA_GEMMA4_DIR required for this oracle")?;
     let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(resident);
-    eprintln!("kld/gemma4: prefill résident={resident}");
+    eprintln!("kld/gemma4: resident prefill={resident}");
     compare_with_prefill("gemma4", env, |model, prompt| {
         let (cache, state) = if resident {
             model
                 .prefill_cache_state_metal_resident_for_test(prompt)?
                 .ok_or_else(|| {
-                    crate::InferError::Config("oracle: prefill résident refusé".into())
+                    crate::InferError::Config("oracle: resident prefill refused".into())
                 })?
         } else {
             model.prefill_cache_state_batched_for_test(prompt)?
@@ -214,29 +214,29 @@ pub(crate) fn compare_gemma4_prefill(resident: bool) -> TestResult {
     })
 }
 
-/// Référence indépendante mlx-lm f32 et bruit bf16 calibré sur le même prompt.
-/// Le prefill candidat est forcé sans repli ; le decode et les tokens de la
-/// référence sont communs aux deux chemins. Les seuils restent ceux du golden.
+/// Independent mlx-lm f32 reference and bf16 noise calibrated on the same prompt.
+/// The candidate prefill is forced without fallback; the decode and the
+/// reference tokens are shared by both paths. Thresholds stay those of the golden.
 #[cfg(gpu_metal)]
 fn compare_gemma4_long_reference(name: &str, resident: bool) -> TestResult {
     let env = "SARAGOSSA_GEMMA4_DIR";
-    local(env)?.ok_or("SARAGOSSA_GEMMA4_DIR requis pour cet oracle")?;
+    local(env)?.ok_or("SARAGOSSA_GEMMA4_DIR required for this oracle")?;
     let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(resident);
-    eprintln!("kld/{name}: prefill résident={resident}");
+    eprintln!("kld/{name}: resident prefill={resident}");
     compare_with_prefill(name, env, |model, prompt| {
         crate::MetalExecutor::take_long_d512_dispatches_for_test();
         let (cache, state) = if resident {
             model
                 .prefill_cache_state_metal_resident_for_test(prompt)?
                 .ok_or_else(|| {
-                    crate::InferError::Config("oracle MLX long: résident refusé".into())
+                    crate::InferError::Config("long MLX oracle: resident refused".into())
                 })?
         } else {
             model.prefill_cache_state_batched_for_test(prompt)?
         };
         let trace = crate::MetalExecutor::take_long_d512_dispatches_for_test();
         eprintln!(
-            "kld/{name}: prompt={} résident={resident} trace={trace:?}",
+            "kld/{name}: prompt={} resident={resident} trace={trace:?}",
             prompt.len()
         );
         assert_eq!(
@@ -258,7 +258,7 @@ fn compare_gemma4_long_reference(name: &str, resident: bool) -> TestResult {
 macro_rules! long_oracle {
     ($test:ident, $name:literal, $resident:literal) => {
         #[test]
-        #[ignore = "oracle MLX long q4a8-ls : poids locaux et verrou GPU, borne >= 4100 ; échec top-1 connu à 4100 sur les deux chemins (docs/perf/gemma4-prefill.md)"]
+        #[ignore = "long MLX oracle q4a8-ls: local weights and GPU lock, bound >= 4100; known top-1 failure at 4100 on both paths (docs/perf/gemma4-prefill.md)"]
         fn $test() -> TestResult {
             compare_gemma4_long_reference($name, $resident)
         }
@@ -302,20 +302,23 @@ long_oracle!(
     true
 );
 
-/// Équivalent interne record/compare : référence per-op en mémoire, puis
-/// replay forcé des mêmes tokens après un prefill résident sans repli.
-/// La partition top-K + reste et le p99 des Δp maximaux par position sont
-/// exactement ceux du golden, contrairement aux métriques plein vocab CLI.
+/// In-process record/compare equivalent: per-op reference in memory, then a
+/// forced replay of the same tokens after a resident prefill without fallback.
+/// The top-K + remainder partition and the p99 of the per-position max Δp are
+/// exactly those of the golden, unlike the CLI's full-vocab metrics.
 #[cfg(gpu_metal)]
 pub(crate) fn compare_gemma4_long_prefill(
     model: &crate::CausalDecoder,
     prompt: &[usize],
 ) -> TestResult {
-    assert!((4096..=4128).contains(&prompt.len()), "prompt long attendu");
+    assert!(
+        (4096..=4128).contains(&prompt.len()),
+        "long prompt expected"
+    );
     compare_gemma4_prefill_at_length(model, prompt)
 }
 
-/// Même oracle et mêmes seuils, à une longueur totale contrôlée par le test.
+/// Same oracle and thresholds, at a total length controlled by the test.
 #[cfg(gpu_metal)]
 pub(crate) fn compare_gemma4_prefill_at_length(
     model: &crate::CausalDecoder,
@@ -325,7 +328,7 @@ pub(crate) fn compare_gemma4_prefill_at_length(
     assert_eq!(meta.model, "gemma4");
     assert!(
         prompt.len() <= crate::runtime_flags::prefill_resident_gemma4_max_tokens(),
-        "relever explicitement SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS pour cet oracle"
+        "raise SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS explicitly for this oracle"
     );
     let n = meta.scored;
     let mut rows = Vec::with_capacity(n);
@@ -362,14 +365,14 @@ pub(crate) fn compare_gemma4_prefill_at_length(
     }
     assert!(
         crate::MetalExecutor::take_long_d512_dispatches_for_test().is_empty(),
-        "la référence doit utiliser le per-op (attention CPU f32)"
+        "the reference must use per-op (f32 CPU attention)"
     );
     eprintln!(
-        "kld/gemma4-long: référence per-op enregistrée, prompt={} positions={n}",
+        "kld/gemma4-long: per-op reference recorded, prompt={} positions={n}",
         prompt.len()
     );
     let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(true);
-    // Diagnostic limité au prefill candidat : référence et decode inchangés.
+    // Diagnostic limited to the candidate prefill: reference and decode unchanged.
     let strict = crate::runtime_flags::env_var("SARAGOSSA_GEMMA4_ORACLE_GEMM_F32")
         .is_some_and(|value| value == "1");
     let global_ablation = crate::runtime_flags::env_var("SARAGOSSA_GEMMA4_ORACLE_GLOBAL_PER_OP");
@@ -385,13 +388,13 @@ pub(crate) fn compare_gemma4_prefill_at_length(
             model.prefill_cache_state_metal_resident_for_test(prompt)
         }
     })?
-    .ok_or("oracle long: prefill résident refusé")?;
+    .ok_or("long oracle: resident prefill refused")?;
     let trace = crate::MetalExecutor::take_long_d512_dispatches_for_test();
     eprintln!("kld/gemma4-long: trace causal_attention_prefill_long_d512_f32 {trace:?}");
     assert_eq!(
         !trace.is_empty(),
         prompt.len() > 2048 && global_ablation.as_deref() != Some("1"),
-        "dispatch long d512 incohérent avec la longueur"
+        "long d512 dispatch inconsistent with the length"
     );
     assert!(trace
         .iter()
@@ -410,16 +413,16 @@ pub(crate) fn compare_gemma4_prefill_at_length(
     }
     let engine = summarize(&kls, &mut deltas, same);
     let noise = meta.mlx_bf16_noise;
-    eprintln!("kld/gemma4-long: résident vs per-op {engine:?}");
+    eprintln!("kld/gemma4-long: resident vs per-op {engine:?}");
     eprintln!("kld/gemma4-long: mlx bf16 {noise:?}");
     eprintln!(
-        "kld/gemma4-long: ratio KL {:.6}, ratio p99 Δp {:.6}, limite {MAX_NOISE_RATIO}",
+        "kld/gemma4-long: KL ratio {:.6}, p99 Δp ratio {:.6}, limit {MAX_NOISE_RATIO}",
         engine.mean_kl / noise.mean_kl,
         engine.p99_delta_p / noise.p99_delta_p
     );
     assert!(
         within_noise(engine, noise),
-        "kld/gemma4-long: hors du bruit bf16"
+        "kld/gemma4-long: outside bf16 noise"
     );
     Ok(())
 }
@@ -457,12 +460,12 @@ fn compare_decode(
     let model =
         crate::load_causal_decoder_for_metal(&assets, &executor)?.with_metal_executor(executor)?;
     let (mut kls, mut deltas, mut same) = (Vec::new(), Vec::new(), 0);
-    // NOTE: export opt-in par position (« kl top1 » par ligne) pour les
-    // comparaisons appariées entre variantes ; sans effet sur les seuils.
+    // NOTE: opt-in per-position export (one "kl top1" per line) for the
+    // paired comparisons between variants; no effect on the thresholds.
     let mut tops = Vec::new();
     let mut rows = reference.rows.iter();
     for chunk in &meta.chunks {
-        // Même découpe que kld.py : prefill du contexte, puis decode token par token.
+        // Same split as kld.py: context prefill, then token-by-token decode.
         let start = chunk.len() - meta.scored;
         let (mut cache, first) = prefill(&model, &chunk[..start])?;
         let mut logits = first.data().to_vec();
@@ -475,9 +478,9 @@ fn compare_decode(
             Vec::new().into_iter()
         };
         for position in start..chunk.len() {
-            let (ids, logprobs) = rows.next().ok_or("référence trop courte")?;
+            let (ids, logprobs) = rows.next().ok_or("reference too short")?;
             let values = logits.as_slice();
-            assert!(values.iter().all(|v| v.is_finite()), "logits non finis");
+            assert!(values.iter().all(|v| v.is_finite()), "non-finite logits");
             let (kl, delta) = metrics(values, ids, logprobs);
             kls.push(kl);
             deltas.push(delta);
@@ -494,7 +497,7 @@ fn compare_decode(
             tops.push(actual == ids[0]);
             if position + 1 < chunk.len() {
                 logits = if resident {
-                    forced.next().ok_or("logits résidents trop courts")?
+                    forced.next().ok_or("resident logits too short")?
                 } else {
                     model
                         .next_logits_cached(&mut cache, chunk[position])?
@@ -517,13 +520,13 @@ fn compare_decode(
     eprintln!("kld/{name}: saragossa {engine:?}");
     eprintln!("kld/{name}: mlx bf16  {noise:?}");
     eprintln!(
-        "kld/{name}: ratio KL {:.6}, ratio p99 Δp {:.6}",
+        "kld/{name}: KL ratio {:.6}, p99 Δp ratio {:.6}",
         engine.mean_kl / noise.mean_kl,
         engine.p99_delta_p / noise.p99_delta_p
     );
     assert!(
         within_noise(engine, noise),
-        "kld/{name}: hors du bruit bf16"
+        "kld/{name}: outside bf16 noise"
     );
     Ok(())
 }
@@ -532,7 +535,7 @@ fn compare_decode(
 macro_rules! oracle {
     ($test:ident, $name:literal, $env:literal) => {
         #[test]
-        #[ignore = "oracle GPU externe: poids locaux requis, lancer sous verrou"]
+        #[ignore = "external GPU oracle: local weights required, run under the lock"]
         fn $test() -> TestResult {
             compare($name, $env)
         }
@@ -559,7 +562,7 @@ oracle!(
 
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "oracle GPU externe: poids locaux requis, lancer sous verrou"]
+#[ignore = "external GPU oracle: local weights required, run under the lock"]
 fn external_kld_mistral7b_resident() -> TestResult {
     compare_resident("mistral7b", "SARAGOSSA_MISTRAL7B_DIR")
 }

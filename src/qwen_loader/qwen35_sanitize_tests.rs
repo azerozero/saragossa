@@ -1,4 +1,4 @@
-//! Régression HF brut / MLX sanitizé, sans poids externes ni GPU.
+//! Regression test for raw HF / sanitized MLX, with no external weights or GPU.
 
 use super::test_fixtures::{test_config, write_hybrid_safetensors};
 use super::*;
@@ -15,7 +15,7 @@ const OFFSET_NORMS: &[&str] = &[
 
 fn dense(shape: &[usize], values: &[f32]) -> DecoderTensor {
     DecoderTensor::Dense(
-        Tensor::from_vec(shape.to_vec(), values.to_vec()).expect("invariant: tenseur synthétique"),
+        Tensor::from_vec(shape.to_vec(), values.to_vec()).expect("invariant: synthetic tensor"),
     )
 }
 
@@ -92,8 +92,8 @@ fn qwen35_offset_is_scoped_to_hf_layout_family_and_exact_norms() {
     }
 }
 
-/// Réencode la fixture hybride en BF16 HF ou MLX. Les poids de norme HF
-/// valent zéro, ceux de MLX un : sans sanitize, les logits HF s'annulent.
+/// Re-encodes the hybrid fixture as BF16 HF or MLX. The HF norm weights
+/// are zero, the MLX ones are one: without sanitize, the HF logits cancel out.
 fn write_checkpoint(
     path: &Path,
     prefix: &str,
@@ -102,10 +102,10 @@ fn write_checkpoint(
     tied: bool,
     invalid_vision: bool,
 ) {
-    let baseline = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let baseline = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_hybrid_safetensors(baseline.path());
-    let bytes = std::fs::read(baseline.path()).expect("invariant: fixture lisible");
-    let source = SafeTensors::deserialize(&bytes).expect("invariant: fixture valide");
+    let bytes = std::fs::read(baseline.path()).expect("invariant: fixture readable");
+    let source = SafeTensors::deserialize(&bytes).expect("invariant: valid fixture");
     let mut owned = Vec::new();
     for (name, tensor) in source.tensors() {
         if tied && name == "lm_head.weight" {
@@ -134,8 +134,8 @@ fn write_checkpoint(
             .collect::<Vec<_>>();
         owned.push((name, shape, payload));
     }
-    // MTP ne doit pas fournir les poids texte ni déclencher leur offset.
-    // Les sentinelles vision invalides restent ignorées en chargement texte.
+    // MTP must not supply the text weights or trigger their offset.
+    // Invalid vision sentinels stay ignored when loading text.
     for name in [
         "model.visual.norm.weight",
         "mtp.norm.weight",
@@ -157,11 +157,11 @@ fn write_checkpoint(
         (
             name.as_str(),
             TensorView::new(Dtype::BF16, shape.clone(), payload)
-                .expect("invariant: payload BF16 valide"),
+                .expect("invariant: valid BF16 payload"),
         )
     });
-    let output = serialize(views, None).expect("invariant: sérialisation BF16");
-    std::fs::write(path, output).expect("invariant: écriture fixture");
+    let output = serialize(views, None).expect("invariant: BF16 serialization");
+    std::fs::write(path, output).expect("invariant: fixture write");
 }
 
 #[test]
@@ -183,12 +183,12 @@ fn qwen35_hf_bf16_matches_sanitized_mlx_tensors_and_cpu_logits() -> Result<()> {
             ("language_model.model.", "language_model.lm_head.", false),
             ("model.language_model.", "lm_head.", true),
             ("model.", "lm_head.", true),
-            // Le préfixe seul ne prouve pas qu'un checkpoint est sanitizé.
+            // The prefix alone does not prove that a checkpoint is sanitized.
             ("language_model.model.", "language_model.lm_head.", true),
         ] {
-            let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+            let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
             let shards = [tmp.path().to_path_buf()];
-            // Une tour vision non prise en charge ne doit pas changer le texte.
+            // An unsupported vision tower must not change the text.
             write_checkpoint(tmp.path(), prefix, head, hf, tied, true);
             let catalog = WeightCatalog::from_shards(&shards)?;
             let tensors =
@@ -214,8 +214,8 @@ fn qwen35_hf_bf16_matches_sanitized_mlx_tensors_and_cpu_logits() -> Result<()> {
     Ok(())
 }
 
-/// Tronc multishard sans `model.safetensors.index.json`, tête MTP dans un
-/// second shard : la convention du tronc se lit sur ses tenseurs, pas sur l'index.
+/// Multi-shard trunk without `model.safetensors.index.json`, MTP head in a
+/// second shard: the trunk convention is read from its tensors, not from the index.
 #[test]
 fn qwen35_raw_trunk_convention_is_known_without_index() -> Result<()> {
     let mut config = test_config();
@@ -229,7 +229,7 @@ fn qwen35_raw_trunk_convention_is_known_without_index() -> Result<()> {
     config.linear_value_head_dim = Some(2);
     config.linear_conv_kernel_dim = Some(2);
     for hf in [false, true] {
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let trunk = dir.path().join("model-00001-of-00002.safetensors");
         let head = dir.path().join("model-00002-of-00002.safetensors");
         write_checkpoint(
@@ -241,10 +241,10 @@ fn qwen35_raw_trunk_convention_is_known_without_index() -> Result<()> {
             false,
         );
         let payload = vec![0u8; 4];
-        let view = TensorView::new(Dtype::BF16, vec![2], &payload)
-            .expect("invariant: payload BF16 valide");
-        let bytes = serialize([("mtp.fc.weight", view)], None).expect("invariant: sérialisation");
-        std::fs::write(&head, bytes).expect("invariant: écriture shard");
+        let view =
+            TensorView::new(Dtype::BF16, vec![2], &payload).expect("invariant: valid BF16 payload");
+        let bytes = serialize([("mtp.fc.weight", view)], None).expect("invariant: serialization");
+        std::fs::write(&head, bytes).expect("invariant: shard write");
         let shards = [trunk, head];
         let catalog = WeightCatalog::from_shards(&shards)?;
         let decoder = load_causal_decoder_from_shards(&config, &shards, &catalog)?;

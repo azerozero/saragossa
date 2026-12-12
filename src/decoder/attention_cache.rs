@@ -1,4 +1,4 @@
-//! Mise à jour du cache K/V attention.
+//! Update of the attention K/V cache.
 
 use super::attention_ops::AttentionLayout;
 use super::*;
@@ -16,7 +16,7 @@ impl LayerKvCache {
         if key_rows != 1 || value_rows != 1 || key_dim != expected_dim || value_dim != expected_dim
         {
             return Err(InferError::Dimension(format!(
-                "cache KV attend key/value [1,{expected_dim}], reçu key={:?}, value={:?}",
+                "KV cache expects key/value [1,{expected_dim}], got key={:?}, value={:?}",
                 key.shape(),
                 value.shape()
             )));
@@ -24,7 +24,7 @@ impl LayerKvCache {
         match self.kv_dim {
             Some(dim) if dim != expected_dim => {
                 return Err(InferError::Dimension(format!(
-                    "cache KV dim={dim} incompatible avec {expected_dim}"
+                    "KV cache dim={dim} incompatible with {expected_dim}"
                 )))
             }
             Some(_) => {}
@@ -47,8 +47,8 @@ impl LayerKvCache {
         Ok(())
     }
 
-    /// Comme [`Self::append_batch`], en reprenant les données sans copie : le
-    /// KV relu du prefill devient un segment du cache.
+    /// Like [`Self::append_batch`], but takes the data without copying: the
+    /// KV read back from prefill becomes a cache segment.
     pub(super) fn append_batch_owned(
         &mut self,
         key: Tensor,
@@ -61,10 +61,10 @@ impl LayerKvCache {
         Ok(())
     }
 
-    /// Ajoute le K/V `[rows, kv_dim]` d'un prefill résident, vues GPU
-    /// partagées comprises, sans recopie. `base` > 0 (couche glissante
-    /// bornée à sa fenêtre) : `base` lignes absentes précèdent `key`/`value`,
-    /// sur un cache vide seulement.
+    /// Appends the K/V `[rows, kv_dim]` of a resident prefill, shared GPU
+    /// views included, without copying. `base` > 0 (sliding layer bounded to
+    /// its window): `base` absent rows precede `key`/`value`, on an empty
+    /// cache only.
     #[cfg(gpu_metal)]
     pub(super) fn append_prefill(
         &mut self,
@@ -87,7 +87,7 @@ impl LayerKvCache {
             || (base > 0 && self.keys.len() + self.values.len() > 0)
         {
             return Err(InferError::Dimension(format!(
-                "cache KV prefill attend [seq,{expected_dim}] (base {base} sur cache vide), reçu key={key_len} value={value_len} (dim courante {:?}, {} lignes)",
+                "KV cache prefill expects [seq,{expected_dim}] (base {base} on empty cache), got key={key_len} value={value_len} (current dim {:?}, {} rows)",
                 self.kv_dim,
                 self.len()
             )));
@@ -97,17 +97,17 @@ impl LayerKvCache {
             let accepted = self.keys.set_base(base_len) && self.values.set_base(base_len);
             accepted
                 .then_some(())
-                .expect("invariant: base posée sur un cache vide, vérifié ci-dessus");
+                .expect("invariant: base set on an empty cache, checked above");
         }
         self.keys.push_prefill(key);
         self.values.push_prefill(value);
         Ok(())
     }
 
-    /// Remplace tout le K/V par celui d'un prolongement résident (`rows`
-    /// lignes, préfixe compris, dont les `base` premières absentes),
-    /// recopié dans un buffer neuf ou prolongé en place dans le sien, validé
-    /// avant toute mutation.
+    /// Replaces the whole K/V with that of a resident extension (`rows`
+    /// rows, prefix included, the first `base` of them absent), copied into a
+    /// new buffer or extended in place in its own, validated before any
+    /// mutation.
     #[cfg(gpu_metal)]
     pub(super) fn replace_prefill(
         &mut self,
@@ -126,19 +126,19 @@ impl LayerKvCache {
             || self.kv_dim.is_some_and(|dim| dim != kv_dim)
         {
             return Err(InferError::Dimension(format!(
-                "K/V prolongé recopié: {}/{} au lieu de ({rows} - {base})×{kv_dim}",
+                "extended K/V copy: {}/{} instead of ({rows} - {base})×{kv_dim}",
                 key.len(),
                 value.len()
             )));
         }
-        // Tout ce qu'`append_prefill` vérifie l'a été ci-dessus : vider est sûr.
+        // Everything `append_prefill` checks was checked above, so clearing is safe.
         self.keys = Default::default();
         self.values = Default::default();
         self.append_prefill(key, value, kv_dim, base, layout)
     }
 
-    /// Lignes absentes devant le K/V stocké (couche glissante bornée à sa
-    /// fenêtre) : aucune lecture ni troncature ne descend en dessous.
+    /// Absent rows in front of the stored K/V (sliding layer bounded to its
+    /// window): no read or truncation goes below it.
     pub(super) fn base_rows(&self) -> usize {
         match self.kv_dim {
             Some(dim) if dim > 0 => self.keys.base() / dim,
@@ -161,7 +161,7 @@ impl LayerKvCache {
             || value_dim != expected_dim
         {
             return Err(InferError::Dimension(format!(
-                "cache KV batch attend key/value [seq,{expected_dim}], reçu key={:?}, value={:?}",
+                "cache KV batch attend key/value [seq,{expected_dim}], got key={:?}, value={:?}",
                 key.shape(),
                 value.shape()
             )));
@@ -169,7 +169,7 @@ impl LayerKvCache {
         match self.kv_dim {
             Some(dim) if dim != expected_dim => {
                 return Err(InferError::Dimension(format!(
-                    "cache KV dim={dim} incompatible avec {expected_dim}"
+                    "KV cache dim={dim} incompatible with {expected_dim}"
                 )))
             }
             Some(_) => {}
@@ -191,22 +191,22 @@ impl LayerKvCache {
                 return Ok(());
             }
             return Err(InferError::Dimension(format!(
-                "truncate KV CPU {len} sans dimension initialisée"
+                "truncate KV CPU {len} without an initialized dimension"
             )));
         };
         let new_len = len
             .checked_mul(dim)
-            .ok_or_else(|| InferError::Dimension("truncate KV CPU déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("truncate KV CPU overflows".to_string()))?;
         if new_len > self.keys.len() || new_len > self.values.len() {
             return Err(InferError::Dimension(format!(
                 "truncate KV CPU {len} > len {}",
                 self.len()
             )));
         }
-        // Lignes sorties de la fenêtre : elles ne peuvent pas revenir.
+        // Rows that left the window cannot come back.
         if new_len < self.keys.base() || new_len < self.values.base() {
             return Err(InferError::Dimension(format!(
-                "truncate KV CPU {len} sous la base {} (fenêtre bornée)",
+                "truncate KV CPU {len} below base {} (bounded window)",
                 self.base_rows()
             )));
         }

@@ -1,4 +1,4 @@
-//! Préfill MTP et émission anticipée du premier token.
+//! MTP prefill and early emission of the first token.
 
 use super::*;
 
@@ -35,9 +35,9 @@ impl CausalDecoder {
             .flatten();
         #[cfg(not(gpu_metal))]
         let history_capacity = None;
-        // Premier token émis dès le retour du prefill, avant les arènes.
-        // Le semis MTP intégré a déjà consommé les morceaux ; le chemin de
-        // repli le fait après cette émission. Le bloc GPU gère sa propre émission.
+        // First token emitted as soon as prefill returns, before the arenas.
+        // The integrated MTP seed has already consumed the chunks; the fallback
+        // path does so after this emission. The GPU block handles its own emission.
         let mut first_token = None;
         let mut early_emitted = false;
         let mut early_stop = false;
@@ -51,8 +51,8 @@ impl CausalDecoder {
                         && !crate::runtime_flags::mtp_gpu_block_enabled()
                     {
                         early_emitted = true;
-                        // Un callback peut lancer une autre requête (AR/DFlash) :
-                        // elle ne doit pas hériter du stockage MTP de celle-ci.
+                        // A callback may start another request (AR/DFlash):
+                        // it must not inherit this one's MTP storage.
                         early_stop =
                             !crate::decoder::mtp_history::with_storage(None, || on_token(token));
                     }

@@ -27,7 +27,7 @@ fn prefill_context_limit_survives_decoder_config_resolution() -> Result<()> {
                 text
             };
             let raw: crate::RawModelConfig =
-                serde_json::from_value(raw).expect("invariant: config synthétique valide");
+                serde_json::from_value(raw).expect("invariant: valid synthetic config");
             let model = raw.resolve()?;
             let decoder = crate::CausalDecoderConfig::from(&model);
             assert_eq!(model.max_position_embeddings, limit);
@@ -47,8 +47,7 @@ fn accepts_affine_u2_quantization_config() {
         extra: HashMap::new(),
     };
 
-    validate_affine_quantization(&quant)
-        .expect("invariant: quantification affine u2 gs64 supportée");
+    validate_affine_quantization(&quant).expect("invariant: affine u2 gs64 quantization supported");
 }
 
 #[test]
@@ -61,14 +60,13 @@ fn accepts_affine_u3_quantization_config() {
         extra: HashMap::new(),
     };
 
-    validate_affine_quantization(&quant)
-        .expect("invariant: quantification affine u3 gs64 supportée");
+    validate_affine_quantization(&quant).expect("invariant: affine u3 gs64 quantization supported");
 }
 
 #[test]
 fn accepts_affine_u5_global_quantization_config() -> Result<()> {
     let quant: QuantConfig = serde_json::from_str(r#"{"group_size":64,"bits":5,"mode":"affine"}"#)
-        .expect("invariant: config affine u5 synthétique valide");
+        .expect("invariant: valid synthetic affine u5 config");
     validate_affine_quantization(&quant)?;
     assert_eq!(
         quant_params_for(&quant, "model.layers.0.self_attn.q_proj.weight")?,
@@ -88,8 +86,7 @@ fn accepts_affine_u6_quantization_config() {
         extra: HashMap::from([("mode".to_string(), serde_json::json!("affine"))]),
     };
 
-    validate_affine_quantization(&quant)
-        .expect("invariant: quantification affine u6 gs64 supportée");
+    validate_affine_quantization(&quant).expect("invariant: affine u6 gs64 quantization supported");
 }
 
 #[test]
@@ -102,7 +99,7 @@ fn rejects_unknown_quantization_mode() {
         extra: HashMap::from([("mode".to_string(), serde_json::json!("unknown"))]),
     };
 
-    let err = validate_affine_quantization(&quant).expect_err("mode inconnu refusé");
+    let err = validate_affine_quantization(&quant).expect_err("unknown mode refused");
     assert!(matches!(err, InferError::UnsupportedQuantization(_)));
 }
 
@@ -117,10 +114,10 @@ fn rejects_unknown_output_gate_type() {
     config.linear_conv_kernel_dim = Some(4);
 
     config.output_gate_type = Some("swish".to_string());
-    validate_hybrid_config(&config).expect("invariant: swish = SiLU implémenté");
+    validate_hybrid_config(&config).expect("invariant: swish = SiLU implemented");
 
     config.output_gate_type = Some("sigmoid".to_string());
-    let err = validate_hybrid_config(&config).expect_err("sigmoid doit être refusé");
+    let err = validate_hybrid_config(&config).expect_err("sigmoid must be refused");
     assert!(
         err.to_string().contains("output_gate_type sigmoid"),
         "{err}"
@@ -129,151 +126,151 @@ fn rejects_unknown_output_gate_type() {
 
 #[test]
 fn loads_model_prefixed_qwen_weights() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let model =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: modèle Qwen minimal chargeable");
+            .expect("invariant: minimal Qwen model loadable");
 
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward minimal valide");
+        .expect("invariant: minimal forward valid");
     assert_eq!(logits.shape(), &[1, 3]);
 }
 
 #[test]
 fn loads_tied_model_substituting_embeddings_for_lm_head() {
-    // Modèle lié (Llama-3.2, Qwen3-0.6B…) : pas de lm_head.weight sur disque.
-    let tied = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    // Tied model (Llama-3.2, Qwen3-0.6B…): no lm_head.weight on disk.
+    let tied = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_tied_safetensors(tied.path());
     let tied_catalog = WeightCatalog::from_shards(&[tied.path().to_path_buf()])
-        .expect("invariant: catalog tied chargeable");
+        .expect("invariant: tied catalog loadable");
     assert!(!tied_catalog.contains("lm_head.weight"));
     let tied_model = load_causal_decoder_from_shards(
         &tied_test_config(),
         &[tied.path().to_path_buf()],
         &tied_catalog,
     )
-    .expect("invariant: modèle lié chargeable via substitution embeddings");
+    .expect("invariant: tied model loadable via embeddings substitution");
 
-    // Équivalent explicite : lm_head.weight == embed_tokens.weight, non lié.
-    let explicit = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    // Explicit equivalent: lm_head.weight == embed_tokens.weight, untied.
+    let explicit = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_explicit_tied_equivalent(explicit.path());
     let explicit_catalog = WeightCatalog::from_shards(&[explicit.path().to_path_buf()])
-        .expect("invariant: catalog explicite chargeable");
+        .expect("invariant: explicit catalog loadable");
     let explicit_model = load_causal_decoder_from_shards(
         &test_config(),
         &[explicit.path().to_path_buf()],
         &explicit_catalog,
     )
-    .expect("invariant: modèle explicite chargeable");
+    .expect("invariant: explicit model loadable");
 
-    // Oracle byte-identique : la tête liée reproduit la tête explicite.
+    // Byte-identical oracle: the tied head reproduces the explicit head.
     let tied_logits = tied_model
         .next_logits(&[0])
-        .expect("invariant: forward lié valide");
+        .expect("invariant: tied forward valid");
     let explicit_logits = explicit_model
         .next_logits(&[0])
-        .expect("invariant: forward explicite valide");
+        .expect("invariant: explicit forward valid");
     assert_eq!(tied_logits.shape(), &[1, 3]);
     assert_eq!(tied_logits.data(), explicit_logits.data());
 }
 
 #[test]
 fn tied_contract_reports_lm_head_present() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_tied_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let contract = verify_decoder_contract_from_shards(
         &tied_test_config(),
         &[tmp.path().to_path_buf()],
         &catalog,
     )
-    .expect("invariant: contrat lié valide");
+    .expect("invariant: tied contract valid");
 
-    // La tête liée est comptée présente (substituée), sans être requise.
+    // The tied head counts as present (substituted), without being required.
     assert_eq!(contract.present_specs, 8);
     assert_eq!(contract.required_specs, 7);
 }
 
 #[test]
 fn untied_model_without_lm_head_is_rejected() {
-    // Sans tie_word_embeddings, l'absence de lm_head reste une erreur dure.
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    // Without tie_word_embeddings, a missing lm_head stays a hard error.
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_tied_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let err =
         load_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect_err("invariant: lm_head manquant rejeté hors tying");
+            .expect_err("invariant: missing lm_head rejected outside tying");
     assert!(matches!(err, InferError::MissingWeight(_)));
 }
 
 #[test]
 fn loads_gemma_model_with_baked_norms() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let model = load_causal_decoder_from_shards(
         &gemma_test_config(),
         &[tmp.path().to_path_buf()],
         &catalog,
     )
-    .expect("invariant: modèle Gemma minimal chargeable");
+    .expect("invariant: minimal Gemma model loadable");
 
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward Gemma valide");
+        .expect("invariant: Gemma forward valid");
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
 }
 
 #[test]
 fn gemma_requires_feedforward_norms() {
-    // Sans pre/post_feedforward_layernorm, le contrat Gemma échoue net.
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    // Without pre/post_feedforward_layernorm, the Gemma contract fails outright.
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors_with_mlp(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let err = load_causal_decoder_from_shards(
         &gemma_test_config(),
         &[tmp.path().to_path_buf()],
         &catalog,
     )
-    .expect_err("invariant: normes FFN manquantes rejetées");
+    .expect_err("invariant: missing FFN norms rejected");
     assert!(matches!(err, InferError::MissingWeight(_)));
 }
 
 #[test]
 fn rejects_gemma2_softcapping_config() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = gemma_test_config();
     config.model_type = "gemma2".to_string();
     config.attn_logit_softcapping = Some(50.0);
     config.final_logit_softcapping = Some(30.0);
 
     let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect_err("invariant: softcapping Gemma 2 rejeté");
+        .expect_err("invariant: Gemma 2 softcapping rejected");
     assert!(matches!(err, InferError::Config(_)));
     assert!(err.to_string().contains("softcapping"));
 }
 
 #[test]
 fn rejects_unsupported_rope_scaling_type_for_gemma() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = gemma_test_config();
     config.rope_scaling = Some(crate::RopeScalingConfig {
         rope_type: Some("yarn".to_string()),
@@ -283,17 +280,17 @@ fn rejects_unsupported_rope_scaling_type_for_gemma() {
     });
 
     let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect_err("invariant: rope_scaling yarn Gemma rejeté");
+        .expect_err("invariant: Gemma yarn rope_scaling rejected");
     assert!(matches!(err, InferError::Config(_)));
     assert!(err.to_string().contains("rope_scaling"));
 }
 
 #[test]
 fn rejects_linear_rope_scaling_without_usable_factor() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.rope_scaling = Some(crate::RopeScalingConfig {
         rope_type: Some("linear".to_string()),
@@ -303,16 +300,16 @@ fn rejects_linear_rope_scaling_without_usable_factor() {
     });
 
     let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect_err("invariant: linear sans facteur rejeté");
+        .expect_err("invariant: linear without factor rejected");
     assert!(matches!(err, InferError::Config(_)));
     assert!(err.to_string().contains("facteur"));
 }
 
 fn load_with_rope_scaling(scaling: crate::RopeScalingConfig) -> Result<CausalDecoder> {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.rope_scaling = Some(scaling);
     load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
@@ -331,13 +328,13 @@ fn llama3_scaling() -> crate::RopeScalingConfig {
 
 #[test]
 fn llama3_rope_scaling_reaches_the_decoder_config() {
-    load_with_rope_scaling(llama3_scaling()).expect("invariant: llama3 accepté");
+    load_with_rope_scaling(llama3_scaling()).expect("invariant: llama3 accepted");
     let mut config = test_config();
     config.rope_scaling = Some(llama3_scaling());
     let decoder = crate::CausalDecoderConfig::from(&config);
     let llama3 = decoder
         .rope_llama3
-        .expect("invariant: scaling llama3 transmis");
+        .expect("invariant: llama3 scaling passed through");
     assert_eq!(llama3.factor, 32.0);
     assert_eq!(llama3.original_max_position_embeddings, 8192.0);
     assert_eq!(decoder.rope_position_scale, None);
@@ -351,7 +348,7 @@ fn rejects_unimplemented_or_invalid_rope_scaling() {
             factor: Some(4.0),
             ..Default::default()
         })
-        .expect_err("invariant: type non implémenté refusé");
+        .expect_err("invariant: unimplemented type refused");
         assert!(err.to_string().contains("non supporté"), "{kind}: {err}");
     }
     let invalid = [
@@ -373,23 +370,23 @@ fn rejects_unimplemented_or_invalid_rope_scaling() {
         },
     ];
     for scaling in invalid {
-        let err = load_with_rope_scaling(scaling).expect_err("invariant: llama3 invalide refusé");
+        let err = load_with_rope_scaling(scaling).expect_err("invariant: invalid llama3 refused");
         assert!(err.to_string().contains("rope_scaling"), "{err}");
     }
 }
 
 #[test]
 fn rejects_declared_bias_without_tensors() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     for field in ["attention_bias", "mlp_bias"] {
         let mut config = test_config();
         config.attention_bias = field == "attention_bias";
         config.mlp_bias = field == "mlp_bias";
         let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect_err("invariant: biais annoncé absent refusé");
+            .expect_err("invariant: declared but missing bias refused");
         assert!(err.to_string().contains(field), "{err}");
     }
 }
@@ -398,14 +395,13 @@ fn rejects_declared_bias_without_tensors() {
 fn bake_gemma_norm_offset_targets_norm_weights_only() {
     let dense = |values: &[f32]| {
         DecoderTensor::Dense(
-            Tensor::from_vec(vec![values.len()], values.to_vec())
-                .expect("invariant: tensor valide"),
+            Tensor::from_vec(vec![values.len()], values.to_vec()).expect("invariant: valid tensor"),
         )
     };
     let data = |tensors: &HashMap<String, DecoderTensor>, key: &str| -> Vec<f32> {
         match tensors.get(key) {
             Some(DecoderTensor::Dense(tensor)) => tensor.data().to_vec(),
-            other => panic!("invariant: tenseur dense attendu pour {key}, reçu {other:?}"),
+            other => panic!("invariant: dense tensor expected for {key}, got {other:?}"),
         }
     };
     let mut tensors = HashMap::from([
@@ -449,14 +445,14 @@ fn bake_gemma_norm_offset_targets_norm_weights_only() {
         vec![5.0, 6.0]
     );
 
-    // Gemma 4 stocke des échelles RMSNorm directes : pas d'offset historique.
+    // Gemma 4 stores direct RMSNorm scales: no historical offset.
     let mut gemma4 = HashMap::from([("norm.weight".to_string(), dense(&[1.0, 0.5]))]);
     let mut gemma4_config = gemma_test_config();
     gemma4_config.model_type = "gemma4".to_string();
     bake_gemma_norm_offset(&gemma4_config, &mut gemma4);
     assert_eq!(data(&gemma4, "norm.weight"), vec![1.0, 0.5]);
 
-    // Hors Gemma : aucun offset, byte-identique.
+    // Outside Gemma: no offset, byte-identical.
     let mut untouched = HashMap::from([("norm.weight".to_string(), dense(&[0.5, -0.25]))]);
     bake_gemma_norm_offset(&test_config(), &mut untouched);
     assert_eq!(data(&untouched, "norm.weight"), vec![0.5, -0.25]);
@@ -464,17 +460,17 @@ fn bake_gemma_norm_offset_targets_norm_weights_only() {
 
 #[test]
 fn verifies_qwen_contract_from_headers() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let contract = verify_qwen_decoder_contract_from_shards(
         &test_config(),
         &[tmp.path().to_path_buf()],
         &catalog,
     )
-    .expect("invariant: contrat Qwen minimal valide");
+    .expect("invariant: minimal Qwen contract valid");
 
     assert_eq!(contract.shard_count, 1);
     assert_eq!(contract.required_specs, 8);
@@ -484,7 +480,7 @@ fn verifies_qwen_contract_from_headers() {
 
 #[test]
 fn contract_rejects_bad_header_shape() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(
         tmp.path(),
         "model.",
@@ -495,21 +491,21 @@ fn contract_rejects_bad_header_shape() {
         )),
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let err = verify_qwen_decoder_contract_from_shards(
         &test_config(),
         &[tmp.path().to_path_buf()],
         &catalog,
     )
-    .expect_err("invariant: forme q_proj invalide rejetée");
+    .expect_err("invariant: invalid q_proj shape rejected");
 
     assert!(matches!(err, InferError::Dimension(_)));
 }
 
 #[test]
 fn loads_language_model_prefixed_qwen_weights() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(
         tmp.path(),
         "language_model.model.",
@@ -517,23 +513,23 @@ fn loads_language_model_prefixed_qwen_weights() {
         None,
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let model =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: variante language_model chargeable");
+            .expect("invariant: language_model variant loadable");
 
     let generated = model
         .generate_greedy(&[0], 1)
-        .expect("invariant: génération minimale valide");
+        .expect("invariant: minimal generation valid");
     assert_eq!(generated.len(), 1);
 }
 
 #[test]
 fn loads_grouped_query_attention_shapes() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gqa_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 2;
@@ -542,10 +538,10 @@ fn loads_grouped_query_attention_shapes() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: GQA supporté quand les formes correspondent");
+            .expect("invariant: GQA supported when the shapes match");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward GQA valide");
+        .expect("invariant: GQA forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -553,10 +549,10 @@ fn loads_grouped_query_attention_shapes() {
 
 #[test]
 fn loads_partial_rope_when_rotary_dims_are_even() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_head4_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 1;
@@ -566,10 +562,10 @@ fn loads_partial_rope_when_rotary_dims_are_even() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: RoPE partiel pair supporté");
+            .expect("invariant: even partial RoPE supported");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward RoPE partiel valide");
+        .expect("invariant: partial RoPE forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -577,17 +573,17 @@ fn loads_partial_rope_when_rotary_dims_are_even() {
 
 #[test]
 fn loads_qk_norm_when_present() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_qk_norm_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let model =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: q_norm/k_norm chargeables");
+            .expect("invariant: q_norm/k_norm loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward q_norm/k_norm valide");
+        .expect("invariant: q_norm/k_norm forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -595,36 +591,36 @@ fn loads_qk_norm_when_present() {
 
 #[test]
 fn rejects_partial_qk_norm() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     let mut tensors = base_tensors("model.", "lm_head.");
     tensors.push((
         "model.layers.0.self_attn.q_norm.weight".to_string(),
         TensorFixture::ones(vec![2]),
     ));
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(tmp.path(), buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(tmp.path(), buffer).expect("invariant: safetensors write");
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let err =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect_err("invariant: q_norm/k_norm partiels rejetés");
+            .expect_err("invariant: partial q_norm/k_norm rejected");
     assert!(matches!(err, InferError::Config(_)));
 }
 
 #[test]
 fn loads_dense_qwen_mlp_when_present() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors_with_mlp(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let model =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: MLP dense chargeable");
+            .expect("invariant: dense MLP loadable");
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward MLP valide");
+        .expect("invariant: MLP forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -633,19 +629,19 @@ fn loads_dense_qwen_mlp_when_present() {
 #[test]
 fn loads_dense_qwen_layer_counts() {
     for layer_count in [1_usize, 2, 3, 4, 5, 6] {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         write_layered_safetensors(tmp.path(), layer_count);
         let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-            .expect("invariant: catalog chargeable");
+            .expect("invariant: catalog loadable");
         let mut config = test_config();
         config.num_hidden_layers = layer_count;
 
         let model =
             load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-                .expect("invariant: modèle dense multi-couches chargeable");
+                .expect("invariant: multi-layer dense model loadable");
         let logits = model
             .next_logits(&[0, 1])
-            .expect("invariant: forward multi-couches valide");
+            .expect("invariant: multi-layer forward valid");
 
         assert_eq!(logits.shape(), &[1, 3]);
         assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -655,22 +651,22 @@ fn loads_dense_qwen_layer_counts() {
 #[test]
 fn loader_cached_greedy_matches_full_sequence_for_layered_shards() {
     for layer_count in [1_usize, 2, 3, 4, 5, 6] {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         write_layered_safetensors(tmp.path(), layer_count);
         let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-            .expect("invariant: catalog chargeable");
+            .expect("invariant: catalog loadable");
         let mut config = test_config();
         config.num_hidden_layers = layer_count;
         let model =
             load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-                .expect("invariant: modèle shardé multi-couches chargeable");
+                .expect("invariant: sharded multi-layer model loadable");
 
         let full = model
             .generate_greedy_full_with_options(&[0, 1], 4, &GenerationOptions::default())
-            .expect("invariant: greedy complet shardé valide");
+            .expect("invariant: sharded full greedy valid");
         let cached = model
             .generate_greedy_cached_with_options(&[0, 1], 4, &GenerationOptions::default())
-            .expect("invariant: greedy cache shardé valide");
+            .expect("invariant: sharded cached greedy valid");
 
         assert_eq!(cached, full, "layer_count={layer_count}");
     }
@@ -678,7 +674,7 @@ fn loader_cached_greedy_matches_full_sequence_for_layered_shards() {
 
 #[test]
 fn rejects_extra_layer_weights() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(
         tmp.path(),
         "model.",
@@ -689,20 +685,20 @@ fn rejects_extra_layer_weights() {
         )),
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let err =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect_err("invariant: poids layer 1 rejeté");
+            .expect_err("invariant: layer 1 weight rejected");
     assert!(matches!(err, InferError::Config(_)));
 }
 
 #[test]
 fn loads_dense_weights_even_when_quant_config_is_present() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.quantization = Some(QuantConfig {
         group_size: Some(64),
@@ -714,19 +710,19 @@ fn loads_dense_weights_even_when_quant_config_is_present() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: poids denses compatibles avec config quantifiée");
+            .expect("invariant: dense weights compatible with quantized config");
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward dense avec config quant valide");
+        .expect("invariant: dense forward with quant config valid");
     assert_eq!(logits.shape(), &[1, 3]);
 }
 
 #[test]
 fn loads_affine_quantized_linear_weight_compactly() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_quantized_q_proj_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 1;
@@ -742,7 +738,7 @@ fn loads_affine_quantized_linear_weight_compactly() {
 
     let prefixes = QwenPrefixes::detect(&catalog);
     let tensors = load_decoder_tensors(&config, &[tmp.path().to_path_buf()], &catalog, &prefixes)
-        .expect("invariant: poids affine quantifié chargeable");
+        .expect("invariant: quantized affine weight loadable");
     assert!(matches!(
         tensors.get("layers.0.self_attn.q_proj.weight"),
         Some(DecoderTensor::LinearWeight(LinearWeight::AffineQuantized(
@@ -752,10 +748,10 @@ fn loads_affine_quantized_linear_weight_compactly() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: poids affine quantifié compact");
+            .expect("invariant: compact quantized affine weight");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward quant affine compact valide");
+        .expect("invariant: compact affine quant forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -763,10 +759,10 @@ fn loads_affine_quantized_linear_weight_compactly() {
 
 #[test]
 fn verifies_affine_quantized_contract_compactly() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_quantized_q_proj_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 1;
@@ -782,7 +778,7 @@ fn verifies_affine_quantized_contract_compactly() {
 
     let contract =
         verify_qwen_decoder_contract_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: contrat quantifié compact valide");
+            .expect("invariant: compact quantized contract valid");
 
     assert!(contract.required_specs >= 8);
     assert!(contract.present_specs >= contract.required_specs);
@@ -790,10 +786,10 @@ fn verifies_affine_quantized_contract_compactly() {
 
 #[test]
 fn verifies_per_tensor_quantization_override() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_quantized_q_proj_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 1;
@@ -811,7 +807,7 @@ fn verifies_per_tensor_quantization_override() {
     });
 
     verify_qwen_decoder_contract_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: override quantification par tenseur appliqué");
+        .expect("invariant: per-tensor quantization override applied");
 }
 
 #[test]
@@ -822,7 +818,7 @@ fn loads_quantized_companions_from_other_shard() {
     write_quantized_q_proj_split_safetensors(&weights, &companions);
 
     let shards = vec![weights, companions];
-    let catalog = WeightCatalog::from_shards(&shards).expect("invariant: catalog chargeable");
+    let catalog = WeightCatalog::from_shards(&shards).expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 1;
@@ -837,19 +833,19 @@ fn loads_quantized_companions_from_other_shard() {
     });
 
     let model = load_qwen_causal_decoder_from_shards(&config, &shards, &catalog)
-        .expect("invariant: companions quantifiés cross-shard chargeables");
+        .expect("invariant: cross-shard quantized companions loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward cross-shard valide");
+        .expect("invariant: cross-shard forward valid");
     assert_eq!(logits.shape(), &[1, 3]);
 }
 
 #[test]
 fn loads_affine_quantized_embedding_compactly() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_quantized_embedding_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.hidden_size = 4;
     config.num_attention_heads = 1;
@@ -865,7 +861,7 @@ fn loads_affine_quantized_embedding_compactly() {
 
     let prefixes = QwenPrefixes::detect(&catalog);
     let tensors = load_decoder_tensors(&config, &[tmp.path().to_path_buf()], &catalog, &prefixes)
-        .expect("invariant: embedding quantifié chargeable");
+        .expect("invariant: quantized embedding loadable");
     assert!(matches!(
         tensors.get("embed_tokens.weight"),
         Some(DecoderTensor::LinearWeight(LinearWeight::AffineQuantized(
@@ -875,10 +871,10 @@ fn loads_affine_quantized_embedding_compactly() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: embedding quantifié compact");
+            .expect("invariant: compact quantized embedding");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward embedding compact valide");
+        .expect("invariant: compact embedding forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -886,10 +882,10 @@ fn loads_affine_quantized_embedding_compactly() {
 
 #[test]
 fn accepts_fp8_quantized_config_for_dense_weights() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.quantization = Some(QuantConfig {
         group_size: None,
@@ -901,19 +897,19 @@ fn accepts_fp8_quantized_config_for_dense_weights() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: config FP8 acceptée");
+            .expect("invariant: FP8 config accepted");
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward config FP8 valide");
+        .expect("invariant: FP8 config forward valid");
     assert_eq!(logits.shape(), &[1, 3]);
 }
 
 #[test]
 fn loads_fp8_weight_with_scalar_scale_inv() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_fp8_q_proj_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.quantization = Some(QuantConfig {
         group_size: None,
@@ -925,10 +921,10 @@ fn loads_fp8_weight_with_scalar_scale_inv() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: poids FP8 chargeable");
+            .expect("invariant: FP8 weights loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward FP8 valide");
+        .expect("invariant: FP8 forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -940,7 +936,7 @@ fn applies_fp8_block_scale_inv() {
         vec![3, 3],
         vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
     )
-    .expect("invariant: tensor test valide");
+    .expect("invariant: valid test tensor");
     let scaled = apply_fp8_scales(
         tensor,
         &[10.0, 20.0, 30.0, 40.0],
@@ -948,7 +944,7 @@ fn applies_fp8_block_scale_inv() {
         "test.weight_scale_inv",
         2,
     )
-    .expect("invariant: scales par blocs valides");
+    .expect("invariant: valid block scales");
 
     assert_eq!(
         scaled.data(),
@@ -958,10 +954,10 @@ fn applies_fp8_block_scale_inv() {
 
 #[test]
 fn loads_dense_moe_qwen_layer() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_moe_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.model_type = "qwen3_5_moe".to_string();
     config.num_experts = Some(2);
@@ -971,10 +967,10 @@ fn loads_dense_moe_qwen_layer() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: MoE dense chargeable");
+            .expect("invariant: dense MoE loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward MoE dense valide");
+        .expect("invariant: dense MoE forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -982,10 +978,10 @@ fn loads_dense_moe_qwen_layer() {
 
 #[test]
 fn loads_moe_qwen_without_shared_expert() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_moe_safetensors_without_shared(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.model_type = "qwen3_moe".to_string();
     config.num_experts = Some(2);
@@ -995,22 +991,22 @@ fn loads_moe_qwen_without_shared_expert() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: MoE sans shared expert chargeable");
+            .expect("invariant: MoE without shared expert loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward MoE sans shared expert valide");
+        .expect("invariant: MoE forward without shared expert valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     verify_qwen_decoder_contract_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: contrat MoE sans shared expert valide");
+        .expect("invariant: MoE contract without shared expert valid");
 }
 
 #[test]
 fn loads_affine_quantized_moe_expert_weights_compactly() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_quantized_moe_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.model_type = "qwen3_5_moe".to_string();
     config.hidden_size = 4;
@@ -1032,7 +1028,7 @@ fn loads_affine_quantized_moe_expert_weights_compactly() {
 
     let prefixes = QwenPrefixes::detect(&catalog);
     let tensors = load_decoder_tensors(&config, &[tmp.path().to_path_buf()], &catalog, &prefixes)
-        .expect("invariant: poids MoE quantifiés chargeables");
+        .expect("invariant: quantized MoE weights loadable");
     assert!(matches!(
         tensors.get("layers.0.mlp.switch_mlp.gate_proj.weight"),
         Some(DecoderTensor::ExpertLinearWeights { weights, .. })
@@ -1041,10 +1037,10 @@ fn loads_affine_quantized_moe_expert_weights_compactly() {
 
     let model =
         load_qwen_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: MoE quantifié compact chargeable");
+            .expect("invariant: compact quantized MoE loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward MoE quantifié valide");
+        .expect("invariant: quantized MoE forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -1052,10 +1048,10 @@ fn loads_affine_quantized_moe_expert_weights_compactly() {
 
 #[test]
 fn loads_hybrid_linear_attention_qwen_layers() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_hybrid_safetensors(tmp.path());
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let mut hybrid = test_config();
     hybrid.num_hidden_layers = 2;
@@ -1068,10 +1064,10 @@ fn loads_hybrid_linear_attention_qwen_layers() {
     hybrid.linear_conv_kernel_dim = Some(2);
     let model =
         load_qwen_causal_decoder_from_shards(&hybrid, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: hybride linear-attn chargeable");
+            .expect("invariant: hybrid linear-attn loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward hybride valide");
+        .expect("invariant: hybrid forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -1079,7 +1075,7 @@ fn loads_hybrid_linear_attention_qwen_layers() {
 
 #[test]
 fn loads_f16_required_weight_by_dense_dequantization() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(
         tmp.path(),
         "model.",
@@ -1090,20 +1086,20 @@ fn loads_f16_required_weight_by_dense_dequantization() {
         )),
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let model =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: F16 dense déquantifié en F32 chargeable");
+            .expect("invariant: dense F16 dequantized to F32 loadable");
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward F16 dense valide");
+        .expect("invariant: dense F16 forward valid");
     assert_eq!(logits.shape(), &[1, 3]);
 }
 
 #[test]
 fn rejects_non_float_required_weight() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(
         tmp.path(),
         "model.",
@@ -1114,11 +1110,11 @@ fn rejects_non_float_required_weight() {
         )),
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
 
     let err =
         load_qwen_causal_decoder_from_shards(&test_config(), &[tmp.path().to_path_buf()], &catalog)
-            .expect_err("invariant: dtype entier rejeté");
+            .expect_err("invariant: integer dtype rejected");
     assert!(matches!(err, InferError::UnsupportedDtype { .. }));
 }
 
@@ -1129,7 +1125,7 @@ fn accepts_micro_modes_and_checks_overrides() -> Result<()> {
         crate::MicroMode::Nvfp4,
         crate::MicroMode::Mxfp8,
     ] {
-        let mut quant: QuantConfig = serde_json::from_value(serde_json::json!({"mode": mode.name(), "bits": mode.bits(), "group_size": mode.group_size()})).expect("invariant: config synthétique");
+        let mut quant: QuantConfig = serde_json::from_value(serde_json::json!({"mode": mode.name(), "bits": mode.bits(), "group_size": mode.group_size()})).expect("invariant: synthetic config");
         validate_affine_quantization(&quant)?;
         assert_eq!(micro_mode_for(&quant, "model.proj.weight")?, Some(mode));
         quant.bits = Some(3);
@@ -1151,7 +1147,7 @@ fn accepts_micro_modes_and_checks_overrides() -> Result<()> {
             micro_mode_for(&quant, "model.proj.weight"),
             Err(InferError::UnsupportedQuantization(_))
         ));
-        // Override MLX sans `mode` : affine, sans hériter du mode global.
+        // MLX override without `mode`: affine, without inheriting the global mode.
         quant.extra.insert(
             "model.proj".into(),
             serde_json::json!({"bits":8,"group_size":64}),
@@ -1163,10 +1159,10 @@ fn accepts_micro_modes_and_checks_overrides() -> Result<()> {
 
 #[test]
 fn rejects_llama_family_sliding_window_set() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_safetensors(tmp.path(), "model.", "lm_head.", None);
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let load = |window: Option<usize>| {
         let mut config = test_config();
         config.model_type = "mistral".to_string();
@@ -1174,16 +1170,16 @@ fn rejects_llama_family_sliding_window_set() {
         config.sliding_window = window;
         load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
     };
-    let err = load(Some(4096)).expect_err("invariant: fenêtre courte refusée");
+    let err = load(Some(4096)).expect_err("invariant: short window refused");
     assert!(err.to_string().contains("sliding_window"), "{err}");
-    load(None).expect("invariant: sliding_window null accepté (Mistral v0.3)");
-    let err = load(Some(32768)).expect_err("invariant: fenêtre égale au contexte refusée");
+    load(None).expect("invariant: null sliding_window accepted (Mistral v0.3)");
+    let err = load(Some(32768)).expect_err("invariant: window equal to the context refused");
     assert!(err.to_string().contains("sliding_window"), "{err}");
 }
 
 #[test]
 fn rejects_partial_bias_tensors() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     let bias = TensorFixture::f32(vec![2], vec![0.0, 0.0]);
     write_safetensors(
         tmp.path(),
@@ -1192,21 +1188,21 @@ fn rejects_partial_bias_tensors() {
         Some(("model.layers.0.self_attn.q_proj.bias", bias)),
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
-    // Annoncé mais seul q_proj en porte un ; non annoncé mais présent (Mistral).
+        .expect("invariant: catalog loadable");
+    // Declared but only q_proj has one; not declared but present (Mistral).
     for (declared, model_type) in [(true, "qwen3"), (false, "mistral")] {
         let mut config = test_config();
         config.model_type = model_type.to_string();
         config.attention_bias = declared;
         let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect_err("invariant: biais partiel refusé");
+            .expect_err("invariant: partial bias refused");
         assert!(err.to_string().contains("attention_bias"), "{err}");
     }
 }
 
 #[test]
 fn rejects_llama3_scaling_with_qk_norm() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     let norm = TensorFixture::ones(vec![2]);
     write_safetensors(
         tmp.path(),
@@ -1215,24 +1211,24 @@ fn rejects_llama3_scaling_with_qk_norm() {
         Some(("model.layers.0.self_attn.q_norm.weight", norm)),
     );
     let catalog = WeightCatalog::from_shards(&[tmp.path().to_path_buf()])
-        .expect("invariant: catalog chargeable");
+        .expect("invariant: catalog loadable");
     let mut config = test_config();
     config.rope_scaling = Some(llama3_scaling());
     let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect_err("invariant: llama3 avec QK-norm refusé");
+        .expect_err("invariant: llama3 with QK-norm refused");
     assert!(err.to_string().contains("QK-norm"), "{err}");
 }
 
-/// Les `config.json` réels des familles goldens (Qwen dense et MoE, Gemma 3 et 4)
-/// traversent la résolution et la validation du scaling RoPE sans erreur.
+/// The real `config.json` files of the golden families (Qwen dense and MoE, Gemma 3 and 4)
+/// go through RoPE scaling resolution and validation without error.
 #[test]
 fn supported_family_configs_still_resolve() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/configs");
     for name in ["qwen_dense", "qwen_moe", "gemma3", "gemma4"] {
         let text = std::fs::read_to_string(root.join(format!("{name}.json")))
-            .expect("invariant: fixture de config");
+            .expect("invariant: config fixture");
         let raw: crate::RawModelConfig =
-            serde_json::from_str(&text).expect("invariant: JSON de config");
+            serde_json::from_str(&text).expect("invariant: config JSON");
         let config = raw
             .resolve()
             .unwrap_or_else(|error| panic!("{name}: resolve: {error}"));

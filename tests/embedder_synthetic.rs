@@ -19,12 +19,12 @@ fn golden_synthetic_embedder_cpu() {
         } else {
             model.embed_query(text)
         }
-        .expect("invariant: vocabulaire synthétique");
+        .expect("invariant: synthetic vocabulary");
         mini_embedder::assert_golden(&got, mixed, passage);
     }
     let uneven = model
         .embed_query("bleu bleu")
-        .expect("invariant: trois tokens synthétiques");
+        .expect("invariant: three synthetic tokens");
     mini_embedder::assert_uneven_golden(&uneven);
 }
 
@@ -42,7 +42,7 @@ fn embeddings_http_cpu_matches_synthetic_golden() {
             let _ = self.0.wait();
         }
     }
-    // Un socket privé évite la course entre réservation et bind d’un port TCP.
+    // A private socket avoids the race between reserving and binding a TCP port.
     let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
     mini_embedder::write_model(dir.path());
     let socket = dir.path().join("http.sock");
@@ -66,9 +66,9 @@ fn embeddings_http_cpu_matches_synthetic_golden() {
                 .try_wait()
                 .expect("invariant: processus enfant")
                 .is_none(),
-            "serveur arrêté"
+            "server stopped"
         );
-        assert!(Instant::now() < deadline, "démarrage serveur expiré");
+        assert!(Instant::now() < deadline, "server startup timed out");
         std::thread::sleep(Duration::from_millis(20));
     }
     for (input, count) in [
@@ -81,22 +81,23 @@ fn embeddings_http_cpu_matches_synthetic_golden() {
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("invariant: timeout");
         write!(stream, "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
-            .expect("invariant: écriture requête");
+            .expect("invariant: request write");
         let mut response = String::new();
         stream
             .read_to_string(&mut response)
-            .expect("invariant: réponse HTTP");
+            .expect("invariant: HTTP response");
         let (headers, body) = response
             .split_once("\r\n\r\n")
-            .expect("invariant: en-têtes HTTP");
+            .expect("invariant: HTTP headers");
         assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
         assert!(headers
             .to_ascii_lowercase()
             .contains("content-type: application/json"));
-        let value: serde_json::Value = serde_json::from_str(body).expect("invariant: réponse JSON");
+        let value: serde_json::Value =
+            serde_json::from_str(body).expect("invariant: JSON response");
         assert_eq!(value["model"], "synthetic");
         assert_eq!(value["object"], "list");
-        let data = value["data"].as_array().expect("invariant: tableau data");
+        let data = value["data"].as_array().expect("invariant: data array");
         assert_eq!(data.len(), count);
         for (i, item) in data.iter().enumerate() {
             assert_eq!(item["index"], i);

@@ -1,20 +1,20 @@
-//! Pas de decode duo (light-batch M=2, E2.2) : 2 flux dans UN command buffer.
+//! Duo decode step (light-batch M=2, E2.2): 2 streams in ONE command buffer.
 //!
-//! Les projections denses (qkv, o, in/out-proj linear-attn, lm_head) sont
-//! batchées en qmm2 — les poids sont lus UNE fois pour les deux flux — tandis
-//! que RoPE, append KV, attention, conv/SSM, MoE et argmax restent des
-//! dispatches PAR FLUX sur l'état de chaque flux. La composition est BIT-exacte
-//! vs le pas solo (oracles E2.2a) → byte-identité par flux.
+//! The dense projections (qkv, o, in/out-proj linear-attn, lm_head) are
+//! batched as qmm2 (the weights are read ONCE for both streams), while
+//! RoPE, KV append, attention, conv/SSM, MoE and argmax stay
+//! dispatches PER STREAM on each stream's state. The composition is BIT-exact
+//! against the solo step (E2.2a oracles), hence byte-identity per stream.
 
 #[cfg(gpu_metal)]
 use super::*;
 
 #[cfg(gpu_metal)]
 impl CausalDecoder {
-    /// Renvoie `true` si le pas duo est applicable au cache résident : couches
-    /// exclusivement FullMoe/LinearMoe (35B-A3B), `attn_output_gate`, et TOUTES
-    /// les projections batchées routables qmm2 (sinon le repli silencieux vers
-    /// le matmul générique casserait la byte-identité).
+    /// Returns `true` if the duo step applies to the resident cache: layers
+    /// exclusively FullMoe/LinearMoe (35B-A3B), `attn_output_gate`, and ALL
+    /// the batched projections routable to qmm2 (otherwise the silent fallback to
+    /// the generic matmul would break byte-identity).
     pub(super) fn supports_resident_duo(&self, cache: &CausalDecoderCache) -> bool {
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return false;
@@ -22,9 +22,9 @@ impl CausalDecoder {
         let Some(arena) = cache.resident.as_ref() else {
             return false;
         };
-        // Le duo encode les deux flux en lignes, sans sinks, NoPE ni MoE
-        // sigmoïde : un tel modèle (flint) reste en time-slicing, dont chaque
-        // pas est le decode résident solo.
+        // The duo encodes both streams as rows, without sinks, NoPE or sigmoid
+        // MoE: such a model (flint) stays on time-slicing, where each
+        // step is the solo resident decode.
         if self.config.metal_unsupported_reason().is_some()
             || !self.config.attn_output_gate
             || self.config.head_dim.is_none()
@@ -60,15 +60,15 @@ impl CausalDecoder {
             })
     }
 
-    /// Décode UN token pour CHACUN des deux flux dans un command buffer unique :
+    /// Decodes ONE token for EACH of the two streams in a single command buffer:
     /// argmax on-device en greedy (`samples = None`), sampler GPU top-k/top-p
-    /// PAR FLUX sinon (E2.4, `rng_state` de chaque flux). Renvoie
+    /// PER STREAM otherwise (E2.4, `rng_state` of each stream). Returns
     /// `[token_a, token_b]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une précondition duo manque (arène, état par
-    /// couche, dimensions) ou si un encodage Metal échoue.
+    /// Returns an error if a duo precondition is missing (arena, per-layer
+    /// state, dimensions) or if a Metal encoding fails.
     pub(super) fn decode_tokens_resident_duo(
         &self,
         cache_a: &mut CausalDecoderCache,
@@ -78,13 +78,13 @@ impl CausalDecoder {
     ) -> Result<[usize; 2]> {
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Metal(
-                "decode duo sans executor Metal".to_string(),
+                "duo decode without Metal executor".to_string(),
             ));
         };
         let theta = self
             .config
             .rope_theta
-            .ok_or_else(|| InferError::Config("rope_theta manquant (decode duo)".to_string()))?;
+            .ok_or_else(|| InferError::Config("rope_theta missing (duo decode)".to_string()))?;
         let eps = self.config.rms_eps;
         let hidden = self.final_norm.data().len();
         let linear_dims = if self.has_resident_linear_attention_layer() {
@@ -103,7 +103,7 @@ impl CausalDecoder {
             let conv_dim = key_dim
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
-                .ok_or_else(|| InferError::Shape("conv_dim déborde (decode duo)".to_string()))?;
+                .ok_or_else(|| InferError::Shape("conv_dim overflows (duo decode)".to_string()))?;
             Some((la_spec, key_dim, value_dim, conv_dim))
         } else {
             None
@@ -124,22 +124,22 @@ impl CausalDecoder {
         } = cache_b;
         let arena = resident_a
             .as_mut()
-            .ok_or_else(|| InferError::Metal("arène résidente A absente (duo)".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident arena A missing (duo)".to_string()))?;
         let arena_b = resident_b
             .as_ref()
-            .ok_or_else(|| InferError::Metal("arène résidente B absente (duo)".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident arena B missing (duo)".to_string()))?;
         let slots = [
             arena.state.scratch_namespace(),
             arena_b.state.scratch_namespace(),
         ];
 
-        // Embed des 2 tokens (CPU, input upload, scale Gemma appliqué comme le
-        // solo) vers le duo ping-pong.
+        // Embed the 2 tokens (CPU, input upload, Gemma scale applied like the
+        // solo) into the ping-pong duo.
         let embed = self.embed_scaled(&tokens)?;
         let (batch, embed_hidden) = embed.as_matrix()?;
         if batch != 2 || embed_hidden != hidden {
             return Err(InferError::Dimension(format!(
-                "embedding duo [{batch},{embed_hidden}], attendu [2,{hidden}]"
+                "duo embedding [{batch},{embed_hidden}], expected [2,{hidden}]"
             )));
         }
         let duo_a = arena.state.scratch().lease(2 * hidden, GpuElement::F32)?;
@@ -151,8 +151,8 @@ impl CausalDecoder {
             .then(crate::metal_backend::install_dispatch_barrier_scope);
         let _namespace_guard =
             crate::metal_backend::install_scratch_namespace(arena.state.scratch_namespace());
-        // Diagnostic disjonction d'experts : arme la collecte des indices top-k
-        // par couche MoE duo (drainée après le wait, AUCUN effet sur les valeurs).
+        // Expert disjunction diagnostic: arms the collection of top-k indices
+        // per duo MoE layer (drained after the wait, NO effect on the values).
         let expert_stats = super::flags::lightbatch_expert_stats_enabled();
         if expert_stats {
             crate::metal_backend::begin_expert_indices_collection();
@@ -169,21 +169,21 @@ impl CausalDecoder {
             if self.plan.layers[index].resident_full {
                 let ResidentLayerBuffers::FullMoe(resolved) =
                     arena.layers.get(index).ok_or_else(|| {
-                        InferError::Config(format!("poids résidents couche {index} absents"))
+                        InferError::Config(format!("resident weights for layer {index} missing"))
                     })?
                 else {
                     return Err(InferError::Config(format!(
-                        "duo: couche full-attn {index} non MoE shared"
+                        "duo: full-attn layer {index} is not MoE shared"
                     )));
                 };
                 let kv_a = layer_cache_a
                     .full
                     .as_mut()
-                    .ok_or_else(|| InferError::Metal("KV full-attn A absent (duo)".to_string()))?;
+                    .ok_or_else(|| InferError::Metal("full-attn KV A missing (duo)".to_string()))?;
                 let kv_b = layer_cache_b
                     .full
                     .as_mut()
-                    .ok_or_else(|| InferError::Metal("KV full-attn B absent (duo)".to_string()))?;
+                    .ok_or_else(|| InferError::Metal("full-attn KV B missing (duo)".to_string()))?;
                 let weights = FullAttnLayerWeights {
                     rope_frequencies: &resolved.rope_frequencies,
                     input_norm: &resolved.input_norm,
@@ -219,23 +219,23 @@ impl CausalDecoder {
             } else {
                 let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                     return Err(InferError::Config(
-                        "dims linear-attn duo absentes".to_string(),
+                        "duo linear-attn dims missing".to_string(),
                     ));
                 };
                 let ResidentLayerBuffers::LinearMoe(resolved) =
                     arena.layers.get(index).ok_or_else(|| {
-                        InferError::Config(format!("poids résidents couche {index} absents"))
+                        InferError::Config(format!("resident weights for layer {index} missing"))
                     })?
                 else {
                     return Err(InferError::Config(format!(
-                        "duo: couche linear-attn {index} non MoE shared"
+                        "duo: linear-attn layer {index} is not MoE shared"
                     )));
                 };
                 let state_a = layer_cache_a.linear.metal_state().ok_or_else(|| {
-                    InferError::Metal("état linear-attn A absent (duo)".to_string())
+                    InferError::Metal("linear-attn state A missing (duo)".to_string())
                 })?;
                 let state_b = layer_cache_b.linear.metal_state().ok_or_else(|| {
-                    InferError::Metal("état linear-attn B absent (duo)".to_string())
+                    InferError::Metal("linear-attn state B missing (duo)".to_string())
                 })?;
                 let weights = LinearAttnLayerWeights {
                     input_norm: &resolved.input_norm,
@@ -268,8 +268,8 @@ impl CausalDecoder {
             std::mem::swap(&mut current, &mut other);
         }
 
-        // final_norm rows=2 (kernel du solo, bit-identique par row) → lm_head
-        // qmm2 + argmax (greedy) ou sampler top-k/top-p (rng par flux) → 2 u32.
+        // final_norm rows=2 (solo kernel, bit-identical per row) -> lm_head
+        // qmm2 + argmax (greedy) or top-k/top-p sampler (rng per stream) -> 2 u32.
         let final2 = arena.state.scratch().lease(2 * hidden, GpuElement::F32)?;
         metal.encode_rms_norm_rows(
             encoder_guard.encoder(),
@@ -322,15 +322,17 @@ impl CausalDecoder {
 
         let raw = crate::metal_backend::read_u32_buffer(index2.tensor().buffer(), 2)?;
         let [token_a, token_b] = raw.as_slice() else {
-            return Err(InferError::Metal("decode duo sans 2 tokens".to_string()));
+            return Err(InferError::Metal("duo decode without 2 tokens".to_string()));
         };
         *position_a += 1;
         *position_b += 1;
         Ok([
-            usize::try_from(*token_a)
-                .map_err(|_| InferError::Metal(format!("token duo A hors usize: {token_a}")))?,
-            usize::try_from(*token_b)
-                .map_err(|_| InferError::Metal(format!("token duo B hors usize: {token_b}")))?,
+            usize::try_from(*token_a).map_err(|_| {
+                InferError::Metal(format!("duo token A out of usize range: {token_a}"))
+            })?,
+            usize::try_from(*token_b).map_err(|_| {
+                InferError::Metal(format!("duo token B out of usize range: {token_b}"))
+            })?,
         ])
     }
 }

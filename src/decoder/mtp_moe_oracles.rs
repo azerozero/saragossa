@@ -1,8 +1,8 @@
-//! Oracles ignorés de la tête MTP MoE officielle du 35B-A3B (portes G0-G2).
+//! Ignored oracles of the official MoE MTP head of the 35B-A3B (gates G0-G2).
 //!
-//! Variables : `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` (tronc 35B),
-//! `SARAGOSSA_RUST_MTP_SIDECAR` (tête officielle) et, pour les mesures
-//! d'accord, `SARAGOSSA_RUST_MTP_ORACLE_PROMPTS` (JSON `{id: prompt}`).
+//! Variables: `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` (35B trunk),
+//! `SARAGOSSA_RUST_MTP_SIDECAR` (official head) and, for the agreement
+//! measurements, `SARAGOSSA_RUST_MTP_ORACLE_PROMPTS` (JSON `{id: prompt}`).
 
 use super::mtp::{MtpLoadContext, MtpMoeQuant};
 use super::*;
@@ -10,7 +10,7 @@ use crate::oracle::cosine;
 use safetensors::SafeTensors;
 use std::path::PathBuf;
 
-/// Prompts de l'accord du draft : ≥ 1024 positions générées (Fable 4).
+/// Draft agreement prompts: ≥ 1024 generated positions (Fable 4).
 const AGREEMENT_PROMPTS: [&str; 3] = ["T1", "T2", "T7"];
 const AGREEMENT_NEW_TOKENS: usize = 400;
 
@@ -20,13 +20,13 @@ fn model_dir() -> Option<PathBuf> {
         .filter(|path| path.is_dir());
     crate::test_support::require_real_model(
         dir,
-        "SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL pointant vers le 35B-A3B",
+        "SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL pointing to the 35B-A3B",
     )
 }
 
 fn sidecar_path(assets: &crate::ModelAssets) -> Result<PathBuf> {
     assets.mtp.path.clone().ok_or_else(|| {
-        InferError::Config("SARAGOSSA_RUST_MTP_SIDECAR requis (tête officielle)".to_string())
+        InferError::Config("SARAGOSSA_RUST_MTP_SIDECAR required (official head)".to_string())
     })
 }
 
@@ -53,7 +53,7 @@ fn dense_of(weight: &LinearWeight) -> Result<Tensor> {
     }
 }
 
-/// Erreur relative de quantification affine gs64 `‖W − Ŵ‖ / ‖W‖`.
+/// Relative affine gs64 quantization error `‖W − Ŵ‖ / ‖W‖`.
 fn quant_error(weight: &Tensor, bits: usize) -> Result<f32> {
     let restored = crate::AffineQuantizedTensor::quantize(weight, 64, bits)?.dequantize()?;
     let diff = weight
@@ -65,19 +65,19 @@ fn quant_error(weight: &Tensor, bits: usize) -> Result<f32> {
     Ok(rms(&diff) / rms(weight.data()).max(f32::MIN_POSITIVE))
 }
 
-/// G0 (format et numérique) : tenseurs finis, RMS dans un rapport [¼, 4] avec
-/// la couche full-attn MoE 39 du tronc (hors `fc`, sans homologue), erreur de
-/// quantification bornée (u4 < 0,15, u8 < 0,02 en relatif). Normes rapportées
-/// après `1 + weight`.
+/// G0 (format and numerics): finite tensors, RMS within a ratio [¼, 4] of
+/// trunk full-attn MoE layer 39 (excluding `fc`, which has no counterpart), bounded
+/// quantization error (u4 < 0.15, u8 < 0.02 relative). Norms reported
+/// after `1 + weight`.
 #[test]
-#[ignore = "requiert le 35B-A3B et SARAGOSSA_RUST_MTP_SIDECAR"]
+#[ignore = "requires the 35B-A3B and SARAGOSSA_RUST_MTP_SIDECAR"]
 fn mtp_moe_head_weights_are_plausible() -> Result<()> {
     let Some(dir) = model_dir() else {
         return Ok(());
     };
     let assets = crate::ModelAssets::load_local(&dir)?;
     let bytes = std::fs::read(sidecar_path(&assets)?)
-        .map_err(|source| InferError::Config(format!("lecture sidecar: {source}")))?;
+        .map_err(|source| InferError::Config(format!("sidecar read: {source}")))?;
     let st = SafeTensors::deserialize(&bytes)
         .map_err(|source| InferError::Config(format!("parse sidecar: {source}")))?;
     let tensor = |name: &str| -> Result<Tensor> {
@@ -93,10 +93,10 @@ fn mtp_moe_head_weights_are_plausible() -> Result<()> {
     names.sort();
     for name in &names {
         let t = tensor(name)?;
-        assert!(t.data().iter().all(|v| v.is_finite()), "{name} non fini");
+        assert!(t.data().iter().all(|v| v.is_finite()), "{name} not finite");
         let shown = if name.ends_with("norm.weight") {
             let mean = t.data().iter().sum::<f32>() / t.len() as f32;
-            format!(" moyenne après +1 = {:.4}", mean + 1.0)
+            format!(" mean after +1 = {:.4}", mean + 1.0)
         } else {
             String::new()
         };
@@ -107,19 +107,19 @@ fn mtp_moe_head_weights_are_plausible() -> Result<()> {
     let layer = trunk
         .layers
         .get(39)
-        .ok_or_else(|| InferError::Config("couche 39 absente".to_string()))?;
+        .ok_or_else(|| InferError::Config("layer 39 missing".to_string()))?;
     let AttentionBlock::Full(attention) = &layer.attention else {
-        return Err(InferError::Config("couche 39 non full-attn".to_string()));
+        return Err(InferError::Config("layer 39 not full-attn".to_string()));
     };
     let Some(FeedForward::Moe(moe)) = layer.mlp.as_ref() else {
-        return Err(InferError::Config("couche 39 non MoE".to_string()));
+        return Err(InferError::Config("layer 39 not MoE".to_string()));
     };
     let (router, experts, _) = moe.routed_parts_for_test();
     let (trunk_gate, trunk_up, trunk_down) = experts[0].projections();
     let v_proj = attention
         .v_proj
         .as_ref()
-        .ok_or_else(|| InferError::Config("v_proj couche 39 absent".to_string()))?;
+        .ok_or_else(|| InferError::Config("layer 39 v_proj missing".to_string()))?;
     let gate_up = tensor("mtp.layers.0.mlp.experts.gate_up_proj")?;
     let down = tensor("mtp.layers.0.mlp.experts.down_proj")?;
     let half = gate_up.shape()[1] / 2 * gate_up.shape()[2];
@@ -180,7 +180,7 @@ fn mtp_moe_head_weights_are_plausible() -> Result<()> {
     ));
     for (label, head, trunk) in checked {
         let ratio = head / trunk;
-        eprintln!("G0 rms {label}: tête={head:.5} tronc39={trunk:.5} rapport={ratio:.3}");
+        eprintln!("G0 rms {label}: head={head:.5} trunk39={trunk:.5} ratio={ratio:.3}");
         assert!(
             (0.25..=4.0).contains(&ratio),
             "{label}: rapport RMS {ratio}"
@@ -196,27 +196,27 @@ fn mtp_moe_head_weights_are_plausible() -> Result<()> {
         ("mtp.layers.0.mlp.shared_expert_gate.weight", 8, 0.02),
     ] {
         let error = quant_error(&tensor(name)?, bits)?;
-        eprintln!("G0 quant u{bits} {name}: erreur relative {error:.4}");
-        assert!(error < bound, "{name}: erreur de quantification {error}");
+        eprintln!("G0 quant u{bits} {name}: relative error {error:.4}");
+        assert!(error < bound, "{name}: quantization error {error}");
     }
     let expert0 = Tensor::from_vec(
         vec![gate_up.shape()[1], gate_up.shape()[2]],
         gate_up.data()[..2 * half].to_vec(),
     )?;
     let error = quant_error(&expert0, 4)?;
-    eprintln!("G0 quant u4 expert0.gate_up: erreur relative {error:.4}");
+    eprintln!("G0 quant u4 expert0.gate_up: relative error {error:.4}");
     assert!(error < 0.15);
     Ok(())
 }
 
-/// Identifiant et tokens ChatML d'un prompt d'oracle.
+/// Identifier and ChatML tokens of an oracle prompt.
 type OraclePrompt = (String, Vec<usize>);
 
-/// Prompts du JSON `{id: texte}` désigné par `SARAGOSSA_RUST_MTP_ORACLE_PROMPTS`,
-/// tokenisés en ChatML. `Ok(None)` seulement si la variable est absente, et
-/// jamais en mode strict (`SARAGOSSA_REQUIRE_REAL_MODELS=1`) : une porte ne
-/// doit pas réussir sans avoir mesuré. Fichier illisible, JSON invalide ou
-/// identifiant absent sont des erreurs.
+/// Prompts of the JSON `{id: text}` named by `SARAGOSSA_RUST_MTP_ORACLE_PROMPTS`,
+/// tokenized as ChatML. `Ok(None)` only if the variable is absent, and
+/// never in strict mode (`SARAGOSSA_REQUIRE_REAL_MODELS=1`): a gate must
+/// not pass without having measured. An unreadable file, invalid JSON or
+/// a missing identifier are errors.
 pub(super) fn oracle_prompts(
     assets: &crate::ModelAssets,
     ids: &[&str],
@@ -224,7 +224,7 @@ pub(super) fn oracle_prompts(
     let path = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_ORACLE_PROMPTS");
     let Some(path) = crate::test_support::require_real_model(
         path,
-        "SARAGOSSA_RUST_MTP_ORACLE_PROMPTS pointant vers prompts6.json",
+        "SARAGOSSA_RUST_MTP_ORACLE_PROMPTS pointing to prompts6.json",
     ) else {
         return Ok(None);
     };
@@ -243,7 +243,7 @@ pub(super) fn oracle_prompts(
                 .into_iter()
                 .map(|token| {
                     usize::try_from(token)
-                        .map_err(|_| InferError::Dimension(format!("token hors plage : {token}")))
+                        .map_err(|_| InferError::Dimension(format!("token out of range : {token}")))
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok((id, tokens))
@@ -252,7 +252,7 @@ pub(super) fn oracle_prompts(
         .map(Some)
 }
 
-/// Sélectionne `ids` dans un JSON `{id: texte}`, dans l'ordre demandé.
+/// Selects `ids` from a JSON `{id: text}`, in the requested order.
 fn parse_oracle_prompts(text: &str, ids: &[&str]) -> Result<Vec<(String, String)>> {
     let prompts: std::collections::HashMap<String, String> = serde_json::from_str(text)
         .map_err(|source| InferError::Config(format!("prompts oracle JSON : {source}")))?;
@@ -261,7 +261,7 @@ fn parse_oracle_prompts(text: &str, ids: &[&str]) -> Result<Vec<(String, String)
             prompts
                 .get(*id)
                 .map(|prompt| ((*id).to_string(), prompt.clone()))
-                .ok_or_else(|| InferError::Config(format!("prompt oracle {id} absent")))
+                .ok_or_else(|| InferError::Config(format!("oracle prompt {id} missing")))
         })
         .collect()
 }
@@ -277,7 +277,7 @@ fn oracle_prompts_reject_invalid_json_and_missing_ids() {
         Err(InferError::Config(_))
     ));
     let selected = parse_oracle_prompts(r#"{"T0": "a", "T1": "b"}"#, &["T1", "T0"])
-        .expect("invariant: deux prompts présents");
+        .expect("invariant: both prompts present");
     assert_eq!(
         selected,
         vec![
@@ -287,8 +287,8 @@ fn oracle_prompts_reject_invalid_json_and_missing_ids() {
     );
 }
 
-/// Hidden post-tête de chaque position `p` (entrée : état final normé `p`,
-/// token `p + 1`), runtime CPU, historique committed depuis la position 0.
+/// Post-head hidden of each position `p` (input: normed final state `p`,
+/// token `p + 1`), CPU runtime, committed history from position 0.
 fn head_states(
     model: &CausalDecoder,
     head: &MtpHead,
@@ -312,7 +312,7 @@ fn head_states(
         .collect()
 }
 
-/// Argmax du lm_head partagé (même projection pour toutes les têtes).
+/// Argmax of the shared lm_head (same projection for all heads).
 fn head_tokens(model: &CausalDecoder, posts: &[Vec<f32>]) -> Result<Vec<usize>> {
     let hidden = model.final_norm.data().len();
     let mut tokens = Vec::with_capacity(posts.len());
@@ -335,18 +335,18 @@ fn head_tokens(model: &CausalDecoder, posts: &[Vec<f32>]) -> Result<Vec<usize>> 
     Ok(tokens)
 }
 
-/// G0 (qualité du draft) et G1 (perte de quantification) : accord top-1 du
-/// draft profondeur 1 avec l'AR greedy sur ≥ 1024 positions générées, tête
-/// f32 non quantifiée contre tête affine, bascules appariées comptées.
+/// G0 (draft quality) and G1 (quantization loss): top-1 agreement of the
+/// depth-1 draft with greedy AR over ≥ 1024 generated positions, unquantized
+/// f32 head against affine head, paired flips counted.
 #[test]
-#[ignore = "requiert Metal, le 35B-A3B, SARAGOSSA_RUST_MTP_SIDECAR et les prompts"]
+#[ignore = "requires Metal, the 35B-A3B, SARAGOSSA_RUST_MTP_SIDECAR and the prompts"]
 fn mtp_moe_draft_agreement_and_quantization_loss() -> Result<()> {
     let Some(dir) = model_dir() else {
         return Ok(());
     };
     let assets = crate::ModelAssets::load_local(&dir)?;
     let Some(prompts) = oracle_prompts(&assets, &AGREEMENT_PROMPTS)? else {
-        eprintln!("skip : SARAGOSSA_RUST_MTP_ORACLE_PROMPTS absent");
+        eprintln!("skip: SARAGOSSA_RUST_MTP_ORACLE_PROMPTS missing");
         return Ok(());
     };
     let sidecar = sidecar_path(&assets)?;
@@ -375,14 +375,14 @@ fn mtp_moe_draft_agreement_and_quantization_loss() -> Result<()> {
         let sequence = [prompt.as_slice(), generated.as_slice()].concat();
         let raw = model
             .prefill_hidden_for_test(&sequence, Some(0))?
-            .ok_or_else(|| InferError::Config("prefill résident indisponible".to_string()))?;
+            .ok_or_else(|| InferError::Config("resident prefill unavailable".to_string()))?;
         let states = rms_norm(&raw, &model.final_norm, model.config.rms_eps)?;
         let dense_posts = head_states(&model, &dense, &states, &sequence)?;
         let affine_posts = head_states(&model, &affine, &states, &sequence)?;
         let dense_tokens = head_tokens(&model, &dense_posts)?;
         let affine_tokens = head_tokens(&model, &affine_posts)?;
-        // Le draft de la position p propose le token p + 2 : on ne compte que
-        // les cibles générées par l'AR.
+        // The draft at position p proposes token p + 2: only count
+        // the targets generated by AR.
         let first = prompt.len() - 2;
         let (mut local_dense, mut local_positions) = (0usize, 0usize);
         for p in first..sequence.len() - 2 {
@@ -407,26 +407,26 @@ fn mtp_moe_draft_agreement_and_quantization_loss() -> Result<()> {
     let affine_rate = affine_ok as f32 / positions as f32;
     let cos = median(cosines);
     eprintln!(
-        "G0/G1 positions={positions} accord_f32={dense_rate:.4} accord_u4={affine_rate:.4} \
-         bascules perdues={lost} gagnées={gained} cosinus_médian={cos:.5}"
+        "G0/G1 positions={positions} agreement_f32={dense_rate:.4} agreement_u4={affine_rate:.4} \
+         flips lost={lost} gained={gained} median_cosine={cos:.5}"
     );
     assert!(positions >= 1024, "G1 : {positions} positions < 1024");
     assert!(dense_rate >= 0.5, "G0 : accord f32 {dense_rate} < 0,5");
-    // Marge : perte mesurée de 0,1 point en u8 (1,5 en u4) sur 1200 positions,
-    // pour un écart-type binomial apparié d'environ 0,4 point.
+    // Margin: measured loss of 0.1 point in u8 (1.5 in u4) over 1200 positions,
+    // for a paired binomial standard deviation of about 0.4 point.
     assert!(
         dense_rate - affine_rate <= 0.02,
-        "G1 : perte de quantification {} points",
+        "G1: quantization loss {} points",
         100.0 * (dense_rate - affine_rate)
     );
     Ok(())
 }
 
-/// Écart des logits du routeur entre le 8e et le 9e expert : sous un seuil,
-/// CPU et GPU peuvent router différemment sans bug.
+/// Router logit gap between the 8th and 9th expert: below a threshold,
+/// CPU and GPU may route differently without a bug.
 fn router_margin(head: &MtpHead, mlp_input: &Tensor) -> Result<f32> {
     let FeedForward::Moe(moe) = &head.layer.mlp else {
-        return Err(InferError::Config("tête MTP non MoE".to_string()));
+        return Err(InferError::Config("non-MoE MTP head".to_string()));
     };
     let (router, _, top_k) = moe.routed_parts_for_test();
     let mut logits = router
@@ -437,23 +437,23 @@ fn router_margin(head: &MtpHead, mlp_input: &Tensor) -> Result<f32> {
     Ok(logits[top_k - 1] - logits[top_k])
 }
 
-/// G2 (oracle GPU) : bloc MTP MoE résident contre le forward CPU de la même
-/// tête affine, position par position sur un texte généré. Cosinus médian
-/// ≥ 0,999 ; hors quasi-égalités du routeur (écart 8e/9e < 2e-2, comptées, ≤ 33 %),
-/// écart relatif ≤ 2e-2 et argmax identique sauf quasi-égalité de logits.
+/// G2 (GPU oracle): resident MoE MTP block against the CPU forward of the same
+/// affine head, position by position on a generated text. Median cosine
+/// ≥ 0.999; excluding router near-ties (8th/9th gap < 2e-2, counted, ≤ 33 %),
+/// relative gap ≤ 2e-2 and identical argmax except for a logit near-tie.
 #[test]
-#[ignore = "requiert Metal, le 35B-A3B, SARAGOSSA_RUST_MTP_SIDECAR et les prompts"]
+#[ignore = "requires Metal, the 35B-A3B, SARAGOSSA_RUST_MTP_SIDECAR and the prompts"]
 fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
     const POSITIONS: usize = 160;
-    // Routeur u8 : échelles f32 côté CPU, bf16 côté GPU (Astra 9) ; l'écart
-    // observé des logits reste sous 1,4e-2 sur les positions divergentes.
+    // u8 router: f32 scales on the CPU, bf16 on the GPU (Astra 9); the observed
+    // logit gap stays below 1.4e-2 on the diverging positions.
     const ROUTER_TIE: f32 = 2e-2;
     let Some(dir) = model_dir() else {
         return Ok(());
     };
     let assets = crate::ModelAssets::load_local(&dir)?;
     let Some(prompts) = oracle_prompts(&assets, &["T1"])? else {
-        eprintln!("skip : SARAGOSSA_RUST_MTP_ORACLE_PROMPTS absent");
+        eprintln!("skip: SARAGOSSA_RUST_MTP_ORACLE_PROMPTS missing");
         return Ok(());
     };
     sidecar_path(&assets)?;
@@ -463,7 +463,7 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
     let head = model
         .mtp
         .as_ref()
-        .ok_or_else(|| InferError::Config("tête MTP absente".to_string()))?;
+        .ok_or_else(|| InferError::Config("MTP head missing".to_string()))?;
     let options = GenerationOptions {
         stop_token_ids: Vec::new(),
         stop_sequences: Vec::new(),
@@ -478,7 +478,7 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
     let sequence = [prompt.as_slice(), generated.as_slice()].concat();
     let raw = model
         .prefill_hidden_for_test(&sequence, Some(0))?
-        .ok_or_else(|| InferError::Config("prefill résident indisponible".to_string()))?;
+        .ok_or_else(|| InferError::Config("resident prefill unavailable".to_string()))?;
     let states = rms_norm(&raw, &model.final_norm, model.config.rms_eps)?;
     let hidden = model.final_norm.data().len();
 
@@ -504,8 +504,8 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
             .resident
             .as_ref()
             .and_then(|arena| arena.mtp.as_ref())
-            .ok_or_else(|| InferError::Config("arène MTP absente".to_string()))?;
-        // Le draft écrit `hidden_b` puis bascule `current_is_a`.
+            .ok_or_else(|| InferError::Config("MTP arena missing".to_string()))?;
+        // The draft writes `hidden_b` then flips `current_is_a`.
         let gpu_post = crate::metal_backend::read_f32_buffer(arena.hidden_b.buffer(), hidden)?;
         if position < first {
             continue;
@@ -542,38 +542,35 @@ fn mtp_moe_resident_block_matches_cpu_oracle() -> Result<()> {
         }
         if rel > 2e-2 {
             eprintln!(
-                "G2 position {position}: cos={cos:.6} rel={rel:.4e} marge_routeur={margin:.3e}"
+                "G2 position {position}: cos={cos:.6} rel={rel:.4e} router_margin={margin:.3e}"
             );
         }
     }
     let count = cosines.len();
     let cos = median(cosines);
     eprintln!(
-        "G2 positions={count} cosinus_médian={cos:.6} max_rel_hors_égalités={max_rel:.4e} \
-         égalités_routeur={ties} bascules_argmax={flips}"
+        "G2 positions={count} median_cosine={cos:.6} max_rel_excl_ties={max_rel:.4e} \
+         router_ties={ties} argmax_flips={flips}"
     );
-    assert!(cos >= 0.999, "G2 : cosinus médian {cos}");
-    assert!(max_rel <= 2e-2, "G2 : écart relatif {max_rel}");
+    assert!(cos >= 0.999, "G2: median cosine {cos}");
+    assert!(max_rel <= 2e-2, "G2: relative gap {max_rel}");
     assert!(
-        // 24 % mesurés sur T1 : la part dépend du texte généré, d'où la marge.
+        // 24 % measured on T1: the share depends on the generated text, hence the margin.
         ties * 3 <= count,
-        "G2 : {ties} quasi-égalités du routeur sur {count}"
+        "G2: {ties} router near-ties out of {count}"
     );
-    assert_eq!(
-        flips, 0,
-        "G2 : argmax GPU/CPU différents hors quasi-égalité"
-    );
+    assert_eq!(flips, 0, "G2: argmax GPU/CPU differ outside near-ties");
     Ok(())
 }
 
-/// Banc É6, sans assertion (la porte G5 est lue dans la sortie et rouge à
-/// date, docs/perf/mtp-pairwise.md) : débit du MTP échantillonné (accept/reject lossless, T = 0,7,
-/// top-p 0,95) contre l'AR échantillonné, ABBA dans le même processus, sur
-/// T0, T1 et T6, 400 tokens. Le harnais pairwise refuse T > 0 ; la correction
-/// distributionnelle reste celle des tests `mtp_sampled_*`. Profondeur :
-/// `SARAGOSSA_RUST_MTP_ORACLE_DEPTH` (défaut 2).
+/// Bench E6, no assertion (gate G5 is read from the output and red as of
+/// today, docs/perf/mtp-pairwise.md): throughput of sampled MTP (lossless accept/reject, T = 0.7,
+/// top-p 0.95) against sampled AR, ABBA in the same process, on
+/// T0, T1 and T6, 400 tokens. The pairwise harness refuses T > 0; the distributional
+/// correctness remains that of the `mtp_sampled_*` tests. Depth:
+/// `SARAGOSSA_RUST_MTP_ORACLE_DEPTH` (default 2).
 #[test]
-#[ignore = "banc : requiert Metal, le 35B-A3B, SARAGOSSA_RUST_MTP_SIDECAR et les prompts"]
+#[ignore = "bench: requires Metal, the 35B-A3B, SARAGOSSA_RUST_MTP_SIDECAR and the prompts"]
 fn mtp_moe_sampled_bench_vs_ar() -> Result<()> {
     const PAIRS: usize = 6;
     const NEW_TOKENS: usize = 400;
@@ -582,7 +579,7 @@ fn mtp_moe_sampled_bench_vs_ar() -> Result<()> {
     };
     let assets = crate::ModelAssets::load_local(&dir)?;
     let Some(prompts) = oracle_prompts(&assets, &["T0", "T1", "T6"])? else {
-        eprintln!("skip : SARAGOSSA_RUST_MTP_ORACLE_PROMPTS absent");
+        eprintln!("skip: SARAGOSSA_RUST_MTP_ORACLE_PROMPTS missing");
         return Ok(());
     };
     let depth = crate::runtime_flags::env_var("SARAGOSSA_RUST_MTP_ORACLE_DEPTH")
@@ -626,10 +623,10 @@ fn mtp_moe_sampled_bench_vs_ar() -> Result<()> {
             accepted += acc;
             proposed += prop;
             ratios.push((m / a) as f32);
-            eprintln!("É6 {id} paire={pair} ar={a:.1} mtp={m:.1} tok/s");
+            eprintln!("E6 {id} pair={pair} ar={a:.1} mtp={m:.1} tok/s");
         }
         eprintln!(
-            "É6 {id} profondeur={depth} rapport_médian={:.3} acceptance={accepted}/{proposed}",
+            "E6 {id} depth={depth} median_ratio={:.3} acceptance={accepted}/{proposed}",
             median(ratios)
         );
     }

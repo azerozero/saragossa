@@ -1,4 +1,4 @@
-//! Tests du chargeur et de l'oracle CPU flint, sur un modèle synthétique.
+//! Tests for the flint loader and CPU oracle, on a synthetic model.
 
 use super::*;
 use safetensors::{serialize, View};
@@ -33,7 +33,7 @@ impl View for Fixture {
     }
 }
 
-/// Générateur déterministe des octets empaquetés (pas de dépendance rand).
+/// Deterministic generator of packed bytes (no rand dependency).
 struct Lcg(u64);
 
 impl Lcg {
@@ -57,7 +57,7 @@ fn bf16(shape: Vec<usize>, values: impl IntoIterator<Item = f32>) -> Fixture {
     }
 }
 
-/// Ajoute un poids affine `[.., rows, HIDDEN]` empaqueté en `U8` (ou `U32`).
+/// Adds an affine weight `[.., rows, HIDDEN]` packed as `U8` (or `U32`).
 fn push_affine(
     out: &mut Vec<(String, Fixture)>,
     rng: &mut Lcg,
@@ -83,7 +83,7 @@ fn push_affine(
     let mut affine_shape = lead.to_vec();
     affine_shape.push(HIDDEN / 64);
     let groups = rows * (HIDDEN / 64);
-    // Poids centrés dans [-0,3 ; 0,3] quel que soit `bits`.
+    // Weights centered in [-0.3, 0.3] whatever `bits` is.
     out.push((
         format!("{name}.scales"),
         bf16(affine_shape.clone(), vec![0.6 / levels; groups]),
@@ -218,15 +218,15 @@ pub(crate) fn flint_config() -> ModelConfig {
         "quantization": {"bits": 4, "group_size": 64},
     });
     serde_json::from_value::<crate::config::RawModelConfig>(raw)
-        .expect("invariant: config flint JSON valide")
+        .expect("invariant: valid flint config JSON")
         .resolve()
-        .expect("invariant: config flint résolue")
+        .expect("invariant: flint config resolved")
 }
 
 fn write_shard(tensors: Vec<(String, Fixture)>) -> tempfile::NamedTempFile {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(tmp.path(), buffer).expect("invariant: écriture safetensors");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(tmp.path(), buffer).expect("invariant: safetensors write");
     tmp
 }
 
@@ -271,21 +271,21 @@ fn router_defaults_to_sigmoid_for_flint_only() {
     assert!(config.router_score().is_err());
 }
 
-/// Chaque ligne du teacher forcing égale le forward sans cache du préfixe.
+/// Each teacher-forcing row equals the uncached forward of the prefix.
 #[cfg(feature = "devtools")]
 #[test]
 fn synthetic_flint_teacher_forced_logits_match_prefix_forwards() {
-    let model = load(flint_tensors(true)).expect("invariant: flint synthétique chargeable");
+    let model = load(flint_tensors(true)).expect("invariant: synthetic flint loadable");
     let prompt = [1, 2, 3, 4];
     let rows = model
         .teacher_forced_logits(&prompt)
         .expect("invariant: teacher forcing CPU");
     assert_eq!(rows.shape(), &[prompt.len(), VOCAB]);
     for end in 0..prompt.len() {
-        let row = rows.row_slice(end).expect("invariant: ligne");
+        let row = rows.row_slice(end).expect("invariant: row");
         let oracle = model
             .next_logits(&prompt[..=end])
-            .expect("invariant: forward du préfixe");
+            .expect("invariant: prefix forward");
         for (got, want) in row.iter().zip(oracle.data()) {
             assert!(
                 (got - want).abs() < 1.0e-4,
@@ -294,35 +294,35 @@ fn synthetic_flint_teacher_forced_logits_match_prefix_forwards() {
         }
     }
     let (kl, agreement) =
-        crate::devtools::kl_eval::kl_and_agreement(&rows, &rows).expect("invariant: KL identité");
+        crate::devtools::kl_eval::kl_and_agreement(&rows, &rows).expect("invariant: identity KL");
     assert_eq!((kl, agreement), (0.0, 1.0));
     assert!(model.teacher_forced_logits(&[]).is_err());
 }
 
 #[test]
 fn synthetic_flint_loads_and_generates_on_cpu() {
-    let model = load(flint_tensors(true)).expect("invariant: flint synthétique chargeable");
+    let model = load(flint_tensors(true)).expect("invariant: synthetic flint loadable");
     let logits = model.next_logits(&[1, 2, 3]).expect("invariant: forward");
     assert_eq!(logits.shape(), &[1, VOCAB]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
-    // Le chemin avec cache (prefill puis decode, fenêtre 2 dépassée) doit
-    // rendre les mêmes logits que le forward sans cache.
+    // The cached path (prefill then decode, window 2 exceeded) must return
+    // the same logits as the uncached forward.
     let mut cache = model.empty_cache();
     let mut cached = None;
     for token in [1, 2, 3] {
         cached = Some(
             model
                 .next_logits_cached(&mut cache, token)
-                .expect("invariant: decode avec cache"),
+                .expect("invariant: cached decode"),
         );
     }
-    let cached = cached.expect("invariant: trois pas");
+    let cached = cached.expect("invariant: three steps");
     for (a, b) in logits.data().iter().zip(cached.data()) {
-        assert!((a - b).abs() < 1.0e-4, "cache {b} vs sans cache {a}");
+        assert!((a - b).abs() < 1.0e-4, "cache {b} vs no cache {a}");
     }
     let generated = model
         .generate_greedy(&[1, 2, 3], 4)
-        .expect("invariant: génération greedy CPU");
+        .expect("invariant: CPU greedy generation");
     assert_eq!(generated.len(), 4);
     assert!(generated.iter().all(|token| *token < VOCAB));
 }
@@ -346,7 +346,7 @@ fn u8_packing_matches_u32_packing() {
 fn flint_rejects_missing_sink_and_orphan_tensors() {
     let mut missing = flint_tensors(true);
     missing.retain(|(name, _)| name != "model.layers.1.self_attn.softmax_offset");
-    let err = load(missing).expect_err("sink manquant refusé");
+    let err = load(missing).expect_err("missing sink rejected");
     assert!(err.to_string().contains("softmax_offset"), "{err}");
 
     for orphan in [
@@ -355,45 +355,45 @@ fn flint_rejects_missing_sink_and_orphan_tensors() {
     ] {
         let mut tensors = flint_tensors(true);
         tensors.push((orphan.to_string(), bf16(vec![1], [0.0])));
-        let err = load(tensors).expect_err("tenseur orphelin refusé");
+        let err = load(tensors).expect_err("orphan tensor rejected");
         assert!(err.to_string().contains("non consommés"), "{err}");
     }
 
     let mut dense_moe = flint_tensors(true);
     dense_moe.retain(|(name, _)| !name.starts_with("model.layers.0.mlp."));
-    assert!(load(dense_moe).is_err(), "couche mlp_only sans MLP dense");
+    assert!(load(dense_moe).is_err(), "mlp_only layer without dense MLP");
 
-    // Biais dense chargé (spec optionnelle) mais jamais assemblé sur une
-    // couche MoE : refusé après assemblage, pas ignoré.
+    // Dense bias loaded (optional spec) but never assembled on a MoE
+    // layer: rejected after assembly, not ignored.
     let mut stray_bias = flint_tensors(true);
     stray_bias.push((
         "model.layers.1.mlp.gate_proj.bias".to_string(),
         bf16(vec![INTER], vec![0.0; INTER]),
     ));
-    let err = load(stray_bias).expect_err("biais non assemblé refusé");
+    let err = load(stray_bias).expect_err("unassembled bias rejected");
     assert!(err.to_string().contains("non assemblés"), "{err}");
 
-    // Scales/biases affines d'un poids dense : orphelins.
+    // Affine scales/biases of a dense weight: orphans.
     let mut dense_scales = flint_tensors(true);
     dense_scales.push((
         "model.layers.1.mlp.gate.scales".to_string(),
         bf16(vec![EXPERTS, 1], vec![1.0; EXPERTS]),
     ));
-    let err = load(dense_scales).expect_err("scales d'un poids dense refusées");
+    let err = load(dense_scales).expect_err("scales of a dense weight rejected");
     assert!(err.to_string().contains("non consommés"), "{err}");
 }
 
-/// Decode résident complet (sinks, NoPE, fenêtre dépassée, MoE sigmoïde et
-/// expert partagé sans gate) contre l'oracle CPU, sur prefill CPU commun.
+/// Full resident decode (sinks, NoPE, window exceeded, sigmoid MoE and
+/// shared expert without gate) against the CPU oracle, on a common CPU prefill.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_resident_decode_matches_cpu_oracle() {
-    let cpu = load(flint_tensors(true)).expect("invariant: flint synthétique");
+    let cpu = load(flint_tensors(true)).expect("invariant: synthetic flint");
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché pour le decode résident");
-    assert!(gpu.supports_resident_full_decode(), "decode résident flint");
+        .expect("invariant: Metal runtime attached for resident decode");
+    assert!(gpu.supports_resident_full_decode(), "flint resident decode");
 
     let prompt = [1, 2, 3];
     let forced = [4, 0, 5, 6, 3, 2];
@@ -402,21 +402,21 @@ fn synthetic_flint_resident_decode_matches_cpu_oracle() {
     for (step, token) in prompt.iter().chain(&forced).enumerate() {
         let logits = cpu
             .next_logits_cached(&mut cache, *token)
-            .expect("invariant: oracle CPU");
+            .expect("invariant: CPU oracle");
         if step >= prompt.len() {
             expected.push(logits.data().to_vec());
         }
     }
-    // KV f32 : seul l'ordre d'accumulation diffère du CPU (écart absolu).
-    // KV bf16 : l'arrondi relatif 2^-9 des K/V, propagé par trois couches,
-    // borne l'écart à 1 % de la plus grande magnitude de logit.
+    // f32 KV: only the accumulation order differs from the CPU (absolute gap).
+    // bf16 KV: the 2^-9 relative rounding of K/V, propagated through three layers,
+    // bounds the gap to 1% of the largest logit magnitude.
     for (kv_bf16, rel) in [(false, None), (true, Some(1.0e-2_f32))] {
-        // Prefill MoE qmv : l'écart absolu 1e-4 ne tolère pas l'arrondi bf16
-        // du coop groupé, couvert par `synthetic_flint_moe_coop_matches_qmv`.
+        // qmv MoE prefill: the 1e-4 absolute gap does not tolerate the bf16 rounding
+        // of the grouped coop, covered by `synthetic_flint_moe_coop_matches_qmv`.
         let rows = crate::metal_backend::with_flint_moe_coop_override(false, || {
             gpu.resident_forced_logits_for_test(&prompt, &forced, kv_bf16)
         })
-        .expect("invariant: decode résident flint");
+        .expect("invariant: flint resident decode");
         for (step, (got, want)) in rows.iter().zip(&expected).enumerate() {
             let gap = got
                 .iter()
@@ -427,7 +427,7 @@ fn synthetic_flint_resident_decode_matches_cpu_oracle() {
             let eps = rel.map_or(1.0e-4, |rel| rel * scale);
             assert!(
                 gap <= eps,
-                "pas {step} kv_bf16={kv_bf16}: écart {gap} > {eps}"
+                "step {step} kv_bf16={kv_bf16}: gap {gap} > {eps}"
             );
         }
     }
@@ -437,40 +437,40 @@ fn synthetic_flint_resident_decode_matches_cpu_oracle() {
             .expect("invariant: greedy GPU"),
         cpu.generate_greedy(&prompt, 8)
             .expect("invariant: greedy CPU"),
-        "tokens greedy résident != CPU"
+        "resident greedy tokens != CPU"
     );
     assert!(
         resident_decode_steps() - steps_before >= 7,
-        "greedy GPU passé par le decode résident"
+        "GPU greedy went through the resident decode"
     );
 }
 
-/// Déchargement d'inactivité : le décodeur est abandonné (poids, arènes, KV)
-/// puis rechargé ; la sortie greedy résidente reste identique au bit.
+/// Idle unload: the decoder is dropped (weights, arenas, KV)
+/// then reloaded; the resident greedy output stays bit-identical.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "GPU synthétique : exécuté par gpu-synthetic.yml"]
+#[ignore = "synthetic GPU: run by gpu-synthetic.yml"]
 fn synthetic_flint_greedy_identical_after_unload_and_reload() {
     let load_gpu = || {
         load(flint_tensors(true))
-            .expect("invariant: flint synthétique")
+            .expect("invariant: synthetic flint")
             .with_metal_runtime()
-            .expect("invariant: runtime Metal attaché")
+            .expect("invariant: Metal runtime attached")
     };
     let prompt = [1, 2, 3];
     let model = load_gpu();
-    let before = model.generate_greedy(&prompt, 8).expect("greedy avant");
+    let before = model.generate_greedy(&prompt, 8).expect("greedy before");
     drop(model);
     let after = load_gpu()
         .generate_greedy(&prompt, 8)
-        .expect("greedy après");
-    assert_eq!(before, after, "greedy différent après rechargement");
+        .expect("greedy after");
+    assert_eq!(before, after, "greedy differs after reload");
 }
 
-/// Même oracle synthétique, toutes les compilations du runtime sans fast-math.
+/// Same synthetic oracle, with every runtime compilation without fast-math.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "GPU synthétique : exécuté par gpu-synthetic.yml"]
+#[ignore = "synthetic GPU: run by gpu-synthetic.yml"]
 fn synthetic_flint_resident_decode_without_fast_math_matches_cpu_oracle() {
     crate::metal_backend::with_metal_fast_math_override(false, || {
         assert!(!crate::metal_backend::compile_options(true).is_fast_math_enabled());
@@ -478,17 +478,17 @@ fn synthetic_flint_resident_decode_without_fast_math_matches_cpu_oracle() {
     });
 }
 
-/// Light-batch flint : time-slicing (le pas duo ne connaît pas flint), deux
-/// flux, chacun identique au flux seul, et chaque pas par le decode résident.
-/// Le flux de 600 tokens dépasse de loin la fenêtre synthétique de 2 ; il
-/// tient en un morceau de prefill résident (4096 par défaut).
+/// Flint light-batch: time-slicing (the duo step does not know flint), two
+/// streams, each identical to the stream alone, and each step through the resident decode.
+/// The 600-token stream goes well past the synthetic window of 2; it
+/// fits in one resident prefill chunk (4096 by default).
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_lightbatch_matches_solo_on_resident_decode() {
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let options = crate::GenerationOptions::default();
     let short = vec![1, 2, 3];
     let long = (0..600)
@@ -505,7 +505,7 @@ fn synthetic_flint_lightbatch_matches_solo_on_resident_decode() {
             .iter()
             .map(|output| output.timings.decode_tokens)
             .sum::<usize>(),
-        "chaque pas du light-batch doit passer par le decode résident"
+        "every light-batch step must go through the resident decode"
     );
     for (output, prompt) in batch.iter().zip([&short, &long]) {
         assert_eq!(output.tokens.len(), max_new);
@@ -516,31 +516,31 @@ fn synthetic_flint_lightbatch_matches_solo_on_resident_decode() {
         assert_eq!(
             output.tokens,
             solo,
-            "flux de {} tokens != solo",
+            "stream of {} tokens != solo",
             prompt.len()
         );
     }
 }
 
-/// Le pas multi-flux dense refuse flint (sinks, fenêtre, MoE sigmoïde) : le
-/// light-batch profilé retombe sur le time-slicing, un pas par flux et par
-/// token, chaque flux identique à son solo.
+/// The dense multi-stream step rejects flint (sinks, window, sigmoid MoE): the
+/// profiled light-batch falls back to time-slicing, one step per stream and per
+/// token, each stream identical to its solo run.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_lightbatch_multi_falls_back_to_time_slicing() {
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let options = crate::GenerationOptions::default();
     let prompts = [vec![1, 2, 3], vec![3, 2], vec![4, 1, 2, 5]];
     let budgets = [5, 3, 6];
     let (outputs, profile) = gpu
         .generate_greedy_lightbatch_profiled(&prompts, &budgets, &options)
-        .expect("invariant: light-batch flint profilé");
+        .expect("invariant: profiled flint light-batch");
     assert_eq!(
         profile.multi_steps, 0,
-        "flint ne passe pas par le pas multi"
+        "flint does not go through the multi step"
     );
     assert!(profile.steps.iter().all(|(width, _)| *width == 1));
     assert_eq!(
@@ -559,32 +559,32 @@ fn synthetic_flint_lightbatch_multi_falls_back_to_time_slicing() {
     }
 }
 
-/// Prefill résident Metal (sinks, NoPE, fenêtre 2 dépassée, MLP dense puis MoE
-/// sigmoïde avec expert partagé sans gate) contre le prefill per-op CPU sur
-/// toutes les positions, puis greedy (prefill Metal + decode résident) contre
-/// le CPU.
+/// Metal resident prefill (sinks, NoPE, window 2 exceeded, dense MLP then sigmoid MoE
+/// with shared expert without gate) against the CPU per-op prefill on
+/// all positions, then greedy (Metal prefill + resident decode) against
+/// the CPU.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_resident_prefill_matches_cpu_oracle() {
-    let cpu = load(flint_tensors(true)).expect("invariant: flint synthétique");
+    let cpu = load(flint_tensors(true)).expect("invariant: synthetic flint");
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let prompt = [1, 2, 3, 4, 0, 5, 6, 7, 3];
     let per_op = gpu
         .prefill_hidden_for_test(&prompt, None)
-        .expect("invariant: prefill per-op flint")
+        .expect("invariant: flint per-op prefill")
         .expect("invariant: hidden per-op");
-    // MoE qmv : oracle f32 exact ; le coop groupé (bf16) a son propre test.
+    // qmv MoE: exact f32 oracle; the grouped coop (bf16) has its own test.
     let resident = crate::metal_backend::with_flint_moe_coop_override(false, || {
         gpu.prefill_hidden_for_test(
             &prompt,
             Some(crate::runtime_flags::prefill_resident_chunk_tokens()),
         )
     })
-    .expect("invariant: prefill résident flint")
-    .expect("invariant: prefill résident flint attendu");
+    .expect("invariant: flint resident prefill")
+    .expect("invariant: flint resident prefill expected");
     assert_eq!(per_op.shape(), resident.shape());
     let gap = per_op
         .data()
@@ -592,56 +592,56 @@ fn synthetic_flint_resident_prefill_matches_cpu_oracle() {
         .zip(resident.data())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    // Hidden d'ordre 1 : seul l'ordre d'accumulation f32 sépare GPU et CPU.
-    assert!(gap <= 1.0e-4, "hidden résident vs per-op: écart {gap}");
+    // Order-1 hidden: only the f32 accumulation order separates GPU and CPU.
+    assert!(gap <= 1.0e-4, "resident hidden vs per-op: gap {gap}");
     assert_eq!(
         gpu.generate_greedy(&prompt, 6)
             .expect("invariant: greedy GPU"),
         cpu.generate_greedy(&prompt, 6)
             .expect("invariant: greedy CPU"),
-        "tokens greedy (prefill Metal) != CPU"
+        "greedy tokens (Metal prefill) != CPU"
     );
 }
 
-/// MoE routé groupé (coop, tensor-core) contre le qmv par paire, sur le
-/// prefill résident flint u4 gs64 (routeur sigmoïde, expert partagé sans
-/// gate). Le coop arrondit en bf16 les activations d'entrée et l'intermédiaire
-/// SwiGLU ; le qmv garde du f32 : l'écart relatif attendu est de l'ordre de
-/// quelques 2^-9 par couche MoE.
+/// Grouped routed MoE (coop, tensor-core) against the per-pair qmv, on the
+/// flint u4 gs64 resident prefill (sigmoid router, shared expert without
+/// gate). The coop rounds the input activations and the intermediate
+/// SwiGLU to bf16; the qmv keeps f32: the expected relative gap is on the order of
+/// a few 2^-9 per MoE layer.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_moe_coop_matches_qmv() {
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
-    // Support détecté hors du compteur : la bibliothèque NA (MPP) contient les
-    // pipelines coop groupés ; si elle compile, le coop doit s'exécuter.
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
+    // Support detected outside the counter: the NA library (MPP) contains the
+    // grouped coop pipelines; if it compiles, the coop must run.
     let supported = executor.na_library_available_for_test();
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let (qmv, qmv_trace) = traced_coop_prefill(&gpu, false);
     let (coop, coop_trace) = traced_coop_prefill(&gpu, true);
-    // Kill-switch flint coupé : aucune couche éligible.
-    assert_eq!(qmv_trace, (0, 0), "qmv: couches coop inattendues");
+    // Flint kill-switch off: no eligible layer.
+    assert_eq!(qmv_trace, (0, 0), "qmv: unexpected coop layers");
     if !supported {
-        // Fixture u4 gs64 : ses deux couches MoE restent éligibles et
-        // retombent sur le qmv faute de pipelines.
-        assert_eq!(coop_trace, (0, 2), "repli qmv attendu sans bibliothèque NA");
-        eprintln!("skip: bibliothèque NA indisponible (macOS < 26 ?)");
+        // u4 gs64 fixture: its two MoE layers stay eligible and
+        // fall back to the qmv for lack of pipelines.
+        assert_eq!(
+            coop_trace,
+            (0, 2),
+            "qmv fallback expected without NA library"
+        );
+        eprintln!("skip: NA library unavailable (macOS < 26?)");
         return;
     }
-    assert_eq!(
-        coop_trace,
-        (2, 0),
-        "coop non exécuté sur les deux couches MoE"
-    );
+    assert_eq!(coop_trace, (2, 0), "coop not run on the two MoE layers");
     let gap = max_gap(qmv.data(), coop.data());
     let scale = qmv.data().iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
-    eprintln!("flint coop vs qmv: écart {gap} échelle {scale}");
-    // Mesuré : 0,038 pour une échelle de 16,7 (2,3e-3 relatif).
+    eprintln!("flint coop vs qmv: gap {gap} scale {scale}");
+    // Measured: 0.038 for a scale of 16.7 (2.3e-3 relative).
     assert!(
         gap <= 1.0e-2 * scale,
-        "coop vs qmv: écart {gap} échelle {scale}"
+        "coop vs qmv: gap {gap} scale {scale}"
     );
     let greedy = |coop| {
         crate::metal_backend::with_flint_moe_coop_override(coop, || {
@@ -652,27 +652,27 @@ fn synthetic_flint_moe_coop_matches_qmv() {
     assert_eq!(greedy(true), greedy(false), "greedy coop != qmv");
 }
 
-/// Kernels coop tuilés contre 16 × 32 sur le prefill résident flint
-/// synthétique (deux couches MoE) : hidden bit à bit identiques, puis greedy
-/// identique. Le compteur prouve que le tuilé sert les deux couches.
+/// Tiled coop kernels against 16 × 32 on the flint synthetic resident
+/// prefill (two MoE layers): hidden bit-identical, then identical
+/// greedy. The counter proves the tiled variant serves both layers.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_moe_coop_tiled_matches_16x32() {
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     if !executor.na_library_available_for_test() {
-        eprintln!("skip: bibliothèque NA indisponible (macOS < 26 ?)");
+        eprintln!("skip: NA library unavailable (macOS < 26?)");
         return;
     }
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let run = |tiled| {
         crate::metal_backend::with_flint_moe_coop_tiled_override(tiled, || {
             let before = crate::metal_backend::moe_coop_tiled_trace_for_test();
             let (hidden, trace) = traced_coop_prefill(&gpu, true);
             let calls = crate::metal_backend::moe_coop_tiled_trace_for_test() - before;
-            assert_eq!(trace, (2, 0), "coop attendu sur les deux couches MoE");
+            assert_eq!(trace, (2, 0), "coop expected on both MoE layers");
             let greedy = crate::metal_backend::with_flint_moe_coop_override(true, || {
                 gpu.generate_greedy(&SYNTHETIC_COOP_PROMPT, 6)
                     .expect("invariant: greedy GPU")
@@ -682,51 +682,48 @@ fn synthetic_flint_moe_coop_tiled_matches_16x32() {
     };
     let (base, base_calls, base_greedy) = run(false);
     let (tiled, tiled_calls, tiled_greedy) = run(true);
-    assert_eq!(base_calls, 0, "16×32: appels tuilés inattendus");
-    assert!(
-        tiled_calls >= 2,
-        "tuilé: {tiled_calls} appels sur 2 couches"
-    );
-    // Bits exacts : `==` sur f32 confondrait +0.0 et -0.0.
-    assert_eq!(base.data().len(), tiled.data().len(), "longueurs hidden");
+    assert_eq!(base_calls, 0, "16×32: unexpected tiled calls");
+    assert!(tiled_calls >= 2, "tiled: {tiled_calls} calls over 2 layers");
+    // Exact bits: `==` on f32 would conflate +0.0 and -0.0.
+    assert_eq!(base.data().len(), tiled.data().len(), "hidden lengths");
     assert!(
         base.data()
             .iter()
             .zip(tiled.data())
             .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "hidden tuilé != 16×32"
+        "tiled hidden != 16×32"
     );
-    assert_eq!(base_greedy, tiled_greedy, "greedy tuilé != 16×32");
+    assert_eq!(base_greedy, tiled_greedy, "tiled greedy != 16×32");
 }
 
-/// Repli exécuté : sans le pipeline scatter u4 du coop groupé, le prefill
-/// résident flint doit passer par le qmv sur ses deux couches MoE et rendre
-/// exactement les hidden du qmv.
+/// Executed fallback: without the grouped coop u4 scatter pipeline, the flint
+/// resident prefill must go through the qmv on its two MoE layers and return
+/// exactly the qmv hidden.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_moe_coop_falls_back_without_pipelines() {
-    let mut executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let mut executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     executor.drop_routed_coop_scatter_u4_for_test();
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let (fallback, fallback_trace) = traced_coop_prefill(&gpu, true);
     let (qmv, qmv_trace) = traced_coop_prefill(&gpu, false);
     assert_eq!(
         fallback_trace,
         (0, 2),
-        "repli qmv attendu sur les deux couches MoE"
+        "qmv fallback expected on both MoE layers"
     );
-    assert_eq!(qmv_trace, (0, 0), "qmv: couches coop inattendues");
-    assert_eq!(fallback.data(), qmv.data(), "repli != qmv");
+    assert_eq!(qmv_trace, (0, 0), "qmv: unexpected coop layers");
+    assert_eq!(fallback.data(), qmv.data(), "fallback != qmv");
 }
 
 #[cfg(gpu_metal)]
 const SYNTHETIC_COOP_PROMPT: [usize; 17] = [1, 2, 3, 4, 0, 5, 6, 7, 3, 2, 6, 1, 0, 4, 5, 7, 6];
 
-/// Prefill résident du prompt synthétique, bascule flint coop forcée, et
-/// couches MoE routées (coop exécuté, repli qmv faute de pipelines) comptées.
+/// Resident prefill of the synthetic prompt, flint coop switch forced, and
+/// routed MoE layers counted (coop run, qmv fallback for lack of pipelines).
 #[cfg(gpu_metal)]
 fn traced_coop_prefill(gpu: &CausalDecoder, coop: bool) -> (Tensor, (usize, usize)) {
     crate::metal_backend::with_flint_moe_coop_override(coop, || {
@@ -736,8 +733,8 @@ fn traced_coop_prefill(gpu: &CausalDecoder, coop: bool) -> (Tensor, (usize, usiz
                 &SYNTHETIC_COOP_PROMPT,
                 Some(crate::runtime_flags::prefill_resident_chunk_tokens()),
             )
-            .expect("invariant: prefill résident flint")
-            .expect("invariant: prefill résident flint attendu");
+            .expect("invariant: flint resident prefill")
+            .expect("invariant: flint resident prefill expected");
         let (ran_after, fallback_after) = crate::metal_backend::routed_coop_trace_for_test();
         (hidden, (ran_after - ran, fallback_after - fallback))
     })
@@ -752,60 +749,60 @@ fn max_gap(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-/// Prefill résident par morceaux (sinks à décalage : requêtes locales,
-/// K/V, causalité et fenêtre absolus) contre le même prefill en un morceau,
-/// sur des coupes qui tombent dans la fenêtre de 2 et autour.
+/// Chunked resident prefill (sinks with offset: local queries,
+/// absolute K/V, causality and window) against the same single-chunk prefill,
+/// on cuts that fall inside the window of 2 and around it.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_chunked_prefill_matches_single_chunk() {
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let prompt = [1, 2, 3, 4, 0, 5, 6, 7, 3, 2, 6];
     let hidden = |chunk_tokens| {
         gpu.prefill_hidden_for_test(&prompt, Some(chunk_tokens))
-            .expect("invariant: prefill résident flint")
-            .expect("invariant: prefill résident flint attendu")
+            .expect("invariant: flint resident prefill")
+            .expect("invariant: flint resident prefill expected")
     };
     let single = hidden(0);
     for chunk_tokens in [1, 2, 3, 5] {
         let chunked = hidden(chunk_tokens);
         let gap = max_gap(single.data(), chunked.data());
-        // Même arithmétique par ligne ; seuls les GEMM, dont la tuile dépend
-        // du nombre de lignes, peuvent réordonner une somme.
-        assert!(gap <= 1.0e-5, "morceaux de {chunk_tokens}: écart {gap}");
+        // Same per-row arithmetic; only the GEMMs, whose tile depends
+        // on the row count, can reorder a sum.
+        assert!(gap <= 1.0e-5, "chunks of {chunk_tokens}: gap {gap}");
     }
 }
 
-/// Prolongement résident d'un préfixe (reliquat sous le seuil de 32 tokens
-/// des autres modèles) contre le prefill complet, puis greedy depuis l'état
-/// prolongé contre le CPU.
+/// Resident extension of a prefix (remainder under the 32-token threshold
+/// of the other models) against the full prefill, then greedy from the extended
+/// state against the CPU.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_prefix_extension_matches_full_prefill() {
-    let cpu = load(flint_tensors(true)).expect("invariant: flint synthétique");
+    let cpu = load(flint_tensors(true)).expect("invariant: synthetic flint");
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let prompt = [1, 2, 3, 4, 0, 5, 6, 7, 3, 2, 6];
     assert!(
         gpu.prefix_extend_as_cheap_as_cold(prompt.len()),
-        "prolongement résident attendu pour flint"
+        "resident extension expected for flint"
     );
     let full = gpu
         .prefill_prompt_state_uncached(&prompt)
-        .expect("invariant: prefill complet");
+        .expect("invariant: full prefill");
     for split in [1, 4, 9, 10] {
         let mut state = gpu
             .prefill_prompt_state_uncached(&prompt[..split])
-            .expect("invariant: prefill du préfixe");
+            .expect("invariant: prefix prefill");
         gpu.extend_prompt_state(&mut state, &prompt[split..])
-            .expect("invariant: prolongement résident");
+            .expect("invariant: resident extension");
         assert_eq!(state.position(), prompt.len());
         let gap = max_gap(full.final_state().data(), state.final_state().data());
-        assert!(gap <= 1.0e-5, "préfixe de {split}: écart {gap}");
+        assert!(gap <= 1.0e-5, "prefix of {split}: gap {gap}");
         let tokens = gpu
             .generate_greedy_timed_from_prompt_state_with_options(
                 state,
@@ -813,35 +810,35 @@ fn synthetic_flint_prefix_extension_matches_full_prefill() {
                 4,
                 &crate::GenerationOptions::default(),
             )
-            .expect("invariant: greedy depuis l'état prolongé")
+            .expect("invariant: greedy from the extended state")
             .tokens;
         assert_eq!(
             tokens,
             cpu.generate_greedy(&prompt, 4)
                 .expect("invariant: greedy CPU"),
-            "greedy après préfixe de {split} != CPU"
+            "greedy after prefix of {split} != CPU"
         );
     }
 }
 
-/// Stockage bf16 du K/V de prefill (seuil forcé à 0, flag flint forcé)
-/// contre le stockage f32 : prefill par morceaux, dont les morceaux relisent
-/// le K/V arrondi par les jumeaux bf16 des kernels à sinks (pleine et
-/// fenêtrée), puis prolongement d'un préfixe et greedy. La dérive des hidden
-/// est chiffrée ; les tokens greedy doivent rester ceux du CPU. Sans le flag flint,
-/// le seuil seul ne change aucun octet.
+/// bf16 storage of the prefill K/V (threshold forced to 0, flint flag forced)
+/// against f32 storage: chunked prefill, whose chunks reread the
+/// K/V rounded by the bf16 twins of the sink kernels (full and
+/// windowed), then prefix extension and greedy. The hidden drift
+/// is quantified; the greedy tokens must stay those of the CPU. Without the flint flag,
+/// the threshold alone changes no byte.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_prefill_kv_bf16_store_drift() {
-    let cpu = load(flint_tensors(true)).expect("invariant: flint synthétique");
+    let cpu = load(flint_tensors(true)).expect("invariant: synthetic flint");
     let gpu = |min_rows, sinks| {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: executor Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal executor");
         executor.set_prefill_kv_bf16_store_min_rows_for_test(min_rows);
         executor.set_prefill_kv_bf16_store_sinks_for_test(sinks);
         load(flint_tensors(true))
-            .expect("invariant: flint synthétique")
+            .expect("invariant: synthetic flint")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché")
+            .expect("invariant: Metal runtime attached")
     };
     let (f32_store, bf16_store) = (gpu(None, false), gpu(Some(0), true));
     let opted_out = gpu(Some(0), false);
@@ -849,14 +846,14 @@ fn synthetic_flint_prefill_kv_bf16_store_drift() {
     for chunk_tokens in [1, 3, 5] {
         let hidden = |gpu: &CausalDecoder| {
             gpu.prefill_hidden_for_test(&prompt, Some(chunk_tokens))
-                .expect("invariant: prefill résident flint")
-                .expect("invariant: prefill résident flint attendu")
+                .expect("invariant: flint resident prefill")
+                .expect("invariant: flint resident prefill expected")
         };
         let reference = hidden(&f32_store);
         assert_eq!(
             max_gap(reference.data(), hidden(&opted_out).data()),
             0.0,
-            "morceaux de {chunk_tokens}: stockage bf16 pris sans le flag flint"
+            "chunks of {chunk_tokens}: bf16 storage used without the flint flag"
         );
         let gap = max_gap(reference.data(), hidden(&bf16_store).data());
         let scale = reference
@@ -864,16 +861,16 @@ fn synthetic_flint_prefill_kv_bf16_store_drift() {
             .iter()
             .fold(0.0_f32, |acc, value| acc.max(value.abs()));
         println!(
-            "morceaux de {chunk_tokens}: dérive K/V bf16 {gap:.2e} (max |hidden| {scale:.2e}, relatif {:.2e})",
+            "chunks of {chunk_tokens}: bf16 K/V drift {gap:.2e} (max |hidden| {scale:.2e}, relative {:.2e})",
             gap / scale
         );
-        // Écart nul : le stockage bf16 n'a pas été pris (tous les morceaux, le
-        // premier compris, relisent le K/V depuis le cache). Mesuré le
-        // 2026-10-30 : 5,8e-3 relatif à toutes les coupes, l'ordre de l'arrondi
-        // bf16 (2⁻⁸) des K/V.
+        // Zero gap: bf16 storage was not used (all chunks, the
+        // first included, reread the K/V from the cache). Measured on
+        // 2026-10-30: 5.8e-3 relative at every cut, the order of the bf16
+        // rounding (2⁻⁸) of the K/V.
         assert!(
             gap > 0.0 && gap / scale <= 1.0e-2,
-            "morceaux de {chunk_tokens}: dérive {gap}"
+            "chunks of {chunk_tokens}: drift {gap}"
         );
     }
     let want = cpu
@@ -882,10 +879,10 @@ fn synthetic_flint_prefill_kv_bf16_store_drift() {
     for split in [1, 4, 10] {
         let mut state = bf16_store
             .prefill_prompt_state_uncached(&prompt[..split])
-            .expect("invariant: prefill du préfixe");
+            .expect("invariant: prefix prefill");
         bf16_store
             .extend_prompt_state(&mut state, &prompt[split..])
-            .expect("invariant: prolongement résident");
+            .expect("invariant: resident extension");
         let tokens = bf16_store
             .generate_greedy_timed_from_prompt_state_with_options(
                 state,
@@ -893,47 +890,47 @@ fn synthetic_flint_prefill_kv_bf16_store_drift() {
                 4,
                 &crate::GenerationOptions::default(),
             )
-            .expect("invariant: greedy depuis l'état prolongé")
+            .expect("invariant: greedy from the extended state")
             .tokens;
         assert_eq!(
             tokens, want,
-            "greedy K/V bf16 après préfixe de {split} != CPU"
+            "greedy bf16 K/V after prefix of {split} != CPU"
         );
     }
 }
 
-/// Adoption par l'arène de decode du K/V bf16 de flint (flag flint forcé, seuil
-/// 0) : couche pleine à sinks et couches fenêtrées (fenêtre 2, dépassée par
-/// le prompt et le decode). L'arène tient la réserve du prefill de chaque
-/// couche pendant le decode, et les tokens échantillonnés (arène bf16) sont
-/// ceux du semis par copie. Sans le flag flint, le K/V reste f32 : rien n'est
+/// Adoption by the decode arena of the flint bf16 K/V (flint flag forced, threshold
+/// 0): full sink layer and windowed layers (window 2, exceeded by
+/// the prompt and the decode). The arena holds the prefill reserve of each
+/// layer during decode, and the sampled tokens (bf16 arena) are
+/// those of the copy seeding. Without the flint flag, the K/V stays f32: nothing is
 /// adoptable.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_arena_adopts_prefill_kv_bf16() {
     let gpu = |sinks| {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: executor Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal executor");
         executor.set_prefill_kv_bf16_store_min_rows_for_test(Some(0));
         executor.set_prefill_kv_bf16_store_sinks_for_test(sinks);
         executor.set_prefill_window_kv_for_test(false);
         load(flint_tensors(true))
-            .expect("invariant: flint synthétique")
+            .expect("invariant: synthetic flint")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché")
+            .expect("invariant: Metal runtime attached")
     };
     let prompt = [1, 2, 3, 4, 0, 5, 6, 7, 3, 2, 6];
     let opted_out = crate::metal_backend::with_prefill_kv_layout_override(3, 0, || {
         gpu(false).prefill_prompt_state_uncached(&prompt)
     })
-    .expect("invariant: prefill résident flint");
+    .expect("invariant: flint resident prefill");
     assert!(
         opted_out.kv_bf16_prefixes_for_test().is_empty(),
-        "K/V bf16 sans le flag flint"
+        "bf16 K/V without the flint flag"
     );
     if !crate::decode_resident::kv_bf16_dense_by_default() {
         return;
     }
-    // Échantillonné : l'arène est bf16 quelle que soit la longueur du prompt.
+    // Sampled: the arena is bf16 whatever the prompt length.
     let options = crate::GenerationOptions {
         temperature: 0.8,
         seed: 7,
@@ -944,51 +941,54 @@ fn synthetic_flint_arena_adopts_prefill_kv_bf16() {
         bf16.decode_with_and_without_adoption_for_test(&prompt, 3, 6, &options);
     assert!(
         adopted.iter().all(|&adopted| adopted),
-        "arène sans adoption du K/V bf16 de flint: {adopted:?}"
+        "arena without adoption of the flint bf16 K/V: {adopted:?}"
     );
     assert_eq!(tokens.len(), 6);
-    assert_eq!(tokens, copied, "adoption != semis par copie");
-    // K/V borné (défaut) : les couches glissantes sèment leur queue par
-    // copie, seule la couche pleine est adoptée ; mêmes tokens.
-    let mut executor = crate::MetalExecutor::new().expect("invariant: executor Metal");
+    assert_eq!(tokens, copied, "adoption != copy seeding");
+    // Bounded K/V (default): the sliding layers seed their tail by
+    // copy, only the full layer is adopted; same tokens.
+    let mut executor = crate::MetalExecutor::new().expect("invariant: Metal executor");
     executor.set_prefill_kv_bf16_store_min_rows_for_test(Some(0));
     executor.set_prefill_kv_bf16_store_sinks_for_test(true);
     let window = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let (window_copied, window_tokens, window_adopted) =
         window.decode_with_and_without_adoption_for_test(&prompt, 3, 6, &options);
-    // Couche 0 pleine adoptée, couches 1 et 2 glissantes bornées semées
-    // par copie de leur queue.
+    // Layer 0 full and adopted, layers 1 and 2 sliding, bounded and seeded
+    // by copying their tail.
     assert_eq!(
         window_adopted,
         vec![true, false, false],
-        "adoption par couche (pleine, glissante, glissante)"
+        "adoption per layer (full, sliding, sliding)"
     );
-    assert_eq!(window_tokens, window_copied, "K/V borné: adoption != copie");
-    assert_eq!(window_tokens, tokens, "K/V borné != K/V plein");
+    assert_eq!(
+        window_tokens, window_copied,
+        "bounded K/V: adoption != copy"
+    );
+    assert_eq!(window_tokens, tokens, "bounded K/V != full K/V");
 }
 
-/// K/V des couches glissantes borné à la fenêtre (2 lignes ici) contre le
-/// K/V plein du kill-switch, en f32 puis en bf16 : hidden de toutes les
-/// positions et tokens (greedy, arène f32 ; échantillonné, arène bf16)
-/// bit-identiques, sur des morceaux de 1 (une compaction par morceau), 2
-/// (dernier morceau plus court que la fenêtre), 3 et 5 lignes, puis sur un
-/// tour 2 dont le préfixe est plus court ou plus long que la fenêtre. Les
-/// couches glissantes ne gardent que leur fenêtre, la couche pleine tout.
+/// K/V of the sliding layers bounded to the window (2 rows here) against the
+/// full K/V of the kill-switch, in f32 then in bf16: hidden of all
+/// positions and tokens (greedy, f32 arena; sampled, bf16 arena)
+/// bit-identical, on chunks of 1 (one compaction per chunk), 2
+/// (last chunk shorter than the window), 3 and 5 rows, then on a
+/// turn 2 whose prefix is shorter or longer than the window. The
+/// sliding layers keep only their window, the full layer keeps everything.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_window_kv_matches_full_kv_bit_for_bit() {
     let gpu = |window, bf16| {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: executor Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal executor");
         executor.set_prefill_window_kv_for_test(window);
         executor.set_prefill_kv_bf16_store_min_rows_for_test(Some(0));
         executor.set_prefill_kv_bf16_store_sinks_for_test(bf16);
         load(flint_tensors(true))
-            .expect("invariant: flint synthétique")
+            .expect("invariant: synthetic flint")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché")
+            .expect("invariant: Metal runtime attached")
     };
     let bits = |tensor: &crate::Tensor| -> Vec<u32> {
         tensor.data().iter().map(|value| value.to_bits()).collect()
@@ -1000,7 +1000,7 @@ fn synthetic_flint_window_kv_matches_full_kv_bit_for_bit() {
             6,
             options,
         )
-        .expect("invariant: decode résident")
+        .expect("invariant: resident decode")
         .tokens
     };
     let sampled = crate::GenerationOptions {
@@ -1018,22 +1018,22 @@ fn synthetic_flint_window_kv_matches_full_kv_bit_for_bit() {
                 gpu.extend_prompt_state(&mut state, &prompt[split..])?;
                 Ok::<_, crate::InferError>(state)
             })
-            .expect("invariant: prefill résident flint")
+            .expect("invariant: flint resident prefill")
         };
         for chunk in [1, 2, 3, 5] {
             let hidden = |gpu: &CausalDecoder| {
                 gpu.prefill_hidden_for_test(&prompt, Some(chunk))
-                    .expect("invariant: prefill résident flint")
-                    .expect("invariant: prefill résident flint attendu")
+                    .expect("invariant: flint resident prefill")
+                    .expect("invariant: flint resident prefill expected")
             };
             assert_eq!(
                 bits(&hidden(&bounded)),
                 bits(&hidden(&full)),
-                "bf16={bf16} morceaux de {chunk}: hidden"
+                "bf16={bf16} chunks of {chunk}: hidden"
             );
         }
-        // Préfixe complet (tour 1), puis plus court (1) ou plus long (4, 9)
-        // que la fenêtre.
+        // Full prefix (turn 1), then shorter (1) or longer (4, 9)
+        // than the window.
         for (chunk, split) in [
             (1, len),
             (2, len),
@@ -1043,12 +1043,12 @@ fn synthetic_flint_window_kv_matches_full_kv_bit_for_bit() {
             (3, 4),
             (2, 9),
         ] {
-            let label = format!("bf16={bf16} morceaux de {chunk}, préfixe {split}");
+            let label = format!("bf16={bf16} chunks of {chunk}, prefix {split}");
             let (kept, all) = (state(&bounded, chunk, split), state(&full, chunk, split));
             assert_eq!(
                 kept.kv_rows_for_test(),
                 vec![(0, len), (len - 2, 2), (len - 2, 2)],
-                "{label}: K/V borné"
+                "{label}: bounded K/V"
             );
             assert_eq!(all.kv_rows_for_test(), vec![(0, len); 3], "{label}");
             assert_eq!(
@@ -1060,7 +1060,7 @@ fn synthetic_flint_window_kv_matches_full_kv_bit_for_bit() {
                 assert_eq!(
                     decode(&bounded, kept.clone(), options),
                     decode(&full, all.clone(), options),
-                    "{label}: tokens (température {})",
+                    "{label}: tokens (temperature {})",
                     options.temperature
                 );
             }
@@ -1068,25 +1068,25 @@ fn synthetic_flint_window_kv_matches_full_kv_bit_for_bit() {
     }
 }
 
-/// Empreinte du decode résident flint pour comparer deux chemins bit à bit :
-/// bits des logits forcés (K/V f32 puis bf16, la dernière ligne remplit la
-/// capacité de l'arène), puis tokens échantillonnés avec arène adoptée et
-/// semée par copie, en K/V plein puis borné (base non nulle des couches
-/// glissantes).
+/// Fingerprint of the flint resident decode to compare two paths bit by bit:
+/// bits of the forced logits (f32 then bf16 K/V, the last row fills the
+/// arena capacity), then sampled tokens with the arena adopted and
+/// seeded by copy, with full then bounded K/V (nonzero base of the
+/// sliding layers).
 #[cfg(gpu_metal)]
 fn flint_decode_fingerprint() -> Vec<Vec<u32>> {
     let prompt = [1, 2, 3, 4, 0, 5, 6, 7, 3, 2, 6];
     let forced = [4, 0, 5, 6, 3, 2];
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let mut fingerprint = Vec::new();
     for kv_bf16 in [false, true] {
         let rows = crate::metal_backend::with_flint_moe_coop_override(false, || {
             gpu.resident_forced_logits_for_test(&prompt, &forced, kv_bf16)
         })
-        .expect("invariant: decode résident flint");
+        .expect("invariant: flint resident decode");
         fingerprint.extend(
             rows.iter()
                 .map(|row| row.iter().map(|value| value.to_bits()).collect()),
@@ -1101,17 +1101,17 @@ fn flint_decode_fingerprint() -> Vec<Vec<u32>> {
         ..crate::GenerationOptions::default()
     };
     for window in [false, true] {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: executor Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal executor");
         executor.set_prefill_kv_bf16_store_min_rows_for_test(Some(0));
         executor.set_prefill_kv_bf16_store_sinks_for_test(true);
         executor.set_prefill_window_kv_for_test(window);
         let gpu = load(flint_tensors(true))
-            .expect("invariant: flint synthétique")
+            .expect("invariant: synthetic flint")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         let (copied, adopted, flags) =
             gpu.decode_with_and_without_adoption_for_test(&prompt, 3, 6, &options);
-        assert!(flags[0], "couche pleine adoptée (window={window})");
+        assert!(flags[0], "full layer adopted (window={window})");
         for tokens in [copied, adopted] {
             fingerprint.push(tokens.iter().map(|&token| token as u32).collect());
         }
@@ -1119,44 +1119,48 @@ fn flint_decode_fingerprint() -> Vec<Vec<u32>> {
     fingerprint
 }
 
-/// QKV concaténé de flint : un qmv au lieu de trois par couche, chaque ligne
-/// de sortie calculée à l'identique. Empreinte du decode bit-identique au
-/// chemin à trois projections, et chemin effectivement emprunté.
+/// Concatenated flint QKV: one qmv instead of three per layer, each output row
+/// computed identically. Decode fingerprint bit-identical to the
+/// three-projection path, and the path actually taken.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_qkv_concat_is_bit_identical() {
     let hits = || crate::decode_resident::QKV_CONCAT_NO_GATE_HITS.with(std::cell::Cell::get);
     let start = hits();
     let split = crate::runtime_flags::with_qkv_concat_override(false, flint_decode_fingerprint);
-    assert_eq!(hits(), start, "QKV concaténé employé malgré le kill-switch");
+    assert_eq!(
+        hits(),
+        start,
+        "concatenated QKV used despite the kill-switch"
+    );
     let fused = crate::runtime_flags::with_qkv_concat_override(true, flint_decode_fingerprint);
-    // Trois couches par pas, six pas forcés, K/V f32 puis bf16 au moins.
-    assert!(hits() - start >= 2 * 3 * 6, "QKV concaténé non emprunté");
-    assert_eq!(fused, split, "QKV concaténé != trois projections");
+    // Three layers per step, six forced steps, f32 then bf16 K/V at least.
+    assert!(hits() - start >= 2 * 3 * 6, "concatenated QKV not taken");
+    assert_eq!(fused, split, "concatenated QKV != three projections");
 }
 
-/// Sous budget VRAM contraint, le QKV concaténé de flint n'est pas copié :
-/// repli sur les trois projections, logits identiques. La garde tient aussi
-/// après préparation à la libération des poids CPU (caches préservés), où
-/// l'ancienne politique ignorait le budget.
+/// Under a constrained VRAM budget, the concatenated flint QKV is not copied:
+/// fall back to the three projections, identical logits. The guard also holds
+/// after preparation when the CPU weights are released (caches preserved), where
+/// the old policy ignored the budget.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_qkv_concat_falls_back_over_vram_budget() {
     let prompt = [1, 2, 3];
     let forced = [4, 0, 5];
     let logits = |preserve: bool| {
-        let executor = crate::MetalExecutor::new().expect("invariant: executor Metal");
+        let executor = crate::MetalExecutor::new().expect("invariant: Metal executor");
         if preserve {
             executor.prepare_cpu_weight_release();
         }
         let gpu = load(flint_tensors(true))
-            .expect("invariant: flint synthétique")
+            .expect("invariant: synthetic flint")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         crate::metal_backend::with_flint_moe_coop_override(false, || {
             gpu.resident_forced_logits_for_test(&prompt, &forced, false)
         })
-        .expect("invariant: decode résident flint")
+        .expect("invariant: flint resident decode")
         .iter()
         .map(|row| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>())
         .collect::<Vec<_>>()
@@ -1171,20 +1175,20 @@ fn synthetic_flint_qkv_concat_falls_back_over_vram_budget() {
         assert_eq!(
             hits(),
             start,
-            "concat copié hors budget (preserve={preserve})"
+            "concat copied outside budget (preserve={preserve})"
         );
-        assert_eq!(constrained, split, "repli != trois projections");
+        assert_eq!(constrained, split, "fallback != three projections");
         let roomy = crate::runtime_flags::with_qkv_concat_override(true, || logits(preserve));
         assert!(
             hits() > start,
-            "concat absent avec budget (preserve={preserve})"
+            "concat absent with budget (preserve={preserve})"
         );
-        assert_eq!(roomy, split, "concat != trois projections");
+        assert_eq!(roomy, split, "concat != three projections");
     }
 }
 
-/// Qwen dense synthétique à porte de sortie (`attn_output_gate`) : deux
-/// couches full-attn, q_proj doublé (requêtes et porte), MLP dense.
+/// Synthetic dense Qwen with an output gate (`attn_output_gate`): two
+/// full-attn layers, doubled q_proj (queries and gate), dense MLP.
 fn qwen_dense_gated_tensors() -> Vec<(String, Fixture)> {
     let mut rng = Lcg(11);
     let mut out = Vec::new();
@@ -1237,9 +1241,9 @@ fn qwen_dense_gated_tensors() -> Vec<(String, Fixture)> {
     out
 }
 
-/// L'append fusionné est réservé à flint (sinks) : un Qwen dense à porte de
-/// sortie garde la rotation puis l'append historiques (aucun passage compté),
-/// avec des logits (K/V f32 et bf16) bit-identiques, flag actif ou non.
+/// The fused append is reserved for flint (sinks): a dense Qwen with an output
+/// gate keeps the historical rotation then append (no pass counted),
+/// with bit-identical logits (f32 and bf16 K/V), flag on or off.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_qwen_dense_gated_keeps_historical_kv_append() {
@@ -1260,29 +1264,29 @@ fn synthetic_qwen_dense_gated_keeps_historical_kv_append() {
         "quantization": {"bits": 4, "group_size": 64},
     });
     let config = serde_json::from_value::<crate::config::RawModelConfig>(raw)
-        .expect("invariant: config Qwen JSON valide")
+        .expect("invariant: valid Qwen config JSON")
         .resolve()
-        .expect("invariant: config Qwen résolue");
+        .expect("invariant: Qwen config resolved");
     assert_eq!(config.attn_output_gate, Some(true));
     let tmp = write_shard(qwen_dense_gated_tensors());
     let shards = [tmp.path().to_path_buf()];
-    let catalog = WeightCatalog::from_shards(&shards).expect("invariant: catalogue");
+    let catalog = WeightCatalog::from_shards(&shards).expect("invariant: catalog");
     verify_decoder_contract_from_shards(&config, &shards, &catalog)
-        .expect("invariant: contrat Qwen dense");
+        .expect("invariant: dense Qwen contract");
     let gpu = load_causal_decoder_from_shards(&config, &shards, &catalog)
-        .expect("invariant: Qwen dense synthétique")
+        .expect("invariant: synthetic dense Qwen")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     assert!(
         gpu.supports_resident_full_decode(),
-        "decode résident Qwen dense"
+        "dense Qwen resident decode"
     );
     let fingerprint = || {
         [false, true]
             .into_iter()
             .flat_map(|kv_bf16| {
                 gpu.resident_forced_logits_for_test(&[1, 2, 3], &[4, 0, 5, 6], kv_bf16)
-                    .expect("invariant: decode résident Qwen dense")
+                    .expect("invariant: dense Qwen resident decode")
             })
             .map(|row| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>())
             .collect::<Vec<_>>()
@@ -1290,45 +1294,37 @@ fn synthetic_qwen_dense_gated_keeps_historical_kv_append() {
     let hits = || crate::decode_resident::ROPE_APPEND_KV_HITS.with(std::cell::Cell::get);
     let start = hits();
     let split = crate::runtime_flags::with_rope_append_kv_override(false, fingerprint);
-    assert_eq!(
-        hits(),
-        start,
-        "append fusionné employé malgré le kill-switch"
-    );
+    assert_eq!(hits(), start, "fused append used despite the kill-switch");
     let enabled = crate::runtime_flags::with_rope_append_kv_override(true, fingerprint);
-    assert_eq!(hits(), start, "Qwen dense hors du chemin historique");
-    assert_eq!(enabled, split, "Qwen dense: decode modifié par le flag");
+    assert_eq!(hits(), start, "dense Qwen outside the historical path");
+    assert_eq!(enabled, split, "dense Qwen: decode changed by the flag");
 }
 
-/// Rotation de K et append K/V fusionnés dans le decode de flint : un
-/// dispatch au lieu de trois par couche. Empreinte du decode bit-identique
-/// au chemin historique, et chemin effectivement emprunté.
+/// Fused K rotation and K/V append in the flint decode: one
+/// dispatch instead of three per layer. Decode fingerprint bit-identical
+/// to the historical path, and the path actually taken.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_rope_append_kv_is_bit_identical() {
     let hits = || crate::decode_resident::ROPE_APPEND_KV_HITS.with(std::cell::Cell::get);
     let start = hits();
     let split = crate::runtime_flags::with_rope_append_kv_override(false, flint_decode_fingerprint);
-    assert_eq!(
-        hits(),
-        start,
-        "append fusionné employé malgré le kill-switch"
-    );
+    assert_eq!(hits(), start, "fused append used despite the kill-switch");
     let fused = crate::runtime_flags::with_rope_append_kv_override(true, flint_decode_fingerprint);
-    assert!(hits() - start >= 2 * 3 * 6, "append fusionné non emprunté");
-    assert_eq!(fused, split, "append fusionné != rotation puis append");
+    assert!(hits() - start >= 2 * 3 * 6, "fused append not taken");
+    assert_eq!(fused, split, "fused append != rotation then append");
 }
 
-/// Le scratch du prefill résident flint passe par le scope de purge (marquage
-/// volatil, éviction LRU au-delà de `SARAGOSSA_RUST_SCRATCH_CAP_GB`) après
-/// chaque prefill, quelle que soit sa taille, et reste sous ce plafond.
+/// The flint resident prefill scratch goes through the purge scope (volatile
+/// marking, LRU eviction beyond `SARAGOSSA_RUST_SCRATCH_CAP_GB`) after
+/// each prefill, whatever its size, and stays under this cap.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_resident_prefill_scratch_is_released() {
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let mut releases = gpu
         .scratch_stats_for_test()
         .expect("invariant: stats scratch")
@@ -1336,40 +1332,40 @@ fn synthetic_flint_resident_prefill_scratch_is_released() {
     for len in [3, 9, 17, 40] {
         let prompt = (0..len).map(|i| i % VOCAB).collect::<Vec<_>>();
         gpu.generate_greedy(&prompt, 1)
-            .expect("invariant: prefill Metal flint");
+            .expect("invariant: flint Metal prefill");
         let releases_before = releases;
         let (entries, bytes, after) = gpu
             .scratch_stats_for_test()
             .expect("invariant: stats scratch");
         releases = after;
-        assert!(entries > 0, "prefill résident sans scratch (len={len})");
+        assert!(entries > 0, "resident prefill without scratch (len={len})");
         assert!(
             releases > releases_before,
-            "scratch jamais purgé (len={len})"
+            "scratch never purged (len={len})"
         );
         assert!(
             bytes <= crate::runtime_flags::scratch_cap_bytes(),
-            "scratch au-delà du plafond (len={len}): {bytes}"
+            "scratch beyond the cap (len={len}): {bytes}"
         );
     }
 }
 
-/// Au-delà du plafond de prefill flint, refus explicite avant tout calcul
-/// plutôt qu'un échec mémoire suivi d'un repli CPU : même règle pour la
-/// vérification préalable de serve, le prefill à froid et le prolongement.
+/// Beyond the flint prefill cap, explicit refusal before any computation
+/// rather than a memory failure followed by a CPU fallback: same rule for the
+/// serve pre-check, the cold prefill and the extension.
 #[cfg(gpu_metal)]
 #[test]
 fn synthetic_flint_refuses_prompt_beyond_prefill_cap() {
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let cap = gpu
         .flint_prefill_max_tokens()
-        .expect("invariant: plafond flint sous Metal");
-    assert!((4096..=262_144).contains(&cap), "plafond {cap}");
+        .expect("invariant: flint cap under Metal");
+    assert!((4096..=262_144).contains(&cap), "cap {cap}");
     gpu.ensure_prompt_within_prefill_cap(cap)
-        .expect("invariant: prompt au plafond accepté");
+        .expect("invariant: prompt at the cap accepted");
     let prompt = vec![1; cap + 1];
     let refused = |err: crate::InferError| {
         assert!(
@@ -1380,35 +1376,34 @@ fn synthetic_flint_refuses_prompt_beyond_prefill_cap() {
     };
     refused(
         gpu.ensure_prompt_within_prefill_cap(prompt.len())
-            .expect_err("vérification préalable refusée"),
+            .expect_err("pre-check refused"),
     );
     refused(
         gpu.generate_greedy(&prompt, 1)
-            .expect_err("prefill à froid refusé"),
+            .expect_err("cold prefill refused"),
     );
     let mut state = gpu
         .prefill_prompt_state_uncached(&prompt[..4])
-        .expect("invariant: prefill du préfixe");
+        .expect("invariant: prefix prefill");
     refused(
         gpu.extend_prompt_state(&mut state, &prompt[4..])
-            .expect_err("prolongement refusé"),
+            .expect_err("extension refused"),
     );
 }
 
-/// Lit un `.npy` v1 f32 little-endian (en-tête puis données brutes).
+/// Reads a little-endian f32 `.npy` v1 (header then raw data).
 fn read_npy_f32(path: &Path) -> (Vec<usize>, Vec<f32>) {
-    let bytes = std::fs::read(path).expect("invariant: .npy lisible");
-    assert_eq!(&bytes[..6], b"\x93NUMPY", "magie npy");
+    let bytes = std::fs::read(path).expect("invariant: .npy readable");
+    assert_eq!(&bytes[..6], b"\x93NUMPY", "npy magic");
     let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    let header =
-        std::str::from_utf8(&bytes[10..10 + header_len]).expect("invariant: en-tête ascii");
-    assert!(header.contains("'<f4'"), "dtype attendu <f4: {header}");
+    let header = std::str::from_utf8(&bytes[10..10 + header_len]).expect("invariant: ascii header");
+    assert!(header.contains("'<f4'"), "dtype expected <f4: {header}");
     assert!(header.contains("'fortran_order': False"), "{header}");
     let shape_start = header.find("'shape': (").expect("invariant: shape") + 10;
     let shape_end = shape_start
         + header[shape_start..]
             .find(')')
-            .expect("invariant: shape fermée");
+            .expect("invariant: closed shape");
     let shape = header[shape_start..shape_end]
         .split(',')
         .filter(|dim| !dim.trim().is_empty())
@@ -1422,8 +1417,8 @@ fn read_npy_f32(path: &Path) -> (Vec<usize>, Vec<f32>) {
     (shape, data)
 }
 
-/// Écarts d'une ligne de logits : max et moyenne absolus, après retrait du
-/// décalage constant (sans effet sur le softmax), et argmax identique.
+/// Gaps of one logits row: absolute max and mean, after removing the
+/// constant offset (no effect on the softmax), and identical argmax.
 struct RowGap {
     max: f32,
     mean: f32,
@@ -1441,7 +1436,7 @@ fn compare_rows(label: &str, ours: &[f32], reference: &[f32]) -> RowGap {
     assert_eq!(ours.len(), reference.len());
     assert!(
         ours.iter().all(|value| value.is_finite()),
-        "{label}: logits non finis"
+        "{label}: non-finite logits"
     );
     let len = ours.len() as f32;
     let shift = ours.iter().zip(reference).map(|(a, b)| a - b).sum::<f32>() / len;
@@ -1467,14 +1462,14 @@ fn compare_rows(label: &str, ours: &[f32], reference: &[f32]) -> RowGap {
 fn oracle_ids(oracle: &serde_json::Value, key: &str) -> Vec<usize> {
     oracle[key]
         .as_array()
-        .unwrap_or_else(|| panic!("invariant: oracle sans {key}"))
+        .unwrap_or_else(|| panic!("invariant: oracle without {key}"))
         .iter()
-        .map(|id| id.as_u64().expect("invariant: id entier") as usize)
+        .map(|id| id.as_u64().expect("invariant: integer id") as usize)
         .collect()
 }
 
-/// Compare chaque ligne de `ours` (positions du prompt puis pas greedy) aux
-/// logits d'un oracle ; renvoie le pire écart `(max, mean)` et l'accord des argmax.
+/// Compares each row of `ours` (prompt positions then greedy steps) to the
+/// logits of an oracle; returns the worst gap `(max, mean)` and the argmax agreement.
 fn compare_oracle(
     name: &str,
     dir: &Path,
@@ -1503,26 +1498,26 @@ fn compare_oracle(
         mean = mean.max(gap.mean);
         argmax_ok &= gap.same_argmax;
     }
-    println!("{name}: pire max={max:.4}, pire moyenne={mean:.5}");
+    println!("{name}: worst max={max:.4}, worst mean={mean:.5}");
     (max, mean, argmax_ok)
 }
 
-/// Poids réels flint-int4 contre les logits de mlx-lm épinglé (4cfc6478).
+/// Real flint-int4 weights against the logits of pinned mlx-lm (4cfc6478).
 ///
-/// Exige `SARAGOSSA_FLINT_MODEL_DIR` (poids MLX int4) et
-/// `SARAGOSSA_FLINT_ORACLE_DIR` (oracle mlx en float32 : `oracle.json`,
-/// `oracle_prompt_logits.npy`, `oracle_greedy_logits.npy`) ;
-/// `SARAGOSSA_FLINT_ORACLE_BF16_DIR`, optionnel, ajoute l'oracle bf16 pour
-/// information. Sans les deux premières, le test s'arrête avec un message.
+/// Requires `SARAGOSSA_FLINT_MODEL_DIR` (MLX int4 weights) and
+/// `SARAGOSSA_FLINT_ORACLE_DIR` (mlx oracle in float32: `oracle.json`,
+/// `oracle_prompt_logits.npy`, `oracle_greedy_logits.npy`);
+/// `SARAGOSSA_FLINT_ORACLE_BF16_DIR`, optional, adds the bf16 oracle for
+/// information. Without the first two, the test stops with a message.
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) et oracle mlx-lm requis"]
+#[ignore = "real flint-int4 weights (22.6 GB) and mlx-lm oracle required"]
 fn flint_int4_real_weights_match_mlx_oracle() {
     let (Some(model_dir), Some(oracle_dir)) = (
         std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from),
         std::env::var_os("SARAGOSSA_FLINT_ORACLE_DIR").map(PathBuf::from),
     ) else {
         eprintln!(
-            "test flint réel sauté : définir SARAGOSSA_FLINT_MODEL_DIR et \
+            "real flint test skipped: set SARAGOSSA_FLINT_MODEL_DIR and \
              SARAGOSSA_FLINT_ORACLE_DIR"
         );
         return;
@@ -1533,25 +1528,25 @@ fn flint_int4_real_weights_match_mlx_oracle() {
     .expect("invariant: oracle JSON");
     let prompt_ids = oracle_ids(&oracle, "ids");
     let greedy_ids = oracle_ids(&oracle, "greedy");
-    let prompt = oracle["prompt"].as_str().expect("invariant: prompt texte");
+    let prompt = oracle["prompt"].as_str().expect("invariant: text prompt");
 
     let started = std::time::Instant::now();
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
     let ours_ids = assets
         .tokenizer
         .encode(prompt)
-        .expect("invariant: tokenisation")
+        .expect("invariant: tokenization")
         .into_iter()
         .map(|id| id as usize)
         .collect::<Vec<_>>();
     println!("tokens ours={ours_ids:?} mlx={prompt_ids:?}");
-    assert_eq!(ours_ids, prompt_ids, "tokenizer divergent de mlx");
-    let model = load_causal_decoder(&assets).expect("invariant: flint-int4 chargeable");
-    println!("chargement: {:.1?}", started.elapsed());
+    assert_eq!(ours_ids, prompt_ids, "tokenizer diverges from mlx");
+    let model = load_causal_decoder(&assets).expect("invariant: flint-int4 loadable");
+    println!("load: {:.1?}", started.elapsed());
 
-    // Prompt position par position puis toute la continuation de référence,
-    // en forçant ses tokens pour mesurer la dérive sans divergence. La ligne
-    // `prompt_len - 1` porte aussi le premier pas greedy.
+    // Prompt position by position then the whole reference continuation,
+    // forcing its tokens to measure drift without divergence. The row
+    // `prompt_len - 1` also carries the first greedy step.
     let started = std::time::Instant::now();
     let mut cache = model.empty_cache();
     let mut rows = Vec::new();
@@ -1559,7 +1554,7 @@ fn flint_int4_real_weights_match_mlx_oracle() {
         rows.push(
             model
                 .next_logits_cached(&mut cache, *token)
-                .expect("invariant: pas avec cache")
+                .expect("invariant: cached step")
                 .data()
                 .to_vec(),
         );
@@ -1567,7 +1562,7 @@ fn flint_int4_real_weights_match_mlx_oracle() {
     println!("prompt + greedy: {:.1?}", started.elapsed());
     let ours_greedy = rows[prompt_ids.len() - 1..]
         .iter()
-        .map(|row| argmax(row).expect("invariant: vocab non vide"))
+        .map(|row| argmax(row).expect("invariant: non-empty vocab"))
         .collect::<Vec<_>>();
     let text = assets
         .tokenizer
@@ -1575,55 +1570,55 @@ fn flint_int4_real_weights_match_mlx_oracle() {
             &ours_greedy.iter().map(|id| *id as u32).collect::<Vec<_>>(),
             false,
         )
-        .expect("invariant: décodage");
-    println!("texte: {prompt}{text:?}");
+        .expect("invariant: decoding");
+    println!("text: {prompt}{text:?}");
 
     if let Some(bf16_dir) = std::env::var_os("SARAGOSSA_FLINT_ORACLE_BF16_DIR") {
         compare_oracle("mlx-bf16", Path::new(&bf16_dir), &rows, prompt_ids.len());
     }
     let (max, mean, argmax_ok) = compare_oracle("mlx-f32", &oracle_dir, &rows, prompt_ids.len());
-    assert_eq!(ours_greedy, greedy_ids, "tokens greedy divergents");
-    assert!(argmax_ok, "argmax divergent sur au moins une position");
-    assert!(max < MAX_GAP_F32, "écart max {max} ≥ {MAX_GAP_F32}");
-    assert!(mean < MEAN_GAP_F32, "écart moyen {mean} ≥ {MEAN_GAP_F32}");
+    assert_eq!(ours_greedy, greedy_ids, "greedy tokens diverge");
+    assert!(argmax_ok, "argmax diverges on at least one position");
+    assert!(max < MAX_GAP_F32, "max gap {max} ≥ {MAX_GAP_F32}");
+    assert!(mean < MEAN_GAP_F32, "mean gap {mean} ≥ {MEAN_GAP_F32}");
 }
 
-// Seuils contre mlx float32, écarts centrés (décalage constant retiré), sur
-// les 5 positions du prompt et les 16 pas greedy.
-// NOTE: Mesuré le 29 oct. 2026 (CPU f32, mlx-lm 4cfc6478 en float32) : pire
-// max 4,16 et pire moyenne 0,70 (greedy[15]) ; la position 0 est à 0,004 près.
-// L'écart croît par sauts non monotones, signe probable d'experts départagés
-// différemment sur des quasi-égalités de scores (ordre d'accumulation f32),
-// pas d'une erreur de formule. Les seuils laissent ~1,5× de marge et restent
-// 3 à 4× sous l'écart propre de mlx bf16 contre mlx f32 (17,0 et 2,6).
+// Thresholds against mlx float32, centered gaps (constant offset removed), over
+// the 5 prompt positions and the 16 greedy steps.
+// NOTE: Measured on 29 Oct 2026 (CPU f32, mlx-lm 4cfc6478 in float32): worst
+// max 4.16 and worst mean 0.70 (greedy[15]); position 0 is within 0.004.
+// The gap grows in non-monotonic jumps, probably experts ranked
+// differently on near-ties of scores (f32 accumulation order),
+// not a formula error. The thresholds leave ~1.5× margin and stay
+// 3 to 4× under the own gap of mlx bf16 against mlx f32 (17.0 and 2.6).
 const MAX_GAP_F32: f32 = 6.0;
 const MEAN_GAP_F32: f32 = 1.0;
-// Position du prompt de l'oracle où mlx bf16 s'écarte lui-même de mlx f32
-// (16,94 / 2,62 contre au plus 1,30 / 0,23 ailleurs) : quasi-égalité de
-// routage sensible à l'arrondi bf16, que le MoE coop groupé rencontre aussi.
+// Oracle prompt position where mlx bf16 itself departs from mlx f32
+// (16.94 / 2.62 against at most 1.30 / 0.23 elsewhere): routing near-tie
+// sensitive to bf16 rounding, which the grouped coop MoE also hits.
 #[cfg(gpu_metal)]
 const NEAR_TIE_POSITION: usize = 3;
 
-/// Chemin Metal de flint-int4 (chargement Metal du CLI) contre l'oracle mlx-lm
-/// float32 et contre l'oracle CPU F1 :
-/// - prefill résident : logits des 5 positions du prompt contre mlx ;
-/// - 16 tokens greedy identiques par le chemin de production (prefill Metal,
-///   decode résident), avec temps de prefill CPU et Metal et débit du decode ;
-/// - logits GPU sur la continuation de référence forcée ;
-/// - prompt synthétique de 1 000 tokens (fenêtre de 513 dépassée) : logits du
-///   prefill résident contre le prefill per-op CPU à cinq positions.
+/// Metal path of flint-int4 (Metal loading of the CLI) against the mlx-lm oracle
+/// float32 and against the CPU F1 oracle:
+/// - resident prefill: logits of the 5 prompt positions against mlx;
+/// - 16 identical greedy tokens through the production path (Metal prefill,
+///   resident decode), with CPU and Metal prefill times and decode throughput;
+/// - GPU logits on the forced reference continuation;
+/// - synthetic prompt of 1,000 tokens (window of 513 exceeded): logits of the
+///   resident prefill against the CPU per-op prefill at five positions.
 ///
-/// Mêmes variables d'environnement que [`flint_int4_real_weights_match_mlx_oracle`].
+/// Same environment variables as [`flint_int4_real_weights_match_mlx_oracle`].
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) et oracle mlx-lm requis"]
+#[ignore = "real flint-int4 weights (22.6 GB) and mlx-lm oracle required"]
 fn flint_int4_metal_matches_mlx_oracle() {
     let (Some(model_dir), Some(oracle_dir)) = (
         std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from),
         std::env::var_os("SARAGOSSA_FLINT_ORACLE_DIR").map(PathBuf::from),
     ) else {
         eprintln!(
-            "test flint Metal sauté : définir SARAGOSSA_FLINT_MODEL_DIR et \
+            "flint Metal test skipped: set SARAGOSSA_FLINT_MODEL_DIR and \
              SARAGOSSA_FLINT_ORACLE_DIR"
         );
         return;
@@ -1637,37 +1632,37 @@ fn flint_int4_metal_matches_mlx_oracle() {
 
     let started = std::time::Instant::now();
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
-    // Même séquence que `saragossa run` (main.rs, `load_decoder_metal`).
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
+    // Same sequence as `saragossa run` (main.rs, `load_decoder_metal`).
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
-    println!("chargement Metal: {:.1?}", started.elapsed());
+        .expect("invariant: Metal runtime attached");
+    println!("Metal load: {:.1?}", started.elapsed());
     assert!(
         model.supports_resident_full_decode(),
-        "decode résident complet attendu pour flint"
+        "full resident decode expected for flint"
     );
 
-    // 1. Logits du prompt : prefill résident (et per-op CPU, pour le temps
-    //    « avant ») contre mlx f32. Le premier prefill Metal paie aussi la
-    //    résolution des poids GPU ; le temps retenu est celui du greedy.
-    //    MoE qmv (f32) ici ; le coop groupé (bf16), défaut, est mesuré après.
+    // 1. Prompt logits: resident prefill (and CPU per-op, for the time
+    //    "before") against mlx f32. The first Metal prefill also pays the
+    //    GPU weight resolution; the retained time is the greedy one.
+    //    qmv MoE (f32) here; the grouped coop (bf16), the default, is measured after.
     let (cpu_hidden, metal_hidden, cpu_time, metal_time) =
         crate::metal_backend::with_flint_moe_coop_override(false, || {
             timed_prefills(&model, &prompt_ids)
         });
     println!(
-        "prompt {} tokens : prefill CPU per-op {cpu_time:.1?}, prefill Metal à froid {metal_time:.1?}",
+        "prompt {} tokens: CPU per-op prefill {cpu_time:.1?}, cold Metal prefill {metal_time:.1?}",
         prompt_ids.len()
     );
     let all_rows = (0..prompt_ids.len()).collect::<Vec<_>>();
     let metal_rows = model
         .logits_of_hidden_rows_for_test(&metal_hidden, &all_rows)
-        .expect("invariant: logits du prefill Metal");
+        .expect("invariant: Metal prefill logits");
     let cpu_rows = model
         .logits_of_hidden_rows_for_test(&cpu_hidden, &all_rows)
-        .expect("invariant: logits du prefill CPU");
+        .expect("invariant: CPU prefill logits");
     for (index, (metal, cpu)) in metal_rows.iter().zip(&cpu_rows).enumerate() {
         compare_rows(&format!("Metal vs CPU prompt[{index}]"), metal, cpu);
     }
@@ -1677,20 +1672,17 @@ fn flint_int4_metal_matches_mlx_oracle() {
         &metal_rows,
         prompt_ids.len(),
     );
-    // Le prefill résident qmv calcule en f32 la formule de l'oracle CPU ; seuls
-    // l'ordre d'accumulation et les kernels diffèrent : seuils CPU contre mlx.
-    assert!(argmax_ok, "argmax du prefill Metal divergent");
-    assert!(
-        max < MAX_GAP_F32,
-        "prefill: écart max {max} ≥ {MAX_GAP_F32}"
-    );
+    // The qmv resident prefill computes the CPU oracle formula in f32; only
+    // the accumulation order and the kernels differ: CPU thresholds against mlx.
+    assert!(argmax_ok, "Metal prefill argmax diverges");
+    assert!(max < MAX_GAP_F32, "prefill: max gap {max} ≥ {MAX_GAP_F32}");
     assert!(
         mean < MEAN_GAP_F32,
-        "prefill: écart moyen {mean} ≥ {MEAN_GAP_F32}"
+        "prefill: mean gap {mean} ≥ {MEAN_GAP_F32}"
     );
-    // MoE coop groupé (défaut) : activations et intermédiaire SwiGLU arrondis
-    // en bf16. Mêmes seuils f32 que le qmv à toutes les positions, sauf la
-    // position 3, qualifiée par la trace des experts choisis.
+    // Grouped coop MoE (default): activations and SwiGLU intermediate rounded
+    // to bf16. Same f32 thresholds as the qmv at all positions, except
+    // position 3, qualified by the trace of the chosen experts.
     let resident_with_router = |coop: bool| {
         crate::metal_backend::with_flint_moe_coop_override(coop, || {
             crate::metal_backend::with_router_capture(|| {
@@ -1700,16 +1692,16 @@ fn flint_int4_metal_matches_mlx_oracle() {
                 )
             })
         })
-        .expect("invariant: capture du routeur")
+        .expect("invariant: router capture")
     };
     let (coop_hidden, coop_router) = resident_with_router(true);
     let (_, qmv_router) = resident_with_router(false);
     let coop_hidden = coop_hidden
-        .expect("invariant: prefill résident coop")
-        .expect("invariant: prefill résident Metal attendu pour flint");
+        .expect("invariant: coop resident prefill")
+        .expect("invariant: Metal resident prefill expected for flint");
     let coop_rows = model
         .logits_of_hidden_rows_for_test(&coop_hidden, &all_rows)
-        .expect("invariant: logits du prefill coop");
+        .expect("invariant: coop prefill logits");
     let (_, mlx_prompt) = read_npy_f32(&oracle_dir.join("oracle_prompt_logits.npy"));
     let vocab = coop_rows[0].len();
     let mut near_tie_gap = (0.0_f32, 0.0_f32);
@@ -1719,31 +1711,28 @@ fn flint_int4_metal_matches_mlx_oracle() {
             row,
             &mlx_prompt[index * vocab..(index + 1) * vocab],
         );
-        assert!(
-            gap.same_argmax,
-            "argmax du prefill coop divergent [{index}]"
-        );
+        assert!(gap.same_argmax, "coop prefill argmax diverges [{index}]");
         if index == NEAR_TIE_POSITION {
             near_tie_gap = (gap.max, gap.mean);
         } else {
             assert!(
                 gap.max < MAX_GAP_F32 && gap.mean < MEAN_GAP_F32,
-                "prefill coop [{index}]: écart {}/{} ≥ {MAX_GAP_F32}/{MEAN_GAP_F32}",
+                "coop prefill [{index}]: gap {}/{} ≥ {MAX_GAP_F32}/{MEAN_GAP_F32}",
                 gap.max,
                 gap.mean
             );
         }
     }
-    // Trace du routage : chaque couple (couche, position) dont le top-k
-    // diffère entre coop et qmv doit être une quasi-égalité, c'est-à-dire un
-    // écart entre le k-ième et le (k+1)-ième logit du qmv inférieur à la
-    // perturbation coop des logits de routeur de cette ligne.
-    // NOTE: Mesuré le 30 oct. 2026 sur les indices du kernel : 21 écarts sur 47 couches × 5 positions,
-    // tous des quasi-égalités. Premier écart couche MoE 10, position 4 (marge
-    // 0,00056, perturbation 0,011) ; position 3 dès la couche 24 (0,0015 pour
-    // 0,021), puis perturbation de 8 à 22 aux couches 44-46, d'où l'écart de
-    // 14,4 / 2,1 de cette position.
-    assert_eq!(coop_router.len(), qmv_router.len(), "couches MoE capturées");
+    // Routing trace: each (layer, position) pair whose top-k
+    // differs between coop and qmv must be a near-tie, that is a
+    // gap between the k-th and (k+1)-th qmv logit below the
+    // coop perturbation of the router logits of that row.
+    // NOTE: Measured on 30 Oct 2026 on the kernel indices: 21 gaps over 47 layers × 5 positions,
+    // all near-ties. First gap at MoE layer 10, position 4 (margin
+    // 0.00056, perturbation 0.011); position 3 from layer 24 (0.0015 for
+    // 0.021), then perturbation of 8 to 22 at layers 44-46, hence the gap of
+    // 14.4 / 2.1 at this position.
+    assert_eq!(coop_router.len(), qmv_router.len(), "captured MoE layers");
     let top_k = qmv_router[0].indices.len() / prompt_ids.len();
     let experts = qmv_router[0].logits.len() / prompt_ids.len();
     let ranked = |logits: &[f32]| {
@@ -1754,8 +1743,8 @@ fn flint_int4_metal_matches_mlx_oracle() {
     let mut flipped_positions = vec![false; prompt_ids.len()];
     for (layer, (coop, qmv)) in coop_router.iter().zip(&qmv_router).enumerate() {
         for (position, flipped) in flipped_positions.iter_mut().enumerate() {
-            // Écart qualifié sur les indices choisis par le kernel ; les
-            // logits ne servent qu'à mesurer marge et perturbation.
+            // Gap qualified on the indices chosen by the kernel; the
+            // logits only serve to measure margin and perturbation.
             let chosen = |capture: &crate::metal_backend::RouterCapture| {
                 let mut set = capture.indices[position * top_k..(position + 1) * top_k].to_vec();
                 set.sort_unstable();
@@ -1775,34 +1764,34 @@ fn flint_int4_metal_matches_mlx_oracle() {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             println!(
-                "routage coop≠qmv : couche MoE {layer}, position {position}, \
-                 marge qmv {margin:.5}, perturbation {perturbation:.5}, \
+                "coop≠qmv routing: MoE layer {layer}, position {position}, \
+                 qmv margin {margin:.5}, perturbation {perturbation:.5}, \
                  coop {coop_set:?}, qmv {qmv_set:?}"
             );
             assert!(
                 margin <= perturbation,
-                "routage couche {layer} position {position} sans quasi-égalité : \
-                 marge {margin} > perturbation {perturbation}"
+                "routing layer {layer} position {position} without near-tie: \
+                 margin {margin} > perturbation {perturbation}"
             );
             *flipped = true;
         }
     }
-    // Position 3 : sans écart de routage, seuils f32 ; avec, l'écart reste
-    // sous celui de mlx bf16 contre mlx f32 à cette même position.
+    // Position 3: without a routing gap, f32 thresholds; with one, the gap stays
+    // under that of mlx bf16 against mlx f32 at this same position.
     let (max, mean) = near_tie_gap;
     if flipped_positions[NEAR_TIE_POSITION] {
         assert!(
             max < MAX_GAP_MLX_BF16 && mean < MEAN_GAP_MLX_BF16,
-            "prefill coop [3]: écart {max}/{mean} ≥ {MAX_GAP_MLX_BF16}/{MEAN_GAP_MLX_BF16}"
+            "coop prefill [3]: gap {max}/{mean} ≥ {MAX_GAP_MLX_BF16}/{MEAN_GAP_MLX_BF16}"
         );
     } else {
         assert!(
             max < MAX_GAP_F32 && mean < MEAN_GAP_F32,
-            "prefill coop [3]: écart {max}/{mean} sans écart de routage"
+            "coop prefill [3]: gap {max}/{mean} without routing gap"
         );
     }
 
-    // 2. Greedy de production : prefill Metal (à chaud) puis decode résident.
+    // 2. Production greedy: Metal prefill (warm) then resident decode.
     let steps_before = resident_decode_steps();
     let output = model
         .generate_greedy_timed_with_options(
@@ -1810,31 +1799,28 @@ fn flint_int4_metal_matches_mlx_oracle() {
             greedy_ids.len(),
             &crate::GenerationOptions::default(),
         )
-        .expect("invariant: génération résidente");
+        .expect("invariant: resident generation");
     assert_eq!(
         resident_decode_steps() - steps_before,
         output.timings.decode_tokens,
-        "chaque pas de decode doit passer par le decode résident Metal"
+        "every decode step must go through the Metal resident decode"
     );
     let timings = &output.timings;
     let decode_secs = timings.decode.as_secs_f64();
     println!(
-        "prefill Metal {} tokens: {:.1?} ; decode résident {} tokens: {:.1?} → {:.1} tok/s",
+        "Metal prefill {} tokens: {:.1?}; resident decode {} tokens: {:.1?} → {:.1} tok/s",
         prompt_ids.len(),
         timings.prefill,
         timings.decode_tokens,
         timings.decode,
         timings.decode_tokens as f64 / decode_secs.max(f64::EPSILON)
     );
-    println!("tokens résidents={:?}", output.tokens);
-    assert_eq!(
-        output.tokens, greedy_ids,
-        "tokens greedy résidents divergents"
-    );
+    println!("resident tokens={:?}", output.tokens);
+    assert_eq!(output.tokens, greedy_ids, "resident greedy tokens diverge");
 
-    // 3. Logits GPU des pas 1..16 : continuation de référence forcée, comparée
-    //    ligne à ligne aux logits mlx (la ligne 0 vient du prefill).
-    //    Prefill MoE qmv, pour garder les seuils f32.
+    // 3. GPU logits of steps 1..16: forced reference continuation, compared
+    //    row by row to the mlx logits (row 0 comes from the prefill).
+    //    qmv MoE prefill, to keep the f32 thresholds.
     let rows = crate::metal_backend::with_flint_moe_coop_override(false, || {
         model.resident_forced_logits_for_test(
             &prompt_ids,
@@ -1842,14 +1828,14 @@ fn flint_int4_metal_matches_mlx_oracle() {
             false,
         )
     })
-    .expect("invariant: logits résidents");
+    .expect("invariant: resident logits");
     let (_, reference) = read_npy_f32(&oracle_dir.join("oracle_greedy_logits.npy"));
     let vocab = rows[0].len();
     let (mut max, mut mean, mut argmax_ok) = (0.0_f32, 0.0_f32, true);
     for (index, row) in rows.iter().enumerate() {
         let step = index + 1;
         let gap = compare_rows(
-            &format!("résident greedy[{step}]"),
+            &format!("resident greedy[{step}]"),
             row,
             &reference[step * vocab..(step + 1) * vocab],
         );
@@ -1857,31 +1843,31 @@ fn flint_int4_metal_matches_mlx_oracle() {
         mean = mean.max(gap.mean);
         argmax_ok &= gap.same_argmax;
     }
-    println!("résident contre mlx-f32: pire max={max:.4}, pire moyenne={mean:.5}");
-    assert!(argmax_ok, "argmax résident divergent sur au moins un pas");
-    assert!(max < MAX_GAP_F32, "écart max {max} ≥ {MAX_GAP_F32}");
-    assert!(mean < MEAN_GAP_F32, "écart moyen {mean} ≥ {MEAN_GAP_F32}");
+    println!("resident against mlx-f32: worst max={max:.4}, worst mean={mean:.5}");
+    assert!(argmax_ok, "resident argmax diverges on at least one step");
+    assert!(max < MAX_GAP_F32, "max gap {max} ≥ {MAX_GAP_F32}");
+    assert!(mean < MEAN_GAP_F32, "mean gap {mean} ≥ {MEAN_GAP_F32}");
 
-    // 4. Prompt long synthétique contre le prefill per-op CPU (oracle F1) :
-    //    positions de part et d'autre de la fenêtre de 513 tokens.
-    //    MoE qmv (f32) ; le coop est mesuré à 16k par `flint_int4_moe_coop_matches_qmv`.
+    // 4. Long synthetic prompt against the CPU per-op prefill (oracle F1):
+    //    positions on both sides of the 513-token window.
+    //    qmv MoE (f32); the coop is measured at 16k by `flint_int4_moe_coop_matches_qmv`.
     let long_ids = synthetic_long_prompt(&assets, 1000);
     let (cpu_hidden, metal_hidden, cpu_time, metal_time) =
         crate::metal_backend::with_flint_moe_coop_override(false, || {
             timed_prefills(&model, &long_ids)
         });
     println!(
-        "prompt long {} tokens : prefill CPU per-op {cpu_time:.1?}, prefill Metal {metal_time:.1?} → {:.0} tok/s",
+        "long prompt {} tokens: CPU per-op prefill {cpu_time:.1?}, Metal prefill {metal_time:.1?} → {:.0} tok/s",
         long_ids.len(),
         long_ids.len() as f64 / metal_time.as_secs_f64().max(f64::EPSILON)
     );
     let positions = [0, 511, 512, 513, long_ids.len() - 1];
     let metal_rows = model
         .logits_of_hidden_rows_for_test(&metal_hidden, &positions)
-        .expect("invariant: logits du prefill Metal long");
+        .expect("invariant: long Metal prefill logits");
     let cpu_rows = model
         .logits_of_hidden_rows_for_test(&cpu_hidden, &positions)
-        .expect("invariant: logits du prefill CPU long");
+        .expect("invariant: long CPU prefill logits");
     let (mut max, mut mean, mut same_argmax) = (0.0_f32, 0.0_f32, 0);
     for ((position, metal), cpu) in positions.iter().zip(&metal_rows).zip(&cpu_rows) {
         let gap = compare_rows(&format!("long Metal vs CPU [{position}]"), metal, cpu);
@@ -1890,35 +1876,35 @@ fn flint_int4_metal_matches_mlx_oracle() {
         same_argmax += usize::from(gap.same_argmax);
     }
     println!(
-        "long Metal vs CPU : pire max={max:.4}, pire moyenne={mean:.5}, argmax identiques {same_argmax}/{}",
+        "long Metal vs CPU: worst max={max:.4}, worst mean={mean:.5}, identical argmax {same_argmax}/{}",
         positions.len()
     );
-    // NOTE: Même formule f32 des deux côtés ; seuls l'ordre d'accumulation et
-    // d'éventuels experts départagés autrement sur des quasi-égalités les
-    // séparent, comme CPU contre mlx f32 : mêmes seuils, argmax seulement
-    // affichés (une quasi-égalité peut les intervertir sans erreur).
-    assert!(max < MAX_GAP_F32, "long: écart max {max} ≥ {MAX_GAP_F32}");
+    // NOTE: Same f32 formula on both sides; only the accumulation order and
+    // possibly experts ranked differently on near-ties
+    // separate them, like CPU against mlx f32: same thresholds, argmax only
+    // displayed (a near-tie can swap them without error).
+    assert!(max < MAX_GAP_F32, "long: max gap {max} ≥ {MAX_GAP_F32}");
     assert!(
         mean < MEAN_GAP_F32,
-        "long: écart moyen {mean} ≥ {MEAN_GAP_F32}"
+        "long: mean gap {mean} ≥ {MEAN_GAP_F32}"
     );
 }
 
-/// Diagnostic de dérive : écrit dans `SARAGOSSA_FLINT_DUMP` (f32 LE) les
-/// captures du flux résiduel en sortie des couches 0 (pleine, MLP dense),
-/// 1 (pleine, MLP dense), 5 (pleine, après routage MoE) et 48 du prompt
-/// synthétique de 1000 tokens, puis les logits de sa dernière ligne. Deux
-/// exécutions sous des flags différents (`SARAGOSSA_RUST_FLINT_PREFILL_STEEL`,
-/// morceaux `SARAGOSSA_FLINT_DUMP_CHUNK`) se comparent ensuite hors processus.
+/// Drift diagnostic: writes to `SARAGOSSA_FLINT_DUMP` (f32 LE) the
+/// residual stream captures at the output of layers 0 (full, dense MLP),
+/// 1 (full, dense MLP), 5 (full, after MoE routing) and 48 of the
+/// synthetic 1000-token prompt, then the logits of its last row. Two
+/// runs under different flags (`SARAGOSSA_RUST_FLINT_PREFILL_STEEL`,
+/// chunks `SARAGOSSA_FLINT_DUMP_CHUNK`) can then be compared across processes.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis ; diagnostic, pas un gate"]
+#[ignore = "real flint-int4 weights (22.6 GB) required; diagnostic, not a gate"]
 fn flint_int4_prefill_capture_dump() {
     let (Some(model_dir), Some(dump)) = (
         std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from),
         std::env::var_os("SARAGOSSA_FLINT_DUMP").map(PathBuf::from),
     ) else {
-        eprintln!("dump flint sauté : définir SARAGOSSA_FLINT_MODEL_DIR et SARAGOSSA_FLINT_DUMP");
+        eprintln!("flint dump skipped: set SARAGOSSA_FLINT_MODEL_DIR and SARAGOSSA_FLINT_DUMP");
         return;
     };
     let chunk_tokens = std::env::var("SARAGOSSA_FLINT_DUMP_CHUNK")
@@ -1926,20 +1912,20 @@ fn flint_int4_prefill_capture_dump() {
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .unwrap_or(0);
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let prompt = synthetic_long_prompt(&assets, 1000);
     let captures = model
         .prefill_captures_for_test(&prompt, &[0, 1, 5, 48], chunk_tokens)
-        .expect("invariant: prefill résident flint")
-        .expect("invariant: captures attendues");
+        .expect("invariant: flint resident prefill")
+        .expect("invariant: captures expected");
     let hidden = model
         .prefill_hidden_for_test(&prompt, Some(chunk_tokens))
-        .expect("invariant: prefill résident flint")
-        .expect("invariant: hidden attendu");
+        .expect("invariant: flint resident prefill")
+        .expect("invariant: hidden expected");
     let logits = model
         .logits_of_hidden_rows_for_test(&hidden, &[prompt.len() - 1])
         .expect("invariant: logits");
@@ -1949,9 +1935,9 @@ fn flint_int4_prefill_capture_dump() {
         .chain(&logits[0])
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    std::fs::write(&dump, bytes).expect("invariant: écriture du dump");
-    // Oracle CPU per-op des couches 0 et 1 (attention pleine, MLP dense),
-    // sur demande : ~20 s.
+    std::fs::write(&dump, bytes).expect("invariant: dump write");
+    // CPU per-op oracle of layers 0 and 1 (full attention, dense MLP),
+    // on demand: ~20 s.
     if let Some(cpu_dump) = std::env::var_os("SARAGOSSA_FLINT_DUMP_CPU") {
         let outputs = model
             .per_op_layer_outputs_for_test(&prompt, 2)
@@ -1961,22 +1947,22 @@ fn flint_int4_prefill_capture_dump() {
             .flat_map(|output| output.data().iter())
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
-        std::fs::write(cpu_dump, bytes).expect("invariant: écriture du dump CPU");
+        std::fs::write(cpu_dump, bytes).expect("invariant: CPU dump write");
     }
 }
 
-/// Mesure du prefill résident flint (chemin AR, dernière ligne seulement) à
-/// 1k, 4k et 16k tokens, une exécution par longueur après un échauffement.
-/// L'état « avant » se mesure avec le même binaire :
+/// Measures the flint resident prefill (AR path, last row only) at
+/// 1k, 4k and 16k tokens, one run per length after a warm-up.
+/// The "before" state is measured with the same binary:
 /// `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0 SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=0`
-/// (kernel F3 seul, un seul morceau). `SARAGOSSA_FLINT_BENCH_LENS` remplace les
-/// longueurs (liste séparée par des virgules).
+/// (F3 kernel only, a single chunk). `SARAGOSSA_FLINT_BENCH_LENS` replaces the
+/// lengths (comma-separated list).
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis ; mesure, pas un gate"]
+#[ignore = "real flint-int4 weights (22.6 GB) required; measurement, not a gate"]
 fn flint_int4_prefill_ttft_bench() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("bench flint sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint bench skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let lens = std::env::var("SARAGOSSA_FLINT_BENCH_LENS")
@@ -1988,17 +1974,17 @@ fn flint_int4_prefill_ttft_bench() {
         })
         .unwrap_or_else(|| vec![1024, 4096, 16384]);
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let warmup = synthetic_long_prompt(&assets, 64);
     model
         .prefill_cache_state_metal_resident_for_test(&warmup)
-        .expect("invariant: échauffement");
+        .expect("invariant: warm-up");
     println!(
-        "plafond de prefill flint: {:?} tokens",
+        "flint prefill cap: {:?} tokens",
         model.flint_prefill_max_tokens()
     );
     for len in lens {
@@ -2006,9 +1992,9 @@ fn flint_int4_prefill_ttft_bench() {
         let started = std::time::Instant::now();
         let state = model
             .prefill_cache_state_metal_resident_for_test(&prompt)
-            .expect("invariant: prefill résident flint");
+            .expect("invariant: flint resident prefill");
         let elapsed = started.elapsed();
-        assert!(state.is_some(), "prefill résident flint attendu");
+        assert!(state.is_some(), "flint resident prefill expected");
         drop(state);
         println!(
             "flint prefill {len} tokens: {:.2} s, {:.0} tok/s",
@@ -2018,19 +2004,19 @@ fn flint_int4_prefill_ttft_bench() {
     }
 }
 
-/// Stockage bf16 du K/V de prefill sur flint-int4 réel : prompt synthétique
-/// de `SARAGOSSA_FLINT_BF16_LEN` tokens (16 400 par défaut, au-delà du seuil de
-/// 16 384), prefill résident par morceaux avec K/V f32 puis bf16 (seuil et
-/// flag flint forcés par override), format du cache vérifié (tout bf16 ou
-/// tout f32), logits comparés aux frontières réelles des morceaux (écarts
-/// centrés, argmax) et 16 tokens greedy de production identiques. Une seule
-/// copie des poids en mémoire à la fois.
+/// bf16 storage of the prefill K/V on real flint-int4: synthetic prompt
+/// of `SARAGOSSA_FLINT_BF16_LEN` tokens (16,400 by default, beyond the
+/// 16,384 threshold), resident chunked prefill with f32 then bf16 K/V (threshold and
+/// flint flag forced by override), cache format checked (all bf16 or
+/// all f32), logits compared at the real chunk boundaries (centered
+/// gaps, argmax) and 16 identical production greedy tokens. Only one
+/// copy of the weights in memory at a time.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis ; mesure de dérive, pas un gate"]
+#[ignore = "real flint-int4 weights (22.6 GB) required; drift measurement, not a gate"]
 fn flint_int4_prefill_kv_bf16_store_drift() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint bf16 sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint bf16 test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let len = std::env::var("SARAGOSSA_FLINT_BF16_LEN")
@@ -2040,11 +2026,11 @@ fn flint_int4_prefill_kv_bf16_store_drift() {
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
     let prompt = synthetic_long_prompt(&assets, len);
     let target = crate::runtime_flags::prefill_resident_chunk_tokens();
-    // Morceaux rééquilibrés comme le prefill résident : 16 400 tokens en
-    // cible 4096 font cinq morceaux de 3280.
+    // Chunks rebalanced like the resident prefill: 16,400 tokens at a
+    // target of 4096 make five chunks of 3280.
     let chunk = len.div_ceil(len.div_ceil(target.max(1)));
-    // Dernière ligne du morceau précédent, première et milieu de chaque
-    // morceau, puis les dernières lignes.
+    // Last row of the previous chunk, first and middle of each
+    // chunk, then the last rows.
     let mut rows = (0..len)
         .step_by(chunk)
         .flat_map(|start| [start.saturating_sub(1), start, start + chunk / 2])
@@ -2053,47 +2039,47 @@ fn flint_int4_prefill_kv_bf16_store_drift() {
         .collect::<Vec<_>>();
     rows.sort_unstable();
     rows.dedup();
-    println!("{len} tokens : morceaux de {chunk}, lignes {rows:?}");
+    println!("{len} tokens: chunks of {chunk}, rows {rows:?}");
     let run = |bf16: bool| {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal device");
         executor.set_prefill_kv_bf16_store_min_rows_for_test(bf16.then_some(0));
         executor.set_prefill_kv_bf16_store_sinks_for_test(bf16);
         let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-            .expect("invariant: flint-int4 chargeable en Metal")
+            .expect("invariant: flint-int4 loadable on Metal")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         let label = if bf16 { "bf16" } else { "f32" };
-        // Chemin exécuté : le cache rendu doit être tout bf16 ou tout f32,
-        // sinon la comparaison serait f32 contre f32 sans le dire.
+        // Path executed: the returned cache must be all bf16 or all f32,
+        // otherwise the comparison would be f32 against f32 without saying so.
         let (cache, _) = model
             .prefill_cache_state_metal_resident_for_test(&prompt)
-            .expect("invariant: prefill résident")
-            .expect("invariant: prefill résident Metal attendu pour flint");
+            .expect("invariant: resident prefill")
+            .expect("invariant: Metal resident prefill expected for flint");
         let (bf16_layers, layers) = cache.bf16_kv_layers_for_test();
         drop(cache);
-        println!("K/V {label}: {bf16_layers}/{layers} couches stockées en bf16");
-        assert!(layers > 0, "aucune couche full-attention");
+        println!("K/V {label}: {bf16_layers}/{layers} layers stored in bf16");
+        assert!(layers > 0, "no full-attention layer");
         assert_eq!(
             bf16_layers,
             if bf16 { layers } else { 0 },
-            "K/V {label}: format du cache inattendu"
+            "K/V {label}: unexpected cache format"
         );
         let started = std::time::Instant::now();
         let hidden = model
             .prefill_hidden_for_test(&prompt, Some(target))
-            .expect("invariant: prefill résident")
-            .expect("invariant: prefill résident Metal attendu pour flint");
+            .expect("invariant: resident prefill")
+            .expect("invariant: Metal resident prefill expected for flint");
         println!(
-            "K/V {label}: prefill {len} tokens en {:.1?}",
+            "K/V {label}: prefill {len} tokens in {:.1?}",
             started.elapsed()
         );
         let logits = model
             .logits_of_hidden_rows_for_test(&hidden, &rows)
-            .expect("invariant: logits du prefill");
+            .expect("invariant: prefill logits");
         drop(hidden);
         let tokens = model
             .generate_greedy_timed_with_options(&prompt, 16, &crate::GenerationOptions::default())
-            .expect("invariant: génération résidente")
+            .expect("invariant: resident generation")
             .tokens;
         (logits, tokens)
     };
@@ -2101,52 +2087,49 @@ fn flint_int4_prefill_kv_bf16_store_drift() {
     let (bf16_logits, bf16_tokens) = run(true);
     let (mut max, mut mean, mut argmax_ok) = (0.0_f32, 0.0_f32, 0_usize);
     for (row, (bf16, f32)) in rows.iter().zip(bf16_logits.iter().zip(&f32_logits)) {
-        let gap = compare_rows(&format!("ligne {row}"), bf16, f32);
+        let gap = compare_rows(&format!("row {row}"), bf16, f32);
         max = max.max(gap.max);
         mean = mean.max(gap.mean);
         argmax_ok += usize::from(gap.same_argmax);
     }
     println!(
-        "dérive K/V bf16 vs f32 sur {} lignes : max {max:.4}, pire moyenne {mean:.5}, argmax {argmax_ok}/{}",
+        "bf16 vs f32 K/V drift over {} rows: max {max:.4}, worst mean {mean:.5}, argmax {argmax_ok}/{}",
         rows.len(),
         rows.len()
     );
     println!("greedy f32={f32_tokens:?} bf16={bf16_tokens:?}");
     assert_eq!(bf16_tokens, f32_tokens, "greedy K/V bf16 != f32");
-    assert_eq!(argmax_ok, rows.len(), "argmax K/V bf16 divergent");
-    // NOTE: Mesuré le 30 oct. 2026 (16 400 tokens, cinq morceaux de 3280,
-    // 49/49 couches en bf16) : aux frontières (dernière et première ligne
-    // de chaque morceau) et aux milieux, max 0,64 à 2,02 et moyenne 0,11 à
-    // 0,34 (pire : ligne 3280, début du 2e morceau) ; argmax 18/18, greedy
-    // identique. Hors frontières, une mesure précédente relevait 4,06/0,77
-    // (ligne 2048) et 7,32/1,34 (ligne 16 384) : la dérive dépend de la
-    // position, pas du découpage.
-    // Bornes larges d'un garde-fou de mesure, pas un budget de qualité : la
-    // qualité est validée en serve (intégrité 4/4 sur 7 contextes de 32k à
+    assert_eq!(argmax_ok, rows.len(), "bf16 K/V argmax diverges");
+    // NOTE: Measured on 30 Oct 2026 (16,400 tokens, five chunks of 3280,
+    // 49/49 layers in bf16): at the boundaries (last and first row
+    // of each chunk) and at the middles, max 0.64 to 2.02 and mean 0.11 to
+    // 0.34 (worst: row 3280, start of the 2nd chunk); argmax 18/18, greedy
+    // identical. Away from the boundaries, an earlier measurement found 4.06/0.77
+    // (row 2048) and 7.32/1.34 (row 16,384): the drift depends on the
+    // position, not on the chunking.
+    // Wide bounds of a measurement guard, not a quality budget: quality
+    // is validated in serve (integrity 4/4 on 7 contexts from 32k to
     // 115k, cf. `flint_prefill_kv_bf16_store_enabled`).
-    assert!(
-        max < MAX_GAP_MLX_BF16,
-        "écart max {max} ≥ {MAX_GAP_MLX_BF16}"
-    );
+    assert!(max < MAX_GAP_MLX_BF16, "max gap {max} ≥ {MAX_GAP_MLX_BF16}");
     assert!(
         mean < MEAN_GAP_MLX_BF16,
-        "écart moyen {mean} ≥ {MEAN_GAP_MLX_BF16}"
+        "mean gap {mean} ≥ {MEAN_GAP_MLX_BF16}"
     );
 }
 
-/// NAX fenêtré avec sinks (35 couches glissantes) contre le naïf bf16 sur
-/// flint-int4 réel : prompt synthétique de `SARAGOSSA_FLINT_BF16_LEN` tokens
-/// (16 400 par défaut), K/V stocké en bf16 dans les deux exécutions (seul
-/// cas où le NAX fenêtré s'applique), logits aux frontières et milieux des
-/// morceaux, argmax et 16 tokens greedy. Le chemin pris est journalisé et
-/// vérifié (pipeline présent ou retiré) ; des logits bit à bit égaux
-/// signaleraient un NAX jamais exécuté.
+/// Windowed NAX with sinks (35 sliding layers) against the bf16 naive on
+/// real flint-int4: synthetic prompt of `SARAGOSSA_FLINT_BF16_LEN` tokens
+/// (16,400 by default), K/V stored in bf16 in both runs (the only
+/// case where the windowed NAX applies), logits at the chunk boundaries and middles,
+/// argmax and 16 greedy tokens. The path taken is logged and
+/// checked (pipeline present or removed); bit-for-bit equal logits
+/// would signal a NAX that never ran.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis ; mesure de dérive, pas un gate"]
+#[ignore = "real flint-int4 weights (22.6 GB) required; drift measurement, not a gate"]
 fn flint_int4_prefill_nax_window_drift() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint NAX fenêtré sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint windowed NAX test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let len = std::env::var("SARAGOSSA_FLINT_BF16_LEN")
@@ -2165,34 +2148,34 @@ fn flint_int4_prefill_nax_window_drift() {
         .collect::<Vec<_>>();
     rows.sort_unstable();
     rows.dedup();
-    println!("{len} tokens : morceaux de {chunk}, lignes {rows:?}");
+    println!("{len} tokens: chunks of {chunk}, rows {rows:?}");
     let run = |nax: bool| {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal device");
         executor.set_prefill_kv_bf16_store_min_rows_for_test(Some(0));
         executor.set_prefill_kv_bf16_store_sinks_for_test(true);
         let present = executor.keep_prefill_attn_nax_window_for_test(nax);
-        println!("NAX fenêtré demandé={nax}, pipeline présent={present}");
-        assert_eq!(present, nax, "NAX fenêtré absent (MPP ? flag ?)");
+        println!("windowed NAX requested={nax}, pipeline present={present}");
+        assert_eq!(present, nax, "windowed NAX missing (MPP? flag?)");
         let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-            .expect("invariant: flint-int4 chargeable en Metal")
+            .expect("invariant: flint-int4 loadable on Metal")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         let started = std::time::Instant::now();
         let hidden = model
             .prefill_hidden_for_test(&prompt, Some(target))
-            .expect("invariant: prefill résident")
-            .expect("invariant: prefill résident Metal attendu pour flint");
+            .expect("invariant: resident prefill")
+            .expect("invariant: Metal resident prefill expected for flint");
         println!(
-            "NAX fenêtré={nax}: prefill {len} tokens en {:.1?}",
+            "windowed NAX={nax}: prefill {len} tokens in {:.1?}",
             started.elapsed()
         );
         let logits = model
             .logits_of_hidden_rows_for_test(&hidden, &rows)
-            .expect("invariant: logits du prefill");
+            .expect("invariant: prefill logits");
         drop(hidden);
         let tokens = model
             .generate_greedy_timed_with_options(&prompt, 16, &crate::GenerationOptions::default())
-            .expect("invariant: génération résidente")
+            .expect("invariant: resident generation")
             .tokens;
         (logits, tokens)
     };
@@ -2200,46 +2183,46 @@ fn flint_int4_prefill_nax_window_drift() {
     let (nax_logits, nax_tokens) = run(true);
     let (mut max, mut mean, mut argmax_ok) = (0.0_f32, 0.0_f32, 0_usize);
     for (row, (nax, naive)) in rows.iter().zip(nax_logits.iter().zip(&naive_logits)) {
-        let gap = compare_rows(&format!("ligne {row}"), nax, naive);
+        let gap = compare_rows(&format!("row {row}"), nax, naive);
         max = max.max(gap.max);
         mean = mean.max(gap.mean);
         argmax_ok += usize::from(gap.same_argmax);
     }
     println!(
-        "dérive NAX fenêtré vs naïf sur {} lignes : max {max:.4}, pire moyenne {mean:.5}, argmax {argmax_ok}/{}",
+        "windowed NAX vs naive drift over {} rows: max {max:.4}, worst mean {mean:.5}, argmax {argmax_ok}/{}",
         rows.len(),
         rows.len()
     );
-    println!("greedy naïf={naive_tokens:?} nax={nax_tokens:?}");
-    assert!(max > 0.0, "logits identiques : NAX fenêtré non exécuté ?");
-    assert_eq!(nax_tokens, naive_tokens, "greedy NAX fenêtré != naïf");
-    assert_eq!(argmax_ok, rows.len(), "argmax NAX fenêtré divergent");
-    // NOTE: Mesuré le 31 oct. 2026 (16 400 tokens, cinq morceaux de 3280) :
-    // max 3,57 (ligne 9840), pire moyenne 0,34, argmax 18/18, greedy
-    // identique. Bornes propres à cette dérive (bf16 contre bf16), reprises
-    // des seuils f32 de l'oracle mlx et non des bornes mlx bf16 (17/2,6),
-    // trop larges pour détecter une régression du masque de fenêtre.
-    assert!(max < MAX_GAP_F32, "écart max {max} ≥ {MAX_GAP_F32}");
-    assert!(mean < MEAN_GAP_F32, "écart moyen {mean} ≥ {MEAN_GAP_F32}");
+    println!("greedy naive={naive_tokens:?} nax={nax_tokens:?}");
+    assert!(max > 0.0, "identical logits: windowed NAX not run?");
+    assert_eq!(nax_tokens, naive_tokens, "windowed NAX greedy != naive");
+    assert_eq!(argmax_ok, rows.len(), "windowed NAX argmax diverges");
+    // NOTE: Measured on 31 Oct 2026 (16,400 tokens, five chunks of 3280):
+    // max 3.57 (row 9840), worst mean 0.34, argmax 18/18, greedy
+    // identical. Bounds specific to this drift (bf16 against bf16), taken
+    // from the f32 thresholds of the mlx oracle and not from the mlx bf16 bounds (17/2.6),
+    // too wide to detect a regression of the window mask.
+    assert!(max < MAX_GAP_F32, "max gap {max} ≥ {MAX_GAP_F32}");
+    assert!(mean < MEAN_GAP_F32, "mean gap {mean} ≥ {MEAN_GAP_F32}");
 }
 
-// Écart propre de mlx bf16 contre mlx f32 sur l'oracle flint (cf. les seuils
-// f32 ci-dessus) : garde-fou large de la dérive d'un K/V de prefill stocké en
-// bf16, pas un budget transférable.
+// Own gap of mlx bf16 against mlx f32 on the flint oracle (see the f32
+// thresholds above): wide guard on the drift of a prefill K/V stored in
+// bf16, not a transferable budget.
 #[cfg(gpu_metal)]
 pub(super) const MAX_GAP_MLX_BF16: f32 = 17.0;
 #[cfg(gpu_metal)]
 pub(super) const MEAN_GAP_MLX_BF16: f32 = 2.6;
 
-/// MoE routé groupé (coop) contre qmv sur flint-int4 réel : prompt
-/// synthétique de `SARAGOSSA_FLINT_COOP_LEN` tokens (16 384 par défaut),
-/// logits aux frontières et milieux des morceaux, argmax et 16 tokens greedy.
+/// Grouped routed MoE (coop) against qmv on real flint-int4: synthetic
+/// prompt of `SARAGOSSA_FLINT_COOP_LEN` tokens (16,384 by default),
+/// logits at the chunk boundaries and middles, argmax and 16 greedy tokens.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis ; mesure de dérive, pas un gate"]
+#[ignore = "real flint-int4 weights (22.6 GB) required; drift measurement, not a gate"]
 fn flint_int4_moe_coop_matches_qmv() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint coop sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint coop test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let len = std::env::var("SARAGOSSA_FLINT_COOP_LEN")
@@ -2258,25 +2241,25 @@ fn flint_int4_moe_coop_matches_qmv() {
         .collect::<Vec<_>>();
     rows.sort_unstable();
     rows.dedup();
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let run = |coop: bool| {
         crate::metal_backend::with_flint_moe_coop_override(coop, || {
             let started = std::time::Instant::now();
             let hidden = model
                 .prefill_hidden_for_test(&prompt, Some(target))
-                .expect("invariant: prefill résident")
-                .expect("invariant: prefill résident Metal attendu pour flint");
+                .expect("invariant: resident prefill")
+                .expect("invariant: Metal resident prefill expected for flint");
             println!(
-                "MoE coop={coop}: prefill {len} tokens en {:.1?}",
+                "MoE coop={coop}: prefill {len} tokens in {:.1?}",
                 started.elapsed()
             );
             let logits = model
                 .logits_of_hidden_rows_for_test(&hidden, &rows)
-                .expect("invariant: logits du prefill");
+                .expect("invariant: prefill logits");
             drop(hidden);
             let tokens = model
                 .generate_greedy_timed_with_options(
@@ -2284,7 +2267,7 @@ fn flint_int4_moe_coop_matches_qmv() {
                     16,
                     &crate::GenerationOptions::default(),
                 )
-                .expect("invariant: génération résidente")
+                .expect("invariant: resident generation")
                 .tokens;
             (logits, tokens)
         })
@@ -2293,40 +2276,37 @@ fn flint_int4_moe_coop_matches_qmv() {
     let (coop_logits, coop_tokens) = run(true);
     let (mut max, mut mean, mut argmax_ok) = (0.0_f32, 0.0_f32, 0_usize);
     for (row, (coop, qmv)) in rows.iter().zip(coop_logits.iter().zip(&qmv_logits)) {
-        let gap = compare_rows(&format!("ligne {row}"), coop, qmv);
+        let gap = compare_rows(&format!("row {row}"), coop, qmv);
         max = max.max(gap.max);
         mean = mean.max(gap.mean);
         argmax_ok += usize::from(gap.same_argmax);
     }
     println!(
-        "dérive MoE coop vs qmv sur {} lignes : max {max:.4}, pire moyenne {mean:.5}, argmax {argmax_ok}/{}",
+        "coop vs qmv MoE drift over {} rows: max {max:.4}, worst mean {mean:.5}, argmax {argmax_ok}/{}",
         rows.len(),
         rows.len()
     );
     println!("greedy qmv={qmv_tokens:?} coop={coop_tokens:?}");
     assert_eq!(coop_tokens, qmv_tokens, "greedy MoE coop != qmv");
-    assert_eq!(argmax_ok, rows.len(), "argmax MoE coop divergent");
-    // Garde-fou de mesure, pas un budget de qualité (cf. MAX_GAP_MLX_BF16).
-    assert!(
-        max < MAX_GAP_MLX_BF16,
-        "écart max {max} ≥ {MAX_GAP_MLX_BF16}"
-    );
+    assert_eq!(argmax_ok, rows.len(), "coop MoE argmax diverges");
+    // Measurement guard, not a quality budget (see MAX_GAP_MLX_BF16).
+    assert!(max < MAX_GAP_MLX_BF16, "max gap {max} ≥ {MAX_GAP_MLX_BF16}");
     assert!(
         mean < MEAN_GAP_MLX_BF16,
-        "écart moyen {mean} ≥ {MEAN_GAP_MLX_BF16}"
+        "mean gap {mean} ≥ {MEAN_GAP_MLX_BF16}"
     );
 }
 
-/// Kernels coop tuilés contre 16 × 32 sur flint-int4 réel : prompt
-/// synthétique de `SARAGOSSA_FLINT_COOP_LEN` tokens (16 384 par défaut),
-/// hidden du prefill résident bit à bit identiques et 16 tokens greedy
-/// identiques. Le compteur prouve que le tuilé sert chaque couche MoE.
+/// Tiled coop kernels against 16 × 32 on real flint-int4: synthetic
+/// prompt of `SARAGOSSA_FLINT_COOP_LEN` tokens (16,384 by default),
+/// bit-identical resident prefill hidden and 16 identical
+/// greedy tokens. The counter proves the tiled variant serves every MoE layer.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis"]
+#[ignore = "real flint-int4 weights (22.6 GB) required"]
 fn flint_int4_moe_coop_tiled_matches_16x32() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint coop tuilé sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint tiled coop test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let len = std::env::var("SARAGOSSA_FLINT_COOP_LEN")
@@ -2336,22 +2316,22 @@ fn flint_int4_moe_coop_tiled_matches_16x32() {
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
     let prompt = synthetic_long_prompt(&assets, len);
     let target = crate::runtime_flags::prefill_resident_chunk_tokens();
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let run = |tiled: bool| {
         crate::metal_backend::with_flint_moe_coop_tiled_override(tiled, || {
             let before = crate::metal_backend::moe_coop_tiled_trace_for_test();
             let started = std::time::Instant::now();
             let hidden = model
                 .prefill_hidden_for_test(&prompt, Some(target))
-                .expect("invariant: prefill résident")
-                .expect("invariant: prefill résident Metal attendu pour flint");
+                .expect("invariant: resident prefill")
+                .expect("invariant: Metal resident prefill expected for flint");
             let calls = crate::metal_backend::moe_coop_tiled_trace_for_test() - before;
             println!(
-                "MoE coop tuilé={tiled}: prefill {len} tokens en {:.1?}, {calls} appels tuilés",
+                "tiled MoE coop={tiled}: prefill {len} tokens in {:.1?}, {calls} tiled calls",
                 started.elapsed()
             );
             let tokens = model
@@ -2360,18 +2340,18 @@ fn flint_int4_moe_coop_tiled_matches_16x32() {
                     16,
                     &crate::GenerationOptions::default(),
                 )
-                .expect("invariant: génération résidente")
+                .expect("invariant: resident generation")
                 .tokens;
             (hidden, calls, tokens)
         })
     };
     let (base, base_calls, base_tokens) = run(false);
     let (tiled, tiled_calls, tiled_tokens) = run(true);
-    println!("greedy 16×32={base_tokens:?} tuilé={tiled_tokens:?}");
-    assert_eq!(base_calls, 0, "16×32 : appels tuilés inattendus");
-    // 47 couches MoE routées, au moins une fois chacune.
-    assert!(tiled_calls >= 47, "tuilé : {tiled_calls} appels seulement");
-    assert_eq!(base.data().len(), tiled.data().len(), "longueurs hidden");
+    println!("greedy 16×32={base_tokens:?} tiled={tiled_tokens:?}");
+    assert_eq!(base_calls, 0, "16×32: unexpected tiled calls");
+    // 47 routed MoE layers, at least once each.
+    assert!(tiled_calls >= 47, "tiled: only {tiled_calls} calls");
+    assert_eq!(base.data().len(), tiled.data().len(), "hidden lengths");
     let same_bits = base
         .data()
         .iter()
@@ -2379,34 +2359,34 @@ fn flint_int4_moe_coop_tiled_matches_16x32() {
         .all(|(a, b)| a.to_bits() == b.to_bits());
     assert!(
         same_bits,
-        "hidden tuilé != 16×32 : écart {}",
+        "tiled hidden != 16×32: gap {}",
         max_gap(base.data(), tiled.data())
     );
-    assert_eq!(tiled_tokens, base_tokens, "greedy tuilé != 16×32");
+    assert_eq!(tiled_tokens, base_tokens, "tiled greedy != 16×32");
 }
 
-/// GEMM NA u4 des petites projections flint (k/v, expert partagé) contre le
-/// qmv f32 du plancher 2048, sur flint-int4 réel : prompt de
-/// `SARAGOSSA_FLINT_SMALL_NAX_LEN` tokens (16 384 par défaut), texte de
-/// `SARAGOSSA_FLINT_SMALL_NAX_PROMPT` ou synthétique, puis
-/// `SARAGOSSA_FLINT_SMALL_NAX_STEPS` tokens greedy (256 par défaut). Les k/v
-/// NA entrent dans le cache : la dérive des logits est suivie à chaque pas le
-/// long de la continuation qmv. Une divergence des greedy est rapportée avec
-/// sa marge et le bruit du qmv contre lui-même ; seul le garde-fou de dérive
-/// (bornes mlx bf16 contre f32) fait échouer le test.
+/// NA u4 GEMM of the small flint projections (k/v, shared expert) against the
+/// f32 qmv of the 2048 floor, on real flint-int4: prompt of
+/// `SARAGOSSA_FLINT_SMALL_NAX_LEN` tokens (16,384 by default), text from
+/// `SARAGOSSA_FLINT_SMALL_NAX_PROMPT` or synthetic, then
+/// `SARAGOSSA_FLINT_SMALL_NAX_STEPS` greedy tokens (256 by default). The NA k/v
+/// enter the cache: the logits drift is tracked at every step along
+/// the qmv continuation. A greedy divergence is reported with
+/// its margin and the noise of the qmv against itself; only the drift guard
+/// (mlx bf16 against f32 bounds) fails the test.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis ; mesure de dérive, pas un gate"]
+#[ignore = "real flint-int4 weights (22.6 GB) required; drift measurement, not a gate"]
 fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint small NAX sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint small NAX test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
-    // Le cache de préfixe rendrait au second run l'état du premier : les deux
-    // greedy partageraient le K/V qmv et seraient identiques par construction.
+    // The prefix cache would hand the second run the state of the first: both
+    // greedy runs would share the qmv K/V and be identical by construction.
     assert!(
         !crate::runtime_flags::prefix_cache_enabled(),
-        "lancer avec SARAGOSSA_RUST_PREFIX_CACHE=0"
+        "run with SARAGOSSA_RUST_PREFIX_CACHE=0"
     );
     let env_usize = |name: &str, default: usize| {
         std::env::var(name)
@@ -2416,26 +2396,26 @@ fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
     };
     let len = env_usize("SARAGOSSA_FLINT_SMALL_NAX_LEN", 16_384);
     let steps = env_usize("SARAGOSSA_FLINT_SMALL_NAX_STEPS", 256);
-    // 1024 isole l'expert partagé (les k/v 2048→512 restent au qmv).
+    // 1024 isolates the shared expert (the 2048→512 k/v stay on the qmv).
     let nax_min_dim = env_usize("SARAGOSSA_FLINT_SMALL_NAX_MIN_DIM", 512);
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
     let prompt = match std::env::var_os("SARAGOSSA_FLINT_SMALL_NAX_PROMPT") {
         Some(path) => {
-            let text = std::fs::read_to_string(path).expect("invariant: prompt lisible");
+            let text = std::fs::read_to_string(path).expect("invariant: prompt readable");
             let ids = assets
                 .tokenizer
                 .encode(&text)
-                .expect("invariant: tokenisation");
-            assert!(ids.len() >= len, "prompt de {} tokens < {len}", ids.len());
+                .expect("invariant: tokenization");
+            assert!(ids.len() >= len, "prompt of {} tokens < {len}", ids.len());
             ids[..len].iter().map(|&id| id as usize).collect::<Vec<_>>()
         }
         None => synthetic_long_prompt(&assets, len),
     };
-    let executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let target = crate::runtime_flags::prefill_resident_chunk_tokens();
     let greedy = |min_dim: usize| {
         crate::metal_backend::with_qmm_na_u4_min_dim_override(min_dim, || {
@@ -2445,9 +2425,9 @@ fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
                     steps,
                     &crate::GenerationOptions::default(),
                 )
-                .expect("invariant: génération résidente");
+                .expect("invariant: resident generation");
             println!(
-                "plancher {min_dim}: prefill {len} tokens en {:.1?}, {} tokens, début {:?}",
+                "floor {min_dim}: prefill {len} tokens in {:.1?}, {} tokens, start {:?}",
                 output.timings.prefill,
                 output.tokens.len(),
                 &output.tokens[..output.tokens.len().min(8)]
@@ -2455,22 +2435,22 @@ fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
             output.tokens
         })
     };
-    // Logits du dernier rang du prompt puis de chaque pas forcé : la ligne `i`
-    // prédit le token `i` de la continuation.
+    // Logits of the last prompt rank then of each forced step: row `i`
+    // predicts token `i` of the continuation.
     let forced_rows = |min_dim: usize, forced: &[usize]| {
         crate::metal_backend::with_qmm_na_u4_min_dim_override(min_dim, || {
             let hidden = model
                 .prefill_hidden_for_test(&prompt, Some(target))
-                .expect("invariant: prefill résident")
-                .expect("invariant: prefill résident Metal attendu pour flint");
+                .expect("invariant: resident prefill")
+                .expect("invariant: Metal resident prefill expected for flint");
             let mut rows = model
                 .logits_of_hidden_rows_for_test(&hidden, &[len - 1])
-                .expect("invariant: logits du prefill");
+                .expect("invariant: prefill logits");
             drop(hidden);
             rows.extend(
                 model
                     .resident_forced_logits_for_test(&prompt, forced, false)
-                    .expect("invariant: logits résidents"),
+                    .expect("invariant: resident logits"),
             );
             rows
         })
@@ -2483,11 +2463,11 @@ fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
     let (mut max, mut mean, mut argmax_ok) = (0.0_f32, 0.0_f32, 0_usize);
     let mut step_gaps = Vec::with_capacity(qmv_rows.len());
     for (step, (nax, qmv)) in nax_rows.iter().zip(&qmv_rows).enumerate() {
-        // `f32::max` ignore les NaN : une ligne invalide passerait pour un
-        // écart nul dans les réductions ci-dessous.
+        // `f32::max` ignores NaN: an invalid row would pass for a
+        // zero gap in the reductions below.
         assert!(
             nax.iter().chain(qmv).all(|value| value.is_finite()),
-            "logits non finis au pas {step}"
+            "non-finite logits at step {step}"
         );
         let len = qmv.len() as f32;
         let shift = nax.iter().zip(qmv).map(|(a, b)| a - b).sum::<f32>() / len;
@@ -2499,39 +2479,39 @@ fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
         step_gaps.push(row_max);
     }
     println!(
-        "dérive NA vs qmv sur {} pas forcés : max {max:.4}, pire moyenne {mean:.5}, argmax {argmax_ok}/{}",
+        "NA vs qmv drift over {} forced steps: max {max:.4}, worst mean {mean:.5}, argmax {argmax_ok}/{}",
         qmv_rows.len(),
         qmv_rows.len()
     );
-    // Diagnostic, pas critère d'activation : sur un prompt long, le premier
-    // token peut être une quasi-égalité que tout changement d'ordre de
-    // réduction f32 tranche autrement. Le bruit du qmv contre lui-même, avec
-    // des morceaux de prefill deux fois plus petits, situe la divergence.
-    assert_eq!(qmv_tokens.len(), steps, "greedy qmv écourté");
-    assert_eq!(nax_tokens.len(), steps, "greedy NA écourté");
+    // Diagnostic, not an activation criterion: on a long prompt, the first
+    // token can be a near-tie that any change of f32 reduction
+    // order settles differently. The noise of the qmv against itself, with
+    // prefill chunks half the size, locates the divergence.
+    assert_eq!(qmv_tokens.len(), steps, "qmv greedy cut short");
+    assert_eq!(nax_tokens.len(), steps, "NA greedy cut short");
     let qmv_half = crate::metal_backend::with_qmm_na_u4_min_dim_override(2048, || {
         let hidden = model
             .prefill_hidden_for_test(&prompt, Some((target / 2).max(512)))
-            .expect("invariant: prefill résident")
-            .expect("invariant: prefill résident Metal attendu pour flint");
+            .expect("invariant: resident prefill")
+            .expect("invariant: Metal resident prefill expected for flint");
         model
             .logits_of_hidden_rows_for_test(&hidden, &[len - 1])
-            .expect("invariant: logits du prefill")
+            .expect("invariant: prefill logits")
             .remove(0)
     });
     let noise = centered_max_gap(&qmv_half, &qmv_rows[0]);
     println!(
-        "bruit qmv au pas 0 (morceaux {target} contre {}) : max {noise:.5}, argmax {:?} / {:?}",
+        "qmv noise at step 0 (chunks {target} against {}): max {noise:.5}, argmax {:?} / {:?}",
         (target / 2).max(512),
         argmax(&qmv_rows[0]),
         argmax(&qmv_half)
     );
     match qmv_tokens.iter().zip(&nax_tokens).position(|(a, b)| a != b) {
-        None => println!("greedy {steps} tokens comparés, identiques NA/qmv"),
+        None => println!("greedy {steps} tokens compared, identical NA/qmv"),
         Some(step) => {
             let row = &qmv_rows[step];
             println!(
-                "première divergence au pas {step} : qmv {} / NA {}, marge qmv {:.5}, dérive du pas {:.5}",
+                "first divergence at step {step}: qmv {} / NA {}, qmv margin {:.5}, step drift {:.5}",
                 qmv_tokens[step],
                 nax_tokens[step],
                 row[qmv_tokens[step]] - row[nax_tokens[step]],
@@ -2539,18 +2519,15 @@ fn flint_int4_small_nax_gemm_greedy_matches_qmv() {
             );
         }
     }
-    // Garde-fou de mesure, pas un budget de qualité (cf. MAX_GAP_MLX_BF16).
-    assert!(
-        max < MAX_GAP_MLX_BF16,
-        "écart max {max} ≥ {MAX_GAP_MLX_BF16}"
-    );
+    // Measurement guard, not a quality budget (see MAX_GAP_MLX_BF16).
+    assert!(max < MAX_GAP_MLX_BF16, "max gap {max} ≥ {MAX_GAP_MLX_BF16}");
     assert!(
         mean < MEAN_GAP_MLX_BF16,
-        "écart moyen {mean} ≥ {MEAN_GAP_MLX_BF16}"
+        "mean gap {mean} ≥ {MEAN_GAP_MLX_BF16}"
     );
 }
 
-/// Écart max entre deux lignes de logits, après retrait du décalage moyen.
+/// Max gap between two logits rows, after removing the mean offset.
 #[cfg(gpu_metal)]
 pub(super) fn centered_max_gap(a: &[f32], b: &[f32]) -> f32 {
     let shift = a.iter().zip(b).map(|(x, y)| x - y).sum::<f32>() / b.len() as f32;
@@ -2560,8 +2537,8 @@ pub(super) fn centered_max_gap(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-/// Hidden non normés du prefill per-op CPU puis du prefill résident Metal, et
-/// leurs durées.
+/// Unnormalized hidden of the CPU per-op prefill then of the Metal resident prefill, and
+/// their durations.
 #[cfg(gpu_metal)]
 fn timed_prefills(
     model: &CausalDecoder,
@@ -2578,9 +2555,9 @@ fn timed_prefills(
             prompt,
             Some(crate::runtime_flags::prefill_resident_chunk_tokens()),
         )
-        .expect("invariant: prefill résident");
+        .expect("invariant: resident prefill");
     let metal_time = started.elapsed();
-    let metal = metal.expect("invariant: prefill résident Metal attendu pour flint");
+    let metal = metal.expect("invariant: Metal resident prefill expected for flint");
     (
         cpu.expect("invariant: hidden per-op"),
         metal,
@@ -2589,7 +2566,7 @@ fn timed_prefills(
     )
 }
 
-/// Texte synthétique déterministe tokenisé, tronqué à `len` tokens.
+/// Deterministic synthetic text, tokenized and truncated to `len` tokens.
 #[cfg(gpu_metal)]
 pub(super) fn synthetic_long_prompt(assets: &ModelAssets, len: usize) -> Vec<usize> {
     const SUBJECTS: [&str; 5] = [
@@ -2622,7 +2599,7 @@ pub(super) fn synthetic_long_prompt(assets: &ModelAssets, len: usize) -> Vec<usi
         let ids = assets
             .tokenizer
             .encode(&text)
-            .expect("invariant: tokenisation");
+            .expect("invariant: tokenization");
         if ids.len() >= len {
             return ids[..len].iter().map(|&id| id as usize).collect();
         }
@@ -2634,17 +2611,17 @@ fn resident_decode_steps() -> usize {
     crate::decoder::resident_decode_steps_for_test()
 }
 
-/// K/V des couches glissantes borné à la fenêtre sur flint-int4 réel contre
-/// le K/V plein du kill-switch, en f32 puis en bf16 (stockage forcé) : prompt
-/// de `SARAGOSSA_FLINT_BF16_LEN` tokens (16 400 par défaut, cinq morceaux),
-/// hidden de toutes les positions et 16 tokens greedy bit-identiques, couches
-/// glissantes réduites à leur fenêtre. Une seule copie des poids à la fois.
+/// K/V of the sliding layers bounded to the window on real flint-int4 against
+/// the full K/V of the kill-switch, in f32 then in bf16 (forced storage): prompt
+/// of `SARAGOSSA_FLINT_BF16_LEN` tokens (16,400 by default, five chunks),
+/// hidden of all positions and 16 bit-identical greedy tokens, sliding
+/// layers reduced to their window. Only one copy of the weights at a time.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis"]
+#[ignore = "real flint-int4 weights (22.6 GB) required"]
 fn flint_int4_window_kv_matches_full_kv() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint fenêtre sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint window test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let len = std::env::var("SARAGOSSA_FLINT_BF16_LEN")
@@ -2655,19 +2632,19 @@ fn flint_int4_window_kv_matches_full_kv() {
     let prompt = synthetic_long_prompt(&assets, len);
     let chunk = crate::runtime_flags::prefill_resident_chunk_tokens();
     let run = |window: bool, bf16: bool| {
-        let mut executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+        let mut executor = crate::MetalExecutor::new().expect("invariant: Metal device");
         executor.set_prefill_window_kv_for_test(window);
         executor.set_prefill_kv_bf16_store_min_rows_for_test(bf16.then_some(0));
         executor.set_prefill_kv_bf16_store_sinks_for_test(bf16);
         let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-            .expect("invariant: flint-int4 chargeable en Metal")
+            .expect("invariant: flint-int4 loadable on Metal")
             .with_metal_executor(executor)
-            .expect("invariant: runtime Metal attaché");
+            .expect("invariant: Metal runtime attached");
         let started = std::time::Instant::now();
         let hidden = model
             .prefill_hidden_for_test(&prompt, Some(chunk))
-            .expect("invariant: prefill résident")
-            .expect("invariant: prefill résident Metal attendu pour flint");
+            .expect("invariant: resident prefill")
+            .expect("invariant: Metal resident prefill expected for flint");
         let hidden = hidden
             .data()
             .iter()
@@ -2675,7 +2652,7 @@ fn flint_int4_window_kv_matches_full_kv() {
             .collect::<Vec<_>>();
         let state = model
             .prefill_prompt_state_uncached(&prompt)
-            .expect("invariant: prefill résident");
+            .expect("invariant: resident prefill");
         let rows = state.kv_rows_for_test();
         let tokens = model
             .generate_greedy_timed_from_prompt_state_with_options(
@@ -2684,10 +2661,10 @@ fn flint_int4_window_kv_matches_full_kv() {
                 16,
                 &crate::GenerationOptions::default(),
             )
-            .expect("invariant: génération résidente")
+            .expect("invariant: resident generation")
             .tokens;
         println!(
-            "fenêtre={window} bf16={bf16}: {:.1?}, greedy {tokens:?}",
+            "window={window} bf16={bf16}: {:.1?}, greedy {tokens:?}",
             started.elapsed()
         );
         (hidden, rows, tokens)
@@ -2700,7 +2677,7 @@ fn flint_int4_window_kv_matches_full_kv() {
             .filter(|(_, stored)| *stored == 513)
             .count();
         println!(
-            "bf16={bf16}: {bounded}/{} couches réduites à 513 lignes",
+            "bf16={bf16}: {bounded}/{} layers reduced to 513 rows",
             window_rows.len()
         );
         assert!(
@@ -2714,22 +2691,22 @@ fn flint_int4_window_kv_matches_full_kv() {
             .all(|&(base, stored)| base + stored == len && (base == 0 || stored == 513)));
         assert!(
             window_hidden == full_hidden,
-            "bf16={bf16}: hidden K/V borné != K/V plein"
+            "bf16={bf16}: bounded K/V hidden != full K/V"
         );
         assert_eq!(window_tokens, full_tokens, "bf16={bf16}: greedy");
     }
 }
 
-/// Adoption du K/V bf16 de flint-int4 réel par l'arène de decode : prompt de
-/// `SARAGOSSA_FLINT_BF16_LEN` tokens (16 400 par défaut, au-delà des seuils
-/// de stockage et d'arène bf16), flag flint forcé, 16 tokens greedy identiques
-/// au semis par copie et réserve tenue par l'arène de toutes les couches.
+/// Adoption of the real flint-int4 bf16 K/V by the decode arena: prompt of
+/// `SARAGOSSA_FLINT_BF16_LEN` tokens (16,400 by default, beyond the bf16
+/// storage and arena thresholds), flint flag forced, 16 greedy tokens identical
+/// to the copy seeding and reserve held by the arena for all layers.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels flint-int4 (22,6 Go) requis"]
+#[ignore = "real flint-int4 weights (22.6 GB) required"]
 fn flint_int4_arena_adopts_prefill_kv_bf16() {
     let Some(model_dir) = std::env::var_os("SARAGOSSA_FLINT_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("test flint adoption sauté : définir SARAGOSSA_FLINT_MODEL_DIR");
+        eprintln!("flint adoption test skipped: set SARAGOSSA_FLINT_MODEL_DIR");
         return;
     };
     let len = std::env::var("SARAGOSSA_FLINT_BF16_LEN")
@@ -2738,16 +2715,16 @@ fn flint_int4_arena_adopts_prefill_kv_bf16() {
         .unwrap_or(16_400);
     let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets flint");
     let prompt = synthetic_long_prompt(&assets, len);
-    let mut executor = crate::MetalExecutor::new().expect("invariant: device Metal");
+    let mut executor = crate::MetalExecutor::new().expect("invariant: Metal device");
     executor.set_prefill_kv_bf16_store_min_rows_for_test(Some(0));
     executor.set_prefill_kv_bf16_store_sinks_for_test(true);
-    // Couches glissantes bornées à leur fenêtre : queue recopiée, l'adoption
-    // de toutes les couches n'existe que sous le kill-switch.
+    // Sliding layers bounded to their window: tail copied, adoption
+    // of all layers exists only under the kill-switch.
     executor.set_prefill_window_kv_for_test(false);
     let model = crate::load_causal_decoder_for_metal(&assets, &executor)
-        .expect("invariant: flint-int4 chargeable en Metal")
+        .expect("invariant: flint-int4 loadable on Metal")
         .with_metal_executor(executor)
-        .expect("invariant: runtime Metal attaché");
+        .expect("invariant: Metal runtime attached");
     let chunk = crate::runtime_flags::prefill_resident_chunk_tokens();
     let started = std::time::Instant::now();
     let (copied, tokens, adopted) = model.decode_with_and_without_adoption_for_test(
@@ -2757,53 +2734,53 @@ fn flint_int4_arena_adopts_prefill_kv_bf16() {
         &crate::GenerationOptions::default(),
     );
     println!(
-        "{len} tokens en {:.1?} : copie {copied:?}, adoption {tokens:?}",
+        "{len} tokens in {:.1?}: copy {copied:?}, adoption {tokens:?}",
         started.elapsed()
     );
     assert!(
         adopted.iter().all(|&adopted| adopted),
-        "arène sans adoption du K/V bf16 de flint-int4: {adopted:?}"
+        "arena without adoption of the real flint-int4 bf16 K/V: {adopted:?}"
     );
-    assert_eq!(tokens, copied, "greedy adopté != semis par copie");
+    assert_eq!(tokens, copied, "adopted greedy != copy seeding");
 }
 
-/// Référence plein vocabulaire sans poids externes, via le vrai decode résident.
+/// Full-vocabulary reference without external weights, through the real resident decode.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
-#[ignore = "requiert un device Metal ; exécuté par gpu-synthetic.yml"]
+#[ignore = "requires a Metal device; run by gpu-synthetic.yml"]
 fn synthetic_flint_kl_reference_roundtrip() {
-    let cpu = load(flint_tensors(true)).expect("invariant: flint synthétique");
-    let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+    let cpu = load(flint_tensors(true)).expect("invariant: synthetic flint");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     assert!(crate::devtools::kl_ref::record(&cpu, &[1, 2, 3], 4, &dir.path().join("cpu")).is_err());
     assert!(!dir.path().join("cpu").exists());
     let gpu = load(flint_tensors(true))
-        .expect("invariant: flint synthétique")
+        .expect("invariant: synthetic flint")
         .with_metal_runtime()
-        .expect("invariant: Metal requis");
-    // Oracle indépendant de la première projection : même hidden résident,
-    // mais norme et lm_head calculés sur CPU avec les poids synthétiques.
+        .expect("invariant: Metal required");
+    // Oracle independent of the first projection: same resident hidden,
+    // but norm and lm_head computed on CPU with the synthetic weights.
     let (cache, hidden) = gpu
         .resident_reference_start(&[1], 1, false)
-        .expect("invariant: prefill résident");
+        .expect("invariant: resident prefill");
     let projected = gpu
         .resident_reference_initial_logits(&cache, &hidden)
-        .expect("invariant: projection résidente");
-    let norm = crate::Tensor::row(vec![1.0; HIDDEN]).expect("invariant: norme synthétique");
+        .expect("invariant: resident projection");
+    let norm = crate::Tensor::row(vec![1.0; HIDDEN]).expect("invariant: synthetic norm");
     let state =
-        crate::rms_norm(&hidden, &norm, flint_config().rms_norm_eps).expect("invariant: norme CPU");
+        crate::rms_norm(&hidden, &norm, flint_config().rms_norm_eps).expect("invariant: CPU norm");
     let oracle = cpu
         .logits_from_final_state(&state)
-        .expect("invariant: projection CPU");
+        .expect("invariant: CPU projection");
     assert_eq!(projected.len(), VOCAB);
     for (&got, &want) in projected.iter().zip(oracle.data()) {
         assert!(
             (got - want).abs() < 1e-4,
-            "projection initiale: {got} != {want}"
+            "initial projection: {got} != {want}"
         );
     }
     let err = gpu
         .resident_reference_initial_logits(&gpu.empty_cache(), &hidden)
-        .expect_err("invariant: arène résidente requise");
+        .expect_err("invariant: resident arena required");
     assert!(err.to_string().contains("sans arène résidente"), "{err}");
     drop(cache);
     for (i, (prompt, n)) in [(&[1][..], 1), (&[1][..], 4), (&[1, 2, 3][..], 4)]
@@ -2814,14 +2791,14 @@ fn synthetic_flint_kl_reference_roundtrip() {
         let steps = resident_decode_steps();
         let counts = gpu.resident_reference_counts_for_test();
         crate::devtools::kl_ref::record(&gpu, prompt, *n, &path)
-            .expect("invariant: record résident");
+            .expect("invariant: resident record");
         assert_eq!(resident_decode_steps() - steps, n - 1);
         assert_eq!(
             gpu.resident_reference_counts_for_test(),
             (counts.0 + 1, counts.1 + 1)
         );
         let result =
-            crate::devtools::kl_ref::compare(&gpu, &path).expect("invariant: compare résident");
+            crate::devtools::kl_ref::compare(&gpu, &path).expect("invariant: resident compare");
         assert_eq!(resident_decode_steps() - steps, 2 * (n - 1));
         assert_eq!(
             gpu.resident_reference_counts_for_test(),
@@ -2836,28 +2813,28 @@ fn synthetic_flint_kl_reference_roundtrip() {
         assert_eq!(result.forced_abs_delta_p_mean, 0.0);
         assert_eq!(result.mean_abs_delta_p, 0.0);
         let meta: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(path.join("ref.json")).expect("invariant: métadonnées écrites"),
+            &std::fs::read(path.join("ref.json")).expect("invariant: metadata written"),
         )
-        .expect("invariant: JSON de référence");
+        .expect("invariant: reference JSON");
         let greedy = gpu
             .generate_greedy(prompt, *n)
-            .expect("invariant: greedy moteur");
+            .expect("invariant: engine greedy");
         assert_eq!(meta["forced_ids"], serde_json::json!(greedy));
 
-        // Même après le greedy (qui peut remplir le cache de préfixe), les
-        // deux modes KL refusent le prefill non résident, y compris n=1.
+        // Even after the greedy (which can fill the prefix cache), both
+        // KL modes refuse the non-resident prefill, n=1 included.
         let before = gpu.resident_reference_counts_for_test();
         let refused = dir.path().join(format!("refused-{i}"));
         crate::runtime_flags::with_prefill_resident_override(false, || {
             let err = crate::devtools::kl_ref::record(&gpu, prompt, *n, &refused)
-                .expect_err("invariant: prefill résident requis à l'enregistrement");
+                .expect_err("invariant: resident prefill required at record time");
             assert!(
                 err.to_string()
                     .contains("prefill résident indisponible pour KL"),
                 "{err}"
             );
             let err = crate::devtools::kl_ref::compare(&gpu, &path)
-                .expect_err("invariant: prefill résident requis à la comparaison");
+                .expect_err("invariant: resident prefill required at compare time");
             assert!(
                 err.to_string()
                     .contains("prefill résident indisponible pour KL"),

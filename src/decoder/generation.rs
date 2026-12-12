@@ -1,4 +1,4 @@
-//! Génération, préfill et tête MTP du décodeur causal.
+//! Generation, prefill and MTP head of the causal decoder.
 
 #[cfg(gpu_metal)]
 use crate::runtime_flags::mtp_sampled_enabled;
@@ -43,12 +43,12 @@ mod emission_tests {
     fn first_stop_end_sees_sequences_started_before_from() {
         let generated = [1, 2, 3, 4, 2, 3];
         let stops = [vec![2, 3]];
-        // Séquence commencée avant `from` (2 en position 1, 3 en position 2).
+        // Sequence started before `from` (2 at position 1, 3 at position 2).
         assert_eq!(first_stop_end(&generated, 2, &stops), Some(2));
-        // Fin avant `from` : déjà balayée, la suivante est rendue.
+        // End before `from`: already swept, the next one is returned.
         assert_eq!(first_stop_end(&generated, 3, &stops), Some(5));
         assert_eq!(first_stop_end(&generated, 6, &stops), None);
-        // Première fin parmi plusieurs séquences, séquences vides ignorées.
+        // First end among several sequences, empty sequences ignored.
         let several = [Vec::new(), vec![4, 2, 3], vec![3, 4]];
         assert_eq!(first_stop_end(&generated, 0, &several), Some(3));
         assert_eq!(first_stop_end(&generated, 0, &[]), None);
@@ -198,12 +198,12 @@ struct MtpVerifyResult {
     accepted_all: bool,
     verify_token: usize,
     accepted_history: Vec<(Tensor, usize)>,
-    /// Token et état suivant le dernier draft quand sa ligne a été vérifiée
-    /// (tout accepté) : évite un pas de decode pour le token bonus.
+    /// Token and state following the last draft when its row was verified
+    /// (all accepted): saves a decode step for the bonus token.
     bonus: Option<(usize, Tensor)>,
 }
 
-/// `(états, argmax par ligne, captures résidentes, logits par ligne)`.
+/// `(states, argmax per row, resident captures, logits per row)`.
 type BatchedFinalStates = (
     Tensor,
     Option<Vec<usize>>,
@@ -211,15 +211,15 @@ type BatchedFinalStates = (
     Option<Tensor>,
 );
 
-/// Distribution d'un draft MTP à T>0 : paires (token, probabilité) filtrées
-/// top-k/top-p, ou softmax dense complet quand `top_k = 0` et `top_p = 1`
-/// (chemin résident : évite 248k paires par ligne sur Qwen3.5).
+/// Distribution of an MTP draft at T>0: (token, probability) pairs filtered
+/// top-k/top-p, or full dense softmax when `top_k = 0` and `top_p = 1`
+/// (resident path: avoids 248k pairs per row on Qwen3.5).
 enum MtpDraftDistribution {
     Sparse(TokenDistribution),
     Dense(Vec<f32>),
 }
 
-/// Vrai quand la distribution n'est ni tronquée ni filtrée : chemin dense.
+/// True when the distribution is neither truncated nor filtered: dense path.
 fn full_distribution(options: &GenerationOptions) -> bool {
     options.top_k == 0 && options.top_p >= 1.0
 }
@@ -284,8 +284,8 @@ pub(super) fn longest_prefix_entry_index(
     longest_prefix_entry_index_where(entries, prompt, |_| true)
 }
 
-/// Comme [`longest_prefix_entry_index`], limité aux entrées dont la longueur
-/// satisfait `usable`.
+/// Like [`longest_prefix_entry_index`], limited to the entries whose length
+/// satisfies `usable`.
 fn longest_prefix_entry_index_where(
     entries: &[PrefixCacheEntry],
     prompt: &[usize],
@@ -324,9 +324,9 @@ struct DecodeProfiler {
 #[cfg(gpu_metal)]
 impl DecodeProfiler {
     fn start() -> Self {
-        // Profil decode (SARAGOSSA_RUST_DECODE_PROFILE) : borne le cumul Metal autour
-        // de la boucle de decode steady-state pour un split encode/wait/read par
-        // token (phase 1a du decode résident).
+        // Decode profile (SARAGOSSA_RUST_DECODE_PROFILE): bounds the Metal total around
+        // the steady-state decode loop for an encode/wait/read split per
+        // token (phase 1a of the resident decode).
         Self {
             snapshot: decode_profile_enabled().then(crate::metal_backend::decode_profile_snapshot),
             site_snapshot: decode_profile_enabled()
@@ -401,7 +401,7 @@ impl DecodeProfiler {
     }
 
     fn report_gpu_sections(decoder: &CausalDecoder, cache: &CausalDecoderCache) {
-        // Classement per-section GPU (tranche 3, `SARAGOSSA_RUST_GPU_COUNTERS`).
+        // Per-section GPU ranking (tranche 3, `SARAGOSSA_RUST_GPU_COUNTERS`).
         let Some(arena) = cache.resident.as_ref() else {
             return;
         };
@@ -422,7 +422,7 @@ impl DecodeProfiler {
         };
         match metal.profile_topk_softmax_kernel(256, 8, 4096) {
             Ok(report) => eprintln!("{report}"),
-            Err(error) => eprintln!("topk microbench erreur: {error}"),
+            Err(error) => eprintln!("topk microbench error: {error}"),
         }
     }
 }
@@ -441,7 +441,7 @@ impl CausalDecoder {
     ) -> Result<Tensor> {
         if cache.layers.len() != self.layers.len() {
             return Err(InferError::Dimension(format!(
-                "cache couches={} incompatible avec décodeur couches={}",
+                "cache layers={} incompatible with decoder layers={}",
                 cache.layers.len(),
                 self.layers.len()
             )));
@@ -476,11 +476,13 @@ impl CausalDecoder {
         token_ids: &[usize],
     ) -> Result<Tensor> {
         if token_ids.is_empty() {
-            return Err(InferError::Dimension("verify MTP batch vide".to_string()));
+            return Err(InferError::Dimension(
+                "MTP verify batch is empty".to_string(),
+            ));
         }
         if cache.layers.len() != self.layers.len() {
             return Err(InferError::Dimension(format!(
-                "cache couches={} incompatible avec décodeur couches={}",
+                "cache layers={} incompatible with decoder layers={}",
                 cache.layers.len(),
                 self.layers.len()
             )));
@@ -512,8 +514,8 @@ impl CausalDecoder {
         rms_norm(&hidden, &self.final_norm, self.config.rms_eps)
     }
 
-    /// États finaux d'un lot de tokens avec, sur l'arène résidente, l'argmax
-    /// (`emit_argmax`) ou les logits complets (`emit_logits`) de chaque ligne.
+    /// Final states of a token batch with, on the resident arena, the argmax
+    /// (`emit_argmax`) or the full logits (`emit_logits`) of each row.
     fn next_final_states_batched_with_tokens(
         &self,
         cache: &mut CausalDecoderCache,
@@ -573,17 +575,17 @@ impl CausalDecoder {
         Tensor::row(row)
     }
 
-    /// Argmax greedy talker (cb0) sur GPU : `codec_head·final_state` puis argmax
-    /// quantifié + suppression de la plage `[suppress_start, vocab)` sauf `eos`,
-    /// directement on-device (1 `u32` relu, pas de readback full-vocab ni d'argmax
-    /// CPU). Byte-identique à `logits_from_final_state` + `greedy_talker_token`.
+    /// Greedy talker argmax (cb0) on GPU: `codec_head·final_state` then quantized
+    /// argmax + suppression of the range `[suppress_start, vocab)` except `eos`,
+    /// directly on-device (1 `u32` read back, no full-vocab readback or CPU
+    /// argmax). Byte-identical to `logits_from_final_state` + `greedy_talker_token`.
     ///
-    /// Renvoie `Ok(None)` si l'executor Metal est absent (l'appelant retombe sur le
-    /// chemin CPU).
+    /// Returns `Ok(None)` if the Metal executor is absent (the caller falls back to the
+    /// CPU path).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'argmax Metal échoue.
+    /// Returns an error if the Metal argmax fails.
     pub fn talker_greedy_token(
         &self,
         final_state: &Tensor,
@@ -730,20 +732,20 @@ impl CausalDecoder {
         Ok((token, distribution))
     }
 
-    /// Génère des tokens greedy avec les options par défaut.
+    /// Generates greedy tokens with the default options.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt ou le forward échoue.
+    /// Returns an error if the prompt or the forward fails.
     pub fn generate_greedy(&self, prompt: &[usize], max_new_tokens: usize) -> Result<Vec<usize>> {
         self.generate_greedy_with_options(prompt, max_new_tokens, &GenerationOptions::default())
     }
 
-    /// Génère des tokens greedy avec options explicites.
+    /// Generates greedy tokens with explicit options.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt, les options ou le forward échouent.
+    /// Returns an error if the prompt, the options or the forward fail.
     pub fn generate_greedy_with_options(
         &self,
         prompt: &[usize],
@@ -755,11 +757,11 @@ impl CausalDecoder {
             .tokens)
     }
 
-    /// Génère en greedy avec cache K/V incrémental.
+    /// Generates greedy with an incremental K/V cache.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt, les options ou le forward échouent.
+    /// Returns an error if the prompt, the options or the forward fail.
     pub fn generate_greedy_cached_with_options(
         &self,
         prompt: &[usize],
@@ -771,11 +773,11 @@ impl CausalDecoder {
             .tokens)
     }
 
-    /// Génère en greedy avec cache K/V incrémental et timings prefill/decode.
+    /// Generates greedy with an incremental K/V cache and prefill/decode timings.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt, les options ou le forward échouent.
+    /// Returns an error if the prompt, the options or the forward fail.
     pub fn generate_greedy_timed_with_options(
         &self,
         prompt: &[usize],
@@ -787,7 +789,7 @@ impl CausalDecoder {
         #[cfg(gpu_metal)]
         let _scratch_buffer_scope = self.scratch_buffer_scope();
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         if max_new_tokens == 0 {
             return Ok(GenerationOutput {
@@ -798,9 +800,9 @@ impl CausalDecoder {
         let prefill_started = Instant::now();
         let (cache, final_state) =
             with_prefill_kv_reserve(max_new_tokens, || self.prefill_cache_state(prompt))?;
-        // Decode résident COMPLET (1c) si le flag est ON ET le modèle est supporté
-        // (validation en amont, tout-ou-rien). Sinon, decode résident full-attn (1b)
-        // si son flag est ON : alloue/seed le KV GPU des couches full-attn.
+        // FULL resident decode (1c) if the flag is ON AND the model is supported
+        // (upfront validation, all-or-nothing). Otherwise, full-attn resident decode (1b)
+        // if its flag is ON: allocates/seeds the GPU KV of the full-attn layers.
         let prefill = prefill_started.elapsed();
         self.generate_greedy_timed_from_prompt_state_inner(
             CausalDecoderPromptState::new(cache, final_state),
@@ -813,16 +815,16 @@ impl CausalDecoder {
         )
     }
 
-    /// Génère en greedy/sampled depuis un prompt en émettant chaque token via
-    /// `on_token` (renvoie `false` pour arrêter, ex. barge-in).
+    /// Generates greedy/sampled from a prompt, emitting each token through
+    /// `on_token` (returns `false` to stop, e.g. barge-in).
     ///
-    /// Fait le prefill puis décode par le chemin RÉSIDENT (comme
-    /// `generate_greedy_timed_with_options`), contrairement au streaming pull
-    /// per-op côté hôte. Byte-identique au decode résident non-streamé.
+    /// Does the prefill then decodes through the RESIDENT path (like
+    /// `generate_greedy_timed_with_options`), unlike the pull streaming
+    /// per-op on the host side. Byte-identical to the non-streamed resident decode.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt est vide ou si prefill/forward échoue.
+    /// Returns an error if the prompt is empty or if prefill/forward fails.
     pub fn generate_greedy_streaming_with_options(
         &self,
         prompt: &[usize],
@@ -831,7 +833,7 @@ impl CausalDecoder {
         on_token: impl FnMut(usize) -> bool,
     ) -> Result<GenerationOutput> {
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         if max_new_tokens == 0 {
             return Ok(GenerationOutput {
@@ -854,11 +856,11 @@ impl CausalDecoder {
         )
     }
 
-    /// Génère depuis un état de prompt pré-rempli.
+    /// Generates from a pre-filled prompt state.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'état, les options ou le forward échouent.
+    /// Returns an error if the state, the options or the forward fail.
     pub fn generate_greedy_timed_from_prompt_state_with_options(
         &self,
         state: CausalDecoderPromptState,
@@ -877,13 +879,13 @@ impl CausalDecoder {
         )
     }
 
-    /// Génère depuis un état pré-rempli en appelant `on_token` par token.
+    /// Generates from a pre-filled state, calling `on_token` per token.
     ///
-    /// Arrête la boucle si `on_token` renvoie `false`.
+    /// Stops the loop if `on_token` returns `false`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'état, les options ou le forward échouent.
+    /// Returns an error if the state, the options or the forward fail.
     pub fn generate_greedy_timed_from_prompt_state_with_options_and_callback(
         &self,
         state: CausalDecoderPromptState,
@@ -905,7 +907,7 @@ impl CausalDecoder {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "entrée commune des chemins greedy: état, options, callback et prompt du lookup"
+        reason = "common entry of the greedy paths: state, options, callback and lookup prompt"
     )]
     fn generate_greedy_timed_from_prompt_state_inner(
         &self,
@@ -928,7 +930,7 @@ impl CausalDecoder {
             });
         }
         if state.position() == 0 {
-            return Err(InferError::Dimension("état de prompt vide".to_string()));
+            return Err(InferError::Dimension("empty prompt state".to_string()));
         }
         let (cache, final_state) = state.into_parts();
         self.generate_greedy_timed_from_prefilled_state(
@@ -945,7 +947,7 @@ impl CausalDecoder {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "boucle de decode chaude: état, options et callback restent explicites sans emballage par token"
+        reason = "hot decode loop: state, options and callback stay explicit with no per-token wrapper"
     )]
     fn generate_greedy_timed_from_prefilled_state(
         &self,
@@ -968,9 +970,9 @@ impl CausalDecoder {
                 },
             });
         }
-        // Decode résident COMPLET (1c) : greedy uniquement (argmax on-device) et
-        // modèle supporté. L'arène doit être prête tout-ou-rien : si un état par
-        // couche manque, on retombe sur le per-op (et le résident 1b si activé).
+        // FULL resident decode (1c): greedy only (on-device argmax) and
+        // supported model. The arena must be ready all-or-nothing: if a per-layer
+        // state is missing, fall back to per-op (and resident 1b if enabled).
         let guided_sampling = options.token_constraint.is_some();
         #[cfg(gpu_metal)]
         let resident_sampling = super::resident::resident_sampling_supported(options);
@@ -997,8 +999,8 @@ impl CausalDecoder {
         let mut decode = Duration::ZERO;
         let mut decode_tokens = 0_usize;
         let mut token = self.sample_token_from_state(&final_state, options, &mut sampler)?;
-        // Lookup n-grammes sans tête MTP (`SARAGOSSA_RUST_LOOKUP_GREEDY`, opt-in) :
-        // il lui faut le prompt, absent des états pré-remplis.
+        // N-gram lookup without MTP head (`SARAGOSSA_RUST_LOOKUP_GREEDY`, opt-in):
+        // it needs the prompt, absent from pre-filled states.
         #[cfg(gpu_metal)]
         if let Some(prompt) = prompt.filter(|_| {
             use_resident_full
@@ -1091,7 +1093,7 @@ impl CausalDecoder {
                 let decode_started = Instant::now();
                 #[cfg(gpu_metal)]
                 if use_resident_full {
-                    // 1c : forward complet + argmax/sampler en UN command buffer.
+                    // 1c: full forward + argmax/sampler in ONE command buffer.
                     token = if options.temperature > f32::EPSILON {
                         self.decode_token_resident_sampled(
                             &mut cache,
@@ -1171,7 +1173,7 @@ impl CausalDecoder {
     ) -> Result<()> {
         if cache.layers.len() != snapshot.cpu.layers.len() {
             return Err(InferError::Dimension(format!(
-                "restore cache spéculatif: couches={} snapshot={}",
+                "speculative cache restore: layers={} snapshot={}",
                 cache.layers.len(),
                 snapshot.cpu.layers.len()
             )));
@@ -1194,7 +1196,7 @@ impl CausalDecoder {
             let full_lens = snapshot.full_lens;
             if linear_metal.len() != cache.layers.len() || full_lens.len() != cache.layers.len() {
                 return Err(InferError::Dimension(
-                    "snapshot résident incomplet".to_string(),
+                    "incomplete resident snapshot".to_string(),
                 ));
             }
             let can_restore_batched =
@@ -1243,16 +1245,16 @@ impl CausalDecoder {
     ) -> Result<()> {
         if accepted_len == 0 {
             return Err(InferError::Dimension(
-                "rollback MTP résident sans position acceptée".to_string(),
+                "resident MTP rollback without accepted position".to_string(),
             ));
         }
         let row = accepted_len - 1;
-        // NOTE: les captures passent entières : en mode journal, l'état de la ligne
-        // `row` est rejoué depuis la capture 0, pas lu dans la capture `row`.
+        // NOTE: the captures pass whole: in journal mode, the state of row
+        // `row` is replayed from capture 0, not read from capture `row`.
         cache.position = captures
             .base_position
             .checked_add(accepted_len)
-            .ok_or_else(|| InferError::Dimension("position rollback MTP déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("MTP rollback position overflows".to_string()))?;
         for layer in &mut cache.layers {
             if let Some(full) = layer.full.as_mut() {
                 full.truncate(cache.position)?;
@@ -1282,7 +1284,7 @@ impl CausalDecoder {
     ) -> Result<()> {
         let snapshot = snapshot
             .take()
-            .ok_or_else(|| InferError::Config("snapshot MTP fallback absent".to_string()))?;
+            .ok_or_else(|| InferError::Config("MTP fallback snapshot missing".to_string()))?;
         self.restore_speculative_cache(cache, snapshot)?;
         for token in verify_tokens.iter().take(replay_len) {
             *final_state = self.next_decode_state(cache, *token)?;
@@ -1290,11 +1292,11 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Mesure un decode MTP greedy avec verify trunk batché.
+    /// Measures a greedy MTP decode with batched trunk verify.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la tête MTP est absente ou si un forward échoue.
+    /// Returns an error if the MTP head is absent or if a forward fails.
     pub fn generate_greedy_mtp_batched_with_options(
         &self,
         prompt: &[usize],
@@ -1312,15 +1314,15 @@ impl CausalDecoder {
         )
     }
 
-    /// Comme `generate_greedy_mtp_batched_with_options` mais émet chaque token
-    /// committé via `on_token` (qui renvoie `false` pour arrêter, ex. barge-in
-    /// voix). La séquence produite est byte-identique à la variante batchée : le
-    /// vérifieur trunk exact la garantit, le callback ne fait qu'observer/arrêter.
+    /// Like `generate_greedy_mtp_batched_with_options` but emits each committed
+    /// token through `on_token` (which returns `false` to stop, e.g. voice
+    /// barge-in). The produced sequence is byte-identical to the batched variant: the
+    /// exact trunk verifier guarantees it, the callback only observes/stops.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si aucun sidecar MTP n'est chargé, si `max_draft_tokens`
-    /// vaut 0, si le prompt est vide, ou si une étape de prefill/verify échoue.
+    /// Returns an error if no MTP sidecar is loaded, if `max_draft_tokens`
+    /// is 0, if the prompt is empty, or if a prefill/verify step fails.
     pub fn generate_greedy_mtp_streaming_with_options(
         &self,
         prompt: &[usize],
@@ -1339,16 +1341,16 @@ impl CausalDecoder {
         )
     }
 
-    /// Comme `generate_greedy_mtp_streaming_with_options`, mais en greedy
-    /// (température nulle) le drafter DFlash chargé n'est pris que si
-    /// `allow_dflash` : l'appelant route par classe de prompt
-    /// (`crate::spec_route::allows_dflash`), sinon la tête MTP sert la requête.
-    /// Les deux vérifieurs sont exacts : la suite greedy est la même.
-    /// L'échantillonné ignore `allow_dflash`.
+    /// Like `generate_greedy_mtp_streaming_with_options`, but in greedy
+    /// (zero temperature) the loaded DFlash drafter is only taken if
+    /// `allow_dflash`: the caller routes by prompt class
+    /// (`crate::spec_route::allows_dflash`), otherwise the MTP head serves the request.
+    /// Both verifiers are exact: the greedy sequence is the same.
+    /// Sampled generation ignores `allow_dflash`.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que `generate_greedy_mtp_streaming_with_options`.
+    /// Same errors as `generate_greedy_mtp_streaming_with_options`.
     pub fn generate_greedy_mtp_routed(
         &self,
         prompt: &[usize],
@@ -1377,19 +1379,19 @@ impl CausalDecoder {
         allow_dflash: bool,
         on_token: impl FnMut(usize) -> bool,
     ) -> Result<SpeculativeOutput> {
-        // NOTE: sans ce scope, le scratch du prefill MTP (clé label × longueur)
-        // n'était jamais élagué : chaque longueur de prompt distincte laissait
-        // ~10 Go en 16k dans `serve` (ctxbench du 22 oct., 125 Go à 32k).
+        // NOTE: without this scope, the MTP prefill scratch (label x length key)
+        // was never pruned: each distinct prompt length left
+        // ~10 GB at 16k in `serve` (ctxbench of 22 Oct, 125 GB at 32k).
         #[cfg(gpu_metal)]
         let _scratch_buffer_scope = self.scratch_buffer_scope();
-        // Drafter DFlash opt-in (`with_dflash_draft_from_env`) : le greedy non
-        // contraint passe par la boucle résidente, stop sequences comprises ;
-        // l'échantillonné aussi (sauf `SARAGOSSA_RUST_DFLASH_SAMPLED=0`) quand le
-        // sampler GPU sait tirer ses paramètres, sinon il garde la tête MTP comme
-        // les contraintes. Phase 7 pairwise : code +31 à +88 %, prose longue
-        // +7 à +22 %, prose courte −13 à −27 % (docs/perf/mtp-pairwise.md).
-        // Le routage par classe de prompt ne vaut que pour le greedy (seul mesuré) :
-        // l'échantillonné garde DFlash quel que soit `allow_dflash`.
+        // Opt-in DFlash drafter (`with_dflash_draft_from_env`): unconstrained greedy
+        // goes through the resident loop, stop sequences included;
+        // sampled too (except `SARAGOSSA_RUST_DFLASH_SAMPLED=0`) when the
+        // GPU sampler can draw with its parameters, otherwise it keeps the MTP head like
+        // the constraints. Phase 7 pairwise: code +31 to +88 %, long prose
+        // +7 to +22 %, short prose −13 to −27 % (docs/perf/mtp-pairwise.md).
+        // Routing by prompt class only applies to greedy (the only one measured):
+        // sampled keeps DFlash whatever `allow_dflash` says.
         #[cfg(all(gpu_metal, feature = "devtools"))]
         if let Some(draft) = self
             .dflash
@@ -1414,9 +1416,9 @@ impl CausalDecoder {
         self.generate_greedy_mtp_core(prompt, max_new_tokens, options, max_draft_tokens, on_token)
     }
 
-    /// Boucle DFlash résidente, puis la tête MTP si la bascule par acceptance
-    /// (`SARAGOSSA_RUST_DFLASH_SWITCH_MIN`, opt-in) a rendu la main : même
-    /// enchaînement que le harnais d'acceptance, re-prefill compris.
+    /// Resident DFlash loop, then the MTP head if the acceptance switch
+    /// (`SARAGOSSA_RUST_DFLASH_SWITCH_MIN`, opt-in) handed control back: same
+    /// sequence as the acceptance harness, re-prefill included.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     fn generate_greedy_dflash_then_mtp(
         &self,
@@ -1462,8 +1464,8 @@ impl CausalDecoder {
         Ok(spec)
     }
 
-    /// Le repli possède les trois résultats du prefill : aucun état bf16 local
-    /// ni entrée incompatible ne doit survivre à la reconstruction f32.
+    /// The fallback owns the three prefill results: no local bf16 state
+    /// or incompatible input may survive the f32 rebuild.
     #[cfg(gpu_metal)]
     pub(super) fn prepare_mtp_decode(
         &self,
@@ -1479,9 +1481,9 @@ impl CausalDecoder {
     ) -> Result<(CausalDecoderCache, Tensor, Option<LayerKvCache>)> {
         let trace_setup = mtp_setup_trace_enabled();
         let mut use_resident_full = false;
-        // À T>0 (échantillonné opt-in), l'arène sert au draft résident avec
-        // relecture des logits et à la vérification en lignes ; le KV passe en
-        // bf16 comme pour l'AR échantillonné (`resident_kv_bf16`).
+        // At T>0 (opt-in sampled), the arena serves the resident draft with
+        // logits readback and the row verification; the KV goes to
+        // bf16 like for sampled AR (`resident_kv_bf16`).
         let kv_bf16 = Self::resident_kv_bf16(options.temperature > f32::EPSILON, cache.position);
         if decode_resident_full_enabled()
             && (options.temperature <= f32::EPSILON || mtp_sampled_enabled())
@@ -1507,9 +1509,9 @@ impl CausalDecoder {
                 .as_ref()
                 .is_some_and(|history| history.keys.has_bf16() || history.values.has_bf16())
         {
-            // Le setup a décliné après le semis (budget, état linéaire).
-            // Les bits f32 perdus ne se reconstruisent pas par élargissement :
-            // rejouer le prefill avec le contrat f32, sans réémettre le token.
+            // The setup declined after the seed (budget, linear state).
+            // The lost f32 bits cannot be rebuilt by widening:
+            // replay the prefill with the f32 contract, without re-emitting the token.
             drop(cache);
             drop(mtp_history_cache.take());
             drop(final_state);
@@ -1530,13 +1532,13 @@ impl CausalDecoder {
         Ok((cache, final_state, mtp_history_cache))
     }
 
-    /// Les entrées bf16 peuvent partager les allocations du prefill refusé,
-    /// y compris entre préfixes étendus. Les retirer avant d'allouer le repli.
+    /// The bf16 entries may share the allocations of the refused prefill,
+    /// including between extended prefixes. Remove them before allocating the fallback.
     #[cfg(any(test, gpu_metal))]
     pub(super) fn discard_bf16_mtp_prefixes(&self) -> Result<()> {
         self.prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?
             .entries
             .retain(|entry| {
                 !entry
@@ -1547,16 +1549,16 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Génère en greedy avec un draft DFlash et une vérification trunk batchée.
+    /// Generates greedy with a DFlash draft and batched trunk verification.
     ///
-    /// Ce chemin est l'oracle fonctionnel: les captures de hidden target et le
-    /// mini-décodeur draft restent génériques. Les kernels DFlash Metal pourront
-    /// remplacer la proposition sans toucher à l'acceptance/rollback.
+    /// This path is the functional oracle: the target hidden captures and the
+    /// draft mini-decoder stay generic. The Metal DFlash kernels can
+    /// replace the proposal without touching acceptance/rollback.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si DFlash est incompatible, si le mode n'est pas greedy,
-    /// ou si une capture/projection/vérification échoue.
+    /// Returns an error if DFlash is incompatible, if the mode is not greedy,
+    /// or if a capture/projection/verification fails.
     #[cfg(feature = "devtools")]
     pub fn generate_greedy_dflash_batched_with_options(
         &self,
@@ -1568,16 +1570,16 @@ impl CausalDecoder {
     ) -> Result<SpeculativeOutput> {
         if options.temperature > f32::EPSILON {
             return Err(InferError::Config(
-                "decode DFlash supporte uniquement greedy temperature=0".to_string(),
+                "DFlash decode only supports greedy temperature=0".to_string(),
             ));
         }
         if max_draft_tokens == 0 {
             return Err(InferError::Config(
-                "decode DFlash sans draft token".to_string(),
+                "DFlash decode without draft token".to_string(),
             ));
         }
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         self.validate_dflash_draft(draft)?;
         self.ensure_speculative_cache_snapshot_supported()?;
@@ -1592,9 +1594,9 @@ impl CausalDecoder {
         let draft_limit = max_draft_tokens.min(draft.info.block_size);
         let (mut cache, mut final_state, target_hidden) =
             self.prefill_cache_state_with_layer_capture(prompt, draft)?;
-        // Réserve l'avance spéculative : un cycle propose jusqu'à `draft_limit` tokens au-delà du
-        // dernier token retenu avant de tronquer les rejets ; sans cette marge le KV résident
-        // déborde en fin de génération (capacité = prompt + max_new_tokens exactement).
+        // Reserves the speculative headroom: a cycle proposes up to `draft_limit` tokens beyond the
+        // last kept token before truncating the rejects; without this margin the resident KV
+        // overflows at the end of generation (capacity = prompt + max_new_tokens exactly).
         self.setup_resident_decode_from_prefill(&mut cache, max_new_tokens + draft_limit + 1)?;
         let mut projected_context =
             draft.project_target_hidden(&target_hidden, self.forward_runtime())?;
@@ -1670,12 +1672,12 @@ impl CausalDecoder {
         })
     }
 
-    /// Génère une référence AR via le même chemin target-capture que DFlash.
+    /// Generates an AR reference through the same target-capture path as DFlash.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si DFlash est incompatible, si le prompt est vide ou si
-    /// un forward avec capture échoue.
+    /// Returns an error if DFlash is incompatible, if the prompt is empty or if
+    /// a forward with capture fails.
     #[cfg(feature = "devtools")]
     pub fn generate_greedy_dflash_reference_with_options(
         &self,
@@ -1686,11 +1688,11 @@ impl CausalDecoder {
     ) -> Result<Vec<usize>> {
         if options.temperature > f32::EPSILON {
             return Err(InferError::Config(
-                "référence DFlash supporte uniquement greedy temperature=0".to_string(),
+                "DFlash reference only supports greedy temperature=0".to_string(),
             ));
         }
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         self.validate_dflash_draft(draft)?;
         if max_new_tokens == 0 {
@@ -1723,12 +1725,12 @@ impl CausalDecoder {
         Ok(generated)
     }
 
-    /// Compare un pas per-op et un pas résident full avec captures par couche.
+    /// Compares a per-op step and a full resident step with per-layer captures.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le mode n'est pas greedy, si le résident full n'est
-    /// pas disponible ou si une capture de couche échoue.
+    /// Returns an error if the mode is not greedy, if the full resident path is
+    /// not available or if a layer capture fails.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub fn resident_linear_xray(
         &self,
@@ -1737,11 +1739,11 @@ impl CausalDecoder {
     ) -> Result<ResidentLinearXrayReport> {
         if options.temperature > f32::EPSILON {
             return Err(InferError::Config(
-                "xray résident-linear supporte uniquement greedy temperature=0".to_string(),
+                "resident-linear xray only supports greedy temperature=0".to_string(),
             ));
         }
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         let layer_ids = (0..self.layers.len()).collect::<Vec<_>>();
         validate_capture_layer_ids(&layer_ids, self.layers.len())?;
@@ -1774,7 +1776,7 @@ impl CausalDecoder {
         self.restore_prefix_cache_linear_metal(&mut resident_cache, resident_metal)?;
         if !self.setup_resident_full_decode(&mut resident_cache, 2, 0, false)? {
             return Err(InferError::Config(
-                "xray résident-linear: setup résident full indisponible".to_string(),
+                "resident-linear xray: full resident setup unavailable".to_string(),
             ));
         }
         let resident_output = self
@@ -1787,10 +1789,10 @@ impl CausalDecoder {
                 None,
             )?
             .ok_or_else(|| {
-                InferError::Config("xray résident-linear: verify résident absent".to_string())
+                InferError::Config("resident-linear xray: resident verify missing".to_string())
             })?;
         let resident_hidden = resident_output.target_hidden.ok_or_else(|| {
-            InferError::Config("xray résident-linear: capture résident absente".to_string())
+            InferError::Config("resident-linear xray: resident capture missing".to_string())
         })?;
 
         let reference_state = Tensor::row(reference_states.row_slice(0)?.to_vec())?;
@@ -1807,20 +1809,20 @@ impl CausalDecoder {
         let plans = self.plan.layers.iter().take(self.layers.len());
         for (layer_index, layer_plan) in plans.enumerate() {
             let start = layer_index.checked_mul(hidden).ok_or_else(|| {
-                InferError::Dimension("xray résident-linear offset déborde".to_string())
+                InferError::Dimension("resident-linear xray offset overflows".to_string())
             })?;
             let end = start.checked_add(hidden).ok_or_else(|| {
-                InferError::Dimension("xray résident-linear fin déborde".to_string())
+                InferError::Dimension("resident-linear xray end overflows".to_string())
             })?;
             let reference_slice = reference_hidden.data().get(start..end).ok_or_else(|| {
                 InferError::Dimension(format!(
-                    "xray référence couche {layer_index} hors capture {:?}",
+                    "xray reference layer {layer_index} outside capture {:?}",
                     reference_hidden.shape()
                 ))
             })?;
             let resident_slice = resident_hidden.data().get(start..end).ok_or_else(|| {
                 InferError::Dimension(format!(
-                    "xray résident couche {layer_index} hors capture {:?}",
+                    "xray resident layer {layer_index} outside capture {:?}",
                     resident_hidden.shape()
                 ))
             })?;
@@ -1919,7 +1921,9 @@ impl CausalDecoder {
                 .linear
                 .metal_state()
                 .ok_or_else(|| {
-                    InferError::Metal("xray linear: état référence absent avant step".to_string())
+                    InferError::Metal(
+                        "xray linear: reference state missing before step".to_string(),
+                    )
                 })?;
             metal.snapshot_linear_attn_state(state)?
         };
@@ -1934,7 +1938,7 @@ impl CausalDecoder {
                 .linear
                 .metal_state()
                 .ok_or_else(|| {
-                    InferError::Metal("xray linear: état référence absent après step".to_string())
+                    InferError::Metal("xray linear: reference state missing after step".to_string())
                 })?;
             metal.snapshot_linear_attn_state(state)?
         };
@@ -1960,7 +1964,7 @@ impl CausalDecoder {
         let conv_dim = key_dim
             .checked_mul(2)
             .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("xray linear conv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("xray linear conv_dim overflows".to_string()))?;
         let res_dims = crate::metal_backend::LinearAttnResidentDims {
             in_dim: self.final_norm.len(),
             conv_dim,
@@ -1971,7 +1975,7 @@ impl CausalDecoder {
             .linear
             .metal_state()
             .ok_or_else(|| {
-                InferError::Metal("xray linear: état Metal linear-attn absent".to_string())
+                InferError::Metal("xray linear: Metal linear-attn state missing".to_string())
             })?
             .clone();
         let gpu_normed_state = metal.snapshot_linear_attn_state(&state)?;
@@ -1982,7 +1986,7 @@ impl CausalDecoder {
         let CausalDecoderCache { resident, .. } = &mut probe_cache;
         let arena = resident
             .as_mut()
-            .ok_or_else(|| InferError::Metal("xray linear: arène résidente absente".to_string()))?;
+            .ok_or_else(|| InferError::Metal("xray linear: resident arena missing".to_string()))?;
         let hidden = self.final_norm.len();
         arena.state.upload(&arena.hidden_a, input.as_row()?)?;
         let input_norm =
@@ -2126,11 +2130,11 @@ impl CausalDecoder {
             });
         }
 
-        // À T>0 l'arène n'existe qu'en échantillonné opt-in : le rollback par
-        // captures résidentes remplace alors le snapshot CPU et son rejeu. Le
-        // chemin séquentiel du verify résident (arènes sans vérification batchée)
-        // ne capture rien : le snapshot reste nécessaire dès qu'un rollback est
-        // possible (plus d'un token à vérifier).
+        // At T>0 the arena only exists in opt-in sampled mode: rollback through
+        // resident captures then replaces the CPU snapshot and its replay. The
+        // sequential path of the resident verify (arenas without batched verification)
+        // captures nothing: the snapshot stays necessary as soon as a rollback is
+        // possible (more than one token to verify).
         #[cfg(gpu_metal)]
         let batched_rollback = gpu_argmax_enabled()
             && self.supports_resident_full_decode()
@@ -2151,12 +2155,12 @@ impl CausalDecoder {
         } else {
             Some(self.snapshot_speculative_cache(cache)?)
         };
-        // Avec rollback résident, la ligne du dernier draft est vérifiée aussi :
-        // si tout est accepté, le token bonus se tire de cette ligne au lieu d'un
-        // pas de decode complet (32-34 ms sur le 27B). En greedy, c'est l'argmax
-        // de la ligne, calculé par le même vérifieur en lignes que les autres
-        // cibles. NOTE: la ligne en plus peut faire passer le lot au skinny
-        // (5 lignes et plus), exact sauf quasi-égalité (greedy-identity.md).
+        // With resident rollback, the row of the last draft is verified too:
+        // if everything is accepted, the bonus token is drawn from this row instead of a
+        // full decode step (32-34 ms on the 27B). In greedy, it is the argmax
+        // of the row, computed by the same row verifier as the other
+        // targets. NOTE: the extra row can push the batch to the skinny path
+        // (5 rows and more), exact except for near-ties (greedy-identity.md).
         let bonus_row = batched_rollback;
         let verified_drafts = if bonus_row {
             drafts.len()
@@ -2166,10 +2170,10 @@ impl CausalDecoder {
         let mut verify_tokens = Vec::with_capacity(verified_drafts + 1);
         verify_tokens.push(primary);
         verify_tokens.extend(drafts.iter().take(verified_drafts).copied());
-        // Politique greedy de la requête pour cette vérification spéculative et ses
-        // rejeux (rollback après rejet), quel que soit le type de tête (`Skip` sous
-        // `SARAGOSSA_RUST_GPU_ARGMAX=0`) ; le prefill et l'extension de préfixe,
-        // hors de cette fonction, gardent la sélection de l'AR.
+        // Greedy policy of the request for this speculative verification and its
+        // replays (rollback after a rejection), whatever the head type (`Skip` under
+        // `SARAGOSSA_RUST_GPU_ARGMAX=0`); the prefill and the prefix extension,
+        // outside this function, keep the AR selection.
         #[cfg(gpu_metal)]
         let _request_greedy =
             crate::metal_backend::install_request_greedy_scope(options.temperature <= f32::EPSILON);
@@ -2198,8 +2202,8 @@ impl CausalDecoder {
                     None,
                 )
             };
-        // Logits finalisés d'une ligne cible : relus du verify résident, sinon
-        // lm_head CPU sur l'état.
+        // Finalized logits of a target row: read back from the resident verify, otherwise
+        // CPU lm_head on the state.
         let target_logits_row = |position: usize, state: &Tensor| -> Result<Tensor> {
             match target_logits.as_ref() {
                 Some(logits) => {
@@ -2252,7 +2256,7 @@ impl CausalDecoder {
                     .and_then(Option::as_ref)
                     .ok_or_else(|| {
                         InferError::Config(
-                            "sampling MTP temp>0 sans distribution draft".to_string(),
+                            "MTP sampling temp>0 without draft distribution".to_string(),
                         )
                     })?;
                 let sample = match draft_distribution {
@@ -2464,10 +2468,10 @@ impl CausalDecoder {
         let mut verify_tokens = Vec::with_capacity(drafts.len());
         verify_tokens.push(primary);
         verify_tokens.extend(drafts.iter().take(drafts.len().saturating_sub(1)).copied());
-        // Politique greedy de la requête pour cette vérification spéculative et ses
-        // rejeux (rollback après rejet), quel que soit le type de tête (`Skip` sous
-        // `SARAGOSSA_RUST_GPU_ARGMAX=0`) ; le prefill et l'extension de préfixe,
-        // hors de cette fonction, gardent la sélection de l'AR.
+        // Greedy policy of the request for this speculative verification and its
+        // replays (rollback after a rejection), whatever the head type (`Skip` under
+        // `SARAGOSSA_RUST_GPU_ARGMAX=0`); the prefill and the prefix extension,
+        // outside this function, keep the AR selection.
         #[cfg(gpu_metal)]
         let _request_greedy =
             crate::metal_backend::install_request_greedy_scope(options.temperature <= f32::EPSILON);
@@ -2496,8 +2500,8 @@ impl CausalDecoder {
                 }
                 *final_state = target_state;
                 if options.stop_token_ids.contains(&draft_token) {
-                    // Stop token accepté : exclu de la sortie comme en AR et MTP ;
-                    // le tour suivant s'arrête sur ce `pending`.
+                    // Accepted stop token: excluded from the output like in AR and MTP;
+                    // the next turn stops on this `pending`.
                     *pending = draft_token;
                     accepted_all = false;
                     break;
@@ -2557,7 +2561,7 @@ impl CausalDecoder {
     ) -> Result<Vec<usize>> {
         let block_len = max_draft_tokens
             .checked_add(1)
-            .ok_or_else(|| InferError::Shape("DFlash block_len déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("DFlash block_len overflows".to_string()))?;
         let mut noise_tokens = Vec::with_capacity(block_len);
         noise_tokens.push(primary);
         noise_tokens.resize(block_len, draft.info.mask_token_id);
@@ -2570,16 +2574,16 @@ impl CausalDecoder {
         let (rows, hidden) = draft_states.as_matrix()?;
         if rows != block_len || hidden != self.final_norm.len() {
             return Err(InferError::Dimension(format!(
-                "DFlash states {:?}, attendu [{block_len},{}]",
+                "DFlash states {:?}, expected [{block_len},{}]",
                 draft_states.shape(),
                 self.final_norm.len()
             )));
         }
         let mut tokens = Vec::with_capacity(max_draft_tokens);
-        // DFlash-MLX lit `draft_hidden[:, 1:, :]`: le premier rang porte le
-        // `staged_first`, les propositions commencent sur les rangs masque.
+        // DFlash-MLX reads `draft_hidden[:, 1:, :]`: the first rank carries
+        // `staged_first`, the proposals start on the mask ranks.
         if let Some(selector) = draft.selector.as_ref() {
-            // DFlash 2 : top-k des logits par position, puis parcours depuis l'ancre.
+            // DFlash 2: top-k of the logits per position, then walk from the anchor.
             let mut candidates = Vec::with_capacity(rows - 1);
             for row in 1..rows {
                 let state = Tensor::row(draft_states.row_slice(row)?.to_vec())?;
@@ -2616,7 +2620,7 @@ impl CausalDecoder {
         let hidden = self.final_norm.len();
         if draft.info.hidden_size != hidden {
             return Err(InferError::Dimension(format!(
-                "DFlash hidden={} incompatible avec trunk hidden={hidden}",
+                "DFlash hidden={} incompatible with trunk hidden={hidden}",
                 draft.info.hidden_size
             )));
         }
@@ -2650,14 +2654,14 @@ impl CausalDecoder {
         Ok((cache, final_state, Arc::unwrap_or_clone(captures.hidden)))
     }
 
-    /// Comme [`Self::prefill_cache_state_with_layer_capture`], mais rend les
-    /// états finaux normés de toutes les positions (`[seq, hidden]`) quand
-    /// `all_rows` est vrai, nécessaires pour semer l'historique MTP committed à
-    /// côté des captures DFlash ; sinon le prefill résident ne rend que la
-    /// dernière (le repli CPU rend toujours toutes les lignes).
-    /// Les captures rendent `(from, hidden)` : `keep_rows` borne leur queue
-    /// résidente. Le repli CPU du prefill complet ignore cette borne et rend
-    /// encore toutes les lignes avec `from = 0` ; l'appelant tronque ensuite.
+    /// Like [`Self::prefill_cache_state_with_layer_capture`], but also returns the
+    /// normed final states of all positions (`[seq, hidden]`) when
+    /// `all_rows` is true, needed to seed the committed MTP history next
+    /// to the DFlash captures; otherwise the resident prefill only returns the
+    /// last one (the CPU fallback always returns all the rows).
+    /// The captures return `(from, hidden)`: `keep_rows` bounds their resident
+    /// tail. The CPU fallback of the full prefill ignores this bound and still returns
+    /// all the rows with `from = 0`; the caller truncates afterwards.
     #[cfg(feature = "devtools")]
     pub(super) fn prefill_cache_state_with_layer_capture_all(
         &self,
@@ -2667,26 +2671,26 @@ impl CausalDecoder {
         all_rows: bool,
     ) -> Result<(CausalDecoderCache, Tensor, PrefixCaptures)> {
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         validate_capture_layer_ids(layer_ids, self.layers.len())?;
-        // Chemin rapide : le prefill résident fusionné copie les sorties des couches
-        // cibles pendant l'encodage (3 s contre ~21 s per-op sur 732 tokens). Même
-        // prefill que l'AR et le MTP du CLI, donc même trajectoire greedy.
+        // Fast path: the fused resident prefill copies the outputs of the target
+        // layers during encoding (3 s against ~21 s per-op on 732 tokens). Same
+        // prefill as the CLI's AR and MTP, hence the same greedy trajectory.
         #[cfg(gpu_metal)]
         if let Some((cache, final_hidden, captures)) = self
             .prefill_resident_cache_hidden_and_captures(
                 prompt,
                 layer_ids,
                 keep_rows,
-                // Sans historique MTP à semer, seul l'état de la dernière position
-                // sert : relire les `seq` lignes coûtait 3 × 5,4 Go à 256k.
+                // Without an MTP history to seed, only the state of the last position
+                // is used: reading back the `seq` rows cost 3 x 5.4 GB at 256k.
                 !all_rows,
                 crate::runtime_flags::prefill_resident_chunk_tokens(),
             )?
         {
             let target_hidden = captures.ok_or_else(|| {
-                InferError::Config("prefill résident sans captures de couches".to_string())
+                InferError::Config("resident prefill without layer captures".to_string())
             })?;
             let final_hidden = final_hidden.into_tensor(self.final_norm.data().len())?;
             let final_states = rms_norm(&final_hidden, &self.final_norm, self.config.rms_eps)?;
@@ -2694,7 +2698,7 @@ impl CausalDecoder {
         }
         #[cfg(not(gpu_metal))]
         let _ = (keep_rows, all_rows);
-        // Repli per-op à froid : son K/V est alloué ici, hors du prefill résident.
+        // Cold per-op fallback: its K/V is allocated here, outside the resident prefill.
         self.ensure_cold_prefill_kv_fits(prompt.len())?;
         let runtime = self.forward_runtime();
         let mut cache = self.empty_cache();
@@ -2746,13 +2750,13 @@ impl CausalDecoder {
     ) -> Result<(Tensor, Tensor)> {
         if token_ids.is_empty() {
             return Err(InferError::Dimension(
-                "capture hidden batch vide".to_string(),
+                "hidden capture batch is empty".to_string(),
             ));
         }
         validate_capture_layer_ids(layer_ids, self.layers.len())?;
         if cache.layers.len() != self.layers.len() {
             return Err(InferError::Dimension(format!(
-                "cache couches={} incompatible avec décodeur couches={}",
+                "cache layers={} incompatible with decoder layers={}",
                 cache.layers.len(),
                 self.layers.len()
             )));
@@ -2848,9 +2852,9 @@ impl CausalDecoder {
             .create(true)
             .append(true)
             .open(std::path::PathBuf::from(path))
-            .map_err(|source| InferError::Config(format!("ouverture trace MTP: {source}")))?;
+            .map_err(|source| InferError::Config(format!("MTP trace open: {source}")))?;
         file.write_all(line.as_bytes())
-            .map_err(|source| InferError::Config(format!("écriture trace MTP: {source}")))
+            .map_err(|source| InferError::Config(format!("MTP trace write: {source}")))
     }
 
     #[cfg(not(feature = "devtools"))]
@@ -2885,11 +2889,9 @@ impl CausalDecoder {
             .create(true)
             .append(true)
             .open(std::path::PathBuf::from(path))
-            .map_err(|source| {
-                InferError::Config(format!("ouverture trace verify MTP: {source}"))
-            })?;
+            .map_err(|source| InferError::Config(format!("MTP verify trace open: {source}")))?;
         file.write_all(line.as_bytes())
-            .map_err(|source| InferError::Config(format!("écriture trace verify MTP: {source}")))
+            .map_err(|source| InferError::Config(format!("MTP verify trace write: {source}")))
     }
 
     #[cfg(not(feature = "devtools"))]
@@ -2914,7 +2916,7 @@ impl CausalDecoder {
         let head = self
             .mtp
             .as_ref()
-            .ok_or_else(|| InferError::Config("forward MTP sans tête chargée".to_string()))?;
+            .ok_or_else(|| InferError::Config("MTP forward without loaded head".to_string()))?;
         self.mtp_head_forward(
             head,
             hidden,
@@ -2925,8 +2927,8 @@ impl CausalDecoder {
         )
     }
 
-    /// Forward d'une tête MTP sous un runtime donné : les oracles forcent le
-    /// CPU et comparent des têtes chargées autrement que `self.mtp`.
+    /// Forward of an MTP head under a given runtime: the oracles force the
+    /// CPU and compare heads loaded differently from `self.mtp`.
     pub(super) fn mtp_head_forward(
         &self,
         head: &MtpHead,
@@ -2940,8 +2942,8 @@ impl CausalDecoder {
             .map(|(post, _)| post)
     }
 
-    /// [`Self::mtp_head_forward`] avec l'entrée de la MLP, dont les oracles tirent
-    /// l'écart du routeur MoE.
+    /// [`Self::mtp_head_forward`] with the MLP input, from which the oracles take
+    /// the MoE router gap.
     pub(super) fn mtp_head_forward_parts(
         &self,
         head: &MtpHead,
@@ -2986,39 +2988,39 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Pré-remplit le cache K/V et renvoie les logits du dernier token du prompt.
+    /// Pre-fills the K/V cache and returns the logits of the last prompt token.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt est vide ou si un passage forward échoue.
+    /// Returns an error if the prompt is empty or if a forward pass fails.
     pub fn prefill_cache(&self, prompt: &[usize]) -> Result<(CausalDecoderCache, Tensor)> {
         let (cache, final_state) = self.prefill_cache_state(prompt)?;
         let logits = self.logits_from_final_state(&final_state)?;
         Ok((cache, logits))
     }
 
-    /// Capture le prefill Gemma 4 MoE dans un répertoire neuf (feature `devtools`).
+    /// Captures the Gemma 4 MoE prefill into a new directory (feature `devtools`).
     ///
-    /// Utilise le runtime attaché : CPU f32, ou Metal per-op avec
-    /// `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0`, sans cache de préfixe ni
-    /// snapshot disque. Aucun poids ni token n'est téléchargé.
+    /// Uses the attached runtime: CPU f32, or Metal per-op with
+    /// `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4=0`, without prefix cache or
+    /// disk snapshot. No weight or token is downloaded.
     ///
     /// # Errors
     ///
-    /// Refuse un modèle hors Gemma 4 MoE, un prefill résident fusionné, une
-    /// capture incomplète ou un répertoire déjà existant.
+    /// Rejects a non-Gemma 4 MoE model, a fused resident prefill, an
+    /// incomplete capture or an already existing directory.
     #[cfg(feature = "devtools")]
     pub fn dump_gemma4_layers(&self, prompt: &[usize], directory: &Path) -> Result<Tensor> {
         if prompt.is_empty() || !self.config.is_gemma4 || !self.config.parallel_moe {
             return Err(InferError::Config(
-                "dump réservé à un prompt Gemma 4 MoE non vide".into(),
+                "dump reserved for a non-empty Gemma 4 MoE prompt".into(),
             ));
         }
         #[cfg(gpu_metal)]
         if self.forward_runtime().metal_executor().is_some()
             && crate::runtime_flags::prefill_resident_gemma4_enabled()
         {
-            return Err(InferError::Config("dump: désactiver SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4 (chemin fusionné non instrumenté)".into()));
+            return Err(InferError::Config("dump: disable SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4 (fused path not instrumented)".into()));
         }
         let backend = "cpu-f32";
         #[cfg(gpu_metal)]
@@ -3043,22 +3045,22 @@ impl CausalDecoder {
         Ok(logits)
     }
 
-    /// Préremplit le cache sans consulter ni alimenter le prefix cache.
+    /// Prefills the cache without consulting or feeding the prefix cache.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt est vide ou si un passage forward échoue.
+    /// Returns an error if the prompt is empty or if a forward pass fails.
     pub fn prefill_cache_uncached(&self, prompt: &[usize]) -> Result<(CausalDecoderCache, Tensor)> {
         let (cache, final_state) = self.prefill_cache_state_uncached(prompt)?;
         let logits = self.logits_from_final_state(&final_state)?;
         Ok((cache, logits))
     }
 
-    /// Pré-remplit un prompt sans consulter le cache interne du décodeur.
+    /// Pre-fills a prompt without consulting the decoder's internal cache.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt est vide ou si le forward échoue.
+    /// Returns an error if the prompt is empty or if the forward fails.
     pub fn prefill_prompt_state_uncached(
         &self,
         prompt: &[usize],
@@ -3067,11 +3069,11 @@ impl CausalDecoder {
         Ok(CausalDecoderPromptState::new(cache, final_state))
     }
 
-    /// Prolonge un état de prompt avec un suffixe tokenisé.
+    /// Extends a prompt state with a tokenized suffix.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'état ou le forward du suffixe échoue.
+    /// Returns an error if the state or the suffix forward fails.
     pub fn extend_prompt_state(
         &self,
         state: &mut CausalDecoderPromptState,
@@ -3089,8 +3091,8 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Couches du prefill résident pour prolonger un préfixe jusqu'à `seq`
-    /// tokens, si le modèle et le backend le permettent.
+    /// Layers of the resident prefill to extend a prefix up to `seq`
+    /// tokens, if the model and the backend allow it.
     #[cfg(gpu_metal)]
     #[allow(clippy::type_complexity)]
     fn resident_extend_layers(
@@ -3104,8 +3106,8 @@ impl CausalDecoder {
         if !prefill_resident_enabled() || self.config.is_gemma4 {
             return None;
         }
-        // `resident_metal` comme le prefill à froid : flint n'a pas de
-        // runtime per-op Metal, mais son prefill résident prolonge un préfixe.
+        // `resident_metal` like the cold prefill: flint has no per-op Metal
+        // runtime, but its resident prefill extends a prefix.
         let metal = self.resident_metal()?;
         let spec = self.resident_prefill_spec(seq, self.final_norm.data().len())?;
         let layers = self
@@ -3118,9 +3120,9 @@ impl CausalDecoder {
             .then_some((metal, spec, layers))
     }
 
-    /// Vrai si prolonger un préfixe jusqu'à `seq` tokens passe par le prefill
-    /// résident, dont le coût par token est celui d'un prefill à froid : tout
-    /// hit de cache est alors rentable.
+    /// True if extending a prefix up to `seq` tokens goes through the resident
+    /// prefill, whose per-token cost is that of a cold prefill: any
+    /// cache hit is then worthwhile.
     pub fn prefix_extend_as_cheap_as_cold(&self, seq: usize) -> bool {
         #[cfg(gpu_metal)]
         {
@@ -3133,18 +3135,18 @@ impl CausalDecoder {
         }
     }
 
-    /// Prolonge `cache` de `suffix` par le prefill résident par morceaux : le KV
-    /// CPU du préfixe est recopié sur le GPU, l'état linéaire GPU avance en
-    /// place. Rend le hidden final non normé de chaque position du suffixe (de
-    /// la seule dernière avec `last_row_only`) et les captures de
-    /// `capture_layer_ids` (`[kept, n * hidden]`, au plus `keep_rows` lignes)
-    /// avec leur position absolue de départ. `None` :
-    /// préconditions non réunies, cache intact (repli sur l'extension en lignes).
+    /// Extends `cache` with `suffix` through the chunked resident prefill: the prefix's
+    /// CPU KV is copied to the GPU, the GPU linear state advances in
+    /// place. Returns the unnormed final hidden of each position of the suffix (of
+    /// the last one only with `last_row_only`) and the captures of
+    /// `capture_layer_ids` (`[kept, n * hidden]`, at most `keep_rows` rows)
+    /// with their absolute start position. `None`:
+    /// preconditions not met, cache intact (fall back to the row extension).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le forward résident échoue ; l'état linéaire a pu
-    /// avancer, il n'y a donc pas de repli.
+    /// Returns an error if the resident forward fails; the linear state may have
+    /// advanced, so there is no fallback.
     #[cfg(gpu_metal)]
     fn extend_cache_metal_resident(
         &self,
@@ -3158,8 +3160,8 @@ impl CausalDecoder {
             return Ok(None);
         }
         let start = cache.position;
-        // Le seuil départage le prefill résident et l'extension en lignes,
-        // que flint n'a pas : son repli est le forward CPU (~0,6 s par token).
+        // The threshold arbitrates between the resident prefill and the row extension,
+        // which flint lacks: its fallback is the CPU forward (~0.6 s per token).
         let resident_only = self.config.metal_unsupported_reason().is_some();
         let min_tokens = if resident_only {
             1
@@ -3170,21 +3172,21 @@ impl CausalDecoder {
             return Ok(None);
         }
         self.ensure_prompt_within_prefill_cap(start + suffix.len())?;
-        // Les replis ci-dessous avertissent une fois pour flint, dont
-        // l'extension retombe alors sur le forward CPU.
-        // Un KV déjà monté sur le GPU (decode résident) deviendrait périmé.
+        // The fallbacks below warn once for flint, whose
+        // extension then falls back to the CPU forward.
+        // A KV already mounted on the GPU (resident decode) would become stale.
         if cache.resident.is_some() || cache.layers.iter().any(|layer| layer.full.is_some()) {
-            return self.resident_prefill_ineligible("K/V déjà monté sur le GPU");
+            return self.resident_prefill_ineligible("K/V already mounted on the GPU");
         }
         let Some((metal, spec, layers)) = self.resident_extend_layers(start + suffix.len()) else {
-            return self.resident_prefill_ineligible("prolongement résident hors contrat");
+            return self.resident_prefill_ineligible("resident extension outside the contract");
         };
         let mut prefix_layers = Vec::with_capacity(layers.len());
         for (layer_cache, layer) in cache.layers.iter().zip(&layers) {
             prefix_layers.push(match layer.attention {
                 crate::metal_backend::PrefillAttentionLayer::Full { .. } => {
                     if layer_cache.len() != start {
-                        return self.resident_prefill_ineligible("K/V du préfixe incomplet");
+                        return self.resident_prefill_ineligible("prefix K/V incomplete");
                     }
                     crate::metal_backend::PrefillResidentPrefixLayer::Full {
                         key: layer_cache.keys.segments(),
@@ -3228,7 +3230,7 @@ impl CausalDecoder {
         for ((layer_cache, layer), layer_state) in
             cache.layers.iter_mut().zip(&layers).zip(layer_states)
         {
-            // L'état linéaire a avancé en place dans le buffer du cache.
+            // The linear state advanced in place in the cache buffer.
             if let crate::metal_backend::PrefillResidentLayerCache::Full {
                 key,
                 value,
@@ -3247,9 +3249,9 @@ impl CausalDecoder {
                     sliding_window: layer_spec.window,
                 };
                 if placement.replaces_segments() {
-                    // Vue entière de tout le K/V (préfixe recopié dans un
-                    // buffer neuf, ou prolongé en place dans le sien) : elle
-                    // remplace les segments, les snapshots gardent les leurs.
+                    // Whole view of the entire K/V (prefix copied into a
+                    // new buffer, or extended in place in its own): it
+                    // replaces the segments, the snapshots keep theirs.
                     layer_cache.replace_prefill(
                         key,
                         value,
@@ -3269,11 +3271,11 @@ impl CausalDecoder {
         )))
     }
 
-    /// Capture les états Metal attachés à un état de prompt.
+    /// Captures the Metal states attached to a prompt state.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la copie GPU du snapshot échoue.
+    /// Returns an error if the GPU copy of the snapshot fails.
     pub fn snapshot_prompt_state_metal(
         &self,
         state: &CausalDecoderPromptState,
@@ -3291,11 +3293,11 @@ impl CausalDecoder {
         }
     }
 
-    /// Copie un snapshot Metal pour le restaurer sans aliaser l'entrée cache.
+    /// Copies a Metal snapshot to restore it without aliasing the cache entry.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la copie GPU du snapshot échoue.
+    /// Returns an error if the GPU copy of the snapshot fails.
     pub fn copy_prompt_state_metal_snapshot(
         &self,
         snapshot: &CausalDecoderPromptMetalSnapshot,
@@ -3313,11 +3315,11 @@ impl CausalDecoder {
         }
     }
 
-    /// Restaure les états Metal dans un état de prompt cloné.
+    /// Restores the Metal states into a cloned prompt state.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le nombre de couches diverge ou si le blit échoue.
+    /// Returns an error if the layer count differs or if the blit fails.
     pub fn restore_prompt_state_metal(
         &self,
         state: &mut CausalDecoderPromptState,
@@ -3342,8 +3344,8 @@ impl CausalDecoder {
             .map(|(cache, final_state, _)| (cache, final_state))
     }
 
-    /// Comme [`Self::prefill_cache_state`], avec le nombre de tokens du prompt
-    /// repris du cache de préfixe.
+    /// Like [`Self::prefill_cache_state`], with the number of prompt tokens
+    /// taken from the prefix cache.
     pub(super) fn prefill_cache_state_reused(
         &self,
         prompt: &[usize],
@@ -3356,8 +3358,8 @@ impl CausalDecoder {
         prompt: &[usize],
         mode: SnapshotMode,
     ) -> Result<(CausalDecoderCache, Tensor, usize)> {
-        // NOTE: le plafond précède tout calcul GPU, y compris le prefill de
-        // l'ancre alignée et le prolongement d'une entrée du cache de préfixe.
+        // NOTE: the ceiling comes before any GPU computation, including the prefill of
+        // the aligned anchor and the extension of a prefix cache entry.
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
         let snapshot = self.snapshot_request(prompt, mode)?;
         if super::persistent_prefix_enabled() && prefix_cache_enabled() {
@@ -3378,7 +3380,7 @@ impl CausalDecoder {
         #[cfg(gpu_metal)]
         let _scratch_buffer_scope = self.scratch_buffer_scope();
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         if prefix_cache_enabled() {
             if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt)? {
@@ -3401,7 +3403,7 @@ impl CausalDecoder {
                 false,
             )?;
             state.1 = Tensor::row(final_states.last_row()?.to_vec())?;
-            // Prompt complet pour les hits exacts, sans évincer l'ancre.
+            // Full prompt for exact hits, without evicting the anchor.
             self.prefix_cache_put_with(prompt, &state, None, None, false)?;
         } else if prefix_cache_enabled() {
             self.prefix_cache_put(prompt, &state, None, None)?;
@@ -3439,11 +3441,11 @@ impl CausalDecoder {
         }
     }
 
-    /// Prefill avec historique MTP committed ; la quatrième valeur compte les
-    /// tokens du prompt repris du cache de préfixe.
-    /// `on_final_state` reçoit l'état normé de la dernière position dès qu'il
-    /// est connu, avant le semis de l'historique MTP ; s'il rend `false`, le
-    /// semis est abandonné (historique vide, rien n'entre au cache de préfixe).
+    /// Prefill with committed MTP history; the fourth value counts the
+    /// prompt tokens taken from the prefix cache.
+    /// `on_final_state` receives the normed state of the last position as soon as it
+    /// is known, before the MTP history seed; if it returns `false`, the
+    /// seed is abandoned (empty history, nothing enters the prefix cache).
     pub(super) fn prefill_cache_state_with_mtp_history(
         &self,
         prompt: &[usize],
@@ -3452,8 +3454,8 @@ impl CausalDecoder {
         self.prefill_cache_state_with_mtp_history_split(prompt, on_final_state, true)
     }
 
-    /// Corps de [`Self::prefill_cache_state_with_mtp_history`] ; `split`
-    /// calcule un prompt à froid en deux temps, ancre puis queue.
+    /// Body of [`Self::prefill_cache_state_with_mtp_history`]; `split`
+    /// computes a cold prompt in two steps, anchor then tail.
     fn prefill_cache_state_with_mtp_history_split(
         &self,
         prompt: &[usize],
@@ -3461,7 +3463,7 @@ impl CausalDecoder {
         split: bool,
     ) -> Result<(CausalDecoderCache, Tensor, LayerKvCache, usize)> {
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         let snapshot = self.snapshot_request(prompt, SnapshotMode::MtpCommitted)?;
         if super::persistent_prefix_enabled() && prefix_cache_enabled() {
@@ -3490,14 +3492,14 @@ impl CausalDecoder {
                     prompt.len(),
                 ));
             }
-            eprintln!("state_snapshot refusé : historique MTP absent; prefill normal");
+            eprintln!("state_snapshot refused: MTP history absent; normal prefill");
         }
         if prefix_cache_enabled() {
-            // Après redémarrage ou éviction RAM, le tour suivant d'un agent
-            // prolonge le prompt : sa clé exacte n'est jamais sur SSD. La
-            // frontière alignée la plus longue passe par le cache RAM, qui la
-            // prolonge comme un hit mémoire.
-            // ponytail: un hit RAM plus court, consulté avant, reste préféré.
+            // After a restart or a RAM eviction, an agent's next turn
+            // extends the prompt: its exact key is never on SSD. The
+            // longest aligned boundary goes through the RAM cache, which
+            // extends it like a memory hit.
+            // ponytail: a shorter RAM hit, consulted beforehand, is still preferred.
             let (align, tail) = self.prefix_align_policy(prompt.len()).unwrap_or((1, 0));
             let shorter = &prompt[..prompt.len().saturating_sub(tail.max(1))];
             if let Some(state) =
@@ -3516,8 +3518,8 @@ impl CausalDecoder {
                 return Ok(hit);
             }
         }
-        // L'ancre passe par le même prefill (et entre au cache), la queue par
-        // l'extension de l'entrée ainsi créée.
+        // The anchor goes through the same prefill (and enters the cache), the tail through
+        // the extension of the entry thus created.
         if let Some(anchor) = (split && prefix_cache_enabled())
             .then(|| self.prefix_anchor(prompt.len(), 0))
             .flatten()
@@ -3560,12 +3562,12 @@ impl CausalDecoder {
         #[cfg(not(gpu_metal))]
         let trace_setup = false;
         let t_main = trace_setup.then(Instant::now);
-        // Chemin rapide : le prefill principal MTP passait par la boucle per-op
-        // `forward_prefill` (≈ 2× l'AR), alors que l'AR emprunte le prefill résident
-        // fusionné. On route le prefill principal MTP par ce MÊME chemin rapide et
-        // on dérive les états normés de TOUTES les positions (nécessaires au seed de
-        // l'historique MTP committed) depuis le hidden final résident. Repli per-op
-        // si le chemin résident décline (préconditions) ou par coupe-circuit.
+        // Fast path: the main MTP prefill went through the per-op loop
+        // `forward_prefill` (about 2x the AR), whereas the AR takes the fused
+        // resident prefill. The main MTP prefill is routed through that SAME fast path and
+        // the normed states of ALL positions (needed to seed the committed
+        // MTP history) are derived from the resident final hidden. Per-op fallback
+        // if the resident path declines (preconditions) or through the circuit breaker.
         let (cache, final_states) = {
             #[cfg(gpu_metal)]
             let resident = if mtp_prefill_resident_enabled() {
@@ -3576,8 +3578,8 @@ impl CausalDecoder {
             #[cfg(not(gpu_metal))]
             let resident: Option<(CausalDecoderCache, Tensor)> = None;
             match resident {
-                // Hidden lu en place : la norme finale de tout le prompt passe
-                // au semis GPU, seule la dernière ligne est normée ici.
+                // Hidden read in place: the final norm of the whole prompt goes
+                // to the GPU seed, only the last row is normed here.
                 #[cfg(gpu_metal)]
                 Some((cache, crate::metal_backend::PrefillKvRows::Shared(raw)))
                     if crate::runtime_flags::mtp_seed_gpu_enabled() =>
@@ -3592,7 +3594,7 @@ impl CausalDecoder {
                     (cache, PromptStates::Normed(final_states))
                 }
                 None => {
-                    // Repli per-op à froid : K/V alloué ici, hors du prefill résident.
+                    // Cold per-op fallback: K/V allocated here, outside the resident prefill.
                     self.ensure_cold_prefill_kv_fits(prompt.len())?;
                     let runtime = self.forward_runtime();
                     let mut cache = self.empty_cache();
@@ -3618,7 +3620,7 @@ impl CausalDecoder {
             #[cfg(gpu_metal)]
             PromptStates::Raw(raw) => {
                 let last = raw.as_slice().len().checked_sub(hidden).ok_or_else(|| {
-                    InferError::Dimension("prefill MTP sans ligne finale".to_string())
+                    InferError::Dimension("MTP prefill without final row".to_string())
                 })?;
                 let row = Tensor::row(raw.as_slice()[last..].to_vec())?;
                 rms_norm(&row, &self.final_norm, self.config.rms_eps)?
@@ -3673,10 +3675,10 @@ impl CausalDecoder {
         Ok((state.0, state.1, mtp_history, 0))
     }
 
-    /// Sème l'historique MTP committed en un forward batché de la tête : la ligne
-    /// `i` de `states` (état final normé d'une position) est appariée au token `i`
-    /// qui la suit. Même calcul que [`Self::mtp_forward_post_hidden`] répété, sans
-    /// le MLP final dont seul le cache K/V d'attention importe ici.
+    /// Seeds the committed MTP history in one batched forward of the head: row
+    /// `i` of `states` (normed final state of a position) is paired with token `i`
+    /// that follows it. Same computation as [`Self::mtp_forward_post_hidden`] repeated, without
+    /// the final MLP, of which only the attention K/V cache matters here.
     fn seed_mtp_history_batched(
         &self,
         states: &[f32],
@@ -3693,9 +3695,9 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Sème l'historique depuis le hidden final non normé `raw` (vue du buffer
-    /// du prefill), norme finale comprise, sur le GPU. `false` : semis GPU
-    /// indisponible pour cette tête, historique intact.
+    /// Seeds the history from the unnormed final hidden `raw` (view of the buffer
+    /// of the prefill), final norm included, on the GPU. `false`: GPU seed
+    /// unavailable for this head, history intact.
     #[cfg(gpu_metal)]
     pub(super) fn seed_mtp_history_raw(
         &self,
@@ -3715,8 +3717,8 @@ impl CausalDecoder {
                 final_norm: &self.final_norm,
             };
             if !self.seed_mtp_history_chunk_metal(metal, head, states, chunk, history)? {
-                // L'éligibilité ne dépend que de la tête : seul le premier bloc
-                // peut refuser, avant toute écriture.
+                // Eligibility only depends on the head: only the first block
+                // can refuse, before any write.
                 return Ok(false);
             }
         }
@@ -3735,11 +3737,11 @@ impl CausalDecoder {
         let head = self
             .mtp
             .as_ref()
-            .ok_or_else(|| InferError::Config("forward MTP sans tête chargée".to_string()))?;
+            .ok_or_else(|| InferError::Config("MTP forward without loaded head".to_string()))?;
         let hidden = self.final_norm.data().len();
         if states.len() != tokens.len() * hidden {
             return Err(InferError::Dimension(format!(
-                "semis MTP : {} états pour {} tokens",
+                "MTP seed: {} states for {} tokens",
                 states.len() / hidden.max(1),
                 tokens.len()
             )));
@@ -3757,10 +3759,10 @@ impl CausalDecoder {
         self.seed_mtp_history_chunk_cpu(head, states, tokens, history)
     }
 
-    /// Chemin de référence du semis par opérations séparées (repli et oracle de
-    /// [`Self::seed_mtp_history_chunk_metal`]) ; le FC et K/V passent par
-    /// les projections Metal quand elles existent : la dérive mesurée par le
-    /// test d'oracle porte sur les normes, RoPE et le GEMM tuilé.
+    /// Reference path of the seed through separate operations (fallback and oracle of
+    /// [`Self::seed_mtp_history_chunk_metal`]); the FC and K/V go through
+    /// the Metal projections when they exist: the drift measured by the
+    /// oracle test is on the norms, RoPE and the tiled GEMM.
     pub(super) fn seed_mtp_history_chunk_cpu(
         &self,
         head: &MtpHead,
@@ -3791,10 +3793,10 @@ impl CausalDecoder {
         )
     }
 
-    /// Variante Metal de [`Self::seed_mtp_history_chunk`] : un command buffer par
-    /// bloc au lieu de normes CPU et de trois allers-retours GPU. Rend `false`,
-    /// sans rien écrire, quand la tête sort du contrat des kernels (RoPE non
-    /// rotate-half, échelle de position, fenêtre, K=V, biais) ; le CPU sème alors.
+    /// Metal variant of [`Self::seed_mtp_history_chunk`]: one command buffer per
+    /// block instead of CPU norms and three GPU round trips. Returns `false`,
+    /// writing nothing, when the head is outside the kernel contract (RoPE not
+    /// rotate-half, position scale, window, K=V, bias); the CPU then seeds.
     #[cfg(gpu_metal)]
     pub(super) fn seed_mtp_history_chunk_metal(
         &self,
@@ -3868,7 +3870,7 @@ impl CausalDecoder {
         let head_dim = attention
             .head_dim
             .or(self.config.head_dim)
-            .ok_or_else(|| InferError::Dimension("head_dim manquant (semis MTP)".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing (MTP seed)".to_string()))?;
         let rope_dims = attention
             .rope_dims
             .or(self.config.rope_dims)
@@ -3905,15 +3907,15 @@ impl CausalDecoder {
         )))
     }
 
-    /// Le semis consomme chaque hidden avant réutilisation du scratch. Les
-    /// snapshots de préfixe partagent le K/V figé, comme celui du tronc.
-    /// Avec `layer_ids` non vide (prefill DFlash), rend aussi les captures de
-    /// ces couches bornées à `keep_rows`, sans relire ni normer les états de
-    /// toutes les positions.
+    /// The seed consumes each hidden before the scratch is reused. The
+    /// prefix snapshots share the frozen K/V, like the trunk's.
+    /// With non-empty `layer_ids` (DFlash prefill), also returns the captures of
+    /// these layers bounded to `keep_rows`, without reading back or norming the states of
+    /// all positions.
     #[cfg(gpu_metal)]
     #[expect(
         clippy::type_complexity,
-        reason = "cache, état final, captures facultatives et historique MTP"
+        reason = "cache, final state, optional captures and MTP history"
     )]
     fn prefill_resident_with_mtp_history(
         &self,
@@ -3936,7 +3938,7 @@ impl CausalDecoder {
         {
             return Ok(None);
         }
-        // Sans couche cible (MTP seul), aucune capture n'est demandée.
+        // Without a target layer (MTP alone), no capture is requested.
         if !layer_ids.is_empty() {
             validate_capture_layer_ids(layer_ids, self.layers.len())?;
         }
@@ -3988,7 +3990,7 @@ impl CausalDecoder {
         Ok(Some((cache, state, captures, history)))
     }
 
-    /// KV de l'historique MTP committed à partir des lignes du semis GPU.
+    /// KV of the committed MTP history from the rows of the GPU seed.
     #[cfg(gpu_metal)]
     fn mtp_history_from_seed(
         &self,
@@ -4016,9 +4018,9 @@ impl CausalDecoder {
         Ok(history)
     }
 
-    /// FC de la tête sur un bloc du semis. Côté Metal, la projection batchée
-    /// passe par le GEMM tuilé au lieu du qmv ligne à ligne de `forward`, qui
-    /// redéquantifiait le poids pour chaque ligne du bloc.
+    /// FC of the head on a seed block. On Metal, the batched projection
+    /// goes through the tiled GEMM instead of the row-by-row qmv of `forward`, which
+    /// dequantized the weight again for each row of the block.
     fn seed_mtp_fc(
         &self,
         fc: &crate::linear::Linear,
@@ -4033,10 +4035,10 @@ impl CausalDecoder {
         fc.forward_with_runtime(input, runtime)
     }
 
-    /// `(alignement, suffixe minimal)` des reprises du cache de préfixe pour un
-    /// prompt de `len` tokens, quand son extension passe par le prefill
-    /// résident (cf. [`crate::runtime_flags::prefix_align`]). `None` :
-    /// reprise à toute longueur, comme avant l'alignement.
+    /// `(alignment, minimal suffix)` of the prefix cache resumes for a
+    /// prompt of `len` tokens, when its extension goes through the resident
+    /// prefill (see [`crate::runtime_flags::prefix_align`]). `None`:
+    /// resume at any length, as before the alignment.
     fn prefix_align_policy(&self, len: usize) -> Option<(usize, usize)> {
         #[cfg(gpu_metal)]
         {
@@ -4051,20 +4053,20 @@ impl CausalDecoder {
         }
     }
 
-    /// Ancre d'un prompt de `len` tokens repris depuis `from` : la plus grande
-    /// longueur alignée suivie d'au moins le suffixe minimal, elle-même à au
-    /// moins un suffixe minimal de `from`. Le prompt est calculé en deux temps,
-    /// ancre puis queue. L'ancre entre au cache pour les extensions, le prompt
-    /// complet pour les hits exacts : la requête suivante
-    /// qui la prolonge refait les mêmes calculs que son prefill à froid.
+    /// Anchor of a prompt of `len` tokens resumed from `from`: the largest
+    /// aligned length followed by at least the minimal suffix, itself at
+    /// least a minimal suffix away from `from`. The prompt is computed in two steps,
+    /// anchor then tail. The anchor enters the cache for extensions, the full prompt
+    /// for exact hits: the next request
+    /// that extends it redoes the same computations as its cold prefill.
     fn prefix_anchor(&self, len: usize, from: usize) -> Option<usize> {
         let (align, tail) = self.prefix_align_policy(len)?;
         let anchor = len.checked_sub(tail)? / align * align;
         (anchor >= from + tail).then_some(anchor)
     }
 
-    /// Hit du cache de préfixe prolongé jusqu'à `prompt`, avec le nombre de
-    /// tokens repris de l'entrée.
+    /// Prefix cache hit extended up to `prompt`, with the number of
+    /// tokens taken from the entry.
     #[allow(clippy::type_complexity)]
     fn prefix_cache_get(
         &self,
@@ -4092,9 +4094,9 @@ impl CausalDecoder {
                 output.1 = Tensor::row(final_states.last_row()?.to_vec())?;
                 captures = carry_captures(captures, suffix_captures, keep.clone(), covered, end);
                 covered = end;
-                // Les longueurs alignées (l'ancre comprise) servent aux
-                // extensions ; le prompt complet, calculé comme à froid, aux
-                // hits exacts, sans évincer son ancre.
+                // The aligned lengths (anchor included) serve
+                // extensions; the full prompt, computed like a cold one, serves
+                // exact hits, without evicting its anchor.
                 let aligned = policy.is_none_or(|(align, _)| end % align == 0);
                 if aligned || end == prompt.len() {
                     self.prefix_cache_put_with(
@@ -4110,10 +4112,10 @@ impl CausalDecoder {
         Ok(Some((output, cached_len)))
     }
 
-    /// Couches et fenêtre des captures DFlash à prolonger quand un autre chemin
-    /// (MTP, AR) étend une entrée qui en porte. Sans elles, l'entrée prolongée
-    /// remplace celle du tour DFlash et le tour DFlash suivant repart d'un
-    /// prefill complet (alternance du routage par classe de prompt).
+    /// Layers and window of the DFlash captures to extend when another path
+    /// (MTP, AR) extends an entry that carries them. Without them, the extended entry
+    /// replaces that of the DFlash turn and the next DFlash turn restarts from a
+    /// full prefill (alternation of routing by prompt class).
     #[cfg(all(gpu_metal, feature = "devtools"))]
     fn dflash_capture_window(
         &self,
@@ -4140,15 +4142,15 @@ impl CausalDecoder {
         None
     }
 
-    /// Variante DFlash de [`Self::prefix_cache_get`] : exige une entrée portant
-    /// les captures de `layer_ids` et prolonge état et captures sur le suffixe
-    /// par le prefill résident borné par défaut, avec le forward per-op en repli.
-    /// Rend `(cache, état final, captures, from)` avec les captures bornées aux
-    /// `keep_rows` dernières positions, partagées pour un hit exact sans troncature.
+    /// DFlash variant of [`Self::prefix_cache_get`]: requires an entry carrying
+    /// the captures of `layer_ids` and extends state and captures over the suffix
+    /// through the bounded resident prefill by default, with the per-op forward as fallback.
+    /// Returns `(cache, final state, captures, from)` with the captures bounded to the
+    /// last `keep_rows` positions, shared for an exact hit without truncation.
     #[cfg(feature = "devtools")]
     #[expect(
         clippy::type_complexity,
-        reason = "état du cache, état final, captures partagées et position absolue"
+        reason = "cache state, final state, shared captures and absolute position"
     )]
     pub(super) fn prefix_cache_get_with_captures(
         &self,
@@ -4161,9 +4163,9 @@ impl CausalDecoder {
         else {
             return Ok(None);
         };
-        // Même couches et captures couvrant toute la fenêtre demandée
-        // (`prompt.len() - keep_rows ..`) ; sinon l'entrée vient d'un drafter à
-        // fenêtre plus courte et le prefill complet la remplace.
+        // Same layers and captures covering the whole requested window
+        // (`prompt.len() - keep_rows ..`); otherwise the entry comes from a drafter with a
+        // shorter window and the full prefill replaces it.
         if captures.layer_ids != layer_ids || captures.from > prompt.len().saturating_sub(keep_rows)
         {
             return Ok(None);
@@ -4190,14 +4192,14 @@ impl CausalDecoder {
         .map(|(captures, _)| Some((output.0, output.1, captures.hidden, captures.from)))
     }
 
-    /// Prolonge un état couvrant `prompt[..cached_len]`, ses captures DFlash et
-    /// son éventuel historique MTP jusqu'à `prompt`, en passant par l'ancre
-    /// (seule insérée au cache quand elle existe). Rend les captures et
-    /// l'historique finaux.
+    /// Extends a state covering `prompt[..cached_len]`, its DFlash captures and
+    /// its possible MTP history up to `prompt`, going through the anchor
+    /// (only inserted in the cache when it exists). Returns the captures and
+    /// the final history.
     #[cfg(feature = "devtools")]
     #[expect(
         clippy::too_many_arguments,
-        reason = "état, captures, historique et fenêtre du drafter"
+        reason = "state, captures, history and drafter window"
     )]
     fn extend_capture_entry(
         &self,
@@ -4222,10 +4224,10 @@ impl CausalDecoder {
                 true,
             )?;
             let suffix_captures = suffix_hidden.ok_or_else(|| {
-                InferError::Config("extension DFlash sans captures de couches".to_string())
+                InferError::Config("DFlash extension without layer captures".to_string())
             })?;
-            // Entrée semée par un prefill DFlash avec bascule : l'historique MTP
-            // suit le suffixe, pour que le repli MTP après bascule retrouve l'entrée.
+            // Entry seeded by a DFlash prefill with switch: the MTP history
+            // follows the suffix, so that the MTP fallback after the switch finds the entry again.
             history = history
                 .map(|mut history| {
                     self.extend_mtp_history_suffix(&output.1, &final_states, suffix, &mut history)?;
@@ -4235,8 +4237,8 @@ impl CausalDecoder {
             output.1 = Tensor::row(final_states.last_row()?.to_vec())?;
             captures = stitch_captures(captures, suffix_captures, covered, end, keep_rows)?;
             covered = end;
-            // Ancres et longueurs alignées pour les extensions, prompt
-            // complet pour les hits exacts (sans évincer son ancre).
+            // Anchors and aligned lengths for extensions, full prompt
+            // for exact hits (without evicting its anchor).
             let aligned = policy.is_none_or(|(align, _)| end % align == 0);
             if aligned || end == prompt.len() {
                 self.prefix_cache_put_with(
@@ -4251,10 +4253,10 @@ impl CausalDecoder {
         Ok((captures, history))
     }
 
-    /// Comme [`Self::prefill_cache_state_with_layer_capture`], via le cache de
-    /// préfixe (hit exact, extension résidente ou per-op du suffixe, sinon prefill complet
-    /// puis insertion). Les captures rendues couvrent `from..prompt.len()`, au
-    /// plus `keep_rows` positions ; `from` est la quatrième valeur.
+    /// Like [`Self::prefill_cache_state_with_layer_capture`], through the prefix
+    /// cache (exact hit, resident or per-op extension of the suffix, otherwise full prefill
+    /// then insertion). The returned captures cover `from..prompt.len()`, at
+    /// most `keep_rows` positions; `from` is the fourth value.
     #[cfg(feature = "devtools")]
     pub(in crate::decoder) fn prefill_cache_state_with_layer_capture_cached(
         &self,
@@ -4313,16 +4315,14 @@ impl CausalDecoder {
                     return Ok((pair.0, pair.1, captures.hidden, captures.from));
                 }
             }
-            eprintln!(
-                "state_snapshot refusé : captures ou historique DFlash absents; prefill normal"
-            );
+            eprintln!("state_snapshot refused: DFlash captures or history absent; normal prefill");
         }
         let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
         let started = Instant::now();
-        // NOTE: la lecture du cache de préfixe rend les captures mais pas son
-        // historique MTP : un prefill complet garantit une publication DFlash
-        // complète. Après un hit disque, réinsérer aussi cet historique permet
-        // les extensions de préfixe et la bascule vers MTP hors mode instantané.
+        // NOTE: reading the prefix cache returns the captures but not its
+        // MTP history: a full prefill guarantees a complete DFlash publication.
+        // After a disk hit, reinserting this history too enables prefix extensions
+        // and the switch to MTP outside instant mode.
         if snapshot.is_none() && prefix_cache_enabled() {
             if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
                 if profile {
@@ -4336,16 +4336,16 @@ impl CausalDecoder {
                 return Ok(hit);
             }
         }
-        // Lu une seule fois : `dflash_switch_min` relit l'environnement à chaque
-        // appel, le semis doit voir la même décision que le prefill.
+        // Read once: `dflash_switch_min` rereads the environment at each
+        // call, the seed must see the same decision as the prefill.
         let needs_history = self.dflash_switch_needs_history();
         let anchor = prefix_cache_enabled()
             .then(|| self.prefix_anchor(prompt.len(), 0))
             .flatten();
         let head = &prompt[..anchor.unwrap_or(prompt.len())];
-        // Semis sur GPU pendant le prefill (comme MTP committed) : le semis CPU
-        // depuis les états normés de toutes les positions coûtait +5,7 % de
-        // prefill à 32k (16 novembre).
+        // Seed on GPU during the prefill (like committed MTP): the CPU seed
+        // from the normed states of all positions cost +5.7 % of
+        // prefill at 32k (16 November).
         #[cfg(gpu_metal)]
         let fused = if needs_history {
             self.prefill_resident_with_mtp_history(head, layer_ids, keep_rows)?
@@ -4416,10 +4416,10 @@ impl CausalDecoder {
         Ok((state.0, state.1, captures.hidden, captures.from))
     }
 
-    /// Variante committed de [`Self::prefix_cache_get`] : exige une entrée avec
-    /// historique MTP et prolonge cet historique sur le suffixe avec les états
-    /// finaux du forward d'extension (l'état de la dernière position couverte est
-    /// l'état final de l'entrée).
+    /// Committed variant of [`Self::prefix_cache_get`]: requires an entry with
+    /// MTP history and extends this history over the suffix with the final states
+    /// of the extension forward (the state of the last covered position is
+    /// the final state of the entry).
     fn prefix_cache_get_with_mtp_history(
         &self,
         prompt: &[usize],
@@ -4441,9 +4441,9 @@ impl CausalDecoder {
         .map(Some)
     }
 
-    /// Prolonge un état couvrant `prompt[..cached_len]` et son historique MTP
-    /// jusqu'à `prompt`, en passant par l'ancre (seule insérée au cache quand
-    /// elle existe).
+    /// Extends a state covering `prompt[..cached_len]` and its MTP history
+    /// up to `prompt`, going through the anchor (only inserted in the cache when
+    /// it exists).
     fn extend_mtp_entry(
         &self,
         mut output: (CausalDecoderCache, Tensor),
@@ -4475,8 +4475,8 @@ impl CausalDecoder {
                 output.1 = final_state;
                 captures = carry_captures(captures, suffix_captures, keep.clone(), covered, end);
                 covered = end;
-                // Ancres et longueurs alignées pour les extensions, prompt
-                // complet pour les hits exacts (sans évincer son ancre).
+                // Anchors and aligned lengths for extensions, full prompt
+                // for exact hits (without evicting its anchor).
                 let aligned = policy.is_none_or(|(align, _)| end % align == 0);
                 if aligned || end == prompt.len() {
                     self.prefix_cache_put_with(
@@ -4494,10 +4494,10 @@ impl CausalDecoder {
         Ok((output.0, output.1, history, cached_len))
     }
 
-    /// Prolonge l'historique MTP committed d'une entrée sur `suffix` : l'état de
-    /// la dernière position couverte (`previous_final_state`) est apparié au
-    /// premier token du suffixe, puis les états du forward d'extension aux
-    /// suivants (la dernière position n'a pas encore de token suivant).
+    /// Extends the committed MTP history of an entry over `suffix`: the state of
+    /// the last covered position (`previous_final_state`) is paired with the
+    /// first token of the suffix, then the states of the extension forward with the
+    /// following ones (the last position has no next token yet).
     fn extend_mtp_history_suffix(
         &self,
         previous_final_state: &Tensor,
@@ -4511,11 +4511,11 @@ impl CausalDecoder {
         self.seed_mtp_history_batched(&states, suffix, history)
     }
 
-    /// Vrai si le prefill DFlash doit semer l'historique MTP committed : bascule
-    /// armée, ou routage par classe de prompt, dont le tour MTP suivant prolonge
-    /// l'entrée DFlash au lieu de repartir d'un prefill complet. Sans cet
-    /// historique, MTP reprendrait l'entrée en historique frais, 26 % plus lent
-    /// en decode (P1, P2, 16 novembre).
+    /// True if the DFlash prefill must seed the committed MTP history: switch
+    /// armed, or routing by prompt class, whose next MTP turn extends
+    /// the DFlash entry instead of restarting from a full prefill. Without this
+    /// history, MTP would take the entry back with a fresh history, 26 % slower
+    /// in decode (P1, P2, 16 November).
     #[cfg(feature = "devtools")]
     fn dflash_switch_needs_history(&self) -> bool {
         self.mtp.is_some()
@@ -4523,15 +4523,15 @@ impl CausalDecoder {
             && mtp_history_policy() == MtpHistoryPolicy::Committed
     }
 
-    /// Historique MTP committed semé par le prefill DFlash quand la bascule
-    /// (`SARAGOSSA_RUST_DFLASH_SWITCH_MIN`) est active : le repli MTP après
-    /// bascule retrouve alors l'entrée du cache de préfixe au lieu de re-préremplir
-    /// prompt + généré. Appelé seulement quand
-    /// [`Self::dflash_switch_needs_history`] est vrai.
+    /// Committed MTP history seeded by the DFlash prefill when the switch
+    /// (`SARAGOSSA_RUST_DFLASH_SWITCH_MIN`) is active: the MTP fallback after the
+    /// switch then finds the prefix cache entry instead of re-prefilling
+    /// prompt + generated. Called only when
+    /// [`Self::dflash_switch_needs_history`] is true.
     ///
-    /// NOTE: semé aussi pour une requête avec stop sequences, pour laquelle la
-    /// boucle résidente coupe pourtant la bascule ; le prefill ne voit pas les
-    /// options et l'entrée reste utile aux requêtes suivantes du même préfixe.
+    /// NOTE: also seeded for a request with stop sequences, for which the
+    /// resident loop nevertheless cuts the switch; the prefill does not see the
+    /// options and the entry stays useful for later requests with the same prefix.
     #[cfg(feature = "devtools")]
     pub(super) fn dflash_switch_mtp_history(
         &self,
@@ -4542,7 +4542,7 @@ impl CausalDecoder {
         let seeded = prompt.len().saturating_sub(1);
         if final_states.data().len() < seeded * hidden {
             return Err(InferError::Dimension(format!(
-                "historique MTP de bascule : {} valeurs d'états finaux, {} attendues",
+                "switch MTP history: {} final-state values, {} expected",
                 final_states.data().len(),
                 seeded * hidden
             )));
@@ -4556,11 +4556,11 @@ impl CausalDecoder {
         Ok(history)
     }
 
-    /// Plus longue entrée du prefix cache couvrant un préfixe de `prompt`, état
-    /// linear-attn Metal restauré. Renvoie l'état, la longueur couverte et
-    /// l'historique MTP s'il a été enregistré ; `with_mtp_history` rend une entrée
-    /// sans historique invisible. Les captures sont bornées à `capture_keep_rows`
-    /// avant copie, même si l'entrée a été enregistrée sans borne.
+    /// Longest prefix cache entry covering a prefix of `prompt`, Metal
+    /// linear-attn state restored. Returns the state, the covered length and
+    /// the MTP history if it was recorded; `with_mtp_history` makes an entry
+    /// without history invisible. The captures are bounded to `capture_keep_rows`
+    /// before copying, even if the entry was recorded without a bound.
     #[allow(clippy::type_complexity)]
     pub(super) fn prefix_cache_hit(
         &self,
@@ -4577,13 +4577,13 @@ impl CausalDecoder {
     > {
         #[cfg(gpu_metal)]
         let cheap_extend = self.prefix_extend_as_cheap_as_cold(prompt.len());
-        // Une extension ne repart que d'une entrée alignée, suivie d'au moins
-        // `tail` tokens : sinon elle diffère du prefill à froid.
+        // An extension only restarts from an aligned entry, followed by at least
+        // `tail` tokens: otherwise it differs from the cold prefill.
         let align_policy = self.prefix_align_policy(prompt.len());
         let mut cache = self
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
         let Some(index) = longest_prefix_entry_index_where(&cache.entries, prompt, |len| {
             align_policy.is_none_or(|(align, tail)| {
                 len == prompt.len() || (len % align == 0 && prompt.len() - len >= tail)
@@ -4599,15 +4599,15 @@ impl CausalDecoder {
         {
             return Ok(None);
         }
-        // ponytail: le suffixe coûte 31 ms par token en per-op et 5 à 9 ms en
-        // lignes résidentes (nuit du 20 au 21 octobre, 27B 4 bits) contre 4 à 5 ms
-        // pour le prefill résident complet : au-delà d'un huitième (per-op) ou de
-        // la moitié (lignes) du prompt à recalculer, repartir de zéro est plus rapide.
-        // Quand l'extension passe par le prefill résident (coût par token d'un
-        // prefill à froid, mêmes conditions que `extend_cache_metal_resident` :
-        // une entrée clonée n'a ni arène ni KV monté, son état linéaire est
-        // restauré), tout hit est rentable : un tour de conversation qui double
-        // le prompt reprend quand même son préfixe.
+        // ponytail: the suffix costs 31 ms per token per-op and 5 to 9 ms in
+        // resident rows (night of 20 to 21 October, 27B 4-bit) against 4 to 5 ms
+        // for the full resident prefill: beyond an eighth (per-op) or
+        // half (rows) of the prompt to recompute, restarting from zero is faster.
+        // When the extension goes through the resident prefill (per-token cost of a
+        // cold prefill, same conditions as `extend_cache_metal_resident`:
+        // a cloned entry has neither arena nor mounted KV, its linear state is
+        // restored), every hit is worthwhile: a conversation turn that doubles
+        // the prompt still resumes its prefix.
         #[cfg(gpu_metal)]
         {
             let suffix = prompt.len() - cache.entries[index].tokens.len();
@@ -4649,20 +4649,20 @@ impl CausalDecoder {
         Ok(Some((output, cached_len, history, captures)))
     }
 
-    /// Forward batché d'un suffixe sur un cache CPU (hit du cache de préfixe,
-    /// état de prompt de serve). Sur Metal, une arène résidente temporaire est
-    /// seedée depuis le KV CPU pour que `next_final_states_batched*` prenne le
-    /// chemin de vérification en lignes (kernels de decode fusionnés) au lieu du
-    /// forward per-op (31 ms par token) ; les lignes K/V ajoutées sont relues vers
-    /// le cache CPU et l'arène libérée : le cache rendu reste seedable par le
-    /// decode qui suit. Rend les états finaux normés de toutes les positions du
-    /// suffixe (`[suffix, hidden]`) et, si `layer_ids` est donné, les captures des
-    /// couches cibles avec leur position absolue de départ. Le chemin résident
-    /// les borne aux `keep_rows` dernières lignes ; le repli les rend entières.
-    /// Au-delà de
-    /// `prefix_extend_resident_min_tokens`, le prefill résident par morceaux
-    /// remplace les lignes. Sans `all_states`, seul l'état de la dernière
-    /// position est rendu (`[1, hidden]`), quel que soit le chemin.
+    /// Batched forward of a suffix on a CPU cache (prefix cache hit,
+    /// serve prompt state). On Metal, a temporary resident arena is
+    /// seeded from the CPU KV so that `next_final_states_batched*` takes the
+    /// row verification path (fused decode kernels) instead of the
+    /// per-op forward (31 ms per token); the added K/V rows are read back to
+    /// the CPU cache and the arena is released: the returned cache stays seedable by the
+    /// decode that follows. Returns the normed final states of all positions of the
+    /// suffix (`[suffix, hidden]`) and, if `layer_ids` is given, the captures of the
+    /// target layers with their absolute start position. The resident path
+    /// bounds them to the last `keep_rows` rows; the fallback returns them whole.
+    /// Beyond
+    /// `prefix_extend_resident_min_tokens`, the chunked resident prefill
+    /// replaces the rows. Without `all_states`, only the state of the last
+    /// position is returned (`[1, hidden]`), whatever the path.
     fn forward_suffix_batched(
         &self,
         cache: &mut CausalDecoderCache,
@@ -4672,9 +4672,7 @@ impl CausalDecoder {
         all_states: bool,
     ) -> Result<(Tensor, Option<PrefixCaptures>)> {
         if suffix.is_empty() {
-            return Err(InferError::Dimension(
-                "extension de préfixe vide".to_string(),
-            ));
+            return Err(InferError::Dimension("empty prefix extension".to_string()));
         }
         let capture_from = cache.position;
         #[cfg(not(gpu_metal))]
@@ -4717,7 +4715,7 @@ impl CausalDecoder {
         #[cfg(test)]
         record_prefix_extend(suffix.len(), resident);
         let setup_elapsed = started.elapsed();
-        // Sans arène le forward per-op traite tout le suffixe d'un coup, comme avant.
+        // Without an arena the per-op forward processes the whole suffix at once, as before.
         let chunk = if resident {
             prefix_extend_rows()
         } else {
@@ -4725,7 +4723,7 @@ impl CausalDecoder {
         };
         let hidden = self.final_norm.data().len();
         let mut states = Vec::with_capacity(suffix.len() * hidden);
-        #[allow(unused_mut)] // Muté uniquement par la capture DFlash (devtools).
+        #[allow(unused_mut)] // Mutated only by the DFlash capture (devtools).
         let mut captures =
             layer_ids.map(|ids| Vec::with_capacity(suffix.len() * ids.len() * hidden));
         for part in suffix.chunks(chunk) {
@@ -4742,7 +4740,7 @@ impl CausalDecoder {
                 #[cfg(not(feature = "devtools"))]
                 Some(_) => {
                     return Err(InferError::Config(
-                        "captures de couches hors devtools".to_string(),
+                        "layer captures outside devtools".to_string(),
                     ));
                 }
                 None => {
@@ -4782,11 +4780,11 @@ impl CausalDecoder {
         ))
     }
 
-    /// Vrai si l'extension d'un préfixe peut passer par le chemin résident en
-    /// lignes : flag posé, decode résident complet supporté (flags, Metal,
-    /// couches) et porte d'attention en sortie, exigée par la vérification
-    /// batchée des couches full-attn denses. Reste la garde mémoire du setup,
-    /// évaluée à l'allocation de l'arène.
+    /// True if the extension of a prefix can go through the resident row
+    /// path: flag set, full resident decode supported (flags, Metal,
+    /// layers) and output attention gate, required by the batched
+    /// verification of the dense full-attn layers. The setup's memory guard remains,
+    /// evaluated at arena allocation.
     #[cfg(gpu_metal)]
     pub(super) fn prefix_extend_resident_available(&self) -> bool {
         prefix_extend_resident_enabled()
@@ -4794,9 +4792,9 @@ impl CausalDecoder {
             && self.supports_resident_full_decode()
     }
 
-    /// Libère l'arène temporaire d'une extension : les lignes K/V ajoutées depuis
-    /// `base_len` sont relues vers le cache CPU, l'état GPU est rendu. Le cache
-    /// redevient un cache CPU ordinaire, à `position` lignes par couche full-attn.
+    /// Releases the temporary arena of an extension: the K/V rows added since
+    /// `base_len` are read back to the CPU cache, the GPU state is returned. The cache
+    /// becomes an ordinary CPU cache again, at `position` rows per full-attn layer.
     #[cfg(gpu_metal)]
     fn release_suffix_arena(&self, cache: &mut CausalDecoderCache, base_len: usize) -> Result<()> {
         for (index, layer_cache) in cache.layers.iter_mut().enumerate() {
@@ -4806,7 +4804,7 @@ impl CausalDecoder {
             let kv_dim = full.kv_dim();
             if layer_cache.keys.len() != base_len * kv_dim {
                 return Err(InferError::Dimension(format!(
-                    "extension résidente couche {index}: KV CPU {} lignes, attendu {base_len}",
+                    "resident extension layer {index}: CPU KV {} rows, expected {base_len}",
                     layer_cache.keys.len() / kv_dim.max(1)
                 )));
             }
@@ -4818,7 +4816,7 @@ impl CausalDecoder {
             }
             if layer_cache.keys.len() != cache.position * kv_dim {
                 return Err(InferError::Dimension(format!(
-                    "extension résidente couche {index}: {} lignes relues, position {}",
+                    "resident extension layer {index}: {} rows read back, position {}",
                     layer_cache.keys.len() / kv_dim.max(1),
                     cache.position
                 )));
@@ -4843,7 +4841,7 @@ impl CausalDecoder {
         }
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Config(
-                "prefix-cache Metal sans executor Metal".to_string(),
+                "prefix-cache Metal without Metal executor".to_string(),
             ));
         };
         metal.snapshot_linear_attn_states(&states)
@@ -4859,7 +4857,7 @@ impl CausalDecoder {
         }
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Config(
-                "prefix-cache Metal sans executor Metal".to_string(),
+                "prefix-cache Metal without Metal executor".to_string(),
             ));
         };
         let state_refs = states.iter().map(Option::as_ref).collect::<Vec<_>>();
@@ -4884,7 +4882,7 @@ impl CausalDecoder {
         }
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Config(
-                "prefix-cache Metal sans executor Metal".to_string(),
+                "prefix-cache Metal without Metal executor".to_string(),
             ));
         };
         for (layer, snapshot) in cache.layers.iter_mut().zip(snapshots) {
@@ -4903,10 +4901,10 @@ impl CausalDecoder {
         self.prefix_cache_put_with(prompt, state, mtp_history, captures, true)
     }
 
-    /// Comme [`Self::prefix_cache_put`] ; sans `supersede`, les entrées dont
-    /// le prompt est un préfixe restent au cache même si l'état a recopié leur
-    /// K/V : l'entrée d'un prompt complet (hits exacts) s'ajoute à son ancre
-    /// (extensions) au lieu de la remplacer.
+    /// Like [`Self::prefix_cache_put`]; without `supersede`, the entries whose
+    /// prompt is a prefix stay in the cache even if the state copied their
+    /// K/V: the entry of a full prompt (exact hits) is added to its anchor
+    /// (extensions) instead of replacing it.
     fn prefix_cache_put_with(
         &self,
         prompt: &[usize],
@@ -4924,9 +4922,9 @@ impl CausalDecoder {
         let mut cache = self
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
-        // Une entrée identique déjà semée garde son historique (et ses captures
-        // DFlash) si le nouvel état vient d'un autre chemin.
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
+        // An identical entry already seeded keeps its history (and its DFlash
+        // captures) if the new state comes from another path.
         let mut mtp_history = mtp_history.cloned();
         let mut captures = captures.cloned();
         if let Some(index) = cache
@@ -4968,7 +4966,7 @@ impl CausalDecoder {
             last_state = Some(self.next_final_state_cached(&mut cache, *token_id)?);
         }
         let state =
-            last_state.ok_or_else(|| InferError::Dimension("prompt token vide".to_string()))?;
+            last_state.ok_or_else(|| InferError::Dimension("empty prompt token".to_string()))?;
         Ok((cache, state))
     }
 
@@ -4980,14 +4978,14 @@ impl CausalDecoder {
         if let Some(state) = self.prefill_cache_state_metal_resident(prompt)? {
             return Ok(state);
         }
-        // NOTE: le hidden `[seq, hidden]` rendu pour les tests est déplacé, pas
-        // copié : il tombe ici comme il tombait en fin de fonction.
+        // NOTE: the hidden `[seq, hidden]` returned for the tests is moved, not
+        // copied: it is dropped here as it was dropped at the end of the function.
         self.prefill_cache_state_batched_per_op(prompt)
             .map(|(cache, _, final_state)| (cache, final_state))
     }
 
-    /// Prefill batché per-op, sans le chemin résident ; rend aussi le hidden
-    /// non normé `[seq, hidden]` du dernier morceau (oracle des tests).
+    /// Per-op batched prefill, without the resident path; also returns the unnormed
+    /// hidden `[seq, hidden]` of the last chunk (test oracle).
     pub(in crate::decoder) fn prefill_cache_state_batched_per_op(
         &self,
         prompt: &[usize],
@@ -5022,26 +5020,25 @@ impl CausalDecoder {
         Ok((cache, hidden, final_state))
     }
 
-    /// Logits finalisés de chaque position du prompt (teacher forcing) :
-    /// la ligne `i` prédit le token `i + 1`. Prefill batché per-op en un seul
-    /// morceau, sans cache de préfixe ni chemin résident.
+    /// Finalized logits of each prompt position (teacher forcing):
+    /// row `i` predicts token `i + 1`. Per-op batched prefill in a single
+    /// chunk, without prefix cache or resident path.
     ///
     /// # Errors
     ///
-    /// Refuse, avant tout calcul, un prompt vide, une architecture sans prefill
-    /// batché ou un prefill découpé en morceaux (`SARAGOSSA_RUST_PREFILL_CHUNK`).
+    /// Rejects, before any computation, an empty prompt, an architecture without batched
+    /// prefill or a prefill split into chunks (`SARAGOSSA_RUST_PREFILL_CHUNK`).
     #[cfg(feature = "devtools")]
     pub fn teacher_forced_logits(&self, prompt: &[usize]) -> Result<Tensor> {
         if prompt.is_empty() || !self.can_prefill_batched() {
             return Err(InferError::Config(
-                "teacher forcing: prompt vide ou prefill batché indisponible".into(),
+                "teacher forcing: empty prompt or batched prefill unavailable".into(),
             ));
         }
         let chunk_size = prefill_chunk_size();
         if chunk_size > 0 && chunk_size < prompt.len() {
             return Err(InferError::Config(
-                "teacher forcing: prefill en morceaux, désactiver SARAGOSSA_RUST_PREFILL_CHUNK"
-                    .into(),
+                "teacher forcing: chunked prefill, disable SARAGOSSA_RUST_PREFILL_CHUNK".into(),
             ));
         }
         let (_, hidden, _) = self.prefill_cache_state_batched_per_op(prompt)?;
@@ -5052,10 +5049,10 @@ impl CausalDecoder {
         let shape = logits.shape().to_vec();
         if shape.first() != Some(&prompt.len()) {
             return Err(InferError::Dimension(
-                "teacher forcing: une ligne de logits par position attendue".into(),
+                "teacher forcing: one logits row per position expected".into(),
             ));
         }
-        // Même softcapping que `finalize_logits`, en place sur la matrice [T, V].
+        // Same softcapping as `finalize_logits`, in place on the [T, V] matrix.
         let mut data = logits.into_data();
         if let Some(softcap) = self.config.final_logit_softcapping.filter(|c| *c > 0.0) {
             for value in &mut data {
@@ -5072,7 +5069,7 @@ impl CausalDecoder {
     ) -> Result<(CausalDecoderCache, Tensor, Tensor)> {
         if chunk_size == 0 {
             return Err(InferError::Dimension(
-                "taille de chunk prefill nulle".to_string(),
+                "prefill chunk size is zero".to_string(),
             ));
         }
         let runtime = self.forward_runtime();
@@ -5102,7 +5099,7 @@ impl CausalDecoder {
             last_hidden = Some(hidden);
         }
         let hidden =
-            last_hidden.ok_or_else(|| InferError::Dimension("prompt token vide".to_string()))?;
+            last_hidden.ok_or_else(|| InferError::Dimension("empty prompt token".to_string()))?;
         let final_hidden = Tensor::row(hidden.last_row()?.to_vec())?;
         let final_state = rms_norm(&final_hidden, &self.final_norm, self.config.rms_eps)?;
         Ok((cache, hidden, final_state))
@@ -5126,14 +5123,14 @@ impl CausalDecoder {
             .map(|(cache, _, final_state)| (cache, final_state))
     }
 
-    /// Oracle de test : hidden non normé `[seq, hidden]` de toutes les
-    /// positions, par le prefill résident Metal en morceaux de `chunk_tokens`
-    /// lignes si `resident = Some(chunk_tokens)` (0 : un seul morceau ; `None`
-    /// s'il se dérobe), sinon par le prefill per-op (CPU pour flint).
+    /// Test oracle: unnormed hidden `[seq, hidden]` of all the
+    /// positions, through the Metal resident prefill in chunks of `chunk_tokens`
+    /// rows if `resident = Some(chunk_tokens)` (0: a single chunk; `None`
+    /// if it declines), otherwise through the per-op prefill (CPU for flint).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prefill échoue.
+    /// Returns an error if the prefill fails.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn prefill_hidden_for_test(
         &self,
@@ -5154,12 +5151,12 @@ impl CausalDecoder {
         .transpose()
     }
 
-    /// Oracle de test : sorties `[seq, hidden]` des `layers` premières couches
-    /// par le forward per-op (CPU pour flint), dans l'ordre.
+    /// Test oracle: outputs `[seq, hidden]` of the first `layers` layers
+    /// through the per-op forward (CPU for flint), in order.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le forward échoue.
+    /// Returns an error if the forward fails.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn per_op_layer_outputs_for_test(
         &self,
@@ -5183,12 +5180,12 @@ impl CausalDecoder {
         Ok(outputs)
     }
 
-    /// Captures `[seq, n * hidden]` du flux résiduel en sortie des couches
-    /// `layer_ids` par le prefill résident (morceaux de `chunk_tokens`).
+    /// Captures `[seq, n * hidden]` of the residual stream at the output of the layers
+    /// `layer_ids` through the resident prefill (chunks of `chunk_tokens`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prefill échoue.
+    /// Returns an error if the prefill fails.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn prefill_captures_for_test(
         &self,
@@ -5209,12 +5206,12 @@ impl CausalDecoder {
             }))
     }
 
-    /// Oracle de test : logits des lignes `rows` d'un hidden non normé
-    /// `[seq, hidden]` (norme finale puis lm_head).
+    /// Test oracle: logits of the rows `rows` of an unnormed hidden
+    /// `[seq, hidden]` (final norm then lm_head).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une ligne manque ou si la projection échoue.
+    /// Returns an error if a row is missing or if the projection fails.
     #[cfg(test)]
     pub(crate) fn logits_of_hidden_rows_for_test(
         &self,
@@ -5238,7 +5235,7 @@ impl CausalDecoder {
         &self,
         prompt: &[usize],
     ) -> Result<Option<(CausalDecoderCache, Tensor)>> {
-        // Chemin AR : n'a besoin que du dernier état normé (1er token décodé).
+        // AR path: only needs the last normed state (1st decoded token).
         let Some((cache, final_hidden, _)) = self.prefill_resident_cache_hidden_and_captures(
             prompt,
             &[],
@@ -5254,23 +5251,23 @@ impl CausalDecoder {
         Ok(Some((cache, final_state)))
     }
 
-    /// Exécute le prefill résident fusionné et renvoie `(cache, hidden final de
-    /// TOUTES les positions)` — pré-norme, rang 2 `[seq, hidden]`.
+    /// Runs the fused resident prefill and returns `(cache, final hidden of
+    /// ALL positions)`, pre-norm, rank 2 `[seq, hidden]`.
     ///
-    /// C'est le chemin rapide partagé : le wrapper AR n'en garde que la dernière
-    /// ligne, tandis que le prefill MTP (historique committed) a besoin de toutes
-    /// les lignes pour semer la tête MTP. `None` = préconditions non réunies
-    /// (repli per-op de l'appelant).
+    /// This is the shared fast path: the AR wrapper only keeps the last
+    /// row, while the MTP prefill (committed history) needs all
+    /// the rows to seed the MTP head. `None` = preconditions not met
+    /// (per-op fallback of the caller).
     ///
-    /// NOTE : pas byte-identique au chemin per-op sur le 27B hybride (24/4/256) :
-    /// logits décalés de 0,002 à 0,08 dès un prompt de 32 tokens, near-tie
-    /// observé au 17e token de T2 (732 tokens, marge 0,016 contre 0,006 dans
-    /// l'autre sens). Classe near-tie, cf. `docs/perf/mtp-pairwise.md`.
+    /// NOTE: not byte-identical to the per-op path on the hybrid 27B (24/4/256):
+    /// logits shifted by 0.002 to 0.08 from a 32-token prompt, near-tie
+    /// observed at the 17th token of T2 (732 tokens, margin 0.016 against 0.006 in
+    /// the other direction). Near-tie class, see `docs/perf/mtp-pairwise.md`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'embedding, le forward résident ou la construction
-    /// du cache échoue.
+    /// Returns an error if the embedding, the resident forward or the cache
+    /// construction fails.
     #[cfg(gpu_metal)]
     fn prefill_resident_cache_and_hidden(
         &self,
@@ -5287,8 +5284,8 @@ impl CausalDecoder {
             .map(|(cache, hidden, _)| (cache, hidden)))
     }
 
-    /// Spec d'attention du prefill résident pour `seq` positions, `None` hors
-    /// contrat du spine résident (RoPE, overrides par couche).
+    /// Attention spec of the resident prefill for `seq` positions, `None` outside
+    /// the resident spine contract (RoPE, per-layer overrides).
     #[cfg(gpu_metal)]
     fn resident_prefill_spec(
         &self,
@@ -5297,13 +5294,13 @@ impl CausalDecoder {
     ) -> Option<crate::metal_backend::PrefillAttentionSpec> {
         let rope_theta = self.config.rope_theta?;
         let head_dim = self.config.head_dim?;
-        // Gemma 4 emploie aussi rotate-half. Tout autre appariement reste hors
-        // du contrat du kernel fusionné et retombe sur le chemin per-op.
+        // Gemma 4 also uses rotate-half. Any other pairing stays outside
+        // the fused kernel contract and falls back to the per-op path.
         if self.config.rope_style != RopeStyle::Halves {
             return None;
         }
-        // Le spine résident porte theta, RoPE partiel et fenêtre par couche.
-        // L'échelle de position RoPE reste le seul override non encodé.
+        // The resident spine carries theta, partial RoPE and per-layer window.
+        // The RoPE position scale remains the only override not encoded.
         let has_unsupported_layer_override = self.layers.iter().any(|layer| {
             let AttentionBlock::Full(attention) = &layer.attention else {
                 return false;
@@ -5311,9 +5308,9 @@ impl CausalDecoder {
             if self.config.is_gemma4 {
                 attention.rope_position_scale.is_some()
             } else {
-                // La fenêtre flint passe par le kernel à sinks, qui la porte ;
-                // les autres fenêtres non-Gemma 4 restent hors contrat si
-                // elles masquent des clés de ce prefill.
+                // The flint window goes through the sinks kernel, which carries it;
+                // the other non-Gemma 4 windows stay outside the contract if
+                // they mask keys of this prefill.
                 attention.rope_theta.is_some()
                     || attention.rope_position_scale.is_some()
                     || (attention.sliding_window.is_some_and(|window| window < seq)
@@ -5340,10 +5337,10 @@ impl CausalDecoder {
         })
     }
 
-    /// Plongée CPU des jetons d'un prefill résident, `None` quand le gather
-    /// Metal a été vérifié octet près le CPU au warmup
-    /// (`warmup_and_release_cpu_weights`) : le prefill plonge alors chaque
-    /// morceau sur le GPU, sans `[seq, hidden]` CPU ni sa copie (cf.
+    /// CPU embedding of the tokens of a resident prefill, `None` when the Metal
+    /// gather was verified byte for byte against the CPU at warmup
+    /// (`warmup_and_release_cpu_weights`): the prefill then embeds each
+    /// chunk on the GPU, with no CPU `[seq, hidden]` nor its copy (see
     /// [`Self::prefill_input`]).
     #[cfg(gpu_metal)]
     fn prefill_hidden(&self, tokens: &[usize]) -> Result<Option<Tensor>> {
@@ -5354,8 +5351,8 @@ impl CausalDecoder {
         }
     }
 
-    /// Entrée du prefill résident : le flux plongé sur CPU s'il existe, sinon
-    /// les jetons, plongés par le gather Metal déjà vérifié.
+    /// Input of the resident prefill: the stream embedded on the CPU if it exists, otherwise
+    /// the tokens, embedded by the already verified Metal gather.
     #[cfg(gpu_metal)]
     fn prefill_input<'a>(
         &'a self,
@@ -5373,9 +5370,9 @@ impl CausalDecoder {
         )
     }
 
-    /// Même prefill résident, avec capture du flux résiduel en sortie des
-    /// couches `capture_layer_ids` (`[kept, n * hidden]`, cf. le drafter DFlash),
-    /// bornées à `keep_rows` et accompagnées de leur position absolue de départ.
+    /// Same resident prefill, capturing the residual stream at the output of the
+    /// layers `capture_layer_ids` (`[kept, n * hidden]`, see the DFlash drafter),
+    /// bounded to `keep_rows` and accompanied by their absolute start position.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn prefill_resident_cache_hidden_and_captures(
         &self,
@@ -5405,7 +5402,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "prefill interne : captures, semis MTP et positions fournies indépendants"
+        reason = "internal prefill: captures, MTP seed and positions supplied independently"
     )]
     pub(super) fn prefill_resident_cache_hidden_captures_and_mtp(
         &self,
@@ -5423,14 +5420,14 @@ impl CausalDecoder {
             Option<PrefixCaptures>,
         )>,
     > {
-        // `resident_metal` et non `forward_runtime` : flint (sinks, NoPE, MoE
-        // sigmoïde) a ses kernels de prefill résident, pas de per-op Metal.
-        // `prefill_moe_layer` refuse chaque couche hors de ce contrat.
+        // `resident_metal` and not `forward_runtime`: flint (sinks, NoPE, sigmoid
+        // MoE) has its resident prefill kernels, no per-op Metal.
+        // `prefill_moe_layer` rejects each layer outside this contract.
         let Some(metal) = self.resident_metal() else {
             return Ok(None);
         };
-        // Modèle que seuls les chemins résidents couvrent (flint) : son repli
-        // CPU est ~500× plus lent, il n'est donc jamais silencieux.
+        // Model that only the resident paths cover (flint): its CPU fallback
+        // is ~500x slower, so it is never silent.
         let resident_only = self.config.metal_unsupported_reason().is_some();
         if !prefill_resident_enabled() {
             return self.resident_prefill_ineligible("SARAGOSSA_RUST_PREFILL_RESIDENT=0");
@@ -5441,7 +5438,7 @@ impl CausalDecoder {
             let max_tokens = crate::runtime_flags::prefill_resident_gemma4_max_tokens();
             if prefill_resident_gemma4_enabled() && trace_prefill_enabled() {
                 eprintln!(
-                    "prefill résident Gemma 4 inéligible: tokens={} > \
+                    "resident prefill Gemma 4 ineligible: tokens={} > \
                          SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS={max_tokens}; per-op",
                     prompt.len()
                 );
@@ -5452,7 +5449,7 @@ impl CausalDecoder {
         self.ensure_cold_prefill_kv_fits(prompt.len())?;
         let Some(spec) = self.resident_prefill_spec(prompt.len(), self.final_norm.data().len())
         else {
-            return self.resident_prefill_ineligible("spec d'attention hors contrat");
+            return self.resident_prefill_ineligible("attention spec outside the contract");
         };
         let hidden = if supplied.is_none() {
             self.prefill_hidden(prompt)?
@@ -5462,7 +5459,7 @@ impl CausalDecoder {
         let mut layers = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             let Some(prefill_layer) = layer.prefill_moe_layer(&self.config, spec) else {
-                return self.resident_prefill_ineligible("couche hors contrat résident");
+                return self.resident_prefill_ineligible("layer outside the resident contract");
             };
             layers.push(prefill_layer);
         }
@@ -5490,7 +5487,7 @@ impl CausalDecoder {
 
                 if layer_states.len() != self.layers.len() {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident états couches={} attendu={}",
+                        "resident prefill layer states={} expected={}",
                         layer_states.len(),
                         self.layers.len()
                     )));
@@ -5528,36 +5525,36 @@ impl CausalDecoder {
                 cache.position = prompt.len();
                 Ok(Some((cache, final_hidden, captures)))
             }
-            // Une erreur résidente Gemma 4 ou flint ne doit pas masquer un
-            // kernel cassé derrière un prefill CPU beaucoup plus lent.
+            // A Gemma 4 or flint resident error must not hide a
+            // broken kernel behind a much slower CPU prefill.
             Err(error) if resident_only || self.config.is_gemma4 || supplied.is_some() => {
                 Err(error)
             }
             Err(error) => {
                 if trace_prefill_enabled() {
-                    eprintln!("prefill résident fallback: {error}");
+                    eprintln!("resident prefill fallback: {error}");
                 }
                 Ok(None)
             }
         }
     }
 
-    /// Refuse un prompt flint de `tokens` positions au-delà du plafond de
-    /// prefill résident (`SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS`, sinon dérivé
-    /// de la mémoire disponible). À appeler
-    /// avant tout travail : serve le vérifie avant de chercher ou de construire
-    /// ses blocs de préfixe. Sans effet hors flint ou sans prefill résident.
+    /// Rejects a flint prompt of `tokens` positions above the resident
+    /// prefill ceiling (`SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS`, otherwise derived
+    /// from the available memory). To be called
+    /// before any work: serve checks it before looking up or building
+    /// its prefix blocks. No effect outside flint or without resident prefill.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de configuration si le prompt dépasse le plafond.
+    /// Returns a configuration error if the prompt exceeds the ceiling.
     pub fn ensure_prompt_within_prefill_cap(&self, tokens: usize) -> Result<()> {
         #[cfg(gpu_metal)]
         {
             if let Some(max_tokens) = self.flint_prefill_max_tokens() {
                 if tokens > max_tokens {
                     return Err(InferError::Config(format!(
-                        "prompt flint de {tokens} tokens au-delà du plafond de prefill de \
+                        "flint prompt of {tokens} tokens above the prefill ceiling of \
                          {max_tokens} (SARAGOSSA_RUST_FLINT_PREFILL_MAX_TOKENS)"
                     )));
                 }
@@ -5568,12 +5565,12 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Sous garde mémoire, refuse le prefill à froid de `tokens` tokens dont
-    /// le K/V (borne basse bf16) dépasse le budget restant : une erreur
-    /// explicite plutôt que le swap ou l'arrêt du process en plein prefill.
-    /// Appelé seulement là où ces tokens sont réellement alloués (prefill à
-    /// froid, après résolution du cache de préfixe) : un hit ou un suffixe
-    /// prolongé ne recompte pas le préfixe déjà dans l'empreinte.
+    /// Under memory guard, rejects the cold prefill of `tokens` tokens whose
+    /// K/V (bf16 lower bound) exceeds the remaining budget: an explicit
+    /// error rather than swap or the process dying in the middle of the prefill.
+    /// Called only where these tokens are really allocated (cold
+    /// prefill, after resolving the prefix cache): a hit or an extended
+    /// suffix does not recount the prefix already in the footprint.
     fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
             guard
@@ -5583,7 +5580,7 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// K/V (borne basse bf16) d'un prefill à froid de `tokens` tokens.
+    /// K/V (bf16 lower bound) of a cold prefill of `tokens` tokens.
     pub(in crate::decoder) fn cold_prefill_kv_bytes(&self, tokens: usize) -> u64 {
         let layers = self
             .plan
@@ -5598,14 +5595,14 @@ impl CausalDecoder {
         crate::memory_guard::prompt_kv_bytes(tokens, layers, 2)
     }
 
-    /// Plafond de prompt flint, `None` hors flint ou sans prefill résident.
+    /// Flint prompt ceiling, `None` outside flint or without resident prefill.
     #[cfg(gpu_metal)]
     pub(crate) fn flint_prefill_max_tokens(&self) -> Option<usize> {
         const MIN_TOKENS: usize = 4096;
-        // Plafond historique du garde mémoire flint, indépendant de la réserve K/V.
+        // Historical ceiling of the flint memory guard, independent of the K/V reserve.
         const MAX_TOKENS: usize = 262_144;
         const SCRATCH_RESERVE_BYTES: u64 = 2 << 30;
-        // K/V f32 du prefill plus arène de decode bf16.
+        // f32 K/V of the prefill plus bf16 decode arena.
         const KV_BYTES_PER_VALUE: usize = 4 + 2;
         let metal = self.resident_metal()?;
         if self.config.metal_unsupported_reason().is_none() || !prefill_resident_enabled() {
@@ -5616,9 +5613,9 @@ impl CausalDecoder {
         }
         Some(*self.runtime.flint_prefill_cap.get_or_init(|| {
             let device = metal.device();
-            // Au premier prefill, l'empreinte du processus est faite des poids.
-            // `current_allocated_size` seul ne les voit pas tous (buffers
-            // Metal sans copie sur le mmap des shards) : le plus grand des deux.
+            // At the first prefill, the process footprint is made of the weights.
+            // `current_allocated_size` alone does not see all of them (zero-copy
+            // Metal buffers on the shard mmap): take the larger of the two.
             let weights = crate::memory_guard::process_footprint_bytes()
                 .unwrap_or(0)
                 .max(device.current_allocated_size());
@@ -5626,11 +5623,11 @@ impl CausalDecoder {
                 .recommended_max_working_set_size()
                 .saturating_sub(weights)
                 .saturating_sub(SCRATCH_RESERVE_BYTES);
-            // Une couche glissante à sinks bornée à sa fenêtre garde un buffer
-            // de `2 × fenêtre + morceau` lignes, hors du coût par token, si le
-            // prefill est vraiment découpé : sans morceaux
+            // A sliding sinks layer bounded to its window keeps a buffer
+            // of `2 × window + chunk` rows, outside the per-token cost, if the
+            // prefill is really chunked: without chunks
             // (`SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK=0`, timestamps GPU),
-            // son buffer couvre tout le prompt et compte par token.
+            // its buffer covers the whole prompt and counts per token.
             let chunk = crate::runtime_flags::prefill_resident_chunk_tokens();
             let chunked = metal.prefill_window_kv()
                 && chunk > 0
@@ -5673,10 +5670,10 @@ impl CausalDecoder {
         }))
     }
 
-    /// Prefill résident inéligible : repli per-op silencieux (Qwen, Gemma),
-    /// sauf pour un modèle que seuls les chemins résidents couvrent (flint),
-    /// dont le prefill CPU est ~500× plus lent : avertissement une fois par
-    /// processus.
+    /// Ineligible resident prefill: silent per-op fallback (Qwen, Gemma),
+    /// except for a model that only the resident paths cover (flint),
+    /// whose CPU prefill is ~500x slower: warning once per
+    /// process.
     #[cfg(gpu_metal)]
     fn resident_prefill_ineligible<T>(&self, reason: &str) -> Result<Option<T>> {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5684,14 +5681,14 @@ impl CausalDecoder {
             && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             eprintln!(
-                "saragossa: prefill Metal flint indisponible ({reason}) : repli sur le \
-                 prefill CPU, environ 500 fois plus lent"
+                "saragossa: flint Metal prefill unavailable ({reason}): falling back to the \
+                 CPU prefill, about 500 times slower"
             );
         }
         Ok(None)
     }
 
-    /// Exécute le gate résident sans masquer le chemin choisi par l'oracle.
+    /// Runs the resident gate without hiding the path chosen by the oracle.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn prefill_cache_state_metal_resident_for_test(
         &self,
@@ -5700,8 +5697,8 @@ impl CausalDecoder {
         self.prefill_cache_state_metal_resident(prompt)
     }
 
-    /// Ablation de diagnostic : seules les couches globales d512 passent en
-    /// per-op. Le contrôle garde toutes les couches résidentes, une par soumission.
+    /// Diagnostic ablation: only the global d512 layers go
+    /// per-op. The control keeps all layers resident, one per submission.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn prefill_gemma4_global_ablation_for_test(
         &self,
@@ -5710,17 +5707,17 @@ impl CausalDecoder {
     ) -> Result<(CausalDecoderCache, Tensor)> {
         let metal = self
             .resident_metal()
-            .ok_or_else(|| InferError::Config("ablation Gemma 4: Metal requis".into()))?;
+            .ok_or_else(|| InferError::Config("Gemma 4 ablation: Metal required".into()))?;
         let spec = self
             .resident_prefill_spec(prompt.len(), self.final_norm.data().len())
-            .ok_or_else(|| InferError::Config("ablation Gemma 4: spec refusée".into()))?;
+            .ok_or_else(|| InferError::Config("Gemma 4 ablation: spec refused".into()))?;
         let mut hidden = self.embed_scaled(prompt)?;
         let mut cache = self.empty_cache();
         let mut per_op_layers = 0;
         for (index, layer) in self.layers.iter().enumerate() {
             let prefill_layer = layer
                 .prefill_moe_layer(&self.config, spec)
-                .ok_or_else(|| InferError::Config("ablation Gemma 4: couche refusée".into()))?;
+                .ok_or_else(|| InferError::Config("Gemma 4 ablation: layer refused".into()))?;
             let layer_spec = prefill_layer.attention_spec;
             if global_per_op && layer_spec.head_dim == 512 && layer_spec.window.is_none() {
                 hidden = layer.forward_prefill(
@@ -5745,7 +5742,7 @@ impl CausalDecoder {
                     } = state
                     else {
                         return Err(InferError::Config(
-                            "ablation Gemma 4: cache full attendu".into(),
+                            "Gemma 4 ablation: full cache expected".into(),
                         ));
                     };
                     let layout = AttentionLayout {
@@ -5784,7 +5781,7 @@ impl CausalDecoder {
         options: &GenerationOptions,
     ) -> Result<Vec<usize>> {
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         let mut tokens = prompt.to_vec();
         let mut generated = Vec::with_capacity(max_new_tokens);
@@ -5811,9 +5808,9 @@ impl CausalDecoder {
     }
 }
 
-/// Fin (index inclus) de la première stop sequence terminée à une position
-/// `>= from` de `generated`. La fenêtre de chaque test remonte avant `from` :
-/// une séquence à cheval sur des tokens déjà balayés est trouvée.
+/// End (index included) of the first stop sequence completed at a position
+/// `>= from` of `generated`. The window of each test reaches back before `from`:
+/// a sequence straddling already swept tokens is found.
 fn first_stop_end(
     generated: &[usize],
     from: usize,
@@ -5826,7 +5823,7 @@ fn first_stop_end(
         .find(|&end| generated_matches_stop_sequence(&generated[..=end], stop_sequences))
 }
 
-/// Indique si `generated` se termine par une stop sequence non vide.
+/// Tells whether `generated` ends with a non-empty stop sequence.
 pub(in crate::decoder) fn generated_matches_stop_sequence(
     generated: &[usize],
     stop_sequences: &[Vec<usize>],
@@ -5840,7 +5837,7 @@ pub(in crate::decoder) fn generated_matches_stop_sequence(
 fn diff_stats_same_len(left: &[f32], right: &[f32]) -> Result<(f32, f32)> {
     if left.len() != right.len() {
         return Err(InferError::Dimension(format!(
-            "diff len gauche={} droite={}",
+            "diff len left={} right={}",
             left.len(),
             right.len()
         )));
@@ -5862,18 +5859,18 @@ fn diff_stats_same_len(left: &[f32], right: &[f32]) -> Result<(f32, f32)> {
 fn validate_capture_layer_ids(layer_ids: &[usize], layer_count: usize) -> Result<()> {
     if layer_ids.is_empty() {
         return Err(InferError::Config(
-            "capture hidden sans couche cible".to_string(),
+            "hidden capture without target layer".to_string(),
         ));
     }
     for (offset, layer_id) in layer_ids.iter().copied().enumerate() {
         if layer_id >= layer_count {
             return Err(InferError::Dimension(format!(
-                "capture hidden couche {layer_id} hors décodeur layers={layer_count}"
+                "hidden capture layer {layer_id} outside decoder layers={layer_count}"
             )));
         }
         if layer_ids[..offset].contains(&layer_id) {
             return Err(InferError::Config(format!(
-                "capture hidden couche dupliquée: {layer_id}"
+                "hidden capture duplicated layer: {layer_id}"
             )));
         }
     }
@@ -5956,16 +5953,16 @@ fn concat_layer_captures(
     let capture_count = captures.len();
     let output_cols = capture_count
         .checked_mul(hidden_dim)
-        .ok_or_else(|| InferError::Shape("capture hidden colonnes débordent".to_string()))?;
+        .ok_or_else(|| InferError::Shape("hidden capture columns overflow".to_string()))?;
     let mut out = vec![0.0_f32; expected_rows * output_cols];
     for (capture_index, capture) in captures.into_iter().enumerate() {
         let capture = capture.ok_or_else(|| {
-            InferError::Config(format!("capture hidden manquante index={capture_index}"))
+            InferError::Config(format!("hidden capture missing index={capture_index}"))
         })?;
         let (rows, cols) = capture.as_matrix()?;
         if rows != expected_rows || cols != hidden_dim {
             return Err(InferError::Dimension(format!(
-                "capture hidden {:?}, attendu [{expected_rows},{hidden_dim}]",
+                "hidden capture {:?}, expected [{expected_rows},{hidden_dim}]",
                 capture.shape()
             )));
         }
@@ -5979,10 +5976,10 @@ fn concat_layer_captures(
     Tensor::from_vec(vec![expected_rows, output_cols], out)
 }
 
-/// Captures DFlash d'une entrée prolongées par celles de son suffixe ; `None`
-/// si l'une manque (entrée sans captures, aucun drafter chargé) ou si le
-/// recollage échoue : la requête MTP ou AR n'en dépend pas, l'entrée est alors
-/// écrite sans captures et le tour DFlash suivant refera son prefill.
+/// DFlash captures of an entry extended by those of its suffix; `None`
+/// if one is missing (entry without captures, no drafter loaded) or if the
+/// stitching fails: the MTP or AR request does not depend on them, the entry is then
+/// written without captures and the next DFlash turn will redo its prefill.
 pub(super) fn carry_captures(
     prefix: Option<PrefixCaptures>,
     suffix: Option<PrefixCaptures>,
@@ -5993,7 +5990,7 @@ pub(super) fn carry_captures(
     #[cfg(feature = "devtools")]
     if let (Some(prefix), Some(suffix), Some((_, rows))) = (prefix, suffix, keep) {
         return stitch_captures(prefix, suffix, cached_len, prompt_len, rows)
-            .map_err(|error| eprintln!("captures DFlash abandonnées à l'extension : {error}"))
+            .map_err(|error| eprintln!("DFlash captures dropped at the extension: {error}"))
             .ok();
     }
     #[cfg(not(feature = "devtools"))]
@@ -6001,8 +5998,8 @@ pub(super) fn carry_captures(
     None
 }
 
-/// Recolle des captures contiguës, ou garde le suffixe s'il couvre déjà la queue.
-/// Les bornes absolues doivent correspondre au cache et au prompt demandés.
+/// Stitches contiguous captures, or keeps the suffix if it already covers the tail.
+/// The absolute bounds must match the requested cache and prompt.
 #[cfg(feature = "devtools")]
 pub(super) fn stitch_captures(
     prefix: PrefixCaptures,
@@ -6015,25 +6012,25 @@ pub(super) fn stitch_captures(
     let (suffix_rows, suffix_cols) = suffix.hidden.as_matrix()?;
     if prefix.from.checked_add(prefix_rows) != Some(cached_len) {
         return Err(InferError::Dimension(format!(
-            "captures préfixe: from={} + rows={prefix_rows}, attendu {cached_len}",
+            "prefix captures: from={} + rows={prefix_rows}, expected {cached_len}",
             prefix.from
         )));
     }
     if suffix.from < cached_len || suffix.from.checked_add(suffix_rows) != Some(prompt_len) {
         return Err(InferError::Dimension(format!(
-            "captures suffixe: from={} + rows={suffix_rows}, attendu {cached_len}..{prompt_len}",
+            "suffix captures: from={} + rows={suffix_rows}, expected {cached_len}..{prompt_len}",
             suffix.from
         )));
     }
     if prefix.layer_ids != suffix.layer_ids || prefix_cols != suffix_cols {
         return Err(InferError::Dimension(
-            "captures préfixe/suffixe: couches ou colonnes incompatibles".to_string(),
+            "prefix/suffix captures: incompatible layers or columns".to_string(),
         ));
     }
-    // Un suffixe qui couvre la fenêtre suffit : adopter ses captures au lieu
-    // d'empiler le préfixe pour le jeter aussitôt. Un suffixe déjà tronqué ne
-    // doit pas être recollé : les positions intermédiaires manquent. La
-    // couverture reste vérifiée ci-dessous.
+    // A suffix that covers the window is enough: adopt its captures instead
+    // of stacking the prefix only to discard it right away. An already truncated suffix must
+    // not be stitched: the intermediate positions are missing. The
+    // coverage is still checked below.
     let (from, hidden) = if suffix_rows >= keep_rows.max(1) || suffix.from > cached_len {
         (suffix.from, suffix.hidden)
     } else {
@@ -6048,21 +6045,21 @@ pub(super) fn stitch_captures(
         || captures.from != prompt_len.saturating_sub(keep_rows.max(1))
     {
         return Err(InferError::Dimension(format!(
-            "captures recollées: from={} + rows={rows}, queue attendue de {prompt_len} sur {keep_rows} lignes",
+            "stitched captures: from={} + rows={rows}, expected tail of {prompt_len} over {keep_rows} rows",
             captures.from
         )));
     }
     Ok(captures)
 }
 
-/// Empile `bottom` sous `top` (mêmes colonnes).
+/// Stacks `bottom` under `top` (same columns).
 #[cfg(feature = "devtools")]
 fn stack_rows(top: &Tensor, bottom: &Tensor) -> Result<Tensor> {
     let (rows_top, cols) = top.as_matrix()?;
     let (rows_bottom, cols_bottom) = bottom.as_matrix()?;
     if cols != cols_bottom {
         return Err(InferError::Dimension(format!(
-            "stack rows: colonnes {cols} contre {cols_bottom}"
+            "stack rows: columns {cols} against {cols_bottom}"
         )));
     }
     let mut data = Vec::with_capacity((rows_top + rows_bottom) * cols);
@@ -6076,13 +6073,13 @@ fn take_tensor_rows(tensor: &Tensor, rows: usize) -> Result<Tensor> {
     let (total_rows, cols) = tensor.as_matrix()?;
     if rows == 0 || rows > total_rows {
         return Err(InferError::Dimension(format!(
-            "take rows={rows} invalide pour {:?}",
+            "take rows={rows} invalid for {:?}",
             tensor.shape()
         )));
     }
     let len = rows
         .checked_mul(cols)
-        .ok_or_else(|| InferError::Shape("take rows déborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("take rows overflows".to_string()))?;
     Tensor::from_vec(vec![rows, cols], tensor.data()[..len].to_vec())
 }
 
@@ -6092,37 +6089,37 @@ fn append_tensor_rows(left: &Tensor, right: &Tensor) -> Result<Tensor> {
     let (_, right_cols) = right.as_matrix()?;
     if left_cols != right_cols {
         return Err(InferError::Dimension(format!(
-            "append rows colonnes incompatibles left={:?} right={:?}",
+            "append rows incompatible columns left={:?} right={:?}",
             left.shape(),
             right.shape()
         )));
     }
     let rows = left.shape()[0]
         .checked_add(right.shape()[0])
-        .ok_or_else(|| InferError::Shape("append rows déborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("append rows overflows".to_string()))?;
     let mut data = Vec::with_capacity(left.data().len() + right.data().len());
     data.extend_from_slice(left.data());
     data.extend_from_slice(right.data());
     Tensor::from_vec(vec![rows, left_cols], data)
 }
 
-/// Blocs du semis MTP : bornent la mémoire des activations (fc, k/v) ; sans
-/// attention, le coût par bloc ne dépend pas de l'historique.
+/// MTP seed blocks: bound the activation memory (fc, k/v); without
+/// attention, the per-block cost does not depend on the history.
 const SEED_CHUNK: usize = 1024;
 
-/// États de toutes les positions du prompt pour le semis MTP.
+/// States of all the prompt positions for the MTP seed.
 enum PromptStates {
-    /// Normés, en mémoire CPU.
+    /// Normed, in CPU memory.
     Normed(Tensor),
-    /// Hidden final non normé lu en place dans le buffer du prefill résident.
+    /// Unnormed final hidden read in place in the resident prefill buffer.
     #[cfg(gpu_metal)]
     Raw(crate::metal_backend::SharedF32Rows),
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Extensions de préfixe de ce thread (oracle de réutilisation) : `Some`
-    /// pendant l'enregistrement, `(tokens du suffixe, chemin résident)`.
+    /// Prefix extensions of this thread (reuse oracle): `Some`
+    /// during recording, `(suffix tokens, resident path)`.
     pub(super) static PREFIX_EXTEND_TRACE: std::cell::RefCell<Option<Vec<(usize, bool)>>> =
         const { std::cell::RefCell::new(None) };
 }

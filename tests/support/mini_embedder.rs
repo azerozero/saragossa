@@ -1,4 +1,4 @@
-//! BERT synthétique à une couche : deux directions orthogonales, aucun poids réel.
+//! One-layer synthetic BERT: two orthogonal directions, no real weights.
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -82,16 +82,16 @@ pub fn write_model(path: &Path) {
             (
                 name,
                 safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.clone(), bytes)
-                    .expect("invariant: tenseur synthétique"),
+                    .expect("invariant: synthetic tensor"),
             )
         })
         .collect();
     let bytes =
-        safetensors::tensor::serialize(views, None).expect("invariant: safetensors synthétique");
+        safetensors::tensor::serialize(views, None).expect("invariant: synthetic safetensors");
     std::fs::write(path.join("model.safetensors"), bytes).expect("invariant: dossier temporaire");
     std::fs::write(path.join("config.json"), r#"{"hidden_size":384,"num_hidden_layers":1,"num_attention_heads":1,"layer_norm_eps":1e-12}"#)
         .expect("invariant: dossier temporaire");
-    // WhitespaceSplit conserve le préfixe avec son deux-points comme un token.
+    // WhitespaceSplit keeps the prefix with its colon as one token.
     let tokenizer = serde_json::json!({
         "version":"1.0", "truncation":null, "padding":null, "added_tokens":[],
         "normalizer":null, "pre_tokenizer":{"type":"WhitespaceSplit"},
@@ -104,8 +104,8 @@ pub fn write_model(path: &Path) {
 
 pub fn assert_golden(vector: &[f32], mixed: bool, passage: bool) {
     assert_eq!(vector.len(), 384);
-    // Oracle analytique : LN conserve les directions, attention uniforme ;
-    // moyenne de deux directions orthogonales = (a+b)/sqrt(2*384).
+    // Analytic oracle: LN keeps the directions, uniform attention;
+    // mean of two orthogonal directions = (a+b)/sqrt(2*384).
     for (d, &actual) in vector.iter().enumerate() {
         let a = if d % 2 == 0 { 1.0 } else { -1.0 };
         let b = if (d / 2) % 2 == 0 { 1.0 } else { -1.0 };
@@ -120,15 +120,15 @@ pub fn assert_golden(vector: &[f32], mixed: bool, passage: bool) {
         );
     }
     let norm: f32 = vector.iter().map(|x| x * x).sum();
-    assert!((norm - 1.0).abs() <= 1e-5, "norme carrée {norm}");
+    assert!((norm - 1.0).abs() <= 1e-5, "squared norm {norm}");
 }
 
-/// Trois tokens : une direction A puis deux B. La normalisation de chaque
-/// ligne après attention rend cet oracle sensible à une couche sautée.
+/// Three tokens: one direction A then two B. Normalizing each
+/// row after attention makes this oracle sensitive to a skipped layer.
 pub fn assert_uneven_golden(vector: &[f32]) {
     assert_eq!(vector.len(), 384);
-    // Après attention uniforme + résidu + LN :
-    // ligne A = (4A+2B)/sqrt(20), lignes B = (A+5B)/sqrt(26).
+    // After uniform attention + residual + LN:
+    // row A = (4A+2B)/sqrt(20), rows B = (A+5B)/sqrt(26).
     let a = 4.0_f64 / 20.0_f64.sqrt() + 2.0 / 26.0_f64.sqrt();
     let b = 2.0_f64 / 20.0_f64.sqrt() + 10.0 / 26.0_f64.sqrt();
     let norm = (384.0 * (a * a + b * b)).sqrt();
@@ -138,7 +138,7 @@ pub fn assert_uneven_golden(vector: &[f32]) {
         let expected = ((sign_a * a + sign_b * b) / norm) as f32;
         assert!(
             actual.is_finite() && (actual - expected).abs() <= 1e-6,
-            "dimension asymétrique {d}: {actual} != {expected}"
+            "asymmetric dimension {d}: {actual} != {expected}"
         );
     }
 }

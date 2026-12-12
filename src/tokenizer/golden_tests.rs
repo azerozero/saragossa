@@ -33,10 +33,10 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn read_goldens(family: &str) -> (Header, Vec<Golden>) {
-    let data = std::fs::read_to_string(fixture(family)).expect("invariant: golden lisible");
+    let data = std::fs::read_to_string(fixture(family)).expect("invariant: golden readable");
     let mut lines = data.lines();
-    let header: Header = serde_json::from_str(lines.next().expect("invariant: en-tête présent"))
-        .expect("invariant: en-tête valide");
+    let header: Header = serde_json::from_str(lines.next().expect("invariant: header present"))
+        .expect("invariant: valid header");
     assert_eq!(header.tokenizers_version, "0.22.2");
     assert_eq!(header.tokenizer_sha256.len(), 64);
     assert!(header
@@ -45,7 +45,7 @@ fn read_goldens(family: &str) -> (Header, Vec<Golden>) {
         .all(|c| c.is_ascii_hexdigit()));
     assert!(!header.source.is_empty());
     let rows = lines
-        .map(|line| serde_json::from_str(line).expect("invariant: golden valide"))
+        .map(|line| serde_json::from_str(line).expect("invariant: valid golden"))
         .collect();
     (header, rows)
 }
@@ -100,13 +100,13 @@ pub(crate) fn check_family(
 ) -> TestResult {
     let (header, rows) = read_goldens(family);
     let Some(path) = local_path(family, &header.source) else {
-        eprintln!("SKIP tokenizer {family}: fichiers locaux absents");
+        eprintln!("SKIP tokenizer {family}: local files missing");
         return Ok(());
     };
     let files = if family == "qwen3-tts" {
         assert!(
             !path.join("tokenizer.json").exists(),
-            "le golden TTS cible le fallback vocab/merges"
+            "the TTS golden targets the vocab/merges fallback"
         );
         vec![path.join("vocab.json"), path.join("merges.txt")]
     } else {
@@ -119,11 +119,11 @@ pub(crate) fn check_family(
     assert_eq!(
         crate::hex(hash.finalize()),
         header.tokenizer_sha256,
-        "{family}: tokenizer différent de la référence ({})",
+        "{family}: tokenizer differs from the reference ({})",
         header.source
     );
     check(&path, &rows)?;
-    eprintln!("PASS tokenizer {family}: {} textes comparés", rows.len());
+    eprintln!("PASS tokenizer {family}: {} texts compared", rows.len());
     Ok(())
 }
 
@@ -136,7 +136,7 @@ fn compare<T: PartialEq + Debug>(text: &str, field: &str, expected: &[T], actual
         .zip(actual)
         .position(|(a, b)| a != b)
         .unwrap_or(expected.len().min(actual.len()));
-    eprintln!("texte={text:?}\n{field}: premier index divergent={first}\nattendu={expected:?}\nobtenu={actual:?}");
+    eprintln!("text={text:?}\n{field}: first diverging index={first}\nexpected={expected:?}\nactual={actual:?}");
     false
 }
 
@@ -158,12 +158,12 @@ pub(crate) fn compare_rows(
         let decoded = decode(&ids)?;
         if decoded != row.decoded {
             eprintln!(
-                "texte={:?}\ndecoded attendu={:?}\nobtenu={decoded:?}",
+                "text={:?}\ndecoded expected={:?}\nactual={decoded:?}",
                 row.text, row.decoded
             );
             equal &= compare(
                 &row.text,
-                "decoded (caractères)",
+                "decoded (characters)",
                 &row.decoded.chars().collect::<Vec<_>>(),
                 &decoded.chars().collect::<Vec<_>>(),
             );
@@ -171,7 +171,7 @@ pub(crate) fn compare_rows(
     }
     assert!(
         equal,
-        "écarts tokenizer Rust/HF ci-dessus; ne pas réécrire le golden"
+        "Rust/HF tokenizer mismatches above; do not rewrite the golden"
     );
     Ok(())
 }
@@ -249,11 +249,11 @@ fn fixtures_match_corpus_and_rust_chat_templates() {
         text: String,
     }
     let corpus: Vec<String> = std::fs::read_to_string(fixture("corpus"))
-        .expect("invariant: corpus lisible")
+        .expect("invariant: corpus readable")
         .lines()
         .map(|line| {
             serde_json::from_str::<Text>(line)
-                .expect("invariant: corpus valide")
+                .expect("invariant: valid corpus")
                 .text
         })
         .collect();
@@ -277,7 +277,7 @@ fn fixtures_match_corpus_and_rust_chat_templates() {
     ];
     let rendered = [
         render_qwen_chatml(&messages, true, false),
-        render_gemma_chat(&messages, true).expect("invariant: rôles Gemma 3 alternés"),
+        render_gemma_chat(&messages, true).expect("invariant: alternating Gemma 3 roles"),
         render_gemma4_chat(&messages, true, false),
     ];
     assert!(corpus.len() >= rendered.len());

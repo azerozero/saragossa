@@ -1307,8 +1307,7 @@ fn content_length(headers: &[(String, String)]) -> ServeResult<usize> {
         return Err(match length {
             Some(_) => ambiguous("Transfer-Encoding and Content-Length"),
             None => ServeError::NotImplemented(
-                "Transfer-Encoding (chunked) non pris en charge: envoyer Content-Length"
-                    .to_string(),
+                "Transfer-Encoding (chunked) is not supported: send Content-Length".to_string(),
             ),
         });
     }
@@ -2221,7 +2220,7 @@ mod tests {
                 );
                 let mut stream = Cursor::new(raw.into_bytes());
                 handle_connection(&mut stream, &mut state, None, far_deadline())
-                    .expect_err("invariant: biais non pris en charge");
+                    .expect_err("invariant: unsupported bias");
                 let response = String::from_utf8(stream.into_inner()).expect("invariant: UTF-8");
                 let start = response
                     .rfind("HTTP/1.1 400 Bad Request")

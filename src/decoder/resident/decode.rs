@@ -4,32 +4,32 @@ use super::types::*;
 
 #[cfg(all(test, gpu_metal))]
 thread_local! {
-    // Par thread : les tests parallèles ne se comptent pas entre eux.
+    // Per thread: parallel tests do not count each other.
     static REFERENCE_PREFILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REFERENCE_INITIAL_PROJECTIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-    /// Pas encodés par le decode résident complet, sans repli per-op.
+    /// Steps encoded by the full resident decode, without per-op fallback.
     pub(crate) static RESIDENT_DECODE_STEPS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
 impl CausalDecoder {
-    /// Forward d'UN token de decode par le chemin résident COMPLET (1c) : embed
-    /// gather (CPU, input upload) → boucle des 40 couches en **UN** command buffer →
-    /// final_norm → lm_head + argmax GPU → lecture d'**1 `u32`** (l'id du prochain
-    /// token). Aucun readback au milieu ; le seul aller-retour CPU restant est la
-    /// dépendance auto-régressive irréductible (embed du token en entrée, argmax en
-    /// sortie). Renvoie directement le token (greedy argmax on-device).
+    /// Forward of ONE decode token through the FULL resident path (1c): embed
+    /// gather (CPU, input upload) → loop over the 40 layers in **ONE** command buffer →
+    /// final_norm → lm_head + GPU argmax → read of **1 `u32`** (the id of the next
+    /// token). No readback in the middle; the only remaining CPU round trip is the
+    /// irreducible auto-regressive dependency (token embed as input, argmax as
+    /// output). Returns the token directly (greedy on-device argmax).
     ///
-    /// Préconditions validées en amont ([`Self::supports_resident_full_decode`]) et
-    /// arène prête ([`Self::setup_resident_full_decode`]). Les états par couche
-    /// (KV full-attn seedé, conv/ssm linear-attn peuplé au prefill résident) sont
-    /// réutilisés in-place.
+    /// Preconditions validated upstream ([`Self::supports_resident_full_decode`]) and
+    /// arena ready ([`Self::setup_resident_full_decode`]). The per-layer states
+    /// (seeded full-attn KV, linear-attn conv/ssm populated at resident prefill)
+    /// are reused in place.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'arène ou un état résident est absent, ou si un
-    /// encodage Metal échoue.
+    /// Returns an error if the arena or a resident state is missing, or if a
+    /// Metal encoding fails.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn decode_token_resident(
         &self,
@@ -47,9 +47,9 @@ impl CausalDecoder {
         let raw = crate::metal_backend::read_u32_buffer(&inflight.index, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("decode résident sans token".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident decode without a token".to_string()))?;
         usize::try_from(raw)
-            .map_err(|_| InferError::Metal(format!("token résident hors usize: {raw}")))
+            .map_err(|_| InferError::Metal(format!("resident token out of usize range: {raw}")))
     }
 
     #[cfg(gpu_metal)]
@@ -87,15 +87,15 @@ impl CausalDecoder {
         let raw = crate::metal_backend::read_u32_buffer(&inflight.index, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("decode résident sans token".to_string()))?;
+            .ok_or_else(|| InferError::Metal("resident decode without a token".to_string()))?;
         usize::try_from(raw)
-            .map_err(|_| InferError::Metal(format!("token résident hors usize: {raw}")))
+            .map_err(|_| InferError::Metal(format!("resident token out of usize range: {raw}")))
     }
 
-    /// Teacher forcing : prefill de `prompt`, puis logits GPU bruts après
-    /// chaque token de `forced`. Conserve le prefill historique des oracles ;
-    /// les modes KL utilisent exclusivement `resident_reference_start`.
-    /// Aucun repli du decode résident n'est admis.
+    /// Teacher forcing: prefill of `prompt`, then raw GPU logits after
+    /// each token of `forced`. Keeps the historical prefill of the oracles;
+    /// the KL modes use `resident_reference_start` exclusively.
+    /// No resident decode fallback is allowed.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn resident_forced_logits(
         &self,
@@ -105,13 +105,13 @@ impl CausalDecoder {
     ) -> Result<Vec<Vec<f32>>> {
         if !self.supports_resident_full_decode() {
             return Err(InferError::Config(
-                "decode résident complet indisponible".into(),
+                "full resident decode unavailable".into(),
             ));
         }
         let (mut cache, _) = self.prefill_cache_state(prompt)?;
         if !self.setup_resident_full_decode(&mut cache, forced.len(), 0, kv_bf16)? {
             return Err(InferError::Config(
-                "decode résident complet indisponible".into(),
+                "full resident decode unavailable".into(),
             ));
         }
         forced
@@ -130,7 +130,7 @@ impl CausalDecoder {
         self.resident_forced_logits(prompt, forced, kv_bf16)
     }
 
-    /// Renvoie la dernière ligne du prefill AVANT la norme finale.
+    /// Returns the last prefill row BEFORE the final norm.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub(crate) fn resident_reference_start(
         &self,
@@ -140,11 +140,11 @@ impl CausalDecoder {
     ) -> Result<(CausalDecoderCache, Tensor)> {
         if !self.supports_resident_full_decode() {
             return Err(InferError::Config(
-                "decode résident complet indisponible".into(),
+                "full resident decode unavailable".into(),
             ));
         }
-        // Ne consulte pas le cache de préfixe : son état peut provenir du per-op.
-        // `None` signifie ici un refus, jamais une autorisation de repli.
+        // Does not consult the prefix cache: its state may come from per-op.
+        // `None` means a refusal here, never a fallback authorization.
         let (mut cache, hidden, _) = self
             .prefill_resident_cache_hidden_and_captures(
                 prompt,
@@ -153,20 +153,20 @@ impl CausalDecoder {
                 true,
                 crate::runtime_flags::prefill_resident_chunk_tokens(),
             )?
-            .ok_or_else(|| InferError::Config("prefill résident indisponible pour KL".into()))?;
+            .ok_or_else(|| InferError::Config("resident prefill unavailable for KL".into()))?;
         #[cfg(test)]
         REFERENCE_PREFILLS.with(|count| count.set(count.get() + 1));
         let state = hidden.into_tensor(self.final_norm.data().len())?;
         if !self.setup_resident_full_decode(&mut cache, steps, 0, kv_bf16)? {
             return Err(InferError::Config(
-                "decode résident complet indisponible".into(),
+                "full resident decode unavailable".into(),
             ));
         }
         Ok((cache, state))
     }
 
-    /// Projette la dernière ligne non normée du prefill avec les kernels du
-    /// decode résident, y compris pour Flint dont le runtime per-op est CPU.
+    /// Projects the last unnormed prefill row with the resident decode
+    /// kernels, including for Flint whose per-op runtime is CPU.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub(crate) fn resident_reference_initial_logits(
         &self,
@@ -174,10 +174,10 @@ impl CausalDecoder {
         hidden_state: &Tensor,
     ) -> Result<Vec<f32>> {
         let metal = self.resident_metal().ok_or_else(|| {
-            InferError::Config("projection initiale KL sans executor Metal".into())
+            InferError::Config("initial KL projection without a Metal executor".into())
         })?;
         let arena = cache.resident.as_ref().ok_or_else(|| {
-            InferError::Config("projection initiale KL sans arène résidente".into())
+            InferError::Config("initial KL projection without a resident arena".into())
         })?;
         let hidden = self.final_norm.data().len();
         arena
@@ -251,7 +251,7 @@ impl CausalDecoder {
         let readback = inflight
             .logits_readback
             .as_ref()
-            .ok_or_else(|| InferError::Metal("logits résidents absents".into()))?;
+            .ok_or_else(|| InferError::Metal("resident logits missing".into()))?;
         crate::metal_backend::read_f32_buffer(readback.lease.tensor().buffer(), readback.len)
     }
 
@@ -274,11 +274,11 @@ impl CausalDecoder {
         )
     }
 
-    /// [`Self::decode_tokens_resident_pipelined`] interrompu dès que `until`
-    /// (appelé sur les tokens produits, `first_token` en tête) répond vrai : plus
-    /// aucun pas n'est enfilé, les pas en vol sont lus et gardés (ce sont des
-    /// tokens AR valides), puis `drained` est vrai. Le dernier token rendu n'est
-    /// alors pas encore injecté dans le modèle.
+    /// [`Self::decode_tokens_resident_pipelined`] interrupted as soon as `until`
+    /// (called on the produced tokens, `first_token` first) returns true: no
+    /// more steps are queued, the in-flight steps are read and kept (they are
+    /// valid AR tokens), then `drained` is true. The last returned token is
+    /// then not yet injected into the model.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn decode_tokens_resident_pipelined_until(
         &self,
@@ -331,7 +331,7 @@ impl CausalDecoder {
                     .resident
                     .as_ref()
                     .and_then(|arena| arena.index_ring.get(enqueued % RESIDENT_PIPELINE_WINDOW))
-                    .ok_or_else(|| InferError::Metal("ring argmax résident absent".to_string()))?
+                    .ok_or_else(|| InferError::Metal("resident argmax ring missing".to_string()))?
                     .buffer()
                     .clone();
                 let input = match previous_index.as_ref() {
@@ -365,9 +365,10 @@ impl CausalDecoder {
             let raw = crate::metal_backend::read_u32_buffer(&step.index, 1)?
                 .into_iter()
                 .next()
-                .ok_or_else(|| InferError::Metal("decode pipeline sans token".to_string()))?;
-            let token = usize::try_from(raw)
-                .map_err(|_| InferError::Metal(format!("token pipeline hors usize: {raw}")))?;
+                .ok_or_else(|| InferError::Metal("pipeline decode without a token".to_string()))?;
+            let token = usize::try_from(raw).map_err(|_| {
+                InferError::Metal(format!("pipeline token out of usize range: {raw}"))
+            })?;
             if options.stop_token_ids.contains(&token) {
                 stopped = true;
             } else {
@@ -399,13 +400,13 @@ impl CausalDecoder {
     ) -> Result<ResidentDecodeInflight> {
         let Some(metal) = self.resident_metal() else {
             return Err(InferError::Metal(
-                "decode résident sans executor Metal".to_string(),
+                "resident decode without a Metal executor".to_string(),
             ));
         };
         #[cfg(test)]
         RESIDENT_DECODE_STEPS.with(|steps| steps.set(steps.get() + 1));
         let theta = self.config.rope_theta.ok_or_else(|| {
-            InferError::Config("rope_theta manquant (decode résident)".to_string())
+            InferError::Config("rope_theta missing (resident decode)".to_string())
         })?;
         let eps = self.config.rms_eps;
 
@@ -428,14 +429,14 @@ impl CausalDecoder {
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
                 .ok_or_else(|| {
-                    InferError::Shape("conv_dim déborde (decode résident)".to_string())
+                    InferError::Shape("conv_dim overflows (resident decode)".to_string())
                 })?;
             Some((la_spec, key_dim, value_dim, conv_dim))
         } else {
             None
         };
 
-        // Borrows disjoints : l'arène (`resident`) vs les états par couche (`layers`).
+        // Disjoint borrows: the arena (`resident`) vs the per-layer states (`layers`).
         let CausalDecoderCache {
             layers,
             position: cache_position,
@@ -443,14 +444,14 @@ impl CausalDecoder {
             ..
         } = cache;
         let arena = resident.as_mut().ok_or_else(|| {
-            InferError::Metal("arène résidente absente (decode résident)".to_string())
+            InferError::Metal("resident arena missing (resident decode)".to_string())
         })?;
 
-        // Instrumentation per-section (tranche 3, `SARAGOSSA_RUST_GPU_COUNTERS`) :
-        // `Some` → forward segmenté en 1 command buffer par couche + 1 pour lm_head
-        // (chronométrés CPU) ; `None` → command buffer unique 1c.4, inchangé. La
-        // segmentation ne change ni les kernels ni l'ordre ni l'état GPU persistant
-        // (ping-pong/KV/ssm) → résultat numérique identique.
+        // Per-section instrumentation (slice 3, `SARAGOSSA_RUST_GPU_COUNTERS`):
+        // `Some` → forward segmented into 1 command buffer per layer + 1 for lm_head
+        // (CPU timed); `None` → single command buffer 1c.4, unchanged. The
+        // segmentation changes neither the kernels nor the order nor the persistent GPU
+        // state (ping-pong/KV/ssm) → identical numerical result.
         let timer = arena.state.gpu_timer();
 
         let mut command_buffer = arena.state.queue().new_command_buffer();
@@ -469,7 +470,7 @@ impl CausalDecoder {
             Some(slot) => {
                 let (hidden_a, hidden_b) =
                     arena.pipeline_hidden_ring.get(slot).ok_or_else(|| {
-                        InferError::Metal(format!("ping-pong pipeline absent pour le slot {slot}"))
+                        InferError::Metal(format!("ping-pong pipeline missing for slot {slot}"))
                     })?;
                 (hidden_a, hidden_b)
             }
@@ -478,12 +479,12 @@ impl CausalDecoder {
 
         match input {
             ResidentDecodeInput::CpuToken(token_id) => {
-                // Embed gather (CPU) — input upload, PAS un readback.
+                // Embed gather (CPU): input upload, NOT a readback.
                 let embed = self.embed_scaled(&[token_id])?;
                 let (_, embed_hidden) = embed.as_matrix()?;
                 if embed_hidden != hidden {
                     return Err(InferError::Dimension(format!(
-                        "embedding hidden={embed_hidden}, attendu {hidden}"
+                        "embedding hidden={embed_hidden}, expected {hidden}"
                     )));
                 }
                 arena.state.upload(hidden_a, embed.data())?;
@@ -525,7 +526,7 @@ impl CausalDecoder {
             } else {
                 let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                     return Err(InferError::Config(
-                        "dims linear-attn résidentes absentes".to_string(),
+                        "resident linear-attn dims missing".to_string(),
                     ));
                 };
                 let res_dims = LinearAttnResidentDims {
@@ -552,14 +553,14 @@ impl CausalDecoder {
             }
             std::mem::swap(&mut current, &mut other);
 
-            // Segmentation per-section : 1 command buffer par couche, chronométré
-            // CPU via le wait (le GPU n'exécute qu'au commit). Repart sur un CB neuf.
+            // Per-section segmentation: 1 command buffer per layer, CPU timed
+            // via the wait (the GPU only executes at commit). Restarts on a fresh CB.
             if let Some(timer) = timer {
                 encoder.end_encoding();
                 let started = Instant::now();
                 crate::metal_backend::commit_and_wait(command_buffer)?;
                 let elapsed = started.elapsed().as_nanos();
-                // NOTE: sous la trace de tour MTP, temps GPU pur pour comparer au cycle D2.
+                // NOTE: under the MTP tour trace, pure GPU time to compare with the D2 cycle.
                 #[cfg(feature = "devtools")]
                 let elapsed = if crate::runtime_flags::mtp_tour_trace_enabled() {
                     u128::from(crate::metal_backend::command_buffer_gpu_ns(command_buffer))
@@ -615,8 +616,8 @@ impl CausalDecoder {
                     )?;
                 }
                 ResidentSampleMode::Readback => {
-                    // Le bail est rendu après wait + lecture CPU, jamais pendant
-                    // qu'un command buffer peut encore écrire ses logits.
+                    // The lease is returned after wait + CPU read, never while
+                    // a command buffer may still write its logits.
                     let lease = arena
                         .state
                         .scratch()
@@ -641,19 +642,19 @@ impl CausalDecoder {
                 hidden,
             )?;
         }
-        // Section lm_head (instrumentée) ou commit unique du token (chemin 1c.4).
+        // lm_head section (instrumented) or single commit of the token (1c.4 path).
         let lmhead_started = timer.map(|_| Instant::now());
         encoder.end_encoding();
         crate::metal_backend::commit_nonblocking(command_buffer)?;
         if let (Some(timer), Some(started)) = (timer, lmhead_started) {
             timer.record_lmhead(started.elapsed().as_nanos());
         }
-        // Diagnostic C1B (hors prod, gaté `SARAGOSSA_RUST_ORACLE_DUMP_LOGITS`) : relit
-        // l'état post-`final_norm` du token courant et recalcule les logits pleins
-        // (lm_head), pour dumper les top-k et mesurer la marge top1-top2 (near-tie
-        // bf16 vs dégradation). Sans effet sur la trajectoire : le token émis reste
-        // l'argmax on-device déjà encodé ; ce chemin est non-pipeliné (cf. la garde
-        // du greedy loop) donc la complétion GPU forcée ici est sûre.
+        // C1B diagnostic (non-prod, gated by `SARAGOSSA_RUST_ORACLE_DUMP_LOGITS`): rereads
+        // the post-`final_norm` state of the current token and recomputes the full logits
+        // (lm_head), to dump the top-k and measure the top1-top2 margin (bf16
+        // near-tie vs degradation). No effect on the trajectory: the emitted token remains
+        // the on-device argmax already encoded; this path is non-pipelined (see the guard
+        // of the greedy loop) so the GPU completion forced here is safe.
         if let Some(k) = crate::decoder::flags::oracle_dump_logits_topk() {
             crate::metal_backend::wait_for_completion(command_buffer)?;
             let normed =
@@ -687,21 +688,21 @@ impl CausalDecoder {
         })
     }
 
-    /// Décode UN pas en résident depuis un EMBEDDING d'entrée (TTS talker/cp) : la
-    /// boucle des couches tourne en **UN** command buffer, puis selon `head` :
-    /// `None` relit le `final_state` post-norm ; `Greedy` projette la tête et relit
-    /// l'argmax ; `Logits` relit uniquement les logits pour le sampling CPU ;
-    /// `StateLogits` relit aussi l'état nécessaire au code predictor du talker.
-    /// Toute projection est encodée avant la synchronisation. Réutilise le KV seedé par
+    /// Decodes ONE resident step from an input EMBEDDING (TTS talker/cp): the
+    /// layer loop runs in **ONE** command buffer, then depending on `head`:
+    /// `None` rereads the post-norm `final_state`; `Greedy` projects the head and rereads
+    /// the argmax; `Logits` rereads only the logits for CPU sampling;
+    /// `StateLogits` also rereads the state needed by the talker code predictor.
+    /// Every projection is encoded before synchronization. Reuses the KV seeded by
     /// [`Self::setup_resident_full_decode`].
     ///
-    /// Renvoie `Ok(None)` si l'executor Metal ou l'arène résidente est absent
-    /// (l'appelant retombe sur le per-op).
+    /// Returns `Ok(None)` if the Metal executor or the resident arena is missing
+    /// (the caller falls back to per-op).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'embedding n'a pas la forme `[1, hidden]`, si un état
-    /// résident est absent ou si un encodage Metal échoue.
+    /// Returns an error if the embedding does not have shape `[1, hidden]`, if a resident
+    /// state is missing or if a Metal encoding fails.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn next_resident_embedding_step(
         &self,
@@ -716,12 +717,12 @@ impl CausalDecoder {
         let (rows, embed_hidden) = embedding.as_matrix()?;
         if rows != 1 || embed_hidden != hidden {
             return Err(InferError::Dimension(format!(
-                "embedding decode résident attendu [1, {hidden}], reçu {:?}",
+                "resident embedding decode expected [1, {hidden}], got {:?}",
                 embedding.shape()
             )));
         }
         let theta = self.config.rope_theta.ok_or_else(|| {
-            InferError::Config("rope_theta manquant (decode résident embedding)".to_string())
+            InferError::Config("rope_theta missing (resident embedding decode)".to_string())
         })?;
         let eps = self.config.rms_eps;
         let position = cache.current_pos()?;
@@ -742,7 +743,7 @@ impl CausalDecoder {
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
                 .ok_or_else(|| {
-                    InferError::Shape("conv_dim déborde (decode résident embedding)".to_string())
+                    InferError::Shape("conv_dim overflows (resident embedding decode)".to_string())
                 })?;
             Some((la_spec, key_dim, value_dim, conv_dim))
         } else {
@@ -759,7 +760,7 @@ impl CausalDecoder {
             return Ok(None);
         };
 
-        // Embedding fourni → input upload (PAS un readback).
+        // Embedding provided → input upload (NOT a readback).
         arena.state.upload(&arena.hidden_a, embedding.as_row()?)?;
 
         let command_buffer = arena.state.queue().new_command_buffer();
@@ -818,7 +819,7 @@ impl CausalDecoder {
             } else {
                 let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                     return Err(InferError::Config(
-                        "dims linear-attn résidentes absentes".to_string(),
+                        "resident linear-attn dims missing".to_string(),
                     ));
                 };
                 let res_dims = LinearAttnResidentDims {
@@ -868,8 +869,8 @@ impl CausalDecoder {
                 Ok(Some(ResidentEmbeddingOut::State(Tensor::row(state)?)))
             }
             Some(ResidentEmbeddingHead::Greedy(head)) => {
-                // Tête fournie : matmul + argmax greedy on-device dans le MÊME command
-                // buffer → readback d'1 u32 (pas de cp_state relu + matmul tête CPU).
+                // Head provided: matmul + on-device greedy argmax in the SAME command
+                // buffer → readback of 1 u32 (no cp_state reread + CPU head matmul).
                 let token_index = arena.state.scratch().lease(1, GpuElement::U32)?;
                 metal.encode_lm_head_argmax_buffers(
                     encoder,
@@ -884,12 +885,12 @@ impl CausalDecoder {
                 let raw = crate::metal_backend::read_u32_buffer(token_index.tensor().buffer(), 1)?
                     .into_iter()
                     .next()
-                    .ok_or_else(|| InferError::Metal("token cp résident absent".to_string()))?;
+                    .ok_or_else(|| InferError::Metal("resident cp token missing".to_string()))?;
                 drop(token_index);
                 drop(final_normed);
                 *cache_position += 1;
                 let token = usize::try_from(raw).map_err(|_| {
-                    InferError::Metal(format!("token cp résident hors usize: {raw}"))
+                    InferError::Metal(format!("resident cp token out of usize range: {raw}"))
                 })?;
                 Ok(Some(ResidentEmbeddingOut::Token(token)))
             }
@@ -913,7 +914,7 @@ impl CausalDecoder {
                 )?)?;
                 *cache_position += 1;
                 if keep_state {
-                    // Le talker fournit aussi l'état qui amorce le code predictor.
+                    // The talker also provides the state that bootstraps the code predictor.
                     let state = Tensor::row(crate::metal_backend::read_f32_buffer(
                         final_normed.tensor().buffer(),
                         hidden,
@@ -926,14 +927,14 @@ impl CausalDecoder {
         }
     }
 
-    /// Dispatch d'un pas de decode per-op (qui prend lui-même le chemin résident
-    /// full-attn 1b si `cache.full` est présent). Le chemin résident COMPLET (1c)
-    /// est dispatché séparément dans la boucle de génération (renvoie le token).
-    /// Hors metal, le garde interne est faux et on retombe sur le per-op cache.
+    /// Dispatch of a per-op decode step (which itself takes the resident
+    /// full-attn 1b path if `cache.full` is present). The FULL resident path (1c)
+    /// is dispatched separately in the generation loop (returns the token).
+    /// Outside metal, the inner guard is false and we fall back to per-op cache.
     ///
     /// # Errors
     ///
-    /// Propage les erreurs du forward.
+    /// Propagates the forward errors.
     pub(in crate::decoder) fn next_decode_state(
         &self,
         cache: &mut CausalDecoderCache,
@@ -959,10 +960,10 @@ fn pipeline_scratch_namespace(base: u64, slot: usize) -> Result<u64> {
     const TAG: u64 = 1_u64 << 63;
     const SLOT_BITS: u32 = 8;
     let slot = u64::try_from(slot + 1)
-        .map_err(|_| InferError::Metal("slot pipeline hors u64".to_string()))?;
+        .map_err(|_| InferError::Metal("slot pipeline out of u64 range".to_string()))?;
     if slot >= (1_u64 << SLOT_BITS) || base > ((TAG - 1) >> SLOT_BITS) {
         return Err(InferError::Metal(
-            "namespace scratch pipeline hors plage".to_string(),
+            "namespace scratch pipeline out of range".to_string(),
         ));
     }
     Ok(TAG | (base << SLOT_BITS) | slot)
@@ -975,12 +976,12 @@ pub(in crate::decoder) fn resident_sample_spec(
 ) -> Result<ResidentSampleSpec> {
     if options.temperature <= f32::EPSILON {
         return Err(InferError::Config(
-            "sampling résident appelé en greedy".to_string(),
+            "resident sampling called in greedy".to_string(),
         ));
     }
     if !resident_sampling_on_device(options) {
         return Err(InferError::Config(format!(
-            "sampling résident top_k={} invalide (max={})",
+            "resident sampling top_k={} invalid (max={})",
             options.top_k,
             crate::metal_backend::MAX_SAMPLER_TOP_K
         )));
@@ -1027,7 +1028,7 @@ fn resident_sample_spec_for_solo(
     }
     if !resident_sampling_supported(options) {
         return Err(InferError::Config(
-            "sampling résident paramètres invalides".to_string(),
+            "resident sampling invalid parameters".to_string(),
         ));
     }
     Ok(ResidentSampleSpec {

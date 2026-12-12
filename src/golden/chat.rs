@@ -34,7 +34,7 @@ fn external_chat_fixtures_parse() -> TestResult {
             let _: Vec<Box<RawValue>> = serde_json::from_str(case.tools.get())?;
             assert!(case.rendered.is_some() ^ case.error.is_some());
             if case.rendered.is_some() {
-                assert!(!case.token_ids.ok_or("tokens absents")?.is_empty());
+                assert!(!case.token_ids.ok_or("tokens missing")?.is_empty());
             }
         }
     }
@@ -90,7 +90,7 @@ fn compare() -> TestResult<Vec<String>> {
                 (Err(error), None, Some(expected)) => {
                     difference(&label, &format!("TemplateError: {error}"), expected)
                 }
-                (actual, _, _) => Some(format!("{label}: résultat inattendu {actual:?}")),
+                (actual, _, _) => Some(format!("{label}: unexpected result {actual:?}")),
             };
             compared += 1;
             if let Some(detail) = mismatch {
@@ -103,8 +103,8 @@ fn compare() -> TestResult<Vec<String>> {
     Ok(differences)
 }
 
-// Suivi séparé des références externes : toute apparition OU disparition échoue.
-// Les corrections de main résolvent les 21 anciens écarts, références inchangées.
+// Separate tracking of external references: any appearance OR disappearance fails.
+// Fixes on main resolve the 21 former differences, references unchanged.
 const KNOWN_DIFFERENCES: &[&str] = &[];
 
 #[test]

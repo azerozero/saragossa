@@ -1,5 +1,5 @@
-//! Identité au bit entre un prefill à froid et l'extension d'un préfixe en
-//! cache (cache de préfixe du décodeur, états de prompt de serve).
+//! Bit identity between a cold prefill and the extension of a prefix held in
+//! cache (decoder prefix cache, serve prompt states).
 
 use super::*;
 
@@ -33,22 +33,22 @@ fn first_divergence(left: &[usize], right: &[usize]) -> Option<usize> {
         .or_else(|| (left.len() != right.len()).then(|| left.len().min(right.len())))
 }
 
-/// Exige l'identité au bit entre un prefill à froid de `P + S` et le prefill
-/// de `P` prolongé de `S` par le cache de préfixe du décodeur, en AR (état
-/// final, logits, greedy), MTP et DFlash (greedy).
-/// Cas `p:s` dans `SARAGOSSA_RUST_PREFIX_ALIGN_CASES`, modes dans
-/// `SARAGOSSA_RUST_PREFIX_ALIGN_MODES` (`ar,etats,mtp,dflash` ; `etats` :
-/// primitive d'extension d'un état de prompt, tenue à l'identité seulement
-/// alignée).
+/// Requires bit identity between a cold prefill of `P + S` and the prefill
+/// of `P` extended by `S` through the decoder prefix cache, in AR (final
+/// state, logits, greedy), MTP and DFlash (greedy).
+/// `p:s` cases in `SARAGOSSA_RUST_PREFIX_ALIGN_CASES`, modes in
+/// `SARAGOSSA_RUST_PREFIX_ALIGN_MODES` (`ar,etats,mtp,dflash`; `etats`:
+/// prompt state extension primitive, held to identity only when
+/// aligned).
 #[test]
-#[ignore = "modèle réel requis"]
+#[ignore = "real model required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
     let Some(model_dir) = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_PREFIX_ALIGN_MODEL")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_dir())
     else {
-        eprintln!("skip: SARAGOSSA_RUST_PREFIX_ALIGN_MODEL absent");
+        eprintln!("skip: SARAGOSSA_RUST_PREFIX_ALIGN_MODEL missing");
         return Ok(());
     };
     let env = |name: &str, default: &str| {
@@ -74,8 +74,8 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
         .unwrap_or(48);
 
     let assets = crate::ModelAssets::load_local(&model_dir)?;
-    // Chargement de production (poids bf16 gardés en bf16) : l'alignement
-    // automatique dépend des projections réellement chargées.
+    // Production loading (bf16 weights kept in bf16): automatic alignment
+    // depends on the projections actually loaded.
     let executor = crate::MetalExecutor::new()?;
     let mut model =
         crate::load_causal_decoder_for_metal(&assets, &executor)?.with_metal_executor(executor)?;
@@ -84,7 +84,7 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
             .mtp
             .path
             .clone()
-            .ok_or_else(|| InferError::Config("tête MTP absente".into()))?;
+            .ok_or_else(|| InferError::Config("MTP head missing".into()))?;
         model = model.with_mtp_weights(&assets.mtp)?;
     }
     let draft = if modes.contains("dflash") {
@@ -101,10 +101,10 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
     let fixtures =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rowsexact");
     let mut failures = Vec::new();
-    println!("alignement={:?}", model.prefix_resume_align());
-    println!("mode\ttexte\tP\tS\tfinal_max\tlogits_max\tkv_couche\tdiv_token");
+    println!("alignment={:?}", model.prefix_resume_align());
+    println!("mode\ttext\tP\tS\tfinal_max\tlogits_max\tkv_layer\tdiv_token");
     for name in texts.split(',').map(str::trim) {
-        // `a+b` : textes concaténés, pour dépasser un morceau de prefill.
+        // `a+b`: concatenated texts, to exceed one prefill chunk.
         let text = name
             .split('+')
             .map(|part| {
@@ -130,16 +130,16 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                 .prefix_resume_align()
                 .is_some_and(|(align, tail)| p % align == 0 && s >= tail);
             if modes.contains("ar") {
-                // Cache de préfixe du décodeur : prefill à froid de P (ancre
-                // comprise) puis hit prolongé jusqu'à P + S, contre un prefill à
-                // froid d'un seul tenant, sans cache.
+                // Decoder prefix cache: cold prefill of P (anchor
+                // included) then a hit extended up to P + S, against a single-pass
+                // cold prefill, without cache.
                 let cold = model.prefill_prompt_state_uncached(full)?;
                 model.clear_prefix_cache();
                 let split = model.prefill_cache_state(full)?;
                 model.clear_prefix_cache();
                 model.prefill_cache_state(&full[..p])?;
                 let warm = model.prefill_cache_state(full)?;
-                // Hit exact : l'entrée du prompt complet, sans queue recalculée.
+                // Exact hit: the full prompt entry, with no recomputed tail.
                 let (exact_cache, exact_state, exact_reused) =
                     model.prefill_cache_state_reused(full)?;
                 model.clear_prefix_cache();
@@ -149,7 +149,7 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                 });
                 if exact_reused != full.len() || exact_gap != 0.0 || !exact_kv {
                     failures.push(format!(
-                        "ar exact {name} {p}:{s} repris={exact_reused} écart={exact_gap:e}"
+                        "ar exact {name} {p}:{s} reused={exact_reused} gap={exact_gap:e}"
                     ));
                 }
                 let split_gap = max_abs_gap(cold.final_state.data(), split.1.data());
@@ -177,8 +177,8 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                     )?
                     .tokens;
                 let divergence = first_divergence(&cold_tokens, &warm_tokens);
-                // Marge top-1/top-2 du froid au token divergent : une
-                // quasi-égalité, ou un vrai changement de choix ?
+                // Top-1/top-2 margin of the cold run at the diverging token: a
+                // near-tie, or a real change of choice?
                 let margin = match divergence {
                     None => None,
                     Some(0) => Some(top_margin(cold_logits.data())),
@@ -188,14 +188,14 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                         .map(|row| top_margin(row)),
                 };
                 println!(
-                    "ar\t{name}\t{p}\t{s}\t{final_gap:e}\t{logits_gap:e}\tfroid_scindé={split_gap:e}\t{divergence:?}\tmarge={margin:?}"
+                    "ar\t{name}\t{p}\t{s}\t{final_gap:e}\t{logits_gap:e}\tcold_split={split_gap:e}\t{divergence:?}\tmargin={margin:?}"
                 );
                 if final_gap != 0.0 || split_gap != 0.0 || divergence.is_some() {
                     failures.push(format!("ar {name} {p}:{s}"));
                 }
             }
             if modes.contains("etats") {
-                // Primitive d'état de prompt (serve) : prolonge exactement P.
+                // Prompt state primitive (serve): extends exactly P.
                 let cold = model.prefill_prompt_state_uncached(full)?;
                 let mut warm = model.prefill_prompt_state_uncached(&full[..p])?;
                 model.extend_prompt_state(&mut warm, &full[p..])?;
@@ -235,8 +235,8 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                 println!(
                     "etats\t{name}\t{p}\t{s}\t{final_gap:e}\t{logits_gap:e}\t{kv_layer:?}\t{divergence:?}"
                 );
-                // Hors alignement, la primitive n'est pas tenue à l'identité :
-                // serve et le cache de préfixe ne la prolongent qu'alignée.
+                // Outside alignment, the primitive is not held to identity:
+                // serve and the prefix cache only extend it when aligned.
                 if aligned && (final_gap != 0.0 || divergence.is_some()) {
                     failures.push(format!("etats {name} {p}:{s}"));
                 }
@@ -255,12 +255,12 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                 let cold_tokens = run(full, new_tokens)?;
                 model.clear_prefix_cache();
                 run(&full[..p], 1)?;
-                // Entrée reprise par la requête prolongée : sans elle, le run
-                // « chaud » serait un second prefill à froid.
+                // Entry reused by the extended request: without it, the "warm"
+                // run would be a second cold prefill.
                 let reusable = model
                     .prefix_cache
                     .lock()
-                    .map_err(|_| InferError::Config("cache préfixe empoisonné".into()))?
+                    .map_err(|_| InferError::Config("prefix cache poisoned".into()))?
                     .entries
                     .iter()
                     .filter(|entry| {
@@ -269,16 +269,16 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
                     .map(|entry| entry.tokens.len())
                     .max();
                 let warm_tokens = run(full, new_tokens)?;
-                // Hit exact sur le prompt complet.
+                // Exact hit on the full prompt.
                 let exact_tokens = run(full, new_tokens)?;
                 model.clear_prefix_cache();
                 if first_divergence(&cold_tokens, &exact_tokens).is_some() {
                     failures.push(format!("{mode} exact {name} {p}:{s}"));
                 }
                 let divergence = first_divergence(&cold_tokens, &warm_tokens);
-                println!("{mode}\t{name}\t{p}\t{s}\tentrée={reusable:?}\t-\t-\t{divergence:?}");
+                println!("{mode}\t{name}\t{p}\t{s}\tentry={reusable:?}\t-\t-\t{divergence:?}");
                 if reusable.is_none() {
-                    failures.push(format!("{mode} {name} {p}:{s} sans entrée"));
+                    failures.push(format!("{mode} {name} {p}:{s} without entry"));
                 }
                 if divergence.is_some() {
                     failures.push(format!("{mode} {name} {p}:{s}"));
@@ -287,10 +287,10 @@ fn prefix_extension_matches_cold_prefill_real_model() -> Result<()> {
             model.dflash = None;
         }
     }
-    println!("écarts: {} ({failures:?})", failures.len());
+    println!("gaps: {} ({failures:?})", failures.len());
     if !failures.is_empty() {
         return Err(InferError::Config(format!(
-            "extensions ≠ froid: {failures:?}"
+            "extensions ≠ cold: {failures:?}"
         )));
     }
     Ok(())

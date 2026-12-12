@@ -5,7 +5,7 @@ fn vectors() -> TestResult<Vec<f32>> {
     let (header, _) = read("embedder/e5")?;
     assert_eq!(header.dtype, "f32");
     assert_eq!(header.shape, [20, 384]);
-    // Même lecteur little-endian que les goldens TTS/Whisper historiques.
+    // Same little-endian reader as the legacy TTS/Whisper goldens.
     let (_, vectors) = super::read_f32(&root().join("embedder/e5").to_string_lossy())?;
     Ok(vectors)
 }
@@ -29,11 +29,11 @@ fn compare() -> TestResult<Option<Vec<String>>> {
     let header: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root().join("embedder/e5.json"))?)?;
     let expected = vectors()?;
-    let cases = header["cases"].as_array().ok_or("cas absents")?;
+    let cases = header["cases"].as_array().ok_or("cases missing")?;
     assert_eq!(cases.len(), 20);
     let mut failures = Vec::new();
     for (index, case) in cases.iter().enumerate() {
-        let text = case["text"].as_str().ok_or("texte absent")?;
+        let text = case["text"].as_str().ok_or("text missing")?;
         let actual = if case["kind"] == "query" {
             model.embed_query(text)?
         } else {
@@ -42,7 +42,7 @@ fn compare() -> TestResult<Option<Vec<String>>> {
         assert_eq!(actual.len(), 384);
         assert!(
             actual.iter().all(|value| value.is_finite()),
-            "{index}: vecteur non fini"
+            "{index}: non-finite vector"
         );
         let reference = &expected[index * 384..(index + 1) * 384];
         let dot = actual
@@ -67,7 +67,7 @@ fn compare() -> TestResult<Option<Vec<String>>> {
         if !cosine.is_finite() || cosine < 0.9999 || !max_abs.is_finite() || max_abs > 0.001 {
             failures.push(format!(
                 "{index}/{}",
-                case["kind"].as_str().ok_or("type absent")?
+                case["kind"].as_str().ok_or("kind missing")?
             ));
         }
     }
@@ -75,7 +75,7 @@ fn compare() -> TestResult<Option<Vec<String>>> {
 }
 
 #[test]
-#[ignore = "CPU réel: SARAGOSSA_EMBEDDER_DIR; écart connu 8/query (requête vide); tools/goldens/README.md#suivi-des-ecarts"]
+#[ignore = "real CPU: SARAGOSSA_EMBEDDER_DIR; known difference 8/query (empty query); tools/goldens/README.md#suivi-des-ecarts"]
 fn external_embedder_known_differences_are_stable() -> TestResult {
     if let Some(differences) = compare()? {
         assert_known_differences(&differences, &["8/query"]);
@@ -84,7 +84,7 @@ fn external_embedder_known_differences_are_stable() -> TestResult {
 }
 
 #[test]
-#[ignore = "parité stricte CPU: SARAGOSSA_EMBEDDER_DIR; requête vide divergente; tools/goldens/README.md#suivi-des-ecarts"]
+#[ignore = "strict CPU parity: SARAGOSSA_EMBEDDER_DIR; empty query diverges; tools/goldens/README.md#suivi-des-ecarts"]
 fn external_embedder_strict_parity_matches_sentence_transformers() -> TestResult {
     if let Some(differences) = compare()? {
         assert_known_differences(&differences, &[]);

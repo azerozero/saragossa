@@ -1,9 +1,9 @@
 use super::*;
 
-/// Même modèle chargé, cache de préfixe coupé, chemins prouvés par compteurs.
-/// Les quatre combinaisons isolent C1, B1 puis leur interaction.
+/// Same model loaded, prefix cache disabled, paths proven by counters.
+/// The four combinations isolate C1, B1, then their interaction.
 #[test]
-#[ignore = "modèle Qwen MoE hv32 local et verrou GPU requis"]
+#[ignore = "local Qwen MoE hv32 model and GPU lock required"]
 fn qwen_moe_prefill_variants_greedy_identity() -> Result<()> {
     use crate::metal_backend::{
         linear_nax_hv32_calls, moe_coop_tiled_trace_for_test, with_flint_moe_coop_tiled_override,
@@ -14,11 +14,11 @@ fn qwen_moe_prefill_variants_greedy_identity() -> Result<()> {
     };
     assert!(
         !crate::runtime_flags::prefix_cache_enabled(),
-        "SARAGOSSA_RUST_PREFIX_CACHE=0 requis"
+        "SARAGOSSA_RUST_PREFIX_CACHE=0 required"
     );
     assert!(
         crate::runtime_flags::gated_delta_nax_hv32_enabled(),
-        "SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 et NAX linéaire requis"
+        "SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 and linear NAX required"
     );
     let assets = ModelAssets::load_local(&path)?;
     let executor = crate::MetalExecutor::new()?;
@@ -33,7 +33,7 @@ fn qwen_moe_prefill_variants_greedy_identity() -> Result<()> {
     assert!(steps > 0);
     let text = match std::env::var_os("SARAGOSSA_TEST_PREFILL_PROMPT") {
         Some(path) => std::fs::read_to_string(path)
-            .expect("précondition du test ignoré : corpus demandé lisible"),
+            .expect("ignored-test precondition: requested corpus is readable"),
         None => {
             "Explique les invariants de sécurité mémoire en Rust et donne un exemple de fonction. "
                 .into()
@@ -42,7 +42,7 @@ fn qwen_moe_prefill_variants_greedy_identity() -> Result<()> {
     let seed = assets.encode_prompt(&text)?;
     assert!(!seed.is_empty());
     for length in lengths.split(',') {
-        let len: usize = length.parse().expect("invariant: longueur entière");
+        let len: usize = length.parse().expect("invariant: integer length");
         assert!(len >= 32);
         let prompt = seed
             .iter()
@@ -63,16 +63,16 @@ fn qwen_moe_prefill_variants_greedy_identity() -> Result<()> {
                                 &prompt,
                                 Some(crate::runtime_flags::prefill_resident_chunk_tokens()),
                             )?
-                            .expect("invariant: prefill résident requis");
+                            .expect("invariant: resident prefill required");
                         assert_eq!(
                             moe_coop_tiled_trace_for_test() > tiled_before,
                             tiled,
-                            "couverture BM32 du hidden"
+                            "BM32 coverage of the hidden state"
                         );
                         assert_eq!(
                             linear_nax_hv32_calls() > nax_before,
                             nax,
-                            "couverture NAX du hidden"
+                            "NAX coverage of the hidden state"
                         );
                         let tiled_before = moe_coop_tiled_trace_for_test();
                         let nax_before = linear_nax_hv32_calls();

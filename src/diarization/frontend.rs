@@ -1,11 +1,11 @@
-//! Front-end log-mel NeMo de Nemotron-3-Diarization et empilement des trames.
+//! NeMo log-mel front end of Nemotron-3-Diarization and frame stacking.
 //!
-//! Reproduit `NemotronAsrStreamingFeatureExtractor` (transformers 5.22) en mode
-//! hors ligne : préaccentuation 0,97, STFT 512 points centrée (zéros), fenêtre
-//! de Hann symétrique de 400 points centrée dans la trame, puissance, banc mel
-//! Slaney 128 bandes (0-8 kHz, normalisation Slaney de librosa), `ln(x + 2^-24)`,
-//! sans normalisation par bande. La trame `floor(L / hop)` produite par le
-//! centrage est masquée (mise à zéro), comme dans la référence.
+//! Reproduces `NemotronAsrStreamingFeatureExtractor` (transformers 5.22) in
+//! offline mode: pre-emphasis 0.97, centered 512-point STFT (zero padding),
+//! symmetric 400-point Hann window centered in the frame, power spectrum,
+//! 128-band Slaney mel bank (0-8 kHz, librosa Slaney normalization),
+//! `ln(x + 2^-24)`, no per-band normalization. The `floor(L / hop)` frame
+//! produced by centering is masked (zeroed), as in the reference.
 
 use crate::{InferError, Result};
 use rayon::prelude::*;
@@ -20,14 +20,14 @@ const N_FREQS: usize = N_FFT / 2 + 1;
 const PREEMPHASIS: f32 = 0.97;
 const LOG_GUARD: f32 = 1.0 / 16_777_216.0; // 2^-24
 
-/// Log-mel `[frames_total, n_mels]` (trames majeures) et nombre de trames valides.
+/// Log-mel `[frames_total, n_mels]` (frame-major) and number of valid frames.
 pub(super) struct MelFeatures {
     pub data: Vec<f32>,
     pub frames_total: usize,
     pub frames_valid: usize,
 }
 
-/// Banc mel avec les bornes des bandes non nulles de chaque filtre.
+/// Mel bank with the bounds of the non-zero bins of each filter.
 pub(super) struct MelBank {
     filters: Vec<f32>,
     spans: Vec<(usize, usize)>,
@@ -36,7 +36,7 @@ pub(super) struct MelBank {
 impl MelBank {
     pub(super) fn new(n_mels: usize) -> Self {
         let filters = build_mel_filters(n_mels);
-        // Bandes creuses : chaque fréquence touche au plus deux filtres triangulaires.
+        // Sparse bins: each frequency touches at most two triangular filters.
         let spans = filters
             .chunks_exact(N_FREQS)
             .map(|row| {
@@ -48,12 +48,12 @@ impl MelBank {
         Self { filters, spans }
     }
 
-    /// Une trame : `buf` contient déjà le signal fenêtré, `out` reçoit les `n_mels` log-mel.
+    /// One frame: `buf` already holds the windowed signal, `out` receives the `n_mels` log-mel values.
     fn row(&self, buf: &mut [Complex<f32>], out: &mut [f32]) {
         fft_512().process(buf);
         let mut power = [0.0_f32; N_FREQS];
         for (p, value) in power.iter_mut().zip(buf.iter()) {
-            // La référence prend le module puis le remet au carré.
+            // The reference takes the magnitude, then squares it again.
             let magnitude = (value.re * value.re + value.im * value.im).sqrt();
             *p = magnitude * magnitude;
         }
@@ -74,7 +74,7 @@ impl MelBank {
 
 pub(super) fn log_mel(samples: &[f32], n_mels: usize) -> Result<MelFeatures> {
     if samples.is_empty() {
-        return Err(InferError::Dimension("diarisation: audio vide".into()));
+        return Err(InferError::Dimension("diarization: empty audio".into()));
     }
     let bank = MelBank::new(n_mels);
     let window = window();
@@ -107,12 +107,12 @@ pub(super) fn log_mel(samples: &[f32], n_mels: usize) -> Result<MelFeatures> {
     })
 }
 
-/// Log-mel incrémental : mêmes opérations que `log_mel`, état borné à une
-/// fenêtre de 512 échantillons préaccentués.
+/// Incremental log-mel: same operations as `log_mel`, state bounded to one
+/// window of 512 pre-emphasized samples.
 pub(super) struct MelStream {
     bank: MelBank,
     n_mels: usize,
-    /// Échantillons préaccentués à partir de l'indice absolu `base`.
+    /// Pre-emphasized samples starting at absolute index `base`.
     pre: Vec<f32>,
     base: usize,
     total: usize,
@@ -145,13 +145,13 @@ impl MelStream {
         }
     }
 
-    /// Trames valides : `floor(total / HOP)` une fois le signal fini.
+    /// Valid frames: `floor(total / HOP)` once the signal is finished.
     pub(super) fn frames_valid(&self) -> usize {
         self.total / HOP
     }
 
-    /// Calcule les trames dont la fenêtre est entièrement connue (ou toutes les
-    /// trames valides si `finished`, le reste du signal valant zéro).
+    /// Computes the frames whose window is fully known (or all valid
+    /// frames if `finished`, the rest of the signal being zero).
     pub(super) fn ready(&mut self, finished: bool) -> Vec<f32> {
         let window = window();
         let half = N_FFT / 2;
@@ -179,7 +179,7 @@ impl MelStream {
             self.bank.row(&mut buf, &mut out[at..]);
             self.next_frame += 1;
         }
-        // La trame suivante lit à partir de `next_frame * HOP - half`.
+        // The next frame reads from `next_frame * HOP - half`.
         let keep_from = (self.next_frame * HOP).saturating_sub(half).min(self.total);
         self.pre.drain(..keep_from - self.base);
         self.base = keep_from;
@@ -187,8 +187,8 @@ impl MelStream {
     }
 }
 
-/// Empile `factor` trames consécutives (zéros pour le groupe incomplet final) :
-/// `[ceil(frames / factor), factor * n_mels]`, ligne `t` = trames `t*factor..`.
+/// Stacks `factor` consecutive frames (zeros for the incomplete final group):
+/// `[ceil(frames / factor), factor * n_mels]`, row `t` = frames `t*factor..`.
 pub(super) fn stack_frames(mel: &[f32], frames: usize, n_mels: usize, factor: usize) -> Vec<f32> {
     let groups = frames.div_ceil(factor);
     let mut out = vec![0.0_f32; groups * factor * n_mels];
@@ -199,7 +199,7 @@ pub(super) fn stack_frames(mel: &[f32], frames: usize, n_mels: usize, factor: us
 fn window() -> &'static [f32; N_FFT] {
     static WINDOW: OnceLock<[f32; N_FFT]> = OnceLock::new();
     WINDOW.get_or_init(|| {
-        // torch.hann_window(400, periodic=False), centrée par torch.stft dans 512.
+        // torch.hann_window(400, periodic=False), centered by torch.stft in 512.
         let mut w = [0.0_f32; N_FFT];
         let offset = (N_FFT - WIN) / 2;
         for i in 0..WIN {
@@ -216,7 +216,7 @@ fn fft_512() -> &'static Arc<dyn rustfft::Fft<f32>> {
 }
 
 /// Banc mel `librosa.filters.mel(sr=16000, n_fft=512, norm="slaney")` en f32,
-/// `[n_mels, 257]`, calculé en f64 avec les deux arrondis f32 de librosa.
+/// `[n_mels, 257]`, computed in f64 with the two f32 roundings of librosa.
 pub(super) fn build_mel_filters(n_mels: usize) -> Vec<f32> {
     let hz_to_mel = |f: f64| {
         let f_sp = 200.0 / 3.0;
