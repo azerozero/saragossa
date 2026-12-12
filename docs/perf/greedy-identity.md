@@ -21,7 +21,7 @@ single-row step.
 
 | Kernel | When | Why |
 |---|---|---|
-| skinny u4 matmul | batches of 5 rows and more: DFlash, lookup, MTP with lookup drafts on long prompts (8 rows), MTP with 4 drafts and a bonus row (5 rows) | bf16 hi+lo MMA versus the qmv scalar FMA |
+| skinny u4 matmul | batches of 7 rows and more (5 for u2/u3): DFlash, lookup, MTP with lookup drafts on long prompts (8 rows); u4 batches of 5-6 rows (MTP with 4 drafts and a bonus row) use the exact qmv-T since December 2026 | bf16 hi+lo MMA versus the qmv scalar FMA |
 | NAX prefix of row attention | context ≥ 16k, bf16 KV, batches of 2 rows and more | bf16 Q and MMA |
 
 With these default settings, the text stays that of AR, except on a near-tie.
