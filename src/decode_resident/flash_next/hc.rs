@@ -36,6 +36,13 @@ pub(crate) struct HcScratch {
 /// Down slices in split-K (8 × 1280 columns at width 10240).
 pub(crate) const DOWN_CHUNKS: usize = 8;
 
+/// Kill switch: `SARAGOSSA_QWEN4_HC_DOWN_OB=0` restores the rows8 kernel.
+fn hc_down_ob_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_HC_DOWN_OB", true))
+}
+
 /// Slices of the injection reduction (16 × 640 at width 10240).
 pub(crate) const INJECT_CHUNKS: usize = 16;
 
@@ -329,8 +336,9 @@ pub(crate) struct HcRowsScratch {
 
 /// [`encode_hc_mix_rows`] on contiguous rows: `h` is `[rows, width]`, `x`
 /// `[rows, hidden]`. One dispatch per phase for all rows with the row twins of
-/// the single-row kernels (same inline bodies), and the u8 Down reads each
-/// weight word once per 8 rows: each row keeps the single-row bits.
+/// the single-row kernels (same inline bodies). By default, the u8 Down shares
+/// each weight word across 4 input rows and their activations across 4 output
+/// rows: each row keeps the single-row bits.
 #[expect(
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
@@ -374,7 +382,18 @@ pub(crate) fn encode_hc_mix_rows_contig(
             bits: 8,
             groups,
         } if *in_dim == width && *packed_cols % DOWN_CHUNKS == 0 && *packed_cols * 4 == *in_dim => {
-            encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk_rows8);
+            let (pipeline, down_grid) = if hc_down_ob_enabled() {
+                (
+                    &kernels.qmv_u8_splitk_rows_ob,
+                    grid(DOWN_CHUNKS, out_dim.div_ceil(32), rows.div_ceil(4)),
+                )
+            } else {
+                (
+                    &kernels.qmv_u8_splitk_rows8,
+                    grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
+                )
+            };
+            encoder.set_compute_pipeline_state(pipeline);
             encoder.set_buffer(0, Some(&scratch.normed), 0);
             encoder.set_buffer(1, Some(packed), *packed_offset);
             encoder.set_buffer(2, Some(scales), *scales_offset);
@@ -393,10 +412,7 @@ pub(crate) fn encode_hc_mix_rows_contig(
             set_value(encoder, 6, &(DOWN_CHUNKS as u32));
             set_value(encoder, 7, &(rows as u32));
             crate::metal_backend::profile_dispatch();
-            encoder.dispatch_thread_groups(
-                grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
-                MTLSize::new(256, 1, 1),
-            );
+            encoder.dispatch_thread_groups(down_grid, MTLSize::new(256, 1, 1));
             DOWN_CHUNKS
         }
         _ => {

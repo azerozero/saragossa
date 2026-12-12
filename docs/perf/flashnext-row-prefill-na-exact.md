@@ -229,3 +229,19 @@ At 256 rows it gave 1.028 / 1.040 (11 Dec). Below 256 rows (MTP and DFlash
 verify batches) the plain order stays: the sort costs four dispatches (fill,
 histogram, offsets, permutation), and small batches gain little reuse from it.
 Without the grouping pipelines (no NA library), the plain order stays too.
+
+## HC Down with four output rows per simdgroup
+
+On by default in the row prefill, the u8 gs64 split-K HC Down uses RB = 4
+input rows and OB = 4 output rows per simdgroup. Each weight word column's
+activations are loaded once and reused across the four output rows. The lanes,
+words, FMA sequence and `simd_sum` per (output row, input row) stay the same as
+rows8, so the result is bit-identical. The 4x4 layout measured fastest among
+4x2, 2x4, 8x2 and 4x4, with no spilling in any variant.
+
+`SARAGOSSA_QWEN4_HC_DOWN_OB=0` restores the existing rows8 kernel and its
+dispatch grid. The unit test `hc_down_output_rows_layouts_keep_the_rows8_bits`
+compares every partial sum bit for bit at 37 output rows, 2048 input columns
+and 13 input rows, including incomplete tiles in both row dimensions.
+
+Speed: TODO: ABBA numbers.

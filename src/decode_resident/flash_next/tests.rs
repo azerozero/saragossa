@@ -2550,6 +2550,75 @@ fn hc_inject_partials_cover_widths_not_divisible_by_chunks() -> Result<()> {
     Ok(())
 }
 
+/// The HC Down 4x4 kernel writes the same bits as rows8, with output and input
+/// rows that do not fill a threadgroup.
+#[test]
+fn hc_down_output_rows_layouts_keep_the_rows8_bits() -> Result<()> {
+    let Some(executor) = executor()? else {
+        return Ok(());
+    };
+    let kernels = FlashNextKernels::new(executor.device())?;
+    let mut rng = DeterministicF32::new(0x0b_d0);
+    let chunks = 8_usize;
+    let (out_dim, in_dim, rows) = (37_usize, 2048_usize, 13_usize);
+    let (weight, _) = u8_weight(&executor, &mut rng, out_dim, in_dim, 0.05)?;
+    let MetalLinearWeightBuffers::AffineQuantized {
+        packed,
+        packed_offset,
+        scales,
+        scales_offset,
+        biases,
+        biases_offset,
+        packed_cols,
+        groups,
+        ..
+    } = &weight
+    else {
+        return Err(InferError::Config("u8 weight is not affine".into()));
+    };
+    let lhs = buffer(&executor, &rng.fill(rows * in_dim, -1.0, 1.0));
+    let run = |pipeline: &metal::ComputePipelineState, rb: usize, ob: usize| -> Result<Vec<f32>> {
+        let partial = zeros(&executor, rows * out_dim * chunks);
+        let queue = executor.device().new_command_queue();
+        let command_buffer = queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(pipeline);
+        encoder.set_buffer(0, Some(&lhs), 0);
+        encoder.set_buffer(1, Some(packed), *packed_offset);
+        encoder.set_buffer(2, Some(scales), *scales_offset);
+        encoder.set_buffer(3, Some(biases), *biases_offset);
+        encoder.set_buffer(4, Some(&partial), 0);
+        super::set_value(
+            encoder,
+            5,
+            &[
+                out_dim as u32,
+                in_dim as u32,
+                *packed_cols as u32,
+                *groups as u32,
+            ],
+        );
+        super::set_value(encoder, 6, &(chunks as u32));
+        super::set_value(encoder, 7, &(rows as u32));
+        encoder.dispatch_thread_groups(
+            metal::MTLSize::new(
+                chunks as u64,
+                out_dim.div_ceil(8 * ob) as u64,
+                rows.div_ceil(rb) as u64,
+            ),
+            metal::MTLSize::new(256, 1, 1),
+        );
+        encoder.end_encoding();
+        commit_and_wait(command_buffer)?;
+        read_f32_buffer(&partial, rows * out_dim * chunks)
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let want = bits(&run(&kernels.qmv_u8_splitk_rows8, 8, 1)?);
+    let got = bits(&run(&kernels.qmv_u8_splitk_rows_ob, 4, 4)?);
+    assert_eq!(got, want, "layout 4x4");
+    Ok(())
+}
+
 /// Indexer top-512 (exact radix): at identical scores, same blocks as
 /// `select_for_query`, ties included: random, all zero, −0.0 and +0.0
 /// mixed, massive ties at the threshold, 511 / 512 / 513 / 8192 / 65,536 blocks.
