@@ -229,3 +229,14 @@ At 256 rows it gave 1.028 / 1.040 (11 Dec). Below 256 rows (MTP and DFlash
 verify batches) the plain order stays: the sort costs four dispatches (fill,
 histogram, offsets, permutation), and small batches gain little reuse from it.
 Without the grouping pipelines (no NA library), the plain order stays too.
+
+## Two slots per routed gather threadgroup
+
+The expert-ordered gather now runs two slots of one expert per threadgroup
+(S = 2) by default, reading each weight word, scale and bias once for both.
+It is bit-identical to the one-slot gather: each slot keeps its lanes and
+operation order. S = 4 and 8 spill registers and are excluded.
+`SARAGOSSA_RUST_MOE_GATHER_SLOTS=1` restores the one-slot gather in expert
+order; only 1 and 2 are accepted, and any invalid value warns once on stderr
+and falls back to 2. The unit test above covers both tile widths against the
+plain order. Speed: TODO: ABBA numbers.
