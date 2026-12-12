@@ -164,3 +164,82 @@ identity question does not change the decision.
 it is 30-35 % slower on M1 `mtp4` and 2-6 % slower on M2 `mtp4`. The two settings
 stay available as opt-in for experiments. No threshold was changed after the
 freeze.
+
+## Addendum (12 December 2026): O2 qmv-T alone at 5-6 rows, u4 skinny floor moved to 7
+
+The campaign above changed two settings at once. Follow-up series C1 (frozen protocol, 3
+ABBA blocks per model, same worker, models, prompts and filler, contexts 512 and 4096)
+isolated the O2 qmv-T, without O4:
+
+- A: `main` default (skinny from 5 rows).
+- B: `SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH=7`, so u4 M = 5..6 goes to the O2 qmv-T.
+- P: B plus `SARAGOSSA_RUST_QMVT_PREP_REPEAT=2` (prices one qmv-T prep).
+
+Analysis as above, with 2 degrees of freedom (t = 4.3027). With three blocks the
+sign-flip p cannot go below 0.25, so the CI is the decision tool.
+
+### Where verify batches land (phase 0, dispatch traces)
+
+| mode | u4 qmv-T M | u4 skinny M |
+|---|---|---|
+| M1 `mtp4`, arm A | none | 5 (plus 9 on code/4096: lookup) |
+| M1 `mtp4`, arm B | 5 | 9 on code/4096 only |
+| M1 `dflash`, A and B | 3, 4 (tree budget 3) | 9 |
+| M2 `mtp4`, arm A | 3, 4 (rare) | 5 (plus 9 on code/4096) |
+
+Over the whole M1 phase 0, the only difference between A and B is 121,079 u4 calls at
+M = 5 moving from skinny to qmv-T, all of them `mtp4`. No mode verifies at M = 6..8,
+and the `dflash` dispatch histogram is identical in A and B.
+
+### B vs A
+
+| cell | tok/s A | tok/s B | decode % [95% CI] | end-to-end % [95% CI] | A=AR | B=AR |
+|---|---|---|---|---|---|---|
+| M1/mtp4/code/512 | 59.0 | 69.2 | +17.3 [+16.7, +17.8] | +14.9 [+14.5, +15.4] | yes | yes |
+| M1/dflash/code/512 | 68.8 | 65.7 | -4.3 [-4.9, -3.7] | -3.7 [-4.2, -3.2] | yes | yes |
+| M1/mtp4/prose/512 | 37.5 | 41.1 | +9.7 [+9.2, +10.1] | +8.5 [+8.3, +8.7] | yes | yes |
+| M1/dflash/prose/512 | 48.2 | 47.5 | -1.9 [-3.6, -0.2] | -1.8 [-3.5, -0.1] | yes | yes |
+| M1/mtp4/code/4096 | 53.6 | 59.6 | +10.4 [+8.0, +12.8] | +3.1 [-1.1, +7.6] | yes | yes |
+| M1/dflash/code/4096 | 63.0 | 61.4 | -2.6 [-7.7, +2.8] | -2.5 [-8.0, +3.3] | yes | yes |
+| M1/mtp4/prose/4096 | 32.2 | 36.5 | +10.7 [+1.1, +21.2] | +6.3 [+3.5, +9.2] | yes | yes |
+| M1/dflash/prose/4096 | 40.5 | 40.8 | +0.4 [-3.5, +4.4] | -0.2 [-3.2, +2.9] | yes | yes |
+| M2/mtp4/code/512 | 162.9 | 165.4 | +1.6 [+1.4, +1.7] | +1.4 [+1.3, +1.5] | yes | yes |
+| M2/mtp4/prose/512 | 138.4 | 139.6 | +0.9 [+0.5, +1.3] | +0.8 [+0.5, +1.1] | yes | yes |
+| M2/mtp4/code/4096 | 151.3 | 153.4 | +1.4 [+1.1, +1.6] | +1.5 [-0.6, +3.6] | yes | yes |
+| M2/mtp4/prose/4096 | 132.5 | 133.9 | +1.2 [+0.7, +1.7] | +1.2 [+0.0, +2.4] | yes | yes |
+
+P vs B: running every qmv-T prep twice costs at most about 1 % decode (-1.3 to +1.2 %,
+most CIs include 0). That bounds what sharing one prep between gate/up or q/k/v could
+save, so it is not pursued now. A side series
+(MIN_BATCH = 9 with O4 off) gave the same `mtp4` gains: the 30-35 % loss of the first
+campaign came from O4, not from the qmv-T at 5-8 rows.
+
+### Rule adopted
+
+Departure from the C1 protocol, declared: its reading section said "no default flips
+from this series" and set a non-regression bound (CI lower bound >= -3 % in every
+cell) that M1 `dflash` code/512 misses (-4.9 %). The flip was decided afterwards by the
+maintainer on two grounds: the phase-0 traces show that `dflash` never reaches the
+changed routing (see the dispatch table above), and MTP, the mode that does, gains in
+every cell with ids equal to AR. No threshold of the frozen protocol was edited.
+
+The u4 skinny floor defaults to 7: u4 batches of 3 to 6 rows use the exact qmv-T, 7 rows
+and more use the skinny GEMM. u2/u3 keep the floor at 5 (they have no qmv-T, and 5-6
+rows would otherwise fall back to the replicated qmv), and so does u4 when
+`SARAGOSSA_RUST_QMVT_SMALL=0`. `SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH` still overrides
+the floor for every width; `=5` restores the previous default.
+
+Why 7 rather than 6: no measured mode verifies at M = 6, so 6 and 7 route identically
+on these workloads, and 7 is the value that was measured.
+
+Known cost: B measured -4.3 % decode on M1 `dflash` code/512 and -1.9 % on prose/512
+(indistinct at 4096). The `dflash` dispatch histogram is identical in A and B, so this
+routing change cannot explain the difference by itself; it may be an order or thermal
+effect of the short series. It is recorded as an observed cost, not attributed. MTP is
+the default speculative mode when a head is present, and DFlash is opt-in.
+
+The folded x2 skinny (C2, `SARAGOSSA_RUST_QMM_SKINNY_FOLD=1`) failed its stop gate
+(`skinny_fold_microbench`, gate/up 5120->17408 M = 8 cold: folded median 0.175 ms
+against a 0.14 ms threshold, unfolded 0.194 ms) and was not
+measured end to end. It is not shipped; its branch `perf/qmvt-o2-skinny-fold` stays
+unmerged.

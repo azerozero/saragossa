@@ -8,7 +8,7 @@
 use super::*;
 
 /// Below one 64-row M tile the row kernels stay cheaper.
-pub(super) const NA_EXACT_MIN_BATCH: usize = 32;
+pub(crate) const NA_EXACT_MIN_BATCH: usize = 32;
 
 /// Shapes the exact kernel covers, when the flag is on.
 pub(super) fn can_use_na_exact_buffers(

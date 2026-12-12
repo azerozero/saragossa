@@ -26,16 +26,18 @@ use crate::{InferError, Result};
 
 /// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
-// NOTE: The row encode runs in a row-exact matmul scope (no bf16 NA GEMM, no
-// skinny or qmm8). From 32 rows that scope uses the exact-weight NA GEMM `b` by
-// default (#451), which passes the K2 criterion but is no longer bit-identical
-// to the replay (docs/perf/flashnext-row-prefill-na-exact.md). With
-// `SARAGOSSA_RUST_NA_EXACT=off` the row path keeps the decode kernels' bits at
-// any chunk size: the full state after a 4096-token prefill is bit-identical
-// to the replay at 16, 32 and 256 rows (Qwen4-35B-A3B, M5 Max). The default
-// stays 16 until a paired bench decides (256 measured ~10% faster at 4096
-// tokens, informal).
-const DEFAULT_PREFILL_ROWS: usize = 16;
+// NOTE: The row encode runs in a row-exact matmul scope, where the exact NA
+// GEMM (b) is the default from 32 rows. With the NA off
+// (`SARAGOSSA_RUST_NA_EXACT=off`) or below 32 rows per chunk, the full state
+// is bit-identical to the replay at any chunk size (checked at 16 to 2048
+// rows). With b, the logits of the K2 prompts are byte-equal at 256, 512,
+// 1024 and 2048 rows, and K2 passes (docs/perf/flashnext-row-prefill-na-exact.md).
+// 1024 was selected by screening 512/1024/2048 against 256, then confirmed
+// against 256 in a paired bench: 1.05x at 4096 and 1.06x at 32768 tokens,
+// +0.7 GB peak footprint (M5 Max). Rows 16 (the previous default) restore the
+// replay bits. Under memory pressure the chunk halves down to 16 rows
+// (`guarded_prefill_rows`).
+const DEFAULT_PREFILL_ROWS: usize = 1024;
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
 fn prefill_rows() -> usize {
@@ -72,7 +74,53 @@ struct RowBuffers {
     qsa_rows: QsaRowsScratch,
 }
 
+/// Upper bound of the executor's lazy row scratch (MoE, DeltaNet, exact NA
+/// pieces) per prefill row.
+// ponytail: measured bound, not derived: the peak footprint grew by 0.9 MB per
+// row from 256 to 1024 rows (Qwen4-35B-A3B, 4096 and 32768 tokens), row
+// buffers included. Derive it from the executor if another model needs more.
+const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
+
 impl FlashNextSession {
+    /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
+    /// [`EXECUTOR_ROW_BYTES`] per row.
+    fn row_prefill_bytes(&self, rows: usize) -> u64 {
+        let c = &self.ckpt.config;
+        let width = self.hc_dims.width();
+        let qsa_row: u64 = self.qsa_row_scratch().iter().map(|b| b.length()).sum();
+        let floats = 6 * width
+            + c.hc_lowrank * (1 + DOWN_CHUNKS)
+            + c.hc_count * INJECT_CHUNKS
+            + 3 * c.hidden;
+        let per_row = (floats * std::mem::size_of::<f32>()) as u64
+            + qsa_row
+            + 2 * self.ple_state.bytes.length()
+            + EXECUTOR_ROW_BYTES;
+        rows as u64 * per_row
+            + QsaRowsScratch::bytes(rows, self.qsa_dims, self.indexer_dims, self.capacity)
+    }
+
+    /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
+    /// fits under the process memory guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either.
+    fn guarded_prefill_rows(&self, mut rows: usize) -> Result<usize> {
+        let guard = crate::memory_guard::process_memory_guard();
+        while rows > 16
+            && guard
+                .check_allocation(self.row_prefill_bytes(rows))
+                .is_err()
+        {
+            rows /= 2;
+        }
+        guard
+            .check_allocation(self.row_prefill_bytes(rows))
+            .map_err(InferError::MemoryGuard)?;
+        Ok(rows)
+    }
+
     fn row_buffers(&self, rows: usize) -> RowBuffers {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
@@ -154,7 +202,10 @@ impl FlashNextSession {
             }
             return Ok(());
         }
-        let buffers = self.row_buffers(rows.min(tokens.len().max(1)));
+        // A smaller chunk under memory pressure changes the bits only where the
+        // exact NA applies (chunks of 32 rows or more), within K2.
+        let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)))?;
+        let buffers = self.row_buffers(rows);
         let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
@@ -551,5 +602,17 @@ impl FlashNextSession {
             &buffers.h[1 - cur],
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The default chunk must reach the exact NA: at 16 rows (below its
+    /// 32-row minimum) #451 made `b` the default without it ever running.
+    #[test]
+    fn default_prefill_rows_reach_the_exact_na() {
+        const {
+            assert!(super::DEFAULT_PREFILL_ROWS >= crate::metal_backend::NA_EXACT_MIN_BATCH);
+        }
     }
 }
