@@ -83,6 +83,7 @@ mod moe_encode;
 pub(crate) use self::moe_encode::{force_next_topk, forced_topk_pending, take_last_topk_indices};
 mod moe_na;
 mod moe_shared;
+mod moe_slot_order;
 pub(crate) mod mtp_control;
 mod mtp_seed;
 mod shared_rows;
@@ -161,6 +162,8 @@ pub(crate) use self::byte_helpers::shared_f32_buffer;
 pub(crate) use self::byte_helpers::{read_f32_buffer, read_f32_buffer_at, read_u32_buffer};
 pub(crate) use self::byte_helpers::{write_f32_buffer, write_u16_buffer_at, write_u8_buffer};
 use self::core::*;
+#[cfg(feature = "devtools")]
+pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
 pub(crate) use self::eligibility::{row_exact_scope, with_row_exact_matmuls};
@@ -357,6 +360,8 @@ pub struct MetalExecutor {
     affine_gather_matmul_rhs_t_u32_f32: ComputePipelineState,
     affine_gather_qmv_fast_u3_gs64_f32: ComputePipelineState,
     affine_gather_qmv_fast_u4_gs64_f32: ComputePipelineState,
+    /// Twin of the u4 gather visiting the slots in a given order (`moe_slot_order`).
+    affine_gather_qmv_fast_u4_gs64_ordered_f32: ComputePipelineState,
     affine_gather_qmv_fast_u8_gs64_f32: ComputePipelineState,
     affine_gather_qmv_fast_u8_gs128_f32: ComputePipelineState,
     affine_gather_qmv_fast_u8_gs64_tg128_f32: ComputePipelineState,
@@ -367,6 +372,8 @@ pub struct MetalExecutor {
     affine_gather_qmv_tail_u4_gs64_f32: ComputePipelineState,
     affine_gather_gate_up_swiglu_fast_u3_gs64_f32: ComputePipelineState,
     affine_gather_gate_up_swiglu_fast_u4_gs64_f32: ComputePipelineState,
+    /// Twin of the fused u4 gate/up gather visiting the slots in a given order.
+    affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32: ComputePipelineState,
     affine_gather_gate_up_swiglu_fast_u8_gs64_f32: ComputePipelineState,
     affine_gather_gate_up_swiglu_fast_u8_gs128_f32: ComputePipelineState,
     affine_gate_up_swiglu_fast_u4_gs64_f32: ComputePipelineState,

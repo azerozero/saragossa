@@ -200,13 +200,13 @@ pub(super) fn can_use_fast_affine_qmm8(
 }
 
 /// GEMM « skinny » u2/u3/u4 gs64 sur unités matricielles (`gemm_nax_skinny_u4_x2`
-/// et ses variantes u2/u3 en x2, `na_gemm.metal`) pour les largeurs de `qmm_skinny_min_batch()` à
+/// et ses variantes u2/u3 en x2, `na_gemm.metal`) pour les largeurs de [`SkinnyPolicy::min_batch`] à
 /// `qmm_na_min_batch() - 1` (vérification spéculative large) : les poids d'une
 /// tuile sont dé-quantifiés une fois pour seize lignes au lieu d'un qmv par ligne.
 /// Mesuré le 2026-10-16 (M5 Max, `small_m_qmm_microbench`) : gate/up M=8 0,19 ms
 /// contre 0,30 en qmv répliqué, lm_head 2,4 contre 4,4 ; rentable dès 5 lignes
 /// contre le qmv répliqué. In u4 the exact qmv-T beats it at 5-6 rows, so the u4
-/// floor is 7 (see [`qmm_skinny_min_batch`]). Le défaut D2 fusionné
+/// floor is 7 (see [`SkinnyPolicy::min_batch`]). Le défaut D2 fusionné
 /// (3 lignes) n'est pas concerné. Variantes (`SARAGOSSA_RUST_QMM_SKINNY_KERNEL`,
 /// voir [`SkinnyKernel`]) : `x2` par défaut (q brut exact × A hi+lo, deux MMA,
 /// échelle et biais par groupe en f32), `x3` (A et B scindés en bf16 hi+lo, trois
@@ -225,13 +225,13 @@ pub(super) fn can_use_qmm_skinny_buffers(
     group_size: usize,
     bits: usize,
 ) -> bool {
-    qmm_skinny_enabled()
-        && !super::verify_strict_active()
-        && !row_exact_scope()
-        && fast_affine_qmv_enabled(out_dim)
-        && batch >= qmm_skinny_min_batch(bits)
-        && batch < qmm_na_min_batch()
-        && matches!(bits, 2..=FAST_QMV_BITS)
+    SkinnyPolicy::current().serves_skinny(
+        batch,
+        bits,
+        qmm_na_min_batch,
+        super::verify_strict_active(),
+        row_exact_scope(),
+    ) && fast_affine_qmv_enabled(out_dim)
         && group_size == FAST_QMV_GROUP_SIZE
         && in_dim.is_multiple_of(512)
         && out_dim.is_multiple_of(32)
@@ -267,8 +267,7 @@ pub(super) fn can_use_qmvt_buffers(
         && group_size == FAST_QMV_GROUP_SIZE
         && in_dim.is_multiple_of(512)
         && out_dim.is_multiple_of(32)
-        && (super::verify_strict_active()
-            || (qmvt_small_enabled() && batch < qmm_skinny_min_batch(bits)))
+        && SkinnyPolicy::current().serves_qmvt_rows(batch, bits, super::verify_strict_active())
 }
 
 /// qmv-T hors mode strict pour les largeurs sous le skinny (3-4 lignes : la
@@ -390,17 +389,13 @@ fn env_skinny_kernel() -> Option<SkinnyKernel> {
 
 #[cfg(any(feature = "devtools", test))]
 fn precise_skinny_kernel() -> SkinnyKernel {
-    match env_skinny_kernel() {
-        Some(kernel @ (SkinnyKernel::X2 | SkinnyKernel::X3)) => kernel,
-        _ => SKINNY_PRECISE_DEFAULT,
-    }
+    SkinnyPolicy::current().precise_kernel()
 }
 
 pub(super) fn qmm_skinny_kernel() -> SkinnyKernel {
     SKINNY_OVERRIDE
         .with(Cell::get)
-        .or_else(env_skinny_kernel)
-        .unwrap_or(SKINNY_PRECISE_DEFAULT)
+        .unwrap_or_else(|| SkinnyPolicy::current().kernel(None))
 }
 
 #[cfg(test)]
@@ -433,22 +428,118 @@ pub(crate) fn with_qmm_skinny_min_batch_override<R>(min: usize, run: impl FnOnce
 /// to the qmv-T gives MTP depth 4 (5-row verify) +17.3 % decode on the 27B at
 /// code/512 and +9.7 to +10.7 % on the other cells, +0.9 to +1.6 % on the
 /// 35B-A3B, ids equal to AR. See `docs/perf/five-row-verify.md`.
+#[cfg(test)]
 pub(super) fn qmm_skinny_min_batch(bits: usize) -> usize {
+    SkinnyPolicy::current().min_batch(bits)
+}
+
+/// `SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH`, or the test override; `None` keeps
+/// the per-width default of [`SkinnyPolicy::min_batch`].
+fn qmm_skinny_min_batch_override() -> Option<usize> {
     #[cfg(test)]
     if let Some(min) = QMM_SKINNY_MIN_BATCH_TEST_OVERRIDE.with(Cell::get) {
-        return min;
+        return Some(min);
     }
     static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env_min = *MIN.get_or_init(|| {
+    *MIN.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|min| *min >= 2)
-    });
-    env_min.unwrap_or(if bits == FAST_QMV_BITS && qmvt_small_enabled() {
-        7
-    } else {
-        5
     })
+}
+
+/// DFlash drafter on the bf16 skinny kernel, default on: its rows are only
+/// proposals and the verify keeps a precise variant. Kill switch
+/// `SARAGOSSA_RUST_DFLASH_SKINNY_BF16=0`. Part of the skinny settings, kept
+/// out of [`SkinnyPolicy`] because only the devtools drafter reads it.
+#[cfg(feature = "devtools")]
+pub(crate) fn dflash_skinny_bf16() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_SKINNY_BF16", true))
+}
+
+/// Single resolver of the skinny GEMM settings, frozen at first use.
+///
+/// It owns every routing rule of the skinny GEMM and of the qmv-T below it:
+/// the kill switch (`SARAGOSSA_RUST_QMM_SKINNY`), the per-width floor
+/// (`SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH`, else 7 in u4 while the qmv-T serves
+/// the narrower batches and 5 otherwise), the kernel variant
+/// (`SARAGOSSA_RUST_QMM_SKINNY_KERNEL`, a thread scope wins) and the vetoes of the
+/// strict verify (`SARAGOSSA_RUST_VERIFY_STRICT`) and of a row-exact scope,
+/// which the callers pass in because they are per-thread state. The shape
+/// checks stay with the callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SkinnyPolicy {
+    /// `SARAGOSSA_RUST_QMM_SKINNY`.
+    pub(super) enabled: bool,
+    /// Explicit floor for every width, `None` for the per-width default.
+    pub(super) min_batch: Option<usize>,
+    /// `SARAGOSSA_RUST_QMVT_SMALL`: the qmv-T serves u4 batches under the floor.
+    pub(super) qmvt_small: bool,
+    /// `SARAGOSSA_RUST_QMM_SKINNY_KERNEL`.
+    pub(super) kernel: Option<SkinnyKernel>,
+}
+
+impl SkinnyPolicy {
+    /// Policy of this process (and of the test overrides of this thread).
+    pub(super) fn current() -> Self {
+        Self {
+            enabled: qmm_skinny_enabled(),
+            min_batch: qmm_skinny_min_batch_override(),
+            qmvt_small: qmvt_small_enabled(),
+            kernel: env_skinny_kernel(),
+        }
+    }
+
+    /// First row count served by the skinny GEMM for `bits`-bit weights.
+    pub(super) fn min_batch(&self, bits: usize) -> usize {
+        self.min_batch
+            .unwrap_or(if bits == FAST_QMV_BITS && self.qmvt_small {
+                7
+            } else {
+                5
+            })
+    }
+
+    /// Row and flag part of the skinny eligibility. `na_min` gives the first
+    /// batch served by the NA GEMM; it is only called when the earlier checks
+    /// pass, so its flag is frozen no earlier than before.
+    pub(super) fn serves_skinny(
+        &self,
+        batch: usize,
+        bits: usize,
+        na_min: impl FnOnce() -> usize,
+        strict: bool,
+        row_exact: bool,
+    ) -> bool {
+        self.enabled
+            && !strict
+            && !row_exact
+            && batch >= self.min_batch(bits)
+            && batch < na_min()
+            && matches!(bits, 2..=FAST_QMV_BITS)
+    }
+
+    /// Flag part of the qmv-T eligibility: always in strict verify, otherwise
+    /// under the skinny floor when the small qmv-T is on.
+    pub(super) fn serves_qmvt_rows(&self, batch: usize, bits: usize, strict: bool) -> bool {
+        strict || (self.qmvt_small && batch < self.min_batch(bits))
+    }
+
+    /// Kernel variant: a thread scope wins, then the environment, then x2.
+    pub(super) fn kernel(&self, scope: Option<SkinnyKernel>) -> SkinnyKernel {
+        scope.or(self.kernel).unwrap_or(SKINNY_PRECISE_DEFAULT)
+    }
+
+    /// Precise variant for the trunk: `x2`/`x3` from the environment, else x2.
+    #[cfg(any(feature = "devtools", test))]
+    pub(super) fn precise_kernel(&self) -> SkinnyKernel {
+        match self.kernel {
+            Some(kernel @ (SkinnyKernel::X2 | SkinnyKernel::X3)) => kernel,
+            _ => SKINNY_PRECISE_DEFAULT,
+        }
+    }
 }
 
 pub(super) fn qmm8_enabled() -> bool {
@@ -1161,4 +1252,100 @@ fn row_exact_scope_drops_batch_dependent_kernels_and_restores() {
     let unwound = std::panic::catch_unwind(|| with_row_exact_matmuls(|| panic!("unwind")));
     assert!(unwound.is_err());
     assert!(!row_exact_scope());
+}
+
+/// The policy is a pure refactor: over every width, batch and flag combination
+/// it routes exactly like the expressions it replaced (transcribed below).
+#[test]
+fn skinny_policy_matches_the_previous_routing() {
+    use SkinnyKernel::{Bf16, X2, X3};
+    let old_min = |bits: usize, env: Option<usize>, qmvt_small: bool| {
+        env.unwrap_or(if bits == FAST_QMV_BITS && qmvt_small {
+            7
+        } else {
+            5
+        })
+    };
+    let kernels = [None, Some(Bf16), Some(X3), Some(X2)];
+    for bits in [1, 2, 3, 4, 5, 6, 8] {
+        for min_batch in [
+            None,
+            Some(2),
+            Some(3),
+            Some(5),
+            Some(7),
+            Some(9),
+            Some(usize::MAX),
+        ] {
+            for enabled in [false, true] {
+                for qmvt_small in [false, true] {
+                    let policy = SkinnyPolicy {
+                        enabled,
+                        min_batch,
+                        qmvt_small,
+                        kernel: None,
+                    };
+                    let min = old_min(bits, min_batch, qmvt_small);
+                    assert_eq!(policy.min_batch(bits), min);
+                    for batch in 0..=40 {
+                        for strict in [false, true] {
+                            assert_eq!(
+                                policy.serves_qmvt_rows(batch, bits, strict),
+                                strict || (qmvt_small && batch < min),
+                            );
+                            for row_exact in [false, true] {
+                                for na_min in [16, 32, usize::MAX] {
+                                    let old = enabled
+                                        && !strict
+                                        && !row_exact
+                                        && batch >= min
+                                        && batch < na_min
+                                        && matches!(bits, 2..=FAST_QMV_BITS);
+                                    assert_eq!(
+                                        policy.serves_skinny(
+                                            batch,
+                                            bits,
+                                            || na_min,
+                                            strict,
+                                            row_exact
+                                        ),
+                                        old,
+                                        "bits={bits} batch={batch} min={min_batch:?} \
+                                         enabled={enabled} qmvt_small={qmvt_small} \
+                                         strict={strict} row_exact={row_exact} na_min={na_min}",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for env in kernels {
+        let policy = SkinnyPolicy {
+            enabled: true,
+            min_batch: None,
+            qmvt_small: true,
+            kernel: env,
+        };
+        for scope in kernels {
+            assert_eq!(policy.kernel(scope), scope.or(env).unwrap_or(X2));
+        }
+        let precise = match env {
+            Some(kernel @ (X2 | X3)) => kernel,
+            _ => X2,
+        };
+        assert_eq!(policy.precise_kernel(), precise);
+    }
+}
+
+/// The test floor override still wins for every width, like the env one.
+#[test]
+fn skinny_floor_override_wins_for_every_width() {
+    with_qmm_skinny_min_batch_override(9, || {
+        for bits in [2, 3, 4] {
+            assert_eq!(qmm_skinny_min_batch(bits), 9);
+        }
+    });
 }

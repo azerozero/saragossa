@@ -307,7 +307,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    fn encode_moe_g_fill(
+    pub(super) fn encode_moe_g_fill(
         &self,
         encoder: &ComputeCommandEncoderRef,
         buf: &BufferRef,
@@ -330,7 +330,7 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, pso, n)
     }
 
-    fn encode_moe_g_histogram(
+    pub(super) fn encode_moe_g_histogram(
         &self,
         encoder: &ComputeCommandEncoderRef,
         indices: &BufferRef,
@@ -358,7 +358,7 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "kernel de grouping : buffers + dimensions"
     )]
-    fn encode_moe_g_offsets(
+    pub(super) fn encode_moe_g_offsets(
         &self,
         encoder: &ComputeCommandEncoderRef,
         counts: &BufferRef,
@@ -390,7 +390,7 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, pso, 1)
     }
 
-    fn encode_moe_g_perm(
+    pub(super) fn encode_moe_g_perm(
         &self,
         encoder: &ComputeCommandEncoderRef,
         indices: &BufferRef,
@@ -414,6 +414,13 @@ impl MetalExecutor {
         )?;
         trace_dispatch_path("moe_g_perm", total, 1, 0);
         self.dispatch_1d(encoder, pso, total)
+    }
+
+    /// Whether [`Self::encode_moe_shared_rows_coop`] can run on `weights`:
+    /// coop-compatible experts and every grouped pipeline compiled (they need
+    /// MPP). False sends the caller to the row-exact gather.
+    pub(crate) fn shared_rows_coop_ready(&self, weights: &MetalMoeSharedWeights) -> bool {
+        weights.coop_compatible() && self.routed_coop_pipelines_ready(&weights.stacked)
     }
 
     /// Renvoie vrai si tous les pipelines du chemin routed coop existent pour
