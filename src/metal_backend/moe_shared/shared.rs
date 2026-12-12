@@ -492,7 +492,13 @@ impl MetalExecutor {
         // small verify batches would pay the sort dispatches for little reuse.
         let order =
             if rows >= MOE_SLOT_ORDER_MIN_ROWS && crate::runtime_flags::moe_slot_order_enabled() {
-                self.encode_moe_slot_order(encoder, &scratch.indices, total_topk, expert_count)?
+                self.encode_moe_slot_order(
+                    encoder,
+                    &scratch.indices,
+                    total_topk,
+                    expert_count,
+                    crate::runtime_flags::moe_gather_slots(),
+                )?
             } else {
                 None
             };
