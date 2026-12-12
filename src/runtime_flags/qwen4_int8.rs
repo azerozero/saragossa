@@ -1,4 +1,4 @@
-//! Opt-in modes for Flash-Next row prefill. Decode never consults this flag.
+//! Opt-in Flash-Next int8 modes. DenseReplace also replaces decode weights.
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7,6 +7,7 @@ pub(crate) enum PrefillInt8 {
     Off,
     Moe,
     Dense,
+    DenseReplace,
     All,
 }
 
@@ -15,7 +16,10 @@ impl PrefillInt8 {
         matches!(self, Self::Moe | Self::All)
     }
     pub(crate) fn dense(self) -> bool {
-        matches!(self, Self::Dense | Self::All)
+        matches!(self, Self::Dense | Self::DenseReplace | Self::All)
+    }
+    pub(crate) fn replaces_dense(self) -> bool {
+        self == Self::DenseReplace
     }
 }
 
@@ -23,6 +27,7 @@ pub(crate) fn parse(value: Option<&str>) -> PrefillInt8 {
     match value {
         Some("moe") => PrefillInt8::Moe,
         Some("dense") => PrefillInt8::Dense,
+        Some("dense-replace") => PrefillInt8::DenseReplace,
         Some("all") => PrefillInt8::All,
         _ => PrefillInt8::Off,
     }
@@ -62,11 +67,16 @@ mod tests {
         for (text, expected) in [
             ("moe", PrefillInt8::Moe),
             ("dense", PrefillInt8::Dense),
+            ("dense-replace", PrefillInt8::DenseReplace),
             ("all", PrefillInt8::All),
         ] {
             assert_eq!(parse(Some(text)), expected);
             assert_eq!(expected.moe(), matches!(text, "moe" | "all"));
-            assert_eq!(expected.dense(), matches!(text, "dense" | "all"));
+            assert_eq!(
+                expected.dense(),
+                matches!(text, "dense" | "dense-replace" | "all")
+            );
+            assert_eq!(expected.replaces_dense(), text == "dense-replace");
             with_mode(expected, || assert_eq!(mode(), expected));
         }
         for text in [
@@ -77,6 +87,8 @@ mod tests {
             Some("ALL"),
             Some(" all"),
             Some("dense "),
+            Some("dense-replace "),
+            Some("DENSE-REPLACE"),
             Some("invalid"),
         ] {
             assert_eq!(parse(text), PrefillInt8::Off);

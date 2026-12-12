@@ -2044,6 +2044,31 @@ kernel void affine_qmv_fast_aligned_u8_gs64_f32(
     }
 }
 
+// The resident QMV layout: eight output channels per threadgroup, one
+// SIMD group per channel. Decode already stores activations in f32; retain
+// those values, accumulate in f32 and apply the channel scale only once.
+kernel void qmv_w8a16_f32(
+    device const float* lhs [[buffer(0)]],
+    device const char* weights [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant uint2& dims [[buffer(4)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    const uint row = tile.y * 8u + simd_gid;
+    if (row >= dims.x) return;
+    float4 acc = float4(0.0f);
+    for (uint j = lane * 4u; j < dims.y; j += 128u) {
+        for (uint c = 0u; c < 4u && j + c < dims.y; ++c) {
+            acc[c] = fma(float(weights[size_t(row) * dims.y + j + c]), lhs[j + c], acc[c]);
+        }
+    }
+    const float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
+    if (lane == 0u) out[row] = sum * scales[row];
+}
+
 kernel void affine_qmv_fast_u8_gs64_align64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],

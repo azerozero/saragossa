@@ -655,7 +655,8 @@ impl MetalExecutor {
                     biases,
                     *biases_offset,
                 )),
-                MetalLinearWeightBuffers::MicroScaled(_)
+                MetalLinearWeightBuffers::Int8 { .. }
+                | MetalLinearWeightBuffers::MicroScaled(_)
                 | MetalLinearWeightBuffers::Dense { .. }
                 | MetalLinearWeightBuffers::DenseBf16 { .. } => Err(InferError::Config(format!(
                     "fused MLP: {name} is not quantized"

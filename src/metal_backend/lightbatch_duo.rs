@@ -64,7 +64,8 @@ impl MetalExecutor {
     /// duo (never a silent fallback to the generic matmul).
     pub(crate) fn qmm2_eligible_weight(&self, weight: &MetalLinearWeightBuffers) -> bool {
         match weight {
-            MetalLinearWeightBuffers::MicroScaled(_)
+            MetalLinearWeightBuffers::Int8 { .. }
+            | MetalLinearWeightBuffers::MicroScaled(_)
             | MetalLinearWeightBuffers::Dense { .. }
             | MetalLinearWeightBuffers::DenseBf16 { .. } => false,
             MetalLinearWeightBuffers::AffineQuantized {
@@ -83,6 +84,9 @@ impl MetalExecutor {
 
     fn qmm2_eligible_weight_report(&self, name: &str, weight: &MetalLinearWeightBuffers) -> String {
         match weight {
+            MetalLinearWeightBuffers::Int8 {
+                out_dim, in_dim, ..
+            } => format!("{name}=int8[{out_dim},{in_dim}] qmm2=false"),
             MetalLinearWeightBuffers::MicroScaled(w) => {
                 format!("{name}={} qmm2=false", w.mode.name())
             }
@@ -110,7 +114,9 @@ impl MetalExecutor {
 
     fn moe_router_duo_eligible(&self, weight: &MetalLinearWeightBuffers) -> bool {
         match weight {
-            MetalLinearWeightBuffers::MicroScaled(_) => false,
+            MetalLinearWeightBuffers::Int8 { .. } | MetalLinearWeightBuffers::MicroScaled(_) => {
+                false
+            }
             MetalLinearWeightBuffers::Dense { .. } | MetalLinearWeightBuffers::DenseBf16 { .. } => {
                 true
             }
@@ -135,7 +141,8 @@ impl MetalExecutor {
             return false;
         }
         match weight {
-            MetalLinearWeightBuffers::MicroScaled(_)
+            MetalLinearWeightBuffers::Int8 { .. }
+            | MetalLinearWeightBuffers::MicroScaled(_)
             | MetalLinearWeightBuffers::Dense { .. }
             | MetalLinearWeightBuffers::DenseBf16 { .. } => false,
             MetalLinearWeightBuffers::AffineQuantized {

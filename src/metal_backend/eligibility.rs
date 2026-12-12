@@ -1134,6 +1134,8 @@ impl MetalExecutor {
             return false;
         }
         match (gate, up) {
+            (MetalLinearWeightBuffers::Int8 { .. }, _)
+            | (_, MetalLinearWeightBuffers::Int8 { .. }) => false,
             (
                 MetalLinearWeightBuffers::AffineQuantized {
                     bits: gate_bits, ..

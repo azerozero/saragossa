@@ -5089,6 +5089,7 @@ fn distinct_weights(
         .map(|l| executor.resolve_linear_weight_buffers(l, "flash_next_profile"))
         .collect::<Result<Vec<_>>>()?;
     let address = |w: &MetalLinearWeightBuffers| match w {
+        MetalLinearWeightBuffers::Int8 { values, .. } => values.gpu_address(),
         MetalLinearWeightBuffers::DenseBf16 { rhs, .. }
         | MetalLinearWeightBuffers::Dense { rhs, .. } => rhs.gpu_address(),
         MetalLinearWeightBuffers::AffineQuantized { packed, .. } => packed.gpu_address(),

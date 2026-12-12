@@ -400,7 +400,8 @@ impl MetalExecutor {
     pub(crate) fn linear_weight_out_dim(&self, weight: &MetalLinearWeightBuffers) -> usize {
         match weight {
             MetalLinearWeightBuffers::MicroScaled(weight) => weight.out_dim,
-            MetalLinearWeightBuffers::DenseBf16 { out_dim, .. }
+            MetalLinearWeightBuffers::Int8 { out_dim, .. }
+            | MetalLinearWeightBuffers::DenseBf16 { out_dim, .. }
             | MetalLinearWeightBuffers::Dense { out_dim, .. }
             | MetalLinearWeightBuffers::AffineQuantized { out_dim, .. } => *out_dim,
         }
@@ -409,7 +410,8 @@ impl MetalExecutor {
     pub(crate) fn linear_weight_in_dim(&self, weight: &MetalLinearWeightBuffers) -> usize {
         match weight {
             MetalLinearWeightBuffers::MicroScaled(weight) => weight.in_dim,
-            MetalLinearWeightBuffers::DenseBf16 { in_dim, .. }
+            MetalLinearWeightBuffers::Int8 { in_dim, .. }
+            | MetalLinearWeightBuffers::DenseBf16 { in_dim, .. }
             | MetalLinearWeightBuffers::Dense { in_dim, .. }
             | MetalLinearWeightBuffers::AffineQuantized { in_dim, .. } => *in_dim,
         }
@@ -1365,6 +1367,9 @@ fn describe_stacked_affine_buffers(weight: &StackedAffineBuffers) -> String {
 
 fn describe_linear_weight_buffers(weight: &MetalLinearWeightBuffers) -> String {
     match weight {
+        MetalLinearWeightBuffers::Int8 {
+            out_dim, in_dim, ..
+        } => format!("int8 per-channel out={out_dim} in={in_dim}"),
         MetalLinearWeightBuffers::MicroScaled(weight) => format!(
             "{} {}x{}",
             weight.mode.name(),

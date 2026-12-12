@@ -110,10 +110,17 @@ impl LoadStage {
         let (packed, affine_meta, floats) = ckpt.resident_bytes_by_kind(prefix);
         let cpu_affine = packed + 2 * affine_meta;
         let (moe, dense) = ckpt.prefill_int8_bytes(prefix);
-        let extra = moe.saturating_add(dense);
+        let (removed, replacement, expanded) = ckpt.dense_replacement_bytes(prefix);
+        let extra = if crate::runtime_flags::qwen4_int8::mode().replaces_dense() {
+            replacement
+        } else {
+            moe.saturating_add(dense)
+        };
         Self {
             // GPU (packed + bf16 meta + f32 floats) + CPU sources in f32.
-            resident: (packed + affine_meta + 2 * floats + 2 * floats).saturating_add(extra),
+            resident: (packed + affine_meta + 2 * floats + 2 * floats)
+                .saturating_sub(removed + expanded)
+                .saturating_add(extra),
             transient: (2 * cpu_affine).saturating_add(extra.saturating_mul(2)),
         }
     }
@@ -172,6 +179,11 @@ impl FlashNextWeights {
     ) -> Result<Self> {
         let c = &ckpt.config;
         super::session::validate_resident_config(c)?;
+        let replacement_start = if crate::runtime_flags::qwen4_int8::mode().replaces_dense() {
+            Some(executor.qwen4_int8_replacement_bytes()?)
+        } else {
+            None
+        };
         let plan = load_plan(ckpt);
         let mut stages = plan.iter();
         let next = |stages: &mut std::slice::Iter<'_, LoadStage>| -> Result<()> {
@@ -244,6 +256,25 @@ impl FlashNextWeights {
             let (moe, dense) = executor.qwen4_int8_extra_bytes()?;
             eprintln!("PREFILL_INT8_MEMORY,moe,{moe}");
             eprintln!("PREFILL_INT8_MEMORY,dense,{dense}");
+            if let Some((old_removed, old_added)) = replacement_start {
+                let (total_removed, total_added) = executor.qwen4_int8_replacement_bytes()?;
+                let (removed, added) = (total_removed - old_removed, total_added - old_added);
+                let (expected_removed, expected_added, _) =
+                    ckpt.dense_replacement_bytes("language_model.model.layers.");
+                // A missing/fused-only load site must fail closed instead of
+                // reporting dense-replace while retaining its u8 storage.
+                if (removed as u64, added as u64) != (expected_removed, expected_added) {
+                    return Err(InferError::Config(format!(
+                        "incomplete dense-replace: dropped/added={removed}/{added}, expected={expected_removed}/{expected_added}"
+                    )));
+                }
+                eprintln!("DENSE_REPLACE_MEMORY,u8_payload_dropped,{removed}");
+                eprintln!("DENSE_REPLACE_MEMORY,int8_payload_added,{added}");
+                eprintln!(
+                    "DENSE_REPLACE_MEMORY,payload_saved,{}",
+                    removed.saturating_sub(added)
+                );
+            }
         }
         Ok(weights)
     }
@@ -256,10 +287,7 @@ impl FlashNextWeights {
     ) -> Result<HcWeights> {
         let c = &ckpt.config;
         let resolve = |base: String| -> Result<MetalLinearWeightBuffers> {
-            executor.resolve_linear_weight_buffers(
-                &LinearWeight::AffineQuantized(ckpt.quantized(&base, None)?),
-                "flash_next_hc",
-            )
+            Self::resolve_dense(executor, ckpt, &base, "flash_next_hc")
         };
         let inject = if inject {
             // Dedicated buffer (bf16 → f32), read by the dedicated injection kernel.
@@ -335,12 +363,7 @@ impl FlashNextWeights {
             Qwen4ExpLayerKind::Full => {
                 let a = format!("{prefix}self_attn.");
                 let resolve = |name: &str| -> Result<MetalLinearWeightBuffers> {
-                    executor.resolve_linear_weight_buffers(
-                        &LinearWeight::AffineQuantized(
-                            ckpt.quantized(&format!("{a}{name}"), None)?,
-                        ),
-                        "flash_next_attn",
-                    )
+                    Self::resolve_dense(executor, ckpt, &format!("{a}{name}"), "flash_next_attn")
                 };
                 MixerWeights::Full(Box::new(QsaLayerWeights {
                     q_proj: resolve("q_proj")?,
@@ -384,15 +407,23 @@ impl FlashNextWeights {
                 ))
             })
             .collect::<Result<_>>()?;
-        let shared = GatedMlp::new(
-            quantized(ckpt, &format!("{m}shared_expert.gate_proj"), None)?,
-            quantized(ckpt, &format!("{m}shared_expert.up_proj"), None)?,
-            quantized(ckpt, &format!("{m}shared_expert.down_proj"), None)?,
-        );
-        let router = dense(ckpt, &format!("{m}gate.weight"), c.experts, c.hidden)?;
-        let shared_gate = dense(ckpt, &format!("{m}shared_expert_gate.weight"), 1, c.hidden)?;
-        let moe = executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
-        self.keepalive.extend([router, shared_gate]);
+        let moe = if crate::runtime_flags::qwen4_int8::mode().replaces_dense()
+            && prefix.starts_with("language_model.model.layers.")
+        {
+            self.moe_replaced(executor, ckpt, &m, &experts)?
+        } else {
+            let shared = GatedMlp::new(
+                quantized(ckpt, &format!("{m}shared_expert.gate_proj"), None)?,
+                quantized(ckpt, &format!("{m}shared_expert.up_proj"), None)?,
+                quantized(ckpt, &format!("{m}shared_expert.down_proj"), None)?,
+            );
+            let router = dense(ckpt, &format!("{m}gate.weight"), c.experts, c.hidden)?;
+            let shared_gate = dense(ckpt, &format!("{m}shared_expert_gate.weight"), 1, c.hidden)?;
+            let moe =
+                executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
+            self.keepalive.extend([router, shared_gate]);
+            moe
+        };
         let layer = LayerWeights {
             attn_hc,
             mlp_hc,
@@ -411,6 +442,11 @@ impl FlashNextWeights {
         ckpt: &Qwen4ExpCheckpoint,
         prefix: &str,
     ) -> Result<MetalLinearAttnResidentDenseWeights> {
+        if crate::runtime_flags::qwen4_int8::mode().replaces_dense()
+            && prefix.starts_with("language_model.model.layers.")
+        {
+            return Self::deltanet_replaced(executor, ckpt, prefix);
+        }
         let c = &ckpt.config;
         let l = format!("{prefix}linear_attn.");
         let conv_dim =

@@ -1279,6 +1279,50 @@ impl Qwen4ExpCheckpoint {
         (moe, dense)
     }
 
+    /// Header-only replaced u8 payload, new int8 payload, and expanded f32
+    /// bytes that the ordinary load plan budgets for these same projections.
+    #[cfg(gpu_metal)]
+    pub(crate) fn dense_replacement_bytes(&self, prefix: &str) -> (u64, u64, u64) {
+        if !crate::runtime_flags::qwen4_int8::mode().replaces_dense() {
+            return (0, 0, 0);
+        }
+        let (mut removed, mut added, mut expanded) = (0, 0, 0);
+        for (name, (_, entry)) in self
+            .index
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+        {
+            let Some(base) = name.strip_suffix(".weight") else {
+                continue;
+            };
+            let Some((_, projection)) = base
+                .strip_prefix("language_model.model.layers.")
+                .and_then(|tail| tail.split_once('.'))
+            else {
+                continue;
+            };
+            let [n, words] = entry.shape.as_slice() else {
+                continue;
+            };
+            let (bits, gs) = self.quantization_of(base);
+            if entry.dtype != Dtype::U32
+                || bits != 8
+                || !prefill_int8_dense_projection(projection, gs, *words)
+            {
+                continue;
+            }
+            let cells = *n as u64 * *words as u64 * 4;
+            removed += cells + cells / gs as u64 * 4;
+            added += cells + *n as u64 * 4;
+            if self.has_affine_ngrams() && mlx::expanded_projection(base) {
+                // weight_bytes contributes 2 bytes/value to floats; the load
+                // plan budgets 4*floats for the CPU/GPU expanded copies.
+                expanded += cells * 8;
+            }
+        }
+        (removed, added, expanded)
+    }
+
     fn weight_bytes(&self, prefix: &str, resident: bool) -> (u64, u64, u64) {
         let mut sizes = (0_u64, 0_u64, 0_u64);
         for (name, (_, entry)) in self

@@ -1,5 +1,5 @@
-//! Load-only int8 copies and Flash-Next row-prefill dispatch. Original buffers
-//! stay authoritative for decode, MTP and every call outside this scope.
+//! Flash-Next int8 copies and row-prefill dispatch. Dense-replace owns its
+//! int8 weights directly; the other modes retain the original decode weights.
 use super::na_int8::{convert_u4_gs64_to_w4a8, convert_u8_to_w8a8};
 use super::*;
 use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
@@ -65,7 +65,7 @@ fn linear_key(weight: &MetalLinearWeightBuffers) -> Result<(DenseKey, Buffer, us
 #[derive(Clone)]
 struct DenseCopy {
     // Retaining the source prevents address reuse from matching a stale key.
-    _source: Buffer,
+    _source: Option<Buffer>,
     values: Buffer,
     scales: Buffer,
     row: usize,
@@ -84,6 +84,8 @@ pub(super) struct Int8Weights {
     moe: HashMap<Key, MoeCopy>,
     dense_bytes: usize,
     moe_bytes: usize,
+    replaced_bytes: usize,
+    replacement_bytes: usize,
 }
 
 fn conversion(error: super::na_int8::Int8Error) -> InferError {
@@ -127,6 +129,79 @@ fn read_shared<T: bytemuck::Pod>(buffer: &BufferRef, offset: u64, len: usize) ->
 }
 
 impl MetalExecutor {
+    pub(crate) fn resolve_qwen4_replaced_moe(
+        &self,
+        experts: &[GatedMlp],
+        dense: [MetalLinearWeightBuffers; 5],
+    ) -> Result<MetalMoeSharedWeights> {
+        let [router, shared_gate, shared_gate_proj, shared_up_proj, shared_down_proj] = dense;
+        Ok(MetalMoeSharedWeights {
+            router,
+            shared_gate,
+            shared_gate_proj,
+            shared_up_proj,
+            shared_down_proj,
+            stacked: self.stacked_moe_buffers_with_context(
+                experts,
+                super::moe::MoeStackTraceContext::runtime(),
+            )?,
+        })
+    }
+
+    /// Convert before any affine GPU/cache upload. The temporary CPU source is
+    /// dropped by the caller; the returned variant owns only int8 + f32 scales.
+    pub(crate) fn replace_qwen4_dense_u8(
+        &self,
+        source: &AffineQuantizedTensor,
+    ) -> Result<MetalLinearWeightBuffers> {
+        let [n, k] = source.shape() else {
+            return Err(InferError::Dimension(
+                "dense-replace requires a matrix".into(),
+            ));
+        };
+        if source.bits() != 8 || !k.is_multiple_of(64) || *k > 8192 {
+            return Err(InferError::Config(
+                "dense-replace requires u8, K%64=0 and K<=8192 for W8A8 prefill".into(),
+            ));
+        }
+        let converted = convert_u8_to_w8a8(
+            source.packed_data(),
+            &source.scales_f32(),
+            &source.biases_f32(),
+            *n,
+            *k,
+            source.group_size(),
+        )
+        .map_err(conversion)?;
+        // Resolve both kernels during load: unsupported devices fail here,
+        // without ever retaining a u8 fallback for the replacement weights.
+        self.qmvt_pipeline("qmv_w8a16_f32")?;
+        self.na_int8_pipeline("gemm_nax_w8a8")?;
+        let values = self.int8_upload(&converted.values)?;
+        let scales = self.int8_upload(&converted.scales)?;
+        let cells = converted.values.len();
+        let mut cache = self
+            .na_int8_weights
+            .lock()
+            .map_err(|_| InferError::Metal("int8 weights poisoned".into()))?;
+        cache.replaced_bytes += cells + 4 * (cells / source.group_size());
+        cache.replacement_bytes += cells + 4 * *n;
+        Ok(MetalLinearWeightBuffers::Int8 {
+            values,
+            scales,
+            out_dim: *n,
+            in_dim: *k,
+        })
+    }
+
+    pub(crate) fn qwen4_int8_replacement_bytes(&self) -> Result<(usize, usize)> {
+        let cache = self
+            .na_int8_weights
+            .lock()
+            .map_err(|_| InferError::Metal("int8 weights poisoned".into()))?;
+        Ok((cache.replaced_bytes, cache.replacement_bytes))
+    }
+
     #[expect(unsafe_code, reason = "Copy into a checked shared Metal allocation")]
     fn int8_upload<T: bytemuck::Pod>(&self, values: &[T]) -> Result<Buffer> {
         if values.is_empty() {
@@ -162,7 +237,7 @@ impl MetalExecutor {
         sources: &[AffineQuantizedTensor],
         aliases: &[(&MetalLinearWeightBuffers, usize)],
     ) -> Result<()> {
-        if !mode().dense() {
+        if !mode().dense() || mode().replaces_dense() {
             return Ok(());
         }
         if sources.iter().any(|w| w.bits() != 8) {
@@ -214,7 +289,7 @@ impl MetalExecutor {
             cache.dense.insert(
                 id,
                 DenseCopy {
-                    _source: source,
+                    _source: Some(source),
                     values: q.clone(),
                     scales: s.clone(),
                     row,
@@ -384,21 +459,37 @@ impl MetalExecutor {
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
     ) -> Result<Option<usize>> {
-        if !matches!(
-            weight,
-            MetalLinearWeightBuffers::Dense { .. }
-                | MetalLinearWeightBuffers::AffineQuantized { .. }
-        ) {
-            return Ok(None);
-        }
-        let (id, _, _, _) = linear_key(weight)?;
-        let copy = self
-            .na_int8_weights
-            .lock()
-            .map_err(|_| InferError::Metal("int8 weights poisoned".into()))?
-            .dense
-            .get(&id)
-            .cloned();
+        let copy = if let MetalLinearWeightBuffers::Int8 {
+            values,
+            scales,
+            out_dim,
+            in_dim,
+        } = weight
+        {
+            Some(DenseCopy {
+                _source: None,
+                values: values.clone(),
+                scales: scales.clone(),
+                row: 0,
+                n: *out_dim,
+                k: *in_dim,
+            })
+        } else {
+            if !matches!(
+                weight,
+                MetalLinearWeightBuffers::Dense { .. }
+                    | MetalLinearWeightBuffers::AffineQuantized { .. }
+            ) {
+                return Ok(None);
+            }
+            let (id, _, _, _) = linear_key(weight)?;
+            self.na_int8_weights
+                .lock()
+                .map_err(|_| InferError::Metal("int8 weights poisoned".into()))?
+                .dense
+                .get(&id)
+                .cloned()
+        };
         let Some(copy) = copy else {
             return Ok(None);
         };

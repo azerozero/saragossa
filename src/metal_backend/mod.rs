@@ -78,6 +78,7 @@ mod matmul_align64;
 mod matmul_encode;
 mod matmul_resident;
 mod matmul_select;
+mod matmul_w8a16;
 mod matmul_weight;
 mod moe;
 mod moe_encode;
@@ -644,6 +645,13 @@ pub(crate) struct StackedAffineBuffers {
 
 #[derive(Clone, Debug)]
 pub(crate) enum MetalLinearWeightBuffers {
+    /// Owning replacement: no affine source, cache key or u8 metadata survives.
+    Int8 {
+        values: Buffer,
+        scales: Buffer,
+        out_dim: usize,
+        in_dim: usize,
+    },
     MicroScaled(micro::MicroWeightBuffers),
     DenseBf16 {
         rhs: Buffer,

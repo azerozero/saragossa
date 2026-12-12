@@ -1,4 +1,4 @@
-//! Optional prefill copies, prepared after the ordinary trunk layer load.
+//! Optional prefill copies and owning replacements for the trunk dense scope.
 use super::*;
 use crate::metal_backend::MetalLinearAttnResidentPairWeights;
 use crate::runtime_flags::qwen4_int8::mode;
@@ -34,6 +34,114 @@ fn pair_aliases<'a>(
 }
 
 impl FlashNextWeights {
+    /// Only the established dense scope in trunk layers is replaced. Final
+    /// mixer, PLE, dedicated HC-down and MTP-only matrices keep their formats.
+    pub(super) fn resolve_dense(
+        executor: &MetalExecutor,
+        ckpt: &Qwen4ExpCheckpoint,
+        base: &str,
+        label: &'static str,
+    ) -> Result<MetalLinearWeightBuffers> {
+        let source = ckpt.quantized(base, None)?;
+        let [_, words] = source.packed_shape() else {
+            return Err(InferError::Dimension(
+                "Flash-Next dense weight must be a matrix".into(),
+            ));
+        };
+        let projection = base
+            .strip_prefix("language_model.model.layers.")
+            .and_then(|tail| tail.split_once('.').map(|(_, p)| p));
+        if mode().replaces_dense()
+            && source.bits() == 8
+            && projection.is_some_and(|p| {
+                crate::qwen_loader::qwen4_exp::prefill_int8_dense_projection(
+                    p,
+                    source.group_size(),
+                    *words,
+                )
+            })
+        {
+            return executor.replace_qwen4_dense_u8(&source);
+        }
+        executor.resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(source), label)
+    }
+
+    /// No affine/concat upload occurs on this branch. Split projections use
+    /// the existing generic DeltaNet dispatch, including drafting/verify.
+    pub(super) fn deltanet_replaced(
+        executor: &MetalExecutor,
+        ckpt: &Qwen4ExpCheckpoint,
+        prefix: &str,
+    ) -> Result<MetalLinearAttnResidentDenseWeights> {
+        let resolve = |name: &str| -> Result<MetalLinearWeightBuffers> {
+            let base = format!("{prefix}linear_attn.{name}");
+            let source = ckpt.prefill_int8_dense_source(&base)?.ok_or_else(|| {
+                InferError::Config(format!(
+                    "dense-replace requires u8 DeltaNet projection: {name}"
+                ))
+            })?;
+            executor.replace_qwen4_dense_u8(&source)
+        };
+        let floats = |name: &str| -> Result<Buffer> {
+            Ok(f32_buffer(
+                executor,
+                &ckpt.floats(&format!("{prefix}linear_attn.{name}"))?,
+            ))
+        };
+        Ok(MetalLinearAttnResidentDenseWeights {
+            full: None,
+            qkv_z: MetalLinearAttnResidentPairWeights::Split {
+                first: resolve("in_proj_qkv")?,
+                second: resolve("in_proj_z")?,
+            },
+            beta_gate: MetalLinearAttnResidentPairWeights::Split {
+                first: resolve("in_proj_b")?,
+                second: resolve("in_proj_a")?,
+            },
+            z_beta_gate: None,
+            out_proj: resolve("out_proj")?,
+            conv_weight: floats("conv1d.weight")?,
+            a_log: floats("A_log")?,
+            dt_bias: floats("dt_bias")?,
+            norm_weight: floats("norm.weight")?,
+        })
+    }
+
+    pub(super) fn moe_replaced(
+        &mut self,
+        executor: &MetalExecutor,
+        ckpt: &Qwen4ExpCheckpoint,
+        prefix: &str,
+        experts: &[GatedMlp],
+    ) -> Result<MetalMoeSharedWeights> {
+        let mut resolve =
+            |name: &str, expanded_rows: Option<usize>| -> Result<MetalLinearWeightBuffers> {
+                let base = format!("{prefix}{name}");
+                if let Some(source) = ckpt.prefill_int8_dense_source(&base)? {
+                    return executor.replace_qwen4_dense_u8(&source);
+                }
+                let linear = if let Some(rows) = expanded_rows {
+                    dense(ckpt, &format!("{base}.weight"), rows, ckpt.config.hidden)?
+                } else {
+                    quantized(ckpt, &base, None)?
+                };
+                let weight = executor
+                    .resolve_linear_weight_buffers(linear.weight(), "flash_next_dense_original")?;
+                self.keepalive.push(linear);
+                Ok(weight)
+            };
+        executor.resolve_qwen4_replaced_moe(
+            experts,
+            [
+                resolve("gate", Some(ckpt.config.experts))?,
+                resolve("shared_expert_gate", Some(1))?,
+                resolve("shared_expert.gate_proj", None)?,
+                resolve("shared_expert.up_proj", None)?,
+                resolve("shared_expert.down_proj", None)?,
+            ],
+        )
+    }
+
     pub(super) fn prepare_int8(
         executor: &MetalExecutor,
         ckpt: &Qwen4ExpCheckpoint,
@@ -44,7 +152,7 @@ impl FlashNextWeights {
         if mode.moe() {
             executor.prepare_qwen4_int8_moe(&layer.moe)?;
         }
-        if !mode.dense() {
+        if !mode.dense() || mode.replaces_dense() {
             return Ok(());
         }
         for (name, target) in [

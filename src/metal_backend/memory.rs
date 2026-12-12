@@ -32,6 +32,9 @@ impl MetalExecutor {
                     .map(|entry| match entry {
                         ConcatCacheEntry::Incompatible => 0,
                         ConcatCacheEntry::Buffers(weight) => match weight {
+                            MetalLinearWeightBuffers::Int8 { values, scales, .. } => {
+                                count(values) + count(scales)
+                            }
                             MetalLinearWeightBuffers::Dense { rhs, rhs_bf16, .. } => {
                                 count(rhs) + rhs_bf16.as_ref().map(&mut count).unwrap_or(0)
                             }

@@ -33,6 +33,9 @@ impl MetalExecutor {
             }
         }
         match weight {
+            MetalLinearWeightBuffers::Int8 { .. } => {
+                self.encode_w8a16_rows(encoder, lhs_buffer, batch, in_dim, weight, output_buffer)
+            }
             MetalLinearWeightBuffers::MicroScaled(weight) => {
                 self.encode_micro(encoder, lhs_buffer, output_buffer, batch, in_dim, weight)
             }

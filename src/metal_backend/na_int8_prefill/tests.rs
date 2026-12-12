@@ -5,6 +5,250 @@ use crate::runtime_flags::qwen4_int8::with_mode;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// A fixed signed int8 oracle with both bf16-representable and full-f32
+/// activation rows. The positive f32 row checks that decode does not round
+/// activations to bf16; the signed row exercises cancellation and zero sums.
+fn replacement_source(n: usize, k: usize, gs: usize) -> Result<AffineQuantizedTensor> {
+    let mut seed = 0x341ab713_u32;
+    let packed = (0..n * k / 4)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        })
+        .collect();
+    let mut scales = Vec::with_capacity(n * k / gs);
+    let mut biases = Vec::with_capacity(n * k / gs);
+    for row in 0..n {
+        let sign = if row % 2 == 0 { 1.0 } else { -1.0 };
+        let gain = if row == 0 { 0.0 } else { (1 + row % 7) as f32 };
+        scales.extend(std::iter::repeat_n(sign * gain / 128.0, k / gs));
+        biases.extend(std::iter::repeat_n(-sign * gain / 4.0, k / gs));
+    }
+    AffineQuantizedTensor::new(
+        &[n, k / 4],
+        packed,
+        Tensor::from_vec(vec![n, k / gs], scales)?,
+        Tensor::from_vec(vec![n, k / gs], biases)?,
+        gs,
+        8,
+    )
+}
+
+#[test]
+#[ignore = "W8A16 real-shape decode oracle; GPU/CPU lock required"]
+fn qwen4_dense_replace_w8a16_reference() -> TestResult {
+    with_mode(PrefillInt8::DenseReplace, || {
+        let executor = MetalExecutor::new()?;
+        // (input, output): DeltaNet qkv, out_proj, z. Exercise both source
+        // group sizes: decode consumes the same per-channel int8 layout.
+        for (k, n, gs) in [(2048, 8192, 64), (4096, 2048, 128), (2048, 4096, 64)] {
+            let source = replacement_source(n, k, gs)?;
+            let converted = convert_u8_to_w8a8(
+                source.packed_data(),
+                &source.scales_f32(),
+                &source.biases_f32(),
+                n,
+                k,
+                gs,
+            )?;
+            let target = executor.replace_qwen4_dense_u8(&source)?;
+            drop(source);
+            let mut seed = 0xf817ac31_u32;
+            let mut x = Vec::with_capacity(3 * k);
+            for _ in 0..k {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                x.push(((seed >> 24) as i32 - 128) as f32 / 128.0);
+            }
+            x.extend((0..k).map(|i| 0.312_345_6 + (i % 31) as f32 * 0.012_345_67));
+            x.extend(std::iter::repeat_n(0.0, k));
+            let input = executor.int8_upload(&x)?;
+            let output = executor.int8_upload(&vec![f32::NAN; 3 * n + 8])?;
+            run(&executor, |e| {
+                executor.encode_matmul_weight_buffers(e, &input, 3, k, &target, &output, true)?;
+                Ok(())
+            })?;
+            let actual = read_shared::<f32>(&output, 0, 3 * n + 8)?;
+            assert!(actual[3 * n..].iter().all(|v| v.is_nan()), "row overrun");
+            let mut max_rel = 0.0_f64;
+            for row in 0..3 {
+                for col in 0..n {
+                    // This is the converted-weight oracle, never the original
+                    // affine weights. Activation inputs are identical to Metal.
+                    let dot: f64 = (0..k)
+                        .map(|j| {
+                            f64::from(converted.values[col * k + j]) * f64::from(x[row * k + j])
+                        })
+                        .sum();
+                    let reference = dot * f64::from(converted.scales[col]);
+                    let got = f64::from(actual[row * n + col]);
+                    assert!(
+                        got.is_finite(),
+                        "nonfinite {k}->{n}, row {row}, channel {col}"
+                    );
+                    let error = (got - reference).abs();
+                    let relative = if reference == 0.0 {
+                        error
+                    } else {
+                        error / reference.abs()
+                    };
+                    if reference == 0.0 {
+                        assert_eq!(error, 0.0);
+                    }
+                    max_rel = max_rel.max(relative);
+                    assert!(relative <= 1e-5,
+                        "{k}->{n}, row {row}, channel {col}: {got} vs {reference}, relative={relative}");
+                }
+                // Small-row verification must use the same arithmetic as step.
+                let solo_x = executor.int8_upload(&x[row * k..(row + 1) * k])?;
+                let solo_y = executor.int8_upload(&vec![0.0_f32; n])?;
+                run(&executor, |e| {
+                    executor
+                        .encode_matmul_weight_buffers(e, &solo_x, 1, k, &target, &solo_y, true)?;
+                    Ok(())
+                })?;
+                assert_eq!(
+                    read_shared::<u32>(&solo_y, 0, n)?,
+                    actual[row * n..(row + 1) * n]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+            }
+            eprintln!("W8A16_REFERENCE,K={k},N={n},max_rel={max_rel:.9e}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Dense replacement ownership and W8A8 dispatch; GPU lock required"]
+fn qwen4_dense_replace_storage_and_prefill() -> TestResult {
+    with_mode(PrefillInt8::DenseReplace, || {
+        let executor = MetalExecutor::new()?;
+        let (m, n, k, gs) = (3, 17, 128, 64);
+        let source = replacement_source(n, k, gs)?;
+        let converted = convert_u8_to_w8a8(
+            source.packed_data(),
+            &source.scales_f32(),
+            &source.biases_f32(),
+            n,
+            k,
+            gs,
+        )?;
+        let before_weights = executor
+            .weight_buffers
+            .lock()
+            .map_err(|_| "weight cache poisoned")?
+            .len();
+        let before_concat = executor
+            .concat_buffers
+            .lock()
+            .map_err(|_| "concat cache poisoned")?
+            .len();
+        let target = executor.replace_qwen4_dense_u8(&source)?;
+        drop(source);
+        let MetalLinearWeightBuffers::Int8 { values, scales, .. } = &target else {
+            return Err("dense-replace kept the original layout".into());
+        };
+        assert_eq!(values.length(), (n * k) as u64);
+        assert_eq!(scales.length(), (n * 4) as u64);
+        assert_eq!(read_shared::<i8>(values, 0, n * k)?, converted.values);
+        assert_eq!(read_shared::<f32>(scales, 0, n)?, converted.scales);
+        assert_eq!(
+            executor
+                .weight_buffers
+                .lock()
+                .map_err(|_| "weight cache poisoned")?
+                .len(),
+            before_weights
+        );
+        assert_eq!(
+            executor
+                .concat_buffers
+                .lock()
+                .map_err(|_| "concat cache poisoned")?
+                .len(),
+            before_concat
+        );
+        assert!(executor
+            .na_int8_weights
+            .lock()
+            .map_err(|_| "int8 cache poisoned")?
+            .dense
+            .is_empty());
+        let (dropped, added) = executor.qwen4_int8_replacement_bytes()?;
+        assert_eq!((dropped, added), (n * k + n * k / gs * 4, n * k + n * 4));
+        assert!(added < dropped);
+        assert!(!executor.can_fuse_shared_gate_up_buffers(&target, &target));
+        let x: Vec<_> = (0..m * k).map(|i| (i % 71) as f32 / 64.0 - 0.5).collect();
+        let q = cpu::quantize_activations(&x, m, k)?;
+        let core = cpu::reference_integer_gemm(&q.values, &converted.values, m, n, k)?;
+        let reference: Vec<_> = core
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                *v as f64 * f64::from(q.scales[i / n]) * f64::from(converted.scales[i % n])
+            })
+            .collect();
+        let input = executor.int8_upload(&x)?;
+        let output = executor.int8_upload(&vec![f32::NAN; m * n + 8])?;
+        // Ragged output channels exercise the GEMV's final SIMD-group mask.
+        run(&executor, |e| {
+            executor.encode_matmul_weight_buffers(e, &input, m, k, &target, &output, true)?;
+            assert!(!executor.encode_qmv_plus_shared_gate_fast_buffers(
+                e, &input, &target, &target, &output, &output, k,
+            )?);
+            assert!(!executor.encode_gate_up_swiglu_shared_gate_fast_buffers(
+                e, &input, &target, &target, &target, &output, &output, k,
+            )?);
+            Ok(())
+        })?;
+        let decode_reference: Vec<_> = (0..m * n)
+            .map(|i| {
+                let dot: f64 = (0..k)
+                    .map(|j| {
+                        f64::from(converted.values[(i % n) * k + j]) * f64::from(x[(i / n) * k + j])
+                    })
+                    .sum();
+                dot * f64::from(converted.scales[i % n])
+            })
+            .collect();
+        let decode = read_shared::<f32>(&output, 0, m * n + 8)?;
+        compare(
+            "replacement-W8A16-ragged",
+            &decode[..m * n],
+            &decode_reference,
+        );
+        assert!(decode[m * n..].iter().all(|v| v.is_nan()));
+        with_prefill(|| {
+            run(&executor, |e| {
+                executor.encode_matmul_weight_buffers(e, &input, m, k, &target, &output, true)?;
+                Ok(())
+            })
+        })?;
+        let actual = read_shared::<f32>(&output, 0, m * n + 8)?;
+        compare("replacement-W8A8", &actual[..m * n], &reference);
+        assert!(actual[m * n..].iter().all(|v| v.is_nan()));
+        // Bad dimensions must fail before encoding an out-of-range kernel.
+        run(&executor, |e| {
+            assert!(matches!(
+                executor.encode_matmul_weight_buffers(e, &input, m, k / 2, &target, &output, true,),
+                Err(InferError::Dimension(_))
+            ));
+            Ok(())
+        })?;
+        assert!(matches!(
+            executor.replace_qwen4_dense_u8(&weight(1, 128, 4, 64, 3)?),
+            Err(InferError::Config(_))
+        ));
+        Ok(())
+    })
+}
+
 fn run(
     executor: &MetalExecutor,
     encode: impl FnOnce(&ComputeCommandEncoderRef) -> Result<()>,
