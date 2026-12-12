@@ -1209,10 +1209,6 @@ impl FullAttentionMetalState {
         } else {
             self.attention_2pass_2()
         };
-        // Frontière de partition entre la première et la dernière ligne (seuil
-        // flash/2-passes ou nombre de blocs split-K) : chunks d'une ligne, chacun
-        // avec le choix et les blocs de SA longueur, pour rester bit-identique à la
-        // boucle par ligne.
         // Sous un arbre, une ligne lit le préfixe puis son chemin : sa longueur
         // est `préfixe + profondeur + 1`, celle du pas AR de ce chemin (kernel et
         // blocs choisis dessus), pas sa position stockée.
@@ -1220,31 +1216,40 @@ impl FullAttentionMetalState {
             Some(tree) => len - rows + tree.depths()[row] as usize + 1,
             None => len0 + row,
         };
-        let last_len =
-            |first: usize, count: usize| (first..first + count).map(row_len).max().unwrap_or(len0);
-        let max_len = last_len(0, rows);
-        let boundary = two_pass_for(len0) != two_pass_for(max_len)
-            || (two_pass_for(max_len)
-                && sdpa_2pass_blocks(effective(len0)) != sdpa_2pass_blocks(effective(max_len)));
         let threads_per_row = 32 * gqa;
         let group_limit = usize::try_from(pass1.max_total_threads_per_threadgroup())
             .unwrap_or(threads_per_row)
             / threads_per_row;
-        let rows_per_group = if boundary {
-            1
-        } else {
-            max_rows_per_group
-                .unwrap_or(usize::MAX)
-                .min(group_limit)
-                .clamp(1, rows)
-        };
+        let cap = max_rows_per_group.unwrap_or(usize::MAX).max(1);
+        let two_pass_cap = cap.min(group_limit).max(1);
         let kv_heads_u32 = to_u32(kv_heads, "attention rows kv_heads")?;
         let mut start = 0;
         while start < rows {
-            let chunk = rows_per_group.min(rows - start);
+            // NOTE: each row keeps the kernel and split-K blocks of its own
+            // length, as the per-row loop, so the bits do not depend on the
+            // chunking. A flash threadgroup is one (q_head, row) that reads its
+            // own length, so a whole run of flash rows is one dispatch. A
+            // 2-pass threadgroup holds every row of the chunk: its rows share
+            // one block count and stay under the pipeline's thread limit.
+            let flash_row = !two_pass_for(row_len(start));
+            let blocks = sdpa_2pass_blocks(effective(row_len(start)));
+            let chunk = if flash_row {
+                (start..rows)
+                    .take(cap)
+                    .take_while(|&row| !two_pass_for(row_len(row)))
+                    .count()
+            } else {
+                (start..rows)
+                    .take(two_pass_cap)
+                    .take_while(|&row| {
+                        two_pass_for(row_len(row))
+                            && sdpa_2pass_blocks(effective(row_len(row))) == blocks
+                    })
+                    .count()
+            };
             let chunk_len0 = len0 + start;
             let row_offset = byte_offset(start * q_dim, GpuElement::F32, "attention rows offset")?;
-            if !two_pass_for(last_len(start, chunk)) {
+            if flash_row {
                 let flash = flash.ok_or_else(|| {
                     InferError::Metal("attention rows: flash sur KV quantifié".to_string())
                 })?;
@@ -1274,7 +1279,6 @@ impl FullAttentionMetalState {
                 start += chunk;
                 continue;
             }
-            let blocks = sdpa_2pass_blocks(effective(last_len(start, chunk)));
             let blocks_u32 = to_u32(blocks, "attention rows blocks")?;
             let reduce_cells = q_heads
                 .checked_mul(chunk)
