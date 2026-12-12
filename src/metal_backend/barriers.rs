@@ -201,6 +201,20 @@ thread_local! {
         std::cell::Cell::new(crate::runtime_flags::DutyDebt::default());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Throttled command buffers of this thread: (time `duty_pause` saw it
+    /// complete, GPU busy ns). Read by the achieved-duty test.
+    static DUTY_TRACE: std::cell::RefCell<Vec<(std::time::Instant, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes and clears this thread's throttled command buffer trace.
+#[cfg(test)]
+pub(crate) fn take_duty_trace() -> Vec<(std::time::Instant, u64)> {
+    DUTY_TRACE.with(|trace| trace.take())
+}
+
 /// Monotonic debt clock, in ns since the first throttled command buffer.
 fn duty_clock_ns() -> u64 {
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
@@ -226,6 +240,8 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
     }
     let wake = duty_wake_epoch();
     let busy = command_buffer_gpu_ns(command_buffer);
+    #[cfg(test)]
+    DUTY_TRACE.with(|trace| trace.borrow_mut().push((std::time::Instant::now(), busy)));
     let mut duty = DUTY_DEBT.get();
     let due = duty.plan(duty_clock_ns(), generation, busy, share);
     let started = std::time::Instant::now();

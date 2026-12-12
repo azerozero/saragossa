@@ -21,6 +21,21 @@ impl FullPlan {
 #[cfg(gpu_metal)]
 pub(super) const RESIDENT_PIPELINE_WINDOW: usize = 4;
 
+/// Command buffers the pipelined decode keeps in flight at `share`. Below
+/// 100 the window shrinks to 1: `duty_pause` sleeps after each completed
+/// command buffer, and with queued ones the GPU kept running during that
+/// sleep (achieved duty `min(1, s / (100 - s))`: 33 % at share 25, 100 % at
+/// share 50). The share is reread at every refill, so a throttle that starts
+/// mid-generation (auto-yield, background class) holds.
+#[cfg(gpu_metal)]
+pub(super) fn resident_pipeline_window(share: u8) -> usize {
+    if share < 100 {
+        1
+    } else {
+        RESIDENT_PIPELINE_WINDOW
+    }
+}
+
 #[cfg(gpu_metal)]
 pub(super) enum ResidentDecodeInput<'a> {
     CpuToken(usize),
@@ -206,4 +221,46 @@ pub(super) fn resident_full_layer_unsupported_reason(layer: &DecoderLayer) -> Op
         AttentionBlock::Linear(_) => {}
     }
     None
+}
+
+#[cfg(all(test, gpu_metal))]
+mod tests {
+    /// GPU-free timing model of the pipelined decode loop: a serial GPU runs
+    /// command buffers of `busy` ns, the CPU refills up to `window(share)`,
+    /// waits for the oldest one, then sleeps `duty_sleep_ns` like
+    /// `duty_pause`. CPU encode time is taken as zero (worst case for the
+    /// throttle). Returns the achieved duty (GPU busy / wall).
+    fn achieved_duty(window: impl Fn(u8) -> usize, share: u8, steps: u64) -> f64 {
+        let busy = 10_000_000_u64;
+        let (mut cpu, mut gpu_free, mut enqueued, mut done) = (0_u64, 0_u64, 0_u64, 0_u64);
+        let mut inflight = std::collections::VecDeque::new();
+        while done < steps {
+            while enqueued < steps && inflight.len() < window(share) {
+                let end = cpu.max(gpu_free) + busy;
+                gpu_free = end;
+                inflight.push_back(end);
+                enqueued += 1;
+            }
+            let end = inflight.pop_front().expect("invariant: window >= 1");
+            cpu = cpu.max(end) + crate::runtime_flags::duty_sleep_ns(busy, share);
+            done += 1;
+        }
+        (steps * busy) as f64 / cpu as f64
+    }
+
+    #[test]
+    fn pipelined_decode_achieves_the_target_duty() {
+        for share in [10_u8, 25, 50, 75, 100] {
+            let target = f64::from(share) / 100.0;
+            let duty = achieved_duty(super::resident_pipeline_window, share, 400);
+            assert!(
+                (duty - target).abs() < 0.01,
+                "share {share}: achieved {duty:.3}, target {target:.2}"
+            );
+        }
+        // The fixed window of 4 overshoots (the bug fixed here).
+        let fixed = |_| super::RESIDENT_PIPELINE_WINDOW;
+        assert!(achieved_duty(fixed, 25, 400) > 0.32);
+        assert!(achieved_duty(fixed, 50, 400) > 0.99);
+    }
 }

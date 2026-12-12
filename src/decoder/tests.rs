@@ -6636,12 +6636,19 @@ fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
     })
 }
 
+/// Serializes the tests that set the process-wide GPU share.
+#[cfg(gpu_metal)]
+static GPU_SHARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `--gpu-share` throttling: the greedy output (AR and MTP D2) is that of the
 /// unthrottled path, only the time changes.
 #[cfg(gpu_metal)]
 #[test]
 #[ignore = "Metal device required, synthetic data"]
 fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
+    let _serial = GPU_SHARE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -6694,6 +6701,62 @@ fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
         "the share must switch during the generation ({during})"
     );
     assert_eq!(toggled?, normal, "the hot switch must not change any token");
+    Ok(())
+}
+
+/// A throttle that starts after the pipelined decode is engaged (auto-yield,
+/// background class) holds: achieved duty (GPU busy / wall over the
+/// throttled command buffers) near the share, tokens unchanged.
+#[cfg(gpu_metal)]
+#[test]
+#[ignore = "Metal device required, synthetic data, timing"]
+fn gpu_share_drop_mid_pipeline_holds_duty_synthetic() -> Result<()> {
+    let _serial = GPU_SHARE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::set_gpu_duty_share(100);
+        }
+    }
+    let _reset = Reset;
+    let (model, prompt) = mtp_sign_synthetic_model()?;
+    let options = GenerationOptions::default();
+    const TOKENS: usize = 256;
+    model.clear_prefix_cache();
+    let reference = model.generate_greedy_cached_with_options(&prompt, TOKENS, &options)?;
+    for share in [25_u8, 50] {
+        crate::set_gpu_duty_share(100);
+        model.clear_prefix_cache();
+        crate::metal_backend::take_duty_trace();
+        // The share drops once the pipeline is engaged (decided at 100) and
+        // its window is full.
+        super::resident::PIPELINE_SHARE_DROP.set(Some((8, share)));
+        let tokens = model.generate_greedy_cached_with_options(&prompt, TOKENS, &options);
+        super::resident::PIPELINE_SHARE_DROP.set(None);
+        let trace = crate::metal_backend::take_duty_trace();
+        assert_eq!(tokens?, reference, "share {share}: tokens changed");
+        let (Some(first), Some(last)) = (trace.first(), trace.last()) else {
+            panic!("share {share}: no throttled command buffer (pipeline not engaged)");
+        };
+        assert!(
+            trace.len() >= 32,
+            "share {share}: {} throttled",
+            trace.len()
+        );
+        let busy: u64 = trace.iter().skip(1).map(|(_, busy)| busy).sum();
+        let wall = last.0.duration_since(first.0).as_nanos() as f64;
+        let duty = busy as f64 / wall;
+        eprintln!(
+            "share {share}: achieved duty {duty:.3} over {} command buffers",
+            trace.len()
+        );
+        assert!(
+            duty <= f64::from(share) / 100.0 + 0.05,
+            "share {share}: achieved duty {duty:.3}"
+        );
+    }
     Ok(())
 }
 

@@ -20,12 +20,12 @@ pub(crate) mod tts_codebooks;
 mod types;
 mod verify;
 
-#[cfg(all(test, gpu_metal))]
-pub(in crate::decoder) use decode::RESIDENT_DECODE_STEPS;
 #[cfg(gpu_metal)]
 pub(in crate::decoder) use decode::{
     resident_sample_spec, resident_sampling_on_device, resident_sampling_supported,
 };
+#[cfg(all(test, gpu_metal))]
+pub(in crate::decoder) use decode::{PIPELINE_SHARE_DROP, RESIDENT_DECODE_STEPS};
 #[cfg(gpu_metal)]
 pub(in crate::decoder) use types::{
     ResidentEmbeddingHead, ResidentEmbeddingOut, ResidentSampleSpec,
