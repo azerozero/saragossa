@@ -1257,7 +1257,7 @@ fn n2_resident_decode_matches_cpu_reference() {
     let Some(golden) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_GOLDEN") else {
         return;
     };
-    let tokens: usize = std::env::var("SARAGOSSA_QWEN4EXP_TOKENS")
+    let tokens: usize = crate::runtime_flags::qwen4_int8::test_env("SARAGOSSA_QWEN4EXP_TOKENS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4096);
@@ -5142,7 +5142,7 @@ fn write_f32(path: &std::path::Path, values: &[f32], ids: &[usize]) -> DiagResul
 
 /// Reads the comma-separated token ids named by `SARAGOSSA_QWEN4_DIAG_IDS`.
 fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
-    let path = std::env::var_os("SARAGOSSA_QWEN4_DIAG_IDS")
+    let path = crate::runtime_flags::qwen4_int8::test_env_os("SARAGOSSA_QWEN4_DIAG_IDS")
         .ok_or("SARAGOSSA_QWEN4_DIAG_IDS is not set")?;
     let mut ids = Vec::new();
     for item in std::fs::read_to_string(path)?.split(',') {
@@ -5157,9 +5157,11 @@ fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
 }
 
 fn diag_out() -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    Ok(std::env::var_os("SARAGOSSA_QWEN4_DIAG_OUT")
-        .ok_or("SARAGOSSA_QWEN4_DIAG_OUT is not set")?
-        .into())
+    Ok(
+        crate::runtime_flags::qwen4_int8::test_env_os("SARAGOSSA_QWEN4_DIAG_OUT")
+            .ok_or("SARAGOSSA_QWEN4_DIAG_OUT is not set")?
+            .into(),
+    )
 }
 
 /// Diagnostic for the Qwen4-35B MLX divergence: dumps, at the last prompt
@@ -5240,8 +5242,17 @@ fn qwen4_teacher_forced_logits() -> DiagResult {
     let prefill_rows: Option<usize> =
         match crate::runtime_flags::env_var("SARAGOSSA_QWEN4_DIAG_PREFILL_ROWS") {
             Some(v) => Some(v.parse()?),
+            None if crate::runtime_flags::qwen4_int8::mode()
+                != crate::runtime_flags::qwen4_int8::PrefillInt8::Off =>
+            {
+                Some(1024)
+            }
             None => None,
         };
+    eprintln!(
+        "QWEN4_PREFILL_INT8,{:?}",
+        crate::runtime_flags::qwen4_int8::mode()
+    );
     if let Some(r) = prefill_rows {
         session.prefill_with_rows(&ids[..first], r)?;
     }
@@ -5449,9 +5460,14 @@ fn qwen4_routing_proof() -> DiagResult {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS"]
 fn qwen4_prefill_rows_match_replay() -> DiagResult {
-    crate::metal_backend::with_na_exact_variant(None, || {
-        super::qsa_rows::with_qsa_dense_steel(false, qwen4_prefill_rows_match_replay_off)
-    })
+    crate::runtime_flags::qwen4_int8::with_mode(
+        crate::runtime_flags::qwen4_int8::PrefillInt8::Off,
+        || {
+            crate::metal_backend::with_na_exact_variant(None, || {
+                super::qsa_rows::with_qsa_dense_steel(false, qwen4_prefill_rows_match_replay_off)
+            })
+        },
+    )
 }
 
 fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
@@ -5528,6 +5544,47 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
     } else {
         Err(format!("row prefill differs from replay for rows {failures:?}").into())
     }
+}
+
+/// A short real prompt with today's exact-NA default. The control loads with
+/// int8 off; the second session prepares both copies, then runs with int8 off.
+/// This checks that the load-only additions cannot alter the original weights,
+/// row-prefill state or the following decode logits.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS; GPU/CPU lock required"]
+fn qwen4_prefill_int8_off_byte_equal() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    use crate::runtime_flags::qwen4_int8::{with_mode, PrefillInt8};
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    let mut ids = diag_ids()?;
+    ids.truncate(35);
+    let (&last, prefix) = ids.split_last().ok_or("empty prompt")?;
+    type CapturedBits = std::result::Result<(Vec<u32>, Vec<u32>), Box<dyn std::error::Error>>;
+    let execute = |load_mode| -> CapturedBits {
+        let mut session = with_mode(load_mode, || -> crate::Result<_> {
+            let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+            ckpt.config.mtp_layers = 0;
+            FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))
+        })?;
+        with_mode(PrefillInt8::Off, || -> CapturedBits {
+            session.prefill_with_rows(prefix, 32)?;
+            let state = session.state_digest()?.bits;
+            let logits = session
+                .step(last, true, false)?
+                .logits
+                .ok_or("missing logits")?;
+            Ok((state, logits.iter().map(|x| x.to_bits()).collect()))
+        })
+    };
+    let baseline = execute(PrefillInt8::Off)?;
+    let prepared = execute(PrefillInt8::All)?;
+    assert_eq!(
+        baseline, prepared,
+        "int8-off state and decode logits must be byte-equal"
+    );
+    Ok(())
 }
 
 /// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`),

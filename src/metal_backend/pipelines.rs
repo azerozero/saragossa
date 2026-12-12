@@ -1252,6 +1252,8 @@ impl MetalExecutor {
             micro_library: Mutex::new(None),
             micro_fast_library: Mutex::new(None),
             na_exact_library: Mutex::new(None),
+            na_int8_library: Mutex::new(None),
+            na_int8_weights: Mutex::new(Default::default()),
             qmvt_pipelines: Mutex::new(HashMap::new()),
             preserve_weight_caches: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

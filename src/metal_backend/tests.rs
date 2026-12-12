@@ -12,6 +12,7 @@ mod micro;
 include!("tests/na_gemm_delta.rs");
 include!("tests/small_m_qmm.rs");
 include!("tests/na_exact.rs");
+mod na_int8;
 include!("tests/coop_moe.rs");
 include!("tests/moe_slot_order.rs");
 include!("tests/quant_qmv_sampling.rs");

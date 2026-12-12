@@ -6,6 +6,9 @@ pub(crate) mod metal_flags;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod pairwise;
 
+#[cfg(any(test, gpu_metal))]
+pub(crate) mod qwen4_int8;
+
 mod profile;
 pub use profile::{ModelEntry, Profile, ProfileError, Resolved, ServeSection, HOT_KEYS, PRESETS};
 

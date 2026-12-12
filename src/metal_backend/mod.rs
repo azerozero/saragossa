@@ -52,6 +52,8 @@ mod attention;
 mod attention_checks;
 mod micro;
 mod na_exact;
+mod na_int8;
+pub(crate) mod na_int8_prefill;
 pub(crate) use attention_checks::check_threadgroup_size;
 mod barriers;
 mod buffers;
@@ -571,6 +573,9 @@ pub struct MetalExecutor {
     micro_fast_library: Mutex<Option<metal::Library>>,
     /// `na_exact.metal`, compiled on first use of the exact NA GEMM.
     na_exact_library: Mutex<Option<metal::Library>>,
+    na_int8_library: Mutex<Option<metal::Library>>,
+    /// Empty unless a Flash-Next load explicitly prepares int8 copies.
+    na_int8_weights: Mutex<na_int8_prefill::Int8Weights>,
     /// qmv-T pipelines already created, per kernel name.
     qmvt_pipelines: Mutex<HashMap<String, ComputePipelineState>>,
     /// Forces the retention of the weight derivatives before freeing their CPU payloads.

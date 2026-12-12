@@ -1,0 +1,99 @@
+//! Opt-in modes for Flash-Next row prefill. Decode never consults this flag.
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PrefillInt8 {
+    #[default]
+    Off,
+    Moe,
+    Dense,
+    All,
+}
+
+impl PrefillInt8 {
+    pub(crate) fn moe(self) -> bool {
+        matches!(self, Self::Moe | Self::All)
+    }
+    pub(crate) fn dense(self) -> bool {
+        matches!(self, Self::Dense | Self::All)
+    }
+}
+
+pub(crate) fn parse(value: Option<&str>) -> PrefillInt8 {
+    match value {
+        Some("moe") => PrefillInt8::Moe,
+        Some("dense") => PrefillInt8::Dense,
+        Some("all") => PrefillInt8::All,
+        _ => PrefillInt8::Off,
+    }
+}
+
+pub(crate) fn mode() -> PrefillInt8 {
+    #[cfg(test)]
+    if let Some(value) = QWEN4_PREFILL_INT8_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
+    static MODE: OnceLock<PrefillInt8> = OnceLock::new();
+    *MODE.get_or_init(|| parse(super::env_var("SARAGOSSA_QWEN4_PREFILL_INT8").as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static QWEN4_PREFILL_INT8_TEST_OVERRIDE: std::cell::Cell<Option<PrefillInt8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_mode<R>(mode: PrefillInt8, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PrefillInt8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QWEN4_PREFILL_INT8_TEST_OVERRIDE.with(|v| v.set(self.0));
+        }
+    }
+    let _restore = Restore(QWEN4_PREFILL_INT8_TEST_OVERRIDE.with(|v| v.replace(Some(mode))));
+    run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn qwen4_prefill_int8_flag_values() {
+        for (text, expected) in [
+            ("moe", PrefillInt8::Moe),
+            ("dense", PrefillInt8::Dense),
+            ("all", PrefillInt8::All),
+        ] {
+            assert_eq!(parse(Some(text)), expected);
+            assert_eq!(expected.moe(), matches!(text, "moe" | "all"));
+            assert_eq!(expected.dense(), matches!(text, "dense" | "all"));
+            with_mode(expected, || assert_eq!(mode(), expected));
+        }
+        for text in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("off"),
+            Some("ALL"),
+            Some(" all"),
+            Some("dense "),
+            Some("invalid"),
+        ] {
+            assert_eq!(parse(text), PrefillInt8::Off);
+        }
+        with_mode(PrefillInt8::Moe, || {
+            with_mode(PrefillInt8::Off, || assert_eq!(mode(), PrefillInt8::Off));
+            assert_eq!(mode(), PrefillInt8::Moe);
+        });
+    }
+}
+
+// S1 diagnostics keep their environment access in the same central module.
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn test_env(name: &str) -> Result<String, std::env::VarError> {
+    std::env::var(name)
+}
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn test_env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}

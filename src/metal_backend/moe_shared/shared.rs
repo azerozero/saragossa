@@ -376,7 +376,7 @@ impl MetalExecutor {
         top_k: usize,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
-        if rows <= 1 || level == 0 {
+        if rows <= 1 || (level == 0 && !super::super::na_int8_prefill::moe_enabled()) {
             return self.encode_moe_shared_buffers_rows(
                 encoder,
                 owned_buffers,
@@ -428,6 +428,40 @@ impl MetalExecutor {
             expert_count,
             top_k,
         )?;
+        if super::super::na_int8_prefill::moe_enabled() {
+            self.encode_qwen4_int8_routed(
+                encoder,
+                owned_buffers,
+                input_buffer,
+                &scratch.indices,
+                &scratch.down,
+                rows,
+                top_k,
+                weights,
+            )?;
+            self.encode_moe_shared_rows_expert_phase(
+                encoder,
+                owned_buffers,
+                input_buffer,
+                rows,
+                in_dim,
+                weights,
+                &scratch,
+                shared_inter_dim,
+                out_dim,
+            )?;
+            return self.encode_weighted_sum_add_grouped_topk_shared(
+                encoder,
+                &scratch.down,
+                &scratch.scores,
+                residual,
+                Some((&scratch.shared_down, &scratch.shared_gate)),
+                output_buffer,
+                rows,
+                top_k,
+                out_dim,
+            );
+        }
         if level == 1 {
             // Ablation: top-k only, the rest follows the generic batched path.
             let mut routed_phase = MoeRoutedSharedPhase {

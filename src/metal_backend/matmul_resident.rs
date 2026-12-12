@@ -20,6 +20,18 @@ impl MetalExecutor {
         output_buffer: &BufferRef,
         prefer_fast_affine: bool,
     ) -> Result<usize> {
+        if super::na_int8_prefill::dense_enabled() {
+            if let Some(out) = self.encode_qwen4_int8_dense(
+                encoder,
+                lhs_buffer,
+                batch,
+                in_dim,
+                weight,
+                output_buffer,
+            )? {
+                return Ok(out);
+            }
+        }
         match weight {
             MetalLinearWeightBuffers::MicroScaled(weight) => {
                 self.encode_micro(encoder, lhs_buffer, output_buffer, batch, in_dim, weight)

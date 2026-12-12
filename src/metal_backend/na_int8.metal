@@ -1,0 +1,354 @@
+// Full-K int8 prefill kernels. Compile with the NA prelude and precise math.
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+using NaInt8Vec8 = metal::vec<int8_t, 8>;
+
+// One 256-thread group per row. K%64==0, finite f32 input.
+// Xsum uses ORIGINAL f32 values, sequential ascending j=0..63 in one lane
+// per group, with fast math disabled. This fixed order matches the CPU oracle
+// and is independent of simd_sum's implementation and of activation rounding.
+kernel void na_int8_quant_act_gs64(
+    device const float* X [[buffer(0)]], device int8_t* Q [[buffer(1)]],
+    device float* sa [[buffer(2)]], device float* Xsum [[buffer(3)]],
+    constant uint2& mk [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (row >= mk.x) { return; }
+  const uint K = mk.y;
+  threadgroup float maxima[8];
+  float mx = 0.0f;
+  for (uint j = lid; j < K; j += 256u) { mx = max(mx, fabs(X[row * K + j])); }
+  mx = simd_max(mx);
+  if (lane == 0u) { maxima[sg] = mx; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mx = maxima[0];
+  for (uint j = 1u; j < 8u; ++j) { mx = max(mx, maxima[j]); }
+  const float scale = mx / 127.0f;
+  if (lid == 0u) { sa[row] = scale; }
+  for (uint j = lid; j < K; j += 256u) {
+    // rint is round-to-nearest-even; round() is not the required tie rule.
+    Q[row * K + j] = scale == 0.0f ? int8_t(0)
+        : int8_t(clamp(rint(X[row * K + j] / scale), -127.0f, 127.0f));
+  }
+  for (uint g = lid; g < K / 64u; g += 256u) {
+    float sum = 0.0f;
+    // Do not unroll/reassociate this reduction.
+    _Pragma("clang loop unroll(disable)")
+    for (uint j = 0; j < 64u; ++j) { sum += X[row * K + g * 64u + j]; }
+    Xsum[row * (K / 64u) + g] = sum;
+  }
+}
+
+// Signed group scales share decode's original bf16 biases. The zero is
+// implicit in k's sign, so no additional metadata is stored.
+inline float na_int8_w4_bias(device const ushort* biases, device const int8_t* kg,
+    device const float* Xsum, float scale, uint n, uint m, uint G) {
+  float bias = 0.0f;
+  for (uint g = 0; g < G; ++g) {
+    const float sum = Xsum[m * G + g];
+    const float b = as_type<float>(uint(biases[n * G + g]) << 16u);
+    const float c = kg[n * G + g] < 0 ? 127.0f : -128.0f;
+    bias = fma(fma(-scale, c, b), sum, bias);
+  }
+  return bias;
+}
+
+kernel void na_int8_add_bias_gs64(
+    device float* C [[buffer(0)]], device const ushort* biases [[buffer(1)]],
+    device const float* Xsum [[buffer(2)]], device const float* S [[buffer(3)]],
+    constant uint3& mnk [[buffer(4)]], device const int8_t* kg [[buffer(5)]],
+    uint i [[thread_position_in_grid]]) {
+  if (i < mnk.x * mnk.y) {
+    C[i] += na_int8_w4_bias(biases, kg, Xsum, S[i % mnk.y], i % mnk.y, i / mnk.y, mnk.z / 64u);
+  }
+}
+
+// Iteration-1 reference: both A and B staged, BK=64, two barriers/stage.
+// The group zero is derived from the signed scale.
+// Codes stay packed in device memory; no global int8 weight copy is made.
+// K<=8192, |A|<=127, |B|<=128 imply |acc|<=133169152 < 2^31.
+// Explicit TG bytes=(BM+BN)*64, SG*32 threads.
+template <int BM, int BN, int SG, bool BIAS, bool DEBUG>
+kernel void na_int8_w4(
+    device const int8_t* X [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const int8_t* kg [[buffer(2)]], device const float* S [[buffer(3)]],
+    device const ushort* biases [[buffer(4)]], device const float* sa [[buffer(5)]],
+    device const float* Xsum [[buffer(6)]], device float* C [[buffer(7)]],
+    constant uint3& mnk [[buffer(8)]], device int32_t* core [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+  const uint M = mnk.x, N = mnk.y, K = mnk.z, G = K / 64u;
+  const uint m0 = tgid.y * BM, n0 = tgid.x * BN;
+  // Vector declarations guarantee the alignment of the vector stores below.
+  threadgroup NaInt8Vec8 At8[BM * 8];
+  threadgroup NaInt8Vec8 Bt8[BN * 8];
+  threadgroup int8_t* At = (threadgroup int8_t*)At8;
+  threadgroup int8_t* Bt = (threadgroup int8_t*)Bt8;
+  auto A = tensor<threadgroup int8_t, dextents<int32_t,2>, tensor_inline>(At, dextents<int32_t,2>(64, BM));
+  auto B = tensor<threadgroup int8_t, dextents<int32_t,2>, tensor_inline>(Bt, dextents<int32_t,2>(64, BN));
+  constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, BN, 64, false, true, false,
+      tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  tensor_ops::matmul2d<desc, execution_simdgroups<SG>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), int32_t>();
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) { acc[i] = 0; }
+  for (uint g = 0; g < G; ++g) {
+    for (uint v = lid; v < BM * 8u; v += SG * 32u) {
+      const uint m = m0 + v / 8u;
+      At8[v] = m < M ? *((device const NaInt8Vec8*)(X + m * K + g * 64u + (v % 8u) * 8u)) : NaInt8Vec8(0);
+    }
+    for (uint v = lid; v < BN * 8u; v += SG * 32u) {
+      const uint n = n0 + v / 8u;
+      NaInt8Vec8 values(0);
+      if (n < N) {
+        const uint word = packed[n * (K / 8u) + g * 8u + v % 8u];
+        const int mult = int(kg[n * G + g]);
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 8u; ++j) {
+          values[j] = int8_t(mult * int((word >> (4u * j)) & 15u) + (mult < 0 ? 127 : -128));
+        }
+      }
+      Bt8[v] = values;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(A, B, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // Read the cooperative destination only after all K stages. Mask both
+  // ragged dimensions for the f32 result and the integer debug result.
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) { continue; }
+    auto ij = acc.get_multidimensional_index(i);
+    const uint n = n0 + uint(ij[0]), m = m0 + uint(ij[1]);
+    if (m >= M || n >= N) { continue; }
+    if (DEBUG) { core[m * N + n] = acc[i]; }
+    else {
+      float bias = 0.0f;
+      if (BIAS) { bias = na_int8_w4_bias(biases, kg, Xsum, S[n], n, m, G); }
+      C[m * N + n] = fma(S[n] * sa[m], float(acc[i]), bias);
+    }
+  }
+}
+
+#define W4(NAME, BM, BN, SG, BIAS, DEBUG) \
+  template [[host_name(#NAME)]] kernel void na_int8_w4<BM, BN, SG, BIAS, DEBUG>( \
+    device const int8_t*, device const uint*, device const int8_t*, device const float*, \
+    device const ushort*, device const float*, device const float*, device float*, \
+    constant uint3&, device int32_t*, uint2, uint);
+W4(gemm_nax_w4a8_gs64, 64, 128, 8, true, false)
+W4(gemm_nax_w4a8_gs64_core, 64, 128, 8, true, true)
+W4(gemm_nax_w4a8_gs64_128x128, 128, 128, 8, true, false)
+W4(gemm_nax_w4a8_gs64_128x128_core, 128, 128, 8, true, true)
+W4(gemm_nax_w4a8_gs64_64x64, 64, 64, 4, true, false)
+W4(gemm_nax_w4a8_gs64_64x64_core, 64, 64, 4, true, true)
+W4(gemm_nax_w4a8_gs64_separate_bias, 64, 128, 8, false, false)
+W4(gemm_nax_w4a8_gs64_separate_bias_core, 64, 128, 8, false, true)
+
+// Device A variants: only B is staged. BK is 64/128/256, combining 1/2/4
+// affine groups per barrier pair. K must be divisible by BK (all S1 shapes).
+// matmul2d uses a fixed BK with a strided slice of the full device A tensor;
+// the source extent keeps ragged M reads bounded, as in the W8A8 kernel.
+// WORDS=4 loads one aligned uint4 (32 codes) per worker, sharing one k load;
+// each quartet stays within its 64-code affine group. WORDS=1 is the control.
+// Explicit TG bytes=BN*BK; no A stage and no int32 flush between stages.
+template <int BM, int BN, int SG, int BK, int WORDS, bool DEBUG, bool GROUPED = false, bool SCATTER = false>
+kernel void na_int8_w4_device_a(
+    device const int8_t* X [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const int8_t* kg [[buffer(2)]], device const float* S [[buffer(3)]],
+    device const ushort* biases [[buffer(4)]], device const float* sa [[buffer(5)]],
+    device const float* Xsum [[buffer(6)]], device float* C [[buffer(7)]],
+    constant uint3& mnk [[buffer(8)]], device int32_t* core [[buffer(9)]],
+    device const uint* tile_expert [[buffer(10)]], device const uint* perm [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+  const uint M = mnk.x, N = mnk.y, K = mnk.z, G = K / 64u;
+  const uint m0 = tgid.y * BM, n0 = tgid.x * BN;
+  if constexpr (GROUPED) {
+    const uint expert = tile_expert[tgid.y];
+    if (expert == 0xffffffffu) { return; }
+    packed += expert * N * (K / 8u);
+    kg += expert * N * G;
+    S += expert * N;
+    biases += expert * N * G;
+  }
+  constexpr bool BIAS = true;
+  static_assert(BK % 64 == 0 && (WORDS == 1 || WORDS == 4));
+  threadgroup NaInt8Vec8 Bt8[BN * BK / 8];
+  threadgroup int8_t* Bt = (threadgroup int8_t*)Bt8;
+  auto A = tensor<device int8_t, dextents<int32_t,2>, tensor_inline>((device int8_t*)X, dextents<int32_t,2>(int32_t(K), int32_t(M)));
+  auto B = tensor<threadgroup int8_t, dextents<int32_t,2>, tensor_inline>(Bt, dextents<int32_t,2>(BK, BN));
+  auto first = A.slice(0, int32_t(m0));
+  constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, BN, BK, false, true, false,
+      tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  tensor_ops::matmul2d<desc, execution_simdgroups<SG>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(first), decltype(B), int32_t>();
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) { acc[i] = 0; }
+  for (uint k0 = 0; k0 < K; k0 += BK) {
+    for (uint v = lid; v < BN * BK / (8u * WORDS); v += SG * 32u) {
+      const uint first_word = v * WORDS;
+      const uint n = n0 + first_word / (BK / 8u);
+      const uint j0 = (first_word % (BK / 8u)) * 8u;
+      if constexpr (WORDS == 4) {
+        uint4 words(0);
+        int mult = 0;
+        if (n < N) {
+          // K and k0 are multiples of 64, j0 of 32: uint4 loads are aligned.
+          words = *((device const uint4*)(packed + n * (K / 8u) + (k0 + j0) / 8u));
+          mult = int(kg[n * G + (k0 + j0) / 64u]);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint word = 0; word < 4u; ++word) {
+          NaInt8Vec8 values(0);
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 8u; ++j) {
+            values[j] = n < N ? int8_t(mult * int((words[word] >> (4u * j)) & 15u) + (mult < 0 ? 127 : -128)) : int8_t(0);
+          }
+          Bt8[first_word + word] = values;
+        }
+      } else {
+        NaInt8Vec8 values(0);
+        if (n < N) {
+          const uint word = packed[n * (K / 8u) + (k0 + j0) / 8u];
+          const int mult = int(kg[n * G + (k0 + j0) / 64u]);
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 8u; ++j) {
+            values[j] = int8_t(mult * int((word >> (4u * j)) & 15u) + (mult < 0 ? 127 : -128));
+          }
+        }
+        Bt8[first_word] = values;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto a = A.slice(int32_t(k0), int32_t(m0));
+    op.run(a, B, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // Read the cooperative destination only after all K stages. Mask both
+  // ragged dimensions for the f32 result and the integer debug result.
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) { continue; }
+    auto ij = acc.get_multidimensional_index(i);
+    const uint n = n0 + uint(ij[0]), m = m0 + uint(ij[1]);
+    if (m >= M || n >= N) { continue; }
+    const uint out_row = SCATTER ? perm[m] : m;
+    if (out_row == 0xffffffffu) { continue; }
+    if (DEBUG) { core[out_row * N + n] = acc[i]; }
+    else {
+      float bias = 0.0f;
+      if (BIAS) { bias = na_int8_w4_bias(biases, kg, Xsum, S[n], n, m, G); }
+      C[out_row * N + n] = fma(S[n] * sa[m], float(acc[i]), bias);
+    }
+  }
+}
+
+#define W4_DEVICE(NAME, BM, BN, SG, BK, WORDS, DEBUG) \
+  template [[host_name(#NAME)]] kernel void na_int8_w4_device_a<BM, BN, SG, BK, WORDS, DEBUG>( \
+    device const int8_t*, device const uint*, device const int8_t*, device const float*, \
+    device const ushort*, device const float*, device const float*, device float*, \
+    constant uint3&, device int32_t*, device const uint*, device const uint*, uint2, uint);
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_bk64, 64, 128, 8, 64, 1, false)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_bk64_core, 64, 128, 8, 64, 1, true)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_bk128, 64, 128, 8, 128, 1, false)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_bk128_core, 64, 128, 8, 128, 1, true)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_bk128_vec4, 64, 128, 8, 128, 4, false)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_bk128_vec4_core, 64, 128, 8, 128, 4, true)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_64x64_bk256, 64, 64, 8, 256, 1, false)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_64x64_bk256_core, 64, 64, 8, 256, 1, true)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_32x128_bk128, 32, 128, 8, 128, 1, false)
+W4_DEVICE(gemm_nax_w4a8_gs64_device_a_32x128_bk128_core, 32, 128, 8, 128, 1, true)
+
+// W8A8 follows the fast probe: device tensor_inline operands, NT, full-K
+// matmul2d, int32 accumulator, one final f32 scale. No explicit TG memory.
+
+#define W4_GROUPED(NAME, SCATTER, DEBUG) \
+  template [[host_name(#NAME)]] kernel void na_int8_w4_device_a<64, 128, 8, 128, 4, DEBUG, true, SCATTER>( \
+    device const int8_t*, device const uint*, device const int8_t*, device const float*, \
+    device const ushort*, device const float*, device const float*, device float*, \
+    constant uint3&, device int32_t*, device const uint*, device const uint*, uint2, uint);
+W4_GROUPED(gemm_nax_w4a8_grouped, false, false)
+W4_GROUPED(gemm_nax_w4a8_grouped_scatter, true, false)
+W4_GROUPED(gemm_nax_w4a8_grouped_core, false, true)
+W4_GROUPED(gemm_nax_w4a8_grouped_scatter_core, true, true)
+
+template <int BM, int BN, int SG, bool DEBUG>
+kernel void na_int8_w8(
+    device const int8_t* X [[buffer(0)]], device const int8_t* W [[buffer(1)]],
+    device const float* S [[buffer(2)]], device const float* sa [[buffer(3)]],
+    device float* C [[buffer(4)]], constant uint3& mnk [[buffer(5)]],
+    device int32_t* core [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]]) {
+  const int M = int(mnk.x), N = int(mnk.y), K = int(mnk.z);
+  const int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
+  auto A = tensor<device int8_t, dextents<int32_t,2>, tensor_inline>((device int8_t*)X, dextents<int32_t,2>(K, M));
+  auto B = tensor<device int8_t, dextents<int32_t,2>, tensor_inline>((device int8_t*)W, dextents<int32_t,2>(K, N));
+  auto a = A.slice(0, m0); auto b = B.slice(0, n0);
+  constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
+  tensor_ops::matmul2d<desc, execution_simdgroups<SG>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), int32_t>();
+  op.run(a, b, acc);
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) { continue; }
+    auto ij = acc.get_multidimensional_index(i);
+    const int n = n0 + int(ij[0]), m = m0 + int(ij[1]);
+    if (m >= M || n >= N) { continue; }
+    if (DEBUG) { core[m * N + n] = acc[i]; }
+    else { C[m * N + n] = (S[n] * sa[m]) * float(acc[i]); }
+  }
+}
+#define W8(NAME, BM, BN, SG, DEBUG) \
+  template [[host_name(#NAME)]] kernel void na_int8_w8<BM, BN, SG, DEBUG>( \
+    device const int8_t*, device const int8_t*, device const float*, device const float*, \
+    device float*, constant uint3&, device int32_t*, uint2);
+W8(gemm_nax_w8a8,                64, 128, 8, false)
+W8(gemm_nax_w8a8_128x128,       128, 128, 8, false)
+W8(gemm_nax_w8a8_64x64,          64,  64, 4, false)
+W8(gemm_nax_w8a8_core,           64, 128, 8, true)
+W8(gemm_nax_w8a8_128x128_core,  128, 128, 8, true)
+W8(gemm_nax_w8a8_64x64_core,     64,  64, 4, true)
+
+// Production quantizer: kind 0 is contiguous, 1 gathers token rows from
+// routing slots, 2 reads already padded SwiGLU rows. Sentinel rows are zero.
+// Every row writes Xsum from the original f32 values and Xtot in group order.
+kernel void na_int8_quant_rows(
+    device const float* X [[buffer(0)]], device int8_t* Q [[buffer(1)]],
+    device float* sa [[buffer(2)]], device float* Xsum [[buffer(3)]],
+    device float* Xtot [[buffer(4)]], device const uint* perm [[buffer(5)]],
+    constant uint4& dims [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint K = dims.y, G = K / 64u;
+  const uint slot = dims.w == 0u ? row : perm[row];
+  const bool valid = slot != 0xffffffffu;
+  const uint source = dims.w == 1u && valid ? slot / dims.z : row;
+  threadgroup float maxima[8];
+  threadgroup float sums[128]; // K <= 8192, checked by the host.
+  float mx = 0.0f;
+  for (uint j = lid; j < K; j += 256u) {
+    if (valid) { mx = max(mx, fabs(X[source * K + j])); }
+  }
+  mx = simd_max(mx);
+  if (lane == 0u) { maxima[sg] = mx; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mx = maxima[0];
+  for (uint j = 1u; j < 8u; ++j) { mx = max(mx, maxima[j]); }
+  const float scale = mx / 127.0f;
+  if (lid == 0u) { sa[row] = scale; }
+  for (uint j = lid; j < K; j += 256u) {
+    Q[row * K + j] = !valid || scale == 0.0f ? int8_t(0)
+        : int8_t(clamp(rint(X[source * K + j] / scale), -127.0f, 127.0f));
+  }
+  for (uint g = lid; g < G; g += 256u) {
+    float sum = 0.0f;
+    if (valid) {
+      _Pragma("clang loop unroll(disable)")
+      for (uint j = 0u; j < 64u; ++j) { sum += X[source * K + g * 64u + j]; }
+    }
+    sums[g] = sum;
+    Xsum[row * G + g] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid == 0u) {
+    float total = 0.0f;
+    for (uint g = 0u; g < G; ++g) { total += sums[g]; }
+    Xtot[row] = total;
+  }
+}

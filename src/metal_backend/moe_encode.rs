@@ -393,6 +393,10 @@ impl MetalExecutor {
         rows: usize,
         in_dim: usize,
     ) -> Result<bool> {
+        // The int8 copies need their own GEMMs, followed by the same SwiGLU.
+        if super::na_int8_prefill::dense_enabled() {
+            return Ok(false);
+        }
         if rows == 0 {
             return Err(InferError::Dimension(
                 "row-wise shared gate/up: empty batch".to_string(),

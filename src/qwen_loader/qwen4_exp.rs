@@ -1210,6 +1210,75 @@ impl Qwen4ExpCheckpoint {
         self.weight_bytes(prefix, true)
     }
 
+    /// Optional u8 source for a prefill GEMM; non-u8 matrices keep their path.
+    #[cfg(gpu_metal)]
+    pub(crate) fn prefill_int8_dense_source(
+        &self,
+        base: &str,
+    ) -> Result<Option<AffineQuantizedTensor>> {
+        let (_, entry) = self.entry(&format!("{base}.weight"))?;
+        if entry.dtype == Dtype::U32 && self.quantization_of(base).0 == 8 {
+            self.quantized(base, None).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Header-only extra resident payload for the selected trunk copies.
+    #[cfg(gpu_metal)]
+    pub(crate) fn prefill_int8_bytes(&self, prefix: &str) -> (u64, u64) {
+        let mode = crate::runtime_flags::qwen4_int8::mode();
+        let (mut moe, mut dense) = (0_u64, 0_u64);
+        if !mode.moe() && !mode.dense() {
+            return (0, 0);
+        }
+        for (name, (_, entry)) in self
+            .index
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+        {
+            let Some(stem) = name.strip_suffix(".weight") else {
+                continue;
+            };
+            let Some(tail) = stem.strip_prefix("language_model.model.layers.") else {
+                continue;
+            };
+            let Some((_, projection)) = tail.split_once('.') else {
+                continue;
+            };
+            if entry.dtype != Dtype::U32 {
+                continue;
+            }
+            let (bits, gs) = self.quantization_of(stem);
+            match entry.shape.as_slice() {
+                [e, n, words]
+                    if mode.moe()
+                        && bits == 4
+                        && gs == 64
+                        && projection.starts_with("mlp.switch_mlp.") =>
+                {
+                    moe = moe.saturating_add(
+                        (*e as u64)
+                            .saturating_mul(*n as u64)
+                            .saturating_mul((*words as u64) / 8 + 4),
+                    );
+                }
+                [n, words]
+                    if mode.dense()
+                        && bits == 8
+                        && prefill_int8_dense_projection(projection, gs, *words) =>
+                {
+                    dense = dense.saturating_add(
+                        (*n as u64)
+                            .saturating_mul((*words as u64).saturating_mul(4).saturating_add(4)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        (moe, dense)
+    }
+
     fn weight_bytes(&self, prefix: &str, resident: bool) -> (u64, u64, u64) {
         let mut sizes = (0_u64, 0_u64, 0_u64);
         for (name, (_, entry)) in self
@@ -1651,5 +1720,33 @@ mod tests {
             Qwen4ExpCheckpoint::open(dst.path()).is_err(),
             "truncated MTP accepted"
         );
+    }
+}
+
+/// Matrix calls of the Flash-Next row prefill, excluding gathers, dedicated
+/// HC kernels, PLE's single-row calls, the final mixer and MTP.
+#[cfg(gpu_metal)]
+pub(crate) fn prefill_int8_dense_projection(projection: &str, gs: usize, words: usize) -> bool {
+    match projection {
+        "linear_attn.in_proj_qkv"
+        | "linear_attn.in_proj_z"
+        | "linear_attn.in_proj_a"
+        | "linear_attn.in_proj_b"
+        | "linear_attn.out_proj"
+        | "self_attn.q_proj"
+        | "self_attn.k_proj"
+        | "self_attn.v_proj"
+        | "self_attn.o_proj"
+        | "self_attn.indexer.index_qk_proj"
+        | "mlp.gate"
+        | "mlp.shared_expert_gate"
+        | "mlp.shared_expert.gate_proj"
+        | "mlp.shared_expert.up_proj"
+        | "mlp.shared_expert.down_proj"
+        | "attn_hyper_connection.input_mix_weight_up"
+        | "mlp_hyper_connection.input_mix_weight_up" => true,
+        "attn_hyper_connection.input_mix_weight_down"
+        | "mlp_hyper_connection.input_mix_weight_down" => !(gs == 64 && words.is_multiple_of(8)),
+        _ => false,
     }
 }

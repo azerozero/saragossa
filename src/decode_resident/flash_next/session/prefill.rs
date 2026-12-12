@@ -335,7 +335,9 @@ impl FlashNextSession {
                 rows * self.hc_dims.width(),
             )?;
             post_dispatch_barrier(encoder);
-            self.encode_rows(&mut encoders, buffers, rows, base.0, slot)
+            crate::metal_backend::na_int8_prefill::with_prefill(|| {
+                self.encode_rows(&mut encoders, buffers, rows, base.0, slot)
+            })
         });
         if let Err(error) = encoded {
             drop(encoders);
@@ -576,7 +578,10 @@ impl FlashNextSession {
                 &buffers.x,
             )?;
             let encoder = encoders.at(Brick::Moe)?;
-            if prefill_coop_enabled() && self.executor.shared_rows_coop_ready(&layer.moe) {
+            if !crate::metal_backend::na_int8_prefill::moe_enabled()
+                && prefill_coop_enabled()
+                && self.executor.shared_rows_coop_ready(&layer.moe)
+            {
                 // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
                 self.executor.encode_moe_shared_rows_coop(
                     encoder,

@@ -9,6 +9,8 @@
 
 use metal::{Buffer, MTLResourceOptions};
 
+mod int8;
+
 use super::attention::{IndexerWeights, QsaLayerWeights};
 use super::hc::HcWeights;
 use super::ple::PleWeights;
@@ -107,10 +109,12 @@ impl LoadStage {
     fn from_checkpoint(ckpt: &Qwen4ExpCheckpoint, prefix: &str) -> Self {
         let (packed, affine_meta, floats) = ckpt.resident_bytes_by_kind(prefix);
         let cpu_affine = packed + 2 * affine_meta;
+        let (moe, dense) = ckpt.prefill_int8_bytes(prefix);
+        let extra = moe.saturating_add(dense);
         Self {
             // GPU (packed + bf16 meta + f32 floats) + CPU sources in f32.
-            resident: packed + affine_meta + 2 * floats + 2 * floats,
-            transient: 2 * cpu_affine,
+            resident: (packed + affine_meta + 2 * floats + 2 * floats).saturating_add(extra),
+            transient: (2 * cpu_affine).saturating_add(extra.saturating_mul(2)),
         }
     }
 
@@ -233,6 +237,13 @@ impl FlashNextWeights {
         }
         if stages.next().is_some() {
             return Err(InferError::Config("loading plan not exhausted".to_string()));
+        }
+        if crate::runtime_flags::qwen4_int8::mode()
+            != crate::runtime_flags::qwen4_int8::PrefillInt8::Off
+        {
+            let (moe, dense) = executor.qwen4_int8_extra_bytes()?;
+            eprintln!("PREFILL_INT8_MEMORY,moe,{moe}");
+            eprintln!("PREFILL_INT8_MEMORY,dense,{dense}");
         }
         Ok(weights)
     }
@@ -382,12 +393,16 @@ impl FlashNextWeights {
         let shared_gate = dense(ckpt, &format!("{m}shared_expert_gate.weight"), 1, c.hidden)?;
         let moe = executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
         self.keepalive.extend([router, shared_gate]);
-        Ok(LayerWeights {
+        let layer = LayerWeights {
             attn_hc,
             mlp_hc,
             mixer,
             moe,
-        })
+        };
+        if prefix.starts_with("language_model.model.layers.") {
+            Self::prepare_int8(executor, ckpt, prefix, &layer)?;
+        }
+        Ok(layer)
     }
 
     fn deltanet(
