@@ -241,4 +241,19 @@ operation order. S = 4 and 8 spill registers and are excluded.
 `SARAGOSSA_RUST_MOE_GATHER_SLOTS=1` restores the one-slot gather in expert
 order; only 1 and 2 are accepted, and any invalid value warns once on stderr
 and falls back to 2. The unit test above covers both tile widths against the
-plain order. Speed: TODO: ABBA numbers.
+plain order.
+
+Paired bench against the one-slot gather (main 6b0afd24, frozen ABBA protocol,
+1024 rows, 6 blocks at 4096, 4 at 32768, M5 Max, 12 Dec 2026):
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, one slot → two slots | 5.114 → 4.925 | 44.35 → 42.77 |
+| speed (median of blocks) | 1.038 | 1.038 |
+| block range | 1.037-1.047 | 1.017-1.042 |
+| peak footprint (GB) | 24.26 → 24.24 | 25.50 → 25.46 |
+| generated ids | identical | identical |
+
+Gate 2: the replay identity test shows 0 differing words at 16 and 1024 rows,
+and the teacher-forced logits of the four prompts at 1024 rows are byte-equal
+to the one-slot gather.
