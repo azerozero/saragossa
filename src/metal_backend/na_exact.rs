@@ -163,7 +163,7 @@ impl MetalExecutor {
                 checked_nsuint(out_dim / 64, "na_exact out tiles")?,
                 1,
             ),
-            MTLSize::new(128, 1, 1),
+            MTLSize::new(256, 1, 1),
         );
         // The pooled pieces/sums/rscale are rewritten by the next exact matmul.
         post_dispatch_barrier_buffers(encoder, &[output_buffer, &pieces, &sums, &rscale]);

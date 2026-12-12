@@ -163,8 +163,11 @@ static void na_exact_affine(thread metal::vec<float,8>& C, const thread metal::v
   }
 }
 
-// Same geometry as `gemm_nax_coop_qb_tiled_ub`: BM = BN = BK = 64, four
-// simdgroups of 32×32. Grid (ceil(M/64), N/64), 128 threads.
+// BM = BN = BK = 64 tile, eight simdgroups of 16×32. Grid (ceil(M/64), N/64),
+// 256 threads. 16 rows per simdgroup (not 32) halves the live accumulators
+// (3 sets: C and one per piece): 126 → 104 GPRs, 1.23-1.39× measured. Each
+// output element gets the same operations in the same order, so the bits do
+// not depend on the layout.
 template <typename T, uint BITS, uint GS, uint P>
 kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
                               device const uint* Bp     [[buffer(1)]],
@@ -185,19 +188,20 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
   threadgroup T* Ws = (threadgroup T*)Ws8;
   uint sg_m = sgid / WN;
   uint sg_n = sgid - sg_m * WN;
-  uint m0 = tgid.x * 64u + sg_m * 32u;
+  uint m0 = tgid.x * 64u + sg_m * 16u;
   uint n0 = tgid.y * BN;
   uint ns = sg_n * 32u;
   uint groups = K / GS;
-  metal::vec<float,8> c[4];
-  metal::vec<float,8> pa[P][4];
+  metal::vec<float,8> c[2];
+  metal::vec<float,8> pa[P][2];
   _Pragma("clang loop unroll(full)")
-  for (uint f = 0; f < 4u; f++) {
+  for (uint f = 0; f < 2u; f++) {
     c[f] = float(0);
     for (uint i = 0; i < P; i++) { pa[i][f] = float(0); }
   }
   for (uint k = 0; k < K; k += BK) {
-    na_exact_load_codes<T, BITS>(Ws, Bp, n0, k, N, K, lid);
+    // The loader covers the 64×64 tile with 128 threads.
+    if (lid < 128u) { na_exact_load_codes<T, BITS>(Ws, Bp, n0, k, N, K, lid); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     _Pragma("clang loop unroll(full)")
     for (uint kk = 0; kk < BK; kk += 16u) {
@@ -207,23 +211,20 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
       _Pragma("clang loop unroll(full)")
       for (uint i = 0; i < P; i++) {
         const device T* Xi = X + i * M * K;
-        metal::vec<T,8> a0, a1;
+        metal::vec<T,8> a0;
         NaxExactT<T>::load_a(a0, Xi, m0, k + kk, K, M);
-        NaxExactT<T>::load_a(a1, Xi, m0 + 16u, k + kk, K, M);
         NaxExactT<T>::mma(pa[i][0], pa[i][1], a0, b0, b1);
-        NaxExactT<T>::mma(pa[i][2], pa[i][3], a1, b0, b1);
       }
       uint end = k + kk + 16u;
       if (end % GS == 0u) {
         uint g = end / GS - 1u;
         _Pragma("clang loop unroll(full)")
-        for (uint f = 0; f < 4u; f++) {
+        for (uint f = 0; f < 2u; f++) {
           // Smallest piece first.
           metal::vec<float,8> sum = pa[P - 1u][f];
           _Pragma("clang loop unroll(full)")
           for (int i = int(P) - 2; i >= 0; i--) { sum += pa[i][f]; }
-          uint mb = m0 + (f >> 1u) * 16u, nb = n0 + ns + (f & 1u) * 16u;
-          na_exact_affine(c[f], sum, sums, rscale, Bs, Bb, mb, nb, M, N, g, groups);
+          na_exact_affine(c[f], sum, sums, rscale, Bs, Bb, m0, n0 + ns + f * 16u, M, N, g, groups);
           _Pragma("clang loop unroll(full)")
           for (uint i = 0; i < P; i++) { pa[i][f] = float(0); }
         }
@@ -233,8 +234,6 @@ kernel void gemm_nax_qb_exact(device const T* X         [[buffer(0)]],
   }
   NaxFrag::store_c_masked(c[0], C, m0, n0 + ns, N, M);
   NaxFrag::store_c_masked(c[1], C, m0, n0 + ns + 16u, N, M);
-  NaxFrag::store_c_masked(c[2], C, m0 + 16u, n0 + ns, N, M);
-  NaxFrag::store_c_masked(c[3], C, m0 + 16u, n0 + ns + 16u, N, M);
 }
 
 #define NA_EXACT_SPLIT(NAME, T, P, GS) template [[host_name(#NAME)]] kernel void \
