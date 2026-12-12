@@ -1,85 +1,85 @@
-//! Décodage glouton spéculatif MTP de Flash-Next, en pas mono (étape 6 C).
+//! Flash-Next greedy speculative MTP decoding, in single-row steps (step 6 C).
 //!
-//! Cycle, jeton en attente `y` à la position `p + 1`, résiduel du tronc `h_p` :
-//! drafts `D_1 = MTP(h_p, y)` (ligne d'historique `p`, vérifiée) puis
-//! `D_i = MTP(h'_{i−1}, D_{i−1})` (lignes spéculatives) ; vérification du tronc
-//! sur `[y, D_1, …, D_d]` en pas mono dans un command buffer (mêmes bits que
-//! l'AR) ; acceptation du plus long préfixe `D_i == a_{i−1}` ; retour arrière ;
-//! historique MTP tronqué à `p + 1` lignes puis complété des paires vérifiées
-//! `(h_{p+1+i}, D_{i+1})`. Le nouveau jeton en attente est `a_k`.
+//! Cycle, pending token `y` at position `p + 1`, trunk residual `h_p`:
+//! drafts `D_1 = MTP(h_p, y)` (history row `p`, verified) then
+//! `D_i = MTP(h'_{i−1}, D_{i−1})` (speculative rows); trunk verification
+//! on `[y, D_1, …, D_d]` in single-row steps in one command buffer (same bits as
+//! AR); acceptance of the longest prefix `D_i == a_{i−1}`; rollback;
+//! MTP history truncated to `p + 1` rows then completed with the verified pairs
+//! `(h_{p+1+i}, D_{i+1})`. The new pending token is `a_k`.
 //!
-//! Convention d'arrêt, comme l'AR : un jeton d'arrêt est émis, puis la
-//! génération s'arrête ; un draft d'arrêt accepté coupe le cycle juste avant
-//! lui et devient le jeton en attente, émis seul au tour suivant. Comme en AR,
-//! le dernier jeton émis n'est jamais consommé par le tronc : un cycle émet
-//! au plus `budget restant − 1` jetons.
+//! Stop convention, like AR: a stop token is emitted, then the
+//! generation stops; an accepted stop draft cuts the cycle just before
+//! itself and becomes the pending token, emitted alone on the next turn. As in AR,
+//! the last emitted token is never consumed by the trunk: a cycle emits
+//! at most `remaining budget − 1` tokens.
 //!
-//! Échec récupérable en cours de cycle (erreur d'encodage) : l'historique MTP
-//! revient au préfixe propre des `p + 1` paires vérifiées (clés brutes de
-//! l'indexeur restaurées), le tronc garde ce qu'il a engagé. Une erreur GPU ou
-//! une copie de restauration ou d'instantané en échec invalide la session :
-//! l'erreur d'origine remonte, la restauration n'est pas garantie. Toute
-//! reprise passe par un `reset` (chaque génération en commence un).
+//! Recoverable failure mid-cycle (encoding error): the MTP history
+//! goes back to the clean prefix of the `p + 1` verified pairs (raw
+//! indexer keys restored), the trunk keeps what it committed. A GPU error or
+//! a failed restore or snapshot copy invalidates the session:
+//! the original error propagates, restoration is not guaranteed. Any
+//! resume goes through a `reset` (each generation begins with one).
 
 use super::session::{FlashNextSession, MtpInput};
 use crate::{InferError, Result};
 
-/// Sortie d'une génération : jetons émis et résiduels hc (avant mixer) des
-/// positions engagées après le prompt, dans l'ordre.
+/// Output of a generation: emitted tokens and hc residuals (before mixer) of the
+/// positions committed after the prompt, in order.
 pub(crate) struct Generation {
     pub(crate) tokens: Vec<usize>,
-    /// Résiduel du tronc à chaque position engagée à partir du dernier jeton
-    /// du prompt (oracle d'identité des états).
+    /// Trunk residual at each committed position starting from the last token
+    /// of the prompt (state identity oracle).
     pub(crate) residuals: Vec<Vec<f32>>,
-    /// Drafts acceptés par cycle (vide en AR).
+    /// Drafts accepted per cycle (empty in AR).
     pub(crate) accepted: Vec<usize>,
-    /// Durée de la génération après le prompt (débit publié).
+    /// Duration of the generation after the prompt (published throughput).
     pub(crate) decode: std::time::Duration,
 }
 
-/// Remplacement de drafts (oracles) : `(cycle, jetons déjà émis, rang du
-/// draft, draft) → draft`. Le draft de rang `i` prédit le jeton d'indice
-/// `émis + 1 + i` de la sortie.
+/// Draft replacement (oracles): `(cycle, tokens already emitted, draft
+/// rank, draft) → draft`. The draft of rank `i` predicts the output token of index
+/// `emitted + 1 + i`.
 pub(crate) type DraftOverride<'a> = &'a dyn Fn(usize, usize, usize, usize) -> usize;
 
-/// Oracles : mutation de l'historique MTP (puissance de l'oracle des drafts).
+/// Oracles: mutation of the MTP history (strength of the draft oracle).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SpecMutation {
-    /// Les lignes des drafts enchaînés ne sont pas retirées.
+    /// The rows of chained drafts are not removed.
     NoTruncate,
-    /// Les paires ajoutées portent le résiduel d'avant le cycle au lieu des
-    /// résiduels vérifiés.
+    /// The added pairs carry the residual from before the cycle instead of the
+    /// verified residuals.
     StaleHistory,
-    /// La troncature ne restaure pas les clés brutes de l'indexeur MTP.
+    /// Truncation does not restore the raw keys of the MTP indexer.
     NoRawRestore,
 }
 
-/// Options d'une génération spéculative.
+/// Options of a speculative generation.
 #[derive(Default)]
 pub(crate) struct SpecOptions<'a> {
-    /// Remplacement de drafts (oracles, cas limites).
+    /// Draft replacement (oracles, edge cases).
     pub(crate) overrides: Option<DraftOverride<'a>>,
     #[cfg(test)]
     pub(crate) mutation: Option<SpecMutation>,
-    /// Oracles : échec d'encodage de la vérification injecté au cycle donné.
+    /// Oracles: verification encoding failure injected at the given cycle.
     #[cfg(test)]
     pub(crate) fail_verify_cycle: Option<usize>,
-    /// Oracles : échec injecté au pas de reconstruction `(cycle, paire)` de
-    /// l'historique MTP, après l'acceptation.
+    /// Oracles: failure injected at the rebuild step `(cycle, pair)` of the
+    /// MTP history, after acceptance.
     #[cfg(test)]
     pub(crate) fail_rebuild: Option<(usize, usize)>,
-    /// Mesure (étape 6 D) : drafts restreints à un sous-vocabulaire (masque
-    /// par jeton), argmax des logits MTP pris sur l'hôte.
+    /// Measurement (step 6 D): drafts restricted to a sub-vocabulary (per-token
+    /// mask), argmax of the MTP logits taken on the host.
     #[cfg(test)]
     pub(crate) draft_vocab: Option<&'a [bool]>,
 }
 
-/// AR glouton de référence : `max_tokens` jetons après `prompt`.
+/// Greedy reference AR: `max_tokens` tokens after `prompt`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur sur prompt vide ou erreur de session.
+/// Returns an error on an empty prompt or a session error.
 pub(crate) fn generate_ar(
     session: &mut FlashNextSession,
     prompt: &[usize],
@@ -88,7 +88,7 @@ pub(crate) fn generate_ar(
 ) -> Result<Generation> {
     let (last, context) = prompt
         .split_last()
-        .ok_or_else(|| InferError::Config("prompt vide".to_string()))?;
+        .ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
     session.reset()?;
     for &token in context {
         session.replay(token)?;
@@ -99,20 +99,20 @@ pub(crate) fn generate_ar(
         accepted: Vec::new(),
         decode: std::time::Duration::ZERO,
     };
-    // Le pas du dernier jeton du prompt produit le premier jeton : il compte
-    // dans la génération, comme le premier cycle du spéculatif.
+    // The step of the last prompt token produces the first token: it counts
+    // in the generation, like the first cycle of the speculative path.
     let started = std::time::Instant::now();
     let mut current = *last;
     while out.tokens.len() < max_tokens {
         let step = session.step(current, false, true)?;
         let layers = step
             .layers
-            .ok_or_else(|| InferError::Metal("résiduels AR absents".to_string()))?;
+            .ok_or_else(|| InferError::Metal("AR residuals missing".to_string()))?;
         out.residuals.push(
             layers
                 .last()
                 .cloned()
-                .ok_or_else(|| InferError::Metal("résiduel AR absent".to_string()))?,
+                .ok_or_else(|| InferError::Metal("AR residual missing".to_string()))?,
         );
         let next = step.argmax as usize;
         out.tokens.push(next);
@@ -125,16 +125,16 @@ pub(crate) fn generate_ar(
     Ok(out)
 }
 
-/// Décodage glouton spéculatif, profondeur `depth` (drafts par cycle, ≤ 3) :
-/// mêmes jetons que [`generate_ar`], au bit près.
+/// Greedy speculative decoding, depth `depth` (drafts per cycle, ≤ 3):
+/// same tokens as [`generate_ar`], bit for bit.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur sur prompt vide, profondeur hors bornes, tête MTP
-/// absente ou erreur de session.
+/// Returns an error on an empty prompt, depth out of bounds, missing MTP
+/// head or a session error.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "spéculation MTP : serve à venir")
+    expect(dead_code, reason = "MTP speculation: serve to come")
 )]
 pub(crate) fn generate_speculative(
     session: &mut FlashNextSession,
@@ -145,25 +145,25 @@ pub(crate) fn generate_speculative(
     options: &SpecOptions<'_>,
 ) -> Result<Generation> {
     if prompt.is_empty() {
-        return Err(InferError::Config("prompt vide".to_string()));
+        return Err(InferError::Config("empty prompt".to_string()));
     }
     if depth >= super::session::VERIFY_ROWS {
         return Err(InferError::Config(format!(
-            "profondeur {depth} au-delà de {} drafts",
+            "depth {depth} beyond {} drafts",
             super::session::VERIFY_ROWS - 1
         )));
     }
-    // Profondeur nulle : AR pur, sans tête MTP. Budget nul : rien à émettre,
-    // l'AR laisse le dernier jeton du prompt non consommé.
+    // Zero depth: pure AR, no MTP head. Zero budget: nothing to emit,
+    // AR leaves the last prompt token unconsumed.
     if depth == 0 || max_tokens == 0 {
         return generate_ar(session, prompt, max_tokens, stop);
     }
     if session.mtp_rows().is_none() {
-        return Err(InferError::Config("tête MTP absente".to_string()));
+        return Err(InferError::Config("MTP head missing".to_string()));
     }
     session.reset()?;
-    // Prompt : un pas par jeton (vérification d'une ligne : résiduel relu),
-    // historique MTP des paires (h_{j−1}, x_j).
+    // Prompt: one step per token (one-row verification: residual read back),
+    // MTP history of the pairs (h_{j−1}, x_j).
     let mut h_prev: Option<Vec<f32>> = None;
     let mut pending = 0;
     let mut out = Generation {
@@ -177,7 +177,7 @@ pub(crate) fn generate_speculative(
         if let Some(h) = &h_prev {
             session.mtp_step(MtpInput::Host(h), token, false, false)?;
         }
-        // Chrono au pas du tronc du dernier jeton, comme l'AR.
+        // Timer starts at the trunk step of the last token, like AR.
         if j + 1 == prompt.len() {
             started = std::time::Instant::now();
         }
@@ -186,48 +186,48 @@ pub(crate) fn generate_speculative(
         let row = row
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("ligne de vérification absente".to_string()))?;
+            .ok_or_else(|| InferError::Metal("verification row missing".to_string()))?;
         if j + 1 == prompt.len() {
             out.residuals.push(row.residual.clone());
         }
         pending = row.argmax as usize;
         h_prev = Some(row.residual);
     }
-    let mut h = h_prev.ok_or_else(|| InferError::Config("prompt vide".to_string()))?;
+    let mut h = h_prev.ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
     let mut cycle = 0;
     while out.tokens.len() < max_tokens {
         let y = pending;
         if stop.contains(&y) || out.tokens.len() + 1 == max_tokens {
-            // Dernier jeton : émis sans cycle.
+            // Last token: emitted without a cycle.
             out.tokens.push(y);
             break;
         }
         let room = session.capacity().saturating_sub(session.position());
         if room == 0 {
-            return Err(InferError::Config("capacité atteinte".to_string()));
+            return Err(InferError::Config("capacity reached".to_string()));
         }
-        // Profondeur réduite par la capacité et par le budget : le cycle émet
-        // `y` et jusqu'à `d` drafts, tous consommés ; le dernier jeton émis de
-        // la génération ne doit pas l'être (≥ 2 jetons restants ici).
+        // Depth reduced by the capacity and the budget: the cycle emits
+        // `y` and up to `d` drafts, all consumed; the last emitted token of
+        // the generation must not be (≥ 2 tokens remaining here).
         let d = depth
             .min((max_tokens - out.tokens.len()).saturating_sub(2))
             .min(room - 1);
         let base_rows = session
             .mtp_rows()
-            .ok_or_else(|| InferError::Config("tête MTP absente".to_string()))?;
-        // Toute erreur après le premier pas MTP du cycle remet l'historique à
-        // ses lignes vérifiées (`clean`) avant de remonter. L'instantané des
-        // clés brutes est pris juste après ce premier pas : les drafts
-        // enchaînés écrivent ensuite dans l'anneau de l'indexeur MTP.
+            .ok_or_else(|| InferError::Config("MTP head missing".to_string()))?;
+        // Any error after the first MTP step of the cycle resets the history to
+        // its verified rows (`clean`) before propagating. The snapshot of the
+        // raw keys is taken right after this first step: the chained drafts
+        // then write into the MTP indexer ring.
         let mut clean = base_rows;
         let fail = |session: &mut FlashNextSession, clean: usize, error: InferError| {
-            // La troncature est refusée sur une session invalidée ou en
-            // attente de vérification ; l'erreur d'origine prime.
+            // Truncation is refused on an invalidated session or one
+            // awaiting verification; the original error takes precedence.
             let _ = session.mtp_truncate(clean);
             error
         };
-        // Drafts : D_1 sur la paire vérifiée (h_p, y), puis enchaînés. Sans
-        // draft possible (capacité, budget), la paire (h_p, y) est ajoutée seule.
+        // Drafts: D_1 on the verified pair (h_p, y), then chained. With no
+        // possible draft (capacity, budget), the pair (h_p, y) is added alone.
         let mut drafts = Vec::with_capacity(d);
         #[cfg(test)]
         let logits = options.draft_vocab.is_some();
@@ -244,7 +244,7 @@ pub(crate) fn generate_speculative(
                         logits,
                         false,
                     ),
-                    None => Err(InferError::Config("tête MTP absente".to_string())),
+                    None => Err(InferError::Config("MTP head missing".to_string())),
                 }
             };
             let step = match step {
@@ -292,15 +292,15 @@ pub(crate) fn generate_speculative(
         while k < d && drafts[k] == verified[k].argmax as usize {
             k += 1;
         }
-        // Un draft d'arrêt accepté coupe le cycle juste avant lui.
+        // An accepted stop draft cuts the cycle just before itself.
         if let Some(i) = drafts[..k].iter().position(|t| stop.contains(t)) {
             k = i;
         }
         if let Err(error) = session.accept(k) {
             return Err(fail(session, clean, error));
         }
-        // Historique : ligne p (vérifiée) conservée, lignes enchaînées retirées,
-        // paires vérifiées (h_{p+1+i}, D_{i+1}) ajoutées.
+        // History: row p (verified) kept, chained rows removed,
+        // verified pairs (h_{p+1+i}, D_{i+1}) added.
         #[cfg(test)]
         let truncate = options.mutation != Some(SpecMutation::NoTruncate);
         #[cfg(not(test))]
@@ -329,15 +329,15 @@ pub(crate) fn generate_speculative(
             #[cfg(test)]
             let step = if options.fail_rebuild == Some((cycle, i)) {
                 Err(InferError::Metal(
-                    "reconstruction de l'historique MTP en échec (injecté)".to_string(),
+                    "MTP history rebuild failed (injected)".to_string(),
                 ))
             } else {
                 session.mtp_step(MtpInput::Host(source), drafts[i], false, false)
             };
             #[cfg(not(test))]
             let step = session.mtp_step(MtpInput::Host(source), drafts[i], false, false);
-            // Les paires déjà ajoutées sont vérifiées, mais l'historique doit
-            // rester un préfixe sans trou : retour aux `p + 1` lignes propres.
+            // The pairs already added are verified, but the history must
+            // stay a gap-free prefix: back to the `p + 1` clean rows.
             if let Err(error) = step {
                 return Err(fail(session, clean, error));
             }
@@ -352,15 +352,15 @@ pub(crate) fn generate_speculative(
         h = verified[k].residual.clone();
         cycle += 1;
     }
-    // Le résiduel d'un jeton en attente jamais émis (fin de budget) est retiré :
-    // `residuals[i]` est celui de la position qui produit `tokens[i]`.
+    // The residual of a pending token that is never emitted (end of budget) is removed:
+    // `residuals[i]` is that of the position that produces `tokens[i]`.
     out.residuals.truncate(out.tokens.len());
     out.decode = started.elapsed();
     Ok(out)
 }
 
-/// Argmax des logits restreint aux jetons du masque (premier indice en cas
-/// d'égalité, comme l'argmax GPU).
+/// Argmax of the logits restricted to the mask tokens (first index on
+/// ties, like the GPU argmax).
 #[cfg(test)]
 fn restricted_argmax(logits: &[f32], vocab: &[bool]) -> Result<usize> {
     logits
@@ -376,5 +376,5 @@ fn restricted_argmax(logits: &[f32], vocab: &[bool]) -> Result<usize> {
             },
         )
         .map(|(i, _)| i)
-        .ok_or_else(|| InferError::Config("sous-vocabulaire de draft vide".to_string()))
+        .ok_or_else(|| InferError::Config("empty draft sub-vocabulary".to_string()))
 }

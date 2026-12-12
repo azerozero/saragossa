@@ -1,4 +1,4 @@
-//! Barrières, fins d'encodage et synchronisation des command buffers Metal.
+//! Barriers, encoder endings and synchronization of the Metal command buffers.
 
 use super::profiling::{DECODE_PROFILE_CB, DECODE_PROFILE_GPU_NS, DECODE_PROFILE_WAIT_NS};
 use super::*;
@@ -30,10 +30,10 @@ pub(crate) fn suspend_dispatch_barrier_scope() -> DispatchBarrierScopeGuard {
     })
 }
 
-/// Durée GPU d'un command buffer terminé (`GPUEndTime - GPUStartTime`), en ns.
+/// GPU duration of a completed command buffer (`GPUEndTime - GPUStartTime`), in ns.
 #[allow(
     unsafe_code,
-    reason = "metal-rs 0.33 n'expose pas GPUStartTime ni GPUEndTime"
+    reason = "metal-rs 0.33 does not expose GPUStartTime or GPUEndTime"
 )]
 pub(crate) fn command_buffer_gpu_ns(command_buffer: &metal::CommandBufferRef) -> u64 {
     type TimeGetter = unsafe extern "C" fn(*mut Object, Sel) -> f64;
@@ -44,10 +44,10 @@ pub(crate) fn command_buffer_gpu_ns(command_buffer: &metal::CommandBufferRef) ->
         fn objc_msgSend();
     }
 
-    // SAFETY: `command_buffer` est un `id<MTLCommandBuffer>` valide et terminé ;
-    // `GPUStartTime` et `GPUEndTime` sont des propriétés `CFTimeInterval`
-    // (double) sans argument, disponibles depuis macOS 10.15. Sur arm64,
-    // `objc_msgSend` renvoie un double dans d0 sans variante `fpret`.
+    // SAFETY: `command_buffer` is a valid, completed `id<MTLCommandBuffer>`;
+    // `GPUStartTime` and `GPUEndTime` are `CFTimeInterval` properties
+    // (double) without arguments, available since macOS 10.15. On arm64,
+    // `objc_msgSend` returns a double in d0 with no `fpret` variant.
     let (start, end) = unsafe {
         let send: TimeGetter = std::mem::transmute(objc_msgSend as *const ());
         let object = command_buffer.as_ptr().cast::<Object>();
@@ -60,7 +60,7 @@ pub(crate) fn command_buffer_gpu_ns(command_buffer: &metal::CommandBufferRef) ->
 
 #[allow(
     unsafe_code,
-    reason = "metal-rs 0.29 n'expose pas memoryBarrierWithScope pour compute"
+    reason = "metal-rs 0.29 does not expose memoryBarrierWithScope for compute"
 )]
 pub(crate) fn memory_barrier_buffers(encoder: &ComputeCommandEncoderRef) {
     const MTL_BARRIER_SCOPE_BUFFERS: NSUInteger = 1 << 0;
@@ -71,10 +71,10 @@ pub(crate) fn memory_barrier_buffers(encoder: &ComputeCommandEncoderRef) {
         fn objc_msgSend();
     }
 
-    // SAFETY: `encoder` est un `id<MTLComputeCommandEncoder>` valide fourni par
-    // metal-rs ; `MTLBarrierScopeBuffers` vaut `1 << 0` dans les headers Metal et
-    // la méthode est disponible depuis macOS 10.14. Le cast de `objc_msgSend`
-    // correspond exactement à `-[MTLComputeCommandEncoder memoryBarrierWithScope:]`.
+    // SAFETY: `encoder` is a valid `id<MTLComputeCommandEncoder>` provided by
+    // metal-rs; `MTLBarrierScopeBuffers` is `1 << 0` in the Metal headers and
+    // the method is available since macOS 10.14. The `objc_msgSend` cast
+    // matches `-[MTLComputeCommandEncoder memoryBarrierWithScope:]` exactly.
     unsafe {
         let selector = *MEMORY_BARRIER_SCOPE_SELECTOR
             .get_or_init(|| sel_registerName(c"memoryBarrierWithScope:".as_ptr()));
@@ -89,7 +89,7 @@ pub(crate) fn memory_barrier_buffers(encoder: &ComputeCommandEncoderRef) {
 
 #[allow(
     unsafe_code,
-    reason = "metal-rs 0.29 n'expose pas memoryBarrierWithResources:count: pour compute"
+    reason = "metal-rs 0.29 does not expose memoryBarrierWithResources:count: for compute"
 )]
 pub(crate) fn memory_barrier_buffer_list(
     encoder: &ComputeCommandEncoderRef,
@@ -111,9 +111,9 @@ pub(crate) fn memory_barrier_buffer_list(
         fn objc_msgSend();
     }
 
-    // SAFETY: `encoder` est un `id<MTLComputeCommandEncoder>` valide et
-    // chaque entree de `buffers` est un `id<MTLBuffer>` valide vivant au moins
-    // jusqu'a la fin de l'encodage courant. La signature correspond a
+    // SAFETY: `encoder` is a valid `id<MTLComputeCommandEncoder>` and
+    // each entry of `buffers` is a valid `id<MTLBuffer>` that lives at least
+    // until the end of the current encoding. The signature matches
     // `-[MTLComputeCommandEncoder memoryBarrierWithResources:count:]`.
     unsafe {
         let selector = *MEMORY_BARRIER_RESOURCES_SELECTOR
@@ -196,27 +196,27 @@ impl Drop for EncoderEndGuard<'_> {
 }
 
 thread_local! {
-    /// Report du sommeil `--gpu-share` de ce thread (voir `DutyDebt`).
+    /// Carry-over of the `--gpu-share` sleep of this thread (see `DutyDebt`).
     static DUTY_DEBT: std::cell::Cell<crate::runtime_flags::DutyDebt> =
         std::cell::Cell::new(crate::runtime_flags::DutyDebt::default());
 }
 
-/// Horloge monotone du report, en ns depuis le premier command buffer bridé.
+/// Monotonic clock of the carry-over, in ns since the first throttled command buffer.
 fn duty_clock_ns() -> u64 {
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
     let elapsed = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Rapport cyclique `--gpu-share` : dort `busy * (100 / share - 1)` après un
-/// command buffer terminé, en reportant l'écart entre sommeil dû et sommeil
-/// effectif (`DutyDebt`). Un changement de réglage interrompt le sommeil et
-/// efface le report. À 100 (défaut), un chargement atomique et l'oubli du
-/// report local au thread.
+/// `--gpu-share` duty cycle: sleeps `busy * (100 / share - 1)` after a
+/// completed command buffer, carrying over the gap between the sleep owed and the
+/// sleep actually done (`DutyDebt`). A setting change interrupts the sleep and
+/// clears the carry-over. At 100 (default), one atomic load and dropping the
+/// thread-local carry-over.
 pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
     use crate::runtime_flags::{effective_gpu_share, gpu_share_generation};
-    // Génération lue avant la part : une fin de temps réel entre les deux
-    // lectures coupe le sommeil au lieu de le laisser courir à la part basse.
+    // Generation read before the share: a wall-clock end between the two
+    // reads cuts the sleep short instead of letting it run at the low share.
     let generation = gpu_share_generation();
     let share = effective_gpu_share();
     if share >= 100 {
@@ -228,7 +228,7 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
     let mut left = duty.plan(duty_clock_ns(), generation, busy, share);
     let started = std::time::Instant::now();
     let mut interrupted = false;
-    // Tranches de 20 ms : un nouveau réglage (retour à 100 compris) coupe court.
+    // 20 ms slices: a new setting (including back to 100) cuts it short.
     while left > 0 {
         if gpu_share_generation() != generation {
             interrupted = true;
@@ -243,10 +243,10 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
     DUTY_DEBT.set(duty);
 }
 
-/// `commit()` + `wait_until_completed()` + `ensure_completed`, centralisant le
-/// **point de synchronisation CPU↔GPU bloquant** (cf. plan : ~80-120/token).
-/// Sous `SARAGOSSA_RUST_DECODE_PROFILE`, compte le command buffer et chronomètre le
-/// wait. Hors profil : strictement l'ancien comportement (commit+wait+ensure).
+/// `commit()` + `wait_until_completed()` + `ensure_completed`, centralizing the
+/// **blocking CPU↔GPU synchronization point** (see plan: ~80-120/token).
+/// Under `SARAGOSSA_RUST_DECODE_PROFILE`, counts the command buffer and times the
+/// wait. Outside profiling: strictly the old behavior (commit+wait+ensure).
 pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     if commit_components_enabled() {
@@ -273,7 +273,7 @@ pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Resul
     ensure_completed(command_buffer.status())
 }
 
-// Le callback peut paniquer : drainer le GPU avant que l'appelant rende ses baux.
+// The callback may panic: drain the GPU before the caller releases its leases.
 struct DrainOnDrop<F: FnOnce()>(Option<F>);
 impl<F: FnOnce()> Drop for DrainOnDrop<F> {
     fn drop(&mut self) {
@@ -329,14 +329,14 @@ mod overlap_tests {
     }
 }
 
-// Brick #5 campagne : ventilation du temps GPU (commit_and_wait synchrone) par
-// composant du prefill, via un label thread-local. Gaté SARAGOSSA_RUST_TRACE_COMPONENTS.
+// Campaign brick #5: breakdown of the GPU time (synchronous commit_and_wait) by
+// prefill component, through a thread-local label. Gated by SARAGOSSA_RUST_TRACE_COMPONENTS.
 thread_local! {
     static COMMIT_LABEL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("other") };
 }
 #[allow(
     clippy::type_complexity,
-    reason = "map de profilage label → (cumul_ms, count) derrière OnceLock<Mutex<…>>"
+    reason = "profiling map label → (total_ms, count) behind OnceLock<Mutex<…>>"
 )]
 static COMMIT_COMPONENTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<&'static str, (f64, u64)>>,
@@ -347,7 +347,7 @@ pub(crate) fn commit_components_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false))
 }
 
-/// Fixe le label du prochain `commit_and_wait` (no-op si le traçage est désactivé).
+/// Sets the label of the next `commit_and_wait` (no-op if tracing is disabled).
 pub(crate) fn set_commit_label(label: &'static str) {
     if commit_components_enabled() {
         COMMIT_LABEL.with(|cell| cell.set(label));
@@ -364,7 +364,7 @@ fn record_commit_component(label: &'static str, secs: f64) {
     }
 }
 
-/// Imprime la ventilation par composant accumulée (triée par temps décroissant).
+/// Prints the accumulated per-component breakdown (sorted by decreasing time).
 pub fn dump_commit_components() {
     let Some(map) = COMMIT_COMPONENTS.get() else {
         return;

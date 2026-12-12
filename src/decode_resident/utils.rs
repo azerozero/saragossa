@@ -1,39 +1,39 @@
-//! Helpers CPU pour les buffers résidents partagés.
+//! CPU helpers for the shared resident buffers.
 
 use super::*;
 use crate::metal_backend::SharedRows;
 use crate::runtime_flags::{env_flag, env_flag_value};
 use rayon::prelude::*;
 
-/// Taille des blocs convertis en parallèle vers un buffer bf16 partagé.
+/// Size of the blocks converted in parallel into a shared bf16 buffer.
 const PARALLEL_COPY_CHUNK: usize = 1 << 16;
 
-/// Écrit `data` dans le buffer f32 `tensor` à partir de l'élément `offset`.
+/// Writes `data` into the f32 buffer `tensor` starting at element `offset`.
 ///
-/// Utilisé pour l'append KV résident (réserve R3 : en decode, écriture CPU dans
-/// un buffer `StorageModeShared` AVANT `commit` → visible par le GPU, pas de
-/// hazard). Borné par `tensor.len()`.
+/// Used for the resident KV append (reserve R3: in decode, a CPU write into a
+/// `StorageModeShared` buffer BEFORE `commit` is visible to the GPU, no
+/// hazard). Bounded by `tensor.len()`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `tensor` n'est pas f32 ou si `offset + data.len()`
-/// dépasse la longueur logique du buffer.
+/// Returns an error if `tensor` is not f32 or if `offset + data.len()`
+/// exceeds the logical length of the buffer.
 #[allow(
     unsafe_code,
-    reason = "écriture d'un MTLBuffer StorageModeShared à un offset avant commit"
+    reason = "write to a StorageModeShared MTLBuffer at an offset before commit"
 )]
 pub(super) fn write_f32_at(tensor: &GpuTensor, offset: usize, data: &[f32]) -> Result<()> {
     if tensor.element() != GpuElement::F32 {
         return Err(InferError::Metal(
-            "write_f32_at sur un buffer non-f32".to_string(),
+            "write_f32_at on a non-f32 buffer".to_string(),
         ));
     }
     let end = offset
         .checked_add(data.len())
-        .ok_or_else(|| InferError::Metal("write_f32_at: offset déborde".to_string()))?;
+        .ok_or_else(|| InferError::Metal("write_f32_at: offset overflows".to_string()))?;
     if end > tensor.len() {
         return Err(InferError::Metal(format!(
-            "write_f32_at hors capacité: offset({offset})+len({}) > {}",
+            "write_f32_at out of capacity: offset({offset})+len({}) > {}",
             data.len(),
             tensor.len()
         )));
@@ -41,8 +41,9 @@ pub(super) fn write_f32_at(tensor: &GpuTensor, offset: usize, data: &[f32]) -> R
     if data.is_empty() {
         return Ok(());
     }
-    // SAFETY: plage partagée initialisée, exclusive avant commit et distincte
-    // de `data` ; SharedRows vérifie taille et alignement des éléments Pod.
+    // SAFETY: the shared range is initialized, exclusive before commit and
+    // distinct from `data`. SharedRows checks the size and alignment of the Pod
+    // elements.
     unsafe {
         SharedRows::<f32>::with_mut_slice(tensor.buffer(), offset, data.len(), |out| {
             out.copy_from_slice(data);
@@ -53,26 +54,26 @@ pub(super) fn write_f32_at(tensor: &GpuTensor, offset: usize, data: &[f32]) -> R
     Ok(())
 }
 
-/// Relit `count` éléments du buffer `tensor` à partir de l'élément `offset`,
-/// en f32 (bf16 élargi sans arrondi), après la fin du command buffer qui l'a
-/// écrit. Sert à rapatrier vers le cache CPU les lignes K/V ajoutées par un
-/// kernel en lignes.
+/// Reads back `count` elements of buffer `tensor` starting at element `offset`,
+/// as f32 (bf16 widened without rounding), after the command buffer that wrote
+/// it has finished. Used to bring the K/V rows appended by a row kernel back
+/// to the CPU cache.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `tensor` est u32 ou si `offset + count` dépasse sa
-/// longueur logique.
+/// Returns an error if `tensor` is u32 or if `offset + count` exceeds its
+/// logical length.
 #[allow(
     unsafe_code,
-    reason = "lecture d'un MTLBuffer StorageModeShared à un offset après wait_until_completed"
+    reason = "read of a StorageModeShared MTLBuffer at an offset after wait_until_completed"
 )]
 pub(super) fn read_f32_at(tensor: &GpuTensor, offset: usize, count: usize) -> Result<Vec<f32>> {
     let end = offset
         .checked_add(count)
-        .ok_or_else(|| InferError::Metal("read_f32_at: offset déborde".to_string()))?;
+        .ok_or_else(|| InferError::Metal("read_f32_at: offset overflows".to_string()))?;
     if end > tensor.len() {
         return Err(InferError::Metal(format!(
-            "read_f32_at hors capacité: offset({offset})+count({count}) > {}",
+            "read_f32_at out of capacity: offset({offset})+count({count}) > {}",
             tensor.len()
         )));
     }
@@ -82,14 +83,14 @@ pub(super) fn read_f32_at(tensor: &GpuTensor, offset: usize, count: usize) -> Re
     let mut out = vec![0.0_f32; count];
     match tensor.element() {
         GpuElement::F32 => {
-            // SAFETY: écritures GPU terminées, plage initialisée et figée
-            // pendant la copie ; SharedRows vérifie bornes et alignement Pod.
+            // SAFETY: GPU writes have finished, the range is initialized and frozen
+            // during the copy. SharedRows checks bounds and Pod alignment.
             let source = unsafe { SharedRows::<f32>::borrow(tensor.buffer(), offset, count)? };
             out.copy_from_slice(source);
         }
         GpuElement::Bf16 => {
-            // SAFETY: mêmes garanties de durée de vie que le cas f32, avec
-            // des bits bf16 Pod dont SharedRows vérifie taille et alignement.
+            // SAFETY: same lifetime guarantees as the f32 case, with Pod bf16
+            // bits whose size and alignment SharedRows checks.
             let source = unsafe { SharedRows::<u16>::borrow(tensor.buffer(), offset, count)? };
             for (value, &bits) in out.iter_mut().zip(source) {
                 *value = f32::from_bits(u32::from(bits) << 16);
@@ -97,7 +98,7 @@ pub(super) fn read_f32_at(tensor: &GpuTensor, offset: usize, count: usize) -> Re
         }
         GpuElement::U32 | GpuElement::U8 => {
             return Err(InferError::Metal(format!(
-                "read_f32_at sur un buffer {:?} invalide",
+                "read_f32_at on an invalid {:?} buffer",
                 tensor.element()
             )));
         }
@@ -114,31 +115,32 @@ fn f32_to_bf16_bits(value: f32) -> u16 {
     (rounded >> 16) as u16
 }
 
-/// Écrit `data` dans le buffer bf16 `tensor` à partir de l'élément `offset`.
+/// Writes `data` into the bf16 buffer `tensor` starting at element `offset`.
 ///
-/// L'entrée reste f32 (K/V ropés du chemin prefill ou decode), mais le stockage
-/// résident est arrondi bf16 round-to-nearest-even comme les uploads bf16 Metal.
+/// The input stays f32 (roped K/V from the prefill or decode path), but the
+/// resident storage is rounded to bf16 round-to-nearest-even like the Metal
+/// bf16 uploads.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `tensor` n'est pas bf16 ou si `offset + data.len()`
-/// dépasse la longueur logique du buffer.
+/// Returns an error if `tensor` is not bf16 or if `offset + data.len()`
+/// exceeds the logical length of the buffer.
 #[allow(
     unsafe_code,
-    reason = "écriture d'un MTLBuffer StorageModeShared à un offset avant commit"
+    reason = "write to a StorageModeShared MTLBuffer at an offset before commit"
 )]
 pub(super) fn write_f32_as_bf16_at(tensor: &GpuTensor, offset: usize, data: &[f32]) -> Result<()> {
     if tensor.element() != GpuElement::Bf16 {
         return Err(InferError::Metal(
-            "write_f32_as_bf16_at sur un buffer non-bf16".to_string(),
+            "write_f32_as_bf16_at on a non-bf16 buffer".to_string(),
         ));
     }
     let end = offset
         .checked_add(data.len())
-        .ok_or_else(|| InferError::Metal("write_f32_as_bf16_at: offset déborde".to_string()))?;
+        .ok_or_else(|| InferError::Metal("write_f32_as_bf16_at: offset overflows".to_string()))?;
     if end > tensor.len() {
         return Err(InferError::Metal(format!(
-            "write_f32_as_bf16_at hors capacité: offset({offset})+len({}) > {}",
+            "write_f32_as_bf16_at out of capacity: offset({offset})+len({}) > {}",
             data.len(),
             tensor.len()
         )));
@@ -146,8 +148,9 @@ pub(super) fn write_f32_as_bf16_at(tensor: &GpuTensor, offset: usize, data: &[f3
     if data.is_empty() {
         return Ok(());
     }
-    // SAFETY: plage bf16 partagée initialisée, exclusive avant commit ;
-    // SharedRows vérifie taille et alignement, le callback finit avant le GPU.
+    // SAFETY: the shared bf16 range is initialized and exclusive before commit.
+    // SharedRows checks size and alignment, and the callback finishes before
+    // the GPU.
     unsafe {
         SharedRows::<u16>::with_mut_slice(tensor.buffer(), offset, data.len(), |out| {
             write_bf16_bits(out, data);
@@ -158,8 +161,8 @@ pub(super) fn write_f32_as_bf16_at(tensor: &GpuTensor, offset: usize, data: &[f3
     Ok(())
 }
 
-// Conversion indépendante par élément : les blocs parallèles conservent le
-// débit du semis KV sans allouer de copie intermédiaire.
+// Per-element independent conversion: the parallel blocks keep the KV
+// seeding throughput without allocating an intermediate copy.
 fn write_bf16_bits(out: &mut [u16], data: &[f32]) {
     out.par_chunks_mut(PARALLEL_COPY_CHUNK)
         .zip(data.par_chunks(PARALLEL_COPY_CHUNK))
@@ -170,28 +173,28 @@ fn write_bf16_bits(out: &mut [u16], data: &[f32]) {
         });
 }
 
-/// Écrit `data` dans le buffer u32 `tensor` à partir de l'élément `offset`.
+/// Writes `data` into the u32 buffer `tensor` starting at element `offset`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `tensor` n'est pas u32 ou si `offset + data.len()`
-/// dépasse la longueur logique du buffer.
+/// Returns an error if `tensor` is not u32 or if `offset + data.len()`
+/// exceeds the logical length of the buffer.
 #[allow(
     unsafe_code,
-    reason = "écriture d'un MTLBuffer StorageModeShared à un offset avant commit"
+    reason = "write to a StorageModeShared MTLBuffer at an offset before commit"
 )]
 pub(super) fn write_u32_at(tensor: &GpuTensor, offset: usize, data: &[u32]) -> Result<()> {
     if tensor.element() != GpuElement::U32 {
         return Err(InferError::Metal(
-            "write_u32_at sur un buffer non-u32".to_string(),
+            "write_u32_at on a non-u32 buffer".to_string(),
         ));
     }
     let end = offset
         .checked_add(data.len())
-        .ok_or_else(|| InferError::Metal("write_u32_at: offset déborde".to_string()))?;
+        .ok_or_else(|| InferError::Metal("write_u32_at: offset overflows".to_string()))?;
     if end > tensor.len() {
         return Err(InferError::Metal(format!(
-            "write_u32_at hors capacité: offset({offset})+len({}) > {}",
+            "write_u32_at out of capacity: offset({offset})+len({}) > {}",
             data.len(),
             tensor.len()
         )));
@@ -199,8 +202,9 @@ pub(super) fn write_u32_at(tensor: &GpuTensor, offset: usize, data: &[u32]) -> R
     if data.is_empty() {
         return Ok(());
     }
-    // SAFETY: plage partagée initialisée, exclusive avant commit et distincte
-    // de `data` ; SharedRows vérifie taille et alignement des éléments Pod.
+    // SAFETY: the shared range is initialized, exclusive before commit and
+    // distinct from `data`. SharedRows checks the size and alignment of the Pod
+    // elements.
     unsafe {
         SharedRows::<u32>::with_mut_slice(tensor.buffer(), offset, data.len(), |out| {
             out.copy_from_slice(data);
@@ -211,21 +215,21 @@ pub(super) fn write_u32_at(tensor: &GpuTensor, offset: usize, data: &[u32]) -> R
     Ok(())
 }
 
-/// KV-cache full-attn **résident GPU** d'UNE couche (10 couches sur Qwen3.6).
+/// **GPU-resident** full-attn KV cache of ONE layer (10 layers on Qwen3.6).
 ///
-/// Remplace, derrière le flag du decode résident, le `Vec<f32>` CPU append-only
-/// (`decoder.rs` `LayerKvCache.keys/values`) et l'attention CPU
-/// (`cached_attention_one`). Les buffers `keys`/`values` sont **persistants**
-/// (alloués une fois via [`DecodeResidentState::persistent`], capacité bornée par
-/// `prefill_len + max_new_tokens`) et restent GPU-résidents entre tokens.
+/// Behind the resident decode flag, replaces the append-only CPU `Vec<f32>`
+/// (`decoder.rs` `LayerKvCache.keys/values`) and the CPU attention
+/// (`cached_attention_one`). The `keys`/`values` buffers are **persistent**
+/// (allocated once via [`DecodeResidentState::persistent`], capacity bounded by
+/// `prefill_len + max_new_tokens`) and stay GPU-resident between tokens.
 ///
-/// **Non clonable** (réserve Codex D) : un état résident GPU est lié à une
-/// session ; le `Clone` du cache englobant doit le remettre à `None` (drop des
+/// **Not cloneable** (Codex reserve D): a GPU-resident state is tied to a
+/// session. The `Clone` of the enclosing cache must reset it to `None` (drop of the
 pub(super) fn byte_offset_f32(elements: usize, label: &'static str) -> Result<u64> {
     let bytes = elements
         .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| InferError::Dimension(format!("{label} déborde")))?;
-    u64::try_from(bytes).map_err(|_| InferError::Dimension(format!("{label} hors plage u64")))
+        .ok_or_else(|| InferError::Dimension(format!("{label} overflows")))?;
+    u64::try_from(bytes).map_err(|_| InferError::Dimension(format!("{label} out of u64 range")))
 }
 
 pub(super) fn byte_offset(
@@ -235,8 +239,8 @@ pub(super) fn byte_offset(
 ) -> Result<u64> {
     let bytes = elements
         .checked_mul(element.byte_size())
-        .ok_or_else(|| InferError::Dimension(format!("{label} déborde")))?;
-    u64::try_from(bytes).map_err(|_| InferError::Dimension(format!("{label} hors plage u64")))
+        .ok_or_else(|| InferError::Dimension(format!("{label} overflows")))?;
+    u64::try_from(bytes).map_err(|_| InferError::Dimension(format!("{label} out of u64 range")))
 }
 
 pub(super) fn flash_sdpa_enabled() -> bool {
@@ -244,29 +248,29 @@ pub(super) fn flash_sdpa_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FLASH_SDPA", true))
 }
 
-/// Résout le dtype du KV résident full-attn selon la politique produit C1B.
+/// Resolves the dtype of the resident full-attn KV according to the C1B product policy.
 ///
-/// `SARAGOSSA_RUST_KV_BF16` explicite (0/1) gagne toujours ; sinon `default_bf16`,
-/// choisi par l'appelant (`resident_kv_bf16` : génération échantillonnée ou prompt
-/// long ; `false` pour les arènes dont les lignes sont relues vers le CPU).
+/// An explicit `SARAGOSSA_RUST_KV_BF16` (0/1) always wins. Otherwise
+/// `default_bf16`, chosen by the caller (`resident_kv_bf16`: sampled generation
+/// or long prompt; `false` for arenas whose rows are read back to the CPU).
 ///
-/// Motivation : bf16 divise par deux la bande passante KV (decode long-contexte
-/// +12 % @32k → 89,8 tok/s) pour une
-// NOTE : la comparaison « dépasse mlx 88,1 » a été retirée le 2026-07-22. La marge
-// (+1,9 %) est très inférieure au bruit de mesure de la machine (7-16 % d'étendue
-// sur un run unique), et la référence mlx elle-même variait de 12 % entre relevés.
-// Le +12 % de bf16 reste étayé (dose-réponse monotone + réplication indépendante) ;
-// c'est le classement face à mlx qui ne l'était pas.
-/// perturbation **near-tie** (0,03 logit médian ≪ marge 4,5-6,0 du modèle ;
-/// byte-identique à 30k) — noyée par le bruit du sampling T > 0.
+/// Rationale: bf16 halves the KV bandwidth (long-context decode
+/// +12 % @32k → 89.8 tok/s) for a
+// NOTE: the "beats mlx 88.1" comparison was removed on 2026-07-22. The margin
+// (+1.9 %) is far below the machine's measurement noise (7-16 % range on a
+// single run), and the mlx reference itself varied by 12 % between readings.
+// The +12 % from bf16 is still supported (monotonic dose-response +
+// independent replication). It is the ranking against mlx that was not.
+/// **near-tie** perturbation (0.03 median logit ≪ the model's 4.5-6.0 margin;
+/// byte-identical at 30k), drowned by the sampling noise at T > 0.
 fn kv_bf16_for(default_bf16: bool) -> bool {
     resolve_kv_bf16(kv_bf16_env_override(), default_bf16)
 }
 
-/// Résout le format du KV résident full-attn : point unique de décision.
-/// f32/bf16 selon [`kv_bf16_for`] (`SARAGOSSA_RUST_KV_BF16=0` garde f32), puis,
-/// si bf16, le format de `SARAGOSSA_RUST_KV_QUANT` (bf16 par défaut). Les
-/// capacités de la couche sont vérifiées ensuite ([`kv_quant_refusal`]).
+/// Resolves the format of the resident full-attn KV: the single decision point.
+/// f32/bf16 according to [`kv_bf16_for`] (`SARAGOSSA_RUST_KV_BF16=0` keeps f32),
+/// then, if bf16, the format of `SARAGOSSA_RUST_KV_QUANT` (bf16 by default).
+/// The layer's capabilities are checked afterwards ([`kv_quant_refusal`]).
 pub(super) fn kv_format_for(default_bf16: bool) -> KvFormat {
     #[cfg(test)]
     if let Some(format) = KV_FORMAT_OVERRIDE.with(Cell::get) {
@@ -283,10 +287,10 @@ thread_local! {
     static KV_FORMAT_OVERRIDE: Cell<Option<KvFormat>> = const { Cell::new(None) };
 }
 
-/// Test : force le format rendu par [`kv_format_for`] pendant `run`, sur ce
-/// thread. Les flags sont gelés par `OnceLock` : sans ce levier, un même
-/// processus ne peut pas comparer deux formats. Les replis de capacité
-/// (`kv_quant_refusal`, fenêtres glissantes) s'appliquent toujours.
+/// Test: forces the format returned by [`kv_format_for`] during `run`, on this
+/// thread. The flags are frozen by `OnceLock`: without this lever, one process
+/// cannot compare two formats. The capability fallbacks (`kv_quant_refusal`,
+/// sliding windows) still apply.
 #[cfg(test)]
 pub(crate) fn with_kv_format_override<R>(format: KvFormat, run: impl FnOnce() -> R) -> R {
     let previous = KV_FORMAT_OVERRIDE.with(|cell| cell.replace(Some(format)));
@@ -295,8 +299,8 @@ pub(crate) fn with_kv_format_override<R>(format: KvFormat, run: impl FnOnce() ->
     result
 }
 
-/// Combine le dtype résolu et le format quantifié demandé : seul un KV bf16
-/// est quantifié, pour que les arènes f32 exactes le restent.
+/// Combines the resolved dtype and the requested quantized format: only a bf16
+/// KV is quantized, so exact f32 arenas stay f32.
 fn resolve_kv_format(bf16: bool, quant: KvFormat) -> KvFormat {
     match (bf16, quant) {
         (false, _) => KvFormat::F32,
@@ -305,10 +309,10 @@ fn resolve_kv_format(bf16: bool, quant: KvFormat) -> KvFormat {
     }
 }
 
-/// Raison pour laquelle une couche ne peut pas porter un KV quantifié, `None`
-/// si elle le peut. Seul le 2-passes split-K d128/d256 lit le KV quantifié ; il
-/// suppose une GQA réelle (comme son déclenchement dense) et les kill-switches
-/// flash/2-passes demandent les kernels denses de référence.
+/// Reason a layer cannot carry a quantized KV, `None` if it can. Only the
+/// d128/d256 split-K 2-pass reads the quantized KV. It assumes a real GQA (like
+/// its dense trigger), and the flash/2-pass kill-switches request the dense
+/// reference kernels.
 pub(super) fn kv_quant_refusal(
     q_heads: usize,
     kv_heads: usize,
@@ -317,12 +321,12 @@ pub(super) fn kv_quant_refusal(
     two_pass: bool,
 ) -> Option<&'static str> {
     if !matches!(head_dim, 128 | 256) {
-        Some("head_dim hors 128/256")
+        Some("head_dim not 128/256")
     } else if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) || q_heads / kv_heads < 2 {
-        Some("GQA 1 ou invalide")
+        Some("GQA 1 or invalid")
     } else if q_heads / kv_heads > 32 {
-        // Le 2-passes lance 32 threads par tête Q du groupe : au-delà de 32
-        // têtes par tête KV, le threadgroup dépasserait 1024 threads.
+        // The 2-pass launches 32 threads per Q head of the group: beyond 32 heads
+        // per KV head, the threadgroup would exceed 1024 threads.
         Some("GQA > 32")
     } else if !flash {
         Some("SARAGOSSA_RUST_FLASH_SDPA=0")
@@ -333,26 +337,26 @@ pub(super) fn kv_quant_refusal(
     }
 }
 
-/// Combine l'override explicite et le défaut : l'override gagne toujours.
+/// Combines the explicit override and the default: the override always wins.
 fn resolve_kv_bf16(env_override: Option<bool>, default_bf16: bool) -> bool {
     env_override.unwrap_or(default_bf16)
 }
 
-/// Une arène dont le défaut est bf16 (prompt long) reste-t-elle en bf16 dense,
-/// ni forcée en f32 ni quantifiée ? Condition du K/V de prefill stocké en bf16.
+/// Does an arena whose default is bf16 (long prompt) stay dense bf16, neither
+/// forced to f32 nor quantized? Condition for the prefill K/V stored as bf16.
 pub(crate) fn kv_bf16_dense_by_default() -> bool {
     kv_bf16_dense(true)
 }
 
-/// L'arène d'un KV de défaut `default_bf16` sera-t-elle en bf16 dense, seul
-/// format qui adopte les buffers d'un prefill ?
+/// Will the arena of a KV with default `default_bf16` be dense bf16, the only
+/// format that adopts a prefill's buffers?
 pub(crate) fn kv_bf16_dense(default_bf16: bool) -> bool {
     kv_format_for(default_bf16) == KvFormat::Bf16
 }
 
-/// Format K/V qu'alloue une arène full-attn : `full_attention` (`dense` faux,
-/// repli bf16 si l'attention quantifiée refuse la géométrie) ou
-/// `full_attention_dense` (`dense` vrai, jamais quantifié).
+/// K/V format a full-attn arena allocates: `full_attention` (`dense` false,
+/// bf16 fallback if quantized attention rejects the geometry) or
+/// `full_attention_dense` (`dense` true, never quantized).
 pub(crate) fn resident_kv_format(
     default_bf16: bool,
     dense: bool,
@@ -378,9 +382,9 @@ pub(crate) fn resident_kv_format(
     }
 }
 
-/// Octets K/V réellement alloués par une arène de `rows` lignes au format
-/// [`resident_kv_format`] (codes, échelles et biais compris pour un KV
-/// quantifié) ; `None` si la taille déborde ou ne remplit pas des groupes.
+/// K/V bytes actually allocated by an arena of `rows` rows in the
+/// [`resident_kv_format`] format (codes, scales and biases included for a
+/// quantized KV); `None` if the size overflows or does not fill whole groups.
 pub(crate) fn resident_kv_bytes(
     default_bf16: bool,
     dense: bool,
@@ -392,9 +396,9 @@ pub(crate) fn resident_kv_bytes(
     u64::try_from(bytes).ok()
 }
 
-/// Octets par valeur du KV résident de défaut `default_bf16`, format résolu
-/// (overrides compris) ; un format quantifié est compté comme le bf16, borne
-/// haute de ses codes et échelles.
+/// Bytes per value of the resident KV with default `default_bf16`, resolved
+/// format (overrides included). A quantized format is counted as bf16, an
+/// upper bound on its codes and scales.
 pub(crate) fn kv_element_bytes(default_bf16: bool) -> usize {
     match kv_format_for(default_bf16) {
         KvFormat::F32 => std::mem::size_of::<f32>(),
@@ -402,7 +406,7 @@ pub(crate) fn kv_element_bytes(default_bf16: bool) -> usize {
     }
 }
 
-/// Override explicite de `SARAGOSSA_RUST_KV_BF16` (lu une fois), cf. [`kv_bf16_for`].
+/// Explicit override of `SARAGOSSA_RUST_KV_BF16` (read once), see [`kv_bf16_for`].
 fn kv_bf16_env_override() -> Option<bool> {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
@@ -412,30 +416,30 @@ fn kv_bf16_env_override() -> Option<bool> {
     })
 }
 
-/// Parse une valeur d'env en override tri-état : `Some(true)` pour 1/true/on,
-/// `Some(false)` pour 0/false/off (insensible à la casse, espaces ignorés),
-/// `None` sinon (→ défaut piloté par la température).
+/// Parses an env value into a tri-state override: `Some(true)` for 1/true/on,
+/// `Some(false)` for 0/false/off (case-insensitive, whitespace ignored),
+/// `None` otherwise (→ default driven by the temperature).
 fn parse_kv_bf16_override(value: &str) -> Option<bool> {
     env_flag_value(value)
 }
 
-/// Arrondit `value` à la précision bf16 tout en restant représenté en f32.
+/// Rounds `value` to bf16 precision while staying represented as f32.
 ///
-/// Diagnostic C1B (hors prod) : permet de simuler « K seul » ou « V seul » en
-/// bf16 sans buffer ni kernel bf16 — on écrit la valeur bf16-arrondie dans le
-/// buffer f32 existant (le kernel f32 la relit à l'identique). Numériquement
-/// égal au stockage bf16 réel (le kernel upcaste `bfloat`→`float`).
+/// C1B diagnostic (not for production): simulates "K only" or "V only" in
+/// bf16 without a bf16 buffer or kernel. The bf16-rounded value is written
+/// into the existing f32 buffer (the f32 kernel reads it back unchanged).
+/// Numerically equal to real bf16 storage (the kernel upcasts `bfloat`→`float`).
 pub(super) fn bf16_round_f32(value: f32) -> f32 {
     f32::from_bits(u32::from(f32_to_bf16_bits(value)) << 16)
 }
 
 pub(super) use crate::runtime_flags::{kv_bf16_sim_konly, kv_bf16_sim_vonly};
 
-/// Active la SDPA decode **2-passes split-K** (dédup GQA + tuiles L1) au-delà de
-/// `sdpa_2pass_min_len()` rows de KV. Défaut ON ; kill-switch `SARAGOSSA_RUST_SDPA_2PASS=0`.
-/// Chemin full-attn en lignes fusionné (RoPE, append KV et attention des `rows`
-/// lignes d'une vérification en un dispatch chacun, cf. `rows.rs`). Défaut ON ;
-/// `SARAGOSSA_RUST_FULL_ROWS_FUSED=0` rejoue la boucle par ligne.
+/// Enables the decode SDPA **2-pass split-K** (GQA dedup + L1 tiles) beyond
+/// `sdpa_2pass_min_len()` KV rows. Default ON; kill-switch `SARAGOSSA_RUST_SDPA_2PASS=0`.
+/// Fused row-wise full-attn path (RoPE, KV append and attention of the `rows`
+/// rows of a verification, one dispatch each, see `rows.rs`). Default ON;
+/// `SARAGOSSA_RUST_FULL_ROWS_FUSED=0` replays the per-row loop.
 pub(super) fn full_rows_fused_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FULL_ROWS_FUSED", true))
@@ -446,11 +450,11 @@ pub(super) fn sdpa_2pass_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_SDPA_2PASS", true))
 }
 
-/// Longueur de KV minimale pour basculer en 2-passes.
+/// Minimum KV length to switch to the 2-pass.
 ///
-/// Défaut 2048 (décision tuning 2026-07-03, D-30B) : sous ce seuil le
-/// single-pass flash est plus rapide, avec moins de dispatches et pas de
-/// scratch partials. Override : `SARAGOSSA_RUST_SDPA_2PASS_MIN_LEN`.
+/// Default 2048 (tuning decision 2026-07-03, D-30B): below this threshold the
+/// single-pass flash is faster, with fewer dispatches and no partials
+/// scratch. Override: `SARAGOSSA_RUST_SDPA_2PASS_MIN_LEN`.
 pub(super) fn sdpa_2pass_min_len() -> usize {
     static LEN: OnceLock<usize> = OnceLock::new();
     *LEN.get_or_init(|| {
@@ -460,7 +464,7 @@ pub(super) fn sdpa_2pass_min_len() -> usize {
     })
 }
 
-/// Clés de KV par bloc split-K (passe 1). Override : `SARAGOSSA_RUST_SDPA_2PASS_KEYS_PER_BLOCK`.
+/// KV keys per split-K block (pass 1). Override: `SARAGOSSA_RUST_SDPA_2PASS_KEYS_PER_BLOCK`.
 fn sdpa_2pass_keys_per_block() -> usize {
     static KEYS: OnceLock<usize> = OnceLock::new();
     *KEYS.get_or_init(|| {
@@ -471,8 +475,8 @@ fn sdpa_2pass_keys_per_block() -> usize {
     })
 }
 
-/// Nombre de blocs split-K pour la SDPA 2-passes : multiple de 32 (requis par la
-/// réduction passe-2 `blocks/32`), ≈ `len/128`, borné `[32, 1024]`.
+/// Number of split-K blocks for the 2-pass SDPA: a multiple of 32 (required by
+/// the pass-2 reduction `blocks/32`), ≈ `len/128`, bounded to `[32, 1024]`.
 pub(super) fn sdpa_2pass_blocks(len: usize) -> usize {
     let raw = (len / sdpa_2pass_keys_per_block()).max(1);
     let rounded = raw.div_ceil(32) * 32;
@@ -500,33 +504,33 @@ mod kv_bf16_resolution_tests {
 
     #[test]
     fn precedence_env_explicite_puis_defaut() {
-        // Override explicite gagne toujours, quel que soit le défaut.
+        // An explicit override always wins, whatever the default.
         assert!(
             resolve_kv_bf16(Some(true), false),
-            "env=1 + défaut f32 -> bf16"
+            "env=1 + default f32 -> bf16"
         );
         assert!(
             !resolve_kv_bf16(Some(false), true),
-            "env=0 + défaut bf16 -> f32"
+            "env=0 + default bf16 -> f32"
         );
-        assert!(resolve_kv_bf16(None, true), "défaut bf16");
-        assert!(!resolve_kv_bf16(None, false), "défaut f32");
+        assert!(resolve_kv_bf16(None, true), "default bf16");
+        assert!(!resolve_kv_bf16(None, false), "default f32");
     }
 
     #[test]
     fn table_de_verite_du_format_kv() {
-        // (SARAGOSSA_RUST_KV_BF16, défaut de l'appelant, SARAGOSSA_RUST_KV_QUANT) → format.
+        // (SARAGOSSA_RUST_KV_BF16, caller default, SARAGOSSA_RUST_KV_QUANT) → format.
         let cases = [
-            // Arènes f32 exactes (greedy court, extension, TTS, boucle DFlash CPU) :
-            // jamais quantifiées.
+            // Exact f32 arenas (short greedy, extension, TTS, CPU DFlash loop):
+            // never quantized.
             (None, false, KvFormat::Q8, KvFormat::F32),
             (None, false, KvFormat::Bf16, KvFormat::F32),
-            // Défaut de KV_QUANT : bf16 inchangé.
+            // KV_QUANT default: bf16 unchanged.
             (None, true, KvFormat::Bf16, KvFormat::Bf16),
             (None, true, KvFormat::Q8, KvFormat::Q8),
             (None, true, KvFormat::K8V4, KvFormat::K8V4),
             (None, true, KvFormat::Q4, KvFormat::Q4),
-            // KV_BF16=0 garde f32 en priorité ; KV_BF16=1 étend la quantification.
+            // KV_BF16=0 keeps f32 first; KV_BF16=1 extends quantization.
             (Some(false), true, KvFormat::Q4, KvFormat::F32),
             (Some(true), false, KvFormat::Q8, KvFormat::Q8),
             (Some(true), false, KvFormat::Bf16, KvFormat::Bf16),
@@ -535,7 +539,7 @@ mod kv_bf16_resolution_tests {
             assert_eq!(
                 resolve_kv_format(resolve_kv_bf16(bf16_override, default_bf16), quant),
                 expected,
-                "KV_BF16={bf16_override:?} défaut={default_bf16} KV_QUANT={quant:?}"
+                "KV_BF16={bf16_override:?} default={default_bf16} KV_QUANT={quant:?}"
             );
         }
         for (value, expected) in [
@@ -552,7 +556,7 @@ mod kv_bf16_resolution_tests {
         ] {
             assert_eq!(parse_kv_quant(value), expected, "{value:?}");
         }
-        // Capacités de la couche : repli bf16 hors 2-passes d128/d256 à GQA réelle.
+        // Layer capabilities: bf16 fallback outside the d128/d256 2-pass with real GQA.
         assert_eq!(kv_quant_refusal(16, 2, 256, true, true), None);
         assert_eq!(kv_quant_refusal(16, 4, 128, true, true), None);
         assert!(kv_quant_refusal(16, 2, 512, true, true).is_some());
@@ -573,10 +577,10 @@ mod shared_rows_tests {
     use super::*;
 
     #[test]
-    #[ignore = "nécessite un device Metal"]
+    #[ignore = "requires a Metal device"]
     fn resident_accesses_preserve_values_and_logical_bounds() -> Result<()> {
         let device = Device::system_default()
-            .ok_or_else(|| InferError::Metal("device Metal absent".to_string()))?;
+            .ok_or_else(|| InferError::Metal("Metal device missing".to_string()))?;
         let tensor = |element| {
             GpuTensor::adopt(
                 device.new_buffer(64, MTLResourceOptions::StorageModeShared),
@@ -626,7 +630,7 @@ mod shared_rows_tests {
 
     #[test]
     fn bf16_conversion_preserves_exact_bits_across_chunks() {
-        // Zéros signés, égalités RNE paires/impaires, infinis et payload NaN.
+        // Signed zeros, RNE even/odd ties, infinities and NaN payload.
         let inputs = [
             0,
             0x8000_0000,
@@ -643,7 +647,7 @@ mod shared_rows_tests {
         let mut out = vec![0xffff; data.len()];
         write_bf16_bits(&mut out, &data);
         for (i, bits) in out.into_iter().enumerate() {
-            assert_eq!(bits, expected[i % expected.len()], "élément {i}");
+            assert_eq!(bits, expected[i % expected.len()], "element {i}");
         }
     }
 }

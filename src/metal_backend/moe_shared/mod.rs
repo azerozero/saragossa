@@ -1,65 +1,65 @@
-//! Encodage Metal du MoE avec expert partagé (Qwen3-MoE : routed + shared).
+//! Metal encoding of the MoE with shared expert (Qwen3-MoE: routed + shared).
 //!
-//! Chemin RÉSIDENT : tout est encodé dans l'encoder fourni par l'appelant
-//! (decode résident, prefill, duo light-batch), sans commit ni readback
-//! intermédiaire — les indices d'experts sélectionnés restent sur GPU.
+//! RESIDENT path: everything is encoded in the encoder supplied by the caller
+//! (resident decode, prefill, light-batch duo), with no commit or intermediate
+//! readback; the selected expert indices stay on the GPU.
 //!
-//! # Phases d'un forward (un token)
+//! # Phases of a forward (one token)
 //!
-//! 1. **Router** : QMV `input × router` → logits routeur (`expert_count`).
-//! 2. **Gating top-k** : kernel `topk_softmax` → `indices` (u32) + `scores`
-//!    (f32). Sémantique « norm_topk_prob » : softmax stable (max soustrait)
-//!    restreint aux k logits max, donc les k scores somment à 1. Égalités
-//!    départagées par l'indice le plus bas, même règle que le tri stable CPU
-//!    de `mlp::top_k_indices` (au signe de zéro près : `total_cmp` ordonne
-//!    `-0.0 < +0.0` là où le kernel les traite égaux).
-//! 3. **Gather routed** : projections gate/up des k experts, lues par
-//!    indirection GPU dans les poids empilés (`stacked`) via `indices`.
-//! 4. **Activation expert** : `silu(gate) ⊙ up → hidden` pour Qwen, ou
-//!    `gelu_tanh(gate) ⊙ up` pour Gemma. La fusion gate+up+SwiGLU reste réservée
-//!    au chemin Qwen ; Gemma réutilise le gather déplié puis `geglu_tanh_f32`.
-//! 5. **Down** : gather down-proj par expert → `top_k` lignes de `out_dim`.
-//! 6. **Combine** : `Σ scores·down` (+ résiduel attention si `residual`)
-//!    puis shared expert gaté : `out += σ(gate_scalar) · shared_down`.
+//! 1. **Router**: QMV `input × router` → router logits (`expert_count`).
+//! 2. **Top-k gating**: `topk_softmax` kernel → `indices` (u32) + `scores`
+//!    (f32). "norm_topk_prob" semantics: stable softmax (max subtracted)
+//!    restricted to the k max logits, so the k scores sum to 1. Ties
+//!    broken by the lowest index, same rule as the stable CPU sort
+//!    of `mlp::top_k_indices` (up to the sign of zero: `total_cmp` orders
+//!    `-0.0 < +0.0` where the kernel treats them as equal).
+//! 3. **Routed gather**: gate/up projections of the k experts, read through
+//!    GPU indirection in the stacked weights (`stacked`) via `indices`.
+//! 4. **Expert activation**: `silu(gate) ⊙ up → hidden` for Qwen, or
+//!    `gelu_tanh(gate) ⊙ up` for Gemma. The gate+up+SwiGLU fusion stays reserved
+//!    to the Qwen path; Gemma reuses the unfused gather then `geglu_tanh_f32`.
+//! 5. **Down**: down-proj gather per expert → `top_k` rows of `out_dim`.
+//! 6. **Combine**: `Σ scores·down` (+ attention residual if `residual`)
+//!    then gated shared expert: `out += σ(gate_scalar) · shared_down`.
 //!
-//! Le shared expert (MLP SwiGLU dense + gate scalaire sigmoïde) suit les mêmes
-//! étapes projection/SwiGLU/down, sans routage. Des fusions opportunistes u8
-//! (qmv+gate scalaire, gate+up+SwiGLU+gate, down pondéré+résiduel+shared)
-//! réduisent le nombre de dispatches — le MoE decode est dispatch-bound — et
-//! chacune garde un repli déplié au résultat identique.
+//! The shared expert (dense SwiGLU MLP + sigmoid scalar gate) follows the same
+//! projection/SwiGLU/down steps, without routing. Opportunistic u8 fusions
+//! (qmv+scalar gate, gate+up+SwiGLU+gate, weighted down+residual+shared)
+//! reduce the number of dispatches (the MoE decode is dispatch-bound), and
+//! each keeps an unfused fallback with an identical result.
 //!
-//! # Recouvrement routed‖shared (`moe_shared_route_overlap_enabled`)
+//! # Routed‖shared overlap (`moe_shared_route_overlap_enabled`)
 //!
-//! Par défaut, `encode_moe_shared_buffers` réordonne l'encodage en vagues :
-//! projections routed ET shared, barrière, SwiGLU restants, barrière, down
-//! routed ET shared, barrière, combine. Les deux chaînes n'ayant aucune
-//! dépendance croisée avant le combine, elles peuvent se recouvrir sur GPU.
-//! Dans cette fenêtre les barrières par-dispatch (`post_dispatch_barrier`)
-//! sont suspendues (`suspend_dispatch_barrier_scope`) — sans effet sous
-//! l'encodeur SÉRIE, qui ordonne déjà ses dispatches. Sous l'encodeur
-//! CONCURRENT (`resident_concurrent_enabled`), le recouvrement corrompt la
-//! sortie (charabia) malgré des scratch disjoints et des barrières de phase
-//! explicites — sémantique subtile du dispatch concurrent — : les barrières
-//! par-dispatch restent donc ACTIVES (`install_dispatch_barrier_scope`) dans
-//! ce mode, routed/shared sérialisés mais corrects. Le chemin série prod
-//! reste byte-identique avec ou sans le réordonnancement.
+//! By default, `encode_moe_shared_buffers` reorders the encoding into waves:
+//! routed AND shared projections, barrier, remaining SwiGLUs, barrier, routed
+//! AND shared down, barrier, combine. As the two chains have no cross
+//! dependency before the combine, they can overlap on the GPU.
+//! In this window the per-dispatch barriers (`post_dispatch_barrier`)
+//! are suspended (`suspend_dispatch_barrier_scope`), with no effect under the
+//! SERIAL encoder, which already orders its dispatches. Under the
+//! CONCURRENT encoder (`resident_concurrent_enabled`), the overlap corrupts the
+//! output (gibberish) despite disjoint scratch and explicit phase barriers
+//! (subtle semantics of concurrent dispatch), so the per-dispatch barriers
+//! stay ACTIVE (`install_dispatch_barrier_scope`) in
+//! this mode, routed/shared serialized but correct. The prod serial path
+//! stays byte-identical with or without the reordering.
 //!
-//! # Scratch : mémoïsation et invariants d'aliasing
+//! # Scratch: memoization and aliasing invariants
 //!
-//! Les scratch viennent de `private_*_buffer`, mémoïsés par (label, taille,
-//! élément, namespace) : le même label rend le MÊME `MTLBuffer` d'un appel à
-//! l'autre, donc toutes les couches d'un forward partagent un unique jeu de
-//! scratch. C'est valide parce que les phases d'une couche sont ordonnées par
-//! les barrières et que les couches se suivent dans le command buffer.
-//! Invariants :
+//! The scratch buffers come from `private_*_buffer`, memoized by (label, size,
+//! element, namespace): the same label returns the SAME `MTLBuffer` from one call
+//! to the next, so all the layers of a forward share a single set of
+//! scratch. This is valid because the phases of a layer are ordered by
+//! the barriers and the layers follow each other in the command buffer.
+//! Invariants:
 //!
-//! - les labels routed et shared sont deux à deux DISJOINTS (test
-//!   `moe_shared_route_overlap_buffers_are_disjoint`) — précondition du
-//!   recouvrement routed‖shared ;
-//! - `output_buffer` est écrit par le combine routed puis relu/réécrit par
-//!   l'ajout shared (`add_sigmoid_scaled`) : jamais aliasé à un scratch ;
-//! - le light-batch isole ses flux par namespace de scratch
-//!   (`install_scratch_namespace`), sans changer les clés mono-flux.
+//! - the routed and shared labels are pairwise DISJOINT (test
+//!   `moe_shared_route_overlap_buffers_are_disjoint`), a precondition of the
+//!   routed‖shared overlap;
+//! - `output_buffer` is written by the routed combine then re-read/rewritten
+//!   by the shared add (`add_sigmoid_scaled`): never aliased to a scratch;
+//! - the light-batch isolates its streams by scratch namespace
+//!   (`install_scratch_namespace`), without changing the single-stream keys.
 
 use super::*;
 
@@ -69,15 +69,15 @@ mod scratch;
 mod shapes;
 mod shared;
 
-/// Regroupe les dimensions validées d'un bloc MoE shared.
+/// Groups the validated dimensions of a shared MoE block.
 pub(super) struct MoeSharedBufferShape {
-    /// Nombre d'experts routés (= sorties du routeur).
+    /// Number of routed experts (= router outputs).
     pub(super) expert_count: usize,
-    /// Dimension intermédiaire des experts routés (sortie gate/up).
+    /// Intermediate dimension of the routed experts (gate/up output).
     pub(super) inter_dim: usize,
-    /// Dimension de sortie du bloc (down-proj, = hidden du modèle).
+    /// Output dimension of the block (down-proj, = model hidden).
     pub(super) out_dim: usize,
-    /// Dimension intermédiaire du shared expert.
+    /// Intermediate dimension of the shared expert.
     pub(super) shared_inter_dim: usize,
 }
 
@@ -108,88 +108,88 @@ struct MoeRoutedSharedPhase<'a> {
     swiglu_label: &'static str,
 }
 
-/// Regroupe les scratch GPU d'un forward MoE shared mono-token.
+/// Groups the GPU scratch of a single-token shared MoE forward.
 ///
-/// Buffers mémoïsés par label (voir doc de module) ; les champs `shared_*`
-/// sont disjoints des champs routed — invariant du recouvrement routed‖shared.
+/// Buffers memoized by label (see module doc); the `shared_*` fields
+/// are disjoint from the routed fields, an invariant of the routed‖shared overlap.
 pub(super) struct MoeSharedScratch {
-    /// Logits du routeur (`expert_count`).
+    /// Router logits (`expert_count`).
     pub(super) router: Buffer,
-    /// Indices u32 des k experts sélectionnés.
+    /// u32 indices of the k selected experts.
     pub(super) indices: Buffer,
-    /// Scores softmax-top-k des k experts (somme = 1).
+    /// Softmax-top-k scores of the k experts (sum = 1).
     pub(super) scores: Buffer,
-    /// Sorties gate des k experts (`top_k × inter_dim`), chemin déplié.
+    /// Gate outputs of the k experts (`top_k × inter_dim`), unfused path.
     pub(super) gate: Buffer,
-    /// Sorties up des k experts (`top_k × inter_dim`), chemin déplié.
+    /// Up outputs of the k experts (`top_k × inter_dim`), unfused path.
     pub(super) up: Buffer,
-    /// Activations SwiGLU des k experts (`top_k × inter_dim`).
+    /// SwiGLU activations of the k experts (`top_k × inter_dim`).
     pub(super) hidden: Buffer,
-    /// Sorties down par expert (`top_k × out_dim`), avant pondération.
+    /// Down outputs per expert (`top_k × out_dim`), before weighting.
     pub(super) down: Buffer,
-    /// Logit scalaire du gate shared (sigmoïde appliquée au combine).
+    /// Scalar logit of the shared gate (sigmoid applied at the combine).
     pub(super) shared_gate: Buffer,
-    /// Sortie gate_proj du shared expert (`shared_inter_dim`), chemin déplié.
+    /// gate_proj output of the shared expert (`shared_inter_dim`), unfused path.
     pub(super) shared_proj_gate: Buffer,
-    /// Sortie up_proj du shared expert (`shared_inter_dim`), chemin déplié.
+    /// up_proj output of the shared expert (`shared_inter_dim`), unfused path.
     pub(super) shared_up: Buffer,
-    /// Activations SwiGLU du shared expert (`shared_inter_dim`).
+    /// SwiGLU activations of the shared expert (`shared_inter_dim`).
     pub(super) shared_hidden: Buffer,
-    /// Sortie down_proj du shared expert (`out_dim`).
+    /// down_proj output of the shared expert (`out_dim`).
     pub(super) shared_down: Buffer,
 }
 
-/// Regroupe les scratch GPU d'un forward MoE shared batché (`rows` tokens).
+/// Groups the GPU scratch of a batched shared MoE forward (`rows` tokens).
 ///
-/// Mêmes rôles que [`MoeSharedScratch`], dimensionnés `rows × …` ; le gating
-/// produit `rows × top_k` slots contigus (ligne-majeur).
+/// Same roles as [`MoeSharedScratch`], sized `rows × …`; the gating
+/// produces `rows × top_k` contiguous slots (row-major).
 pub(super) struct MoeSharedRowsScratch {
-    /// Logits du routeur (`rows × expert_count`).
+    /// Router logits (`rows × expert_count`).
     pub(super) router: Buffer,
-    /// Indices u32 des experts sélectionnés (`rows × top_k`).
+    /// u32 indices of the selected experts (`rows × top_k`).
     pub(super) indices: Buffer,
-    /// Scores softmax-top-k (`rows × top_k`, somme = 1 par ligne).
+    /// Softmax-top-k scores (`rows × top_k`, sum = 1 per row).
     pub(super) scores: Buffer,
-    /// Sorties gate routées par slot (`rows × top_k × inter_dim`).
+    /// Routed gate outputs per slot (`rows × top_k × inter_dim`).
     #[allow(
         dead_code,
-        reason = "chemin coop n'utilise pas ces scratch routés par slot"
+        reason = "the coop path does not use these per-slot routed scratch buffers"
     )]
     pub(super) gate: Buffer,
-    /// Sorties up routées par slot (`rows × top_k × inter_dim`).
+    /// Routed up outputs per slot (`rows × top_k × inter_dim`).
     #[allow(
         dead_code,
-        reason = "chemin coop n'utilise pas ces scratch routés par slot"
+        reason = "the coop path does not use these per-slot routed scratch buffers"
     )]
     pub(super) up: Buffer,
-    /// Activations SwiGLU routées par slot (`rows × top_k × inter_dim`).
+    /// Routed SwiGLU activations per slot (`rows × top_k × inter_dim`).
     #[allow(
         dead_code,
-        reason = "chemin coop n'utilise pas ces scratch routés par slot"
+        reason = "the coop path does not use these per-slot routed scratch buffers"
     )]
     pub(super) hidden: Buffer,
-    /// Sorties down par slot (`rows × top_k × out_dim`), avant pondération.
+    /// Down outputs per slot (`rows × top_k × out_dim`), before weighting.
     pub(super) down: Buffer,
-    /// Logits scalaires des gates shared (`rows`).
+    /// Scalar logits of the shared gates (`rows`).
     pub(super) shared_gate: Buffer,
-    /// Sorties gate_proj du shared expert (`rows × shared_inter_dim`).
+    /// gate_proj outputs of the shared expert (`rows × shared_inter_dim`).
     pub(super) shared_proj_gate: Buffer,
-    /// Sorties up_proj du shared expert (`rows × shared_inter_dim`).
+    /// up_proj outputs of the shared expert (`rows × shared_inter_dim`).
     pub(super) shared_up: Buffer,
-    /// Activations SwiGLU du shared expert (`rows × shared_inter_dim`).
+    /// SwiGLU activations of the shared expert (`rows × shared_inter_dim`).
     pub(super) shared_hidden: Buffer,
-    /// Sorties down_proj du shared expert (`rows × out_dim`).
+    /// down_proj outputs of the shared expert (`rows × out_dim`).
     pub(super) shared_down: Buffer,
 }
 
-/// Regroupe les dimensions validées d'un MoE routed-only (sans shared expert).
+/// Groups the validated dimensions of a routed-only MoE (no shared expert).
 pub(super) struct MoeRoutedBufferShape {
     pub(super) expert_count: usize,
     pub(super) inter_dim: usize,
     pub(super) out_dim: usize,
 }
 
-/// Regroupe les scratch GPU d'un forward MoE routed-only mono-token.
+/// Groups the GPU scratch of a single-token routed-only MoE forward.
 struct MoeRoutedScratch {
     router: Buffer,
     indices: Buffer,
@@ -200,7 +200,7 @@ struct MoeRoutedScratch {
     down: Buffer,
 }
 
-/// Regroupe les scratch GPU d'un forward MoE routed-only batché.
+/// Groups the GPU scratch of a batched routed-only MoE forward.
 struct MoeRoutedRowsScratch {
     router: Buffer,
     indices: Buffer,

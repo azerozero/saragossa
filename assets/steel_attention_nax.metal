@@ -1,12 +1,12 @@
-// Copyright © 2024-26 Apple Inc. (MLX, licence MIT) — dérivé pour saragossa.
+// Copyright © 2024-26 Apple Inc. (MLX, MIT license), derived for saragossa.
 //
-// Attention NAX de MLX 0.32.4 (`steel/attn/kernels/steel_attention_nax.h`) figée
-// en une source autonome : `kernels/utils.h` puis les en-têtes `mlx/...` sont
-// inlinés, les includes système (`<metal_stdlib>`, MetalPerformancePrimitives)
-// restent. Seul écart à l'amont : le paramètre `OT` donne à la sortie O un type
-// distinct des entrées (f32, comme le reste du prefill résident). Régénération :
-// inliner récursivement ces `#include "mlx/..."` depuis `site-packages/mlx/include`
-// et réappliquer `OT` à la signature de `attention_nax`.
+// NAX attention from MLX 0.32.4 (`steel/attn/kernels/steel_attention_nax.h`) frozen
+// into a standalone source: `kernels/utils.h` then the `mlx/...` headers are
+// inlined, the system includes (`<metal_stdlib>`, MetalPerformancePrimitives)
+// stay. Only deviation from upstream: the `OT` parameter gives the output O a type
+// distinct from the inputs (f32, like the rest of the resident prefill). Regeneration:
+// recursively inline these `#include "mlx/..."` from `site-packages/mlx/include`
+// and reapply `OT` to the signature of `attention_nax`.
 
 // ---- mlx/backend/metal/kernels/utils.h
 // Copyright © 2023-2024 Apple Inc.
@@ -2574,12 +2574,12 @@ constant bool has_mask [[function_constant(300)]];
 constant bool do_causal [[function_constant(301)]];
 constant bool has_sinks [[function_constant(302)]];
 constant bool save_lse [[function_constant(303)]];
-// saragossa : grille (H, NQ) du dsplit, la tête la plus rapide. Les têtes Q
-// d'un même groupe KV partent côte à côte et relisent les mêmes tuiles K/V
-// pendant qu'elles sont en cache ; le calcul d'un threadgroup est inchangé.
+// saragossa: (H, NQ) grid of dsplit, the fastest head. The Q heads
+// of one KV group start side by side and re-read the same K/V tiles
+// while they are in cache; the work of one threadgroup is unchanged.
 constant bool head_major [[function_constant(304)]];
-// saragossa : fenêtre glissante de `attention_nax` (couches glissantes flint),
-// longueur en `buffer(9)` : hors `AttnParams` pour garder le layout MLX.
+// saragossa: sliding window of `attention_nax` (flint sliding layers),
+// length in `buffer(9)`: outside `AttnParams` to keep the MLX layout.
 constant bool has_window [[function_constant(305)]];
 
 template <typename T>
@@ -2654,11 +2654,11 @@ template <
     const constant AttnParams* params [[buffer(4)]],
     const constant AttnMaskParams* mask_params [[buffer(5), function_constant(has_mask)]],
     const device MaskType* mask [[buffer(6), function_constant(has_mask)]],
-    // Sinks f32 quel que soit T : en bf16, le logit appris serait arrondi.
+    // f32 sinks whatever T is: in bf16, the learned logit would be rounded.
     const device float* sinks [[buffer(7), function_constant(has_sinks)]],
     device float* lse [[buffer(8), function_constant(save_lse)]],
-    // Clés gardées par la requête r (relative au buffer K/V) :
-    // max(0, r + 1 - W) <= c <= r, token courant compris (cf. le naïf).
+    // Keys kept by query r (relative to the K/V buffer):
+    // max(0, r + 1 - W) <= c <= r, current token included (see the naive version).
     const constant int* window [[buffer(9), function_constant(has_window)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
@@ -2773,10 +2773,10 @@ template <
   const short lim_rows_q = params->qL_rem - tm;
   const short lim_rows_k = params->kL_rem;
 
-  // saragossa : avec fenêtre, la tuile Q saute les blocs K entièrement sous
-  // la fenêtre de sa première requête, et masque la borne basse jusqu'au
-  // dernier bloc qui tombe sous celle de sa dernière requête. La boucle
-  // avance K/V de façon incrémentale : le départ les décale une fois.
+  // saragossa: with a window, the Q tile skips the K blocks entirely below
+  // the window of its first query, and masks the lower bound up to the
+  // last block that falls below that of its last query. The loop
+  // advances K/V incrementally: the start shifts them once.
   int kb_start = 0;
   int kb_max_window = -1;
   if (has_window) {
@@ -2903,8 +2903,8 @@ template <
       }
     }
 
-    // saragossa : borne basse de la fenêtre, indépendante du masque causal
-    // (bord haut) : c est masquée dès que c + W <= r.
+    // saragossa: lower bound of the window, independent of the causal mask
+    // (upper edge): c is masked as soon as c + W <= r.
     if (has_window && kb <= kb_max_window) {
       constexpr auto neg_inf = Limits<AccumType>::finite_min;
 
@@ -3149,7 +3149,7 @@ template <
     const constant AttnParams* params [[buffer(4)]],
     const constant AttnMaskParams* mask_params [[buffer(5), function_constant(has_mask)]],
     const device MaskType* mask [[buffer(6), function_constant(has_mask)]],
-    // Sinks f32 quel que soit T (cf. `attention_nax`).
+    // f32 sinks whatever T is (see `attention_nax`).
     const device float* sinks [[buffer(7), function_constant(has_sinks)]],
     device float* LSE [[buffer(8), function_constant(save_lse)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
@@ -3160,7 +3160,7 @@ template <
   // Pacifying compiler
   (void)lid;
 
-  // tid.x = bloc Q, tid.y = tête, quel que soit l'ordre de la grille.
+  // tid.x = Q block, tid.y = head, whatever the grid order.
   const uint3 tid =
       head_major ? uint3(tid_grid.y, tid_grid.x, tid_grid.z) : tid_grid;
 
@@ -3570,17 +3570,17 @@ template <
 }
 
 
-// Instanciation saragossa : prefill causal d256 (27B 24/4, 35B 16/2), variante
-// dsplit retenue par MLX pour d256 (head-dim réparti sur WN=2), Q/K/V bf16,
-// sortie O f32. La variante float32 (TF32) mesurée plus lente que le Steel f32.
+// saragossa instantiation: causal d256 prefill (27B 24/4, 35B 16/2), variant
+// dsplit selected by MLX for d256 (head-dim split over WN=2), bf16 Q/K/V,
+// f32 output O. The float32 variant (TF32) measured slower than Steel f32.
 template [[host_name("steel_attention_nax_dsplit_bf16_f32out_bq64_bk32_bd256_wm4_wn2")]]
 [[kernel]] decltype(attention_nax_dsplit<bfloat, 64, 32, 256, 4, 2, float, float, float>)
 attention_nax_dsplit<bfloat, 64, 32, 256, 4, 2, float, float, float>;
 
-// Variantes opt-in (`SARAGOSSA_RUST_PREFILL_ATTN_NAX_VARIANT`) : BK=64 divise
-// par deux les tours de boucle KV et leurs barrières, BQ=128 (WM=8) relit
-// chaque tuile K/V pour deux fois plus de requêtes. Chacune remplit les 32 Kio
-// de mémoire threadgroup de l'échange des scores (WM × WN × TK × 8 × 32 f32).
+// Opt-in variants (`SARAGOSSA_RUST_PREFILL_ATTN_NAX_VARIANT`): BK=64 halves
+// the KV loop iterations and their barriers, BQ=128 (WM=8) re-reads
+// each K/V tile for twice as many queries. Each fills the 32 KiB
+// of threadgroup memory of the scores exchange (WM × WN × TK × 8 × 32 f32).
 template [[host_name("steel_attention_nax_dsplit_bf16_f32out_bq64_bk64_bd256_wm4_wn2")]]
 [[kernel]] decltype(attention_nax_dsplit<bfloat, 64, 64, 256, 4, 2, float, float, float>)
 attention_nax_dsplit<bfloat, 64, 64, 256, 4, 2, float, float, float>;
@@ -3589,10 +3589,10 @@ template [[host_name("steel_attention_nax_dsplit_bf16_f32out_bq128_bk32_bd256_wm
 [[kernel]] decltype(attention_nax_dsplit<bfloat, 128, 32, 256, 8, 2, float, float, float>)
 attention_nax_dsplit<bfloat, 128, 32, 256, 8, 2, float, float, float>;
 
-// Couches pleines de flint (d128, sinks appris, constante 302) : Q et K/V
-// bf16, sinks et sortie f32, noyau plein retenu par MLX pour d ≤ 128. Mesuré
-// le 2026-10-30 (M5 Max, 32/4 têtes, morceau de 4096 derrière 16k-64k clés) :
-// 32-33 TFLOP/s contre 29-31 pour le dsplit WN=2 du d256 et 10 pour le Steel.
+// Full flint layers (d128, learned sinks, constant 302): bf16 Q and K/V,
+// f32 sinks and output, full kernel selected by MLX for d ≤ 128. Measured
+// on 2026-10-30 (M5 Max, 32/4 heads, chunk of 4096 behind 16k-64k keys):
+// 32-33 TFLOP/s against 29-31 for the d256 dsplit WN=2 and 10 for Steel.
 template [[host_name("steel_attention_nax_bf16_f32out_bq64_bk32_bd128_wm4_wn1")]]
 [[kernel]] decltype(attention_nax<bfloat, 64, 32, 128, 128, 4, 1, float, float, float>)
 attention_nax<bfloat, 64, 32, 128, 128, 4, 1, float, float, float>;

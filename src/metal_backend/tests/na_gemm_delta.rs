@@ -1,5 +1,5 @@
 #[test]
-#[ignore = "microbench NA vs f32 sur shapes encodeur (GPU idle)"]
+#[ignore = "NA vs f32 microbench on encoder shapes (idle GPU)"]
 fn na_gemm_microbench() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -12,7 +12,7 @@ fn na_gemm_microbench() -> Result<()> {
     for (label, m, n, k) in shapes {
         let lhs: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
         let rhs: Vec<f32> = (0..n * k).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
-        // f32 : matmul tuilé ISOLÉ (dispatch seul, buffers pré-uploadés).
+        // f32: ISOLATED tiled matmul (dispatch only, pre-uploaded buffers).
         let lhs_buf = executor.upload_f32_buffer(&lhs, "mb_lhs")?;
         let rhs_buf = executor.cached_buffer_from_f32(&rhs, "mb_rhs")?;
         let out_f32 = executor
@@ -31,16 +31,16 @@ fn na_gemm_microbench() -> Result<()> {
                     commit_and_wait(cb)?;
                     ms.push(t.elapsed().as_secs_f64() * 1000.0);
                 }
-                ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: temps fini"));
+                ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: finite time"));
                 Ok(ms[3])
             };
         let f32_med = time_dispatch(&|enc| {
             executor.encode_dense_gemm(enc, &lhs_buf, &rhs_buf, &out_f32, m, n, k)
         })?;
 
-        // NA : matmul2d ISOLÉ (lhs+rhs^T bf16 PRÉ-construits, dispatch seul).
+        // NA: ISOLATED matmul2d (lhs+rhs^T bf16 PRE-built, dispatch only).
         let Some(pso) = executor.na_gemm_bf16.clone() else {
-            eprintln!("NA indisponible");
+            eprintln!("NA unavailable");
             return Ok(());
         };
         let mut rhs_t = vec![0.0f32; k * n];
@@ -72,7 +72,7 @@ fn na_gemm_microbench() -> Result<()> {
             g.end();
             commit_and_wait(cb)?;
         }
-        // `uint3` occupe 16 octets en MSL, y compris son padding.
+        // `uint3` takes 16 bytes in MSL, padding included.
         let mnk = [m as u32, n as u32, k as u32, 0];
         let width = pso.thread_execution_width().max(1);
         let na_med = time_dispatch(&|enc| {
@@ -106,7 +106,7 @@ fn na_gemm_microbench() -> Result<()> {
         };
         let flops = 2.0 * m as f64 * n as f64 * k as f64;
         eprintln!(
-            "{label}: f32 {:.2}ms ({:.1} TF) | NA {:.2}ms ({:.1} TF) | {:.2}x (dispatch isolé)",
+            "{label}: f32 {:.2}ms ({:.1} TF) | NA {:.2}ms ({:.1} TF) | {:.2}x (isolated dispatch)",
             f32_med,
             flops / (f32_med / 1000.0) / 1e12,
             na_med,
@@ -126,7 +126,7 @@ fn na_gemm_microbench() -> Result<()> {
 }
 
 #[test]
-#[ignore = "microbench QMV decode M=1 f32 vs poids bf16"]
+#[ignore = "M=1 decode QMV microbench, f32 vs bf16 weights"]
 fn qmv_m1_bf16_microbench() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -190,8 +190,8 @@ fn qmv_m1_bf16_microbench() -> Result<()> {
             f32_ms.push(run_once(false)?);
             bf16_ms.push(run_once(true)?);
         }
-        f32_ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: temps fini"));
-        bf16_ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: temps fini"));
+        f32_ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: finite time"));
+        bf16_ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: finite time"));
         let f32_med = f32_ms[f32_ms.len() / 2];
         let bf16_med = bf16_ms[bf16_ms.len() / 2];
         let flops = 2.0 * out_dim as f64 * in_dim as f64;
@@ -208,18 +208,18 @@ fn qmv_m1_bf16_microbench() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert un device Metal pour le cache de buffers BF16"]
+#[ignore = "requires a Metal device for the BF16 buffer cache"]
 fn bf16_rhs_cache_recovers_after_poisoning() -> Result<()> {
     let executor = MetalExecutor::new()?;
     let data = [1.0_f32, 2.0, 3.0, 4.0];
     let first = executor.cached_rhs_t_bf16_matrix(&data, 2, 2, 1)?;
-    // Simule un appelant interrompu après l'insertion d'un buffer valide.
+    // Simulates a caller interrupted after inserting a valid buffer.
     let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = executor
             .bf16_rhs_t_cache
             .lock()
-            .expect("invariant: cache neuf non empoisonné");
-        panic!("empoisonnement volontaire du cache de test");
+            .expect("invariant: fresh cache not poisoned");
+        panic!("deliberate poisoning of the test cache");
     }));
     assert!(poisoned.is_err());
     assert!(executor.bf16_rhs_t_cache.is_poisoned());
@@ -238,16 +238,16 @@ fn na_gemm_matches_bf16_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    let (m, n, k) = (128usize, 64usize, 256usize); // tuiles 64×32 alignées
+    let (m, n, k) = (128usize, 64usize, 256usize); // aligned 64x32 tiles
     let lhs: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect();
     let rhs: Vec<f32> = (0..n * k).map(|i| ((i % 13) as f32 - 6.0) * 0.04).collect();
     let x = Tensor::from_vec(vec![m, k], lhs.clone())?;
     let w = Tensor::from_vec(vec![n, k], rhs.clone())?;
     let Some(gpu) = executor.na_gemm(&x, &w)? else {
-        eprintln!("skip: NA matmul2d indisponible (macOS < 26 ?)");
+        eprintln!("skip: NA matmul2d unavailable (macOS < 26?)");
         return Ok(());
     };
-    // Référence bf16-input (RTNE) / accumulation f32.
+    // bf16-input (RTNE) reference / f32 accumulation.
     let bf = |f: f32| {
         let b = f.to_bits();
         f32::from_bits((b + (0x7fff + ((b >> 16) & 1))) & 0xffff_0000)
@@ -282,7 +282,7 @@ fn na_gemm_matches_bf16_cpu() -> Result<()> {
         let out = executor
             .device
             .new_buffer((m * n * 4) as u64, MTLResourceOptions::StorageModeShared);
-        // `uint3` occupe 16 octets en MSL, y compris son padding.
+        // `uint3` takes 16 bytes in MSL, padding included.
         let mnk = [m as u32, n as u32, k as u32, 0];
         let width = pso.thread_execution_width().max(1);
         let cb = executor.queue.new_command_buffer();
@@ -306,39 +306,39 @@ fn na_gemm_matches_bf16_cpu() -> Result<()> {
     Ok(())
 }
 
-// Garde : NA_GEMM_SRC DOIT compiler — sinon TOUS les pipelines NA tombent en None
-// silencieusement (et toutes les features opt-in tombent en fallback). Un seul kernel
-// fautif casse toute la library ; ce test attrape ça à la frontière.
+// Guard: NA_GEMM_SRC MUST compile, otherwise ALL NA pipelines silently fall to
+// None (and all opt-in features fall back). A single faulty kernel breaks the
+// whole library; this test catches that at the boundary.
 #[test]
 fn na_gemm_src_compiles() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
     let options = crate::metal_backend::compile_options(true);
-    // NOTE: metal_tensor (MetalPerformancePrimitives) n'existe que sur les
-    // SDK récents — les runners CI plus vieux n'ont pas le header ; en prod
-    // le chemin NA dégrade proprement (Option → fallback f32), donc on saute.
+    // NOTE: metal_tensor (MetalPerformancePrimitives) only exists in recent
+    // SDKs. Older CI runners lack the header. In production the NA path degrades
+    // cleanly (Option, f32 fallback), so the test is skipped.
     let probe = "#include <metal_tensor>\nkernel void mpp_probe() {}\n";
     if executor
         .device
         .new_library_with_source(probe, &options)
         .is_err()
     {
-        eprintln!("metal_tensor indisponible sur ce SDK — test NA sauté");
+        eprintln!("metal_tensor unavailable on this SDK, NA test skipped");
         return Ok(());
     }
-    // Les deux préambules du runtime (déroulement actif ou kill-switch).
+    // The two runtime preambles (unrolling active or kill-switch).
     for prelude in ["", "#define NAX_KK_UNROLL\n"] {
         let library = executor
             .device
             .new_library_with_source(&format!("{prelude}{NA_GEMM_SRC}"), &options)
             .unwrap_or_else(|e| {
-                panic!("NA_GEMM_SRC ne compile pas (casse tous les pipelines NA) : {e}")
+                panic!("NA_GEMM_SRC does not compile (breaks all NA pipelines): {e}")
             });
-        // Chaque nom demandé par l'hôte (`compile_na` dans pipelines.rs) doit
-        // donner un pipeline : un `None` du runtime ferait retomber son chemin
-        // en f32 sans erreur. NOTE: l'hôte fait foi, pas la source Metal dont
-        // les templates, macros et commentaires trompent une analyse textuelle.
+        // Every name requested by the host (`compile_na` in pipelines.rs) must
+        // yield a pipeline: a runtime `None` would make its path fall back to
+        // f32 without an error. NOTE: the host is authoritative, not the Metal
+        // source, whose templates, macros and comments fool a textual analysis.
         let bm = format!("bm{}", crate::metal_backend::MOE_COOP_TILED_BM);
         let names: Vec<String> = include_str!("../pipelines.rs")
             .split("compile_na(")
@@ -349,24 +349,27 @@ fn na_gemm_src_compiles() -> Result<()> {
                 let name = rest
                     .strip_prefix('"')
                     .and_then(|r| r.split('"').next())
-                    .unwrap_or_else(|| panic!("compile_na sans nom littéral : {rest:.60}"));
+                    .unwrap_or_else(|| panic!("compile_na without a literal name: {rest:.60}"));
                 name.replace("bm{MOE_COOP_TILED_BM}", &bm)
             })
             .collect();
         assert!(
             names.iter().all(|name| !name.contains('{')),
-            "nom NA à gabarit non résolu : {names:?}"
+            "NA name with unresolved template: {names:?}"
         );
-        assert!(names.iter().any(|n| n == "gemm_nax"), "analyse des noyaux NA vide");
+        assert!(
+            names.iter().any(|n| n == "gemm_nax"),
+            "NA kernel scan is empty"
+        );
         for name in &names {
             let function = library
                 .get_function(name, None)
-                .unwrap_or_else(|e| panic!("noyau NA {name} absent : {e}"));
+                .unwrap_or_else(|e| panic!("NA kernel {name} absent: {e}"));
             if let Err(e) = executor
                 .device
                 .new_compute_pipeline_state_with_function(&function)
             {
-                panic!("pipeline NA {name} non créé : {e}");
+                panic!("NA pipeline {name} not created: {e}");
             }
         }
     }
@@ -401,9 +404,10 @@ fn kernel_sources_runtime_path_reads_files() -> std::result::Result<(), Box<dyn 
     Ok(())
 }
 
-// Brick #9 : débit du VRAI kernel recurrence gated_delta_seq aux params réels du 35B
-// (steps=8192, 32 value-heads), pour trancher le puzzle « recurrence = oMLX mais 7s ? ».
-#[ignore = "perf manuel"]
+// Brick #9: throughput of the REAL recurrence kernel gated_delta_seq at the real
+// 35B params (steps=8192, 32 value-heads), to settle the puzzle "recurrence =
+// oMLX but 7s?".
+#[ignore = "manual perf"]
 #[test]
 fn gated_delta_seq_real_perf() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -482,8 +486,8 @@ fn gated_delta_seq_real_perf() -> Result<()> {
     Ok(())
 }
 
-// Brick #11 : coût du conv batché (reads stridés) aux params réels — suspect des 8s.
-#[ignore = "perf manuel"]
+// Brick #11: cost of the batched conv (strided reads) at real params, suspected of the 8s.
+#[ignore = "manual perf"]
 #[test]
 fn conv_norm_gates_batch_real_perf() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -554,10 +558,11 @@ fn conv_norm_gates_batch_real_perf() -> Result<()> {
     Ok(())
 }
 
-// Brick #2 campagne : débit RÉEL du GEMM dense quantifié au shape in_proj du 35B
-// (M=16384, K=2048, N=8192, u8 gs64), via le chemin prod encode_matmul_weight (qmv
-// si SARAGOSSA_RUST_QMM_NA off, NA-matmul2d si on). Décisif : TFLOP/s vs le pic ~26.
-#[ignore = "perf manuel"]
+// Campaign brick #2: REAL throughput of the quantized dense GEMM at the 35B
+// in_proj shape (M=16384, K=2048, N=8192, u8 gs64), through the prod path
+// encode_matmul_weight (qmv if SARAGOSSA_RUST_QMM_NA is off, NA-matmul2d if on).
+// Decisive: TFLOP/s vs the ~26 peak.
+#[ignore = "manual perf"]
 #[test]
 fn dense_gemm_inproj_throughput() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -600,5 +605,6 @@ fn dense_gemm_inproj_throughput() -> Result<()> {
     Ok(())
 }
 
-// Port qmm_t_nax brique 1 : la primitive cooperative_tensor à fragments registres
-// (NaxFrag) doit calculer C[M,N]=A[M,K]·B[N,K]^T juste — valide le mapping fragment↔thread.
+// qmm_t_nax port, brick 1: the cooperative_tensor primitive with register
+// fragments (NaxFrag) must compute C[M,N]=A[M,K]·B[N,K]^T correctly. Validates
+// the fragment-to-thread mapping.

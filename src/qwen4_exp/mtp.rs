@@ -1,47 +1,47 @@
-//! Tête MTP de référence (CPU f32) de `qwen4_exp`.
+//! Reference MTP head (CPU f32) of `qwen4_exp`.
 //!
-//! Absente de transformers : transcription de `graph_mtp` (llama.cpp,
-//! `qwen4exp.cpp:580-674`). Pour des paires `(h_t, tok_{t+1})`, `h_t` étant le
-//! résiduel hc du tronc avant le mixer final (`qwen4exp.cpp:555`) :
+//! Absent from transformers: a transcription of `graph_mtp` (llama.cpp,
+//! `qwen4exp.cpp:580-674`). For pairs `(h_t, tok_{t+1})`, where `h_t` is the
+//! trunk hc residual before the final mixer (`qwen4exp.cpp:555`):
 //!
-//! - `e = RMSNorm(embed(tok_{t+1}))·(1 + w_e)`, recopié sur les `hc` flux ;
-//! - `h_s = RMSNorm_flux(h_t)·(1 + w_h)`, normé flux par flux ;
-//! - `res_s = fc_embedding·e + fc_hidden·h_s` (forme découpée de
-//!   `eh_proj(concat(e, h_s))`, `qwen4exp.cpp:644`) ;
-//! - une couche QSA + MoE à hyper-connections, sans PLE ;
-//! - sortie hc (le `h` du draft suivant) puis mixer de tête et lm_head partagé.
+//! - `e = RMSNorm(embed(tok_{t+1}))·(1 + w_e)`, copied over the `hc` streams;
+//! - `h_s = RMSNorm_flux(h_t)·(1 + w_h)`, normalized stream by stream;
+//! - `res_s = fc_embedding·e + fc_hidden·h_s` (split form of
+//!   `eh_proj(concat(e, h_s))`, `qwen4exp.cpp:644`);
+//! - one QSA + MoE layer with hyper-connections, no PLE;
+//! - hc output (the `h` of the next draft), then the head mixer and the shared lm_head.
 //!
-//! Le convertisseur plie chaque gain en `1 + w` (`qwen4exp.cpp:361`) ; nos
-//! poids gardent `w`, et `rms_norm_1p` ajoute 1 une seule fois.
+//! The converter folds each gain into `1 + w` (`qwen4exp.cpp:361`). Our
+//! weights keep `w`, and `rms_norm_1p` adds 1 exactly once.
 //!
-//! Convention de position : la ligne `j` de l'historique MTP porte la position
-//! RoPE `j`, et ses blocs d'indexeur sont `[4b, 4b + 4)` en indices de ligne.
-//! La RoPE étant relative, un décalage constant appliqué ensemble aux requêtes
-//! et aux clés (poolées comprises) ne change les produits scalaires qu'à
-//! l'arrondi près ; il déplacerait en revanche les frontières de blocs si on le
-//! leur appliquait. Le chemin résident suivra la même convention.
+//! Position convention: row `j` of the MTP history carries RoPE position `j`,
+//! and its indexer blocks are `[4b, 4b + 4)` in row indices. RoPE is
+//! relative, so a constant shift applied to both queries and keys (pooled
+//! ones included) changes the dot products only up to rounding. It would
+//! move the block boundaries if applied to them. The resident path will
+//! follow the same convention.
 
 use super::forward::{LayerOutput, Qwen4ExpReference};
 use super::math::{linear, rms_norm_1p};
 use crate::qwen_loader::qwen4_exp::Qwen4ExpLayerKind;
 use crate::{InferError, Result, Tensor};
 
-/// Préfixe de l'unique couche MTP.
+/// Prefix of the single MTP layer.
 const MTP_LAYER: &str = "mtp.layers.0.";
 
 impl Qwen4ExpReference {
-    /// Entrée de la couche MTP `[T, hc·hidden]` pour les paires
+    /// Input of the MTP layer `[T, hc·hidden]` for the pairs
     /// `(h[t], next_ids[t])`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de forme, de vocabulaire ou de lecture.
+    /// Returns a shape, vocabulary or read error.
     pub(crate) fn mtp_input(&self, h: &Tensor, next_ids: &[usize]) -> Result<Tensor> {
         let c = &self.checkpoint().config;
         let (tokens, width) = h.as_matrix()?;
         if tokens != next_ids.len() || width != c.hc_width() {
             return Err(InferError::Shape(format!(
-                "MTP : h [{tokens}, {width}] pour {} tokens (largeur {})",
+                "MTP: h [{tokens}, {width}] for {} tokens (width {})",
                 next_ids.len(),
                 c.hc_width()
             )));
@@ -65,7 +65,7 @@ impl Qwen4ExpReference {
             &Tensor::from_vec(vec![tokens, c.hidden], e)?,
             &ckpt.affine("mtp.fc_embedding")?,
         )?;
-        // Flux à plat : une ligne de `hidden` par (token, flux).
+        // Flat streams: one `hidden` row per (token, stream).
         let fh = linear(
             &Tensor::from_vec(vec![tokens * c.hc_count, c.hidden], h_norm)?,
             &ckpt.affine("mtp.fc_hidden")?,
@@ -80,12 +80,12 @@ impl Qwen4ExpReference {
         Tensor::from_vec(vec![tokens, width], out)
     }
 
-    /// Couche MTP (QSA + MoE à hyper-connections) sur l'entrée `x`
-    /// `[T, hc·hidden]`, sélection et experts imposables (oracles).
+    /// MTP layer (QSA + MoE with hyper-connections) on input `x`
+    /// `[T, hc·hidden]`, with forceable selection and experts (oracles).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture, de forme ou si une imposition est invalide.
+    /// Returns a read or shape error, or an error if a forced value is invalid.
     pub(crate) fn mtp_layer(
         &self,
         x: &Tensor,
@@ -102,12 +102,12 @@ impl Qwen4ExpReference {
         )
     }
 
-    /// Mixer de tête MTP (sans injection) : `[T, hidden]`, entrée du lm_head
-    /// partagé.
+    /// MTP head mixer (no injection): `[T, hidden]`, input of the shared
+    /// lm_head.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture ou de forme.
+    /// Returns a read or shape error.
     pub(crate) fn mtp_head(&self, h: &Tensor) -> Result<Tensor> {
         self.head_mixer("mtp.hyper_connection_mixer.", h)
     }

@@ -1,9 +1,9 @@
-//! Profil GPU du decode Flash-Next (`devtools`, `SARAGOSSA_FLASH_NEXT_PROFILE=1`).
+//! GPU profile of the Flash-Next decode (`devtools`, `SARAGOSSA_FLASH_NEXT_PROFILE=1`).
 //!
-//! Chaque brique a son propre encodeur, échantillonné en début et en fin
-//! d'étape : temps GPU par brique, cumulé sur les pas. Les frontières
-//! d'encodeur ajoutent un surcoût : le total profilé dépasse le temps d'un pas
-//! normal, la répartition entre briques reste l'information utile.
+//! Each brick has its own encoder, sampled at the start and end of the
+//! step: GPU time per brick, accumulated over the steps. Encoder boundaries
+//! add overhead: the profiled total exceeds the time of a normal step, and
+//! the split between bricks stays the useful information.
 
 use metal::{
     Buffer, CommandBufferRef, ComputePassDescriptor, CounterSampleBuffer,
@@ -14,15 +14,15 @@ use super::encoders::Brick;
 use crate::metal_backend::read_u32_buffer;
 use crate::{InferError, Result};
 
-/// Échantillons par pas : 2 par encodeur, ~8 encodeurs par couche.
+/// Samples per step: 2 per encoder, ~8 encoders per layer.
 const SAMPLES: usize = 2048;
 
-/// Vrai si le profil est demandé (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
+/// True if profiling is requested (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
 pub(crate) fn profile_requested() -> bool {
     crate::runtime_flags::env_var("SARAGOSSA_FLASH_NEXT_PROFILE").as_deref() == Some("1")
 }
 
-/// Temps GPU cumulé par brique.
+/// Accumulated GPU time per brick.
 pub(crate) struct StepProfiler {
     samples: CounterSampleBuffer,
     resolved: Buffer,
@@ -33,18 +33,18 @@ pub(crate) struct StepProfiler {
     steps: u64,
     dispatches: u64,
     step_dispatch_start: u64,
-    /// Dispatches cumulés par brique sur les pas terminés.
+    /// Dispatches accumulated per brick over the finished steps.
     brick_dispatches: [u64; 7],
-    /// Dispatches du pas en cours, attribués à chaque changement d'encodeur :
-    /// reportés à `end_step`, oubliés par `abort_step`.
+    /// Dispatches of the current step, attributed at each encoder change:
+    /// carried over at `end_step`, dropped by `abort_step`.
     step_brick_dispatches: [u64; 7],
     open_brick: Option<(usize, u64)>,
 }
 
-/// Ligne du rapport : brique, ms par pas, encodeurs par pas.
+/// Report row: brick, ms per step, encoders per step.
 #[cfg_attr(
     not(all(test, feature = "devtools")),
-    expect(dead_code, reason = "relevé par le test de profil (devtools)")
+    expect(dead_code, reason = "read by the profile test (devtools)")
 )]
 pub(crate) struct ProfileRow {
     pub(crate) brick: Brick,
@@ -54,17 +54,17 @@ pub(crate) struct ProfileRow {
 }
 
 impl StepProfiler {
-    /// Alloue le tampon de compteurs timestamp.
+    /// Allocates the timestamp counter buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le device n'expose pas de compteurs timestamp.
+    /// Returns an error if the device exposes no timestamp counters.
     pub(crate) fn new(device: &Device) -> Result<Self> {
         let set = device
             .counter_sets()
             .into_iter()
             .find(|set| set.name().to_ascii_lowercase().contains("timestamp"))
-            .ok_or_else(|| InferError::Metal("aucun compteur timestamp GPU".to_string()))?;
+            .ok_or_else(|| InferError::Metal("no GPU timestamp counter".to_string()))?;
         let descriptor = CounterSampleBufferDescriptor::new();
         descriptor.set_counter_set(&set);
         descriptor.set_sample_count(SAMPLES as u64);
@@ -92,15 +92,15 @@ impl StepProfiler {
         })
     }
 
-    /// Descripteur d'un encodeur de `brick`, échantillonné en début et fin.
+    /// Descriptor of an encoder of `brick`, sampled at start and end.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tampon d'échantillons du pas est plein.
+    /// Returns an error if the step sample buffer is full.
     pub(crate) fn pass_descriptor(&mut self, brick: Brick) -> Result<ComputePassDescriptor> {
         if self.next + 2 > SAMPLES {
             return Err(InferError::Metal(
-                "profil Flash-Next : tampon plein".to_string(),
+                "Flash-Next profile: buffer full".to_string(),
             ));
         }
         let attachment = metal::ComputePassSampleBufferAttachmentDescriptor::new();
@@ -119,7 +119,7 @@ impl StepProfiler {
         Ok(descriptor)
     }
 
-    /// Attribue à la brique ouverte les dispatches encodés depuis son ouverture.
+    /// Attributes to the open brick the dispatches encoded since it was opened.
     fn close_brick(&mut self) {
         if let Some((slot, since)) = self.open_brick.take() {
             self.step_brick_dispatches[slot] += crate::metal_backend::decode_profile_snapshot()
@@ -128,12 +128,12 @@ impl StepProfiler {
         }
     }
 
-    /// Début d'un pas : relève le compteur de dispatches.
+    /// Start of a step: reads the dispatch counter.
     pub(crate) fn begin_step(&mut self) {
         self.step_dispatch_start = crate::metal_backend::decode_profile_snapshot().3;
     }
 
-    /// Abandonne un pas non soumis.
+    /// Abandons an unsubmitted step.
     pub(crate) fn abort_step(&mut self) {
         self.open_brick = None;
         self.step_brick_dispatches = [0; 7];
@@ -141,7 +141,7 @@ impl StepProfiler {
         self.next = 0;
     }
 
-    /// Encode la résolution des compteurs après les encodeurs de calcul.
+    /// Encodes the counter resolution after the compute encoders.
     pub(crate) fn encode_resolve(&self, command_buffer: &CommandBufferRef) {
         let blit = command_buffer.new_blit_command_encoder();
         blit.resolve_counters(
@@ -153,11 +153,11 @@ impl StepProfiler {
         blit.end_encoding();
     }
 
-    /// Cumule le pas terminé (après l'attente du command buffer).
+    /// Accumulates the finished step (after waiting for the command buffer).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de relecture du tampon résolu.
+    /// Returns an error if reading back the resolved buffer fails.
     pub(crate) fn end_step(&mut self) -> Result<()> {
         self.close_brick();
         let words = read_u32_buffer(&self.resolved, 2 * self.next)?;
@@ -186,11 +186,11 @@ impl StepProfiler {
         Ok(())
     }
 
-    /// Rapport par brique (ms par pas) et dispatches par pas (0 sans
+    /// Report per brick (ms per step) and dispatches per step (0 without
     /// `SARAGOSSA_RUST_DECODE_PROFILE=1`).
     #[cfg_attr(
         not(all(test, feature = "devtools")),
-        expect(dead_code, reason = "relevé par le test de profil (devtools)")
+        expect(dead_code, reason = "read by the profile test (devtools)")
     )]
     pub(crate) fn report(&self) -> (Vec<ProfileRow>, f64) {
         let steps = self.steps.max(1) as f64;
@@ -207,10 +207,10 @@ impl StepProfiler {
         (rows, self.dispatches as f64 / steps)
     }
 
-    /// Remet les cumuls à zéro (ex. après le contexte).
+    /// Resets the accumulators (e.g. after the context).
     #[cfg_attr(
         not(all(test, feature = "devtools")),
-        expect(dead_code, reason = "relevé par le test de profil (devtools)")
+        expect(dead_code, reason = "read by the profile test (devtools)")
     )]
     pub(crate) fn clear(&mut self) {
         self.total_ns = [0; 7];

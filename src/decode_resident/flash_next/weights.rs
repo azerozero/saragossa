@@ -1,11 +1,11 @@
-//! Chargement GPU des poids Flash-Next depuis un checkpoint q4e8.
+//! GPU loading of the Flash-Next weights from a q4e8 checkpoint.
 //!
-//! Les triplets affines sont lus bruts (sans déquantification) puis copiés
-//! dans des buffers Metal ; une couche à la fois, ses copies CPU temporaires
-//! sont libérées avant la suivante. Les petits tenseurs denses (routeur,
-//! injections, projections `a`/`b` du DeltaNet, normes) restent vivants côté
-//! CPU : le cache de l'exécuteur indexe ces buffers par adresse, une adresse
-//! recyclée par une autre couche renverrait sinon un buffer périmé.
+//! Affine triplets are read raw (no dequantization) and copied into Metal
+//! buffers. One layer at a time: its temporary CPU copies are freed before the
+//! next. Small dense tensors (router, injections, DeltaNet `a`/`b`
+//! projections, norms) stay alive on the CPU: the executor cache indexes these
+//! buffers by address, and an address recycled by another layer would
+//! otherwise return a stale buffer.
 
 use metal::{Buffer, MTLResourceOptions};
 
@@ -19,13 +19,13 @@ use crate::metal_backend::{
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpLayerKind};
 use crate::{GatedMlp, InferError, Linear, LinearWeight, MemoryGuard, Result, Tensor};
 
-/// Mélangeur de séquence d'une couche.
+/// Sequence mixer of a layer.
 pub(crate) enum MixerWeights {
     Linear(Box<MetalLinearAttnResidentDenseWeights>),
     Full(Box<QsaLayerWeights>),
 }
 
-/// Poids GPU d'une couche du tronc.
+/// GPU weights of a trunk layer.
 pub(crate) struct LayerWeights {
     pub(crate) attn_hc: HcWeights,
     pub(crate) mlp_hc: HcWeights,
@@ -33,28 +33,28 @@ pub(crate) struct LayerWeights {
     pub(crate) moe: MetalMoeSharedWeights,
 }
 
-/// Poids GPU de la tête MTP : entrée fc par flux, une couche QSA + MoE à
-/// hyper-connections (même loader que le tronc, préfixe `mtp.layers.0.`) et
-/// mixer de tête vers le lm_head partagé.
+/// GPU weights of the MTP head: per-stream fc input, one QSA + MoE layer with
+/// hyper-connections (same loader as the trunk, prefix `mtp.layers.0.`) and a
+/// head mixer toward the shared lm_head.
 pub(crate) struct MtpWeights {
     pub(crate) fc_embedding: MetalLinearWeightBuffers,
     pub(crate) fc_hidden: MetalLinearWeightBuffers,
-    /// Gains **bruts** `w` : la norme groupée applique `1 + w` (kernels.rs).
+    /// **Raw** gains `w`: the grouped norm applies `1 + w` (kernels.rs).
     pub(crate) norm_embedding: Buffer,
     pub(crate) norm_hidden: Buffer,
     pub(crate) layer: LayerWeights,
     pub(crate) mixer: HcWeights,
 }
 
-/// Poids GPU du tronc, tête MTP éventuelle, et sources CPU maintenues en vie.
+/// GPU trunk weights, optional MTP head, and CPU sources kept alive.
 pub(crate) struct FlashNextWeights {
     pub(crate) layers: Vec<LayerWeights>,
-    /// Présente si le checkpoint déclare une couche MTP (sidecar validé).
+    /// Present if the checkpoint declares an MTP layer (validated sidecar).
     pub(crate) mtp: Option<MtpWeights>,
     pub(crate) mixer: HcWeights,
     pub(crate) lm_head: MetalLinearWeightBuffers,
     pub(crate) ple: PleWeights,
-    /// Sources des buffers mis en cache par adresse (voir l'en-tête).
+    /// Sources of the buffers cached by address (see the header).
     keepalive: Vec<Linear>,
     keepalive_tensors: Vec<Tensor>,
     keepalive_vectors: Vec<Vec<f32>>,
@@ -86,39 +86,39 @@ fn one_plus(values: Vec<f32>) -> Vec<f32> {
     values.into_iter().map(|w| 1.0 + w).collect()
 }
 
-/// Étape du chargement et son budget mémoire.
+/// Loading step and its memory budget.
 #[derive(Clone, Debug)]
 pub(crate) struct LoadStage {
-    /// Octets qui restent alloués après l'étape (GPU, et sources CPU gardées).
+    /// Bytes still allocated after the step (GPU, and CPU sources kept).
     pub(crate) resident: u64,
-    /// Octets vivants seulement pendant l'étape.
+    /// Bytes alive only during the step.
     pub(crate) transient: u64,
 }
 
 impl LoadStage {
-    /// Budget d'une étape lue dans le checkpoint sous `prefix`.
+    /// Budget of a step read from the checkpoint under `prefix`.
     ///
-    /// Pendant l'étape coexistent :
-    /// - les copies CPU des triplets affines (packed, échelles et biais
-    ///   élargis en f32, soit 2× leurs octets bf16), experts compris ;
-    /// - le tampon d'empilement des experts, borné par la même quantité ;
-    /// - les buffers GPU (packed, échelles et biais bf16) et les flottants
-    ///   copiés convertis en f32, dont les sources CPU restent vivantes.
+    /// During the step these coexist:
+    /// - the CPU copies of the affine triplets (packed, scales and biases
+    ///   widened to f32, i.e. 2x their bf16 bytes), experts included;
+    /// - the expert stacking buffer, bounded by the same amount;
+    /// - the GPU buffers (packed, bf16 scales and biases) and the floats
+    ///   copied and converted to f32, whose CPU sources stay alive.
     fn from_checkpoint(ckpt: &Qwen4ExpCheckpoint, prefix: &str) -> Self {
         let (packed, affine_meta, floats) = ckpt.resident_bytes_by_kind(prefix);
         let cpu_affine = packed + 2 * affine_meta;
         Self {
-            // GPU (packed + méta bf16 + flottants en f32) + sources CPU en f32.
+            // GPU (packed + bf16 meta + f32 floats) + CPU sources in f32.
             resident: packed + affine_meta + 2 * floats + 2 * floats,
             transient: 2 * cpu_affine,
         }
     }
 
-    /// Refuse l'étape si son pic (résident + transitoire) dépasserait le plafond.
+    /// Rejects the step if its peak (resident + transient) would exceed the cap.
     ///
     /// # Errors
     ///
-    /// Renvoie [`InferError::MemoryGuard`] si le plafond serait dépassé.
+    /// Returns [`InferError::MemoryGuard`] if the cap would be exceeded.
     pub(crate) fn check(&self, guard: Option<&MemoryGuard>) -> Result<()> {
         match guard {
             Some(guard) => guard
@@ -129,9 +129,9 @@ impl LoadStage {
     }
 }
 
-/// Étapes du chargement, dans l'ordre de [`FlashNextWeights::load`] : mixer
-/// final, lm_head, PLE, une étape par couche, puis la tête MTP (`mtp.`) si le
-/// checkpoint en déclare une.
+/// Loading steps, in the order of [`FlashNextWeights::load`]: final mixer,
+/// lm_head, PLE, one step per layer, then the MTP head (`mtp.`) if the
+/// checkpoint declares one.
 pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
     let c = &ckpt.config;
     let mut stages = vec![
@@ -155,12 +155,12 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
 }
 
 impl FlashNextWeights {
-    /// Charge le tronc sur GPU, couche par couche, sous la garde mémoire.
+    /// Loads the trunk onto the GPU, layer by layer, under the memory guard.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture, de forme, d'upload Metal, ou
-    /// [`InferError::MemoryGuard`] si une couche dépasserait le plafond.
+    /// Returns a read, shape or Metal upload error, or
+    /// [`InferError::MemoryGuard`] if a layer would exceed the cap.
     pub(crate) fn load(
         executor: &MetalExecutor,
         ckpt: &Qwen4ExpCheckpoint,
@@ -173,7 +173,7 @@ impl FlashNextWeights {
         let next = |stages: &mut std::slice::Iter<'_, LoadStage>| -> Result<()> {
             stages
                 .next()
-                .ok_or_else(|| InferError::Config("plan de chargement incomplet".to_string()))?
+                .ok_or_else(|| InferError::Config("incomplete loading plan".to_string()))?
                 .check(guard)
         };
         next(&mut stages)?;
@@ -232,9 +232,7 @@ impl FlashNextWeights {
             });
         }
         if stages.next().is_some() {
-            return Err(InferError::Config(
-                "plan de chargement non épuisé".to_string(),
-            ));
+            return Err(InferError::Config("loading plan not exhausted".to_string()));
         }
         Ok(weights)
     }
@@ -253,11 +251,11 @@ impl FlashNextWeights {
             )
         };
         let inject = if inject {
-            // Buffer propre (bf16 → f32), lu par le kernel d'injection dédié.
+            // Dedicated buffer (bf16 → f32), read by the dedicated injection kernel.
             let data = ckpt.floats(&format!("{prefix}block_inject_weight.weight"))?;
             if data.len() != c.hc_count * c.hc_width() {
                 return Err(InferError::Shape(format!(
-                    "{prefix}block_inject_weight : {} valeurs",
+                    "{prefix}block_inject_weight: {} values",
                     data.len()
                 )));
             }
@@ -346,7 +344,7 @@ impl FlashNextWeights {
                         executor,
                         &one_plus(ckpt.floats(&format!("{a}k_norm.weight"))?),
                     ),
-                    // Mêmes fréquences que la référence CPU (`inv_freq` en f32).
+                    // Same frequencies as the CPU reference (`inv_freq` in f32).
                     freqs: f32_buffer(
                         executor,
                         &crate::rope::inv_freq(c.rotary_dim, c.rope_theta as f32),
@@ -423,7 +421,7 @@ impl FlashNextWeights {
         )?;
         let a_log = ckpt.floats(&format!("{l}A_log"))?;
         let dt_bias = ckpt.floats(&format!("{l}dt_bias"))?;
-        // Gain direct `w` (Qwen4ExpTextRMSNormGated), sans ajout de 1.
+        // Direct gain `w` (Qwen4ExpTextRMSNormGated), without adding 1.
         let norm = ckpt.floats(&format!("{l}norm.weight"))?;
         let resolved =
             executor.resolve_linear_attn_resident_dense_weights(LinearAttnResidentWeights {

@@ -1,9 +1,9 @@
-// Primitives Metal de Flash-Next (`qwen4_exp`) aux formes réelles du modèle.
+// Metal primitives of Flash-Next (`qwen4_exp`) at the real model shapes.
 
-/// DeltaNet Flash-Next pas à pas sur Metal (16 têtes K, 48 têtes V, dk = dv = 128,
-/// conv k4) contre l'oracle naïf : sorties à chaque pas **et** état récurrent
-/// final. La moitié des têtes clés a des q/k de très faible norme (Σx² ~ ε),
-/// ce qui distingue `x/√(Σx²+ε)` de l'unité RMS `x/√(Σx²+d·ε)`.
+/// Flash-Next DeltaNet step by step on Metal (16 K heads, 48 V heads, dk = dv = 128,
+/// conv k4) against the naive oracle: outputs at every step **and** the final
+/// recurrent state. Half of the key heads have very low-norm q/k (Σx² ~ ε),
+/// which tells `x/√(Σx²+ε)` apart from the RMS unit `x/√(Σx²+d·ε)`.
 #[test]
 fn flash_next_linear_attn_resident_steps_match_naive_oracle_at_real_heads() -> Result<()> {
     use crate::linear_attention::tests::{naive_flash_next, DeterministicF32};
@@ -27,7 +27,7 @@ fn flash_next_linear_attn_resident_steps_match_naive_oracle_at_real_heads() -> R
     let conv_dim = 2 * key_dim + value_dim;
     let mut rng = DeterministicF32::new(0xf1a5_4e57);
     let mut w_qkv = rng.fill(conv_dim * hidden, -0.12, 0.12);
-    // Têtes clés 0..8 de q et de k : amplitude ~1e-4, Σx² comparable à ε.
+    // Key heads 0..8 of q and k: amplitude ~1e-4, Σx² comparable to ε.
     for part in [0, key_dim] {
         let rows = part..part + 8 * 128;
         for value in &mut w_qkv[rows.start * hidden..rows.end * hidden] {
@@ -99,13 +99,16 @@ fn flash_next_linear_attn_resident_steps_match_naive_oracle_at_real_heads() -> R
         &x, seq, hidden, &w, &conv, &a_log, &dt_bias, &norm, config, true,
     );
     let (out_err, _) = crate::qwen4_exp::math::relative_error(&got, &expected);
-    assert!(out_err <= 1.0e-5, "sorties : erreur relative {out_err}");
-    let state = state.expect("invariant: état alloué au premier pas");
+    assert!(out_err <= 1.0e-5, "outputs: relative error {out_err}");
+    let state = state.expect("invariant: state allocated at the first step");
     let ssm = read_f32_buffer(&state.ssm, ssm_len)?;
     let (state_err, _) = crate::qwen4_exp::math::relative_error(&ssm, &expected_state);
-    assert!(state_err <= 1.0e-5, "état récurrent : erreur relative {state_err}");
+    assert!(
+        state_err <= 1.0e-5,
+        "recurrent state: relative error {state_err}"
+    );
 
-    // L'unité RMS (variante Qwen) s'écarte nettement sur les têtes de faible norme.
+    // The RMS unit (Qwen variant) deviates clearly on the low-norm heads.
     let mut legacy_state = None;
     let legacy_spec = LinearAttentionStepSpec {
         l2_qk_sigmoid_gate: false,
@@ -130,13 +133,16 @@ fn flash_next_linear_attn_resident_steps_match_naive_oracle_at_real_heads() -> R
     )?;
     let (legacy_err, _) =
         crate::qwen4_exp::math::relative_error(legacy.data(), &expected[..hidden]);
-    assert!(legacy_err > 1.0e-2, "variante Qwen indiscernable : {legacy_err}");
+    assert!(
+        legacy_err > 1.0e-2,
+        "variante Qwen indiscernable : {legacy_err}"
+    );
     Ok(())
 }
 
-/// Matmuls résidents aux formes réelles de Flash-Next dont `in_dim` sort du cas
-/// aligné 512, plus la tête u6 : routage attendu et sortie contre le CPU
-/// (poids déquantifiés, accumulation f64).
+/// Resident matmuls at the real Flash-Next shapes whose `in_dim` falls outside the
+/// 512-aligned case, plus the u6 head: expected routing and output against the CPU
+/// (dequantized weights, f64 accumulation).
 #[test]
 fn flash_next_resident_qmv_real_shapes_route_and_match_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -145,11 +151,23 @@ fn flash_next_resident_qmv_real_shapes_route_and_match_cpu() -> Result<()> {
     let cases: [(&str, usize, usize, usize, AffineMatmulKernel); 4] = [
         // hc Down `[320, 10240]` : in 10240 % 512 = 0, qmv u8 fast ordinaire.
         ("hc_down", 320, 10_240, 8, AffineMatmulKernel::FastQmvU8),
-        // hc Up `[10240, 320]` : in 320 % 512 ≠ 0, qmv u8 aligné 64.
-        ("hc_up", 10_240, 320, 8, AffineMatmulKernel::FastQmvU8Align64),
-        // Down de l'expert partagé `[2560, 640]` : aligné 64.
-        ("shared_down", 2560, 640, 8, AffineMatmulKernel::FastQmvU8Align64),
-        // lm_head `[248320, 2560]` en u6.
+        // hc Up `[10240, 320]`: in 320 % 512 ≠ 0, 64-aligned u8 qmv.
+        (
+            "hc_up",
+            10_240,
+            320,
+            8,
+            AffineMatmulKernel::FastQmvU8Align64,
+        ),
+        // Shared expert Down `[2560, 640]`: 64-aligned.
+        (
+            "shared_down",
+            2560,
+            640,
+            8,
+            AffineMatmulKernel::FastQmvU8Align64,
+        ),
+        // lm_head `[248320, 2560]` in u6.
         ("lm_head", 248_320, 2560, 6, AffineMatmulKernel::FastQmvU6),
     ];
     for (label, out_dim, in_dim, bits, expected) in cases {
@@ -158,43 +176,60 @@ fn flash_next_resident_qmv_real_shapes_route_and_match_cpu() -> Result<()> {
         } else {
             test_affine_varied_u8(out_dim, in_dim)?
         };
-        let routed = executor.select_resident_affine_matmul_kernel(1, in_dim, out_dim, 64, bits, false);
+        let routed =
+            executor.select_resident_affine_matmul_kernel(1, in_dim, out_dim, 64, bits, false);
         assert_eq!(
             std::mem::discriminant(&routed),
             std::mem::discriminant(&expected),
-            "{label}: noyau {routed:?}, attendu {expected:?}"
+            "{label}: kernel {routed:?}, expected {expected:?}"
         );
         let lhs = varied_row(in_dim, 211);
         let dense = weight.dequantize()?;
         let cpu: Vec<f32> = dense
             .data()
             .chunks_exact(in_dim)
-            .map(|row| row.iter().zip(&lhs).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32)
+            .map(|row| {
+                row.iter()
+                    .zip(&lhs)
+                    .map(|(w, x)| f64::from(*w) * f64::from(*x))
+                    .sum::<f64>() as f32
+            })
             .collect();
-        let buffers = executor
-            .resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(weight), "flash_next_qmv")?;
+        let buffers = executor.resolve_linear_weight_buffers(
+            &LinearWeight::AffineQuantized(weight),
+            "flash_next_qmv",
+        )?;
         let lhs_buf = executor.upload_f32_buffer(&lhs, "flash_next_qmv_lhs")?;
         let out_buf = executor.uncached_f32_buffer(out_dim, "flash_next_qmv_out")?;
         let command_buffer = executor.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
-        let written =
-            executor.encode_matmul_weight_buffers(encoder, &lhs_buf, 1, in_dim, &buffers, &out_buf, false)?;
+        let written = executor.encode_matmul_weight_buffers(
+            encoder, &lhs_buf, 1, in_dim, &buffers, &out_buf, false,
+        )?;
         assert_eq!(written, out_dim, "{label}");
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
         let gpu = read_f32_buffer(&out_buf, out_dim)?;
         let (err, max) = crate::qwen4_exp::math::relative_error(&gpu, &cpu);
-        assert!(err <= 1.0e-5, "{label}: erreur relative {err} (max {max})");
+        assert!(err <= 1.0e-5, "{label}: relative error {err} (max {max})");
     }
     Ok(())
 }
 
-/// Experts u4 distincts à faible coût : packed commun, échelles et biais
-/// propres à chaque expert (bf16-représentables).
+/// Distinct u4 experts at low cost: shared packed data, per-expert scales and biases
+/// (bf16-representable).
 fn flash_next_expert_u4(base: &AffineQuantizedTensor, expert: usize) -> Result<Linear> {
     let factor = 1.0 + expert as f32 / 300.0;
-    let scales: Vec<f32> = base.scales_f32().iter().map(|s| bf16_round(s * factor)).collect();
-    let biases: Vec<f32> = base.biases_f32().iter().map(|b| bf16_round(b * factor)).collect();
+    let scales: Vec<f32> = base
+        .scales_f32()
+        .iter()
+        .map(|s| bf16_round(s * factor))
+        .collect();
+    let biases: Vec<f32> = base
+        .biases_f32()
+        .iter()
+        .map(|b| bf16_round(b * factor))
+        .collect();
     let shape = base.scales_shape().to_vec();
     Linear::from_weight(
         LinearWeight::AffineQuantized(AffineQuantizedTensor::new(
@@ -209,10 +244,10 @@ fn flash_next_expert_u4(base: &AffineQuantizedTensor, expert: usize) -> Result<L
     )
 }
 
-/// MoE résident Flash-Next : 512 experts, top-10, intermédiaire 640 (queue du
-/// down hors alignement 512), routeur et gate partagée denses (copies bf16),
-/// expert partagé, résiduel. Oracle CPU : softmax f32 sur les 512 logits, top-10
-/// renormalisé (`norm_topk_prob`), experts déquantifiés, `σ(gate)·partagé`.
+/// Flash-Next resident MoE: 512 experts, top-10, intermediate 640 (down
+/// tail outside the 512 alignment), dense router and shared gate (bf16 copies),
+/// shared expert, residual. CPU oracle: f32 softmax over the 512 logits, top-10
+/// renormalized (`norm_topk_prob`), dequantized experts, `σ(gate)·shared`.
 #[test]
 fn flash_next_moe_512_top10_inter640_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -248,7 +283,10 @@ fn flash_next_moe_512_top10_inter640_matches_cpu() -> Result<()> {
         LinearWeight::Dense(Tensor::from_vec(vec![experts_n, hidden], router_w.clone())?),
         None,
     )?;
-    let gate_w: Vec<f32> = varied_row(hidden, 977).iter().map(|v| bf16_round(v * 0.02)).collect();
+    let gate_w: Vec<f32> = varied_row(hidden, 977)
+        .iter()
+        .map(|v| bf16_round(v * 0.02))
+        .collect();
     let shared_gate = Linear::from_weight(
         LinearWeight::Dense(Tensor::from_vec(vec![1, hidden], gate_w.clone())?),
         None,
@@ -258,14 +296,25 @@ fn flash_next_moe_512_top10_inter640_matches_cpu() -> Result<()> {
     let residual = varied_row(hidden, 733);
 
     // Oracle CPU.
-    let dot = |w: &[f32], v: &[f32]| w.iter().zip(v).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
-    let logits: Vec<f32> = router_w.chunks_exact(hidden).map(|w| dot(w, &x) as f32).collect();
+    let dot = |w: &[f32], v: &[f32]| {
+        w.iter()
+            .zip(v)
+            .map(|(a, b)| f64::from(*a) * f64::from(*b))
+            .sum::<f64>()
+    };
+    let logits: Vec<f32> = router_w
+        .chunks_exact(hidden)
+        .map(|w| dot(w, &x) as f32)
+        .collect();
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let probs: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
     let mut order: Vec<usize> = (0..experts_n).collect();
     order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
     let margin = probs[order[top_k - 1]] - probs[order[top_k]];
-    assert!(margin > 1.0e-4 * probs[order[0]], "fixture à quasi-égalité au seuil : {margin}");
+    assert!(
+        margin > 1.0e-4 * probs[order[0]],
+        "fixture with a near-tie at the threshold: {margin}"
+    );
     let chosen = &order[..top_k];
     let total: f32 = chosen.iter().map(|&e| probs[e]).sum();
     let row = Tensor::from_vec(vec![1, hidden], x.clone())?;
@@ -287,55 +336,85 @@ fn flash_next_moe_512_top10_inter640_matches_cpu() -> Result<()> {
     let encoder = command_buffer.new_compute_command_encoder();
     let mut owned = Vec::new();
     executor.encode_moe_shared_buffers(
-        encoder, &mut owned, &input, Some(&res), &out, hidden, &weights, top_k,
+        encoder,
+        &mut owned,
+        &input,
+        Some(&res),
+        &out,
+        hidden,
+        &weights,
+        top_k,
     )?;
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
     let gpu = read_f32_buffer(&out, hidden)?;
     let (err, max_abs) = crate::qwen4_exp::math::relative_error(&gpu, &expected);
-    assert!(err <= 1.0e-5, "MoE 512/top-10 : erreur relative {err} (max {max_abs})");
+    assert!(
+        err <= 1.0e-5,
+        "MoE 512/top-10: relative error {err} (max {max_abs})"
+    );
 
-    // Routage imposé (oracles) : le top-10 naturel, donné dans le désordre,
-    // redonne la même sortie ; un autre ensemble suit le CPU sur cet ensemble.
+    // Forced routing (oracles): the natural top-10, given out of order,
+    // gives the same output; another set follows the CPU on that set.
     let run_forced = |experts: Vec<u32>| -> Result<Vec<f32>> {
         crate::metal_backend::force_next_topk(experts);
         let command_buffer = executor.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let mut owned = Vec::new();
         executor.encode_moe_shared_buffers(
-            encoder, &mut owned, &input, Some(&res), &out, hidden, &weights, top_k,
+            encoder,
+            &mut owned,
+            &input,
+            Some(&res),
+            &out,
+            hidden,
+            &weights,
+            top_k,
         )?;
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
-        assert!(!crate::metal_backend::forced_topk_pending(), "imposition non consommée");
+        assert!(
+            !crate::metal_backend::forced_topk_pending(),
+            "forced routing not consumed"
+        );
         read_f32_buffer(&out, hidden)
     };
     let mut natural: Vec<u32> = chosen.iter().map(|&e| e as u32).collect();
     natural.reverse();
-    assert_eq!(run_forced(natural)?, gpu, "top-10 naturel imposé");
-    let other: Vec<usize> = order[..top_k - 1].iter().chain([&order[top_k + 5]]).copied().collect();
+    assert_eq!(run_forced(natural)?, gpu, "forced natural top-10");
+    let other: Vec<usize> = order[..top_k - 1]
+        .iter()
+        .chain([&order[top_k + 5]])
+        .copied()
+        .collect();
     let other_total: f32 = other.iter().map(|&e| probs[e]).sum();
     let mut expected_other = residual.clone();
     for &e in &other {
         let y = mlp(&experts[e])?;
         let p = probs[e] / other_total;
-        expected_other.iter_mut().zip(&y).for_each(|(o, v)| *o += p * v);
+        expected_other
+            .iter_mut()
+            .zip(&y)
+            .for_each(|(o, v)| *o += p * v);
     }
     let y = mlp(&shared)?;
-    expected_other.iter_mut().zip(&y).for_each(|(o, v)| *o += s * v);
+    expected_other
+        .iter_mut()
+        .zip(&y)
+        .for_each(|(o, v)| *o += s * v);
     let forced = run_forced(other.iter().map(|&e| e as u32).collect())?;
     let (err, _) = crate::qwen4_exp::math::relative_error(&forced, &expected_other);
-    assert!(err <= 1.0e-5, "routage imposé : erreur relative {err}");
+    assert!(err <= 1.0e-5, "forced routing: relative error {err}");
     let (gap, _) = crate::qwen4_exp::math::relative_error(&forced, &gpu);
-    assert!(gap > 1.0e-4, "l'imposition n'a pas changé la sortie : {gap}");
+    assert!(gap > 1.0e-4, "forcing did not change the output: {gap}");
     Ok(())
 }
 
-/// Segments du MoE Flash-Next aux formes réelles (512 experts u4, hidden 2560,
-/// intermédiaire 640, expert partagé u8, routeur f32 dense) : route, gate/up,
-/// down, combinaisons. Diagnostic de débit, machine libre.
+/// Flash-Next MoE segments at the real shapes (512 u4 experts, hidden 2560,
+/// intermediate 640, u8 shared expert, dense f32 router): route, gate/up,
+/// down, combinations. Throughput diagnostic, idle machine.
 #[test]
-#[ignore = "diagnostic de débit, machine libre"]
+#[ignore = "throughput diagnostic, idle machine"]
 fn bench_flash_next_moe_segments_at_real_dims() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -356,16 +435,29 @@ fn bench_flash_next_moe_segments_at_real_dims() -> Result<()> {
         })
         .collect::<Result<_>>()?;
     let u8_linear = |rows, cols| -> Result<Linear> {
-        Linear::from_weight(LinearWeight::AffineQuantized(test_affine_varied_u8(rows, cols)?), None)
+        Linear::from_weight(
+            LinearWeight::AffineQuantized(test_affine_varied_u8(rows, cols)?),
+            None,
+        )
     };
-    let shared = GatedMlp::new(u8_linear(inter, hidden)?, u8_linear(inter, hidden)?, u8_linear(hidden, inter)?);
+    let shared = GatedMlp::new(
+        u8_linear(inter, hidden)?,
+        u8_linear(inter, hidden)?,
+        u8_linear(hidden, inter)?,
+    );
     let mut rng = crate::linear_attention::tests::DeterministicF32::new(0x0b0e);
     let router = Linear::from_weight(
-        LinearWeight::Dense(Tensor::from_vec(vec![experts_n, hidden], rng.fill(experts_n * hidden, -0.05, 0.05))?),
+        LinearWeight::Dense(Tensor::from_vec(
+            vec![experts_n, hidden],
+            rng.fill(experts_n * hidden, -0.05, 0.05),
+        )?),
         None,
     )?;
     let shared_gate = Linear::from_weight(
-        LinearWeight::Dense(Tensor::from_vec(vec![1, hidden], rng.fill(hidden, -0.02, 0.02))?),
+        LinearWeight::Dense(Tensor::from_vec(
+            vec![1, hidden],
+            rng.fill(hidden, -0.02, 0.02),
+        )?),
         None,
     )?;
     let input = Tensor::from_vec(vec![1, hidden], rng.fill(hidden, -1.0, 1.0))?;
@@ -378,15 +470,23 @@ fn bench_flash_next_moe_segments_at_real_dims() -> Result<()> {
         empty()?;
     }
     let overhead_ms = started.elapsed().as_secs_f64() * 1e3 / 64.0;
-    let report = executor.profile_moe_shared_segments(&input, &router, &experts, 10, &shared, &shared_gate, overhead_ms)?;
+    let report = executor.profile_moe_shared_segments(
+        &input,
+        &router,
+        &experts,
+        10,
+        &shared,
+        &shared_gate,
+        overhead_ms,
+    )?;
     eprintln!("{report}");
     Ok(())
 }
 
-/// Morceaux du MoE Flash-Next, 200 appels par command buffer (temps mural par
-/// appel) : routeur f32 dense `[512, 2560]`, top-10 softmax, MoE complet.
+/// Pieces of the Flash-Next MoE, 200 calls per command buffer (wall time per
+/// call): dense f32 router `[512, 2560]`, top-10 softmax, full MoE.
 #[test]
-#[ignore = "diagnostic de débit, machine libre"]
+#[ignore = "throughput diagnostic, idle machine"]
 fn bench_flash_next_moe_pieces_in_one_command_buffer() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -407,14 +507,27 @@ fn bench_flash_next_moe_pieces_in_one_command_buffer() -> Result<()> {
         })
         .collect::<Result<_>>()?;
     let u8_linear = |rows, cols| -> Result<Linear> {
-        Linear::from_weight(LinearWeight::AffineQuantized(test_affine_varied_u8(rows, cols)?), None)
+        Linear::from_weight(
+            LinearWeight::AffineQuantized(test_affine_varied_u8(rows, cols)?),
+            None,
+        )
     };
-    let shared = GatedMlp::new(u8_linear(inter, hidden)?, u8_linear(inter, hidden)?, u8_linear(hidden, inter)?);
+    let shared = GatedMlp::new(
+        u8_linear(inter, hidden)?,
+        u8_linear(inter, hidden)?,
+        u8_linear(hidden, inter)?,
+    );
     let mut rng = crate::linear_attention::tests::DeterministicF32::new(0x0b0f);
-    let router_w = Tensor::from_vec(vec![experts_n, hidden], rng.fill(experts_n * hidden, -0.05, 0.05))?;
+    let router_w = Tensor::from_vec(
+        vec![experts_n, hidden],
+        rng.fill(experts_n * hidden, -0.05, 0.05),
+    )?;
     let router = Linear::from_weight(LinearWeight::Dense(router_w), None)?;
     let shared_gate = Linear::from_weight(
-        LinearWeight::Dense(Tensor::from_vec(vec![1, hidden], rng.fill(hidden, -0.02, 0.02))?),
+        LinearWeight::Dense(Tensor::from_vec(
+            vec![1, hidden],
+            rng.fill(hidden, -0.02, 0.02),
+        )?),
         None,
     )?;
     let weights = executor.resolve_moe_shared_weights(&router, &experts, &shared, &shared_gate)?;
@@ -425,7 +538,12 @@ fn bench_flash_next_moe_pieces_in_one_command_buffer() -> Result<()> {
     let scores = executor.uncached_f32_buffer(16, "bench_moe_scores")?;
     let out = executor.uncached_f32_buffer(hidden, "bench_moe_out")?;
     let reps = 200;
-    let time = |label: &str, encode: &dyn Fn(&metal::ComputeCommandEncoderRef, &mut Vec<metal::Buffer>) -> Result<()>| -> Result<()> {
+    let time = |label: &str,
+                encode: &dyn Fn(
+        &metal::ComputeCommandEncoderRef,
+        &mut Vec<metal::Buffer>,
+    ) -> Result<()>|
+     -> Result<()> {
         for warm in [true, false] {
             let command_buffer = executor.queue.new_command_buffer();
             let encoder = command_buffer.new_compute_command_encoder();
@@ -437,13 +555,18 @@ fn bench_flash_next_moe_pieces_in_one_command_buffer() -> Result<()> {
             let started = std::time::Instant::now();
             commit_and_wait(command_buffer)?;
             if !warm {
-                eprintln!("{label:28} {:8.2} µs/appel", started.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                eprintln!(
+                    "{label:28} {:8.2} µs/appel",
+                    started.elapsed().as_secs_f64() * 1e6 / reps as f64
+                );
             }
         }
         Ok(())
     };
     time("routeur f32 [512, 2560]", &|e, _| {
-        executor.encode_matmul_weight_buffers(e, &input, 1, hidden, &router_buffers, &logits, false).map(|_| ())
+        executor
+            .encode_matmul_weight_buffers(e, &input, 1, hidden, &router_buffers, &logits, false)
+            .map(|_| ())
     })?;
     time("top-10 softmax (512)", &|e, owned| {
         executor.encode_topk_softmax(e, owned, &logits, &indices, &scores, experts_n, 10)
@@ -454,15 +577,19 @@ fn bench_flash_next_moe_pieces_in_one_command_buffer() -> Result<()> {
     Ok(())
 }
 
-/// Le top-k large rend les mêmes indices et scores, bit à bit, que le kernel
-/// parallèle de référence : logits aléatoires, égalités massives (ordre par
-/// indice), valeurs non finies, effectifs 257 à 1024 et top-k 1 à 16.
+/// The wide top-k returns the same indices and scores, bit for bit, as the
+/// reference parallel kernel: random logits, massive ties (order by
+/// index), non-finite values, sizes 257 to 1024 and top-k 1 to 16.
 #[test]
 fn topk_softmax_wide_matches_parallel_bitwise() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    let run = |pipeline: &metal::ComputePipelineState, width: u64, logits: &[f32], topk: usize| -> Result<(Vec<u32>, Vec<f32>)> {
+    let run = |pipeline: &metal::ComputePipelineState,
+               width: u64,
+               logits: &[f32],
+               topk: usize|
+     -> Result<(Vec<u32>, Vec<f32>)> {
         let input = executor.buffer_from_slice(logits, "topk_wide_in")?;
         let indices = executor.uncached_f32_buffer(16, "topk_wide_idx")?;
         let scores = executor.uncached_f32_buffer(16, "topk_wide_scores")?;
@@ -476,9 +603,16 @@ fn topk_softmax_wide_matches_parallel_bitwise() -> Result<()> {
         encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(width, 1, 1));
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
-        Ok((read_u32_buffer(&indices, topk)?, read_f32_buffer(&scores, topk)?))
+        Ok((
+            read_u32_buffer(&indices, topk)?,
+            read_f32_buffer(&scores, topk)?,
+        ))
     };
-    if executor.topk_softmax_wide_f32.max_total_threads_per_threadgroup() < 1024 {
+    if executor
+        .topk_softmax_wide_f32
+        .max_total_threads_per_threadgroup()
+        < 1024
+    {
         eprintln!("skip: pipeline top-k large sous 1024 threads");
         return Ok(());
     }
@@ -487,19 +621,19 @@ fn topk_softmax_wide_matches_parallel_bitwise() -> Result<()> {
     for (count, topk) in [(512, 10), (257, 1), (1024, 16), (700, 8), (512, 16)] {
         cases.push((rng.fill(count, -4.0, 4.0), topk));
     }
-    // Égalités massives au seuil : 40 logits identiques.
+    // Massive ties at the threshold: 40 identical logits.
     let mut ties = rng.fill(512, -4.0, 0.0);
     for i in (3..512).step_by(12) {
         ties[i] = 1.5;
     }
     cases.push((ties, 10));
-    // Valeurs non finies : NaN et −∞ jamais retenus, +∞ en tête.
+    // Non-finite values: NaN and −∞ never kept, +∞ first.
     let mut odd = rng.fill(512, -1.0, 1.0);
     odd[7] = f32::NAN;
     odd[100] = f32::NEG_INFINITY;
     odd[300] = f32::INFINITY;
     cases.push((odd, 10));
-    // Moins de candidats que de places : sentinelles identiques.
+    // Fewer candidates than slots: identical sentinels.
     let mut sparse = vec![f32::NEG_INFINITY; 300];
     sparse[5] = 0.5;
     sparse[250] = 0.25;
@@ -511,8 +645,8 @@ fn topk_softmax_wide_matches_parallel_bitwise() -> Result<()> {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&wide.1), bits(&reference.1), "scores, cas {case}");
     }
-    // Routage : `encode_topk_softmax` à 512 / top-10 prend le chemin large et
-    // rend le même résultat que le kernel de référence.
+    // Routing: `encode_topk_softmax` at 512 / top-10 takes the wide path and
+    // returns the same result as the reference kernel.
     let logits = &cases[0].0;
     let input = executor.buffer_from_slice(logits, "topk_route_in")?;
     let indices = executor.uncached_f32_buffer(16, "topk_route_idx")?;
@@ -523,8 +657,15 @@ fn topk_softmax_wide_matches_parallel_bitwise() -> Result<()> {
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
     let reference = run(&executor.topk_softmax_f32, 32, logits, 10)?;
-    assert_eq!(read_u32_buffer(&indices, 10)?, reference.0, "routage : indices");
-    let routed: Vec<u32> = read_f32_buffer(&scores, 10)?.iter().map(|x| x.to_bits()).collect();
+    assert_eq!(
+        read_u32_buffer(&indices, 10)?,
+        reference.0,
+        "routage : indices"
+    );
+    let routed: Vec<u32> = read_f32_buffer(&scores, 10)?
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
     let expected: Vec<u32> = reference.1.iter().map(|x| x.to_bits()).collect();
     assert_eq!(routed, expected, "routage : scores");
     Ok(())

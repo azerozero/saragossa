@@ -1,36 +1,36 @@
-//! Positions lues sur GPU pour RoPE, append KV et SDPA decode.
+//! GPU-read positions for RoPE, KV append and SDPA decode.
 //!
-//! Contrat : `ctrl[slot]` (u32) contient la position `P` de la ligne 0 au
-//! moment où le GPU exécute la couche. La ligne `row` est rotée à `P + row + rope_delta`,
-//! écrite dans le KV à `P + row` et attend sur `P + row + 1` lignes. `len` hôte
-//! du KV n'est ni lu ni modifié : l'appelant le resynchronise une seule fois
-//! après le bloc (`FullAttentionMetalState::truncate(position_finale)`).
+//! Contract: `ctrl[slot]` (u32) holds the position `P` of row 0 at the moment
+//! the GPU runs the layer. Row `row` is rotated at `P + row + rope_delta`,
+//! written into the KV at `P + row` and attends over `P + row + 1` rows. The
+//! host `len` of the KV is neither read nor modified: the caller resyncs it
+//! once after the block (`FullAttentionMetalState::truncate(final_position)`).
 //!
-//! `max_position` est une borne hôte de `ctrl[slot]` sur tout le bloc. Elle
-//! dimensionne la capacité (`max_position + rows <= capacity`, vérifié avant
-//! tout dispatch) et la grille 2-passes ; le GPU borne aussi `ctrl[slot]` à
-//! `max_position` (aucune écriture hors capacité si le contrat est violé).
+//! `max_position` is a host bound on `ctrl[slot]` over the whole block. It
+//! sizes the capacity (`max_position + rows <= capacity`, checked before any
+//! dispatch) and the 2-pass grid; the GPU also clamps `ctrl[slot]` to
+//! `max_position` (no write beyond capacity if the contract is violated).
 //!
-//! Les kernels SDPA/RoPE existants sont réutilisés tels quels : leurs `dims`
-//! `constant uint4` sont liés à un buffer écrit sur GPU (`gpu_position_params`)
-//! au lieu de `set_bytes`. Seul l'append exige un kernel dédié
-//! (`copy_at_position_f32`), l'offset de binding étant fixé par le CPU.
+//! The existing SDPA/RoPE kernels are reused as is: their `constant uint4`
+//! `dims` are bound to a GPU-written buffer (`gpu_position_params`) instead
+//! of `set_bytes`. Only the append needs a dedicated kernel
+//! (`copy_at_position_f32`), its binding offset being fixed by the CPU.
 //!
-//! Restrictions explicites (repli parent sinon) : KV f32, pas de fenêtre
-//! glissante (`window_start == 0`), `rows <= GPU_POSITION_MAX_ROWS`.
+//! Explicit restrictions (otherwise fall back to the parent path): f32 KV, no
+//! sliding window (`window_start == 0`), `rows <= GPU_POSITION_MAX_ROWS`.
 
 use super::kernels::compile_kernel;
 use super::utils::sdpa_2pass_blocks;
 use super::*;
 
-/// Nombre maximal de lignes par couche (templates passés par `set_bytes` ≤ 4 Ko).
+/// Maximum rows per layer (templates passed by `set_bytes` are <= 4 KB).
 pub(crate) const GPU_POSITION_MAX_ROWS: usize = 16;
-/// Entrées de paramètres par ligne : RoPE q, RoPE k, SDPA, SDPA 2-passes.
+/// Parameter entries per row: RoPE q, RoPE k, SDPA, SDPA 2-pass.
 const ENTRIES_PER_ROW: usize = 4;
-/// Pas d'une entrée en u32 (256 octets : alignement des offsets `constant`).
+/// Stride of one entry in u32 (256 bytes: alignment of `constant` offsets).
 const PARAM_STRIDE_U32: usize = 64;
 const PARAM_STRIDE_BYTES: u64 = (PARAM_STRIDE_U32 * 4) as u64;
-/// Valeur de `lane` qui laisse le template inchangé.
+/// `lane` value that leaves the template unchanged.
 const NO_LANE: u32 = 4;
 
 const GPU_POSITION_KERNELS: &str = r#"
@@ -39,7 +39,7 @@ using namespace metal;
 
 struct GpuPositionTemplate {
     uint4 base;
-    uint4 meta; // x = composante remplacée, y = ajout, z = valeur maximale
+    uint4 meta; // x = replaced component, y = addend, z = max value
 };
 
 kernel void gpu_position_params(
@@ -54,7 +54,7 @@ kernel void gpu_position_params(
     uint4 v = t.base;
     if (t.meta.x < 4u) {
         const uint token_position = min(ctrl[cfg.x], t.meta.z - t.meta.y) + t.meta.y;
-        // w est un delta signé, nul pour SDPA ; seul RoPE le transporte.
+        // w is a signed delta, zero for SDPA; only RoPE carries it.
         v[t.meta.x] = uint(max(0L, long(token_position) + long(as_type<int>(t.meta.w))));
     }
     device uint4* dst = (device uint4*)(params + i * 64u);
@@ -74,7 +74,7 @@ kernel void copy_at_position_f32(
 }
 "#;
 
-/// Position GPU d'un bloc : `ctrl[slot]` est la position de la ligne 0.
+/// GPU position of a block: `ctrl[slot]` is the position of row 0.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuPosition<'a> {
     pub ctrl: &'a BufferRef,
@@ -83,7 +83,7 @@ pub(crate) struct GpuPosition<'a> {
     pub rope_delta: i32,
 }
 
-/// Paramètre `constant uint4` : octets hôte ou buffer GPU.
+/// `constant uint4` parameter: host bytes or GPU buffer.
 #[derive(Clone, Copy)]
 pub(super) enum U32x4Param<'a> {
     Bytes([u32; 4]),
@@ -104,14 +104,14 @@ impl U32x4Param<'_> {
 }
 
 pub(super) fn to_u32(value: usize, label: &str) -> Result<u32> {
-    u32::try_from(value).map_err(|_| InferError::Dimension(format!("{label} hors u32")))
+    u32::try_from(value).map_err(|_| InferError::Dimension(format!("{label} outside u32")))
 }
 
-/// `dims` RoPE hôte `[heads, head_dim, rope_dims, position]` (chemin historique).
+/// Host RoPE `dims` `[heads, head_dim, rope_dims, position]` (legacy path).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si une valeur déborde `u32`.
+/// Returns an error if a value overflows `u32`.
 pub(super) fn rope_dims_param(
     num_heads: usize,
     head_dim: usize,
@@ -126,12 +126,12 @@ pub(super) fn rope_dims_param(
     ]))
 }
 
-/// Préconditions hôtes vérifiées avant tout dispatch d'un chemin position GPU.
+/// Host preconditions checked before any dispatch of a GPU position path.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur `Config` pour une configuration non couverte (repli
-/// parent) et `Dimension` pour une capacité insuffisante ou un débordement.
+/// Returns a `Config` error for an unsupported configuration (fall back to
+/// the parent path) and `Dimension` for insufficient capacity or an overflow.
 pub(crate) fn check_gpu_position_rows(
     capacity: usize,
     kv_dim: usize,
@@ -142,42 +142,42 @@ pub(crate) fn check_gpu_position_rows(
 ) -> Result<()> {
     if rows == 0 || rows > GPU_POSITION_MAX_ROWS {
         return Err(InferError::Config(format!(
-            "position GPU: rows={rows} hors [1, {GPU_POSITION_MAX_ROWS}]"
+            "GPU position: rows={rows} outside [1, {GPU_POSITION_MAX_ROWS}]"
         )));
     }
-    // Les kernels position GPU copient et lisent du f32 brut : bf16 et formats
-    // quantifiés reviennent au chemin parent (position hôte).
+    // The GPU position kernels copy and read raw f32: bf16 and quantized
+    // formats fall back to the parent path (host position).
     if kv_format != KvFormat::F32 {
         return Err(InferError::Config(format!(
-            "position GPU: KV {kv_format:?} non supporté (f32 seulement)"
+            "GPU position: KV {kv_format:?} not supported (f32 only)"
         )));
     }
     if window_start != 0 {
         return Err(InferError::Config(
-            "position GPU: fenêtre glissante non supportée".to_string(),
+            "GPU position: sliding window not supported".to_string(),
         ));
     }
     let end = max_position
         .checked_add(rows)
-        .ok_or_else(|| InferError::Dimension("position GPU: borne déborde".to_string()))?;
+        .ok_or_else(|| InferError::Dimension("GPU position: bound overflows".to_string()))?;
     if end > capacity {
         return Err(InferError::Dimension(format!(
-            "position GPU: max_position {max_position} + rows {rows} > capacité {capacity}"
+            "GPU position: max_position {max_position} + rows {rows} > capacity {capacity}"
         )));
     }
     let cells = capacity
         .checked_mul(kv_dim)
-        .ok_or_else(|| InferError::Dimension("position GPU: cellules KV débordent".to_string()))?;
-    to_u32(cells, "position GPU: cellules KV")?;
+        .ok_or_else(|| InferError::Dimension("GPU position: KV cells overflow".to_string()))?;
+    to_u32(cells, "GPU position: KV cells")?;
     Ok(())
 }
 
-/// Templates `[base(4), lane, add, max, delta_signé]` pour `rows` lignes, dans l'ordre
+/// Templates `[base(4), lane, add, max, signed_delta]` for `rows` rows, in the order
 /// RoPE q, RoPE k, SDPA `[q, kv, hd, len]`, SDPA 2-passes `[q, kv, len, blocks]`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si une dimension déborde `u32`.
+/// Returns an error if a dimension overflows `u32`.
 pub(crate) fn gpu_position_templates(
     q_heads: usize,
     kv_heads: usize,
@@ -189,13 +189,13 @@ pub(crate) fn gpu_position_templates(
 ) -> Result<Vec<[u32; 8]>> {
     if rows == 0 || rows > GPU_POSITION_MAX_ROWS || max_position > u32::MAX as usize - rows {
         return Err(InferError::Dimension(
-            "géométrie position GPU hors limites".into(),
+            "GPU position geometry out of bounds".into(),
         ));
     }
     let max_rope = i64::from(rope_delta) + max_position as i64;
     if max_rope < 0 || max_rope + rows as i64 > i64::from(u32::MAX) {
         return Err(InferError::Dimension(
-            "position GPU + delta RoPE hors u32".into(),
+            "GPU position + RoPE delta outside u32".into(),
         ));
     }
     let q = to_u32(q_heads, "position GPU q_heads")?;
@@ -220,7 +220,7 @@ pub(crate) fn gpu_position_templates(
     Ok(templates)
 }
 
-/// Oracle CPU du kernel `gpu_position_params`.
+/// CPU oracle of the `gpu_position_params` kernel.
 #[cfg(test)]
 pub(crate) fn gpu_position_params_cpu(templates: &[[u32; 8]], ctrl_value: u32) -> Vec<[u32; 4]> {
     templates
@@ -236,14 +236,14 @@ pub(crate) fn gpu_position_params_cpu(templates: &[[u32; 8]], ctrl_value: u32) -
         .collect()
 }
 
-/// Paramètres GPU d'une couche (`rows` lignes), vivants jusqu'à la fin de son encodage.
+/// GPU parameters of a layer (`rows` rows), alive until its encoding ends.
 pub(crate) struct GpuPositionRows<'a> {
     position: GpuPosition<'a>,
     params: ScratchLease,
     copy_at_position: ComputePipelineState,
 }
 
-/// Pipelines position GPU, compilés paresseusement : hors bloc MTP, aucun coût.
+/// GPU position pipelines, compiled lazily: no cost outside an MTP block.
 #[derive(Debug)]
 pub(super) struct GpuPositionKernels {
     params: ComputePipelineState,
@@ -280,7 +280,7 @@ impl<'a> GpuPositionRows<'a> {
         self.entry(row, 3)
     }
 
-    /// Buffer brut des paramètres (tests : comparaison à l'oracle CPU).
+    /// Raw parameter buffer (tests: comparison with the CPU oracle).
     #[cfg(test)]
     pub(super) fn params(&self) -> &GpuTensor {
         self.params.tensor()
@@ -303,16 +303,17 @@ impl DecodeResidentState {
         Ok(self.gpu_position_kernels.get_or_init(|| kernels))
     }
 
-    /// Vérifie les préconditions puis encode la génération des paramètres
-    /// position GPU des `rows` lignes d'une couche full-attn. Ni commit, ni wait.
+    /// Checks the preconditions, then encodes the generation of the GPU
+    /// position parameters for the `rows` rows of a full-attn layer. No commit,
+    /// no wait.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une précondition échoue (cf. [`check_gpu_position_rows`]),
-    /// si `slot` sort de `ctrl`, ou si les têtes diffèrent de celles du KV.
+    /// Returns an error if a precondition fails (see [`check_gpu_position_rows`]),
+    /// if `slot` is outside `ctrl`, or if the heads differ from the KV's.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: encoder + KV + position + dims RoPE"
+        reason = "Metal encoding: encoder + KV + position + RoPE dims"
     )]
     pub(crate) fn encode_gpu_position_rows<'a>(
         &self,
@@ -335,17 +336,17 @@ impl DecodeResidentState {
         )?;
         if q_heads != kv.q_heads() || kv_heads != kv.kv_heads() {
             return Err(InferError::Config(
-                "position GPU: têtes couche ≠ têtes KV".to_string(),
+                "GPU position: layer heads differ from KV heads".to_string(),
             ));
         }
         let ctrl_end = position
             .slot
             .checked_add(1)
             .and_then(|end| end.checked_mul(4))
-            .ok_or_else(|| InferError::Dimension("position GPU slot déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("GPU position slot overflows".to_string()))?;
         if ctrl_end as u64 > position.ctrl.length() {
             return Err(InferError::Dimension(format!(
-                "position GPU: slot {} hors ctrl ({} octets)",
+                "GPU position: slot {} outside ctrl ({} bytes)",
                 position.slot,
                 position.ctrl.length()
             )));

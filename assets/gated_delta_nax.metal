@@ -1,12 +1,12 @@
-// Copyright © 2026 Apple Inc. (MLX, licence MIT) — dérivé pour saragossa.
+// Copyright © 2026 Apple Inc. (MLX, MIT license), derived for saragossa.
 //
-// Gated delta NAX de MLX 0.32.4 (`gated_delta_update_nax.h`, noyau
-// `gated_delta_fused_nax`) figé en une source autonome : `kernels/utils.h` puis
-// les en-têtes `mlx/...` sont inlinés, les includes système (`<metal_stdlib>`,
-// MetalPerformancePrimitives) restent. Seul écart à l'amont : v est lu dans
-// `conv_out` [T, conv_dim] avec un pas de ligne `v_ld` (buffer 12) au lieu de
-// `Hv * Dv`. Régénération : inliner récursivement ces `#include "mlx/..."`
-// depuis `site-packages/mlx/include` et réappliquer `v_ld`.
+// Gated delta NAX from MLX 0.32.4 (`gated_delta_update_nax.h`, kernel
+// `gated_delta_fused_nax`) frozen into a standalone source: `kernels/utils.h` then
+// the `mlx/...` headers are inlined, the system includes (`<metal_stdlib>`,
+// MetalPerformancePrimitives) stay. Only deviation from upstream: v is read from
+// `conv_out` [T, conv_dim] with a row stride `v_ld` (buffer 12) instead of
+// `Hv * Dv`. Regeneration: recursively inline these `#include "mlx/..."`
+// from `site-packages/mlx/include` and reapply `v_ld`.
 
 // ---- mlx/backend/metal/kernels/utils.h
 // Copyright © 2023-2024 Apple Inc.
@@ -2643,9 +2643,9 @@ METAL_FUNC void row_sum(thread float* dst, const thread T& tile) {
 
 namespace mlx {
 namespace steel {
-// Les fragments ci-dessous exigent le layout MPP à précision relâchée.
-// Pour hv32, les trois produits hi*hi + hi*lo + lo*hi récupèrent les bits
-// perdus sans changer ce layout. hv48 garde exactement le produit historique.
+// The fragments below require the relaxed-precision MPP layout.
+// For hv32, the three products hi*hi + hi*lo + lo*hi recover the bits
+// lost without changing that layout. hv48 keeps exactly the historical product.
 template <mpp::tensor_ops::matmul2d_descriptor Desc, bool Compensated,
           typename A, typename B, typename C>
 METAL_FUNC void gdn_mma(thread A& a, thread B& b, thread C& c) {
@@ -3276,15 +3276,15 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt, bool Co
 }
 
 
-// Instanciation saragossa : prefill 27B (16 têtes clés, 48 têtes valeurs,
-// dk = dv = 128), entrées f32, morceaux de 16, sans checkpoint (inférence).
+// saragossa instantiation: 27B prefill (16 key heads, 48 value heads,
+// dk = dv = 128), f32 inputs, chunks of 16, no checkpoint (inference).
 template [[host_name("gated_delta_fused_nax_f32_dk128_dv128_hk16_hv48_c16")]]
 [[kernel]] decltype(gated_delta_fused_nax<float, 128, 128, 16, 48, 16, 1>)
 gated_delta_fused_nax<float, 128, 128, 16, 48, 16, 1>;
 
-// Qwen MoE : deux têtes valeurs par tête clé, produits compensés pour
-// maintenir y et état dans la borne de l’oracle, y compris à T >= 512.
-// Comme hv48, log(max(g, 1e-6)) borne les décroissances avant le scan.
+// Qwen MoE: two value heads per key head, compensated products to
+// keep y and state within the oracle bound, including at T >= 512.
+// As with hv48, log(max(g, 1e-6)) bounds the decays before the scan.
 template [[host_name("gated_delta_fused_nax_f32_dk128_dv128_hk16_hv32_c16")]]
 [[kernel]] decltype(gated_delta_fused_nax<float, 128, 128, 16, 32, 16, 1, true>)
 gated_delta_fused_nax<float, 128, 128, 16, 32, 16, 1, true>;

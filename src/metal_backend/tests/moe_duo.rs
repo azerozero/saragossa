@@ -1,7 +1,7 @@
-/// Oracle BIT-EXACT qmm2 ↔ qmv aligned (gate E2.2) : sur les shapes denses du
-/// 35B prod (qkv 9216×2048, o/out_proj 2048×4096, in_proj LA 12352×2048,
-/// lm_head réduit 24832×2048 — le plein vocab est couvert par l'oracle e2e),
-/// chaque ligne du qmm2 == la même ligne du qmv aligned, en BITS (pas 1e-4).
+/// BIT-EXACT oracle qmm2 ↔ qmv aligned (gate E2.2): on the dense shapes of the
+/// prod 35B (qkv 9216×2048, o/out_proj 2048×4096, in_proj LA 12352×2048,
+/// reduced lm_head 24832×2048; the full vocab is covered by the e2e oracle),
+/// each qmm2 row == the same qmv aligned row, in BITS (not 1e-4).
 #[test]
 fn qmm2_bitwise_matches_qmv_aligned_on_prod_shapes() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -12,7 +12,7 @@ fn qmm2_bitwise_matches_qmv_aligned_on_prod_shapes() -> Result<()> {
         (2048, 4096),
         (12352, 2048),
         (24832, 2048),
-        // Shared expert MoE (E2.3) : gate/up 512×2048, down 2048×512.
+        // Shared expert MoE (E2.3): gate/up 512×2048, down 2048×512.
         (512, 2048),
         (2048, 512),
     ] {
@@ -38,7 +38,7 @@ fn qmm2_bitwise_matches_qmv_aligned_on_prod_shapes() -> Result<()> {
 
         let command_buffer = executor.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
-        // Référence : qmv aligned batch=2 (2 lignes indépendantes, grille x=2).
+        // Reference: qmv aligned batch=2 (2 independent rows, grid x=2).
         encoder.set_compute_pipeline_state(&executor.affine_qmv_fast_aligned_u4_gs64_f32);
         encoder.set_buffer(0, Some(&lhs_buf), 0);
         encoder.set_buffer(1, Some(&packed), 0);
@@ -50,7 +50,7 @@ fn qmm2_bitwise_matches_qmv_aligned_on_prod_shapes() -> Result<()> {
             MTLSize::new(2, (out_dim as u64).div_ceil(8), 1),
             MTLSize::new(64, 1, 1),
         );
-        // Candidat : qmm2 (poids lus une fois, 2 lignes accumulées séparément).
+        // Candidate: qmm2 (weights read once, 2 rows accumulated separately).
         encoder.set_compute_pipeline_state(&executor.affine_qmm2_fast_aligned_u4_gs64_f32);
         encoder.set_buffer(0, Some(&lhs_buf), 0);
         encoder.set_buffer(1, Some(&packed), 0);
@@ -72,10 +72,10 @@ fn qmm2_bitwise_matches_qmv_aligned_on_prod_shapes() -> Result<()> {
     Ok(())
 }
 
-/// Oracle BIT-EXACT qmm2 u8 ↔ qmv u8 aligned (gate E2.2, modèles DWQ) : sur
-/// les shapes denses 8-bit du 35B prod, chaque ligne du qmm2 u8 == la même
-/// ligne du qmv u8 aligned, en bits. Vérifie aussi que le ROUTAGE batch=2
-/// 8-bit de `encode_matmul_weight_buffers` sélectionne bien le qmm2 u8.
+/// BIT-EXACT oracle qmm2 u8 ↔ qmv u8 aligned (gate E2.2, DWQ models): on
+/// the dense 8-bit shapes of the prod 35B, each qmm2 u8 row == the same
+/// qmv u8 aligned row, in bits. Also checks that the batch=2 ROUTING
+/// of 8-bit `encode_matmul_weight_buffers` does select the qmm2 u8.
 #[test]
 fn qmm2_u8_bitwise_matches_qmv_u8_aligned_on_prod_shapes() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -86,7 +86,7 @@ fn qmm2_u8_bitwise_matches_qmv_u8_aligned_on_prod_shapes() -> Result<()> {
         (2048, 4096),
         (12352, 2048),
         (24832, 2048),
-        // Router MoE (E2.3) : 256×2048 (8-bit dans le DWQ).
+        // MoE router (E2.3): 256×2048 (8-bit in the DWQ).
         (256, 2048),
     ] {
         for group_size in [64_usize, 128] {
@@ -103,7 +103,7 @@ fn qmm2_u8_bitwise_matches_qmv_u8_aligned_on_prod_shapes() -> Result<()> {
 
             let command_buffer = executor.queue.new_command_buffer();
             let encoder = command_buffer.new_compute_command_encoder();
-            // Candidat : routage batch=2 → qmm2 u8 (poids lus une fois).
+            // Candidate: batch=2 routing → qmm2 u8 (weights read once).
             let routed = executor.encode_matmul_weight_buffers(
                 encoder, &lhs_buf, 2, in_dim, &resolved, &out_route, false,
             )?;
@@ -281,10 +281,10 @@ fn moe_shared_rows_matches_solo_rows() -> Result<()> {
     Ok(())
 }
 
-/// Oracle BIT-EXACT dé-fusion shared expert (gate E2.3) : le fusé
-/// `gate_up_swiglu_fast` du solo == qmm2(gate) + qmm2(up) + swiglu élémentaire
-/// par ligne (l'expression silu est identique dans les deux kernels), sur la
-/// shape shared du 35B prod (512×2048, 4-bit gs64).
+/// BIT-EXACT oracle of the shared expert unfusing (gate E2.3): the solo
+/// fused `gate_up_swiglu_fast` == qmm2(gate) + qmm2(up) + elementwise swiglu
+/// per row (the silu expression is identical in both kernels), on the
+/// shared shape of the prod 35B (512×2048, 4-bit gs64).
 #[test]
 fn shared_expert_duo_bitwise_matches_fused_gate_up_swiglu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -295,11 +295,16 @@ fn shared_expert_duo_bitwise_matches_fused_gate_up_swiglu() -> Result<()> {
         &LinearWeight::AffineQuantized(test_affine_varied(out_dim, in_dim)?),
         "moe_duo_gate",
     )?;
-    // Poids up DIFFÉRENTS du gate (salt via u8 → distribution distincte).
+    // up weights DIFFERENT from gate (salt via u8 → distinct distribution).
     let up_affine = {
         let mut affine = test_affine_varied(out_dim, in_dim)?;
-        // Décale les scales pour différencier up de gate (déterministe).
-        let scales = affine.scales_f32().as_ref().iter().map(|s| s * 1.5).collect();
+        // Shifts the scales to tell up apart from gate (deterministic).
+        let scales = affine
+            .scales_f32()
+            .as_ref()
+            .iter()
+            .map(|s| s * 1.5)
+            .collect();
         affine = AffineQuantizedTensor::new(
             &[out_dim, in_dim / 8],
             affine.packed_data().to_vec(),
@@ -317,7 +322,7 @@ fn shared_expert_duo_bitwise_matches_fused_gate_up_swiglu() -> Result<()> {
         .resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(up_affine), "moe_duo_up")?;
     let rows = [varied_row(in_dim, 21), varied_row(in_dim, 22)];
 
-    // Duo : qmm2 gate + qmm2 up + swiglu élémentaire sur [2, out_dim].
+    // Duo: qmm2 gate + qmm2 up + elementwise swiglu on [2, out_dim].
     let mut lhs = rows[0].clone();
     lhs.extend_from_slice(&rows[1]);
     let lhs_buf = executor.upload_f32_buffer(&lhs, "moe_duo_lhs")?;
@@ -337,7 +342,7 @@ fn shared_expert_duo_bitwise_matches_fused_gate_up_swiglu() -> Result<()> {
     commit_and_wait(command_buffer)?;
     let duo = read_f32_buffer(&swiglu2, 2 * out_dim)?;
 
-    // Référence solo : kernel fusionné par ligne.
+    // Solo reference: fused kernel per row.
     for (index, row) in rows.iter().enumerate() {
         let row_buf = executor.upload_f32_buffer(row, "moe_duo_row")?;
         let fused_out = executor.uncached_f32_buffer(out_dim, "moe_duo_fused")?;
@@ -346,24 +351,21 @@ fn shared_expert_duo_bitwise_matches_fused_gate_up_swiglu() -> Result<()> {
         let engaged = executor.encode_gate_up_swiglu_fast_buffers(
             encoder, &row_buf, &gate, &up, &fused_out, in_dim,
         )?;
-        assert!(
-            engaged,
-            "le fusé gate_up_swiglu doit s'appliquer (4-bit gs64)"
-        );
+        assert!(engaged, "the fused gate_up_swiglu must apply (4-bit gs64)");
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
         let fused = read_f32_buffer(&fused_out, out_dim)?;
         assert_bits_equal(
             &duo[index * out_dim..(index + 1) * out_dim],
             &fused,
-            &format!("shared expert ligne {index}"),
+            &format!("shared expert row {index}"),
         );
     }
     Ok(())
 }
 
-/// Prédicats duo : éligibilité qmm2 (u4 ET u8, jamais Dense) et choix du norm
-/// en miroir du solo (rms_simd ssi le solo fusionne le prologue).
+/// Duo predicates: qmm2 eligibility (u4 AND u8, never Dense) and choice of the norm
+/// mirroring the solo (rms_simd iff the solo fuses the prologue).
 #[test]
 fn duo_predicates_follow_solo_routing() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -393,9 +395,9 @@ fn duo_predicates_follow_solo_routing() -> Result<()> {
     Ok(())
 }
 
-/// Oracle BIT-EXACT dé-fusion rms (gate E2.2) : `rms_norm_simd` (nouveau kernel,
-/// même réduction que le prologue fusionné) suivi du qmv == le kernel FUSIONNÉ
-/// `affine_qmv_rms_fast` (chemin solo prod du in_proj linear-attn), en bits.
+/// BIT-EXACT oracle of the rms unfusing (gate E2.2): `rms_norm_simd` (new kernel,
+/// same reduction as the fused prologue) followed by qmv == the FUSED kernel
+/// `affine_qmv_rms_fast` (prod solo path of the linear-attn in_proj), in bits.
 #[test]
 fn rms_simd_then_qmv_bitwise_matches_fused_rms_qmv() -> Result<()> {
     let (out_dim, in_dim) = (12352_usize, 2048_usize);
@@ -444,7 +446,7 @@ fn assert_rms_simd_then_qmv_bitwise_matches_fused(
     let fused = executor.encode_matmul_weight_buffers_rms_prologue(
         encoder, &x_buf, &gamma_buf, eps, in_dim, &weight, &out_fused,
     )?;
-    assert_eq!(fused, Some(out_dim), "le chemin fusionné doit s'appliquer");
+    assert_eq!(fused, Some(out_dim), "the fused path must apply");
     executor.encode_rms_norm_simd_rows(encoder, &x_buf, &gamma_buf, &normed, 1, in_dim, eps)?;
     let split_out = executor
         .encode_matmul_weight_buffers(encoder, &normed, 1, in_dim, &weight, &out_split, false)?;
@@ -458,10 +460,10 @@ fn assert_rms_simd_then_qmv_bitwise_matches_fused(
     Ok(())
 }
 
-/// Oracle BIT-EXACT dé-fusion qkv (gate E2.2) : `rms_norm_simd` rows=2 → qmm2
-/// == le kernel fusionné `affine_qkv_split_rms_qmv_fast` (chemin solo prod du
-/// qkv full-attn) par ligne — q/gate désinterleavés comparés via le remap
-/// d'index, k/v comparés sur la zone au-delà de `q_gate_dim`.
+/// BIT-EXACT oracle of the qkv unfusing (gate E2.2): `rms_norm_simd` rows=2 → qmm2
+/// == the fused kernel `affine_qkv_split_rms_qmv_fast` (prod solo path of the
+/// full-attn qkv) per row; q/gate deinterleaved and compared through the index
+/// remap, k/v compared on the zone beyond `q_gate_dim`.
 #[test]
 fn rms_simd_qmm2_bitwise_matches_fused_qkv_split() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -481,7 +483,7 @@ fn rms_simd_qmm2_bitwise_matches_fused_qkv_split() -> Result<()> {
     let gamma_buf = executor.upload_f32_buffer(&gamma, "qkv_bits_gamma")?;
     let rows = [varied_row(in_dim, 11), varied_row(in_dim, 13)];
 
-    // Chemin duo : les 2 lignes normées (rms simd) puis qmm2 → [2, out_dim].
+    // Duo path: the 2 normed rows (rms simd) then qmm2 → [2, out_dim].
     let mut lhs = rows[0].clone();
     lhs.extend_from_slice(&rows[1]);
     let lhs_buf = executor.upload_f32_buffer(&lhs, "qkv_bits_lhs")?;
@@ -497,7 +499,7 @@ fn rms_simd_qmm2_bitwise_matches_fused_qkv_split() -> Result<()> {
     commit_and_wait(command_buffer)?;
     let duo = read_f32_buffer(&qkv2, 2 * out_dim)?;
 
-    // Référence solo : kernel fusionné par ligne (q/gate scatter + k/v).
+    // Solo reference: fused kernel per row (q/gate scatter + k/v).
     for (index, row) in rows.iter().enumerate() {
         let row_buf = executor.upload_f32_buffer(row, "qkv_bits_row")?;
         let qkv_out = executor.uncached_f32_buffer(out_dim, "qkv_bits_qkv_solo")?;
@@ -509,11 +511,7 @@ fn rms_simd_qmm2_bitwise_matches_fused_qkv_split() -> Result<()> {
             encoder, &row_buf, &gamma_buf, eps, in_dim, &weight, &qkv_out, &q_out, &gate_out,
             q_heads, head_dim,
         )?;
-        assert_eq!(
-            fused,
-            Some(out_dim),
-            "le chemin qkv fusionné doit s'appliquer"
-        );
+        assert_eq!(fused, Some(out_dim), "the fused qkv path must apply");
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
 
@@ -527,17 +525,17 @@ fn rms_simd_qmm2_bitwise_matches_fused_qkv_split() -> Result<()> {
                 let q_val = solo_q[head * head_dim + col];
                 let gate_val = solo_gate[head * head_dim + col];
                 assert_bits_portable(q_val, duo_row[interleaved], &|| {
-                    format!("q divergent (ligne {index}, tête {head}, col {col})")
+                    format!("q mismatch (row {index}, head {head}, col {col})")
                 });
                 assert_bits_portable(gate_val, duo_row[interleaved + head_dim], &|| {
-                    format!("gate divergent (ligne {index}, tête {head}, col {col})")
+                    format!("gate mismatch (row {index}, head {head}, col {col})")
                 });
             }
         }
         assert_bits_equal(
             &duo_row[q_gate_dim..],
             &solo_kv[q_gate_dim..],
-            &format!("k/v ligne {index}"),
+            &format!("k/v row {index}"),
         );
     }
     Ok(())
@@ -603,12 +601,12 @@ fn rms_qmv_u8_bitwise_matches_fused_qkv_split() -> Result<()> {
             assert_eq!(
                 q_values[head * head_dim + col].to_bits(),
                 split_values[interleaved].to_bits(),
-                "q u8 divergent (tête {head}, col {col})"
+                "q u8 mismatch (head {head}, col {col})"
             );
             assert_eq!(
                 gate_values[head * head_dim + col].to_bits(),
                 split_values[interleaved + head_dim].to_bits(),
-                "gate u8 divergent (tête {head}, col {col})"
+                "gate u8 mismatch (head {head}, col {col})"
             );
         }
     }

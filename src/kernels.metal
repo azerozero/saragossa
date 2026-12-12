@@ -13,18 +13,18 @@ static inline float dot4_u8_affine(uint packed_word, float4 x, float scale, floa
     return dot(x, lanes * scale + float4(bias));
 }
 
-// Reciproques 8^-i = 2^-3i (i=0..7), toutes exactes en f32 (puissances de 2).
-// Pre-scaler l'activation par 8^-i permet d'extraire le code u3 par simple masque
-// `pack & (0x07<<3i)` (= 8^i·code) sans le shift `>>3i` par valeur/ligne : le
-// produit a une mantisse identique a `xt*float((pack>>3i)&7)` (memes bits), comme
-// le pre-scale /16 du kernel u4. Amorti sur les 4 lignes du simdgroup.
+// Reciprocals 8^-i = 2^-3i (i=0..7), all exact in f32 (powers of 2).
+// Pre-scaling the activation by 8^-i lets the u3 code be extracted with a plain mask
+// `pack & (0x07<<3i)` (= 8^i·code) without the per-value/row `>>3i` shift: the
+// product has a mantissa identical to `xt*float((pack>>3i)&7)` (same bits), like
+// the /16 pre-scale of the u4 kernel. Amortized over the 4 rows of the simdgroup.
 constant float u3_inv_scale[8] = {
     1.0f, 0.125f, 0.015625f, 1.953125e-3f,
     2.44140625e-4f, 3.0517578125e-5f, 3.814697265625e-6f, 4.76837158203125e-7f
 };
 
-// Un quad couvre 4 packs u3, soit exactement 3 mots u32 alignés. Chaque lane
-// active charge un mot, puis le partage de registre recompose ses 24 bits.
+// A quad covers 4 u3 packs, i.e. exactly 3 aligned u32 words. Each active
+// lane loads one word, then register sharing rebuilds its 24 bits.
 static inline uint load_u3x8_pack24(const device uint* words, uint simd_lid) {
     const uint quad_lid = simd_lid & 3u;
     const uint quad_word = (simd_lid >> 2u) * 3u + quad_lid;
@@ -48,8 +48,8 @@ static inline uint load_u3x8_pack24(const device uint* words, uint simd_lid) {
     return pack24 & 0x00ffffffu;
 }
 
-// Les deux demi-blocs gardent la distribution historique de 8 valeurs par lane.
-// Le uint2 mutualise leur shuffle sans modifier l'ordre flottant des produits.
+// Both half-blocks keep the historical distribution of 8 values per lane.
+// The uint2 shares their shuffle without changing the floating-point order of the products.
 static inline uint2 load_u3x16_pack24(
     const device uint* words0,
     const device uint* words1,
@@ -135,15 +135,15 @@ kernel void dense_qmv_rhs_bf16_f32(
     }
 }
 
-// QMV bf16 exact à lectures vectorisées. `dense_qmv_rhs_bf16_f32` lit 2 octets
-// par lane (requêtes de 64 octets par simdgroup) et plafonne vers 350-430 Go/s
-// en decode M=1. Ici chaque simdgroup charge un bloc de 256 poids de sa ligne
-// en uint4 (16 octets par lane), le transpose en mémoire threadgroup, puis
-// chaque lane relit ses éléments k = l + 32 i : l'ordre d'accumulation et
-// l'expression restent ceux du noyau par ligne : identité au bit par
-// construction au niveau source, vérifiée par le test
-// `dense_bf16_qmv_stage_matches_row_qmv_bitwise` (fast-math actif et coupé).
-// Quatre lignes (une par simdgroup) par threadgroup. Exige in_dim % 256 == 0.
+// Exact bf16 QMV with vectorized reads. `dense_qmv_rhs_bf16_f32` reads 2 bytes
+// per lane (64-byte requests per simdgroup) and plateaus around 350-430 GB/s
+// in M=1 decode. Here each simdgroup loads a block of 256 weights of its row
+// as uint4 (16 bytes per lane), transposes it into threadgroup memory, then
+// each lane rereads its elements k = l + 32 i: the accumulation order and
+// the expression stay those of the per-row kernel: bit identity by
+// construction at the source level, checked by the test
+// `dense_bf16_qmv_stage_matches_row_qmv_bitwise` (fast-math on and off).
+// Four rows (one per simdgroup) per threadgroup. Requires in_dim % 256 == 0.
 kernel void dense_qmv_rhs_bf16_stage_f32(
     device const float* lhs [[buffer(0)]],
     device const bfloat* rhs [[buffer(1)]],
@@ -153,7 +153,7 @@ kernel void dense_qmv_rhs_bf16_stage_f32(
     uint lane [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // uint4 : alignement de 16 octets garanti pour les écritures vectorisées.
+    // uint4: 16-byte alignment guaranteed for vectorized writes.
     threadgroup uint4 stage[4][32];
     const uint batch = dims.x;
     const uint out_dim = dims.y;
@@ -181,17 +181,17 @@ kernel void dense_qmv_rhs_bf16_stage_f32(
     }
 }
 
-// Variante en lignes de `dense_qmv_rhs_bf16_stage_f32` pour la vérification
-// spéculative (2 à 63 lignes, sous le plancher du GEMM). Chaque simdgroup porte
-// NR lignes de poids et R lignes d'activation : le bloc de 256 poids est lu une
-// fois (au lieu d'une fois par ligne) et chaque activation chargée sert NR
-// sorties. R et NR sont des constantes de compilation : les accumulateurs
-// restent en registres (un indice dynamique les renvoyait en mémoire). Les lignes au-delà
-// de `batch` relisent la dernière ligne valide et ne sont pas écrites. Par
-// couple (ligne, sortie), l'ordre d'accumulation et l'expression sont ceux du
-// noyau à blocs : identité au bit avec le decode M=1, vérifiée par
+// Row-wise variant of `dense_qmv_rhs_bf16_stage_f32` for speculative
+// verification (2 to 63 rows, below the GEMM floor). Each simdgroup carries
+// NR weight rows and R activation rows: the block of 256 weights is read once
+// (instead of once per row) and each loaded activation serves NR
+// outputs. R and NR are compile-time constants: the accumulators
+// stay in registers (a dynamic index sent them back to memory). Rows beyond
+// `batch` reread the last valid row and are not written. For each
+// (row, output) pair, the accumulation order and expression are those of the
+// block kernel: bit identity with M=1 decode, checked by
 // `dense_bf16_qmv_stage_rows_matches_stage_bitwise`.
-// Grille : x = ceil(out_dim / (4 NR)), y = ceil(batch / R). Exige in_dim % 256 == 0.
+// Grid: x = ceil(out_dim / (4 NR)), y = ceil(batch / R). Requires in_dim % 256 == 0.
 template <uint R, uint NR>
 kernel void dense_qmv_rhs_bf16_rows_f32(
     device const float* lhs [[buffer(0)]],
@@ -273,10 +273,10 @@ DENSE_QMV_BF16_ROWS_ALL(8) DENSE_QMV_BF16_ROWS_ALL(9) DENSE_QMV_BF16_ROWS_ALL(10
 DENSE_QMV_BF16_ROWS_ALL(11) DENSE_QMV_BF16_ROWS_ALL(12) DENSE_QMV_BF16_ROWS_ALL(13)
 DENSE_QMV_BF16_ROWS_ALL(14) DENSE_QMV_BF16_ROWS_ALL(15) DENSE_QMV_BF16_ROWS_ALL(16)
 
-// QMV dense f32 batch>=1, out_dim multiple de 8, in_dim multiple de 512.
-// Reutilise chaque bloc d'activation pour 8 lignes de poids (2 simdgroups x 4
-// lignes), utile pour les routeurs MoE denses [256, 2048]. L'ordre
-// d'accumulation par ligne/lane reste celui du kernel dense scalaire:
+// Dense f32 QMV batch>=1, out_dim multiple of 8, in_dim multiple of 512.
+// Reuses each activation block for 8 weight rows (2 simdgroups x 4
+// rows), useful for the dense MoE routers [256, 2048]. The per-row/lane
+// accumulation order stays that of the scalar dense kernel:
 // lane, lane+32, lane+64, ...
 kernel void dense_qmv_fast_f32(
     device const float* lhs [[buffer(0)]],
@@ -327,14 +327,14 @@ kernel void dense_qmv_fast_f32(
     }
 }
 
-// GEMM dense tuilé `out[batch,out_dim] = lhs[batch,in_dim] · rhs[out_dim,in_dim]^T`.
-// Le kernel qmv (`dense_matmul_rhs_t_f32`) re-lit la ligne de poids pour CHAQUE
-// ligne de batch → memory-bound pour batch≫1 (encodeur Whisper : ~7,5 To de
-// trafic). Ici une tuile threadgroup 64×64 est calculée par 16×16=256 threads,
-// chaque thread tenant un micro-bloc 4×4 en registres : lhs/rhs chargés en
-// mémoire threadgroup par bandes de TK=16 et réutilisés 64× (registres) → trafic
-// global ÷~64 et réutilisation registre. Accumulation in_dim en ordre croissant
-// (t→kk), comme le `dot` CPU séquentiel.
+// Tiled dense GEMM `out[batch,out_dim] = lhs[batch,in_dim] · rhs[out_dim,in_dim]^T`.
+// The qmv kernel (`dense_matmul_rhs_t_f32`) rereads the weight row for EACH
+// batch row, so it is memory-bound for batch≫1 (Whisper encoder: ~7.5 TB of
+// traffic). Here a 64×64 threadgroup tile is computed by 16×16=256 threads,
+// each thread holding a 4×4 micro-block in registers: lhs/rhs loaded into
+// threadgroup memory in bands of TK=16 and reused 64× (registers): global
+// traffic ÷~64 and register reuse. in_dim accumulation in increasing order
+// (t→kk), like the sequential CPU `dot`.
 kernel void dense_gemm_rhs_t_f32(
     device const float* lhs [[buffer(0)]],
     device const float* rhs [[buffer(1)]],
@@ -346,10 +346,10 @@ kernel void dense_gemm_rhs_t_f32(
     const uint batch = dims.x;
     const uint out_dim = dims.y;
     const uint in_dim = dims.z;
-    constexpr uint TM = 64u; // lignes batch par tuile
-    constexpr uint TN = 64u; // colonnes out par tuile
-    constexpr uint TK = 16u; // profondeur in_dim par bande
-    constexpr uint TT = 4u;  // micro-bloc 4×4 par thread
+    constexpr uint TM = 64u; // batch rows per tile
+    constexpr uint TN = 64u; // out columns per tile
+    constexpr uint TK = 16u; // in_dim depth per band
+    constexpr uint TT = 4u;  // 4×4 micro-block per thread
 
     threadgroup float lhs_tile[TM][TK];
     threadgroup float rhs_tile[TN][TK];
@@ -415,7 +415,7 @@ kernel void dense_gemm_rhs_t_f32(
     }
 }
 
-// Conversion f32 → bf16 (élément par élément), pour alimenter le GEMM NA en bf16.
+// Conversion f32 → bf16 (element by element), to feed the NA GEMM in bf16.
 kernel void f32_to_bf16(
     device const float* in [[buffer(0)]],
     device bfloat* out [[buffer(1)]],
@@ -428,11 +428,11 @@ kernel void f32_to_bf16(
     out[gid] = bfloat(in[gid]);
 }
 
-// Dé-quantifie un poids 8-bit gs64 `W[out_dim, in_dim]` (packed u8 + scales/biases
-// bf16) en bf16 DENSE TRANSPOSÉ `wt[in_dim, out_dim]` (= `W^T`, layout `[K,N]`
-// row-major attendu par `encode_na_gemm`). Un thread par élément. Pour le GEMM NA
-// bf16 du prefill : `w = float(octet)*scale + bias` (même dé-quant que le qmv),
-// arrondi bf16 (RTNE matériel) au stockage.
+// Dequantizes an 8-bit gs64 weight `W[out_dim, in_dim]` (packed u8 + bf16 scales/biases)
+// into a DENSE TRANSPOSED bf16 `wt[in_dim, out_dim]` (= `W^T`, `[K,N]` row-major
+// layout expected by `encode_na_gemm`). One thread per element. For the prefill bf16
+// NA GEMM: `w = float(byte)*scale + bias` (same dequant as the qmv),
+// bf16 rounding (hardware RTNE) at store.
 kernel void dequant_u8_to_bf16_t_gs64(
     device const uint* packed [[buffer(0)]],
     device const bfloat* scales [[buffer(1)]],
@@ -448,7 +448,7 @@ kernel void dequant_u8_to_bf16_t_gs64(
     if (gid >= total) {
         return;
     }
-    const uint n = gid / in_dim;       // ligne out
+    const uint n = gid / in_dim;       // out row
     const uint k = gid - n * in_dim;   // position in_dim
     const uint groups = in_dim / 64u;
     const uint word = packed[n * packed_cols + (k >> 2u)];
@@ -460,8 +460,8 @@ kernel void dequant_u8_to_bf16_t_gs64(
     wt[k * out_dim + n] = bfloat((float(q) * scale) + bias);
 }
 
-// Même contrat bf16 transposé que u8 ; extraction LSB-first avec franchissement
-// de mot u32 pour u5/u6. Le dernier code finit dans le dernier mot (K % 64 == 0).
+// Same transposed bf16 contract as u8; LSB-first extraction crossing
+// the u32 word for u5/u6. The last code ends in the last word (K % 64 == 0).
 template <uint bits>
 static inline void dequant_u56_to_bf16_t(
     device const uint* packed, device const bfloat* scales,
@@ -616,7 +616,7 @@ kernel void embed_gather_affine_from_u32_f32(
     }
     const uint mask = (1u << bits) - 1u;
     uint q = 0u;
-    // Bitstream MLX dès que 32 % bits != 0 (u3, u6) ; sinon lanes alignées.
+    // MLX bitstream as soon as 32 % bits != 0 (u3, u6); otherwise aligned lanes.
     if ((32u % bits) != 0u) {
         const uint bit_offset = gid.x * bits;
         const uint word_col = bit_offset / 32u;
@@ -653,9 +653,9 @@ kernel void affine_qmv_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -802,9 +802,9 @@ kernel void affine_qmv_fast_aligned_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -870,8 +870,8 @@ kernel void affine_qmv_fast_aligned_u4_gs64_f32(
     }
 }
 
-// Variante résiduelle du qmv u4 aligné : `out = residual + W·x`, égale à qmv +
-// `weighted_sum_add_topk` (topk=1, score=1.0) : même ordre d'addition f32.
+// Residual variant of the aligned u4 qmv: `out = residual + W·x`, equal to qmv +
+// `weighted_sum_add_topk` (topk=1, score=1.0): same f32 addition order.
 kernel void affine_qmv_fast_aligned_u4_gs64_residual_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -884,9 +884,9 @@ kernel void affine_qmv_fast_aligned_u4_gs64_residual_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -981,7 +981,7 @@ kernel void affine_qmv_fast_aligned_u3_gs64_f32(
     const device uint* ws = packed + row_base * packed_cols;
     const device bfloat* scale_base = scales + row_base * groups + simd_lid / scale_step_per_thread;
     const device bfloat* bias_base = biases + row_base * groups + simd_lid / scale_step_per_thread;
-    // Conserver ce stride de 8 maintient exactement le même arbre simd_sum.
+    // Keeping this stride of 8 maintains exactly the same simd_sum tree.
     const device float* x = lhs + tile.x * in_dim + simd_lid * values_per_pack;
 
     float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1073,12 +1073,12 @@ kernel void affine_qmv_fast_aligned_u3_gs64_f32(
     }
 }
 
-// qmv u3 gs64 en R lignes (vérification spéculative à M petit) : les packs, les
-// échelles et les biais d'un bloc sont lus une fois pour les R lignes au lieu
-// d'une fois par ligne (qmv répliqué). Pour chaque (ligne, sortie), la suite
-// d'opérations flottantes est celle de `affine_qmv_fast_aligned_u3_gs64_f32`
-// (mêmes `xt`, mêmes sommes, même ordre, même arbre simd_sum) ; l'égalité au bit
-// avec le qmv mono est vérifiée par `qmv_rows_match_mono_bitwise`.
+// u3 gs64 qmv in R rows (speculative verification at small M): the packs,
+// scales and biases of a block are read once for the R rows instead of
+// once per row (replicated qmv). For each (row, output), the sequence
+// of floating-point operations is that of `affine_qmv_fast_aligned_u3_gs64_f32`
+// (same `xt`, same sums, same order, same simd_sum tree); bit equality
+// with the solo qmv is checked by `qmv_rows_match_mono_bitwise`.
 template <uint R>
 kernel void affine_qmv_rows_u3_gs64_f32(
     device const float* lhs [[buffer(0)]],
@@ -1244,9 +1244,9 @@ kernel void affine_qmv_fast_u4_gs64_align64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -1358,8 +1358,8 @@ kernel void affine_qmv_fast_u4_gs64_align64_f32(
     }
 }
 
-// NOTE: MLX compacte huit codes u5 sur cinq octets LSB-first sans padding.
-// Les codes à cheval sur deux u32 doivent conserver leurs bits de poids fort.
+// NOTE: MLX packs eight u5 codes into five bytes LSB-first with no padding.
+// Codes straddling two u32 must keep their high-order bits.
 static inline uint unpack_u5_affine(device const uint* packed, uint packed_cols, uint row_base, uint col) {
     const uint bit_offset = col * 5u;
     const uint word_col = bit_offset / 32u;
@@ -1408,12 +1408,12 @@ kernel void affine_qmv_fast_u5_gs64_f32(
     }
 }
 
-// Quatre sorties par SIMD, seize ou trente-deux codes contigus par lane.
-// Les vecteurs packed acceptent un offset Metal aligné sur 4 octets.
-// Un groupe de 64 partage scale/bias entre deux ou quatre lanes ; lhs sert aux
-// quatre sorties. Le chemin 32 codes utilise des packed_uint4 alignés sur 4.
-// Comme u4, on somme les codes avant l'affine : l'association f32 diffère du
-// chemin scalaire, mais reste identique entre mono et multi-lignes.
+// Four outputs per SIMD, sixteen or thirty-two contiguous codes per lane.
+// Packed vectors accept a Metal offset aligned to 4 bytes.
+// A group of 64 shares scale/bias between two or four lanes; lhs serves the
+// four outputs. The 32-code path uses packed_uint4 aligned to 4.
+// Like u4, the codes are summed before the affine: the f32 association differs from the
+// scalar path, but stays identical between solo and multi-row.
 template <uint bits, uint values>
 static inline void affine_qmv_aligned_u56(
     device const float* lhs, device const uint* packed,
@@ -1568,10 +1568,10 @@ kernel void affine_qmv_fast_aligned_u6_gs64_f32(
     }
 }
 
-// qmv aligné u5/u6 en R lignes (vérification spéculative à M petit) : mots,
-// échelles et biais d'un pas sont lus une fois pour les R lignes. Pour chaque
-// (ligne, sortie), mêmes opérations et même ordre que `affine_qmv_aligned_u56`,
-// d'où les mêmes bits que le qmv mono (`qmv_rows_match_mono_bitwise`).
+// Aligned u5/u6 qmv in R rows (speculative verification at small M): words,
+// scales and biases of a step are read once for the R rows. For each
+// (row, output), same operations and same order as `affine_qmv_aligned_u56`,
+// hence the same bits as the solo qmv (`qmv_rows_match_mono_bitwise`).
 template <uint bits, uint values, uint R>
 static inline void affine_qmv_rows_u56(
     device const float* lhs, device const uint* packed,
@@ -1688,9 +1688,9 @@ kernel void affine_qmv_rows_u56_gs64_f32(
     device const bfloat*, device float*, constant uint4&, constant uint&, uint, uint, uint2);
 QMV_ROWS_U56(5, 4) QMV_ROWS_U56(5, 8) QMV_ROWS_U56(6, 4) QMV_ROWS_U56(6, 8)
 
-// Quatre lignes du qmv aligné u5/u6 réduites, pour les épilogues fusionnés
-// du code predictor TTS. Même boucle et mêmes associations que
-// `affine_qmv_aligned_u56` : chaque ligne vaut au bit près celle du qmv seul.
+// Four reduced rows of the aligned u5/u6 qmv, for the fused epilogues
+// of the TTS code predictor. Same loop and same associations as
+// `affine_qmv_aligned_u56`: each row equals bit for bit that of the single qmv.
 template <uint bits, uint values>
 static inline void affine_qmv_aligned_u56_rows4(
     device const float* lhs, device const uint* packed,
@@ -1759,9 +1759,9 @@ static inline void affine_qmv_aligned_u56_rows4(
     }
 }
 
-// gate + up + SwiGLU en un dispatch (u6 gs64, lignes alignées) : les deux qmv
-// sont ceux de `affine_qmv_fast_aligned_u6_gs64_f32` et l'activation reprend
-// `swiglu_f32` à l'identique.
+// gate + up + SwiGLU in one dispatch (u6 gs64, aligned rows): both qmvs
+// are those of `affine_qmv_fast_aligned_u6_gs64_f32` and the activation reuses
+// `swiglu_f32` identically.
 kernel void affine_gate_up_swiglu_aligned_u6_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* gate_packed [[buffer(1)]],
@@ -1795,8 +1795,8 @@ kernel void affine_gate_up_swiglu_aligned_u6_gs64_f32(
     }
 }
 
-// qmv u6 gs64 aligné suivi de l'addition résiduelle : même somme que
-// `weighted_sum_add_topk_f32` avec un score unique de 1.
+// Aligned u6 gs64 qmv followed by the residual addition: same sum as
+// `weighted_sum_add_topk_f32` with a single score of 1.
 kernel void affine_qmv_residual_aligned_u6_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -1827,9 +1827,9 @@ kernel void affine_qmv_residual_aligned_u6_gs64_f32(
     }
 }
 
-// q, k et v en un dispatch (u6 gs64 aligné, trois poids non concaténés) :
-// les bornes `split` sont multiples de 8, chaque threadgroup relève donc d'une
-// seule projection et calcule ses lignes comme le qmv aligné seul.
+// q, k and v in one dispatch (aligned u6 gs64, three non-concatenated weights):
+// the `split` bounds are multiples of 8, so each threadgroup belongs to a
+// single projection and computes its rows like the single aligned qmv.
 kernel void affine_qkv3_aligned_u6_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* q_packed [[buffer(1)]],
@@ -1869,17 +1869,17 @@ kernel void affine_qkv3_aligned_u6_gs64_f32(
     }
 }
 
-// Porté depuis reti, crates/saragossa/src/kernels.metal (même auteur).
-// QMM u6 gs64 : variante BATCHÉE du qmv u6. Le qmv traite une ligne d'entrée par
-// dispatch, donc un prefill de N lignes relit N fois tous les poids — sur le
-// talker Qwen3-TTS (dense, u6), c'était le poste dominant. Ici chaque thread
-// déquantifie un poids UNE fois et l'applique à toutes les lignes du lot, ce qui
-// amortit la lecture mémoire, de loin le coût dominant.
+// Ported from reti, crates/saragossa/src/kernels.metal (same author).
+// u6 gs64 QMM: BATCHED variant of the u6 qmv. The qmv handles one input row per
+// dispatch, so a prefill of N rows rereads all weights N times; on the
+// Qwen3-TTS talker (dense, u6), that was the dominant cost. Here each thread
+// dequantizes a weight ONCE and applies it to all rows of the batch, which
+// amortizes the memory read, by far the dominant cost.
 //
-// Le lot est plafonné à U6_QMM_MAX_BATCH lignes par dispatch ; l'hôte découpe
-// au-delà. L'ordre d'accumulation est identique au qmv (mêmes colonnes par
-// thread, même simd_sum) du qmv scalaire. Le qmv aligné u6 regroupe désormais
-// seize produits : en vérification stricte, l'hôte réplique ce qmv aligné.
+// The batch is capped at U6_QMM_MAX_BATCH rows per dispatch; the host splits
+// beyond that. The accumulation order is identical to the qmv (same columns per
+// thread, same simd_sum) of the scalar qmv. The aligned u6 qmv now groups
+// sixteen products: in strict verification, the host replicates this aligned qmv.
 #define U6_QMM_MAX_BATCH 8u
 
 kernel void affine_qmm_batched_u6_gs64_f32(
@@ -1906,15 +1906,15 @@ kernel void affine_qmm_batched_u6_gs64_f32(
     const uint batch_count = min(U6_QMM_MAX_BATCH, batch - batch_base);
 
     const uint row_base = row * packed_cols;
-    // Accumulateurs en registres NOMMÉS : un tableau indexé dynamiquement partirait
-    // en mémoire locale et annulerait le gain.
+    // Accumulators in NAMED registers: a dynamically indexed array would go
+    // to local memory and cancel the gain.
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     const device float* x = lhs + batch_base * in_dim;
 
-    // scale/bias ne changent que tous les 64 éléments ; comme `col` avance de 32,
-    // ils sont constants sur deux itérations. Les recharger à chaque tour ajoutait
-    // deux lectures par poids pour deux flops utiles.
+    // scale/bias only change every 64 elements; since `col` advances by 32,
+    // they are constant over two iterations. Reloading them every round added
+    // two reads per weight for two useful flops.
     const device bfloat* row_scales = scales + row * groups;
     const device bfloat* row_biases = biases + row * groups;
     uint cached_group = 0xffffffffu;
@@ -1928,7 +1928,7 @@ kernel void affine_qmm_batched_u6_gs64_f32(
             scale = float(row_scales[group]);
             bias = float(row_biases[group]);
         }
-        // Déquantification faite UNE fois, réutilisée par toutes les lignes du lot.
+        // Dequantization done ONCE, reused by all rows of the batch.
         const uint q = unpack_u6_affine(packed, packed_cols, row_base, col);
         const float w = (float(q) * scale) + bias;
         a0 += x[col] * w;
@@ -2287,11 +2287,11 @@ kernel void affine_qmv_plus_one_fast_aligned_u8_gs64_f32(
     }
 }
 
-// Cas oQ Qwen3.6/MoE : shared_expert_gate = une seule sortie u8 gs64
-// (1x2048). Le qmv u8 rapide historique exige out_dim % 8 == 0, donc ce poids
-// retombe sinon sur le kernel generique. Celui-ci garde exactement le meme
-// dequant u8 gs64 que `affine_qmv_fast_aligned_u8_gs64_f32`, mais avec un seul
-// simdgroup et une seule reduction scalaire.
+// oQ Qwen3.6/MoE case: shared_expert_gate = a single u8 gs64 output
+// (1x2048). The historical fast u8 qmv requires out_dim % 8 == 0, so this weight
+// otherwise falls back to the generic kernel. This one keeps exactly the same
+// u8 gs64 dequant as `affine_qmv_fast_aligned_u8_gs64_f32`, but with a single
+// simdgroup and a single scalar reduction.
 kernel void affine_qmv_one_fast_u8_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -2354,12 +2354,12 @@ kernel void affine_qmv_one_fast_u8_gs64_f32(
     }
 }
 
-// qmm petit-M (M=2) 8-bit : variante de `affine_qmv_fast_aligned_u8` traitant
-// DEUX lignes d'activation, le mot de poids étant lu UNE fois et réutilisé pour
-// les 2 lignes (accumulateurs r0/r1 disjoints, même ordre d'accumulation par
-// ligne que le qmv u8 → sortie bit-identique à 2 appels). Pour le duo
-// light-batch sur les modèles DWQ (attention/LA/lm_head en 8-bit gs64).
-// lhs = [2, in_dim] ; out = [2, out_dim] ; dims = [out_dim, in_dim, packed_cols, groups].
+// Small-M (M=2) 8-bit qmm: variant of `affine_qmv_fast_aligned_u8` handling
+// TWO activation rows, the weight word being read ONCE and reused for
+// the 2 rows (disjoint r0/r1 accumulators, same per-row accumulation order
+// as the u8 qmv, bit-identical output to 2 calls). For the light-batch
+// duo on DWQ models (attention/LA/lm_head in 8-bit gs64).
+// lhs = [2, in_dim]; out = [2, out_dim]; dims = [out_dim, in_dim, packed_cols, groups].
 kernel void affine_qmm2_fast_aligned_u8_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -2459,9 +2459,9 @@ kernel void affine_qmm2_fast_aligned_u8_gs64_f32(
     }
 }
 
-// Variantes oQ8 gs128 : meme packing u8 que gs64, mais une scale/bias couvre
-// 128 valeurs au lieu de 64. Le groupe intra-bloc devient position/128, et le
-// curseur scales/biases avance de 512/128 groupes par bloc.
+// oQ8 gs128 variants: same u8 packing as gs64, but one scale/bias covers
+// 128 values instead of 64. The intra-block group becomes position/128, and the
+// scales/biases cursor advances by 512/128 groups per block.
 kernel void affine_qmv_fast_aligned_u8_gs128_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -2707,8 +2707,8 @@ kernel void affine_qmv_fast_aligned_u8_gs64_tg128_f32(
     }
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // N est multiple de 8, mais une tuile TG128/TG256 couvre 16/32 lignes.
-    // Ne pas lire les blocs voisins quand le poids est une vue d'un concat.
+    // N is a multiple of 8, but a TG128/TG256 tile covers 16/32 rows.
+    // Do not read the neighboring blocks when the weight is a view of a concat.
     if (row_base >= out_dim) {
         return;
     }
@@ -2788,8 +2788,8 @@ kernel void affine_qmv_fast_aligned_u8_gs128_tg128_f32(
     }
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // N est multiple de 8, mais une tuile TG128/TG256 couvre 16/32 lignes.
-    // Ne pas lire les blocs voisins quand le poids est une vue d'un concat.
+    // N is a multiple of 8, but a TG128/TG256 tile covers 16/32 rows.
+    // Do not read the neighboring blocks when the weight is a view of a concat.
     if (row_base >= out_dim) {
         return;
     }
@@ -2869,8 +2869,8 @@ kernel void affine_qmv_fast_aligned_u8_gs64_tg256_f32(
     }
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // N est multiple de 8, mais une tuile TG128/TG256 couvre 16/32 lignes.
-    // Ne pas lire les blocs voisins quand le poids est une vue d'un concat.
+    // N is a multiple of 8, but a TG128/TG256 tile covers 16/32 rows.
+    // Do not read the neighboring blocks when the weight is a view of a concat.
     if (row_base >= out_dim) {
         return;
     }
@@ -2950,8 +2950,8 @@ kernel void affine_qmv_fast_aligned_u8_gs128_tg256_f32(
     }
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // N est multiple de 8, mais une tuile TG128/TG256 couvre 16/32 lignes.
-    // Ne pas lire les blocs voisins quand le poids est une vue d'un concat.
+    // N is a multiple of 8, but a TG128/TG256 tile covers 16/32 rows.
+    // Do not read the neighboring blocks when the weight is a view of a concat.
     if (row_base >= out_dim) {
         return;
     }
@@ -3097,11 +3097,11 @@ kernel void affine_qmm2_fast_aligned_u8_gs128_f32(
     }
 }
 
-// qmm petit-M (M=2) : variante de `affine_qmv_fast_aligned` traitant DEUX lignes
-// d'activation à la fois, le poids étant lu UNE SEULE FOIS par mot et réutilisé
-// pour les 2 lignes → V_batch ≈ 1.1·D (cf. ÉTAPE 1). Sortie bit-identique à 2
-// appels de l'aligned. Pour le verify spéculatif MTP (depth-1, M=K+1=2).
-// lhs = [2, in_dim] ; out = [2, out_dim] ; dims = [out_dim, in_dim, packed_cols, groups].
+// Small-M (M=2) qmm: variant of `affine_qmv_fast_aligned` handling TWO
+// activation rows at a time, the weight being read ONLY ONCE per word and reused
+// for the 2 rows → V_batch ≈ 1.1·D (see STEP 1). Output bit-identical to 2
+// calls of the aligned one. For MTP speculative verify (depth-1, M=K+1=2).
+// lhs = [2, in_dim]; out = [2, out_dim]; dims = [out_dim, in_dim, packed_cols, groups].
 kernel void affine_qmm2_fast_aligned_u4_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -3113,9 +3113,9 @@ kernel void affine_qmm2_fast_aligned_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -3191,11 +3191,11 @@ kernel void affine_qmm2_fast_aligned_u4_gs64_f32(
     }
 }
 
-// Variante à ROWS=8 lignes de `affine_qmm2_fast_aligned_u4_gs64_f32` : un
-// threadgroup traite 8 lignes de lhs (tile.x) pour 8 lignes de poids (tile.y),
-// les poids d'un bloc sont décodés une fois puis appliqués aux 8 lignes. Même
-// ordre d'accumulation que le qmv, résultats à quelques ULP près. Les
-// lignes au-delà de `batch` (dernier bloc partiel) sont ignorées.
+// ROWS=8 variant of `affine_qmm2_fast_aligned_u4_gs64_f32`: a
+// threadgroup handles 8 lhs rows (tile.x) for 8 weight rows (tile.y),
+// the weights of a block are decoded once then applied to the 8 rows. Same
+// accumulation order as the qmv, results within a few ULPs. Rows
+// beyond `batch` (last partial block) are ignored.
 kernel void affine_qmm8_fast_aligned_u4_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -3208,9 +3208,9 @@ kernel void affine_qmm8_fast_aligned_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     constexpr uint ROWS = 8u;
     const uint out_dim = dims.x;
@@ -3239,11 +3239,11 @@ kernel void affine_qmm8_fast_aligned_u4_gs64_f32(
     for (uint row = 0u; row < 4u; ++row) {
         for (uint m = 0u; m < ROWS; ++m) { acc[row][m] = 0.0f; }
     }
-    // Les lignes de lhs au-delà de `batch` recalculent la dernière ligne valide
-    // (coût du seul bloc partiel), leurs résultats ne sont pas écrits.
+    // The lhs rows beyond `batch` recompute the last valid row
+    // (cost of the partial block alone), their results are not written.
     const uint last_row = rows_here - 1u;
     for (uint k = 0u; k < in_dim; k += block_size) {
-        // 4 lignes de poids × 4 mots de 16 bits : lus une fois, gardés en registres.
+        // 4 weight rows × 4 16-bit words: read once, kept in registers.
         ushort words[4][4];
         float scale[4];
         float bias[4];
@@ -3411,15 +3411,15 @@ kernel void geglu_tanh_f32(
     }
     const float g = gate[gid];
     const float inner = 0.7978846f * (g + 0.044715f * g * g * g);
-    // NOTE: le tanh fast-math passe par exp(2x) et déborde en NaN dès inner≈44
-    // (les grosses activations Gemma poussent inner≈4690). On sature l'argument :
-    // tanh(±20)=±1 exactement en f32, comme la référence CPU f32::tanh saturante.
+    // NOTE: the fast-math tanh goes through exp(2x) and overflows to NaN as soon as inner≈44
+    // (large Gemma activations push inner≈4690). The argument is saturated:
+    // tanh(±20)=±1 exactly in f32, like the saturating CPU reference f32::tanh.
     out[gid] = (0.5f * g * (1.0f + tanh(clamp(inner, -20.0f, 20.0f)))) * up[gid];
 }
 
-// Désinterleave la projection q_proj batchée `[seq, 2*q_dim]` (layout par tête
-// `[q_head | gate_head]`, `start = head*2*head_dim`) en `q [seq, q_dim]` et
-// `gate [seq, q_dim]`. Version BATCHÉE (seq rows) de `split_q_gate_f32` (decode).
+// Deinterleaves the batched q_proj projection `[seq, 2*q_dim]` (per-head layout
+// `[q_head | gate_head]`, `start = head*2*head_dim`) into `q [seq, q_dim]` and
+// `gate [seq, q_dim]`. BATCHED version (seq rows) of `split_q_gate_f32` (decode).
 kernel void split_q_gate_rows_f32(
     device const float* proj [[buffer(0)]],
     device float* q [[buffer(1)]],
@@ -3443,7 +3443,7 @@ kernel void split_q_gate_rows_f32(
     gate[gid] = proj[base + head_dim + col];
 }
 
-// Gate de sortie batché : `out[i] = ctx[i] * sigmoid(gate[i])` sur `seq*q_dim`.
+// Batched output gate: `out[i] = ctx[i] * sigmoid(gate[i])` over `seq*q_dim`.
 kernel void attn_gate_rows_f32(
     device const float* ctx [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -3667,11 +3667,11 @@ kernel void linear_attn_norm_gates_dk128_f32(
     }
 }
 
-// Flash-Next (`qwen4_exp`) : normalisation l2 des têtes q/k, `x/√(Σx²+ε)`, ε non
-// mis à l'échelle (transformers `l2norm`), au lieu de l'unité RMS `x/√(Σx²/d+ε)`.
-// q reçoit ensuite `scales.x = d^-½`, k `scales.y = 1`. Gates β/decay inchangées.
-// NOTE: ε vaut 1e-6 en dur, comme `l2norm` de transformers, et non `rms_eps`
-// de la config : le transmettre changerait la valeur de référence.
+// Flash-Next (`qwen4_exp`): l2 normalization of the q/k heads, `x/√(Σx²+ε)`, ε not
+// scaled (transformers `l2norm`), instead of the RMS unit `x/√(Σx²/d+ε)`.
+// q then receives `scales.x = d^-½`, k `scales.y = 1`. β/decay gates unchanged.
+// NOTE: ε is hard-coded to 1e-6, like transformers `l2norm`, and not the `rms_eps`
+// of the config: passing it would change the reference value.
 kernel void linear_attn_norm_gates_l2_dk128_f32(
     device const float* conv_out [[buffer(0)]],
     device const float* beta_input [[buffer(1)]],
@@ -3903,10 +3903,10 @@ kernel void linear_attn_conv_norm_gates_k4_dk128_f32(
     }
 }
 
-// Brick #8 prefill : conv causale 4-tap BATCHÉE — token t lit sa fenêtre [t-3..t]
-// depuis la séquence qkv (ou conv_state initial pour t<3), sans update séquentiel de
-// conv_state. Sortie byte-identique au per-token. (L'update de conv_state aux 3
-// derniers tokens est fait par linear_attn_conv_state_finalize_f32.)
+// Prefill brick #8: BATCHED 4-tap causal conv: token t reads its window [t-3..t]
+// from the qkv sequence (or the initial conv_state for t<3), without sequential update of
+// conv_state. Output byte-identical to per-token. (The conv_state update for the last 3
+// tokens is done by linear_attn_conv_state_finalize_f32.)
 static inline float linear_attn_conv_k4_batch_channel(
     device const float* qkv,
     device const float* conv_weight,
@@ -3932,11 +3932,11 @@ static inline float linear_attn_conv_k4_batch_channel(
     return acc / (1.0f + exp(-acc));
 }
 
-// Variante arbre (vérification DFlash) : le tap `k` lit l'ancêtre à distance
-// `3 − k` du token (lui-même, parent, grand-parent…) ; au-delà de la racine,
-// l'état conv initial comme pour `token < 3`. `tree` = [parents…, profondeurs…]
-// sur `batch` lignes. Une chaîne (parent = ligne − 1) relit `token − 3 + k` :
-// mêmes valeurs, même ordre d'accumulation.
+// Tree variant (DFlash verification): tap `k` reads the ancestor at distance
+// `3 − k` of the token (itself, parent, grandparent...); beyond the root,
+// the initial conv state as for `token < 3`. `tree` = [parents..., depths...]
+// over `batch` rows. A chain (parent = row − 1) rereads `token − 3 + k`:
+// same values, same accumulation order.
 static inline float linear_attn_conv_k4_tree_channel(
     device const float* qkv,
     device const float* conv_weight,
@@ -3968,9 +3968,9 @@ static inline float linear_attn_conv_k4_tree_channel(
     return acc / (1.0f + exp(-acc));
 }
 
-// Conv/normes/gates batchés d'un arbre de vérification : copie du kernel
-// `linear_attn_conv_norm_gates_k4_dk128_batch_f32` (laissé intact) aux taps
-// conv près, lus le long des parents.
+// Batched conv/norms/gates of a verification tree: copy of the kernel
+// `linear_attn_conv_norm_gates_k4_dk128_batch_f32` (left intact) except for the
+// conv taps, read along the parents.
 kernel void linear_attn_conv_norm_gates_k4_dk128_tree_f32(
     device const float* qkv [[buffer(0)]],
     device const float* beta_input [[buffer(1)]],
@@ -4071,8 +4071,8 @@ kernel void linear_attn_conv_norm_gates_k4_dk128_batch_f32(
     constant uint4& dims [[buffer(12)]],
     constant float2& scales [[buffer(13)]],
     constant uint& batch [[buffer(14)]],
-    // (foulée des lignes qkv, foulée des lignes beta/gate) : conv_dim et
-    // value_heads en prefill, lignes concaténées qkv+z et beta+gate en vérification.
+    // (stride of the qkv rows, stride of the beta/gate rows): conv_dim and
+    // value_heads in prefill, concatenated qkv+z and beta+gate rows in verification.
     constant uint2& strides [[buffer(15)]],
     uint lane [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
@@ -4245,10 +4245,10 @@ kernel void linear_attn_conv_norm_gates_k4_dk128_l2_batch_f32(
     }
 }
 
-// Fait glisser conv_state de `batch` tokens : fenêtre des 3 derniers tokens de la
-// séquence, les tokens négatifs venant de l'état d'entrée. `in_place` (dims.w) lit
-// l'état dans state_out même (chaque thread lit ses trois valeurs avant d'écrire) ;
-// sinon state_in est l'état initial et state_out une capture (vérification MTP).
+// Slides conv_state by `batch` tokens: window of the last 3 tokens of the
+// sequence, negative tokens coming from the input state. `in_place` (dims.w) reads
+// the state in state_out itself (each thread reads its three values before writing);
+// otherwise state_in is the initial state and state_out a capture (MTP verification).
 kernel void linear_attn_conv_state_shift_f32(
     device const float* qkv [[buffer(0)]],
     device const float* state_in [[buffer(1)]],
@@ -4273,15 +4273,15 @@ kernel void linear_attn_conv_state_shift_f32(
     }
 }
 
-// Fenêtre conv après la ligne `dims.y` d'un arbre de vérification : ses trois
-// derniers taps (grand-parent, parent, elle-même) en suivant les parents, l'état
-// d'entrée au-delà de la racine. `tree` = [parents…, profondeurs…] sur `dims.w`
-// lignes. Pour une chaîne : `linear_attn_conv_state_shift_f32` à `batch = ligne + 1`.
+// Conv window after row `dims.y` of a verification tree: its last three
+// taps (grandparent, parent, itself) following the parents, the input state
+// beyond the root. `tree` = [parents..., depths...] over `dims.w`
+// rows. For a chain: `linear_attn_conv_state_shift_f32` at `batch = row + 1`.
 kernel void linear_attn_conv_state_tree_f32(
     device const float* qkv [[buffer(0)]],
     device const float* state_in [[buffer(1)]],
     device float* state_out [[buffer(2)]],
-    constant uint4& dims [[buffer(3)]], // (conv_dim, ligne, qkv_stride, lignes)
+    constant uint4& dims [[buffer(3)]], // (conv_dim, row, qkv_stride, rows)
     constant uint* tree [[buffer(4)]],
     uint gid [[thread_position_in_grid]]
 ) {
@@ -4319,9 +4319,9 @@ kernel void linear_attn_gated_delta_f32(
     uint lane [[thread_index_in_threadgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -4377,9 +4377,9 @@ kernel void linear_attn_gated_delta_dk128_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -4457,9 +4457,9 @@ kernel void linear_attn_gated_delta_seq_dk128_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -4547,14 +4547,14 @@ kernel void linear_attn_gated_delta_seq_dk128_tg4_f32(
     ssm_state[idx3] = state3;
 }
 
-// Lignes réservées dans le journal du scan : 8 captures + la ligne finale en
-// chaîne, jusqu'à 16 lignes d'un arbre de vérification DFlash (B ≤ 15).
+// Rows reserved in the scan journal: 8 captures + the final row in
+// a chain, up to 16 rows of a DFlash verification tree (B ≤ 15).
 constant constexpr uint LINEAR_ATTN_JOURNAL_ROWS = 16u;
 
-// Variante du kernel précédent qui écrit aussi l'état SSM après chaque pas `t <
-// capture_count` dans `capture_t` (vérification en lignes : états intermédiaires
-// pour le rollback), au lieu d'un dispatch delta par ligne suivi d'une copie
-// d'état par capture. Même arithmétique, même ordre : y et état finaux identiques.
+// Variant of the previous kernel that also writes the SSM state after each step `t <
+// capture_count` into `capture_t` (row-wise verification: intermediate states
+// for rollback), instead of one delta dispatch per row followed by a state
+// copy per capture. Same arithmetic, same order: final y and state identical.
 kernel void linear_attn_gated_delta_seq_capture_dk128_tg4_f32(
     device const float* conv_out [[buffer(0)]],
     device const float* q_norm [[buffer(1)]],
@@ -4578,9 +4578,9 @@ kernel void linear_attn_gated_delta_seq_capture_dk128_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -4615,11 +4615,11 @@ kernel void linear_attn_gated_delta_seq_capture_dk128_tg4_f32(
     float state1 = ssm_state[idx1];
     float state2 = ssm_state[idx2];
     float state3 = ssm_state[idx3];
-    // Mode journal : état d'entrée dans `capture_0`, puis delta/k/decay de chaque pas
-    // dans `capture_1` ; `linear_attn_gated_delta_replay_dk128_tg4_f32` reconstruit
-    // l'état d'un pas au rollback (2 écritures d'état par couche au lieu de 8). k est
-    // recopié par tête de valeur : le replay n'a pas besoin du facteur GQA. Disposition
-    // à pas fixe (LINEAR_ATTN_JOURNAL_ROWS lignes) : le replay ne dépend pas du nombre de pas du scan.
+    // Journal mode: input state in `capture_0`, then delta/k/decay of each step
+    // in `capture_1`; `linear_attn_gated_delta_replay_dk128_tg4_f32` rebuilds
+    // the state of a step at rollback (2 state writes per layer instead of 8). k is
+    // copied per value head: the replay does not need the GQA factor. Fixed-step
+    // layout (LINEAR_ATTN_JOURNAL_ROWS rows): the replay does not depend on the number of scan steps.
     const uint journal_keys = LINEAR_ATTN_JOURNAL_ROWS * value_dim;
     const uint journal_decay = journal_keys + LINEAR_ATTN_JOURNAL_ROWS * value_heads * 128u;
     const uint journal_key_base = value_head * 128u + lane;
@@ -4713,13 +4713,13 @@ kernel void linear_attn_gated_delta_seq_capture_dk128_tg4_f32(
     ssm_state[idx3] = state3;
 }
 
-// Scan gated-delta d'un arbre de vérification (DFlash) : la ligne `t` part de
-// l'état de son parent (`parents[t]`, l'état d'entrée pour la racine) au lieu de
-// la ligne `t − 1`. Même arithmétique et même ordre que le kernel précédent le
-// long de chaque chemin : une chaîne redonne ses `y` et son journal bit à bit.
-// États des lignes en mémoire thread (`LINEAR_ATTN_JOURNAL_ROWS` × 4 floats).
-// Écrit `y` et le journal delta/k/decay de chaque ligne (même disposition) ;
-// l'état d'entrée reste intact : le rollback rejoue le chemin accepté depuis lui.
+// Gated-delta scan of a verification tree (DFlash): row `t` starts from
+// the state of its parent (`parents[t]`, the input state for the root) instead of
+// row `t − 1`. Same arithmetic and same order as the previous kernel along
+// each path: a chain gives back its `y` and its journal bit for bit.
+// Row states in thread memory (`LINEAR_ATTN_JOURNAL_ROWS` × 4 floats).
+// Writes `y` and the delta/k/decay journal of each row (same layout);
+// the input state stays intact: rollback replays the accepted path from it.
 kernel void linear_attn_gated_delta_tree_journal_dk128_tg4_f32(
     device const float* conv_out [[buffer(0)]],
     device const float* q_norm [[buffer(1)]],
@@ -4735,9 +4735,9 @@ kernel void linear_attn_gated_delta_tree_journal_dk128_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -4848,13 +4848,13 @@ kernel void linear_attn_gated_delta_tree_journal_dk128_tg4_f32(
     }
 }
 
-// Rollback du mode journal : repart de l'état d'entrée (`initial`) et rejoue
-// `S *= d ; S += delta·k` sur `steps` pas avec le journal du kernel précédent. Même
-// arithmétique, même ordre et mêmes valeurs que le scan : état bit-identique à la
-// capture du pas `steps - 1`. `rows[t]` donne la ligne du journal du pas `t` :
-// `0..steps` en chaîne, le chemin accepté (racine comprise) pour un arbre, dont
-// l'état d'entrée est l'état lui-même (`initial` = `ssm_state`, chaque thread lit
-// ses quatre valeurs avant de les écrire).
+// Journal-mode rollback: starts from the input state (`initial`) and replays
+// `S *= d ; S += delta·k` over `steps` steps with the journal of the previous kernel. Same
+// arithmetic, same order and same values as the scan: state bit-identical to the
+// capture of step `steps - 1`. `rows[t]` gives the journal row of step `t`:
+// `0..steps` in a chain, the accepted path (root included) for a tree, whose
+// input state is the state itself (`initial` = `ssm_state`, each thread reads
+// its four values before writing them).
 kernel void linear_attn_gated_delta_replay_dk128_tg4_f32(
     device const float* initial [[buffer(0)]],
     device const float* journal [[buffer(1)]],
@@ -4865,9 +4865,9 @@ kernel void linear_attn_gated_delta_replay_dk128_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -4926,9 +4926,9 @@ kernel void linear_attn_gated_delta_seq_dk128_bf16_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -5028,9 +5028,9 @@ kernel void linear_attn_gated_delta_dk128_bf16_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -5107,9 +5107,9 @@ kernel void linear_attn_gated_delta_inv_dk128_tg4_f32(
     uint3 gid [[thread_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -5196,9 +5196,9 @@ kernel void linear_attn_rms_gate_f32(
     uint lane [[thread_index_in_threadgroup]],
     uint value_head [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -5221,8 +5221,8 @@ kernel void linear_attn_rms_gate_f32(
     }
 }
 
-// Flash-Next (`output_gate_type = sigmoid`) : `y·rsqrt(mean(y²)+ε)·w·σ(z)`, gain `w`
-// direct comme la variante SiLU.
+// Flash-Next (`output_gate_type = sigmoid`): `y·rsqrt(mean(y²)+ε)·w·σ(z)`, gain `w`
+// direct like the SiLU variant.
 kernel void linear_attn_rms_gate_sigmoid_dv128_f32(
     device const float* y [[buffer(0)]],
     device const float* z [[buffer(1)]],
@@ -5262,9 +5262,9 @@ kernel void linear_attn_rms_gate_dv128_f32(
     uint lane [[thread_index_in_threadgroup]],
     uint value_head [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -5299,9 +5299,9 @@ kernel void linear_attn_rms_gate_dv128_f32(
     gated[idx3] = y3 * inv * norm_weight[lane + 96u] * (z3 / (1.0f + exp(-z3)));
 }
 
-// Brick #8 prefill : variante BATCHÉE (grid.y = token) du rms-gate dv128. Élimine la
-// boucle per-token du prefill linéaire (1 dispatch au lieu de `batch`). Élément-par-
-// token indépendant → sortie byte-identique au per-token. value_head_dim=128 requis.
+// Prefill brick #8: BATCHED variant (grid.y = token) of the dv128 rms-gate. Removes the
+// per-token loop of the linear prefill (1 dispatch instead of `batch`). Element-by-
+// token independent → output byte-identical to per-token. value_head_dim=128 required.
 kernel void linear_attn_rms_gate_batch_dv128_f32(
     device const float* y [[buffer(0)]],
     device const float* z [[buffer(1)]],
@@ -5313,9 +5313,9 @@ kernel void linear_attn_rms_gate_batch_dv128_f32(
     uint lane [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contraction FMA coupée : mono et variantes en lignes ou en arbre
-    // rendent les mêmes bits (rows_exact.rs). En fast-math, le compilateur
-    // contracte différemment le même source selon le kernel.
+    // NOTE: FMA contraction off: solo and the row-wise or tree variants
+    // return the same bits (rows_exact.rs). Under fast-math, the compiler
+    // contracts the same source differently depending on the kernel.
     #pragma METAL fp contract(off)
     const uint value_heads = dims.x;
     const uint value_head_dim = dims.y;
@@ -5427,7 +5427,7 @@ kernel void affine_gather_matmul_rhs_t_u32_f32(
     const uint mask = (1u << bits) - 1u;
     float acc = 0.0f;
 
-    // Bitstream MLX dès que 32 % bits != 0 (u3, u6) ; sinon lanes alignées.
+    // MLX bitstream as soon as 32 % bits != 0 (u3, u6); otherwise aligned lanes.
     if ((32u % bits) != 0u) {
         const uint packed_row = (expert * out_dim + row) * packed_cols;
         for (uint col = lane; col < in_dim; col += 32u) {
@@ -5618,9 +5618,9 @@ static inline void affine_gather_qmv_fast_u4_gs64_f32_body(
     uint2 tile,
     device const uint* slot_order
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint topk = dims.x;
     const uint out_dim = dims.y;
@@ -6444,9 +6444,9 @@ kernel void affine_gather_qmv_tail_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint topk = dims.x;
     const uint out_dim = dims.y;
@@ -6753,9 +6753,9 @@ static inline void affine_gather_gate_up_swiglu_fast_u4_gs64_f32_body(
     uint2 tile,
     device const uint* slot_order
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint topk = dims.x;
     const uint out_dim = dims.y;
@@ -7150,10 +7150,10 @@ kernel void affine_gather_gate_up_swiglu_fast_u8_gs128_f32(
     }
 }
 
-// Variante NON-gather, batch=1 du fusé gate+up+swiglu : fond les deux QMV
-// (gate_proj, up_proj) du SHARED-expert et le swiglu en UN dispatch. Calque exact
-// de `affine_qmv_fast_u4_gs64_f32` (single-row, 2 simdgroups × 4 lignes) mais avec
-// deux poids 4-bit gs64 et la fusion swiglu en sortie. Exige in_dim % 512 == 0.
+// NON-gather, batch=1 variant of the fused gate+up+swiglu: fuses the two QMVs
+// (gate_proj, up_proj) of the SHARED expert and the swiglu into ONE dispatch. Exact
+// copy of `affine_qmv_fast_u4_gs64_f32` (single-row, 2 simdgroups × 4 rows) but with
+// two 4-bit gs64 weights and the swiglu fusion at the output. Requires in_dim % 512 == 0.
 kernel void affine_gate_up_swiglu_fast_u4_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* gate_packed [[buffer(1)]],
@@ -7168,9 +7168,9 @@ kernel void affine_gate_up_swiglu_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -7776,9 +7776,9 @@ kernel void affine_qkv_split_qmv_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -7964,8 +7964,8 @@ kernel void affine_qmv_rms_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact) : contraction coupée, comme
-    // le qmv et le miroir `rms_norm_simd_rows_f32` de la vérification en lignes.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact): contraction off, like
+    // the qmv and the `rms_norm_simd_rows_f32` mirror of row-wise verification.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -7977,8 +7977,8 @@ kernel void affine_qmv_rms_fast_u4_gs64_f32(
     const uint block_size = values_per_thread * 32u;
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // Tous les simdgroups participent à la barrière, même sans ligne valide.
-    // Les lectures de poids et les écritures sont masquées par out_dim.
+    // All simdgroups take part in the barrier, even without a valid row.
+    // Weight reads and writes are masked by out_dim.
 
     threadgroup float inv_rms_shared;
     float sumsq = 0.0f;
@@ -8085,9 +8085,9 @@ kernel void affine_qmv_rms_fast_u8_gs64_f32(
     threadgroup float inv_rms_shared;
     float sumsq = 0.0f;
     if (simd_gid == 0u) {
-        // NOTE: prologue rms seul sous contraction coupée, comme son miroir en lignes
-        // (`rms_norm_simd*_rows_f32`) : `sumsq` et `sumsq / dim + eps` y rendent les
-        // mêmes bits. La boucle quantifiée garde sa contraction implicite.
+        // NOTE: rms prologue alone under contraction off, like its row-wise mirror
+        // (`rms_norm_simd*_rows_f32`): `sumsq` and `sumsq / dim + eps` return the
+        // same bits there. The quantized loop keeps its implicit contraction.
         #pragma METAL fp contract(off)
         const device float* norm_x = lhs + tile.x * in_dim + simd_lid * values_per_thread;
         for (uint k = 0u; k < in_dim; k += values_per_block) {
@@ -8187,9 +8187,9 @@ kernel void affine_qmv_rms_fast_u8_gs128_f32(
     threadgroup float inv_rms_shared;
     float sumsq = 0.0f;
     if (simd_gid == 0u) {
-        // NOTE: prologue rms seul sous contraction coupée, comme son miroir en lignes
-        // (`rms_norm_simd*_rows_f32`) : `sumsq` et `sumsq / dim + eps` y rendent les
-        // mêmes bits. La boucle quantifiée garde sa contraction implicite.
+        // NOTE: rms prologue alone under contraction off, like its row-wise mirror
+        // (`rms_norm_simd*_rows_f32`): `sumsq` and `sumsq / dim + eps` return the
+        // same bits there. The quantized loop keeps its implicit contraction.
         #pragma METAL fp contract(off)
         const device float* norm_x = lhs + tile.x * in_dim + simd_lid * values_per_thread;
         for (uint k = 0u; k < in_dim; k += values_per_block) {
@@ -8275,8 +8275,8 @@ kernel void affine_qkv_split_rms_qmv_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact) : contraction coupée, comme
-    // le qmv et le miroir `rms_norm_simd_rows_f32` de la vérification en lignes.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact): contraction off, like
+    // the qmv and the `rms_norm_simd_rows_f32` mirror of row-wise verification.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -8291,8 +8291,8 @@ kernel void affine_qkv_split_rms_qmv_fast_u4_gs64_f32(
     const uint block_size = values_per_thread * 32u;
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // Tous les simdgroups participent à la barrière, même sans ligne valide.
-    // Les lectures de poids et les écritures sont masquées par out_dim.
+    // All simdgroups take part in the barrier, even without a valid row.
+    // Weight reads and writes are masked by out_dim.
 
     threadgroup float inv_rms_shared;
     float sumsq = 0.0f;
@@ -8409,15 +8409,15 @@ kernel void affine_qkv_split_rms_qmv_fast_u3_gs64_f32(
     const uint block_size = values_per_thread * 32u;
     const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
         simd_gid * results_per_simdgroup;
-    // Tous les simdgroups participent à la barrière, même sans ligne valide.
-    // Les lectures de poids et les écritures sont masquées par out_dim.
+    // All simdgroups take part in the barrier, even without a valid row.
+    // Weight reads and writes are masked by out_dim.
 
     threadgroup float inv_rms_shared;
     float sumsq = 0.0f;
     if (simd_gid == 0u) {
-        // NOTE: prologue rms seul sous contraction coupée, comme son miroir en lignes
-        // (`rms_norm_simd*_rows_f32`) : `sumsq` et `sumsq / dim + eps` y rendent les
-        // mêmes bits. La boucle quantifiée garde sa contraction implicite.
+        // NOTE: rms prologue alone under contraction off, like its row-wise mirror
+        // (`rms_norm_simd*_rows_f32`): `sumsq` and `sumsq / dim + eps` return the
+        // same bits there. The quantized loop keeps its implicit contraction.
         #pragma METAL fp contract(off)
         const device float* norm_x = lhs + tile.x * in_dim + simd_lid * values_per_thread;
         for (uint k = 0u; k < in_dim; k += block_size) {
@@ -8532,9 +8532,9 @@ kernel void affine_qkv_split_rms_qmv_fast_u8_gs64_f32(
     threadgroup float inv_rms_shared;
     float sumsq = 0.0f;
     if (simd_gid == 0u) {
-        // NOTE: prologue rms seul sous contraction coupée, comme son miroir en lignes
-        // (`rms_norm_simd*_rows_f32`) : `sumsq` et `sumsq / dim + eps` y rendent les
-        // mêmes bits. La boucle quantifiée garde sa contraction implicite.
+        // NOTE: rms prologue alone under contraction off, like its row-wise mirror
+        // (`rms_norm_simd*_rows_f32`): `sumsq` and `sumsq / dim + eps` return the
+        // same bits there. The quantized loop keeps its implicit contraction.
         #pragma METAL fp contract(off)
         const device float* norm_x = lhs + tile.x * in_dim + simd_lid * values_per_thread;
         for (uint k = 0u; k < in_dim; k += values_per_block) {
@@ -8628,8 +8628,8 @@ kernel void affine_qmv_gated_input_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact) : contraction coupée, comme
-    // le qmv et le miroir `rms_norm_simd_rows_f32` de la vérification en lignes.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact): contraction off, like
+    // the qmv and the `rms_norm_simd_rows_f32` mirror of row-wise verification.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -8792,17 +8792,17 @@ kernel void affine_argmax_qmv_fast_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
-    // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
-    // coupée ; le mono et la vérification en lignes rendent les mêmes bits.
+    // NOTE: contract of the u4 gs64 qmv (O1 rows_exact, f32 CPU oracle): explicit
+    // fma() products, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
+    // off; solo and row-wise verification return the same bits.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
     const uint packed_cols = dims.z;
     const uint groups = dims.w;
     const uint row_base = tile.y * 8u + simd_gid * 4u;
-    // Tous les simdgroups participent à la barrière, même sans ligne valide.
-    // Les lectures de poids et les écritures sont masquées par out_dim.
+    // All simdgroups take part in the barrier, even without a valid row.
+    // Weight reads and writes are masked by out_dim.
 
     const uint row_bytes = packed_cols * 4u;
     const uint scale_step_per_thread = 4u;
@@ -8961,9 +8961,9 @@ kernel void weighted_sum_add_grouped_topk_f32(
         acc += src[(source_slot * out_dim) + col] * scores[source_slot];
     }
     if (dims.w != 0u) {
-        // Expert partagé fusionné (vérification en lignes) : même expression
-        // que `weighted_sum_add_shared_topk_f32`, ligne par ligne, pour un
-        // seul dispatch au lieu de somme + `add_sigmoid_scaled_rows`.
+        // Fused shared expert (row-wise verification): same expression
+        // as `weighted_sum_add_shared_topk_f32`, row by row, for a
+        // single dispatch instead of sum + `add_sigmoid_scaled_rows`.
         const float shared_scale = 1.0f / (1.0f + fast::exp(-shared_gate[row]));
         out[gid] = acc + shared[gid] * shared_scale;
         return;
@@ -9164,9 +9164,9 @@ kernel void copy_f32(
     out[gid] = src[gid];
 }
 
-// Copie `cols` colonnes de chaque ligne d'une matrice au pas `src_stride`
-// vers une matrice contiguë : sépare les blocs d'une sortie de projections
-// concaténées (K|V du semis MTP).
+// Copies `cols` columns of each row of a matrix at stride `src_stride`
+// into a contiguous matrix: splits the blocks of an output of concatenated
+// projections (K|V of the MTP seed).
 kernel void copy_cols_f32(
     device const float* src [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -9193,14 +9193,14 @@ kernel void copy_u16(
     out[gid] = src[gid];
 }
 
-// rms_norm multi-rows reproduisant BIT-À-BIT le prologue rms des kernels
-// fusionnés (`affine_qmv_rms_fast`, `affine_qkv_split_rms_qmv_fast`) : même
-// partition (1 simdgroup, 16 valeurs consécutives par thread, blocs de 512),
-// même ordre d'accumulation séquentiel par thread, même `simd_sum`, même
-// expression de normalisation `x * inv_rms * gamma`. Permet de dé-fusionner
-// rms+qmv en rms_simd → qmm2 sans changer un bit (chemin duo light-batch).
-// Préconditions : `dim % 512 == 0` (mêmes gates que les kernels fusionnés),
-// threadgroup de 32 threads, 1 threadgroup par row.
+// Multi-row rms_norm reproducing BIT FOR BIT the rms prologue of the fused
+// kernels (`affine_qmv_rms_fast`, `affine_qkv_split_rms_qmv_fast`): same
+// partition (1 simdgroup, 16 consecutive values per thread, blocks of 512),
+// same sequential per-thread accumulation order, same `simd_sum`, same
+// normalization expression `x * inv_rms * gamma`. Allows unfusing
+// rms+qmv into rms_simd → qmm2 without changing a bit (light-batch duo path).
+// Preconditions: `dim % 512 == 0` (same gates as the fused kernels),
+// threadgroup of 32 threads, 1 threadgroup per row.
 kernel void rms_norm_simd_rows_f32(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -9210,9 +9210,9 @@ kernel void rms_norm_simd_rows_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint row [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: miroir en lignes des prologues rms fusionnés, sous la même contraction
-    // coupée qu'eux : `sumsq` et `sumsq / dim + eps` sont les seuls candidats à une
-    // contraction (le produit `x * inv_rms * gamma` n'a pas d'addition).
+    // NOTE: row-wise mirror of the fused rms prologues, under the same contraction
+    // off as they are: `sumsq` and `sumsq / dim + eps` are the only candidates for
+    // contraction (the product `x * inv_rms * gamma` has no addition).
     #pragma METAL fp contract(off)
     const uint values_per_thread = 16u;
     const uint block_size = values_per_thread * 32u;
@@ -9252,9 +9252,9 @@ kernel void rms_norm_simd_u3_rows_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint row [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: miroir en lignes des prologues rms fusionnés, sous la même contraction
-    // coupée qu'eux : `sumsq` et `sumsq / dim + eps` sont les seuls candidats à une
-    // contraction (le produit `x * inv_rms * gamma` n'a pas d'addition).
+    // NOTE: row-wise mirror of the fused rms prologues, under the same contraction
+    // off as they are: `sumsq` and `sumsq / dim + eps` are the only candidates for
+    // contraction (the product `x * inv_rms * gamma` has no addition).
     #pragma METAL fp contract(off)
     const uint values_per_thread = 8u;
     const uint block_size = values_per_thread * 32u;
@@ -9285,8 +9285,8 @@ kernel void rms_norm_simd_u3_rows_f32(
     }
 }
 
-// `out_stride` (= `dim` en général) laisse deux appels remplir les deux
-// moitiés d'une concaténation par lignes (semis MTP) sans copie.
+// `out_stride` (= `dim` in general) lets two calls fill the two
+// halves of a row-wise concatenation (MTP seed) without a copy.
 kernel void rms_norm_rows_f32(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -9356,10 +9356,10 @@ kernel void add_rms_norm_rows_f32(
     }
 }
 
-// LayerNorm Whisper (moyenne + variance + weight + biais), une ligne par
-// threadgroup. Reproduit `norm.rs::layer_norm` (deux réductions : moyenne puis
-// variance ; `1/sqrt(var+eps)`, PAS rsqrt, pour coller à la CPU). Le seul écart
-// possible vs CPU = l'ordre de réduction (arbre vs séquentiel) ≈ 1e-7.
+// Whisper LayerNorm (mean + variance + weight + bias), one row per
+// threadgroup. Reproduces `norm.rs::layer_norm` (two reductions: mean then
+// variance; `1/sqrt(var+eps)`, NOT rsqrt, to match the CPU). The only possible
+// gap vs CPU = the reduction order (tree vs sequential) ≈ 1e-7.
 kernel void layer_norm_rows_f32(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -9460,8 +9460,8 @@ kernel void layer_norm_rows_f32_bf16out(
     }
 }
 
-// Fusion résiduel + LayerNorm : `summed = left + right` (nouveau h) puis
-// `normed = LayerNorm(summed)`. Évite un aller-retour dans le chemin résident.
+// Residual + LayerNorm fusion: `summed = left + right` (new h) then
+// `normed = LayerNorm(summed)`. Avoids a round trip in the resident path.
 kernel void add_layer_norm_rows_f32(
     device const float* left [[buffer(0)]],
     device const float* right [[buffer(1)]],
@@ -9570,10 +9570,10 @@ kernel void add_layer_norm_rows_f32_bf16out(
     }
 }
 
-// GELU exact Whisper/HF : `0.5·x·(1+erf(x/√2))`, erf approximé par le MÊME
-// polynôme Abramowitz-Stegun 7.1.26 que `activation.rs::gelu_scalar` (élément par
-// élément ⇒ pas de réduction ; seuls `exp`/`sqrt` Metal vs Rust peuvent différer
-// au dernier ULP).
+// Exact Whisper/HF GELU: `0.5·x·(1+erf(x/√2))`, erf approximated by the SAME
+// Abramowitz-Stegun 7.1.26 polynomial as `activation.rs::gelu_scalar` (element by
+// element ⇒ no reduction; only Metal vs Rust `exp`/`sqrt` may differ
+// in the last ULP).
 kernel void gelu_f32(
     device const float* input [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -9617,7 +9617,7 @@ kernel void gelu_f32_bf16out(
     out_bf16[gid] = bfloat(value);
 }
 
-// Ajoute le biais ligne à ligne (épilogue des projections Whisper), in-place.
+// Adds the bias row by row (epilogue of the Whisper projections), in place.
 kernel void add_row_bias_f32(
     device float* data [[buffer(0)]],
     device const float* bias [[buffer(1)]],
@@ -9631,10 +9631,10 @@ kernel void add_row_bias_f32(
     data[gid] += bias[gid % dims.y];
 }
 
-// im2col conv1d Whisper : déplie `input [frames, in_ch]` (frames-major) en
-// `output [out_frames, in_ch·kernel]` (colonne = in_ch·kernel + k, alignée sur le
-// layout poids `[out, in_ch, k]`), padding zéro. Le GEMM tuilé qui suit calcule
-// alors le conv1d exactement. `t_in = t_out·stride + k − padding`.
+// Whisper conv1d im2col: unfolds `input [frames, in_ch]` (frames-major) into
+// `output [out_frames, in_ch·kernel]` (column = in_ch·kernel + k, aligned with the
+// weight layout `[out, in_ch, k]`), zero padding. The tiled GEMM that follows
+// then computes the conv1d exactly. `t_in = t_out·stride + k − padding`.
 kernel void im2col_f32(
     device const float* input [[buffer(0)]],
     device float* output [[buffer(1)]],
@@ -9664,12 +9664,12 @@ kernel void im2col_f32(
     output[gid] = value;
 }
 
-// Attention single-query Whisper (decode) : la requête `q [dim]` attend tout le
-// KV `[len, dim]` (self caché OU cross statique), une tête par threadgroup.
-// Reproduit `whisper/decoder.rs::single_query_attention` au plus près : dot
-// par-clé séquentiel (= CPU), max EXACT (ordre-indépendant), contexte sommé
-// par-clé séquentiel avec `/denom` par terme (= CPU). Seuls le `denom` (réduction
-// arbre) et `exp` (ULP Metal) diffèrent ≈ 1e-7.
+// Whisper single-query attention (decode): the query `q [dim]` attends the whole
+// KV `[len, dim]` (cached self OR static cross), one head per threadgroup.
+// Reproduces `whisper/decoder.rs::single_query_attention` as closely as possible: sequential
+// per-key dot (= CPU), EXACT max (order-independent), context summed
+// per key sequentially with `/denom` per term (= CPU). Only `denom` (tree
+// reduction) and `exp` (Metal ULP) differ ≈ 1e-7.
 kernel void whisper_attn_decode_f32(
     device const float* q [[buffer(0)]],
     device const float* keys [[buffer(1)]],
@@ -9743,9 +9743,9 @@ kernel void whisper_attn_decode_f32(
     }
 }
 
-// Attention single-query Whisper, variante vector/online softmax pour le cross
-// decode large-v3-turbo (`head_dim=64`). Adaptée de l'algorithme MLX
-// `sdpa_vector` (MIT) au layout reti `[len, heads*64]`.
+// Whisper single-query attention, vector/online softmax variant for the large
+// cross decode of large-v3-turbo (`head_dim=64`). Adapted from the MLX
+// `sdpa_vector` algorithm (MIT) to the reti layout `[len, heads*64]`.
 kernel void whisper_attn_decode_vec64_f32(
     device const float* q [[buffer(0)]],
     device const float* keys [[buffer(1)]],
@@ -9824,9 +9824,9 @@ kernel void whisper_attn_decode_vec64_f32(
     }
 }
 
-// RoPE rotate-half en place sur `[seq, heads * head_dim]`, sans normalisation
-// (encodeur de diarisation Nemotron). Un thread par paire (i, i + head_dim/2) :
-// chaque thread lit puis écrit ses deux coordonnées, d'où l'écriture en place sûre.
+// In-place rotate-half RoPE on `[seq, heads * head_dim]`, without normalization
+// (Nemotron diarization encoder). One thread per pair (i, i + head_dim/2):
+// each thread reads then writes its two coordinates, so the in-place write is safe.
 kernel void rope_heads_inplace_f32(
     device float* x [[buffer(0)]],
     constant uint3& dims [[buffer(1)]],
@@ -9894,23 +9894,23 @@ kernel void rms_norm_rope_heads_f32(
 
     const float inv_rms = rsqrt((partial[0] / float(head_dim)) + eps);
     const uint pairs = rope_dims / 2u;
-    // Gemma proportional sépare les partenaires sur la tête entière ;
-    // Qwen partiel conserve la demi-tranche rotative.
+    // Gemma proportional separates the partners over the whole head;
+    // partial Qwen keeps the rotating half-slice.
     const uint pair_offset = uint(params.z) / 2u;
     for (uint col = tid; col < head_dim; col += 256u) {
         float value = input[start + col] * inv_rms * weight[col];
         if (col < pairs || (col >= pair_offset && col < pair_offset + pairs)) {
-            // Les fréquences hôte partagent les arrondis f32 de la référence CPU.
+            // Host frequencies share the f32 roundings of the CPU reference.
             const uint pair = (col < pair_offset) ? col : (col - pair_offset);
-            // params.w : position absolue de la première ligne (prefill par morceaux).
-            // pos + offset < 2^24 conserve l’identité des positions f32 avec le decode.
+            // params.w: absolute position of the first row (chunked prefill).
+            // pos + offset < 2^24 keeps the identity of f32 positions with decode.
             const float angle = (float(pos) + params.w) * inv_freq[pair];
             const float c = precise::cos(angle);
             const float s = precise::sin(angle);
             const float first = input[start + pair] * inv_rms * weight[pair];
             const float second = input[start + pair + pair_offset] * inv_rms * weight[pair + pair_offset];
-            // Fast-math peut contracter first*c - second*s en FMA ;
-            // cet écart est admis sous la porte CPU de 1e-5.
+            // Fast-math may contract first*c - second*s into an FMA;
+            // this gap is accepted under the CPU gate of 1e-5.
             value = (col < pair_offset) ? (first * c - second * s) : (first * s + second * c);
         }
         out[start + col] = value;
@@ -9960,18 +9960,18 @@ kernel void rms_norm_mrope_heads_f32(
 
     const float inv_rms = rsqrt((partial[0] / float(head_dim)) + eps);
     const uint pairs = rope_dims / 2u;
-    // Contrat hôte Qwen : 64 dimensions rotatives, partenaires à +32.
+    // Qwen host contract: 64 rotating dimensions, partners at +32.
     const uint pair_offset = uint(params.z) / 2u;
-    // input et out peuvent être le même buffer. Figer les deux partenaires
-    // avant toute écriture, y compris lorsqu'ils sont dans deux SIMD-groups.
+    // input and out may be the same buffer. Freeze both partners
+    // before any write, including when they are in two SIMD-groups.
     normalized[tid] = input[start + tid] * inv_rms * weight[tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint col = tid; col < head_dim; col += 256u) {
         float value = normalized[col];
         if (col < pairs || (col >= pair_offset && col < pair_offset + pairs)) {
-            // Les fréquences hôte partagent les arrondis f32 de la référence CPU.
+            // Host frequencies share the f32 roundings of the CPU reference.
             const uint pair = (col < pair_offset) ? col : (col - pair_offset);
-            // Le binding est déjà décalé au premier rang du morceau.
+            // The binding is already shifted to the first row of the chunk.
             const uint axis = (pair % 3u == 1u && pair < 33u) ? 1u :
                 ((pair % 3u == 2u && pair < 30u) ? 2u : 0u);
             const float angle = float(positions[3u * pos + axis]) * inv_freq[pair];
@@ -9979,8 +9979,8 @@ kernel void rms_norm_mrope_heads_f32(
             const float s = precise::sin(angle);
             const float first = normalized[pair];
             const float second = normalized[pair + pair_offset];
-            // Fast-math peut contracter first*c - second*s en FMA ;
-            // cet écart est admis sous la porte CPU de 1e-5.
+            // Fast-math may contract first*c - second*s into an FMA;
+            // this gap is accepted under the CPU gate of 1e-5.
             value = (col < pair_offset) ? (first * c - second * s) : (first * s + second * c);
         }
         out[start + col] = value;
@@ -10107,10 +10107,10 @@ kernel void causal_attention_prefill_f32(
     }
 }
 
-// Variante « moyenne » du prefill causal : même arithmétique que le kernel court
-// mais scores[2048] en mémoire threadgroup. Elle couvre les prompts usuels sans
-// les trois passes de recalcul du kernel long, tout en gardant l'ordre exact :
-// dot réduit en arbre, max/somme séquentiels 0..=pos, normalisation avant V.
+// "Medium" variant of the causal prefill: same arithmetic as the short kernel
+// but scores[2048] in threadgroup memory. It covers the usual prompts without
+// the three recompute passes of the long kernel, while keeping the exact order:
+// dot reduced as a tree, sequential max/sum 0..=pos, normalization before V.
 kernel void causal_attention_prefill_mid_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -10190,14 +10190,14 @@ kernel void causal_attention_prefill_mid_f32(
     }
 }
 
-// Variante « longue » du prefill causal : lève le plafond seq > 256 de
-// `causal_attention_prefill_f32` (qui sortait SANS écrire, laissant l'attention à
-// zéro/déchet au-delà de 256 positions) tout en restant BYTE-IDENTIQUE. Le score
-// de chaque ligne est RECALCULÉ à chaque passe (max, somme, sortie) au lieu d'être
-// stocké dans un `scores[256]` : arithmétique inchangée (dot réduit en arbre,
-// max/somme séquentiels dans l'ordre 0..=pos, normalisation avant le produit V),
-// mais mémoire threadgroup en O(head_dim) → seq non borné. Exige head_dim <= 256
-// (vrai pour tous les modèles résidents : head_dim = 128).
+// "Long" variant of the causal prefill: lifts the seq > 256 cap of
+// `causal_attention_prefill_f32` (which returned WITHOUT writing, leaving attention at
+// zero/garbage beyond 256 positions) while staying BYTE-IDENTICAL. The score
+// of each row is RECOMPUTED at each pass (max, sum, output) instead of being
+// stored in a `scores[256]`: arithmetic unchanged (dot reduced as a tree,
+// sequential max/sum in order 0..=pos, normalization before the V product),
+// but threadgroup memory in O(head_dim) → unbounded seq. Requires head_dim <= 256
+// (true for all resident models: head_dim = 128).
 kernel void causal_attention_prefill_long_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -10227,7 +10227,7 @@ kernel void causal_attention_prefill_long_f32(
     const uint kv_head_start = kv_head * head_dim;
     const float scale = scale_params.y > 0.0f ? scale_params.x : rsqrt(float(head_dim));
 
-    // Passe 1 : maximum des scores (ordre 0..=pos), score recalculé en arbre.
+    // Pass 1: maximum of the scores (order 0..=pos), score recomputed as a tree.
     float max_score = -INFINITY;
     for (uint row = 0u; row <= pos; ++row) {
         const uint k_start = row * kv_dim + kv_head_start;
@@ -10247,7 +10247,7 @@ kernel void causal_attention_prefill_long_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Passe 2 : somme des exponentielles (même ordre), score recalculé.
+    // Pass 2: sum of the exponentials (same order), score recomputed.
     float sum = 0.0f;
     for (uint row = 0u; row <= pos; ++row) {
         const uint k_start = row * kv_dim + kv_head_start;
@@ -10268,7 +10268,7 @@ kernel void causal_attention_prefill_long_f32(
     }
     const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
-    // Passe 3 : sortie = Σ (exp(score-max) * inv_sum) * v, une colonne par thread.
+    // Pass 3: output = Σ (exp(score-max) * inv_sum) * v, one column per thread.
     const uint out_start = pos * q_dim + q_head * head_dim;
     const uint my_col = tid;
     float acc = 0.0f;
@@ -10298,8 +10298,8 @@ kernel void causal_attention_prefill_long_f32(
     }
 }
 
-// Extension d512 isolée : préserver le kernel historique pour d <= 256.
-// Deux colonnes par thread, scores arrondis comme dans le kernel mid.
+// Isolated d512 extension: preserve the historical kernel for d <= 256.
+// Two columns per thread, scores rounded as in the mid kernel.
 kernel void causal_attention_prefill_long_d512_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -10329,7 +10329,7 @@ kernel void causal_attention_prefill_long_d512_f32(
     const uint kv_head_start = kv_head * head_dim;
     const float scale = scale_params.y > 0.0f ? scale_params.x : rsqrt(float(head_dim));
 
-    // Passe 1 : maximum des scores (ordre 0..=pos), score recalculé en arbre.
+    // Pass 1: maximum of the scores (order 0..=pos), score recomputed as a tree.
     float max_score = -INFINITY;
     for (uint row = 0u; row <= pos; ++row) {
         const uint k_start = row * kv_dim + kv_head_start;
@@ -10349,7 +10349,7 @@ kernel void causal_attention_prefill_long_d512_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Passe 2 : somme des exponentielles (même ordre), score recalculé.
+    // Pass 2: sum of the exponentials (same order), score recomputed.
     float sum = 0.0f;
     for (uint row = 0u; row <= pos; ++row) {
         const uint k_start = row * kv_dim + kv_head_start;
@@ -10365,15 +10365,15 @@ kernel void causal_attention_prefill_long_d512_f32(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        // Le mid stocke le score avant la soustraction : ne pas contracter
-        // score - max_score en FMA.
+        // The mid stores the score before the subtraction: do not contract
+        // score - max_score into an FMA.
         volatile float score = partial[0] * scale;
         sum += exp(score - max_score);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
-    // Passe 3 : deux colonnes indépendantes par thread pour les têtes d512.
+    // Pass 3: two independent columns per thread for the d512 heads.
     const uint out_start = pos * q_dim + q_head * head_dim;
     const uint my_col = tid;
     float acc = 0.0f;
@@ -10393,7 +10393,7 @@ kernel void causal_attention_prefill_long_d512_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         volatile float score = partial[0] * scale;
-        // Même frontière d’arrondi que le poids normalisé stocké par mid.
+        // Same rounding boundary as the normalized weight stored by mid.
         volatile float weight = exp(score - max_score) * inv_sum;
         if (my_col < head_dim) {
             const uint v_start = row * kv_dim + kv_head_start;
@@ -10413,9 +10413,9 @@ kernel void causal_attention_prefill_long_d512_f32(
     }
 }
 
-// Variantes sliding-window du prefill causal. Elles restent séparées des
-// kernels historiques afin que les chemins Qwen et Gemma globaux conservent
-// strictement leur code et leur ordre arithmétique.
+// Sliding-window variants of the causal prefill. They stay separate from the
+// historical kernels so that the global Qwen and Gemma paths strictly keep
+// their code and their arithmetic order.
 kernel void windowed_attention_prefill_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -10677,11 +10677,11 @@ kernel void windowed_attention_prefill_long_f32(
     }
 }
 
-// D-PLONG-B : variante longue opt-in pour les modèles 27B/30B. Une simdgroup
-// calcule une requête causale complète (position, q_head) avec online-softmax :
-// Q/K/V ont déjà reçu RMSNorm+RoPE côté encodeur Rust. L'ordre de réduction
-// change par rapport au fallback long byte-identique, donc le dispatch reste
-// strictement gaté par SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG.
+// D-PLONG-B: opt-in long variant for the 27B/30B models. One simdgroup
+// computes a full causal query (position, q_head) with online softmax:
+// Q/K/V have already received RMSNorm+RoPE on the Rust encoder side. The reduction order
+// changes relative to the byte-identical long fallback, so the dispatch stays
+// strictly gated by SARAGOSSA_RUST_PREFILL_ATTN_BATCH_LONG.
 kernel void causal_attention_prefill_batch_long_d128_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -10751,21 +10751,21 @@ kernel void causal_attention_prefill_batch_long_d128_f32(
     }
 }
 
-// Attention prefill avec sinks appris (flint, `softmax_offset`). Kernel
-// distinct : les attentions prefill sans sink (Qwen, Gemma) restent inchangées.
-// Une simdgroup calcule une requête (position, tête Q) en softmax en ligne,
-// amorcé par le sink (max = sink, somme = e^0 = 1) : le sink compte dans le
-// max et UNE fois au dénominateur, sans valeur, comme `attention_probs_in_place`.
-// `dims[4]` = fenêtre : 0 pour le masque causal plein, sinon les `window`
-// dernières positions, courante comprise. `dims[5]` = décalage des requêtes
-// (morceau ou préfixe prolongé) : la requête locale `pos` est à la position
-// absolue `q_off + pos`, qui indexe K/V, causalité et fenêtre ; Q et la sortie
-// restent indexés localement. Le corps reprend l'arithmétique de
-// `causal_attention_prefill_batch_long_d128_f32` (QK constant, fast::exp,
-// inverse multiplié) : un sink neutre sans fenêtre rend ses octets en d128, ce
-// que vérifie un test.
-// `KV` : `float`, ou `bfloat` pour un K/V de prefill stocké en bf16 ; la
-// conversion `float(bfloat)` est exacte et le calcul reste en f32.
+// Prefill attention with learned sinks (flint, `softmax_offset`). Distinct
+// kernel: the prefill attentions without sink (Qwen, Gemma) stay unchanged.
+// One simdgroup computes one query (position, Q head) with online softmax,
+// primed by the sink (max = sink, sum = e^0 = 1): the sink counts in the
+// max and ONCE in the denominator, with no value, like `attention_probs_in_place`.
+// `dims[4]` = window: 0 for the full causal mask, otherwise the last `window`
+// positions, current included. `dims[5]` = query offset
+// (chunk or extended prefix): the local query `pos` is at the absolute
+// position `q_off + pos`, which indexes K/V, causality and window; Q and the output
+// stay locally indexed. The body takes the arithmetic of
+// `causal_attention_prefill_batch_long_d128_f32` (constant QK, fast::exp,
+// multiplied inverse): a neutral sink without window returns its bytes in d128, which
+// a test checks.
+// `KV`: `float`, or `bfloat` for a prefill K/V stored in bf16; the
+// `float(bfloat)` conversion is exact and the computation stays in f32.
 template <uint QK, typename KV>
 inline void attention_prefill_sink_body(
     device const float* q,
@@ -10893,8 +10893,8 @@ kernel void attention_prefill_sink_f32(
         q, k, v, out, dims, scale_params, sinks, simd_lid, tile);
 }
 
-// Jumeau du précédent pour un K/V de prefill stocké en bf16 (flint au-delà du
-// seuil de stockage) : Q, sortie et sinks restent f32.
+// Twin of the previous one for a prefill K/V stored in bf16 (flint beyond the
+// storage threshold): Q, output and sinks stay f32.
 kernel void attention_prefill_sink_bf16(
     device const float* q [[buffer(0)]],
     device const bfloat* k [[buffer(1)]],
@@ -10979,10 +10979,10 @@ kernel void causal_attention_prefill_batch_long_d256_f32(
     }
 }
 
-// Variante 35B d256 GQA8x4 : meme ordre online-softmax par requete que
-// le kernel d256 precedent, mais un threadgroup calcule 4 positions
-// consecutives. Chaque ligne K/V est chargee une fois pour 8 tetes Q et
-// 4 positions Q.
+// 35B d256 GQA8x4 variant: same per-query online-softmax order as
+// the previous d256 kernel, but one threadgroup computes 4 consecutive
+// positions. Each K/V row is loaded once for 8 Q heads and
+// 4 Q positions.
 kernel void causal_attention_prefill_batch_gqa8x4_d256_f32(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
@@ -11134,11 +11134,11 @@ kernel void noncausal_attention_prefill_f32(
         return;
     }
 
-    // Score row-parallèle : chaque thread traite un sous-ensemble de lignes KV et
-    // calcule le dot COMPLET (head_dim) sans barrière. L'ancien kernel réduisait
-    // chaque score sur 256 threads (8 barrières) × seq lignes → ~12 k barrières
-    // par threadgroup (30 k threadgroups × 32 couches). Max/sum du softmax = UNE
-    // réduction parallèle chacune (et non une boucle sérielle de seq).
+    // Row-parallel score: each thread handles a subset of KV rows and
+    // computes the FULL dot (head_dim) without a barrier. The old kernel reduced
+    // each score over 256 threads (8 barriers) × seq rows → ~12k barriers
+    // per threadgroup (30k threadgroups × 32 layers). Softmax max/sum = ONE
+    // parallel reduction each (not a serial loop over seq).
     threadgroup float partial[256];
     threadgroup float scores[2048];
     threadgroup float q_tile[256];
@@ -11318,7 +11318,7 @@ kernel void topk_softmax_serial_f32(
     }
     denom = max(denom, 1.0e-20f);
     for (uint slot = 0u; slot < topk; ++slot) {
-        // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+        // An empty slot must never become an out-of-bounds gather index.
         indices[slot] = (best_indices[slot] < count) ? best_indices[slot] : 0u;
         scores[slot] = (best_indices[slot] < count) ? exp(best_values[slot] - max_value) / denom : 0.0f;
     }
@@ -11408,17 +11408,17 @@ kernel void topk_softmax_f32(
         }
         denom = max(denom, 1.0e-20f);
         for (uint slot = 0u; slot < topk; ++slot) {
-            // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+            // An empty slot must never become an out-of-bounds gather index.
             indices[slot] = (partial_indices[slot] < count) ? partial_indices[slot] : 0u;
             scores[slot] = (partial_indices[slot] < count) ? exp(partial_values[slot] - max_value) / denom : 0.0f;
         }
     }
 }
 
-// Routage sigmoïde flint : jumeau de `topk_softmax_f32`. La sélection porte
-// sur `sigmoid(logit)` et non sur le logit, pour départager comme l'oracle CPU
-// (`sigmoid_top_weights`) les scores saturés à 1,0 en f32 ; le poids est le
-// score divisé par la somme des scores retenus (+1e-20, référence SGLang).
+// Flint sigmoid routing: twin of `topk_softmax_f32`. Selection is made
+// on `sigmoid(logit)` and not on the logit, to break ties like the CPU oracle
+// (`sigmoid_top_weights`) for scores saturated at 1.0 in f32; the weight is the
+// score divided by the sum of the kept scores (+1e-20, SGLang reference).
 kernel void topk_sigmoid_f32(
     device const float* logits [[buffer(0)]],
     device uint* indices [[buffer(1)]],
@@ -11502,20 +11502,20 @@ kernel void topk_sigmoid_f32(
         }
         denom += 1.0e-20f;
         for (uint slot = 0u; slot < topk; ++slot) {
-            // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+            // An empty slot must never become an out-of-bounds gather index.
             indices[slot] = (partial_indices[slot] < count) ? partial_indices[slot] : 0u;
             scores[slot] = (partial_indices[slot] < count) ? partial_values[slot] / denom : 0.0f;
         }
     }
 }
 
-// Top-k softmax pour 256 < experts ≤ 1024 et top-k ≤ 16 (Flash-Next : 512 /
-// top-10) : un thread par logit, `topk` tours d'argmax par réductions simd puis
-// threadgroup. Même sélection, même ordre (logit décroissant, indice
-// croissant) et même softmax restreint que `topk_softmax_f32` : sorties
-// identiques bit à bit (test `topk_softmax_wide_matches_parallel_bitwise`).
-// NOTE: suppose 1024 threads par threadgroup et des simdgroups de 32 lanes
-// (`tg_values[32]`) ; l'encodeur vérifie la capacité du pipeline avant dispatch.
+// Top-k softmax for 256 < experts ≤ 1024 and top-k ≤ 16 (Flash-Next: 512 /
+// top-10): one thread per logit, `topk` argmax rounds by simd then
+// threadgroup reductions. Same selection, same order (decreasing logit, increasing
+// index) and same restricted softmax as `topk_softmax_f32`: bit-for-bit
+// identical outputs (test `topk_softmax_wide_matches_parallel_bitwise`).
+// NOTE: assumes 1024 threads per threadgroup and 32-lane simdgroups
+// (`tg_values[32]`); the encoder checks the pipeline capacity before dispatch.
 static inline void topk_wide_pick(thread float& value, thread uint& index, float other_value, uint other_index) {
     if (topk_better(other_value, other_index, value, index)) {
         value = other_value;
@@ -11538,7 +11538,7 @@ kernel void topk_softmax_wide_f32(
     threadgroup uint tg_indices[32];
     threadgroup float chosen_values[16];
     threadgroup uint chosen_indices[16];
-    // Sentinelle de `topk_softmax_f32` : un logit qui ne la bat pas n'est jamais retenu.
+    // Sentinel of `topk_softmax_f32`: a logit that does not beat it is never kept.
     float mine = -3.402823466e38f;
     uint mine_index = 0xffffffffu;
     if (tid < count) {
@@ -11584,7 +11584,7 @@ kernel void topk_softmax_wide_f32(
         }
         denom = max(denom, 1.0e-20f);
         for (uint slot = 0u; slot < topk; ++slot) {
-            // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+            // An empty slot must never become an out-of-bounds gather index.
             indices[slot] = (chosen_indices[slot] < count) ? chosen_indices[slot] : 0u;
             scores[slot] = (chosen_indices[slot] < count) ? exp(chosen_values[slot] - max_value) / denom : 0.0f;
         }
@@ -11676,18 +11676,18 @@ kernel void topk8_softmax_256_f32(
         }
         denom = max(denom, 1.0e-20f);
         for (uint slot = 0u; slot < 8u; ++slot) {
-            // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+            // An empty slot must never become an out-of-bounds gather index.
             indices[slot] = (partial_indices[slot] < count) ? partial_indices[slot] : 0u;
             scores[slot] = (partial_indices[slot] < count) ? exp(partial_values[slot] - max_value) / denom : 0.0f;
         }
     }
 }
 
-// Top-k 8 parmi 256 en lignes de la vérification MoE : une ligne par
-// threadgroup, corps identique à `topk8_softmax_256_f32` (même départage
-// `topk_better`, même softmax) pour que chaque ligne reproduise le pas
-// mono-ligne. NOTE: copie volontaire, le kernel mono reste intouché ; toute
-// modification de l'un doit être reportée sur l'autre (test bit à bit
+// Top-k 8 out of 256 for row-wise MoE verification: one row per
+// threadgroup, body identical to `topk8_softmax_256_f32` (same tie-break
+// `topk_better`, same softmax) so that each row reproduces the
+// single-row step. NOTE: deliberate copy, the solo kernel stays untouched; any
+// change to one must be mirrored in the other (bit-for-bit test
 // `topk8_rows_matches_mono_bitwise`).
 kernel void topk8_softmax_256_rows_f32(
     device const float* logits [[buffer(0)]],
@@ -11778,7 +11778,7 @@ kernel void topk8_softmax_256_rows_f32(
         }
         denom = max(denom, 1.0e-20f);
         for (uint slot = 0u; slot < 8u; ++slot) {
-            // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+            // An empty slot must never become an out-of-bounds gather index.
             indices[slot] = (partial_indices[slot] < count) ? partial_indices[slot] : 0u;
             scores[slot] = (partial_indices[slot] < count) ? exp(partial_values[slot] - max_value) / denom : 0.0f;
         }
@@ -11830,19 +11830,19 @@ kernel void topk_softmax_rows_f32(
     }
     denom = max(denom, 1.0e-20f);
     for (uint slot = 0u; slot < topk; ++slot) {
-        // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+        // An empty slot must never become an out-of-bounds gather index.
         indices[row_topk + slot] = (best_indices[slot] < count) ? best_indices[slot] : 0u;
         scores[row_topk + slot] = (best_indices[slot] < count) ? exp(best_values[slot] - max_value) / denom : 0.0f;
     }
 }
 
-// Routage sigmoïde flint en lignes (prefill) : jumeau de `topk_softmax_rows_f32`.
-// Sélection sur `sigmoid(logit)`, égalités départagées par l'indice le plus
-// petit comme le tri stable de l'oracle CPU (`sigmoid_top_weights`) ; poids =
-// score / (somme des scores retenus + 1e-20).
-// NOTE: la bibliothèque est compilée en fast-math : `exp` y diffère de
-// quelques ulp de `f32::exp`, donc deux experts quasi à égalité peuvent
-// s'inverser par rapport au CPU (dérive acceptée, cf. le test réel flint).
+// Row-wise flint sigmoid routing (prefill): twin of `topk_softmax_rows_f32`.
+// Selection on `sigmoid(logit)`, ties broken by the smallest index
+// like the stable sort of the CPU oracle (`sigmoid_top_weights`); weight =
+// score / (sum of kept scores + 1e-20).
+// NOTE: the library is compiled in fast-math: `exp` there differs from
+// `f32::exp` by a few ulps, so two nearly tied experts may
+// swap relative to the CPU (accepted drift, see the real flint test).
 kernel void topk_sigmoid_rows_f32(
     device const float* logits [[buffer(0)]],
     device uint* indices [[buffer(1)]],
@@ -11887,7 +11887,7 @@ kernel void topk_sigmoid_rows_f32(
     }
     denom += 1.0e-20f;
     for (uint slot = 0u; slot < topk; ++slot) {
-        // Un slot vide ne doit jamais devenir un indice de gather hors bornes.
+        // An empty slot must never become an out-of-bounds gather index.
         indices[row_topk + slot] = (best_indices[slot] < count) ? best_indices[slot] : 0u;
         scores[row_topk + slot] = (best_indices[slot] < count) ? best_values[slot] / denom : 0.0f;
     }
@@ -11970,7 +11970,7 @@ kernel void sample_topk_blocks_f32(
     uint tid [[thread_index_in_threadgroup]],
     uint group [[threadgroup_position_in_grid]]
 ) {
-    // Repli de `sample_topk_scan_*` : 0 quand le balayage a déjà tiré.
+    // Fallback of `sample_topk_scan_*`: 0 when the scan has already sampled.
     if (run == 0u) {
         return;
     }
@@ -12138,20 +12138,20 @@ kernel void sample_topk_finalize_f32(
     }
 }
 
-// Sélection top-k par balayage simdgroup, même résultat que
-// `sample_topk_blocks_f32` + `sample_topk_finalize_f32` quand chaque logit
-// (après softcap) est fini et > -FLT_MAX : `topk_better` est alors un ordre
-// strict total, et le top-k global trié est unique. Sinon (NaN, ±inf,
-// -FLT_MAX), un drapeau rend la main au chemin historique, dont les
-// sentinelles -FLT_MAX et les comparaisons NaN fixent le résultat.
-// Tests en bits : fast-math peut supposer l'absence de NaN et d'infinis.
+// Top-k selection by simdgroup scan, same result as
+// `sample_topk_blocks_f32` + `sample_topk_finalize_f32` when each logit
+// (after softcap) is finite and > -FLT_MAX: `topk_better` is then a strict
+// total order, and the sorted global top-k is unique. Otherwise (NaN, ±inf,
+// -FLT_MAX), a flag hands control back to the historical path, whose
+// -FLT_MAX sentinels and NaN comparisons fix the result.
+// Bit tests: fast-math may assume the absence of NaN and infinities.
 static inline bool sample_scan_irregular(float value) {
     const uint bits = as_type<uint>(value);
     return (bits & 0x7fffffffu) >= 0x7f800000u || bits == 0xff7fffffu;
 }
 
-// Meilleur couple de la simdgroup selon `topk_better`, valeur exacte du
-// gagnant (zéro signé compris) et sa voie.
+// Best pair of the simdgroup according to `topk_better`, exact value of the
+// winner (signed zero included) and its lane.
 static inline void sample_scan_pick(
     float value, uint index, uint lane,
     thread float& win_value, thread uint& win_index, thread uint& win_lane
@@ -12162,9 +12162,9 @@ static inline void sample_scan_pick(
     win_value = simd_shuffle(value, ushort(min(win_lane, 31u)));
 }
 
-// 1024 threads, 8 logits chacun : top-k trié par simdgroup (256 logits),
-// puis fusion des 32 listes dans la simdgroup 0. Sortie : `topk` couples
-// par groupe, un drapeau d'irrégularité par simdgroup.
+// 1024 threads, 8 logits each: sorted top-k per simdgroup (256 logits),
+// then merge of the 32 lists in simdgroup 0. Output: `topk` pairs
+// per group, one irregularity flag per simdgroup.
 kernel void sample_topk_scan_blocks_f32(
     device const float* logits [[buffer(0)]],
     device float* out_values [[buffer(1)]],
@@ -12250,9 +12250,9 @@ kernel void sample_topk_scan_blocks_f32(
     }
 }
 
-// Une simdgroup : fusion des listes de groupes puis tirage, même queue que
-// `sample_topk_finalize_f32`. `run_fallback[0]` vaut 1 si un logit est
-// irrégulier : le tirage revient alors aux kernels historiques.
+// One simdgroup: merge of the group lists then sampling, same tail as
+// `sample_topk_finalize_f32`. `run_fallback[0]` is 1 if a logit is
+// irregular: sampling then goes back to the historical kernels.
 kernel void sample_topk_scan_finalize_f32(
     device const float* group_values [[buffer(0)]],
     device const uint* group_indices [[buffer(1)]],
@@ -12552,12 +12552,12 @@ kernel void argmax_finalize_f32(
     }
 }
 
-// Argmax greedy du talker TTS (cb0). Réplique EXACTEMENT `greedy_talker_token`
-// (CPU) : (1) supprime la plage [suppress_start, count) SAUF `eos` ; (2) quantifie
-// les valeurs finies par floor(x*4)/4 (granularité tie-break MLX, `mlx_greedy_logit`)
-// et laisse les non-finies telles quelles ; (3) argmax tie-break index le plus bas.
-// Un seul threadgroup (vocab talker = 3072), grid-stride sur 256 threads. `floor`
-// et le scale par 4/0.25 sont exacts en IEEE754 → bit-identique au CPU.
+// Greedy argmax of the TTS talker (cb0). EXACTLY replicates `greedy_talker_token`
+// (CPU): (1) suppresses the range [suppress_start, count) EXCEPT `eos`; (2) quantizes
+// finite values by floor(x*4)/4 (MLX tie-break granularity, `mlx_greedy_logit`)
+// and leaves non-finite ones as is; (3) argmax with lowest-index tie-break.
+// A single threadgroup (talker vocab = 3072), grid-stride over 256 threads. `floor`
+// and the scale by 4/0.25 are exact in IEEE754 → bit-identical to the CPU.
 kernel void talker_greedy_argmax_f32(
     device const float* logits [[buffer(0)]],
     constant uint& count [[buffer(1)]],
@@ -12607,17 +12607,17 @@ kernel void talker_greedy_argmax_f32(
 }
 
 // ---------------------------------------------------------------------------
-// qmv-T u4 gs64 : vérification en R lignes exacte, mode strict opt-in.
-// Chaque ligne suit le contrat du qmv mono (`affine_qmv_fast_aligned_u4_gs64_f32`) :
-// `xt` (x, x/16, x/256, x/4096) et `sum` par voie et par bloc de 512, chaîne de
-// 16 fma par sortie, `r = fma(scale, accum, fma(sum, bias, r))`, `simd_sum`.
-// `xt` et `sum` sont calculés une fois par ligne et par bloc au lieu d'une fois
-// par sortie ; les poids sont masqués et convertis une fois pour les R lignes.
-// Deux sorties par simdgroup. `xt` est rangé en float4 `[ligne][bloc][quart][voie]`
-// pour des lectures contiguës entre voies.
+// u4 gs64 qmv-T: exact R-row verification, strict mode opt-in.
+// Each row follows the contract of the solo qmv (`affine_qmv_fast_aligned_u4_gs64_f32`):
+// `xt` (x, x/16, x/256, x/4096) and `sum` per lane and per block of 512, chain of
+// 16 fma per output, `r = fma(scale, accum, fma(sum, bias, r))`, `simd_sum`.
+// `xt` and `sum` are computed once per row and per block instead of once
+// per output; the weights are masked and converted once for the R rows.
+// Two outputs per simdgroup. `xt` is stored as float4 `[row][block][quarter][lane]`
+// for contiguous reads across lanes.
 // ---------------------------------------------------------------------------
 
-// Prep device : une tâche = (ligne, voie d'un bloc) -> 4 float4 de `xt` et sa somme.
+// Device prep: one task = (row, lane of a block) -> 4 float4 of `xt` and its sum.
 kernel void affine_qmvt_prep_u4_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device float4* xt_out [[buffer(1)]],
@@ -12625,7 +12625,7 @@ kernel void affine_qmvt_prep_u4_gs64_f32(
     constant uint2& shape [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    // NOTE: même contrat que le qmv mono (O1 rows_exact) : contraction coupée.
+    // NOTE: same contract as the solo qmv (O1 rows_exact): contraction off.
     #pragma METAL fp contract(off)
     const uint in_dim = shape.x;
     const uint lanes = in_dim / 16u;
@@ -12650,8 +12650,8 @@ kernel void affine_qmvt_prep_u4_gs64_f32(
     sum_out[gid] = sum;
 }
 
-// Variante device : lit `xt`/`sum` préparés par `affine_qmvt_prep_u4_gs64_f32`.
-// Deux simdgroups par threadgroup, deux sorties chacun.
+// Device variant: reads `xt`/`sum` prepared by `affine_qmvt_prep_u4_gs64_f32`.
+// Two simdgroups per threadgroup, two outputs each.
 template <uint R>
 kernel void affine_qmvt_dev_u4_gs64_f32(
     device const float4* xt [[buffer(0)]],
@@ -12665,7 +12665,7 @@ kernel void affine_qmvt_dev_u4_gs64_f32(
     uint simd_lid [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: même contrat que le qmv mono (O1 rows_exact) : contraction coupée.
+    // NOTE: same contract as the solo qmv (O1 rows_exact): contraction off.
     #pragma METAL fp contract(off)
     const uint out_dim = dims.x;
     const uint in_dim = dims.y;
@@ -12731,8 +12731,8 @@ kernel void affine_qmvt_dev_u4_gs64_f32(
     }
 }
 
-// Variante threadgroup : `xt`/`sum` préparés en coopération par les S
-// simdgroups dans la mémoire threadgroup, bloc par bloc, sans retour anticipé.
+// Threadgroup variant: `xt`/`sum` prepared cooperatively by the S
+// simdgroups in threadgroup memory, block by block, without early return.
 template <uint R, uint S>
 kernel void affine_qmvt_tg_u4_gs64_f32(
     device const float* lhs [[buffer(0)]],
@@ -12746,7 +12746,7 @@ kernel void affine_qmvt_tg_u4_gs64_f32(
     uint tid [[thread_index_in_threadgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    // NOTE: même contrat que le qmv mono (O1 rows_exact) : contraction coupée.
+    // NOTE: same contract as the solo qmv (O1 rows_exact): contraction off.
     #pragma METAL fp contract(off)
     threadgroup float4 txt[R * 4u * 32u];
     threadgroup float tsum[R * 32u];
@@ -12815,7 +12815,7 @@ kernel void affine_qmvt_tg_u4_gs64_f32(
                 result[o][m] = fma(sc, accum[o][m], fma(tsum[m * 32u + simd_lid], bi, result[o][m]));
             }
         }
-        // Synchronisation avant que le bloc suivant réécrive `txt`.
+        // Synchronization before the next block rewrites `txt`.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         ws += 256u;
         scale_base += 8u;
@@ -12840,12 +12840,12 @@ kernel void affine_qmvt_tg_u4_gs64_f32(
 #define QMVT_ALL(R) QMVT_DEV(R) QMVT_TG(R, 8) QMVT_TG(R, 16)
 QMVT_ALL(3) QMVT_ALL(4) QMVT_ALL(5) QMVT_ALL(6) QMVT_ALL(7) QMVT_ALL(8) QMVT_ALL(9)
 QMVT_ALL(10) QMVT_ALL(11) QMVT_ALL(12) QMVT_ALL(13) QMVT_ALL(14) QMVT_ALL(15)
-// R = 16 : variante device seule ; `txt` threadgroup (R × 2176 octets) dépasserait 32 Ko.
+// R = 16: device-only variant; threadgroup `txt` (R × 2176 bytes) would exceed 32 KB.
 QMVT_DEV(16)
 
-// Sépare `[seq, 3 * d]` (q, k, v côte à côte par ligne, sortie du GEMM `[3d, d]`
-// fusionné) en trois buffers `[seq, d]`. Un thread par élément de sortie : copie
-// exacte, donc aucun écart numérique par rapport aux projections séparées.
+// Splits `[seq, 3 * d]` (q, k, v side by side per row, output of the fused
+// `[3d, d]` GEMM) into three `[seq, d]` buffers. One thread per output element: exact
+// copy, so no numeric gap relative to the separate projections.
 kernel void split_qkv_rows_f32(
     device const float* qkv [[buffer(0)]],
     device float* q [[buffer(1)]],

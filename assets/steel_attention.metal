@@ -1263,8 +1263,8 @@ template <
     short kDstStrCol,
     short reduction_dim,
     short tgp_size,
-    // Type de la source : un K/V bf16 est élargi au chargement, la tuile
-    // threadgroup reste en `T`.
+// Source type: a bf16 K/V is widened on load, the threadgroup tile
+// stays in `T`.
     typename SrcT = T,
     short n_reads = (BCOLS * BROWS) / (tgp_size),
     short TCOLS = BCOLS / n_reads,
@@ -2937,8 +2937,8 @@ template <
     int WN,
     typename MaskType = float,
     typename AccumType = float,
-    // K/V peuvent être stockés en bf16 (prefill flint) : élargis au
-    // chargement des tuiles, Q/O/sinks et le calcul restent en `T`.
+// K/V may be stored in bf16 (flint prefill): widened on
+// tile load. Q/O/sinks and the math stay in `T`.
     typename KVT = T>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention(
     const device T* Q [[buffer(0)]],
@@ -3352,28 +3352,28 @@ template <
 
 ///////////////////////////////////////////////////////////////////////////////
 
-// Instanciation unique utilisee par Whisper large-v3-turbo.
+// Single instantiation used by Whisper large-v3-turbo.
 
 template [[host_name("steel_attention_float32_bq32_bk32_bd64_wm4_wn1_maskfloat32")]]
 [[kernel]] decltype(attention<float, 32, 32, 64, 4, 1, float>)
 attention<float, 32, 32, 64, 4, 1, float>;
 
-// Attention causale d128 avec sinks du prefill flint (constantes 301 et 302).
-// BK16 : Q 32×132 et K/V 20×128 floats tiennent en 26,5 Kio de threadgroup ;
-// BK32 en demanderait 34,5, au-delà des 32 Kio.
+// Causal d128 attention with sinks for the flint prefill (constants 301 and 302).
+// BK16: Q 32×132 and K/V 20×128 floats fit in 26.5 KiB of threadgroup memory;
+// BK32 would need 34.5, above the 32 KiB limit.
 template [[host_name("steel_attention_float32_bq32_bk16_bd128_wm4_wn1_sinks")]]
 [[kernel]] decltype(attention<float, 32, 16, 128, 4, 1, float>)
 attention<float, 32, 16, 128, 4, 1, float>;
 
-// Même kernel sur un K/V stocké en bf16 : la conversion se fait au chargement,
-// les tuiles threadgroup restent f32 et le budget de 26,5 Kio ne change pas.
+// Same kernel on a K/V stored in bf16: the conversion happens on load,
+// the threadgroup tiles stay f32 and the 26.5 KiB budget does not change.
 template [[host_name("steel_attention_float32_bq32_bk16_bd128_wm4_wn1_sinks_kvbf16")]]
 [[kernel]] decltype(attention<float, 32, 16, 128, 4, 1, float, float, bfloat16_t>)
 attention<float, 32, 16, 128, 4, 1, float, float, bfloat16_t>;
 
-// Variante causale d256 pour le prefill 35B. Elle derive le kernel Steel BD64 :
-// QK accumule les 4 sous-tuiles D avant softmax, puis applique la meme tuile de
-// scores aux 4 sous-tuiles V. Le footprint threadgroup reste sous 32 KiB.
+// Causal d256 variant for the 35B prefill. It derives from the Steel BD64 kernel:
+// QK accumulates the 4 D sub-tiles before softmax, then applies the same tile of
+// scores to the 4 V sub-tiles. The threadgroup footprint stays under 32 KiB.
 [[kernel, max_total_threads_per_threadgroup(4 * 1 * 32)]] void
 steel_attention_float32_bq32_bk64_bd64x4_wm4_wn1_causal_d256(
     const device float* Q [[buffer(0)]],

@@ -5,7 +5,7 @@ pub(crate) fn metal_executor() -> crate::Result<Option<crate::MetalExecutor>> {
     match crate::MetalExecutor::new() {
         Ok(executor) => Ok(Some(executor)),
         Err(crate::InferError::Metal(message))
-            if message.contains("aucun device")
+            if message.contains("no Metal device")
                 && crate::runtime_flags::env_var("SARAGOSSA_REQUIRE_METAL").as_deref()
                     != Some("1") =>
         {

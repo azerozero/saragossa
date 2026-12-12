@@ -1,12 +1,5 @@
 type NormGateOutputs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
-type ConvNormOutputs = (
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-);
+type ConvNormOutputs = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 #[test]
 fn linear_attn_state_snapshot_restore_roundtrip() -> Result<()> {
@@ -32,15 +25,15 @@ fn linear_attn_state_snapshot_restore_roundtrip() -> Result<()> {
     executor.ensure_linear_attention_metal_state(
         &mut state, &conv_seed, &ssm_seed, conv_dim, conv_len, ssm_len, spec,
     )?;
-    let state = state.expect("invariant: état linear-attn alloué");
+    let state = state.expect("invariant: linear-attn state allocated");
 
-    // Snapshot pré-verify, puis corruption en place (simule l'avancée du verify).
+    // Pre-verify snapshot, then in-place corruption (simulates the verify advancing).
     let snapshot = executor.snapshot_linear_attn_state(&state)?;
     write_f32_buffer(&state.conv, &vec![0.0; conv_len])?;
     write_f32_buffer(&state.ssm, &vec![0.0; ssm_len])?;
     assert_eq!(read_f32_buffer(&state.conv, conv_len)?[1], 0.0);
 
-    // Rollback : l'état doit revenir bit-pour-bit au snapshot.
+    // Rollback: the state must return bit for bit to the snapshot.
     executor.restore_linear_attn_state(&state, &snapshot)?;
     assert_eq!(read_f32_buffer(&state.conv, conv_len)?, conv_seed);
     assert_eq!(read_f32_buffer(&state.ssm, ssm_len)?, ssm_seed);
@@ -421,7 +414,7 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
         rms_eps: 1.0e-6,
         l2_qk_sigmoid_gate: false,
     };
-    // Neuf lignes (vérification à 8 drafts) : huit captures, le maximum du kernel.
+    // Nine rows (verification with 8 drafts): eight captures, the kernel maximum.
     let steps = 9_usize;
     let captures = steps - 1;
     let repeat = spec.num_value_heads / spec.num_key_heads;
@@ -458,7 +451,7 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
     let k_norm_buffer = executor.upload_f32_buffer(&k_norm, "delta_cap_k_norm")?;
     let beta_buffer = executor.upload_f32_buffer(&beta, "delta_cap_beta")?;
     let decay_buffer = executor.upload_f32_buffer(&decay, "delta_cap_decay")?;
-    // Référence : boucle par pas, état relu après chaque pas.
+    // Reference: step-by-step loop, state re-read after each step.
     let loop_ssm = executor.upload_f32_buffer(&state_seed, "delta_cap_loop_ssm")?;
     let loop_y = executor.uncached_f32_buffer(steps * value_dim, "delta_cap_loop_y")?;
     let mut loop_states = Vec::with_capacity(captures);
@@ -466,9 +459,21 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
         let command_buffer = executor.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         encoder.set_compute_pipeline_state(&executor.linear_attn_gated_delta_dk128_tg4_f32);
-        encoder.set_buffer(0, Some(&conv_out_buffer), byte_offset_f32(step * conv_dim, "cap conv")?);
-        encoder.set_buffer(1, Some(&q_norm_buffer), byte_offset_f32(step * key_dim, "cap q")?);
-        encoder.set_buffer(2, Some(&k_norm_buffer), byte_offset_f32(step * key_dim, "cap k")?);
+        encoder.set_buffer(
+            0,
+            Some(&conv_out_buffer),
+            byte_offset_f32(step * conv_dim, "cap conv")?,
+        );
+        encoder.set_buffer(
+            1,
+            Some(&q_norm_buffer),
+            byte_offset_f32(step * key_dim, "cap q")?,
+        );
+        encoder.set_buffer(
+            2,
+            Some(&k_norm_buffer),
+            byte_offset_f32(step * key_dim, "cap k")?,
+        );
         encoder.set_buffer(
             3,
             Some(&beta_buffer),
@@ -480,7 +485,11 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
             byte_offset_f32(step * spec.num_value_heads, "cap decay")?,
         );
         encoder.set_buffer(5, Some(&loop_ssm), 0);
-        encoder.set_buffer(6, Some(&loop_y), byte_offset_f32(step * value_dim, "cap y")?);
+        encoder.set_buffer(
+            6,
+            Some(&loop_y),
+            byte_offset_f32(step * value_dim, "cap y")?,
+        );
         set_u32_bytes(encoder, 7, &dims, "delta_cap_loop_dims")?;
         encoder.dispatch_threads(
             MTLSize::new(32, spec.value_head_dim as u64, spec.num_value_heads as u64),
@@ -492,11 +501,20 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
             loop_states.push(read_f32_buffer(&loop_ssm, state_len)?);
         }
     }
-    // Candidat : un dispatch, captures écrites par le kernel.
+    // Candidate: one dispatch, captures written by the kernel.
     let seq_ssm = executor.upload_f32_buffer(&state_seed, "delta_cap_ssm")?;
     let seq_y = executor.uncached_f32_buffer(steps * value_dim, "delta_cap_y")?;
     let capture_buffers = (0..captures)
-        .map(|index| executor.uncached_f32_buffer(state_len, if index % 2 == 0 { "delta_cap_a" } else { "delta_cap_b" }))
+        .map(|index| {
+            executor.uncached_f32_buffer(
+                state_len,
+                if index % 2 == 0 {
+                    "delta_cap_a"
+                } else {
+                    "delta_cap_b"
+                },
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let capture_refs: Vec<&BufferRef> = capture_buffers.iter().map(|b| b.as_ref()).collect();
     let command_buffer = executor.queue.new_command_buffer();
@@ -532,13 +550,13 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
         assert_close_eps(&actual, expected, 1.0e-5);
         assert!(
             actual.iter().zip(expected).any(|(a, e)| a == e) && actual != state_seed,
-            "capture {index} non écrite"
+            "capture {index} not written"
         );
     }
 
-    // Mode journal : même scan, état d'entrée + journal au lieu des captures ; le
-    // replay de chaque ligne doit redonner la capture au bit près, et y et l'état
-    // final rester identiques au bit près au mode captures.
+    // Journal mode: same scan, input state + journal instead of the captures. The
+    // replay of each row must give back the capture bit for bit, and y and the
+    // final state must stay bit-identical to the captures mode.
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     let journal_ssm = executor.upload_f32_buffer(&state_seed, "delta_journal_ssm")?;
     let journal_y = executor.uncached_f32_buffer(steps * value_dim, "delta_journal_y")?;
@@ -570,7 +588,10 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
         bits(&read_f32_buffer(&journal_ssm, state_len)?),
         bits(&read_f32_buffer(&seq_ssm, state_len)?)
     );
-    assert_eq!(bits(&read_f32_buffer(&initial, state_len)?), bits(&state_seed));
+    assert_eq!(
+        bits(&read_f32_buffer(&initial, state_len)?),
+        bits(&state_seed)
+    );
     let mut expected_states: Vec<Vec<f32>> = capture_buffers
         .iter()
         .map(|capture| read_f32_buffer(capture, state_len))
@@ -587,7 +608,7 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
             &restored,
             spec.num_value_heads,
             spec.value_head_dim,
-            &(0..=u32::try_from(row).map_err(|_| InferError::Dimension("ligne".into()))?)
+            &(0..=u32::try_from(row).map_err(|_| InferError::Dimension("row".into()))?)
                 .collect::<Vec<_>>(),
         )?;
         encoder.end_encoding();
@@ -595,7 +616,7 @@ fn linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states() -> Resul
         assert_eq!(
             bits(&read_f32_buffer(&restored, state_len)?),
             bits(expected),
-            "replay ligne {row}"
+            "replay row {row}"
         );
     }
     Ok(())
@@ -687,39 +708,38 @@ fn linear_attn_norm_gates_dk128_matches_generic() -> Result<()> {
     let inv = (key_head_dim as f32).powf(-0.5);
     let scales = [inv * inv, inv];
 
-    let run_kernel =
-        |pipeline: &ComputePipelineState| -> Result<NormGateOutputs> {
-            let q_norm_buffer = executor.uncached_f32_buffer(key_dim, "norm_dk128_q")?;
-            let k_norm_buffer = executor.uncached_f32_buffer(key_dim, "norm_dk128_k")?;
-            let beta_buffer = executor.uncached_f32_buffer(value_heads, "norm_dk128_beta")?;
-            let decay_buffer = executor.uncached_f32_buffer(value_heads, "norm_dk128_decay")?;
-            let command_buffer = executor.queue.new_command_buffer();
-            let encoder = command_buffer.new_compute_command_encoder();
-            encoder.set_compute_pipeline_state(pipeline);
-            encoder.set_buffer(0, Some(&conv_out_buffer), 0);
-            encoder.set_buffer(1, Some(&beta_input_buffer), 0);
-            encoder.set_buffer(2, Some(&gate_input_buffer), 0);
-            encoder.set_buffer(3, Some(&a_log_buffer), 0);
-            encoder.set_buffer(4, Some(&dt_bias_buffer), 0);
-            encoder.set_buffer(5, Some(&q_norm_buffer), 0);
-            encoder.set_buffer(6, Some(&k_norm_buffer), 0);
-            encoder.set_buffer(7, Some(&beta_buffer), 0);
-            encoder.set_buffer(8, Some(&decay_buffer), 0);
-            set_u32_bytes(encoder, 9, &dims, "norm_dk128_dims")?;
-            set_f32_bytes(encoder, 10, &scales, "norm_dk128_scales")?;
-            encoder.dispatch_thread_groups(
-                MTLSize::new(value_heads as u64, 1, 1),
-                MTLSize::new(32, 1, 1),
-            );
-            encoder.end_encoding();
-            commit_and_wait(command_buffer)?;
-            Ok((
-                read_f32_buffer(&q_norm_buffer, key_dim)?,
-                read_f32_buffer(&k_norm_buffer, key_dim)?,
-                read_f32_buffer(&beta_buffer, value_heads)?,
-                read_f32_buffer(&decay_buffer, value_heads)?,
-            ))
-        };
+    let run_kernel = |pipeline: &ComputePipelineState| -> Result<NormGateOutputs> {
+        let q_norm_buffer = executor.uncached_f32_buffer(key_dim, "norm_dk128_q")?;
+        let k_norm_buffer = executor.uncached_f32_buffer(key_dim, "norm_dk128_k")?;
+        let beta_buffer = executor.uncached_f32_buffer(value_heads, "norm_dk128_beta")?;
+        let decay_buffer = executor.uncached_f32_buffer(value_heads, "norm_dk128_decay")?;
+        let command_buffer = executor.queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(pipeline);
+        encoder.set_buffer(0, Some(&conv_out_buffer), 0);
+        encoder.set_buffer(1, Some(&beta_input_buffer), 0);
+        encoder.set_buffer(2, Some(&gate_input_buffer), 0);
+        encoder.set_buffer(3, Some(&a_log_buffer), 0);
+        encoder.set_buffer(4, Some(&dt_bias_buffer), 0);
+        encoder.set_buffer(5, Some(&q_norm_buffer), 0);
+        encoder.set_buffer(6, Some(&k_norm_buffer), 0);
+        encoder.set_buffer(7, Some(&beta_buffer), 0);
+        encoder.set_buffer(8, Some(&decay_buffer), 0);
+        set_u32_bytes(encoder, 9, &dims, "norm_dk128_dims")?;
+        set_f32_bytes(encoder, 10, &scales, "norm_dk128_scales")?;
+        encoder.dispatch_thread_groups(
+            MTLSize::new(value_heads as u64, 1, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        encoder.end_encoding();
+        commit_and_wait(command_buffer)?;
+        Ok((
+            read_f32_buffer(&q_norm_buffer, key_dim)?,
+            read_f32_buffer(&k_norm_buffer, key_dim)?,
+            read_f32_buffer(&beta_buffer, value_heads)?,
+            read_f32_buffer(&decay_buffer, value_heads)?,
+        ))
+    };
 
     let generic = run_kernel(&executor.linear_attn_norm_gates_f32)?;
     let dk128 = run_kernel(&executor.linear_attn_norm_gates_dk128_f32)?;
@@ -779,50 +799,49 @@ fn linear_attn_conv_norm_fused_matches_two_step() -> Result<()> {
     let inv = (head_dim as f32).powf(-0.5);
     let scales = [inv * inv, inv];
 
-    let run_two_step =
-        || -> Result<ConvNormOutputs> {
-            let state_buffer = executor.upload_f32_buffer(&state_seed, "conv_norm_state_a")?;
-            let conv_out_buffer = executor.uncached_f32_buffer(conv_dim, "conv_norm_out_a")?;
-            let q_norm_buffer = executor.uncached_f32_buffer(key_dim, "conv_norm_q_a")?;
-            let k_norm_buffer = executor.uncached_f32_buffer(key_dim, "conv_norm_k_a")?;
-            let beta_buffer = executor.uncached_f32_buffer(value_heads, "conv_norm_beta_a")?;
-            let decay_buffer = executor.uncached_f32_buffer(value_heads, "conv_norm_decay_a")?;
-            let command_buffer = executor.queue.new_command_buffer();
-            let encoder = command_buffer.new_compute_command_encoder();
-            encoder.set_compute_pipeline_state(&executor.linear_attn_conv_silu_f32);
-            encoder.set_buffer(0, Some(&qkv_buffer), 0);
-            encoder.set_buffer(1, Some(&weight_buffer), 0);
-            encoder.set_buffer(2, Some(&state_buffer), 0);
-            encoder.set_buffer(3, Some(&conv_out_buffer), 0);
-            set_u32_bytes(encoder, 4, &conv_dims, "conv_norm_conv_dims")?;
-            encoder.dispatch_threads(MTLSize::new(conv_dim as u64, 1, 1), MTLSize::new(256, 1, 1));
-            encoder.set_compute_pipeline_state(&executor.linear_attn_norm_gates_f32);
-            encoder.set_buffer(0, Some(&conv_out_buffer), 0);
-            encoder.set_buffer(1, Some(&beta_input_buffer), 0);
-            encoder.set_buffer(2, Some(&gate_input_buffer), 0);
-            encoder.set_buffer(3, Some(&a_log_buffer), 0);
-            encoder.set_buffer(4, Some(&dt_bias_buffer), 0);
-            encoder.set_buffer(5, Some(&q_norm_buffer), 0);
-            encoder.set_buffer(6, Some(&k_norm_buffer), 0);
-            encoder.set_buffer(7, Some(&beta_buffer), 0);
-            encoder.set_buffer(8, Some(&decay_buffer), 0);
-            set_u32_bytes(encoder, 9, &norm_dims, "conv_norm_norm_dims")?;
-            set_f32_bytes(encoder, 10, &scales, "conv_norm_norm_scales")?;
-            encoder.dispatch_thread_groups(
-                MTLSize::new(value_heads as u64, 1, 1),
-                MTLSize::new(32, 1, 1),
-            );
-            encoder.end_encoding();
-            commit_and_wait(command_buffer)?;
-            Ok((
-                read_f32_buffer(&conv_out_buffer, conv_dim)?,
-                read_f32_buffer(&q_norm_buffer, key_dim)?,
-                read_f32_buffer(&k_norm_buffer, key_dim)?,
-                read_f32_buffer(&beta_buffer, value_heads)?,
-                read_f32_buffer(&decay_buffer, value_heads)?,
-                read_f32_buffer(&state_buffer, conv_dim * (kernel - 1))?,
-            ))
-        };
+    let run_two_step = || -> Result<ConvNormOutputs> {
+        let state_buffer = executor.upload_f32_buffer(&state_seed, "conv_norm_state_a")?;
+        let conv_out_buffer = executor.uncached_f32_buffer(conv_dim, "conv_norm_out_a")?;
+        let q_norm_buffer = executor.uncached_f32_buffer(key_dim, "conv_norm_q_a")?;
+        let k_norm_buffer = executor.uncached_f32_buffer(key_dim, "conv_norm_k_a")?;
+        let beta_buffer = executor.uncached_f32_buffer(value_heads, "conv_norm_beta_a")?;
+        let decay_buffer = executor.uncached_f32_buffer(value_heads, "conv_norm_decay_a")?;
+        let command_buffer = executor.queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(&executor.linear_attn_conv_silu_f32);
+        encoder.set_buffer(0, Some(&qkv_buffer), 0);
+        encoder.set_buffer(1, Some(&weight_buffer), 0);
+        encoder.set_buffer(2, Some(&state_buffer), 0);
+        encoder.set_buffer(3, Some(&conv_out_buffer), 0);
+        set_u32_bytes(encoder, 4, &conv_dims, "conv_norm_conv_dims")?;
+        encoder.dispatch_threads(MTLSize::new(conv_dim as u64, 1, 1), MTLSize::new(256, 1, 1));
+        encoder.set_compute_pipeline_state(&executor.linear_attn_norm_gates_f32);
+        encoder.set_buffer(0, Some(&conv_out_buffer), 0);
+        encoder.set_buffer(1, Some(&beta_input_buffer), 0);
+        encoder.set_buffer(2, Some(&gate_input_buffer), 0);
+        encoder.set_buffer(3, Some(&a_log_buffer), 0);
+        encoder.set_buffer(4, Some(&dt_bias_buffer), 0);
+        encoder.set_buffer(5, Some(&q_norm_buffer), 0);
+        encoder.set_buffer(6, Some(&k_norm_buffer), 0);
+        encoder.set_buffer(7, Some(&beta_buffer), 0);
+        encoder.set_buffer(8, Some(&decay_buffer), 0);
+        set_u32_bytes(encoder, 9, &norm_dims, "conv_norm_norm_dims")?;
+        set_f32_bytes(encoder, 10, &scales, "conv_norm_norm_scales")?;
+        encoder.dispatch_thread_groups(
+            MTLSize::new(value_heads as u64, 1, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        encoder.end_encoding();
+        commit_and_wait(command_buffer)?;
+        Ok((
+            read_f32_buffer(&conv_out_buffer, conv_dim)?,
+            read_f32_buffer(&q_norm_buffer, key_dim)?,
+            read_f32_buffer(&k_norm_buffer, key_dim)?,
+            read_f32_buffer(&beta_buffer, value_heads)?,
+            read_f32_buffer(&decay_buffer, value_heads)?,
+            read_f32_buffer(&state_buffer, conv_dim * (kernel - 1))?,
+        ))
+    };
 
     let run_fused = || -> Result<ConvNormOutputs> {
         let state_buffer = executor.upload_f32_buffer(&state_seed, "conv_norm_state_b")?;

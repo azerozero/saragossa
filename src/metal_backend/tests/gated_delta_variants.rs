@@ -1,4 +1,4 @@
-/// Sonde 5 : gated delta prefill, `seq_dk128` f32/bf16 contre NAX (hv32 et hv48).
+/// Probe 5: gated delta prefill, `seq_dk128` f32/bf16 against NAX (hv32 and hv48).
 #[test]
 #[ignore = "kbench"]
 fn kb_gated_delta() -> Result<()> {
@@ -9,7 +9,7 @@ fn kb_gated_delta() -> Result<()> {
     };
     assert!(
         crate::runtime_flags::gated_delta_nax_hv32_enabled(),
-        "SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 et NAX linéaire requis"
+        "SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 and linear NAX required"
     );
     let reps = kb_reps();
     for hv in [32_usize, 48] {
@@ -58,7 +58,7 @@ fn kb_gated_delta() -> Result<()> {
             for &mode in modes {
                 let mut ts = Vec::new();
                 for _ in 0..reps {
-                    // Réinitialise l'état hors chronométrage.
+                    // Resets the state outside the timing.
                     {
                         let cb = executor.queue.new_command_buffer();
                         let enc = cb.new_compute_command_encoder();
@@ -84,7 +84,7 @@ fn kb_gated_delta() -> Result<()> {
                                 enc, &conv_buf, &q_buf, &k_buf, &beta_buf, &g_buf, &state_f32,
                                 &y_buf, steps, spec,
                             )
-                            .map(|ok| assert!(ok, "nax hors périmètre")),
+                            .map(|ok| assert!(ok, "nax out of scope")),
                         "seq bf16" => executor.encode_linear_attn_gated_delta_seq_dk128(
                             enc,
                             &conv_buf,
@@ -119,10 +119,10 @@ fn kb_gated_delta() -> Result<()> {
                             .chain(state.iter().zip(seq_state))
                             .map(|(a, b)| (a - b).abs())
                             .fold(0.0_f32, f32::max);
-                        eprintln!("KB gdn hv{hv} T={steps} écart NAX/seq {gap:e}");
-                        // hv32 est le nouveau chemin : même borne que l'oracle CPU.
-                        // hv48 garde son kernel historique à précision relâchée ;
-                        // sa sonde longue reste une mesure, comme dans kbench.
+                        eprintln!("KB gdn hv{hv} T={steps} NAX/seq gap {gap:e}");
+                        // hv32 is the new path: same bound as the CPU oracle.
+                        // hv48 keeps its historical kernel at relaxed precision;
+                        // its long probe stays a measurement, as in kbench.
                         if hv == 32 {
                             assert_close_eps(&y, seq_y, 5.0e-4);
                             assert_close_eps(&state, seq_state, 5.0e-4);

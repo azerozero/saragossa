@@ -1,8 +1,8 @@
-//! Sources Metal du decode résident et compilation des pipelines.
+//! Metal sources of the resident decode and pipeline compilation.
 
 use super::*;
 
-/// `scores` est un buffer **device** (loué au pool) → `len` non borné.
+/// `scores` is a **device** buffer (leased from the pool), so `len` is unbounded.
 pub(super) const ATTENTION_DECODE_KERNEL: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -37,7 +37,7 @@ kernel void attention_decode_naive_f32(
 
     threadgroup float partial[256];
 
-    // Phase 1 : scores[r] = dot(q[head], keys[r, kv_head]) * scale
+    // Phase 1: scores[r] = dot(q[head], keys[r, kv_head]) * scale
     for (uint r = window_start; r < len; ++r) {
         const uint k_start = r * kv_dim + kv_head_start;
         float dot = 0.0f;
@@ -58,7 +58,7 @@ kernel void attention_decode_naive_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Phase 2 : softmax causal (thread 0, sériel sur len — acceptable en 1b)
+    // Phase 2: causal softmax (thread 0, serial over len, acceptable in 1b)
     if (tid == 0u) {
         float max_score = scores[score_base + window_start];
         for (uint r = window_start + 1u; r < len; ++r) {
@@ -75,12 +75,12 @@ kernel void attention_decode_naive_f32(
             scores[score_base + r] *= inv_sum;
         }
     }
-    // Les probabilités écrites par le thread 0 dans `scores` (mémoire device)
-    // sont relues par tous les threads : `mem_threadgroup` seul n'en garantit
-    // pas la visibilité.
+    // The probabilities written by thread 0 into `scores` (device memory)
+    // are re-read by every thread: `mem_threadgroup` alone does not guarantee
+    // their visibility.
     threadgroup_barrier(mem_flags::mem_device);
 
-    // Phase 3 : out[head, c] = Σ_r softmax[r] * values[r, kv_head, c]
+    // Phase 3: out[head, c] = Σ_r softmax[r] * values[r, kv_head, c]
     for (uint c = tid; c < head_dim; c += 256u) {
         float acc = 0.0f;
         for (uint r = window_start; r < len; ++r) {
@@ -155,7 +155,7 @@ kernel void attention_decode_naive_bf16(
             scores[score_base + r] *= inv_sum;
         }
     }
-    // Même relecture des probabilités device que la variante f32.
+    // Same re-read of the device probabilities as in the f32 variant.
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint c = tid; c < head_dim; c += 256u) {
@@ -543,13 +543,13 @@ kernel void attention_decode_flash_d256_bf16(
     }
 }
 
-// SDPA decode 2-passes split-K (head_dim 128/256), aligné sur `sdpa_vector_2pass`
-// de mlx : passe 1 = un threadgroup par (kv_head, bloc) avec gqa_factor
-// simdgroups (un q_head chacun) → les lectures KV redondantes du groupe GQA
-// touchent le L1 du threadgroup (PAS la DRAM), et la longueur est découpée en
-// `blocks` (parallélisme + tuiles L1). Passe 2 = réduction online-softmax des
-// `blocks` partiels par q_head. Gain visé : lecture KV unique (≈ ×8 moins de
-// trafic DRAM qu'en single-pass où chaque q_head est un threadgroup distinct).
+// 2-pass split-K SDPA decode (head_dim 128/256), aligned with mlx's `sdpa_vector_2pass`:
+// pass 1 = one threadgroup per (kv_head, block) with gqa_factor
+// simdgroups (one q_head each), so the GQA group's redundant KV reads
+// hit the threadgroup's L1 (NOT DRAM), and the length is split into
+// `blocks` (parallelism + L1 tiles). Pass 2 = online-softmax reduction of the
+// partial `blocks` per q_head. Targeted gain: a single KV read (about 8x less
+// DRAM traffic than single-pass, where each q_head is a distinct threadgroup).
 kernel void attention_decode_2pass_1_d128_f32(
     device const float* q [[buffer(0)]],
     device const float* keys [[buffer(1)]],
@@ -564,7 +564,7 @@ kernel void attention_decode_2pass_1_d128_f32(
 ) {
     constexpr uint BD = 32u;
     constexpr uint D = 128u;
-    constexpr uint QK = D / BD; // 4 éléments/lane
+    constexpr uint QK = D / BD; // 4 elements/lane
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint len = dims.z;
@@ -572,7 +572,7 @@ kernel void attention_decode_2pass_1_d128_f32(
     const uint gqa = q_heads / kv_heads;
     const uint kv_head = tid.x;
     const uint block_idx = tid.y;
-    const uint q_in_group = tidtg.y; // simdgroup = un q_head du groupe GQA
+    const uint q_in_group = tidtg.y; // simdgroup = one q_head of the GQA group
     const uint q_head = kv_head * gqa + q_in_group;
     if (q_head >= q_heads || block_idx >= blocks) { return; }
     const uint kv_dim = kv_heads * D;
@@ -627,7 +627,7 @@ kernel void attention_decode_2pass_1_d128_bf16(
 ) {
     constexpr uint BD = 32u;
     constexpr uint D = 128u;
-    constexpr uint QK = D / BD; // 4 éléments/lane
+    constexpr uint QK = D / BD; // 4 elements/lane
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint len = dims.z;
@@ -635,7 +635,7 @@ kernel void attention_decode_2pass_1_d128_bf16(
     const uint gqa = q_heads / kv_heads;
     const uint kv_head = tid.x;
     const uint block_idx = tid.y;
-    const uint q_in_group = tidtg.y; // simdgroup = un q_head du groupe GQA
+    const uint q_in_group = tidtg.y; // simdgroup = one q_head of the GQA group
     const uint q_head = kv_head * gqa + q_in_group;
     if (q_head >= q_heads || block_idx >= blocks) { return; }
     const uint kv_dim = kv_heads * D;
@@ -690,7 +690,7 @@ kernel void attention_decode_2pass_1_d256_f32(
 ) {
     constexpr uint BD = 32u;
     constexpr uint D = 256u;
-    constexpr uint QK = D / BD; // 8 éléments/lane
+    constexpr uint QK = D / BD; // 8 elements/lane
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint len = dims.z;
@@ -698,7 +698,7 @@ kernel void attention_decode_2pass_1_d256_f32(
     const uint gqa = q_heads / kv_heads;
     const uint kv_head = tid.x;
     const uint block_idx = tid.y;
-    const uint q_in_group = tidtg.y; // simdgroup = un q_head du groupe GQA
+    const uint q_in_group = tidtg.y; // simdgroup = one q_head of the GQA group
     const uint q_head = kv_head * gqa + q_in_group;
     if (q_head >= q_heads || block_idx >= blocks) { return; }
     const uint kv_dim = kv_heads * D;
@@ -753,7 +753,7 @@ kernel void attention_decode_2pass_1_d256_bf16(
 ) {
     constexpr uint BD = 32u;
     constexpr uint D = 256u;
-    constexpr uint QK = D / BD; // 8 éléments/lane
+    constexpr uint QK = D / BD; // 8 elements/lane
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint len = dims.z;
@@ -761,7 +761,7 @@ kernel void attention_decode_2pass_1_d256_bf16(
     const uint gqa = q_heads / kv_heads;
     const uint kv_head = tid.x;
     const uint block_idx = tid.y;
-    const uint q_in_group = tidtg.y; // simdgroup = un q_head du groupe GQA
+    const uint q_in_group = tidtg.y; // simdgroup = one q_head of the GQA group
     const uint q_head = kv_head * gqa + q_in_group;
     if (q_head >= q_heads || block_idx >= blocks) { return; }
     const uint kv_dim = kv_heads * D;
@@ -921,15 +921,15 @@ kernel void attention_decode_2pass_2_d128_f32(
 }
 "#;
 
-/// Attention decode avec **sinks appris** (flint, `softmax_offset`) : un logit
-/// par tête, compté dans le max et ajouté UNE fois au dénominateur, sans valeur.
+/// Decode attention with **learned sinks** (flint, `softmax_offset`): one logit
+/// per head, counted in the max and added ONCE to the denominator, with no value.
 ///
-/// Source distincte de [`ATTENTION_DECODE_KERNEL`], compilée au premier usage :
-/// les kernels sans sink (Qwen, Gemma) restent textuellement inchangés, donc
-/// bit-identiques. En 2-passes, le sink n'entre qu'en passe 2 (réduction
-/// finale), jamais par partition split-K : l'ajouter à chaque bloc le
-/// compterait `blocks` fois. Le recalage du numérateur quand le sink relève le
-/// maximum passe par le facteur `exp(max_bloc - max)` existant.
+/// Separate source from [`ATTENTION_DECODE_KERNEL`], compiled on first use:
+/// the sink-free kernels (Qwen, Gemma) stay textually unchanged, hence
+/// bit-identical. In 2-pass mode the sink only enters in pass 2 (final
+/// reduction), never per split-K partition: adding it to each block would
+/// count it `blocks` times. Rescaling the numerator when the sink raises the
+/// maximum goes through the existing `exp(block_max - max)` factor.
 pub(super) const ATTENTION_SINK_KERNELS: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -1002,8 +1002,8 @@ inline void attention_decode_naive_sink(
             scores[score_base + r] *= inv_sum;
         }
     }
-    // Les probabilités écrites par le thread 0 vivent en mémoire `device` :
-    // seule une barrière `mem_device` les rend visibles aux autres threads.
+    // The probabilities written by thread 0 live in `device` memory:
+    // only a `mem_device` barrier makes them visible to the other threads.
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint c = tid; c < head_dim; c += 256u) {
@@ -1049,9 +1049,9 @@ kernel void attention_decode_naive_sink_bf16(
         q, keys, values, scores, out, dims, window_start, sinks, partial, tid, q_head);
 }
 
-// Passe 2 du 2-passes d128 avec sink : identique à
-// `attention_decode_2pass_2_d128_f32`, plus `max(max_blocs, sink)` et
-// `exp(sink - max)` ajouté une fois à la somme réduite.
+// Pass 2 of the d128 2-pass with sink: identical to
+// `attention_decode_2pass_2_d128_f32`, plus `max(block_max, sink)` and
+// `exp(sink - max)` added once to the reduced sum.
 kernel void attention_decode_2pass_2_d128_sink_f32(
     device const float* partials [[buffer(0)]],
     device const float* sums [[buffer(1)]],
@@ -1114,13 +1114,13 @@ kernel void attention_decode_2pass_2_d128_sink_f32(
 }
 "#;
 
-/// Kernels du gate de sortie full-attn (modèle `attn_output_gate=true`).
+/// Full-attn output gate kernels (model `attn_output_gate=true`).
 ///
-/// `split_q_gate_f32` désinterleave la projection q_proj `[2*q_dim]` (layout par
-/// tête `[q_head | gate_head]`, `start = head·2·head_dim`) en `q [q_dim]` et
-/// `gate [q_dim]` RÉSIDENTS sur GPU — reproduit `split_attention_gate`
-/// (decoder.rs) sans readback CPU. `attn_gate_f32` applique `out = ctx · σ(gate)`
-/// (le gate de sortie, après l'attention, hors readback).
+/// `split_q_gate_f32` deinterleaves the q_proj projection `[2*q_dim]` (per-head
+/// layout `[q_head | gate_head]`, `start = head·2·head_dim`) into `q [q_dim]` and
+/// `gate [q_dim]` RESIDENT on the GPU, reproducing `split_attention_gate`
+/// (decoder.rs) without a CPU readback. `attn_gate_f32` applies `out = ctx · σ(gate)`
+/// (the output gate, after attention, outside any readback).
 pub(super) const GATE_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -1156,26 +1156,26 @@ kernel void attn_gate_f32(
 }
 "#;
 
-/// Kernels du chemin full-attn résident decode : RoPE+norm à une POSITION
-/// (single-query) et copie à un OFFSET (append KV device-side).
+/// Kernels of the resident decode full-attn path: RoPE+norm at one POSITION
+/// (single-query) and copy at an OFFSET (device-side KV append).
 ///
-/// `rms_norm_rope_heads_decode_f32` : rms_norm par tête + RoPE à la position
-/// `dims.w` (PAS l'index de ligne comme le kernel de prefill, qui roterait à 0).
-/// Reproduit `rms_norm_rope_heads_at` (decoder.rs) pour le token courant.
-/// `copy_at_f32` : `out[i] = in[i]` ; en liant `out` à un offset, écrit la ligne
-/// `KV[position]` device-side (append, hazard read-after-write prouvé en R3).
-/// `copy_at_f32_to_bf16` applique le même append vers un KV compact bf16 ;
-/// `rms_norm_rope_append_kv_{f32,bf16}` fusionnent la rotation de K et
-/// l'append K/V (un dispatch au lieu de trois), aux mêmes bits ;
-/// `copy_at_bf16` et `copy_at_bf16_to_f32` sèment l'arène depuis un K/V de
-/// prefill stocké en bf16 (copie exacte, élargissement exact).
+/// `rms_norm_rope_heads_decode_f32`: per-head rms_norm + RoPE at position
+/// `dims.w` (NOT the row index like the prefill kernel, which would rotate at 0).
+/// Reproduces `rms_norm_rope_heads_at` (decoder.rs) for the current token.
+/// `copy_at_f32`: `out[i] = in[i]`; binding `out` at an offset writes the
+/// `KV[position]` row device-side (append, read-after-write hazard proven in R3).
+/// `copy_at_f32_to_bf16` applies the same append into a compact bf16 KV;
+/// `rms_norm_rope_append_kv_{f32,bf16}` fuse the K rotation and the K/V
+/// append (one dispatch instead of three), with the same bits;
+/// `copy_at_bf16` and `copy_at_bf16_to_f32` seed the arena from a K/V stored
+/// in bf16 by prefill (exact copy, exact widening).
 pub(super) const ROPE_DECODE_COPY_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Corps partagé par la rotation seule et la rotation fusionnée à l'append :
-// mêmes instructions, donc mêmes bits (la conversion `T(value)` vers bfloat
-// est celle de `copy_at_f32_to_bf16`).
+// Body shared by the rotation alone and the rotation fused with the append:
+// same instructions, hence same bits (the `T(value)` conversion to bfloat
+// is that of `copy_at_f32_to_bf16`).
 template <typename T>
 inline void rms_norm_rope_head(
     device const float* input,
@@ -1194,10 +1194,10 @@ inline void rms_norm_rope_head(
     const float eps = params.x;
 
     const uint start = head * head_dim;
-    // `params.z` non nul : tête sans QK-norm (Llama, Mistral), rotation seule,
-    // x × 1 × 1 exact ; `weight` est alors un tampon lié mais jamais utile.
-    // Drapeau uniforme sur le threadgroup : la réduction et ses barrières sont
-    // sautées d'un bloc, l'ordre arithmétique de la branche normée est inchangé.
+    // Non-zero `params.z`: head without QK-norm (Llama, Mistral), rotation only,
+    // x × 1 × 1 exact; `weight` is then a bound but never used buffer.
+    // Flag uniform across the threadgroup: the reduction and its barriers are
+    // skipped as a block, the arithmetic order of the normed branch is unchanged.
     const bool rope_only = params.z != 0.0f;
     float inv_rms = 1.0f;
     if (!rope_only) {
@@ -1215,21 +1215,21 @@ inline void rms_norm_rope_head(
         inv_rms = rsqrt((partial[0] / float(head_dim)) + eps);
     }
     const uint pairs = rope_dims / 2u;
-    // Gemma proportional sépare les partenaires sur la tête entière ;
-    // Qwen partiel conserve la demi-tranche rotative.
+    // Gemma proportional separates partners across the whole head;
+    // partial Qwen keeps the rotary half-slice.
     const uint pair_offset = uint(params.y);
     for (uint col = tid; col < head_dim; col += 256u) {
         float value = input[start + col] * inv_rms * (rope_only ? 1.0f : weight[col]);
         if (col < pairs || (col >= pair_offset && col < pair_offset + pairs)) {
-            // Les fréquences hôte partagent les arrondis f32 de la référence CPU.
+            // The host frequencies share the f32 roundings of the CPU reference.
             const uint pair = (col < pair_offset) ? col : (col - pair_offset);
             const float angle = float(position) * inv_freq[pair];
             const float c = precise::cos(angle);
             const float s = precise::sin(angle);
             const float first = input[start + pair] * inv_rms * (rope_only ? 1.0f : weight[pair]);
             const float second = input[start + pair + pair_offset] * inv_rms * (rope_only ? 1.0f : weight[pair + pair_offset]);
-            // Fast-math peut contracter first*c - second*s en FMA ;
-            // cet écart est admis sous la porte CPU de 1e-5.
+            // Fast-math may contract first*c - second*s into an FMA;
+            // this gap is accepted under the 1e-5 CPU gate.
             value = (col < pair_offset) ? (first * c - second * s) : (first * s + second * c);
         }
         out[start + col] = T(value);
@@ -1251,8 +1251,8 @@ kernel void rms_norm_rope_heads_decode_f32(
     rms_norm_rope_head(input, weight, out, dims, params, inv_freq, tid, head, partial);
 }
 
-// Append K/V du token courant en un dispatch : K normé et roté écrit
-// directement dans `keys` (lié à l'offset de la ligne), V copié dans `values`.
+// K/V append of the current token in one dispatch: normed and rotated K written
+// directly into `keys` (bound at the row offset), V copied into `values`.
 template <typename T>
 inline void rope_append_kv(
     device const float* k_in,
@@ -1308,9 +1308,9 @@ kernel void rms_norm_rope_append_kv_bf16(
     rope_append_kv(k_in, weight, keys, dims, params, inv_freq, v_in, values, tid, head, partial);
 }
 
-// Q et K du token en un dispatch : les `q_heads` premiers threadgroups normalisent
-// et tournent Q (comme `rms_norm_rope_heads_decode_f32`), les suivants font
-// l'append K/V de `rope_append_kv`. Mêmes calculs par tête que les deux chemins.
+// Q and K of the token in one dispatch: the first `q_heads` threadgroups normalize
+// and rotate Q (like `rms_norm_rope_heads_decode_f32`), the others do
+// the K/V append of `rope_append_kv`. Same per-head computations as the two paths.
 template <typename T>
 inline void rope_qk_append_kv(
     device const float* q_in,
@@ -1417,12 +1417,12 @@ kernel void copy_at_bf16_to_f32(
 }
 "#;
 
-/// Compile un kernel Metal embarqué et renvoie son pipeline de calcul.
+/// Compiles an embedded Metal kernel and returns its compute pipeline.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la source ne compile pas, si la fonction est absente,
-/// ou si le pipeline est invalide.
+/// Returns an error if the source does not compile, if the function is missing,
+/// or if the pipeline is invalid.
 pub(super) fn compile_kernel(
     device: &Device,
     source: &str,
@@ -1434,14 +1434,14 @@ pub(super) fn compile_kernel(
         .ok_or_else(|| InferError::Metal(format!("pipeline kernel {name} absent")))
 }
 
-/// Compile une source Metal UNE fois et renvoie les pipelines de `names`, dans
-/// l'ordre. `fast_math = false` sert aux kernels dont la division et l'arrondi
-/// doivent reproduire un oracle CPU bit à bit (quantification du KV).
+/// Compiles a Metal source ONCE and returns the pipelines of `names`, in
+/// order. `fast_math = false` is for kernels whose division and rounding
+/// must reproduce a CPU oracle bit for bit (KV quantization).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la source ne compile pas, si une fonction est absente,
-/// ou si un pipeline est invalide.
+/// Returns an error if the source does not compile, if a function is missing,
+/// or if a pipeline is invalid.
 pub(super) fn compile_kernels(
     device: &Device,
     source: &str,
@@ -1457,7 +1457,7 @@ pub(super) fn compile_kernels(
         .map(|name| {
             let function = library
                 .get_function(name, None)
-                .map_err(|error| InferError::Metal(format!("fonction kernel {name}: {error}")))?;
+                .map_err(|error| InferError::Metal(format!("kernel function {name}: {error}")))?;
             device
                 .new_compute_pipeline_state_with_function(&function)
                 .map_err(|error| InferError::Metal(format!("pipeline kernel {name}: {error}")))

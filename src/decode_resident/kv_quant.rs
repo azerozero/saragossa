@@ -1,4 +1,4 @@
-//! Format du KV résident full-attn : dense (f32, bf16) ou quantifié affine.
+//! Format of the resident full-attn KV: dense (f32, bf16) or affine quantized.
 
 use super::arena::alloc_tensor;
 use super::gpu_position::to_u32;
@@ -7,19 +7,19 @@ use super::utils::byte_offset;
 use super::*;
 use rayon::prelude::*;
 
-/// Encodage d'UN tenseur résident K ou V.
+/// Encoding of ONE resident K or V tensor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KvEncoding {
     F32,
     Bf16,
-    /// Codes 8 bits, échelle et biais par groupe de valeurs.
+    /// 8-bit codes, scale and bias per group of values.
     Q8,
-    /// Codes 4 bits, deux par octet, échelle et biais par groupe de valeurs.
+    /// 4-bit codes, two per byte, scale and bias per group of values.
     Q4,
 }
 
 impl KvEncoding {
-    /// Type d'élément du buffer de charge utile.
+    /// Element type of the payload buffer.
     pub(crate) const fn element(self) -> GpuElement {
         match self {
             Self::F32 => GpuElement::F32,
@@ -28,7 +28,7 @@ impl KvEncoding {
         }
     }
 
-    /// Bits par code, `None` pour un encodage dense.
+    /// Bits per code, `None` for a dense encoding.
     pub(crate) const fn bits(self) -> Option<usize> {
         match self {
             Self::F32 | Self::Bf16 => None,
@@ -37,9 +37,9 @@ impl KvEncoding {
         }
     }
 
-    /// Éléments du buffer de charge utile pour `cells` valeurs (octets pour un
-    /// encodage quantifié), `None` si `cells` ne remplit pas des groupes
-    /// entiers ou déborde.
+    /// Elements of the payload buffer for `cells` values (bytes for a
+    /// quantized encoding), `None` if `cells` does not fill whole groups
+    /// or overflows.
     pub(crate) fn payload_len(self, cells: usize) -> Option<usize> {
         match self.bits() {
             None => Some(cells),
@@ -50,8 +50,8 @@ impl KvEncoding {
         }
     }
 
-    /// Octets alloués pour `cells` valeurs : charge utile, plus pour un
-    /// encodage quantifié l'échelle et le biais f32 de chaque groupe.
+    /// Bytes allocated for `cells` values: the payload, plus for a quantized
+    /// encoding the f32 scale and bias of each group.
     pub(crate) fn bytes(self, cells: usize) -> Option<usize> {
         let payload = self
             .payload_len(cells)?
@@ -64,11 +64,11 @@ impl KvEncoding {
     }
 }
 
-/// Format du KV résident d'une couche full-attn.
+/// Format of the resident KV of a full-attn layer.
 ///
-/// K et V portent chacun leur encodage : une erreur sur K déforme les scores
-/// avant le softmax, une erreur sur V seulement la moyenne pondérée, d'où le
-/// mode mixte K8V4.
+/// K and V each carry their own encoding: an error on K distorts the scores
+/// before the softmax, an error on V only the weighted mean, hence the
+/// mixed K8V4 mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KvFormat {
     F32,
@@ -79,7 +79,7 @@ pub(crate) enum KvFormat {
 }
 
 impl KvFormat {
-    /// Encodage des clés.
+    /// Encoding of the keys.
     pub(crate) const fn keys(self) -> KvEncoding {
         match self {
             Self::F32 => KvEncoding::F32,
@@ -89,7 +89,7 @@ impl KvFormat {
         }
     }
 
-    /// Encodage des valeurs.
+    /// Encoding of the values.
     pub(crate) const fn values(self) -> KvEncoding {
         match self {
             Self::F32 => KvEncoding::F32,
@@ -99,37 +99,37 @@ impl KvFormat {
         }
     }
 
-    /// Octets alloués pour les clés et les valeurs de `cells` valeurs chacune.
+    /// Bytes allocated for the keys and the values, `cells` values each.
     pub(crate) fn pair_bytes(self, cells: usize) -> Option<usize> {
         self.keys()
             .bytes(cells)?
             .checked_add(self.values().bytes(cells)?)
     }
 
-    /// Indique un format quantifié (K et V quantifiés ensemble).
+    /// Tells whether the format is quantized (K and V quantized together).
     pub(crate) const fn is_quantized(self) -> bool {
         matches!(self, Self::Q8 | Self::K8V4 | Self::Q4)
     }
 }
 
-/// Valeurs par groupe de quantification, contiguës le long de `head_dim`
-/// (d256 : 4 groupes par tête et par ligne, d128 : 2). Un groupe ne chevauche
-/// jamais deux têtes puisque `head_dim` est un multiple de 64.
+/// Values per quantization group, contiguous along `head_dim`
+/// (d256: 4 groups per head and per row, d128: 2). A group never straddles
+/// two heads since `head_dim` is a multiple of 64.
 pub(crate) const KV_QUANT_GROUP: usize = 64;
 
-/// Code affine d'une valeur, miroir exact de `kv_code` du kernel : échelle
-/// nulle ou NaN, valeur NaN ou sous le biais → 0 ; saturation à `levels`. Les
-/// comparaisons explicites rendent ces cas définis à l'identique sur CPU et GPU.
-/// NOTE: une valeur ±inf rend l'échelle infinie et toute la relecture du groupe
-/// NaN (`fma(0, inf, b)`), là où bf16 ne perd qu'une valeur ; un K/V infini
-/// signale déjà un modèle divergé.
+/// Affine code of a value, exact mirror of the kernel's `kv_code`: a zero
+/// or NaN scale, or a NaN value or one below the bias, gives 0; saturation at `levels`. The
+/// explicit comparisons make these cases identical on CPU and GPU.
+/// NOTE: a ±inf value makes the scale infinite and the whole group read back
+/// as NaN (`fma(0, inf, b)`), where bf16 only loses one value; an infinite K/V
+/// already signals a diverged model.
 fn quant_code(x: f32, scale: f32, bias: f32, levels: u8) -> u8 {
     let t = (x - bias) / scale;
     if scale > 0.0 && t > 0.0 {
         if t >= f32::from(levels) {
             levels
         } else {
-            // `t` est dans ]0, levels[ : l'arrondi tient dans un u8.
+            // `t` is in ]0, levels[: the rounding fits in a u8.
             t.round_ties_even() as u8
         }
     } else {
@@ -137,13 +137,13 @@ fn quant_code(x: f32, scale: f32, bias: f32, levels: u8) -> u8 {
     }
 }
 
-/// Quantifie un groupe de [`KV_QUANT_GROUP`] valeurs : écrit les codes
-/// empaquetés dans `out` (64 octets en Q8, 32 en Q4, `q[2i]` dans le quartet
-/// bas) et renvoie `[échelle, biais]`.
+/// Quantizes a group of [`KV_QUANT_GROUP`] values: writes the packed codes
+/// into `out` (64 bytes in Q8, 32 in Q4, `q[2i]` in the low nibble)
+/// and returns `[scale, bias]`.
 ///
-/// min/max séquentiels de `j = 0` à 63 avec comparaisons strictes, comme le
-/// kernel : un NaN en tête se propage à l'échelle (codes tous nuls), ailleurs
-/// il est ignoré par les bornes et codé 0.
+/// Sequential min/max from `j = 0` to 63 with strict comparisons, like the
+/// kernel: a leading NaN propagates to the scale (all codes zero), elsewhere
+/// it is ignored by the bounds and coded 0.
 fn quantize_group(bits: usize, x: &[f32], out: &mut [u8]) -> [f32; 2] {
     let levels: u8 = if bits == 8 { 255 } else { 15 };
     let mut lo = x[0];
@@ -170,8 +170,8 @@ fn quantize_group(bits: usize, x: &[f32], out: &mut [u8]) -> [f32; 2] {
     [scale, lo]
 }
 
-/// Vérifie les longueurs d'un bloc de lignes quantifiées et renvoie les bits
-/// par code.
+/// Checks the lengths of a block of quantized rows and returns the bits
+/// per code.
 fn check_quant_rows(
     encoding: KvEncoding,
     kv_dim: usize,
@@ -179,31 +179,31 @@ fn check_quant_rows(
     payload: usize,
     scales: usize,
 ) -> Result<usize> {
-    let bits = encoding
-        .bits()
-        .ok_or_else(|| InferError::Config(format!("KV quantifié: encodage {encoding:?} dense")))?;
+    let bits = encoding.bits().ok_or_else(|| {
+        InferError::Config(format!("quantized KV: encoding {encoding:?} is dense"))
+    })?;
     if kv_dim == 0 || !kv_dim.is_multiple_of(KV_QUANT_GROUP) || !values.is_multiple_of(kv_dim) {
         return Err(InferError::Dimension(format!(
-            "KV quantifié: {values} valeurs pour des lignes de {kv_dim} (groupes de {KV_QUANT_GROUP})"
+            "quantized KV: {values} values for rows of {kv_dim} (groups of {KV_QUANT_GROUP})"
         )));
     }
     let groups = values / KV_QUANT_GROUP;
     if encoding.payload_len(values) != Some(payload) || groups.checked_mul(2) != Some(scales) {
         return Err(InferError::Dimension(format!(
-            "KV quantifié: {values} valeurs, charge utile {payload} octets, {scales} échelles"
+            "quantized KV: {values} values, payload {payload} bytes, {scales} scales"
         )));
     }
     Ok(bits)
 }
 
-/// Oracle CPU : quantifie des lignes `[rows, kv_dim]` vers `payload` (codes)
-/// et `scales` (`[rows, kv_dim / 64]` paires échelle, biais), même disposition
-/// que le KV résident. Parallèle par groupe, chacun étant indépendant.
+/// CPU oracle: quantizes `[rows, kv_dim]` rows into `payload` (codes)
+/// and `scales` (`[rows, kv_dim / 64]` scale, bias pairs), same layout
+/// as the resident KV. Parallel per group, each being independent.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si l'encodage est dense ou si les longueurs ne forment
-/// pas des lignes entières de groupes complets.
+/// Returns an error if the encoding is dense or if the lengths do not form
+/// whole rows of complete groups.
 pub(super) fn quantize_rows(
     encoding: KvEncoding,
     kv_dim: usize,
@@ -222,13 +222,13 @@ pub(super) fn quantize_rows(
     Ok(())
 }
 
-/// Oracle CPU : déquantifie des lignes produites par [`quantize_rows`] (ou
-/// par le kernel) vers `out`, avec `fma(code, échelle, biais)` comme le kernel
-/// d'attention : les valeurs relues sont exactement celles que lit le GPU.
+/// CPU oracle: dequantizes rows produced by [`quantize_rows`] (or
+/// by the kernel) into `out`, with `fma(code, scale, bias)` like the attention
+/// kernel: the values read back are exactly those the GPU reads.
 ///
 /// # Errors
 ///
-/// Mêmes conditions que [`quantize_rows`].
+/// Same conditions as [`quantize_rows`].
 pub(super) fn dequantize_rows(
     encoding: KvEncoding,
     kv_dim: usize,
@@ -254,17 +254,17 @@ pub(super) fn dequantize_rows(
     Ok(())
 }
 
-/// Kernels de quantification du KV, compilés SANS fast-math : division et
-/// arrondi reproduisent [`quantize_rows`] bit à bit (codes et échelles).
+/// KV quantization kernels, compiled WITHOUT fast-math: division and
+/// rounding reproduce [`quantize_rows`] bit for bit (codes and scales).
 ///
-/// Un thread par (ligne, groupe de 64) écrit les codes ET l'échelle de son
-/// groupe : aucune écriture partagée entre threads (quartets Q4 compris), et
-/// une ligne réécrite après troncature (rejet MTP) ne garde rien de l'ancienne.
+/// One thread per (row, group of 64) writes the codes AND the scale of its
+/// group: no write is shared between threads (Q4 nibbles included), and
+/// a row rewritten after truncation (MTP rejection) keeps nothing of the old one.
 const KV_QUANTIZE_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Miroir de `quant_code` (kv_quant.rs).
+// Mirror of `quant_code` (kv_quant.rs).
 inline uint kv_code(float x, float s, float b, float levels) {
     const float t = (x - b) / s;
     if (s > 0.0f && t > 0.0f) {
@@ -273,8 +273,8 @@ inline uint kv_code(float x, float s, float b, float levels) {
     return 0u;
 }
 
-// p = [cols, in_stride, rows, 0] ; `payload` et `scales` sont liés à la
-// première ligne cible, `input` à la première ligne source (stride en floats).
+// p = [cols, in_stride, rows, 0]; `payload` and `scales` are bound to the
+// first target row, `input` to the first source row (stride in floats).
 template <uint BITS>
 inline void kv_quantize_rows(
     device const float* input,
@@ -290,7 +290,7 @@ inline void kv_quantize_rows(
     if (gid >= groups * p.z) { return; }
     const uint row = gid / groups;
     const uint g = gid - row * groups;
-    // Index 64 bits : `row * stride` déborde un uint au-delà de ~1M lignes de 4096.
+    // 64-bit index: `row * stride` overflows a uint beyond ~1M rows of 4096.
     const device float* x = input + ulong(row) * p.y + g * G;
     float lo = x[0];
     float hi = x[0];
@@ -332,26 +332,26 @@ kernel void kv_quantize_rows_q4(
 }
 "#;
 
-/// Passe 1 de l'attention 2-passes split-K sur KV quantifié, dérivée de
-/// `attention_decode_2pass_1_rows_dDHEAD_SUFFIX` (rows.rs) : mêmes grille,
-/// partiels et passe 2. Chaque lane lit ses `QK` codes bruts et applique
-/// l'échelle et le biais de son groupe hors des produits (cf. le kernel) :
-/// l'arrondi diffère donc de `dequantize_rows`. Côté V, `o` et `o_bias`
-/// s'accumulent séparément puis s'additionnent : quand ils se compensent,
-/// l'écart grandit (simulation Q8 fp32, 256k lignes identiques, extrema ±100 :
-/// 2,7e-4 contre un pas de quantification de 0,78), sans commune mesure avec
-/// l'erreur de quantification elle-même. Le mono-ligne
-/// est le cas `rows = 1` (`tidtg.z = 0`). Une lane lit un groupe entier
-/// d'échelle (64 ≥ QK) : une seule paire par lane et par ligne.
+/// Pass 1 of the split-K 2-pass attention over a quantized KV, derived from
+/// `attention_decode_2pass_1_rows_dDHEAD_SUFFIX` (rows.rs): same grid,
+/// partials and pass 2. Each lane reads its `QK` raw codes and applies the
+/// scale and bias of its group outside the products (see the kernel):
+/// the rounding therefore differs from `dequantize_rows`. On the V side, `o` and `o_bias`
+/// accumulate separately then add up: when they cancel each other,
+/// the gap grows (Q8 fp32 simulation, 256k identical rows, extrema ±100:
+/// 2.7e-4 against a quantization step of 0.78), negligible next to
+/// the quantization error itself. The single-row kernel
+/// is the case `rows = 1` (`tidtg.z = 0`). A lane reads one whole scale
+/// group (64 >= QK): a single pair per lane and per row.
 ///
-/// NOTE: mesuré (q24/kv4, Q8, 256k, une couche) : 2,09 ms, dont 0,24 de passe 2
-/// et d'appel, contre 1,28 ms au plafond de bande passante. Avec des données
-/// toujours en cache, la passe 1 coûte encore 1,12 ms : le calcul par ligne et
-/// par tête ne se cache pas derrière la mémoire. Essayés sans gain suffisant :
-/// préchargement de la ligne suivante (0 %), une simdgroup pour les six têtes
-/// (×2 plus lent), une tête par threadgroup (×3), tuiles chargées en commun avec
-/// codes dépaquetés une fois en mémoire threadgroup (−6 % à 8 lignes, pire
-/// au-delà). Le seuil fixé pour un nouveau kernel (≤ 1,6 ms) n'est pas atteint.
+/// NOTE: measured (q24/kv4, Q8, 256k, one layer): 2.09 ms, of which 0.24 for pass 2
+/// and the call, against 1.28 ms at the bandwidth ceiling. With data
+/// always in cache, pass 1 still costs 1.12 ms: the per-row and per-head
+/// compute does not hide behind memory. Tried without enough gain:
+/// prefetching the next row (0%), one simdgroup for the six heads
+/// (2x slower), one head per threadgroup (3x), tiles loaded jointly with
+/// codes unpacked once in threadgroup memory (-6% at 8 rows, worse
+/// beyond). The threshold set for a new kernel (<= 1.6 ms) is not reached.
 const KV_QUANT_ATTENTION_TEMPLATE: &str = r#"
 kernel void attention_decode_2pass_1_q_dDHEAD_FMT(
     device const float* q [[buffer(0)]],
@@ -401,11 +401,11 @@ kernel void attention_decode_2pass_1_q_dDHEAD_FMT(
     const uint v_step = blocks * kv_dim * V_BITSu / 8u;
     const uint s_step = blocks * groups;
 
-    // Échelle et biais sortent des produits : `q·(s·c + b) = s·(q·c) + b·Σq`
-    // pour K, et `p·(s·c + b)` s'accumule en `(p·s)·c` plus un terme de biais
-    // commun aux QK valeurs de la lane (un seul groupe de 64 par lane). La
-    // boucle est bornée par les instructions de déquantification, pas par les
-    // octets lus : ce repliement en retire une sur deux.
+    // Scale and bias come out of the products: `q·(s·c + b) = s·(q·c) + b·Σq`
+    // for K, and `p·(s·c + b)` accumulates as `(p·s)·c` plus a bias term
+    // shared by the lane's QK values (a single group of 64 per lane). The
+    // loop is bound by dequantization instructions, not by the
+    // bytes read: this folding removes one in two.
     float q_sum = 0.0f;
     for (uint j = 0u; j < QK; ++j) { q_sum += ql[j]; }
     float o[QK];
@@ -448,19 +448,19 @@ kernel void attention_decode_2pass_1_q_dDHEAD_FMT(
 }
 "#;
 
-/// Formats quantifiés et suffixe de leur kernel d'attention.
+/// Quantized formats and the suffix of their attention kernel.
 const KV_QUANT_FORMATS: [(KvFormat, &str); 3] = [
     (KvFormat::Q8, "q8"),
     (KvFormat::K8V4, "k8v4"),
     (KvFormat::Q4, "q4"),
 ];
 
-/// Codes bruts (en flottants) des `qk` valeurs de `bits` bits d'une lane, lus
-/// en un chargement aligné ; code `c` d'un mot au décalage `c·bits`
-/// (petit-boutiste : quartet bas = indice pair).
+/// Raw codes (as floats) of a lane's `qk` values of `bits` bits, read
+/// in one aligned load; code `c` of a word at shift `c·bits`
+/// (little-endian: low nibble = even index).
 fn lane_codes_source(bits: usize, qk: usize) -> String {
-    // Un seul chargement vectoriel par lane : le coût de la boucle suit le
-    // nombre de lectures, pas leur taille (mesuré : Q4 aussi lent que Q8).
+    // A single vector load per lane: the loop cost follows the
+    // number of reads, not their size (measured: Q4 as slow as Q8).
     let (load, words) = match bits * qk {
         16 => ("ushort", 1),
         32 => ("uint", 1),
@@ -496,7 +496,7 @@ inline void kv_codes_{bits}(const device uchar* p, thread float* x) {{
     )
 }
 
-/// Source des trois kernels d'attention quantifiée pour `head_dim`.
+/// Source of the three quantized attention kernels for `head_dim`.
 fn attention_source(head_dim: usize) -> String {
     let qk = head_dim / 32;
     let mut source = String::from(
@@ -517,12 +517,12 @@ fn attention_source(head_dim: usize) -> String {
     source
 }
 
-/// Pipelines du KV quantifié, compilés au premier KV quantifié construit.
+/// Quantized KV pipelines, compiled when the first quantized KV is built.
 #[derive(Debug)]
 pub(super) struct KvQuantKernels {
     quantize_q8: ComputePipelineState,
     quantize_q4: ComputePipelineState,
-    /// Passe 1 de l'attention par `(head_dim, format)`.
+    /// Attention pass 1 per `(head_dim, format)`.
     attention: Vec<((usize, KvFormat), ComputePipelineState)>,
 }
 
@@ -540,7 +540,7 @@ impl DecodeResidentState {
         .into_iter();
         let (Some(quantize_q8), Some(quantize_q4)) = (quantize.next(), quantize.next()) else {
             return Err(InferError::Metal(
-                "kernels de quantification KV incomplets".to_string(),
+                "incomplete KV quantization kernels".to_string(),
             ));
         };
         let mut attention = Vec::new();
@@ -550,7 +550,7 @@ impl DecodeResidentState {
                 .map(|(_, suffix)| format!("attention_decode_2pass_1_q_d{head_dim}_{suffix}"))
                 .collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            // Fast-math comme les kernels d'attention denses (`fast::exp` explicite).
+            // Fast-math like the dense attention kernels (explicit `fast::exp`).
             let pipelines =
                 compile_kernels(&self.device, &attention_source(head_dim), &names, true)?;
             for ((format, _), pipeline) in KV_QUANT_FORMATS.iter().zip(pipelines) {
@@ -565,12 +565,12 @@ impl DecodeResidentState {
         Ok(self.kv_quant_kernels.get_or_init(|| kernels))
     }
 
-    /// Alloue les métadonnées d'un KV `format` de `cells` valeurs par tenseur.
+    /// Allocates the metadata of a `format` KV of `cells` values per tensor.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le format est dense, si `head_dim` n'a pas de
-    /// kernel d'attention quantifiée, ou si la compilation échoue.
+    /// Returns an error if the format is dense, if `head_dim` has no
+    /// quantized attention kernel, or if compilation fails.
     pub(super) fn kv_quant(
         &self,
         format: KvFormat,
@@ -585,7 +585,7 @@ impl DecodeResidentState {
             .map(|(_, pipeline)| pipeline.clone())
             .ok_or_else(|| {
                 InferError::Config(format!(
-                    "KV {format:?}: head_dim={head_dim} non supporté (128 ou 256)"
+                    "KV {format:?}: head_dim={head_dim} not supported (128 or 256)"
                 ))
             })?;
         Ok(KvQuant {
@@ -595,7 +595,7 @@ impl DecodeResidentState {
         })
     }
 
-    /// Alloue les échelles d'un tenseur quantifié de `cells` valeurs.
+    /// Allocates the scales of a quantized tensor of `cells` values.
     fn quant_tensor(&self, encoding: KvEncoding, cells: usize) -> Result<QuantTensor> {
         let kernels = self.kv_quant_kernels()?;
         let quantize = match encoding {
@@ -603,13 +603,13 @@ impl DecodeResidentState {
             KvEncoding::Q4 => kernels.quantize_q4.clone(),
             KvEncoding::F32 | KvEncoding::Bf16 => {
                 return Err(InferError::Config(format!(
-                    "KV quantifié: encodage {encoding:?} dense"
+                    "quantized KV: encoding {encoding:?} is dense"
                 )));
             }
         };
         let scale_cells = (cells / KV_QUANT_GROUP)
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("échelles KV débordent".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("KV scales overflow".to_string()))?;
         Ok(QuantTensor {
             encoding,
             scales: alloc_tensor(&self.device, self.options, scale_cells, GpuElement::F32)?,
@@ -618,18 +618,18 @@ impl DecodeResidentState {
     }
 }
 
-/// Métadonnées des tenseurs K et V d'un KV quantifié.
+/// Metadata of the K and V tensors of a quantized KV.
 #[derive(Debug)]
 pub(super) struct KvQuant {
     pub(super) keys: QuantTensor,
     pub(super) values: QuantTensor,
-    /// Passe 1 de l'attention 2-passes pour ce format et ce `head_dim`.
+    /// 2-pass attention pass 1 for this format and this `head_dim`.
     pub(super) attention: ComputePipelineState,
 }
 
-/// Métadonnées d'UN tenseur K ou V quantifié : échelles `[capacity, kv_dim/64]`
-/// en paires `float2` (échelle, biais) et kernel d'écriture. La charge utile
-/// (codes) reste le `GpuTensor` u8 de l'état.
+/// Metadata of ONE quantized K or V tensor: scales `[capacity, kv_dim/64]`
+/// as `float2` pairs (scale, bias) and the write kernel. The payload
+/// (codes) stays the state's u8 `GpuTensor`.
 #[derive(Debug)]
 pub(super) struct QuantTensor {
     encoding: KvEncoding,
@@ -642,36 +642,36 @@ impl QuantTensor {
         &self.scales
     }
 
-    /// Offsets (octets de charge utile, octets d'échelles) de la ligne `row`.
+    /// Offsets (payload bytes, scale bytes) of row `row`.
     fn row_offsets(&self, row: usize, kv_dim: usize) -> Result<(u64, u64)> {
         let cells = row
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("ligne KV quantifiée déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("quantized KV row overflows".to_string()))?;
         let payload = self
             .encoding
             .payload_len(cells)
-            .ok_or_else(|| InferError::Dimension("offset KV quantifié invalide".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("invalid quantized KV offset".to_string()))?;
         Ok((
-            byte_offset(payload, GpuElement::U8, "offset KV quantifié")?,
+            byte_offset(payload, GpuElement::U8, "quantized KV offset")?,
             byte_offset(
                 cells / KV_QUANT_GROUP * 2,
                 GpuElement::F32,
-                "offset échelles KV",
+                "KV scales offset",
             )?,
         ))
     }
 
-    /// Encode la quantification de `rows` lignes : la ligne `r` lit
-    /// `input[input_offset + r·in_stride ..]` (stride en floats) et écrit la
-    /// ligne `first_row + r` de `payload` et des échelles. Bornes vérifiées par
-    /// l'appelant (capacité).
+    /// Encodes the quantization of `rows` rows: row `r` reads
+    /// `input[input_offset + r·in_stride ..]` (stride in floats) and writes
+    /// row `first_row + r` of `payload` and of the scales. Bounds checked by
+    /// the caller (capacity).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde.
+    /// Returns an error if a dimension overflows.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: source + offset + stride, cible + lignes"
+        reason = "Metal encoding: source + offset + stride, target + rows"
     )]
     pub(super) fn encode_rows(
         &self,
@@ -687,11 +687,11 @@ impl QuantTensor {
         let (payload_offset, scales_offset) = self.row_offsets(first_row, kv_dim)?;
         let threads = rows
             .checked_mul(kv_dim / KV_QUANT_GROUP)
-            .ok_or_else(|| InferError::Dimension("quantification KV déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("KV quantization overflows".to_string()))?;
         let p = [
             to_u32(kv_dim, "quantification KV kv_dim")?,
             to_u32(in_stride, "quantification KV stride")?,
-            to_u32(rows, "quantification KV lignes")?,
+            to_u32(rows, "KV quantization rows")?,
             0,
         ];
         to_u32(threads, "quantification KV threads")?;
@@ -714,17 +714,17 @@ impl QuantTensor {
         Ok(())
     }
 
-    /// Quantifie sur le CPU (oracle [`quantize_rows`]) les lignes `values` vers
-    /// les lignes `first_row..` de `payload` et des échelles, avant tout commit
-    /// qui les lirait (même discipline que `write_f32_at`).
+    /// Quantizes on the CPU (oracle [`quantize_rows`]) the `values` rows into
+    /// rows `first_row..` of `payload` and of the scales, before any commit
+    /// that would read them (same discipline as `write_f32_at`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les lignes sortent du buffer ou si les longueurs
-    /// ne forment pas des lignes entières.
+    /// Returns an error if the rows fall outside the buffer or if the lengths
+    /// do not form whole rows.
     #[expect(
         unsafe_code,
-        reason = "écriture CPU d'un MTLBuffer StorageModeShared avant commit"
+        reason = "CPU write to a StorageModeShared MTLBuffer before commit"
     )]
     pub(super) fn write_rows(
         &self,
@@ -742,12 +742,12 @@ impl QuantTensor {
         let scales_ptr = self.scales.buffer().contents().cast::<f32>();
         if payload_ptr.is_null() || scales_ptr.is_null() {
             return Err(InferError::Metal(
-                "MTLBuffer StorageModeShared sans pointeur CPU".to_string(),
+                "StorageModeShared MTLBuffer without a CPU pointer".to_string(),
             ));
         }
-        // SAFETY: buffers StorageModeShared distincts, plages vérifiées par
-        // `ranges` dans leurs longueurs logiques ; écriture avant le commit du
-        // command buffer qui lira ces lignes, aucun autre accès CPU concurrent.
+        // SAFETY: distinct StorageModeShared buffers, ranges checked by
+        // `ranges` against their logical lengths; the write happens before the commit of the
+        // command buffer that will read these rows, no other concurrent CPU access.
         let (codes, scales) = unsafe {
             (
                 std::slice::from_raw_parts_mut(
@@ -763,15 +763,15 @@ impl QuantTensor {
         quantize_rows(self.encoding, kv_dim, values, codes, scales)
     }
 
-    /// Relit et déquantifie `rows` lignes à partir de `first_row`, après la fin
-    /// du command buffer qui les a écrites.
+    /// Reads back and dequantizes `rows` rows starting at `first_row`, after the end
+    /// of the command buffer that wrote them.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les lignes sortent du buffer.
+    /// Returns an error if the rows fall outside the buffer.
     #[expect(
         unsafe_code,
-        reason = "lecture CPU d'un MTLBuffer StorageModeShared après wait_until_completed"
+        reason = "CPU read of a StorageModeShared MTLBuffer after wait_until_completed"
     )]
     pub(super) fn read_rows(
         &self,
@@ -782,7 +782,7 @@ impl QuantTensor {
     ) -> Result<Vec<f32>> {
         let cells = rows
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("lecture KV quantifié déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("quantized KV read overflows".to_string()))?;
         if cells == 0 {
             return Ok(Vec::new());
         }
@@ -791,11 +791,11 @@ impl QuantTensor {
         let scales_ptr = self.scales.buffer().contents().cast::<f32>();
         if payload_ptr.is_null() || scales_ptr.is_null() {
             return Err(InferError::Metal(
-                "MTLBuffer StorageModeShared sans pointeur CPU".to_string(),
+                "StorageModeShared MTLBuffer without a CPU pointer".to_string(),
             ));
         }
-        // SAFETY: plages vérifiées par `ranges`, command buffer écrivain terminé ;
-        // lecture seule sans écriture concurrente.
+        // SAFETY: ranges checked by `ranges`, writer command buffer finished;
+        // read-only with no concurrent write.
         let (codes, scales) = unsafe {
             (
                 std::slice::from_raw_parts(
@@ -810,8 +810,8 @@ impl QuantTensor {
         Ok(out)
     }
 
-    /// Plages (octets de codes, floats d'échelles) de `cells` valeurs à partir
-    /// de la ligne `first_row`, vérifiées dans les longueurs logiques.
+    /// Ranges (code bytes, scale floats) of `cells` values starting
+    /// at row `first_row`, checked against the logical lengths.
     fn ranges(
         &self,
         payload: &GpuTensor,
@@ -821,7 +821,7 @@ impl QuantTensor {
     ) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         let invalid = || {
             InferError::Dimension(format!(
-                "KV quantifié: {cells} valeurs depuis la ligne {first_row} hors buffer"
+                "quantized KV: {cells} values from row {first_row} outside the buffer"
             ))
         };
         if kv_dim == 0 || !kv_dim.is_multiple_of(KV_QUANT_GROUP) || !cells.is_multiple_of(kv_dim) {
@@ -845,7 +845,7 @@ mod tests {
 
     #[test]
     fn kv_bytes_match_each_allocated_format() {
-        // 4096 cellules par tenseur : 64 groupes, échelle et biais f32 chacun.
+        // 4096 cells per tensor: 64 groups, f32 scale and bias each.
         let cells = 4096;
         let scales = cells / KV_QUANT_GROUP * 2 * 4;
         assert_eq!(KvFormat::F32.pair_bytes(cells), Some(2 * cells * 4));
@@ -859,7 +859,7 @@ mod tests {
             KvFormat::Q4.pair_bytes(cells),
             Some(2 * (cells / 2 + scales))
         );
-        // Q4 : 0,625 octet par valeur, pas les 2 octets du bf16.
+        // Q4: 0.625 bytes per value, not the 2 bytes of bf16.
         assert_eq!(
             KvFormat::Q4.pair_bytes(cells).map(|b| b * 8),
             Some(2 * cells * 5)
@@ -870,7 +870,7 @@ mod tests {
     #[test]
     fn resident_kv_bytes_follow_dense_and_refusal_fallbacks() {
         use super::super::utils::{resident_kv_bytes, with_kv_format_override};
-        // Géométrie 27B (24 têtes Q, 4 K/V, d256), 1024 lignes.
+        // 27B geometry (24 Q heads, 4 K/V, d256), 1024 rows.
         let heads = (24, 4, 256);
         let cells = 1024 * 4 * 256;
         for (format, quantized) in [
@@ -885,12 +885,12 @@ mod tests {
                     resident_kv_bytes(true, false, heads, 1024),
                     expect(quantized)
                 );
-                // Fenêtre glissante ou sinks : jamais quantifié.
+                // Sliding window or sinks: never quantized.
                 assert_eq!(
                     resident_kv_bytes(true, true, heads, 1024),
                     expect(KvFormat::Bf16)
                 );
-                // d96 sans kernel quantifié : repli bf16 comme `full_attention`.
+                // d96 without a quantized kernel: bf16 fallback like `full_attention`.
                 let refused = (24, 4, 96);
                 let cells_96 = 1024 * 4 * 96;
                 assert_eq!(
@@ -914,7 +914,7 @@ mod tests {
         let mut payload = vec![0_u8; bytes];
         let mut scales = vec![0.0_f32; values.len() / KV_QUANT_GROUP * 2];
         quantize_rows(encoding, kv_dim, values, &mut payload, &mut scales)
-            .expect("invariant: longueurs de test cohérentes");
+            .expect("invariant: consistent test lengths");
         (payload, scales)
     }
 
@@ -922,7 +922,7 @@ mod tests {
         let (payload, scales) = quantize(encoding, kv_dim, values);
         let mut out = vec![0.0_f32; values.len()];
         dequantize_rows(encoding, kv_dim, &payload, &scales, &mut out)
-            .expect("invariant: longueurs de test cohérentes");
+            .expect("invariant: consistent test lengths");
         out
     }
 
@@ -945,10 +945,10 @@ mod tests {
                 for (a, b) in x.iter().zip(y) {
                     assert!(
                         (a - b).abs() <= half_step * 1.001 + 1e-6,
-                        "{encoding:?} groupe {group}: {a} -> {b} (demi-pas {half_step})"
+                        "{encoding:?} group {group}: {a} -> {b} (half-step {half_step})"
                     );
                 }
-                // Le minimum du groupe est codé 0 : restitué exactement.
+                // The group minimum is coded 0: restored exactly.
                 assert_eq!(y.iter().copied().fold(f32::INFINITY, f32::min), lo);
             }
         }
@@ -957,19 +957,19 @@ mod tests {
     #[test]
     fn groupe_constant_et_disposition_q4() {
         let mut values = vec![3.5_f32; 128];
-        // Second groupe : 0..15 répétés → codes exacts, quartet bas = indice pair.
+        // Second group: 0..15 repeated → exact codes, low nibble = even index.
         for (i, value) in values[64..].iter_mut().enumerate() {
             *value = (i % 16) as f32;
         }
         let (payload, scales) = quantize(KvEncoding::Q4, 64, &values);
-        assert_eq!(&scales, &[0.0, 3.5, 1.0, 0.0], "échelle nulle, biais exact");
-        assert!(payload[..32].iter().all(|&b| b == 0), "groupe constant → 0");
-        assert_eq!(payload[32], 0x10, "q[0]=0 bas, q[1]=1 haut");
-        assert_eq!(payload[39], 0xfe, "q[14]=14 bas, q[15]=15 haut");
+        assert_eq!(&scales, &[0.0, 3.5, 1.0, 0.0], "zero scale, exact bias");
+        assert!(payload[..32].iter().all(|&b| b == 0), "constant group → 0");
+        assert_eq!(payload[32], 0x10, "q[0]=0 low, q[1]=1 high");
+        assert_eq!(payload[39], 0xfe, "q[14]=14 low, q[15]=15 high");
         assert_eq!(
             roundtrip(KvEncoding::Q4, 64, &values),
             values,
-            "valeurs sur la grille : exactes"
+            "values on the grid: exact"
         );
     }
 
@@ -977,17 +977,17 @@ mod tests {
     fn valeurs_non_finies_definies() {
         let mut values: Vec<f32> = (0..64).map(|i| i as f32).collect();
         values[5] = f32::NAN;
-        // NaN hors tête : ignoré par les bornes, codé 0.
+        // NaN outside the head: ignored by the bounds, coded 0.
         let (payload, scales) = quantize(KvEncoding::Q8, 64, &values);
         assert_eq!(scales, [63.0 / 255.0, 0.0]);
         assert_eq!(payload[5], 0);
         assert_eq!(payload[63], 255);
-        // NaN en tête : échelle NaN, tous les codes à 0.
+        // NaN at the head: NaN scale, all codes 0.
         values[0] = f32::NAN;
         let (payload, scales) = quantize(KvEncoding::Q8, 64, &values);
         assert!(scales[0].is_nan());
         assert!(payload.iter().all(|&b| b == 0));
-        // Infini : échelle infinie, codes définis (0), aucun code hors plage.
+        // Infinity: infinite scale, defined codes (0), no code out of range.
         values[0] = f32::INFINITY;
         values[5] = 1.0;
         let (payload, scales) = quantize(KvEncoding::Q8, 64, &values);

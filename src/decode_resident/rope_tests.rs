@@ -1,5 +1,5 @@
-//! Portes de précision RoPE et identité des K entre prefill et decode.
-//! Ces tests exigent une phase GPU dédiée ; la compilation ne les exécute pas.
+//! RoPE precision gates and K identity between prefill and decode.
+//! These tests need a dedicated GPU phase; compilation does not run them.
 
 use super::tests::{
     encode_legacy_rope, lease_with, read_bf16_as_f32, read_f32, LEGACY_ROPE_DECODE_KERNEL,
@@ -24,7 +24,7 @@ enum Path {
 
 fn geometries() -> impl Iterator<Item = (usize, usize, usize, f32)> {
     [128, 256, 512].into_iter().flat_map(|head_dim| {
-        // RoPE complète, partielle, Gemma global (fd > rope_dims), NoPE.
+        // Full RoPE, partial, Gemma global (fd > rope_dims), NoPE.
         [
             (head_dim, head_dim),
             (head_dim / 2, head_dim / 2),
@@ -79,7 +79,7 @@ fn data(head_dim: usize, rows: usize) -> (Vec<f32>, Vec<f32>) {
     (input, weight)
 }
 
-/// RMS scalaire puis oracle indépendant MLX, sans table de production.
+/// Scalar RMS then independent MLX oracle, without a production table.
 fn reference(input: &[f32], weight: &[f32], dims: FullAttnLayerDims) -> Vec<f32> {
     let mut out = input.to_vec();
     for head in out.chunks_exact_mut(dims.head_dim) {
@@ -112,7 +112,7 @@ fn error(actual: &[f32], expected: &[f32]) -> f32 {
 fn assert_precise(actual: &[f32], expected: &[f32], label: &str) {
     assert!(
         actual.iter().all(|v| v.is_finite()),
-        "{label}: sortie non finie"
+        "{label}: non-finite output"
     );
     let max_abs = error(actual, expected);
     let relative = (actual
@@ -128,7 +128,7 @@ fn assert_precise(actual: &[f32], expected: &[f32], label: &str) {
     .sqrt();
     assert!(
         max_abs < 1.0e-5 && relative < 1.0e-5,
-        "{label}: max_abs={max_abs:e}, relatif={relative:e}"
+        "{label}: max_abs={max_abs:e}, relative={relative:e}"
     );
 }
 
@@ -151,7 +151,7 @@ fn prefill_spec(dims: FullAttnLayerDims, rows: usize) -> PrefillAttentionSpec {
 }
 
 fn gpu_state() -> Result<DecodeResidentState> {
-    tests::try_state()?.ok_or_else(|| InferError::Metal("test RoPE : GPU requis".to_string()))
+    tests::try_state()?.ok_or_else(|| InferError::Metal("RoPE test: GPU required".to_string()))
 }
 
 fn check_path(path: Path) -> Result<()> {
@@ -181,8 +181,8 @@ fn check_path(path: Path) -> Result<()> {
         let output = state.scratch().lease(rows * width, GpuElement::F32)?;
         let old_output = state.scratch().lease(width, GpuElement::F32)?;
         for position in POSITIONS {
-            // La position demandée apparaît aussi sur une ligne non nulle,
-            // afin de tester l’addition de l’offset et les profondeurs d’arbre.
+            // The requested position also appears on a non-zero row,
+            // to test the offset addition and the tree depths.
             let base = position - usize::from(rows > 1);
             let dims = dims(head_dim, rope_dims, fd, theta, base);
             assert_eq!(frequencies.length(), (fd / 2).max(1) as u64 * 4);
@@ -215,7 +215,7 @@ fn check_path(path: Path) -> Result<()> {
                             &frequencies,
                         )
                     })?;
-                    assert!(hit, "append fusionné attendu");
+                    assert!(hit, "fused append expected");
                 }
                 Path::Rows | Path::Tree => {
                     let tree = if matches!(path, Path::Tree) {
@@ -248,7 +248,7 @@ fn check_path(path: Path) -> Result<()> {
                 }
                 Path::Prefill => executor
                     .as_ref()
-                    .expect("invariant: exécuteur prefill créé")
+                    .expect("invariant: prefill executor created")
                     .encode_rms_norm_rope_heads(
                         encoder,
                         input_gpu.tensor().buffer(),
@@ -289,7 +289,7 @@ fn check_path(path: Path) -> Result<()> {
                     },
                 );
                 let label = format!(
-                    "{path:?} d={head_dim} rd={rope_dims} fd={fd} θ={theta} pos={} ligne={row}",
+                    "{path:?} d={head_dim} rd={rope_dims} fd={fd} θ={theta} pos={} row={row}",
                     base + offset
                 );
                 assert_precise(&actual[row * width..(row + 1) * width], &expected, &label);
@@ -318,42 +318,42 @@ fn check_path(path: Path) -> Result<()> {
     }
     assert!(
         legacy_long_error > 1.0e-4,
-        "témoin legacy insensible : {legacy_long_error:e}"
+        "legacy witness insensitive: {legacy_long_error:e}"
     );
     Ok(())
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_decode_matches_common_cpu_at_long_positions() -> Result<()> {
     check_path(Path::Decode)
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_append_matches_common_cpu_at_long_positions() -> Result<()> {
     check_path(Path::Append)
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_rows_matches_common_cpu_at_long_positions() -> Result<()> {
     check_path(Path::Rows)?;
     check_path(Path::Tree)
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_prefill_matches_common_cpu_at_long_positions() -> Result<()> {
     check_path(Path::Prefill)
 }
 
-/// Les mêmes entrées brutes passent seulement par RMSNorm+RoPE, sans QKV ni
-/// attention. Pour pos + offset < 2^24, l’addition des entiers en f32 du
-/// prefill et la conversion entière du decode sont exactes : K doit être
-/// identique en f32, puis après la conversion GPU en bf16.
+/// The same raw inputs go through RMSNorm+RoPE only, with no QKV or
+/// attention. For pos + offset < 2^24, the f32 integer addition of the
+/// prefill and the integer conversion of the decode are exact: K must be
+/// identical in f32, then after the GPU conversion to bf16.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_prefill_and_decode_keys_are_bit_identical() -> Result<()> {
     let state = gpu_state()?;
     let executor = MetalExecutor::new()?;
@@ -371,7 +371,7 @@ fn rope_prefill_and_decode_keys_are_bit_identical() -> Result<()> {
             let base = position - 1;
             assert!(
                 base + ROWS - 1 < 1 << 24,
-                "invariant : positions exactement représentables en f32"
+                "invariant: positions exactly representable in f32"
             );
             let dims = dims(head_dim, rope_dims, fd, theta, base);
             let mut prefill_kv =
@@ -438,10 +438,10 @@ fn rope_prefill_and_decode_keys_are_bit_identical() -> Result<()> {
     Ok(())
 }
 
-/// Sans QK-norm (Llama, Mistral), une norme absente réduit les noyaux decode
-/// et lignes à la RoPE seule : même porte que la rotation normée.
+/// Without QK-norm (Llama, Mistral), a missing norm reduces the decode kernels
+/// and rows to RoPE alone: same gate as the normed rotation.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_only_rotates_without_norm() -> Result<()> {
     let state = gpu_state()?;
     let (head_dim, theta) = (128, 1.0e6);
@@ -494,7 +494,7 @@ fn rope_only_rotates_without_norm() -> Result<()> {
                     crate::rope::reference_rotate_half(head, head_dim, head_dim, theta, base + row)
                 })
                 .collect();
-            let label = format!("RoPE seule pos={} ligne={row}", base + row);
+            let label = format!("RoPE only pos={} row={row}", base + row);
             assert_precise(&actual[row * width..(row + 1) * width], &expected, &label);
             if row == 0 {
                 assert_precise(&read_f32(decode.tensor()), &expected, &label);
@@ -504,12 +504,12 @@ fn rope_only_rotates_without_norm() -> Result<()> {
     Ok(())
 }
 
-/// RoPE seule sur tables llama3 (Llama 3.2 1B d64 ×32, Llama 3.1 8B d128 ×8) :
-/// les noyaux decode et lignes lisent la table scalée du cache Metal, autour du
-/// contexte d'origine 8192 et aux positions longues. Le cache sépare les
-/// entrées par facteur et rend la même poignée pour la même clé.
+/// RoPE alone on llama3 tables (Llama 3.2 1B d64 ×32, Llama 3.1 8B d128 ×8):
+/// the decode and row kernels read the scaled table of the Metal cache, around the
+/// original context 8192 and at long positions. The cache separates
+/// entries by factor and returns the same handle for the same key.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_only_llama3_tables_rotate_at_long_positions() -> Result<()> {
     use crate::rope::{inv_freq_scaled, Llama3RopeScaling};
     let state = gpu_state()?;
@@ -529,20 +529,20 @@ fn rope_only_llama3_tables_rotate_at_long_positions() -> Result<()> {
             .rope_frequencies_scaled(theta, 64, Some(llama3(32.0)))?
             .gpu_address(),
         x32.gpu_address(),
-        "même clé, même table"
+        "same key, same table"
     );
     let read = |buffer: &metal::Buffer| crate::metal_backend::read_f32_buffer(buffer, 32);
     let (t32, t8, t1) = (read(&x32)?, read(&x8)?, read(&plain)?);
     assert_eq!(t32, inv_freq_scaled(64, theta, Some(llama3(32.0))));
     assert_eq!(t8, inv_freq_scaled(64, theta, Some(llama3(8.0))));
     assert_eq!(t1, inv_freq_scaled(64, theta, None));
-    assert_ne!(t32, t8, "clés de cache séparées par facteur");
+    assert_ne!(t32, t8, "cache keys separated by factor");
     for (head_dim, factor) in [(64, 32.0), (128, 8.0)] {
         let scaling = llama3(factor);
         let table = inv_freq_scaled(head_dim, theta, Some(scaling));
         let base = inv_freq_scaled(head_dim, theta, None);
-        // Bandes : hautes fréquences intactes (à l'ulp de `powf` près), basses
-        // divisées par le facteur, interpolées entre les deux.
+        // Bands: high frequencies intact (to the ulp of `powf`), low ones
+        // divided by the factor, interpolated in between.
         let (mut high, mut low, mut mid) = (0, 0, 0);
         for (&scaled, &plain) in table.iter().zip(&base) {
             let ratio = plain / scaled;
@@ -624,8 +624,8 @@ fn rope_only_llama3_tables_rotate_at_long_positions() -> Result<()> {
                 if row == 0 {
                     assert_precise(&read_f32(decode.tensor()), &expected, &label);
                 }
-                // Témoin : la table non scalée s'écarte nettement à ces positions.
-                assert!(error(got, &rotate(&base)) > 1.0e-3, "{label}: témoin");
+                // Witness: the unscaled table clearly differs at these positions.
+                assert!(error(got, &rotate(&base)) > 1.0e-3, "{label}: witness");
             }
         }
     }

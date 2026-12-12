@@ -1,12 +1,12 @@
-//! Encodage des tails MoE Gemma résidents.
+//! Encoding of the resident Gemma MoE tails.
 
 use super::*;
 
 impl DecodeResidentState {
-    /// Encode le tail dense + MoE parallèle Gemma 4 depuis le résiduel post-attention.
+    /// Encodes the Gemma 4 parallel dense + MoE tail from the post-attention residual.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail Gemma parallèle: buffers + poids nécessaires à l'encodage"
+        reason = "parallel Gemma tail: buffers and weights needed for encoding"
     )]
     pub(crate) fn encode_gemma_parallel_moe_tail(
         &self,
@@ -23,14 +23,14 @@ impl DecodeResidentState {
         if crate::runtime_flags::trace_resident_enabled() {
             static TRACED: OnceLock<()> = OnceLock::new();
             TRACED.get_or_init(|| {
-                eprintln!("decode résident: tail parallèle Gemma4 actif");
+                eprintln!("resident decode: Gemma4 parallel tail active");
             });
         }
         let hidden_len = rows.checked_mul(hidden).ok_or_else(|| {
-            InferError::Dimension("decode Gemma parallèle hidden déborde".to_string())
+            InferError::Dimension("parallel Gemma decode hidden overflows".to_string())
         })?;
         let dense_inter_len = rows.checked_mul(gemma.dense_inter_dim).ok_or_else(|| {
-            InferError::Dimension("decode Gemma parallèle inter déborde".to_string())
+            InferError::Dimension("parallel Gemma decode inter overflows".to_string())
         })?;
         let dense_input = self.scratch().lease(hidden_len, GpuElement::F32)?;
         let dense_gate = self.scratch().lease(dense_inter_len, GpuElement::F32)?;
@@ -78,10 +78,10 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode le tail MoE routed Gemma 4 : pré-RMSNorm FFN, experts GeGLU, post-RMSNorm.
+    /// Encodes the Gemma 4 routed MoE tail: pre-RMSNorm FFN, GeGLU experts, post-RMSNorm.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail Gemma MoE: buffers + poids nécessaires à l'encodage"
+        reason = "Gemma MoE tail: buffers and weights needed for encoding"
     )]
     pub(super) fn encode_gemma_moe_tail(
         &self,

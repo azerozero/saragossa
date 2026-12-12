@@ -1,4 +1,4 @@
-//! Encodage bas niveau des matmuls Metal.
+//! Low-level encoding of the Metal matmuls.
 
 use super::matmul_select::AffineMatmulKernel;
 use super::*;
@@ -7,17 +7,17 @@ const MATMUL_ROW_TG_WIDTH: u64 = 256;
 
 #[cfg(test)]
 thread_local! {
-    // Dispatches skinny encodés sur ce thread : les tests de précision vérifient
-    // qu'ils comparent bien le kernel skinny et non deux replis qmv identiques.
+    // Skinny dispatches encoded on this thread: the precision tests check
+    // that they compare the skinny kernel and not two identical qmv fallbacks.
     pub(super) static SKINNY_DISPATCHES: Cell<usize> = const { Cell::new(0) };
-    // Dispatches qmv-T encodés sur ce thread : l'oracle strict vérifie qu'il
-    // compare bien le qmv-T et non le qmv répliqué.
+    // qmv-T dispatches encoded on this thread: the strict oracle checks that it
+    // compares the qmv-T and not the replicated qmv.
     pub(crate) static QMVT_DISPATCHES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
     pub(super) fn qmm_na_fused_tiled_available(&self, group_size: usize) -> bool {
@@ -40,8 +40,8 @@ impl MetalExecutor {
         self.qmm_skinny_pipeline(bits).is_some()
     }
 
-    /// u2 et u3 n'ont que la variante x2 (q exact en bf16, A hi+lo) : la portée
-    /// bf16 du drafter DFlash et le choix x3 ne concernent que le u4.
+    /// u2 and u3 only have the x2 variant (q exact in bf16, A hi+lo): the
+    /// bf16 scope of the DFlash drafter and the x3 choice only concern u4.
     fn qmm_skinny_pipeline(&self, bits: usize) -> Option<&ComputePipelineState> {
         match (bits, qmm_skinny_kernel()) {
             (2, _) => self.na_gemm_skinny_u2_x2.as_ref(),
@@ -53,13 +53,13 @@ impl MetalExecutor {
         }
     }
 
-    /// Pipeline qmv-T `name`, créé à la première demande : seul le mode strict
-    /// les utilise, le démarrage n'en paie aucun.
+    /// qmv-T pipeline `name`, created on first request: only the strict mode
+    /// uses them, so startup pays for none.
     pub(super) fn qmvt_pipeline(&self, name: &str) -> Result<ComputePipelineState> {
         let mut cache = self
             .qmvt_pipelines
             .lock()
-            .map_err(|_| InferError::Metal(format!("cache pipelines qmv-T empoisonné: {name}")))?;
+            .map_err(|_| InferError::Metal(format!("qmv-T pipeline cache poisoned: {name}")))?;
         if let Some(pipeline) = cache.get(name) {
             return Ok(pipeline.clone());
         }
@@ -68,13 +68,13 @@ impl MetalExecutor {
         Ok(pipeline)
     }
 
-    /// qmv-T u4 gs64 exact du mode strict (voir [`can_use_qmvt_buffers`]).
-    /// `in_dim` court (gate, up, qkv à 5120) : `xt`/`sum` préparés une fois en
-    /// mémoire device puis lus par toutes les tuiles (variante la plus rapide à
-    /// 5120, 0,251 ms contre 0,279 en threadgroup sur gate R = 9). `in_dim` long
-    /// (down à 17408) : préparation par threadgroup, S = 8 (0,284 ms contre
-    /// 0,386 en device). Sorties d'au moins 65536 (lm_head 248320×5120) :
-    /// threadgroup S = 16 (3,9 ms contre 4,2 en device). R = 16 : device seule.
+    /// Exact qmv-T u4 gs64 of the strict mode (see [`can_use_qmvt_buffers`]).
+    /// Short `in_dim` (gate, up, qkv at 5120): `xt`/`sum` prepared once in
+    /// device memory then read by all tiles (fastest variant at
+    /// 5120, 0.251 ms against 0.279 in threadgroup on gate R = 9). Long `in_dim`
+    /// (down at 17408): per-threadgroup preparation, S = 8 (0.284 ms against
+    /// 0.386 in device). Outputs of at least 65536 (lm_head 248320×5120):
+    /// threadgroup S = 16 (3.9 ms against 4.2 in device). R = 16: device only.
     pub(super) fn encode_affine_qmvt_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -92,12 +92,12 @@ impl MetalExecutor {
         packed_cols: usize,
         groups: usize,
     ) -> Result<()> {
-        /// Au-delà, `xt` déborde du cache et la préparation par threadgroup gagne.
+        /// Beyond this, `xt` overflows the cache and per-threadgroup preparation wins.
         const QMVT_DEVICE_MAX_IN_DIM: usize = 8192;
-        /// À partir de cette largeur de sortie (lm_head), S = 16 et threadgroup.
+        /// From this output width (lm_head), S = 16 and threadgroup.
         const QMVT_WIDE_OUT_DIM: usize = 65536;
-        /// Au-delà, `xt` en mémoire threadgroup (R × 2176 octets) dépasse 32 Ko :
-        /// variante device seule.
+        /// Beyond this, `xt` in threadgroup memory (R × 2176 bytes) exceeds 32 KB:
+        /// device-only variant.
         const QMVT_TG_MAX_BATCH: usize = 15;
         let dims = [
             checked_u32(out_dim, "qmvt out_dim")?,
@@ -132,8 +132,8 @@ impl MetalExecutor {
                 scratch_resource_options(),
             )?;
             let prep = self.qmvt_pipeline("affine_qmvt_prep_u4_gs64_f32")?;
-            // NOTE: `SARAGOSSA_RUST_QMVT_PREP_REPEAT` (mesure seulement) rejoue la
-            // préparation, idempotente : son surcoût chiffre prep + barrière.
+            // NOTE: `SARAGOSSA_RUST_QMVT_PREP_REPEAT` (measurement only) replays the
+            // idempotent preparation: its overhead gives the cost of prep + barrier.
             for _ in 0..super::flags::qmvt_prep_repeat() {
                 encoder.set_compute_pipeline_state(&prep);
                 encoder.set_buffer(0, Some(lhs_buffer), 0);
@@ -169,7 +169,7 @@ impl MetalExecutor {
                 MTLSize::new(1, checked_nsuint(out_dim / 4, "qmvt out tiles")?, 1),
                 MTLSize::new(64, 1, 1),
             );
-            // Barrière complète : le prep du matmul suivant réécrit `xt`.
+            // Full barrier: the prep of the next matmul rewrites `xt`.
             post_dispatch_barrier(encoder);
             return Ok(());
         }
@@ -217,7 +217,7 @@ impl MetalExecutor {
             checked_u32(groups, "qmm skinny groups")?,
         ];
         let batch_u32 = [checked_u32(batch, "qmm skinny batch")?];
-        // Le sélecteur garantit K % 512 == 0 : packed_cols = K·bits/32 est exact.
+        // The selector guarantees K % 512 == 0: packed_cols = K·bits/32 is exact.
         let bits = packed_cols * 32 / in_dim.max(1);
         let pso = self
             .qmm_skinny_pipeline(bits)
@@ -261,7 +261,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "kernel NA fused-tiled: buffers, dimensions et group_size explicites"
+        reason = "fused-tiled NA kernel: buffers, dimensions and group_size explicit"
     )]
     pub(super) fn encode_affine_qmm_na_fused_tiled_u8_buffers(
         &self,
@@ -281,7 +281,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !out_dim.is_multiple_of(64) {
             return Err(InferError::Dimension(format!(
-                "qmm na fused-tiled attend out_dim%64=0, reçu batch={batch} out_dim={out_dim}"
+                "qmm na fused-tiled expects out_dim%64=0, got batch={batch} out_dim={out_dim}"
             )));
         }
         let (pso, label, profile_label) = match group_size {
@@ -297,7 +297,7 @@ impl MetalExecutor {
             ),
             other => {
                 return Err(InferError::Dimension(format!(
-                    "qmm na fused-tiled group_size non supporté {other}"
+                    "qmm na fused-tiled group_size not supported {other}"
                 )));
             }
         };
@@ -305,7 +305,7 @@ impl MetalExecutor {
         let lhs_len = checked_len(batch, in_dim, "qmm na fused-tiled lhs")?;
         let lhs_bf16 = self.private_bf16_buffer(lhs_len, "qmm_na_fused_tiled_lhs_bf16")?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
-        // `uint3` occupe 16 octets en MSL : la validation Metal refuse 12.
+        // `uint3` takes 16 bytes in MSL: Metal validation rejects 12.
         let mnk = [
             checked_u32(batch, "qmm na fused-tiled batch")?,
             checked_u32(out_dim, "qmm na fused-tiled out_dim")?,
@@ -357,13 +357,13 @@ impl MetalExecutor {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<()> {
-        // Sous le plancher par défaut (formes que seuls flint, les Qwen MoE et
-        // les poids k/v d'un Qwen dense ouvrent), le bf16×3/×4 lit le lhs f32 directement : pas
-        // de conversion bf16 préalable.
+        // Below the default floor (shapes that only flint, the Qwen MoE and
+        // the k/v weights of a dense Qwen open), bf16×3/×4 reads the f32 lhs directly: no
+        // prior bf16 conversion.
         if in_dim.min(out_dim) < QMM_NA_U4_DEFAULT_MIN_DIM {
             if !out_dim.is_multiple_of(64) {
                 return Err(InferError::Dimension(format!(
-                    "qmm na tiled u4 x3 attend out_dim%64=0, reçu out_dim={out_dim}"
+                    "qmm na tiled u4 x3 expects out_dim%64=0, got out_dim={out_dim}"
                 )));
             }
             let (pso, name) = if self.qmm_na_u4_x4 {
@@ -419,7 +419,7 @@ impl MetalExecutor {
         )
     }
 
-    /// Pipeline du GEMM tuilé u3/u5/u6, `None` hors de ces largeurs ou sans NA.
+    /// Pipeline of the tiled u3/u5/u6 GEMM, `None` outside these widths or without NA.
     pub(super) fn qmm_na_fused_tiled_ub_pipeline(
         &self,
         bits: usize,
@@ -463,7 +463,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         let (pso, label, profile_label) = self
             .qmm_na_fused_tiled_ub_pipeline(bits)
-            .ok_or_else(|| InferError::Config(format!("GEMM tuilé u{bits} : NA indisponible")))?;
+            .ok_or_else(|| InferError::Config(format!("tiled GEMM u{bits}: NA unavailable")))?;
         self.encode_affine_qmm_na_fused_tiled_u4_pipeline(
             encoder,
             lhs_buffer,
@@ -519,11 +519,11 @@ impl MetalExecutor {
         )
     }
 
-    /// Vrai quand gate, up et down sont des poids u4 gs64 éligibles au GEMM
-    /// tuilé NA (même prédicat que la sélection résidente) et que le kernel
-    /// fusionné gate+up+SwiGLU est disponible et activé. Les formes sous le
-    /// plancher par défaut en sont exclues : le kernel fusionné arrondit A et H
-    /// en bf16, et ces formes passent par le bf16×3 non fusionné.
+    /// True when gate, up and down are u4 gs64 weights eligible for the NA
+    /// tiled GEMM (same predicate as the resident selection) and the
+    /// fused gate+up+SwiGLU kernel is available and enabled. Shapes below the
+    /// default floor are excluded: the fused kernel rounds A and H
+    /// to bf16, and those shapes go through the unfused bf16×3.
     pub(crate) fn fused_dense_mlp_supported(
         &self,
         batch: usize,
@@ -559,7 +559,7 @@ impl MetalExecutor {
             },
         ) = (gate, up, down)
         {
-            // Mêmes GEMM X1 que les passes séparées : l'égalité au bit en dépend.
+            // Same X1 GEMMs as the separate passes: bit equality depends on it.
             return crate::runtime_flags::dense_bf16_fused_mlp_enabled()
                 && self.na_gemm_bf16_nt_gate_up_swiglu.is_some()
                 && self.na_gemm_bf16_nt_bn128.is_some()
@@ -569,9 +569,9 @@ impl MetalExecutor {
                 && super::matmul::uses_dense_bf16_gemm_x1(batch, in_dim, inter_dim)
                 && super::matmul::uses_dense_bf16_gemm_x1(batch, inter_dim, in_dim);
         }
-        // Les vues décalées (poids mmap, sous-vues) passent si leurs offsets
-        // respectent l'alignement des kernels tuilés ; les trois dispatches
-        // lient chacun leurs offsets.
+        // Offset views (mmap weights, sub-views) pass if their offsets
+        // respect the alignment of the tiled kernels; the three dispatches
+        // each bind their own offsets.
         let u4_gs64 = |weight: &MetalLinearWeightBuffers, expect_in: usize, expect_out: usize| {
             matches!(
                 weight,
@@ -620,10 +620,10 @@ impl MetalExecutor {
             )
     }
 
-    /// MLP dense fusionné : `out = down(swiglu(gate(x), up(x)))` en deux
-    /// dispatchs NA, H en bf16 privé sans sortie f32 intermédiaire. L'appelant
-    /// décide via [`Self::fused_dense_mlp_supported`] ; le prefill résident le
-    /// fait à l'allocation du scratch, qui n'a alors pas de buffers gate/up/hidden.
+    /// Fused dense MLP: `out = down(swiglu(gate(x), up(x)))` in two
+    /// NA dispatches, H in private bf16 without an intermediate f32 output. The caller
+    /// decides via [`Self::fused_dense_mlp_supported`]; the resident prefill does so
+    /// at scratch allocation, which then has no gate/up/hidden buffers.
     pub(crate) fn encode_fused_dense_mlp(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -658,7 +658,7 @@ impl MetalExecutor {
                 MetalLinearWeightBuffers::MicroScaled(_)
                 | MetalLinearWeightBuffers::Dense { .. }
                 | MetalLinearWeightBuffers::DenseBf16 { .. } => Err(InferError::Config(format!(
-                    "MLP fusionné : {name} n'est pas quantifié"
+                    "fused MLP: {name} is not quantized"
                 ))),
             }
         }
@@ -670,7 +670,7 @@ impl MetalExecutor {
         {
             if !Self::fused_micro_mlp_supported(batch, in_dim, inter_dim, [g, u, d]) {
                 return Err(InferError::Config(
-                    "MLP micro fusionné : poids ou dimensions hors prédicat".into(),
+                    "fused micro MLP: weights or dimensions outside the predicate".into(),
                 ));
             }
             let lhs_bf16 = self.private_bf16_buffer(
@@ -714,33 +714,33 @@ impl MetalExecutor {
         let (gp, gpo, gs, gso, gb, gbo) = quant(gate, "gate_proj")?;
         let (up_p, upo, us, uso, ub, ubo) = quant(up, "up_proj")?;
         let (dp, dpo, ds, dso, db, dbo) = quant(down, "down_proj")?;
-        // Le prédicat de décision est réévalué par l'encodeur lui-même, avant tout
-        // dispatch : une grille tronquée (dimension non multiple de 64), un poids
-        // poolé (offset non nul) ou un u8/gs32 lu comme du u4 gs64 donnerait un
-        // résultat faux sans erreur. Mêmes arguments qu'à l'allocation du scratch.
+        // The decision predicate is re-evaluated by the encoder itself, before any
+        // dispatch: a truncated grid (dimension not a multiple of 64), a pooled
+        // weight (non-zero offset) or a u8/gs32 read as u4 gs64 would give a
+        // wrong result without an error. Same arguments as at scratch allocation.
         if !self.fused_dense_mlp_supported(batch, in_dim, gate, up, down, inter_dim) {
             return Err(InferError::Config(
-                "MLP fusionné : poids ou dimensions hors du prédicat fused_dense_mlp_supported"
+                "fused MLP: weights or dimensions outside the fused_dense_mlp_supported predicate"
                     .into(),
             ));
         }
         let pso = self
             .na_gemm_coop_qb_tiled_u4_gate_up_swiglu
             .as_ref()
-            .ok_or_else(|| InferError::Config("MLP fusionné : kernel NA indisponible".into()))?;
+            .ok_or_else(|| InferError::Config("fused MLP: NA kernel unavailable".into()))?;
         let down_pso = self
             .na_gemm_coop_qb_tiled_u4
             .as_ref()
-            .ok_or_else(|| InferError::Config("MLP fusionné : GEMM NA indisponible".into()))?;
-        let lhs_len = checked_len(batch, in_dim, "MLP fusionné lhs")?;
-        let hidden_len = checked_len(batch, inter_dim, "MLP fusionné hidden")?;
+            .ok_or_else(|| InferError::Config("fused MLP: NA GEMM unavailable".into()))?;
+        let lhs_len = checked_len(batch, in_dim, "fused MLP lhs")?;
+        let hidden_len = checked_len(batch, inter_dim, "fused MLP hidden")?;
         let lhs_bf16 = self.private_bf16_buffer(lhs_len, "fused_mlp_lhs_bf16")?;
         let hidden_bf16 = self.private_bf16_buffer(hidden_len, "fused_mlp_hidden_bf16")?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
         let mnk = [
-            checked_u32(batch, "MLP fusionné batch")?,
-            checked_u32(inter_dim, "MLP fusionné inter_dim")?,
-            checked_u32(in_dim, "MLP fusionné in_dim")?,
+            checked_u32(batch, "fused MLP batch")?,
+            checked_u32(inter_dim, "fused MLP inter_dim")?,
+            checked_u32(in_dim, "fused MLP in_dim")?,
             0,
         ];
         encoder.set_compute_pipeline_state(pso);
@@ -771,8 +771,8 @@ impl MetalExecutor {
         let width = pso.thread_execution_width().max(1);
         encoder.dispatch_thread_groups(
             MTLSize::new(
-                checked_nsuint(batch.div_ceil(64), "MLP fusionné batch tiles")?,
-                checked_nsuint(inter_dim / 64, "MLP fusionné inter tiles")?,
+                checked_nsuint(batch.div_ceil(64), "fused MLP batch tiles")?,
+                checked_nsuint(inter_dim / 64, "fused MLP inter tiles")?,
                 1,
             ),
             MTLSize::new(width * 4, 1, 1),
@@ -798,9 +798,9 @@ impl MetalExecutor {
         )
     }
 
-    /// MLP bf16 dense fusionné : x arrondi une fois en bf16, gate+up+SwiGLU en
-    /// un dispatch vers H bf16, puis le down X1 sur H. Mêmes arrondis que les
-    /// passes X1 séparées, à `f32_to_bf16(swiglu_f32(g, u))` près, égal au bit.
+    /// Fused dense bf16 MLP: x rounded once to bf16, gate+up+SwiGLU in
+    /// one dispatch into bf16 H, then the X1 down on H. Same rounding as the
+    /// separate X1 passes, up to `f32_to_bf16(swiglu_f32(g, u))`, bit-equal.
     fn encode_fused_dense_bf16_mlp(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -814,7 +814,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !self.fused_dense_mlp_supported(batch, in_dim, gate, up, down, inter_dim) {
             return Err(InferError::Config(
-                "MLP bf16 fusionné : poids ou dimensions hors prédicat".into(),
+                "fused bf16 MLP: weights or dimensions outside the predicate".into(),
             ));
         }
         let (Some(pso), Some(down_pso)) = (
@@ -822,18 +822,18 @@ impl MetalExecutor {
             self.na_gemm_bf16_nt_bn128.as_ref(),
         ) else {
             return Err(InferError::Config(
-                "MLP bf16 fusionné : kernel NA indisponible".into(),
+                "fused bf16 MLP: NA kernel unavailable".into(),
             ));
         };
-        let lhs_len = checked_len(batch, in_dim, "MLP bf16 fusionné lhs")?;
-        let hidden_len = checked_len(batch, inter_dim, "MLP bf16 fusionné hidden")?;
+        let lhs_len = checked_len(batch, in_dim, "fused bf16 MLP lhs")?;
+        let hidden_len = checked_len(batch, inter_dim, "fused bf16 MLP hidden")?;
         let lhs_bf16 = self.private_bf16_buffer(lhs_len, "fused_mlp_lhs_bf16")?;
         let hidden_bf16 = self.private_bf16_buffer(hidden_len, "fused_mlp_hidden_bf16")?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
         let mnk = [
-            checked_u32(batch, "MLP bf16 fusionné batch")?,
-            checked_u32(inter_dim, "MLP bf16 fusionné inter_dim")?,
-            checked_u32(in_dim, "MLP bf16 fusionné in_dim")?,
+            checked_u32(batch, "fused bf16 MLP batch")?,
+            checked_u32(inter_dim, "fused bf16 MLP inter_dim")?,
+            checked_u32(in_dim, "fused bf16 MLP in_dim")?,
             0,
         ];
         encoder.set_compute_pipeline_state(pso);
@@ -846,8 +846,8 @@ impl MetalExecutor {
         profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
-                checked_nsuint(inter_dim / 128, "MLP bf16 fusionné inter tiles")?,
-                checked_nsuint(batch.div_ceil(64), "MLP bf16 fusionné batch tiles")?,
+                checked_nsuint(inter_dim / 128, "fused bf16 MLP inter tiles")?,
+                checked_nsuint(batch.div_ceil(64), "fused bf16 MLP batch tiles")?,
                 1,
             ),
             MTLSize::new(pso.thread_execution_width().max(1) * 8, 1, 1),
@@ -886,7 +886,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !out_dim.is_multiple_of(64) {
             return Err(InferError::Dimension(format!(
-                "qmm na fused-tiled u4 attend out_dim%64=0, reçu batch={batch} out_dim={out_dim}"
+                "qmm na fused-tiled u4 expects out_dim%64=0, got batch={batch} out_dim={out_dim}"
             )));
         }
         let pso =
@@ -914,7 +914,7 @@ impl MetalExecutor {
         )
     }
 
-    /// Dispatch du GEMM tuilé u4 : lhs bf16, ou f32 pour la variante x3.
+    /// Dispatch of the tiled u4 GEMM: bf16 lhs, or f32 for the x3 variant.
     pub(super) fn dispatch_affine_qmm_na_fused_tiled_u4(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -972,7 +972,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "kernel NA quantifié: buffers, dimensions et group_size explicites"
+        reason = "quantized NA kernel: buffers, dimensions and group_size explicit"
     )]
     pub(super) fn encode_affine_qmm_na_qb_u8_buffers(
         &self,
@@ -992,7 +992,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !out_dim.is_multiple_of(32) {
             return Err(InferError::Dimension(format!(
-                "qmm na qb attend out_dim%32=0, reçu batch={batch} out_dim={out_dim}"
+                "qmm na qb expects out_dim%32=0, got batch={batch} out_dim={out_dim}"
             )));
         }
         let (pso, label) = match group_size {
@@ -1003,7 +1003,7 @@ impl MetalExecutor {
             ),
             other => {
                 return Err(InferError::Dimension(format!(
-                    "qmm na qb group_size non supporté {other}"
+                    "qmm na qb group_size not supported {other}"
                 )));
             }
         };
@@ -1154,10 +1154,10 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// qmv u3/u5/u6 gs64 aligné en R lignes (`affine_qmv_fast_rows_u*_gs64_f32_r*`) :
-    /// les poids d'un pas sont lus une fois pour R lignes au lieu d'une fois par
-    /// ligne (qmv répliqué), chaque ligne gardant les bits du qmv mono. Sert la
-    /// vérification spéculative à M petit et les replis qmv à M quelconque.
+    /// Aligned qmv u3/u5/u6 gs64 over R rows (`affine_qmv_fast_rows_u*_gs64_f32_r*`):
+    /// the weights of a step are read once for R rows instead of once per
+    /// row (replicated qmv), each row keeping the bits of the single-row qmv. Serves
+    /// the speculative verification at small M and the qmv fallbacks at any M.
     pub(super) fn encode_affine_qmv_rows_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1183,7 +1183,7 @@ impl MetalExecutor {
             (6, _) => "affine_qmv_fast_rows_u6_gs64_f32_r8",
             _ => {
                 return Err(InferError::Config(format!(
-                    "qmv en lignes : bits={bits} non supporté"
+                    "rows qmv: bits={bits} not supported"
                 )))
             }
         };
@@ -1202,7 +1202,7 @@ impl MetalExecutor {
             "qmv_rows_batch",
         )?;
         let (out_dim, in_dim) = (dims[0] as usize, dims[1] as usize);
-        // Même étiquette de profil que le qmv mono de cette largeur.
+        // Same profile label as the single-row qmv of this width.
         let profile_label = match bits {
             3 => "affine_qmv_u3_aligned_gs64",
             5 => "affine_qmv_u5_aligned_gs64",
@@ -1303,12 +1303,12 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Variante batchée du qmv u6 : un seul dispatch traite jusqu'à
-    /// `U6_QMM_BATCH_TILE` lignes d'entrée, en déquantifiant chaque poids une
-    /// fois pour toutes. Réservé au prefill (batch > 1) ; le qmv reste meilleur
-    /// pour le decode, où il n'y a qu'une ligne.
-    /// Offsets en octets : packed est lu en uint (alignement 4), scales et
-    /// biases en bfloat scalaires (alignement 2), sans chargement vectoriel.
+    /// Batched variant of the u6 qmv: a single dispatch handles up to
+    /// `U6_QMM_BATCH_TILE` input rows, dequantizing each weight once
+    /// for all of them. Reserved for prefill (batch > 1); the qmv remains better
+    /// for decode, where there is only one row.
+    /// Byte offsets: packed is read as uint (alignment 4), scales and
+    /// biases as scalar bfloat (alignment 2), without vector loads.
     pub(super) fn encode_affine_qmm_batched_u6_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1533,7 +1533,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le gather d'une ligne d'embedding depuis un token `u32` produit GPU.
+    /// Encodes the gather of one embedding row from a GPU-produced `u32` token.
     pub(crate) fn encode_embedding_from_index_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1624,7 +1624,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "gather quantifié: buffers, offset, dimension et échelle explicites"
+        reason = "quantized gather: buffers, offset, dimension and scale explicit"
     )]
     pub(crate) fn encode_embedding_from_index_buffers_with_offset_scaled(
         &self,
@@ -1640,7 +1640,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if token_count == 0 {
             return Err(InferError::Dimension(
-                "gather embedding sans token".to_string(),
+                "embedding gather without a token".to_string(),
             ));
         }
         match embedding {
@@ -1661,7 +1661,7 @@ impl MetalExecutor {
             | MetalEmbeddingWeightBuffers::DenseBf16 { table, vocab, dim } => {
                 if *dim != expected_dim {
                     return Err(InferError::Dimension(format!(
-                        "embedding dense dim={dim}, attendu {expected_dim}"
+                        "dense embedding dim={dim}, expected {expected_dim}"
                     )));
                 }
                 let dims = [
@@ -1703,7 +1703,7 @@ impl MetalExecutor {
             } => {
                 if *dim != expected_dim {
                     return Err(InferError::Dimension(format!(
-                        "embedding quantifié dim={dim}, attendu {expected_dim}"
+                        "quantized embedding dim={dim}, expected {expected_dim}"
                     )));
                 }
                 let dims = [
@@ -1750,7 +1750,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "kernel spécialisé: rms_norm prologue + QMV fast"
+        reason = "specialized kernel: rms_norm prologue + QMV fast"
     )]
     pub(crate) fn encode_matmul_weight_buffers_rms_prologue(
         &self,
@@ -1843,11 +1843,11 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "helper interne partagé par deux variantes d'encodage Metal"
+        reason = "internal helper shared by two Metal encoding variants"
     )]
-    /// Dé-quantifie un poids u5/u6/u8 gs64 `[out_dim,in_dim]` en bf16 dense TRANSPOSÉ
-    /// `[in_dim,out_dim]` (= `W^T`, layout `[K,N]` du GEMM NA), dans l'encodeur
-    /// partagé. Pour le chemin prefill matmul2d.
+    /// Dequantizes a u5/u6/u8 gs64 weight `[out_dim,in_dim]` into TRANSPOSED dense bf16
+    /// `[in_dim,out_dim]` (= `W^T`, `[K,N]` layout of the NA GEMM), in the shared
+    /// encoder. For the prefill matmul2d path.
     pub(super) fn encode_dequant_qweight_to_bf16_t(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1869,7 +1869,7 @@ impl MetalExecutor {
             8 => (&self.dequant_u8_to_bf16_t_gs64, "dequant_u8_to_bf16_t_gs64"),
             _ => {
                 return Err(InferError::Config(format!(
-                    "déquant NA : bits={bits} non supporté"
+                    "NA dequant: bits={bits} not supported"
                 )))
             }
         };
@@ -1945,8 +1945,8 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.copy_u16, len)
     }
 
-    /// Encode `rms_norm` par ligne (`rows × dim`) vers `output_buffer` résident.
-    /// Exposé `pub(crate)` pour l'input/final norm du decode résident (1c).
+    /// Encodes `rms_norm` per row (`rows × dim`) into the resident `output_buffer`.
+    /// Exposed as `pub(crate)` for the input/final norm of the resident decode (1c).
     pub(crate) fn encode_rms_norm_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1973,7 +1973,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "norme par ligne à pas de sortie: buffers, offset et dimensions explicites"
+        reason = "per-row norm with an output stride: buffers, offset and dimensions explicit"
     )]
     pub(super) fn encode_rms_norm_rows_strided(
         &self,
@@ -2015,14 +2015,14 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode `rms_norm` par ligne en reproduisant BIT-À-BIT le prologue rms des
-    /// kernels fusionnés (`affine_qmv_rms_fast`, `affine_qkv_split_rms_qmv_fast`) :
-    /// 1 simdgroup par row, accumulation séquentielle 16 valeurs/thread.
-    /// Chemin duo light-batch (E2.2) : rms_simd → qmm2 == fused(rms+qmv) en bits.
+    /// Encodes `rms_norm` per row, reproducing BIT-FOR-BIT the rms prologue of the
+    /// fused kernels (`affine_qmv_rms_fast`, `affine_qkv_split_rms_qmv_fast`):
+    /// 1 simdgroup per row, sequential accumulation of 16 values/thread.
+    /// Duo light-batch path (E2.2): rms_simd → qmm2 == fused(rms+qmv) in bits.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `dim % 512 != 0` (précondition des kernels fusionnés).
+    /// Returns an error if `dim % 512 != 0` (precondition of the fused kernels).
     pub(crate) fn encode_rms_norm_simd_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -2035,7 +2035,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !dim.is_multiple_of(512) {
             return Err(InferError::Dimension(format!(
-                "rms_norm_simd exige dim % 512 == 0, reçu {dim}"
+                "rms_norm_simd requires dim % 512 == 0, got {dim}"
             )));
         }
         encoder.set_compute_pipeline_state(&self.rms_norm_simd_rows_f32);
@@ -2059,11 +2059,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le `rms_norm` avec la partition 8 valeurs/thread du qmv u3.
+    /// Encodes `rms_norm` with the 8 values/thread partition of the u3 qmv.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `dim % 256 != 0`.
+    /// Returns an error if `dim % 256 != 0`.
     pub(crate) fn encode_rms_norm_simd_u3_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -2076,7 +2076,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if !dim.is_multiple_of(256) {
             return Err(InferError::Dimension(format!(
-                "rms_norm_simd_u3 exige dim % 256 == 0, reçu {dim}"
+                "rms_norm_simd_u3 requires dim % 256 == 0, got {dim}"
             )));
         }
         encoder.set_compute_pipeline_state(&self.rms_norm_simd_u3_rows_f32);
@@ -2100,9 +2100,9 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode `summed = left + right` puis `normed = rms_norm(summed)` par ligne
-    /// (résiduel + post-norm fusionnés), vers buffers résidents. Exposé
-    /// `pub(crate)` pour le tail du decode résident (1c).
+    /// Encodes `summed = left + right` then `normed = rms_norm(summed)` per row
+    /// (fused residual + post-norm), into resident buffers. Exposed as
+    /// `pub(crate)` for the tail of the resident decode (1c).
     pub(crate) fn encode_add_rms_norm_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -2157,7 +2157,7 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.swiglu_f32, len)
     }
 
-    /// Encode `out = gelu_tanh(gate) * up` élément par élément.
+    /// Encodes `out = gelu_tanh(gate) * up` element by element.
     pub(crate) fn encode_geglu_tanh(
         &self,
         encoder: &ComputeCommandEncoderRef,

@@ -1,11 +1,11 @@
-//! Session de decode résident Flash-Next : un token = un command buffer.
+//! Flash-Next resident decode session: one token = one command buffer.
 //!
-//! Par token : embedding (CPU, une ligne u8 déquantifiée, recopiée sur les
-//! `hc` flux), hachage n-gram et lecture parallèle des lignes PLE avant le
-//! commit, puis sur GPU les couches du tronc (hc d'attention, DeltaNet ou QSA dense,
-//! hc du MLP, MoE), le mixer final et le lm_head. Le decode attend chaque
-//! token : les buffers partagés (embedding, octets PLE) ne sont réécrits
-//! qu'après la fin du command buffer précédent.
+//! Per token: embedding (CPU, one dequantized u8 row, copied across the
+//! `hc` streams), n-gram hashing and parallel read of the PLE rows before the
+//! commit, then on the GPU the trunk layers (attention hc, DeltaNet or dense QSA,
+//! MLP hc, MoE), the final mixer and the lm_head. Decode waits on each
+//! token: the shared buffers (embedding, PLE bytes) are only rewritten
+//! after the previous command buffer has finished.
 
 use metal::{Buffer, CommandQueue, MTLResourceOptions};
 
@@ -29,15 +29,15 @@ use crate::{InferError, MemoryGuard, Result};
 
 mod prefill;
 
-/// État récurrent ou cache KV d'une couche.
+/// Recurrent state or KV cache of a layer.
 enum LayerState {
     Linear(LinearAttentionMetalState),
-    /// KV de la couche QSA et état de son indexeur.
+    /// KV of the QSA layer and the state of its indexer.
     Full(Box<(FullAttentionMetalState, IndexerState)>),
 }
 
-/// Tampons propres à la tête MTP : résiduels ping-pong (jamais ceux du tronc,
-/// dont le résiduel avant mixer reste intact), entrée fc et sortie hc.
+/// Buffers specific to the MTP head: ping-pong residuals (never the trunk's,
+/// whose pre-mixer residual stays intact), fc input and hc output.
 struct MtpBuffers {
     h: [Buffer; 2],
     embed: Buffer,
@@ -45,33 +45,33 @@ struct MtpBuffers {
     fe: Buffer,
     h_normed: Buffer,
     fh: Buffer,
-    /// Résiduel hc de sortie : `h` du draft suivant.
+    /// Output hc residual: `h` of the next draft.
     out: Buffer,
-    /// Instantané de l'anneau des clés brutes de l'indexeur MTP
-    /// (`[compress, head_dim]`), pris par [`FlashNextSession::mtp_snapshot_raw`].
+    /// Snapshot of the MTP indexer's raw key ring
+    /// (`[compress, head_dim]`), taken by [`FlashNextSession::mtp_snapshot_raw`].
     raw_snapshot: Buffer,
 }
 
-/// Résiduel d'entrée d'un pas MTP : copié depuis l'hôte, ou depuis un buffer
-/// résident (sortie d'un pas MTP précédent, sans aller-retour hôte).
+/// Input residual of an MTP step: copied from the host, or from a resident
+/// buffer (output of a previous MTP step, without a host round trip).
 pub(crate) enum MtpInput<'a> {
     Host(&'a [f32]),
     Resident(&'a metal::BufferRef),
 }
 
-/// Sortie d'un pas MTP.
+/// Output of an MTP step.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "tête MTP : spéculation à l'étape 6 C")
+    expect(dead_code, reason = "MTP head: speculation at step 6 C")
 )]
 pub(crate) struct MtpOutput {
-    /// Draft : argmax du lm_head partagé sur le mixer de tête.
+    /// Draft: argmax of the shared lm_head over the head mixer.
     pub(crate) argmax: u32,
     pub(crate) logits: Option<Vec<f32>>,
-    /// Résiduel hc de sortie (`[hc·hidden]`), relu sur demande.
+    /// Output hc residual (`[hc·hidden]`), read back on demand.
     pub(crate) hidden: Option<Vec<f32>>,
-    /// Oracles : entrée fc de la couche (`[hc·hidden]`), sélection QSA (régime
-    /// creux) et experts routés.
+    /// Oracles: fc input of the layer (`[hc·hidden]`), QSA selection (sparse
+    /// regime) and routed experts.
     #[cfg(test)]
     pub(crate) input: Vec<f32>,
     #[cfg(test)]
@@ -80,49 +80,49 @@ pub(crate) struct MtpOutput {
     pub(crate) routing: Option<Vec<u32>>,
 }
 
-/// Lignes maximales d'une vérification : jeton en attente et 3 drafts.
+/// Maximum rows of a verification: the pending token and 3 drafts.
 pub(crate) const VERIFY_ROWS: usize = 4;
 
-/// Tampons préalloués d'une vérification : entrées et sorties propres à chaque
-/// ligne (aucune réécriture hôte d'un tampon encodé), et captures de l'état du
-/// tronc après chaque ligne `r < VERIFY_ROWS − 1`, pour le retour arrière.
+/// Preallocated buffers of a verification: inputs and outputs specific to each
+/// row (no host rewrite of an encoded buffer), and captures of the trunk
+/// state after each row `r < VERIFY_ROWS − 1`, for rollback.
 struct VerifyBuffers {
-    /// `[ligne]` : embedding répété sur les flux (`[hc·hidden]`).
+    /// `[row]`: embedding repeated across the streams (`[hc·hidden]`).
     embed: Vec<Buffer>,
-    /// `[ligne]` : octets E4M3 PLE (`[ple_dim]`).
+    /// `[row]`: PLE E4M3 bytes (`[ple_dim]`).
     ple_bytes: Vec<Buffer>,
-    /// `[ligne]` : argmax du lm_head.
+    /// `[row]`: lm_head argmax.
     index: Vec<Buffer>,
-    /// `[ligne]` : résiduel hc avant le mixer final.
+    /// `[row]`: hc residual before the final mixer.
     residual: Vec<Buffer>,
-    /// `[ligne][couche DeltaNet]` : états SSM et fenêtres conv.
+    /// `[row][DeltaNet layer]`: SSM states and conv windows.
     linear: Vec<Vec<LinearAttentionMetalState>>,
-    /// `[ligne][couche QSA du tronc]` : clés brutes de l'indexeur.
+    /// `[row][trunk QSA layer]`: raw indexer keys.
     raw: Vec<Vec<Buffer>>,
-    /// `[ligne]` : anneau PLE.
+    /// `[row]`: PLE ring.
     ring: Vec<Buffer>,
 }
 
-/// Oracles : mutation de la vérification ou de l'acceptation (puissance des
-/// tests de retour arrière).
+/// Oracles: mutation of the verification or of the acceptance (strength of the
+/// rollback tests).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum VerifyMutation {
-    /// Restaure la capture de la ligne suivante.
+    /// Restores the capture of the next row.
     CaptureNext,
-    /// Oublie la troncature des KV.
+    /// Forgets the KV truncation.
     NoTruncate,
-    /// Garde le contexte n-gram de la ligne précédente.
+    /// Keeps the n-gram context of the previous row.
     StaleContext,
-    /// Pas PLE engagé décalé d'un cran.
+    /// Committed PLE step shifted by one.
     PleStepOff,
-    /// Toutes les lignes lisent l'embedding et les octets PLE de la ligne 0.
+    /// All rows read the embedding and PLE bytes of row 0.
     AliasFirstRow,
-    /// Résiduel relu dans le mauvais tampon ping-pong.
+    /// Residual read back from the wrong ping-pong buffer.
     WrongResidual,
 }
 
-/// Oracles : état observable du tronc (préfixes valides seulement).
+/// Oracles: observable trunk state (valid prefixes only).
 #[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub(crate) struct StateDigest {
@@ -130,7 +130,7 @@ pub(crate) struct StateDigest {
     pub(crate) context: NgramContext,
 }
 
-/// Profil en lignes : couches DeltaNet (poids, état) et MoE du tronc.
+/// Row profile: DeltaNet layers (weights, state) and trunk MoE.
 #[cfg(all(test, feature = "devtools"))]
 pub(crate) struct DeltaNetAndMoe<'a> {
     pub(crate) linear: Vec<(
@@ -143,83 +143,83 @@ pub(crate) struct DeltaNetAndMoe<'a> {
     pub(crate) top_k: usize,
 }
 
-/// Vérification soumise, en attente de [`FlashNextSession::accept`].
+/// Submitted verification, waiting for [`FlashNextSession::accept`].
 struct PendingVerify {
     position: usize,
     ple_step: usize,
-    /// Contexte n-gram après chaque ligne.
+    /// N-gram context after each row.
     contexts: Vec<NgramContext>,
     rows: usize,
 }
 
-/// Sortie d'une ligne de vérification.
+/// Output of a verification row.
 pub(crate) struct VerifyRow {
     pub(crate) argmax: u32,
-    /// Résiduel hc avant le mixer final (`h` de la MTP pour le cycle suivant).
+    /// hc residual before the final mixer (the MTP's `h` for the next cycle).
     pub(crate) residual: Vec<f32>,
 }
 
-/// Capacité maximale d'une session : 256k tokens (contexte cible, plan §8.1).
+/// Maximum capacity of a session: 256k tokens (target context, plan §8.1).
 pub(crate) const MAX_CAPACITY: usize = 262_144;
 
-/// Blocs QSA retenus et scores de l'indexeur d'une couche (oracles).
+/// QSA blocks kept and indexer scores of a layer (oracles).
 #[cfg(test)]
 pub(crate) type QsaCapture = (Vec<u32>, Vec<f32>);
 
-/// Point de reprise d'une session ([`FlashNextSession::checkpoint`]).
+/// Resume point of a session ([`FlashNextSession::checkpoint`]).
 pub(crate) struct SessionCheckpoint {
     id: u64,
     position: usize,
     epoch: u64,
     linear: Vec<Option<LinearAttentionMetalState>>,
     kv_lens: Vec<Option<usize>>,
-    /// Clés brutes du bloc en cours de chaque couche QSA (position non alignée).
+    /// Raw keys of the current block of each QSA layer (unaligned position).
     indexer_raw: Vec<Option<Buffer>>,
     ple_ring: Buffer,
     ple_context: NgramContext,
     ple_step: usize,
 }
 
-/// Tenseurs de l'indexeur relus après un pas (oracles).
+/// Indexer tensors read back after a step (oracles).
 #[cfg(test)]
 pub(crate) struct IndexerProbe {
-    /// Projection brute `[(têtes + 1)·d]` (requêtes puis clé).
+    /// Raw projection `[(heads + 1)·d]` (queries then key).
     pub(crate) qk: Vec<f32>,
-    /// Requêtes normées et tournées `[têtes·d]`.
+    /// Normed and rotated queries `[heads·d]`.
     pub(crate) q: Vec<f32>,
     pub(crate) pooled: Vec<f32>,
     pub(crate) raw: Vec<f32>,
 }
 
-/// Sorties d'un pas.
+/// Outputs of a step.
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "pas encore d'entrée de production (serve, étape 9) : exercé par les oracles"
+        reason = "no production entry point yet (serve, step 9): exercised by the oracles"
     )
 )]
 pub(crate) struct StepOutput {
     pub(crate) argmax: u32,
-    /// Logits `[vocab]` si demandés.
+    /// Logits `[vocab]` if requested.
     pub(crate) logits: Option<Vec<f32>>,
-    /// Résiduel élargi `[hc·hidden]` après chaque couche, si demandé.
+    /// Widened residual `[hc·hidden]` after each layer, if requested.
     pub(crate) layers: Option<Vec<Vec<f32>>>,
-    /// Experts routés par le GPU `[couche][slot]`, si les résiduels sont demandés
-    /// (oracles seulement).
+    /// Experts routed by the GPU `[layer][slot]`, if the residuals are requested
+    /// (oracles only).
     #[cfg(test)]
     pub(crate) routing: Option<Vec<Vec<u32>>>,
-    /// Blocs QSA retenus et scores de l'indexeur par couche (QSA en régime
-    /// creux seulement), si les résiduels sont demandés (oracles).
+    /// QSA blocks kept and indexer scores per layer (QSA in sparse regime
+    /// only), if the residuals are requested (oracles).
     #[cfg(test)]
     pub(crate) qsa: Option<Vec<Option<QsaCapture>>>,
-    /// Préparation CPU avant le commit (embedding, hachage, lectures PLE).
+    /// CPU preparation before the commit (embedding, hashing, PLE reads).
     pub(crate) host: std::time::Duration,
-    /// Encodage CPU du command buffer (GPU inactif pendant ce temps).
+    /// CPU encoding of the command buffer (GPU idle during this time).
     pub(crate) encode: std::time::Duration,
 }
 
-/// Decode résident Flash-Next d'une séquence (≤ 2051 tokens).
+/// Flash-Next resident decode of one sequence (<= 2051 tokens).
 pub(crate) struct FlashNextSession {
     ckpt: Qwen4ExpCheckpoint,
     executor: MetalExecutor,
@@ -227,18 +227,18 @@ pub(crate) struct FlashNextSession {
     kernels: FlashNextKernels,
     queue: CommandQueue,
     weights: FlashNextWeights,
-    /// États des couches du tronc, puis, en dernier, celui de la couche MTP si
-    /// la tête est chargée : `reset`, points de reprise et budgets le couvrent
-    /// ainsi d'office, l'encodage du tronc s'arrêtant aux couches.
+    /// States of the trunk layers, then, last, that of the MTP layer if
+    /// the head is loaded: `reset`, resume points and budgets thus cover it
+    /// automatically, the trunk encoding stopping at the layers.
     states: Vec<LayerState>,
-    /// Tampons de la tête MTP (absents sans tête).
+    /// MTP head buffers (absent without a head).
     mtp: Option<MtpBuffers>,
-    /// Tampons et captures des vérifications (sortis pendant une vérification).
+    /// Verification buffers and captures (taken out during a verification).
     verify: Option<VerifyBuffers>,
-    /// Vérification soumise non encore acceptée : tout autre pas est refusé.
+    /// Submitted verification not yet accepted: any other step is refused.
     pending: Option<PendingVerify>,
-    /// Lignes de l'historique MTP au moment de l'instantané des clés brutes
-    /// (`None` : pas d'instantané valide).
+    /// MTP history rows at the time of the raw-key snapshot
+    /// (`None`: no valid snapshot).
     mtp_raw_rows: Option<usize>,
     ple_state: PleState,
     h: [Buffer; 2],
@@ -250,7 +250,7 @@ pub(crate) struct FlashNextSession {
     hc_scratch: HcScratch,
     ple_scratch: PleScratch,
     qsa_scratch: QsaScratch,
-    /// KV compact du gather (régime creux), partagé entre couches QSA.
+    /// Compact gather KV (sparse regime), shared across QSA layers.
     gathered: FullAttentionMetalState,
     indexer_scratch: IndexerScratch,
     indexer_dims: IndexerDims,
@@ -260,60 +260,60 @@ pub(crate) struct FlashNextSession {
     linear_dims: LinearAttnResidentDims,
     position: usize,
     capacity: usize,
-    /// Branche courante de l'historique : incrémentée à chaque `reset` et à
-    /// chaque reprise, elle invalide les points pris sur une autre branche.
+    /// Current history branch: incremented on each `reset` and each
+    /// resume, it invalidates points taken on another branch.
     epoch: u64,
-    /// Point de reprise d'où part la branche courante (réutilisable).
+    /// Resume point the current branch starts from (reusable).
     base_checkpoint: Option<u64>,
-    /// Compteur d'identifiants des points de reprise.
+    /// Id counter for resume points.
     next_checkpoint: std::cell::Cell<u64>,
-    /// États DeltaNet initiaux (nuls), pour [`Self::reset`].
+    /// Initial (zero) DeltaNet states, for [`Self::reset`].
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
-    /// Profil GPU par brique (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
+    /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
     profiler: Option<super::profile::StepProfiler>,
-    /// Vrai après une erreur d'exécution GPU : états incertains, pas refusés.
+    /// True after a GPU execution error: states uncertain, not refused.
     poisoned: bool,
-    /// Oracles : experts routés par couche du dernier pas `[couches × top_k]`.
+    /// Oracles: experts routed per layer in the last step `[layers × top_k]`.
     #[cfg(test)]
     routing_capture: Buffer,
-    /// Oracles : prochaine lecture n-gram en échec.
+    /// Oracles: next n-gram read to fail.
     #[cfg(test)]
     pub(crate) fail_next_ngram_read: bool,
-    /// Oracles : échec de `reset` injecté après la restauration de la couche donnée.
+    /// Oracles: `reset` failure injected after restoring the given layer.
     #[cfg(test)]
     pub(crate) fail_reset_after_layer: Option<usize>,
-    /// Oracles : échec d'encodage injecté après la couche donnée.
+    /// Oracles: encoding failure injected after the given layer.
     #[cfg(test)]
     pub(crate) fail_encode_after_layer: Option<usize>,
-    /// Oracles : experts imposés au prochain pas, par couche (consommés).
+    /// Oracles: experts forced at the next step, per layer (consumed).
     #[cfg(test)]
     pub(crate) forced_routing: Vec<Option<Vec<u32>>>,
-    /// Oracles : blocs QSA imposés au prochain pas, par couche (consommés).
+    /// Oracles: QSA blocks forced at the next step, per layer (consumed).
     #[cfg(test)]
     pub(crate) forced_selection: Vec<Option<Vec<u32>>>,
-    /// Oracles : blocs et experts imposés au prochain pas MTP (consommés).
+    /// Oracles: blocks and experts forced at the next MTP step (consumed).
     #[cfg(test)]
     pub(crate) mtp_forced_selection: Option<Vec<u32>>,
     #[cfg(test)]
     pub(crate) mtp_forced_routing: Option<Vec<u32>>,
-    /// Oracles : entrée fc du dernier pas MTP.
+    /// Oracles: fc input of the last MTP step.
     #[cfg(test)]
     mtp_input_capture: Buffer,
-    /// Oracles : mutation de vérification active.
+    /// Oracles: active verification mutation.
     #[cfg(test)]
     pub(crate) verify_mutation: Option<VerifyMutation>,
-    /// Oracles : échec d'encodage injecté à la ligne donnée d'une vérification.
+    /// Oracles: encoding failure injected at the given row of a verification.
     #[cfg(test)]
     pub(crate) fail_verify_row: Option<usize>,
-    /// Oracles : troncature MTP sans restauration des clés brutes.
+    /// Oracles: MTP truncation without restoring the raw keys.
     #[cfg(test)]
     pub(crate) skip_mtp_raw_restore: bool,
-    /// Oracles : copie de restauration des clés brutes MTP en échec.
+    /// Oracles: MTP raw-key restore copy failing.
     #[cfg(test)]
     pub(crate) fail_mtp_raw_restore: bool,
-    /// Oracles : sélection et scores de l'indexeur par couche du dernier pas
-    /// (`[couches, keep]` u32, `[couches, blocs max]` f32).
+    /// Oracles: indexer selection and scores per layer of the last step
+    /// (`[layers, keep]` u32, `[layers, max blocks]` f32).
     #[cfg(test)]
     selection_capture: Buffer,
     #[cfg(test)]
@@ -327,14 +327,14 @@ fn zeros(executor: &MetalExecutor, len: usize) -> Buffer {
     )
 }
 
-/// Octets des états et intermédiaires d'une session de `capacity` tokens :
-/// - KV f32 des couches QSA ;
-/// - états conv/SSM du DeltaNet, **deux fois** (états vivants et instantanés
-///   initiaux du `reset`) ;
-/// - anneau et octets PLE, buffers de la session (résiduels, logits, capture,
-///   scratch hc/PLE/QSA) ;
-/// - scratch interne de l'exécuteur, alloué au premier pas (DeltaNet, MoE,
-///   argmax), majoré.
+/// Bytes of the states and intermediates of a session of `capacity` tokens:
+/// - f32 KV of the QSA layers;
+/// - DeltaNet conv/SSM states, **twice** (live states and initial
+///   `reset` snapshots);
+/// - PLE ring and bytes, session buffers (residuals, logits, capture,
+///   hc/PLE/QSA scratch);
+/// - internal executor scratch, allocated at the first step (DeltaNet, MoE,
+///   argmax), upper-bounded.
 pub(crate) fn session_state_bytes(c: &Qwen4ExpConfig, capacity: usize) -> u64 {
     let f32_bytes = std::mem::size_of::<f32>();
     let width = c.hc_width();
@@ -356,15 +356,15 @@ pub(crate) fn session_state_bytes(c: &Qwen4ExpConfig, capacity: usize) -> u64 {
     let ple = (c.ple_conv_kernel - 1) * c.ngram_size * width + c.ple_dim;
     let q_dim = c.heads * c.head_dim;
     let kv_dim = c.kv_heads * c.head_dim;
-    let session = 2 * width // résiduels ping-pong
-        + 2 * c.hidden // entrée de branche et sortie de mélangeur
-        + c.vocab + 1 // logits et argmax
-        + c.layer_kinds.len() * width // capture des résiduels
+    let session = 2 * width // ping-pong residuals
+        + 2 * c.hidden // branch input and mixer output
+        + c.vocab + 1 // logits and argmax
+        + c.layer_kinds.len() * width // residual capture
         + 2 * width + c.hc_lowrank * (1 + super::hc::DOWN_CHUNKS) + c.hc_count * super::hc::INJECT_CHUNKS // scratch hc
         + c.ple_dim + 5 * width + c.hidden // scratch PLE
         + 6 * q_dim + 3 * kv_dim + c.heads * dense; // scratch QSA
-                                                    // Indexeur : clés poolées et bloc en cours par couche QSA, KV compact du
-                                                    // gather (`dense` lignes), scratch (qk, q, scores, sélection).
+                                                    // Indexer: pooled keys and current block per QSA layer, compact KV of the
+                                                    // gather (`dense` rows), scratch (qk, q, scores, selection).
     let blocks = capacity / c.indexer_compress + 1;
     let indexer = full * (blocks + c.indexer_compress) * c.indexer_head_dim
         + 2 * dense * kv_dim
@@ -372,21 +372,21 @@ pub(crate) fn session_state_bytes(c: &Qwen4ExpConfig, capacity: usize) -> u64 {
         + blocks
         + c.indexer_budget / c.indexer_compress;
     let executor = 4 * conv_dim + 6 * value_dim + 4 * c.linear_value_heads // DeltaNet
-        + 2 * c.experts + 2 * c.top_k * (3 * c.moe_inter + c.hidden) // MoE routé
-        + 3 * c.shared_inter + 2 * c.hidden // expert partagé
-        + c.vocab; // argmax du lm_head
-                   // Tête MTP : KV et indexeur d'une couche QSA, résiduels et entrée fc.
+        + 2 * c.experts + 2 * c.top_k * (3 * c.moe_inter + c.hidden) // routed MoE
+        + 3 * c.shared_inter + 2 * c.hidden // shared expert
+        + c.vocab; // lm_head argmax
+                   // MTP head: KV and indexer of one QSA layer, residuals and fc input.
     let mtp = if c.mtp_layers == 1 {
         capacity * 2 * kv_dim
             + (blocks + c.indexer_compress) * c.indexer_head_dim
-            + 5 * width // résiduels ping-pong, h normé, fc_hidden, sortie
-            + 3 * c.hidden // embedding, e normé, fc_embedding
-            + c.indexer_compress * c.indexer_head_dim // instantané des clés brutes
+            + 5 * width // ping-pong residuals, normed h, fc_hidden, output
+            + 3 * c.hidden // embedding, normed e, fc_embedding
+            + c.indexer_compress * c.indexer_head_dim // raw-key snapshot
     } else {
         0
     };
-    // Vérification : entrées et sorties par ligne, captures DeltaNet, clés
-    // brutes et anneau PLE après chaque ligne sauf la dernière.
+    // Verification: inputs and outputs per row, DeltaNet captures, raw keys
+    // and PLE ring after each row except the last.
     let verify = if c.mtp_layers == 1 {
         VERIFY_ROWS * (2 * width + c.ple_dim.div_ceil(f32_bytes) + 1)
             + (VERIFY_ROWS - 1)
@@ -397,16 +397,16 @@ pub(crate) fn session_state_bytes(c: &Qwen4ExpConfig, capacity: usize) -> u64 {
     ((kv + deltanet + ple + session + executor + indexer + mtp + verify) * f32_bytes) as u64
 }
 
-/// Refuse, avant toute allocation, les variantes que le chemin résident ne
-/// porte pas, et renvoie la visibilité maximale du régime dense.
+/// Rejects, before any allocation, the variants the resident path does not
+/// support, and returns the maximum visibility of the dense regime.
 ///
 /// # Errors
 ///
-/// Renvoie [`InferError::Config`] pour une variante non prise en charge.
+/// Returns [`InferError::Config`] for an unsupported variant.
 pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
     let refuse = |what: String| -> Result<usize> {
         Err(InferError::Config(format!(
-            "Flash-Next résident : {what} non pris en charge"
+            "resident Flash-Next: {what} not supported"
         )))
     };
     if !c.norm_topk_prob {
@@ -416,21 +416,21 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
         return refuse("gate DeltaNet SiLU".to_string());
     }
     if c.top_k == 0 || c.top_k > 16 || c.top_k > c.experts {
-        return refuse(format!("top-k {} sur {} experts", c.top_k, c.experts));
+        return refuse(format!("top-k {} over {} experts", c.top_k, c.experts));
     }
     if c.linear_key_dim != 128 || c.linear_value_dim != 128 || c.conv_kernel != 4 {
         return refuse(format!(
-            "DeltaNet d_k {} / d_v {} / noyau {}",
+            "DeltaNet d_k {} / d_v {} / kernel {}",
             c.linear_key_dim, c.linear_value_dim, c.conv_kernel
         ));
     }
     if c.linear_key_heads == 0 || !c.linear_value_heads.is_multiple_of(c.linear_key_heads) {
         return refuse(format!(
-            "DeltaNet {} têtes V pour {} têtes K",
+            "DeltaNet {} V heads for {} K heads",
             c.linear_value_heads, c.linear_key_heads
         ));
     }
-    // Norme + RoPE par tête : un threadgroup de d threads (≤ 256, multiple de 32).
+    // Per-head norm + RoPE: one threadgroup of d threads (<= 256, multiple of 32).
     if c.kv_heads == 0
         || !c.heads.is_multiple_of(c.kv_heads)
         || c.rotary_dim > c.head_dim
@@ -438,12 +438,12 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
         || !c.head_dim.is_multiple_of(32)
     {
         return refuse(format!(
-            "attention {} têtes / {} KV, RoPE {} sur {}",
+            "attention {} heads / {} KV, RoPE {} over {}",
             c.heads, c.kv_heads, c.rotary_dim, c.head_dim
         ));
     }
-    // Pooling (un threadgroup de d threads, `values[256]`, `partial[8]`) et
-    // RoPE de l'indexeur (dimensions tournées ≤ d).
+    // Pooling (one threadgroup of d threads, `values[256]`, `partial[8]`) and
+    // indexer RoPE (rotated dimensions <= d).
     if c.indexer_head_dim == 0
         || c.indexer_head_dim > 256
         || !c.indexer_head_dim.is_multiple_of(32)
@@ -451,19 +451,19 @@ pub(crate) fn validate_resident_config(c: &Qwen4ExpConfig) -> Result<usize> {
         || c.indexer_heads == 0
     {
         return refuse(format!(
-            "indexeur {} têtes de {} (RoPE {})",
+            "indexer {} heads of {} (RoPE {})",
             c.indexer_heads, c.indexer_head_dim, c.rotary_dim
         ));
     }
     if c.indexer_compress == 0 || !c.indexer_budget.is_multiple_of(c.indexer_compress) {
         return refuse(format!(
-            "budget QSA {} par blocs de {}",
+            "QSA budget {} per blocks of {}",
             c.indexer_budget, c.indexer_compress
         ));
     }
     if c.ple_conv_kernel == 0 || c.ple_layer >= c.layer_kinds.len() {
         return refuse(format!(
-            "PLE couche {} noyau {}",
+            "PLE layer {} kernel {}",
             c.ple_layer, c.ple_conv_kernel
         ));
     }
@@ -483,17 +483,17 @@ fn ple_input_bytes(ckpt: &Qwen4ExpCheckpoint) -> u64 {
     not(test),
     expect(
         dead_code,
-        reason = "pas encore d'entrée de production (serve, étape 9) : exercé par les oracles"
+        reason = "no production entry point yet (serve, step 9): exercised by the oracles"
     )
 )]
 impl FlashNextSession {
-    /// Ouvre le checkpoint, charge le tronc sur GPU et alloue les états pour
-    /// `capacity` tokens (dans la limite de [`MAX_CAPACITY`]).
+    /// Opens the checkpoint, loads the trunk onto the GPU and allocates the states for
+    /// `capacity` tokens (within the limit of [`MAX_CAPACITY`]).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture, de chargement, de garde mémoire, ou si
-    /// `capacity` dépasse la limite de la session.
+    /// Returns a read, load or memory-guard error, or if
+    /// `capacity` exceeds the session limit.
     pub(crate) fn open(
         ckpt: Qwen4ExpCheckpoint,
         capacity: usize,
@@ -502,7 +502,7 @@ impl FlashNextSession {
         let dense_max = validate_resident_config(&ckpt.config)?;
         if capacity == 0 || capacity > MAX_CAPACITY {
             return Err(InferError::Config(format!(
-                "Flash-Next résident : capacité {capacity} hors ]0, {MAX_CAPACITY}]"
+                "resident Flash-Next: capacity {capacity} outside ]0, {MAX_CAPACITY}]"
             )));
         }
         let ple_bytes = ple_input_bytes(&ckpt);
@@ -560,7 +560,7 @@ impl FlashNextSession {
         };
         let width = hc_dims.width();
         let (q_dim, kv_dim) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        // KV compact du régime creux : `keep·compress` lignes retenues + la queue.
+        // Compact KV of the sparse regime: `keep·compress` kept rows + the tail.
         let gathered = arena.full_attention_with_format(
             dense_max,
             c.heads,
@@ -718,14 +718,14 @@ impl FlashNextSession {
                 LayerState::Full(_) => Ok(None),
             })
             .collect::<Result<_>>()?;
-        // Les vérifications ne servent qu'à la spéculation MTP.
+        // Verifications are only used for MTP speculation.
         if session.weights.mtp.is_some() {
             session.verify = Some(session.verify_buffers()?);
         }
         Ok(session)
     }
 
-    /// Alloue les tampons et captures des vérifications (`VERIFY_ROWS` lignes).
+    /// Allocates the verification buffers and captures (`VERIFY_ROWS` rows).
     fn verify_buffers(&self) -> Result<VerifyBuffers> {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
@@ -736,7 +736,7 @@ impl FlashNextSession {
         let mut raw = Vec::with_capacity(captures);
         let mut ring = Vec::with_capacity(captures);
         for _ in 0..captures {
-            // Une soumission par ligne de capture (copie groupée des couches).
+            // One submission per capture row (layers copied in a group).
             let live: Vec<Option<&LinearAttentionMetalState>> = trunk
                 .iter()
                 .filter_map(|state| match state {
@@ -792,41 +792,41 @@ impl FlashNextSession {
         })
     }
 
-    /// Erreur sur une session invalidée (erreur GPU, reset incomplet ou
-    /// restauration MTP manquée) : seuls un `reset` ou une reprise réussis la
-    /// réhabilitent.
+    /// Error on an invalidated session (GPU error, incomplete reset or
+    /// missed MTP restore): only a successful `reset` or resume
+    /// rehabilitates it.
     fn refuse_poisoned(&self) -> Result<()> {
         if self.poisoned {
             return Err(InferError::Metal(
-                "Flash-Next résident : session invalidée (erreur GPU ou reset incomplet)"
+                "resident Flash-Next: session invalidated (GPU error or incomplete reset)"
                     .to_string(),
             ));
         }
         Ok(())
     }
 
-    /// Erreur si une vérification attend son [`Self::accept`].
+    /// Error if a verification is waiting for its [`Self::accept`].
     fn refuse_pending(&self) -> Result<()> {
         if self.pending.is_some() {
             return Err(InferError::Config(
-                "Flash-Next : vérification en attente d'acceptation".to_string(),
+                "Flash-Next: verification pending acceptance".to_string(),
             ));
         }
         Ok(())
     }
 
-    /// Vérifie `tokens` (jeton en attente puis drafts) aux positions suivantes :
-    /// une suite de pas mono du tronc dans **un** command buffer, mêmes kernels
-    /// et mêmes entrées que [`Self::step`] (mêmes bits que l'AR). Chaque ligne a
-    /// ses entrées et sorties ; l'état après chaque ligne `r < R − 1` est capturé.
-    /// La session attend ensuite [`Self::accept`].
+    /// Verifies `tokens` (pending token then drafts) at the following positions:
+    /// a sequence of single trunk steps in **one** command buffer, same kernels
+    /// and same inputs as [`Self::step`] (same bits as AR). Each row has
+    /// its own inputs and outputs; the state after each row `r < R − 1` is captured.
+    /// The session then waits for [`Self::accept`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une vérification est déjà en attente, sur nombre de
-    /// lignes, token ou capacité invalides, lecture n-gram, ou encodage et
-    /// exécution Metal (rien n'est engagé si l'encodage échoue ; une erreur GPU
-    /// invalide la session).
+    /// Returns an error if a verification is already pending, on an invalid number of
+    /// rows, token or capacity, an n-gram read, or Metal encoding and
+    /// execution (nothing is committed if encoding fails; a GPU error
+    /// invalidates the session).
     pub(crate) fn verify(&mut self, tokens: &[usize]) -> Result<Vec<VerifyRow>> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -834,12 +834,12 @@ impl FlashNextSession {
         let rows = tokens.len();
         if rows == 0 || rows > VERIFY_ROWS || tokens.iter().any(|&t| t >= c.vocab) {
             return Err(InferError::Shape(format!(
-                "vérification : {rows} lignes (1 à {VERIFY_ROWS}), tokens {tokens:?}"
+                "verification: {rows} rows (1 to {VERIFY_ROWS}), tokens {tokens:?}"
             )));
         }
         if self.position + rows > self.capacity {
             return Err(InferError::Config(format!(
-                "Flash-Next : vérification de {rows} lignes au-delà de la capacité {}",
+                "Flash-Next: verification of {rows} rows beyond the capacity {}",
                 self.capacity
             )));
         }
@@ -847,16 +847,16 @@ impl FlashNextSession {
         let buffers = self
             .verify
             .take()
-            .ok_or_else(|| InferError::Config("tampons de vérification absents".to_string()))?;
+            .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
         let result = self.verify_with(&buffers, tokens);
         self.verify = Some(buffers);
         let pending = result?;
-        // Les lignes sont engagées sur GPU : une relecture en échec invalide la
-        // session plutôt que de laisser une transaction sans sorties.
+        // The rows are committed on the GPU: a failed read-back invalidates the
+        // session rather than leaving a transaction without outputs.
         let out = self
             .verify
             .as_ref()
-            .ok_or_else(|| InferError::Config("tampons de vérification absents".to_string()))
+            .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
             .and_then(|buffers| {
                 (0..rows)
                     .map(|r| {
@@ -865,7 +865,7 @@ impl FlashNextSession {
                                 .first()
                                 .copied()
                                 .ok_or_else(|| {
-                                    InferError::Metal("argmax de vérification absent".to_string())
+                                    InferError::Metal("verification argmax missing".to_string())
                                 })?,
                             residual: read_f32_buffer(&buffers.residual[r], width)?,
                         })
@@ -888,7 +888,7 @@ impl FlashNextSession {
         let c = &self.ckpt.config;
         let rows = tokens.len();
         let width = self.hc_dims.width();
-        // Entrées hôte de toutes les lignes, préparées avant l'encodage.
+        // Host inputs of all rows, prepared before encoding.
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
         let mut contexts = Vec::with_capacity(rows);
@@ -960,9 +960,9 @@ impl FlashNextSession {
         })
     }
 
-    /// Ligne `r` d'une vérification : embedding de la ligne vers `h[0]`, pas du
-    /// tronc (PLE, couches, mixer, argmax), copie du résiduel, puis captures de
-    /// l'état si une ligne suit.
+    /// Row `r` of a verification: embedding of the row into `h[0]`, trunk step
+    /// (PLE, layers, mixer, argmax), residual copy, then state captures
+    /// if a row follows.
     fn encode_verify_row(
         &mut self,
         encoders: &mut Encoders<'_>,
@@ -974,7 +974,7 @@ impl FlashNextSession {
         #[cfg(test)]
         if self.fail_verify_row == Some(r) {
             return Err(InferError::Metal(format!(
-                "vérification : échec d'encodage injecté à la ligne {r}"
+                "verification: injected encoding failure at row {r}"
             )));
         }
         #[cfg(test)]
@@ -1044,36 +1044,36 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// Engage les `k + 1` premières lignes de la vérification en attente
-    /// (jeton en attente et `k` drafts acceptés) : restaure l'état capturé après
-    /// la ligne `k` (en un command buffer), tronque les KV, et reprend le
-    /// contexte et le pas PLE de cette ligne. Les blocs poolés et les clés
-    /// d'indexeur des lignes rejetées sont réécrits avant d'être lus.
+    /// Commits the first `k + 1` rows of the pending verification
+    /// (pending token and `k` accepted drafts): restores the state captured after
+    /// row `k` (in one command buffer), truncates the KVs, and resumes the
+    /// context and PLE step of that row. The pooled blocks and the indexer keys
+    /// of the rejected rows are rewritten before being read.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sans vérification en attente, si `k` sort des lignes
-    /// vérifiées, ou sur exécution Metal (session invalidée).
+    /// Returns an error without a pending verification, if `k` is outside the verified
+    /// rows, or on Metal execution (session invalidated).
     pub(crate) fn accept(&mut self, k: usize) -> Result<()> {
         let rows = self
             .pending
             .as_ref()
             .map(|pending| pending.rows)
-            .ok_or_else(|| InferError::Config("aucune vérification en attente".to_string()))?;
+            .ok_or_else(|| InferError::Config("no pending verification".to_string()))?;
         if k >= rows {
             return Err(InferError::Config(format!(
-                "acceptation jusqu'à la ligne {k} sur {rows} vérifiées"
+                "acceptance up to row {k} of {rows} verified"
             )));
         }
         if self.verify.is_none() {
             return Err(InferError::Config(
-                "tampons de vérification absents".to_string(),
+                "verification buffers missing".to_string(),
             ));
         }
         let pending = self
             .pending
             .take()
-            .ok_or_else(|| InferError::Config("aucune vérification en attente".to_string()))?;
+            .ok_or_else(|| InferError::Config("no pending verification".to_string()))?;
         let c = &self.ckpt.config;
         #[cfg(test)]
         let mutation = self.verify_mutation;
@@ -1089,7 +1089,7 @@ impl FlashNextSession {
             let buffers = self
                 .verify
                 .as_ref()
-                .ok_or_else(|| InferError::Config("tampons de vérification absents".to_string()))?;
+                .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
             let command_buffer = self.queue.new_command_buffer();
             let encoder = command_buffer.new_compute_command_encoder();
             let (mut linear, mut full) = (0, 0);
@@ -1132,7 +1132,7 @@ impl FlashNextSession {
                 );
             }
             encoder.end_encoding();
-            // Une restauration partielle laisserait des états mêlés.
+            // A partial restore would leave mixed states.
             if let Err(error) = restored.and_then(|()| commit_and_wait(command_buffer)) {
                 self.poisoned = true;
                 return Err(error);
@@ -1168,9 +1168,9 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// Oracles : état observable du tronc, préfixes valides seulement (positions
-    /// engagées) : états DeltaNet, lignes KV `[0, len)`, blocs poolés complets,
-    /// clés brutes du bloc en cours, anneau, pas et contexte PLE.
+    /// Oracles: observable trunk state, valid prefixes only (committed positions):
+    /// DeltaNet states, KV rows `[0, len)`, complete pooled blocks,
+    /// raw keys of the current block, ring, PLE step and context.
     #[cfg(test)]
     pub(crate) fn state_digest(&self) -> Result<StateDigest> {
         let c = &self.ckpt.config;
@@ -1191,8 +1191,8 @@ impl FlashNextSession {
         })
     }
 
-    /// Oracles : empreinte de l'historique MTP (KV, clés poolées des blocs
-    /// complets, clés brutes du bloc en cours).
+    /// Oracles: fingerprint of the MTP history (KV, pooled keys of the
+    /// complete blocks, raw keys of the current block).
     #[cfg(test)]
     pub(crate) fn mtp_state_digest(&self) -> Result<Vec<u32>> {
         match self.states.get(self.ckpt.config.layer_kinds.len()) {
@@ -1202,13 +1202,13 @@ impl FlashNextSession {
                 Ok(bits)
             }
             _ => Err(InferError::Config(
-                "Flash-Next : tête MTP absente".to_string(),
+                "Flash-Next: MTP head missing".to_string(),
             )),
         }
     }
 
-    /// Oracles : bits observables d'une couche QSA (KV, clés poolées des blocs
-    /// complets, clés brutes du bloc en cours).
+    /// Oracles: observable bits of a QSA layer (KV, pooled keys of the
+    /// complete blocks, raw keys of the current block).
     #[cfg(test)]
     fn full_bits(
         &self,
@@ -1256,13 +1256,13 @@ impl FlashNextSession {
                         ssm_len,
                         spec,
                     )?;
-                    state
-                        .map(LayerState::Linear)
-                        .ok_or_else(|| InferError::Metal("état DeltaNet non alloué".to_string()))
+                    state.map(LayerState::Linear).ok_or_else(|| {
+                        InferError::Metal("DeltaNet state not allocated".to_string())
+                    })
                 }
                 crate::qwen_loader::qwen4_exp::Qwen4ExpLayerKind::Full => {
-                    // KV épinglé en f32 : ni `SARAGOSSA_RUST_KV_BF16` ni le KV
-                    // quantifié ne s'appliquent (l'oracle N2 compare à 1e-5).
+                    // KV pinned to f32: neither `SARAGOSSA_RUST_KV_BF16` nor the
+                    // quantized KV applies (the N2 oracle compares at 1e-5).
                     let kv = self.arena.full_attention_with_format(
                         capacity,
                         c.heads,
@@ -1284,10 +1284,10 @@ impl FlashNextSession {
             .collect()
     }
 
-    /// Octets alloués par la session hors poids (oracles) : buffers propres,
-    /// états DeltaNet et instantanés, KV f32. Les buffers de capture des
-    /// oracles (`#[cfg(test)]`) sont exclus de la mesure comme du budget de
-    /// production.
+    /// Bytes allocated by the session excluding weights (oracles): own buffers,
+    /// DeltaNet states and snapshots, f32 KV. The oracle capture buffers
+    /// (`#[cfg(test)]`) are excluded from the measure as from the production
+    /// budget.
     #[cfg(test)]
     pub(crate) fn owned_state_bytes(&self) -> u64 {
         let c = &self.ckpt.config;
@@ -1393,14 +1393,14 @@ impl FlashNextSession {
         self.executor.device().current_allocated_size()
     }
 
-    /// Profil GPU accumulé, s'il est actif.
+    /// Accumulated GPU profile, if active.
     #[cfg(feature = "devtools")]
     pub(crate) fn profiler_mut(&mut self) -> Option<&mut super::profile::StepProfiler> {
         self.profiler.as_mut()
     }
 
-    /// Relit la sélection et les scores QSA du dernier pas (oracles). La
-    /// position a déjà avancé : le pas relu est `position − 1`.
+    /// Reads back the QSA selection and scores of the last step (oracles). The
+    /// position has already advanced: the step read back is `position − 1`.
     #[cfg(test)]
     fn read_qsa_capture(&self) -> Result<Vec<Option<QsaCapture>>> {
         let c = &self.ckpt.config;
@@ -1424,14 +1424,14 @@ impl FlashNextSession {
             .collect())
     }
 
-    /// Sonde de l'indexeur de la couche `layer` après un pas (oracles) :
-    /// requêtes de l'indexeur (valables pour la dernière couche QSA du pas),
-    /// clés poolées des `blocks` premiers blocs et clés brutes du bloc en cours.
+    /// Probe of the indexer of layer `layer` after a step (oracles):
+    /// indexer queries (valid for the last QSA layer of the step),
+    /// pooled keys of the first `blocks` blocks and raw keys of the current block.
     #[cfg(test)]
     pub(crate) fn indexer_probe(&self, layer: usize, blocks: usize) -> Result<IndexerProbe> {
         let d = self.indexer_dims.head_dim;
         let LayerState::Full(full) = &self.states[layer] else {
-            return Err(InferError::Config(format!("couche {layer} sans indexeur")));
+            return Err(InferError::Config(format!("layer {layer} has no indexer")));
         };
         Ok(IndexerProbe {
             qk: read_f32_buffer(&self.indexer_scratch.qk, (self.indexer_dims.heads + 1) * d)?,
@@ -1441,12 +1441,12 @@ impl FlashNextSession {
         })
     }
 
-    /// Position du prochain token.
+    /// Position of the next token.
     pub(crate) fn position(&self) -> usize {
         self.position
     }
 
-    /// Exécuteur, kernels, lm_head et largeur cachée (profil en lignes).
+    /// Executor, kernels, lm_head and hidden width (row profile).
     #[cfg(all(test, feature = "devtools"))]
     pub(crate) fn head_parts(
         &self,
@@ -1464,8 +1464,8 @@ impl FlashNextSession {
         )
     }
 
-    /// Couches DeltaNet (poids, état) et MoE de toutes les couches, avec leurs
-    /// dimensions (profil en lignes de l'étape 6 D).
+    /// DeltaNet layers (weights, state) and MoE of all layers, with their
+    /// dimensions (row profile of step 6 D).
     #[cfg(all(test, feature = "devtools"))]
     pub(crate) fn deltanet_and_moe(&self) -> DeltaNetAndMoe<'_> {
         let mut linear = Vec::new();
@@ -1483,28 +1483,28 @@ impl FlashNextSession {
         }
     }
 
-    /// Largeur du résiduel hc (oracles).
+    /// Width of the hc residual (oracles).
     #[cfg(test)]
     pub(crate) fn hc_width(&self) -> usize {
         self.hc_dims.width()
     }
 
-    /// Capacité de la session (tokens).
+    /// Capacity of the session (tokens).
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Remet la session au début d'une séquence : états DeltaNet initiaux, KV
-    /// vide, PLE remis à zéro. La session est invalidée pendant la
-    /// restauration et ne redevient utilisable qu'après un succès complet, ce
-    /// qui lève aussi l'invalidation d'une erreur GPU antérieure.
+    /// Resets the session to the start of a sequence: initial DeltaNet states, empty
+    /// KV, PLE zeroed. The session is invalidated during the
+    /// restore and only becomes usable again after a full success, which
+    /// also lifts the invalidation from an earlier GPU error.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de copie Metal ou de troncature du KV.
+    /// Returns a Metal copy or KV truncation error.
     pub(crate) fn reset(&mut self) -> Result<()> {
-        // Invalide pendant la restauration : un échec partiel laisse des états
-        // mêlés, que seul un `reset` complet réhabilite.
+        // Invalidated during the restore: a partial failure leaves mixed states,
+        // which only a complete `reset` rehabilitates.
         self.poisoned = true;
         self.pending = None;
         for (index, (state, initial)) in
@@ -1519,7 +1519,7 @@ impl FlashNextSession {
                 .is_some()
             {
                 return Err(InferError::Metal(format!(
-                    "reset en échec à la couche {index} (injecté)"
+                    "reset failure at layer {index} (injected)"
                 )));
             }
             match (state, initial) {
@@ -1529,7 +1529,7 @@ impl FlashNextSession {
                 (LayerState::Full(full), None) => full.0.truncate(0)?,
                 _ => {
                     return Err(InferError::Config(
-                        "reset Flash-Next : états et instantanés désalignés".to_string(),
+                        "Flash-Next reset: states and snapshots misaligned".to_string(),
                     ))
                 }
             }
@@ -1544,16 +1544,16 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// Point de reprise à la position courante : états DeltaNet, longueurs KV,
-    /// anneau et contexte PLE. Le KV et les clés poolées des positions
-    /// antérieures ne sont pas copiés : la reprise est valide tant que la
-    /// session n'est pas remise à zéro (seules des positions ≥ point sont
-    /// réécrites ensuite).
+    /// Resume point at the current position: DeltaNet states, KV lengths,
+    /// ring and PLE context. The KV and pooled keys of earlier positions
+    /// are not copied: the resume is valid as long as the
+    /// session is not reset (only positions >= the point are
+    /// rewritten afterwards).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de copie Metal, ou si la session est invalidée : son
-    /// état est partiel et un `restore` ultérieur le ferait passer pour sain.
+    /// Returns a Metal copy error, or if the session is invalidated: its
+    /// state is partial and a later `restore` would pass it off as sound.
     pub(crate) fn checkpoint(&self, guard: Option<&MemoryGuard>) -> Result<SessionCheckpoint> {
         self.refuse_pending()?;
         self.refuse_poisoned()?;
@@ -1619,20 +1619,20 @@ impl FlashNextSession {
         })
     }
 
-    /// Reprend au point `checkpoint`. La session est invalidée pendant la
-    /// restauration et refuse un point d'une époque antérieure à un `reset`.
+    /// Resumes at `checkpoint`. The session is invalidated during the
+    /// restore and refuses a point from an epoch before a `reset`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de copie Metal, de troncature, ou un point périmé.
+    /// Returns a Metal copy or truncation error, or a stale point.
     pub(crate) fn restore(&mut self, checkpoint: &SessionCheckpoint) -> Result<()> {
         self.refuse_pending()?;
-        // Valide si pris sur la branche courante, ou s'il est la base de cette
-        // branche (reprises répétées depuis un même point).
+        // Valid if taken on the current branch, or if it is the base of this
+        // branch (repeated resumes from the same point).
         let same_branch = checkpoint.epoch == self.epoch && checkpoint.position <= self.position;
         if !same_branch && self.base_checkpoint != Some(checkpoint.id) {
             return Err(InferError::Config(
-                "point de reprise Flash-Next périmé (autre branche de l'historique)".to_string(),
+                "stale Flash-Next resume point (other history branch)".to_string(),
             ));
         }
         self.poisoned = true;
@@ -1649,7 +1649,7 @@ impl FlashNextSession {
                 (LayerState::Full(full), None, Some(len)) => full.0.truncate(*len)?,
                 _ => {
                     return Err(InferError::Config(
-                        "point de reprise Flash-Next désaligné".to_string(),
+                        "Flash-Next resume point misaligned".to_string(),
                     ))
                 }
             }
@@ -1672,7 +1672,7 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// Copie `len` f32 de `src` vers `dst` (command buffer attendu).
+    /// Copies `len` f32 from `src` to `dst` (command buffer awaited).
     fn copy_f32(&self, src: &Buffer, dst: &Buffer, len: usize) -> Result<()> {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
@@ -1682,23 +1682,23 @@ impl FlashNextSession {
         commit_and_wait(command_buffer)
     }
 
-    /// Décode `token` à la position courante. `logits` et `layers` demandent la
-    /// relecture des logits et des résiduels par couche (oracles).
+    /// Decodes `token` at the current position. `logits` and `layers` request
+    /// reading back the logits and the per-layer residuals (oracles).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la capacité est atteinte, sur lecture n-gram ou
-    /// sur encodage et exécution Metal.
+    /// Returns an error if the capacity is reached, on an n-gram read or
+    /// on Metal encoding and execution.
     pub(crate) fn step(&mut self, token: usize, logits: bool, layers: bool) -> Result<StepOutput> {
         self.step_with(token, logits, layers, true)
     }
 
-    /// Rejoue `token` (contexte) sans mixer final ni lm_head : états, KV et
-    /// indexeur avancent, aucun argmax n'est produit.
+    /// Replays `token` (context) without final mixer or lm_head: states, KV and
+    /// indexer advance, no argmax is produced.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::step`].
+    /// Same errors as [`Self::step`].
     pub(crate) fn replay(&mut self, token: usize) -> Result<()> {
         self.step_with(token, false, false, false).map(|_| ())
     }
@@ -1715,12 +1715,12 @@ impl FlashNextSession {
         let c = &self.ckpt.config;
         if self.position >= self.capacity {
             return Err(InferError::Config(format!(
-                "Flash-Next résident : capacité de {} tokens atteinte",
+                "resident Flash-Next: capacity of {} tokens reached",
                 self.capacity
             )));
         }
         let host_started = std::time::Instant::now();
-        // Embedding : ligne u8 déquantifiée, répétée sur les `hc` flux.
+        // Embedding: dequantized u8 row, repeated across the `hc` streams.
         let row = self.ckpt.affine_rows(
             &Qwen4ExpCheckpoint::trunk("embed_tokens"),
             None,
@@ -1731,8 +1731,8 @@ impl FlashNextSession {
             streams.extend_from_slice(row.data());
         }
         write_f32_buffer(&self.h[0], &streams)?;
-        // PLE : hachage sur un clone du contexte (engagé seulement si le pas
-        // aboutit) et lectures n-gram terminées avant le commit.
+        // PLE: hashing on a clone of the context (committed only if the step
+        // succeeds) and n-gram reads finished before the commit.
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
         let ids = context.step(
@@ -1745,14 +1745,14 @@ impl FlashNextSession {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_ngram_read) {
             return Err(InferError::Config(
-                "lecture n-gram en échec (injectée)".to_string(),
+                "n-gram read failure (injected)".to_string(),
             ));
         }
         stage_rows(&self.ckpt, &ids, &self.ple_state.bytes)?;
         let host = host_started.elapsed();
 
-        // Métadonnées avancées pendant l'encodage, restaurées si celui-ci échoue :
-        // rien n'est soumis, le GPU n'a donc rien modifié.
+        // Metadata advanced during encoding, restored if it fails:
+        // nothing is submitted, so the GPU has modified nothing.
         let kv_lens: Vec<Option<usize>> = self
             .states
             .iter()
@@ -1809,7 +1809,7 @@ impl FlashNextSession {
             profiler.encode_resolve(command_buffer);
         }
         if let Err(error) = commit_and_wait(command_buffer) {
-            // Exécution GPU partielle possible : états récurrents et KV incertains.
+            // Partial GPU execution possible: recurrent states and KV uncertain.
             self.poisoned = true;
             return Err(error);
         }
@@ -1828,7 +1828,7 @@ impl FlashNextSession {
             read_u32_buffer(&self.index, 1)?
                 .first()
                 .copied()
-                .ok_or_else(|| InferError::Metal("argmax résident absent".to_string()))?
+                .ok_or_else(|| InferError::Metal("resident argmax missing".to_string()))?
         } else {
             u32::MAX
         };
@@ -1861,8 +1861,8 @@ impl FlashNextSession {
         })
     }
 
-    /// Oracles : gains bruts des normes d'entrée MTP (embedding, flux), pour les
-    /// mutations de gain.
+    /// Oracles: raw gains of the MTP input norms (embedding, streams), for the
+    /// gain mutations.
     #[cfg(test)]
     pub(crate) fn mtp_norm_buffers(&self) -> Option<(&Buffer, &Buffer)> {
         self.weights
@@ -1871,42 +1871,42 @@ impl FlashNextSession {
             .map(|w| (&w.norm_embedding, &w.norm_hidden))
     }
 
-    /// Tronque l'historique MTP à `rows` lignes : retire les lignes des drafts
-    /// enchaînés, construites sur des résiduels spéculatifs, et restaure
-    /// l'anneau des clés brutes depuis l'instantané pris à `rows` lignes
-    /// ([`Self::mtp_snapshot_raw`]). Les blocs poolés de ces lignes sont
-    /// réécrits avant d'être lus.
+    /// Truncates the MTP history to `rows` rows: removes the rows of the chained
+    /// drafts, built on speculative residuals, and restores
+    /// the raw-key ring of the indexer from the snapshot taken at `rows` rows
+    /// ([`Self::mtp_snapshot_raw`]). The pooled blocks of those rows are
+    /// rewritten before being read.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur une session invalidée, sans tête MTP, si `rows`
-    /// dépasse l'historique, ou si le bloc en cours n'est pas vide sans
-    /// instantané pris à `rows` lignes. Un échec de la copie de restauration
-    /// invalide la session.
+    /// Returns an error on an invalidated session, without an MTP head, if `rows`
+    /// exceeds the history, or if the current block is non-empty with no
+    /// snapshot taken at `rows` rows. A failure of the restore copy
+    /// invalidates the session.
     pub(crate) fn mtp_truncate(&mut self, rows: usize) -> Result<()> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let (Some(mtp), Some(LayerState::Full(full))) = (&self.mtp, self.states.last_mut()) else {
             return Err(InferError::Config(
-                "Flash-Next : tête MTP absente".to_string(),
+                "Flash-Next: MTP head missing".to_string(),
             ));
         };
         let len = full.0.len();
         if rows > len {
             return Err(InferError::Config(format!(
-                "troncature MTP à {rows} lignes au-delà de l'historique ({len})"
+                "MTP truncation to {rows} rows beyond the history ({len})"
             )));
         }
         if len == rows {
             return Ok(());
         }
-        // Les lignes retirées ont écrit `raw[ligne % compress]` : sans
-        // instantané pris à `rows` lignes, le bloc en cours serait poolé avec
-        // la clé d'une ligne retirée. Un bloc en cours vide n'en lit aucune.
+        // The removed rows wrote `raw[row % compress]`: without a
+        // snapshot taken at `rows` rows, the current block would be pooled with
+        // the key of a removed row. An empty current block reads none.
         let restore = !rows.is_multiple_of(self.indexer_dims.compress);
         if restore && self.mtp_raw_rows != Some(rows) {
             return Err(InferError::Config(format!(
-                "troncature MTP à {rows} lignes sans instantané des clés brutes"
+                "MTP truncation to {rows} rows without a raw-key snapshot"
             )));
         }
         full.0.truncate(rows)?;
@@ -1917,12 +1917,12 @@ impl FlashNextSession {
         }
         let words = (mtp.raw_snapshot.length() / 4) as usize;
         let (snapshot, raw) = (mtp.raw_snapshot.clone(), full.1.raw.clone());
-        // Longueur déjà réduite : une restauration manquée laisserait des clés
-        // brutes retirées sous un historique d'apparence valide.
+        // Length already reduced: a missed restore would leave removed raw
+        // keys under a seemingly valid history.
         #[cfg(test)]
         let restored = if self.fail_mtp_raw_restore {
             Err(InferError::Metal(
-                "restauration des clés brutes MTP en échec (injecté)".to_string(),
+                "MTP raw-key restore failure (injected)".to_string(),
             ))
         } else {
             self.copy_f32(&snapshot, &raw, words)
@@ -1935,26 +1935,26 @@ impl FlashNextSession {
         restored
     }
 
-    /// Instantané de l'anneau des clés brutes de l'indexeur MTP aux lignes
-    /// courantes : les drafts enchaînés qui suivent écrivent dans cet anneau,
-    /// et [`Self::mtp_truncate`] le restaure en revenant à ces lignes.
+    /// Snapshot of the MTP indexer's raw-key ring at the current
+    /// rows: the chained drafts that follow write into this ring,
+    /// and [`Self::mtp_truncate`] restores it when returning to these rows.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur une session invalidée, si une vérification est
-    /// en attente, sans tête MTP, ou sur copie Metal (qui invalide la session).
+    /// Returns an error on an invalidated session, if a verification is
+    /// pending, without an MTP head, or on a Metal copy (which invalidates the session).
     pub(crate) fn mtp_snapshot_raw(&mut self) -> Result<()> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         self.mtp_raw_rows = None;
         let (Some(mtp), Some(LayerState::Full(full))) = (&self.mtp, self.states.last()) else {
             return Err(InferError::Config(
-                "Flash-Next : tête MTP absente".to_string(),
+                "Flash-Next: MTP head missing".to_string(),
             ));
         };
         let len = (mtp.raw_snapshot.length() / 4) as usize;
         let rows = full.0.len();
-        // Une copie en échec relève du GPU : session invalidée, comme ailleurs.
+        // A failed copy is a GPU matter: session invalidated, as elsewhere.
         if let Err(error) = self.copy_f32(&full.1.raw, &mtp.raw_snapshot, len) {
             self.poisoned = true;
             return Err(error);
@@ -1963,19 +1963,19 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// Résiduel de sortie du dernier pas MTP, résident (entrée du draft suivant).
+    /// Output residual of the last MTP step, resident (input of the next draft).
     pub(crate) fn mtp_hidden_buffer(&self) -> Option<&Buffer> {
         self.mtp.as_ref().map(|m| &m.out)
     }
 
-    /// Oracles : décalages des seules requêtes, attention et indexeur.
+    /// Oracles: offsets of the queries only, attention and indexer.
     #[cfg(test)]
     pub(crate) fn set_query_offsets(&mut self, attention: usize, indexer: usize) {
         self.qsa_dims.query_offset = attention;
         self.qsa_dims.index_query_offset = indexer;
     }
 
-    /// Lignes de l'historique MTP (longueur du KV de la tête) ; `None` sans tête.
+    /// Rows of the MTP history (KV length of the head); `None` without a head.
     pub(crate) fn mtp_rows(&self) -> Option<usize> {
         self.mtp.as_ref()?;
         match self.states.last() {
@@ -1984,16 +1984,16 @@ impl FlashNextSession {
         }
     }
 
-    /// Pas MTP sur la paire `(h, token)` : `h` est un résiduel hc du tronc avant
-    /// le mixer final (ou la sortie d'un pas MTP précédent), `token` le token
-    /// suivant. Ajoute la ligne `rows` à l'historique de la tête (position RoPE
-    /// et blocs d'indexeur en indices de ligne) et renvoie le draft.
+    /// MTP step on the pair `(h, token)`: `h` is a trunk hc residual before
+    /// the final mixer (or the output of a previous MTP step), `token` the next
+    /// token. Appends row `rows` to the head's history (RoPE position
+    /// and indexer blocks as row indices) and returns the draft.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sans tête MTP, sur forme ou token invalides, capacité
-    /// atteinte, ou sur encodage et exécution Metal (session invalidée dans ce
-    /// dernier cas, comme [`Self::step`]).
+    /// Returns an error without an MTP head, on an invalid shape or token, capacity
+    /// reached, or on Metal encoding and execution (session invalidated in this
+    /// last case, like [`Self::step`]).
     pub(crate) fn mtp_step(
         &mut self,
         h: MtpInput<'_>,
@@ -2007,20 +2007,20 @@ impl FlashNextSession {
         let width = self.hc_dims.width();
         let rows = self
             .mtp_rows()
-            .ok_or_else(|| InferError::Config("Flash-Next : tête MTP absente".to_string()))?;
+            .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
         let len = match h {
             MtpInput::Host(h) => h.len(),
             MtpInput::Resident(buffer) => (buffer.length() / 4) as usize,
         };
         if len != width || token >= c.vocab {
             return Err(InferError::Shape(format!(
-                "MTP : h de {len} valeurs (largeur {width}), token {token} (vocabulaire {})",
+                "MTP: h of {len} values (width {width}), token {token} (vocabulary {})",
                 c.vocab
             )));
         }
         if rows >= self.capacity {
             return Err(InferError::Config(format!(
-                "Flash-Next MTP : capacité de {} lignes atteinte",
+                "Flash-Next MTP: capacity of {} rows reached",
                 self.capacity
             )));
         }
@@ -2032,7 +2032,7 @@ impl FlashNextSession {
         let buffers = self
             .mtp
             .as_ref()
-            .ok_or_else(|| InferError::Config("Flash-Next : tête MTP absente".to_string()))?;
+            .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
         write_f32_buffer(&buffers.embed, row.data())?;
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
@@ -2055,7 +2055,7 @@ impl FlashNextSession {
         .and_then(|()| self.encode_mtp(&mut encoders, rows, logits));
         if let Err(error) = encoded {
             drop(encoders);
-            // Rien n'est soumis : seule la longueur du KV a avancé.
+            // Nothing is submitted: only the KV length advanced.
             if let Some(LayerState::Full(full)) = self.states.last_mut() {
                 if full.0.truncate(rows).is_err() {
                     self.poisoned = true;
@@ -2068,19 +2068,19 @@ impl FlashNextSession {
             self.poisoned = true;
             return Err(error);
         }
-        // Le pas est engagé (ligne `rows` ajoutée) : une relecture en échec le
-        // signale explicitement, pour qu'aucune reprise ne rejoue la paire.
+        // The step is committed (row `rows` appended): a failed read-back
+        // reports it explicitly, so that no resume replays the pair.
         let engaged = |error: InferError| {
             InferError::Metal(format!(
-                "pas MTP engagé (ligne {rows} ajoutée), relecture en échec : {error}"
+                "MTP step committed (row {rows} appended), read-back failed: {error}"
             ))
         };
         self.mtp_post_commit(rows, logits, hidden).map_err(engaged)
     }
 
-    /// Relectures d'un pas MTP soumis et terminé.
+    /// Read-backs of a submitted, finished MTP step.
     fn mtp_post_commit(&self, rows: usize, logits: bool, hidden: bool) -> Result<MtpOutput> {
-        // `rows` ne sert qu'aux captures d'oracles.
+        // `rows` is only used for oracle captures.
         #[cfg(not(test))]
         let _ = rows;
         let width = self.hc_dims.width();
@@ -2127,18 +2127,18 @@ impl FlashNextSession {
         })
     }
 
-    /// Encode un pas MTP à la ligne `rows` : entrée fc par flux, couche QSA +
-    /// MoE ([`LayerEncoder::encode`]), copie du résiduel de sortie, mixer de
-    /// tête et lm_head (argmax, logits sur demande). Ne soumet rien.
+    /// Encodes an MTP step at row `rows`: per-stream fc input, QSA layer +
+    /// MoE ([`LayerEncoder::encode`]), output residual copy, head mixer
+    /// and lm_head (argmax, logits on request). Submits nothing.
     fn encode_mtp(&mut self, encoders: &mut Encoders<'_>, rows: usize, logits: bool) -> Result<()> {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
-        let missing = || InferError::Config("Flash-Next : tête MTP absente".to_string());
+        let missing = || InferError::Config("Flash-Next: MTP head missing".to_string());
         let weights = self.weights.mtp.as_ref().ok_or_else(missing)?;
         let buffers = self.mtp.as_ref().ok_or_else(missing)?;
         let state = self.states.last_mut().ok_or_else(missing)?;
         let encoder = encoders.at(Brick::Hc)?;
-        // Normes : `e` en un groupe de `hidden`, `h` flux par flux.
+        // Norms: `e` as one group of `hidden`, `h` stream by stream.
         encode_rms_norm_1p(
             &self.kernels,
             encoder,
@@ -2168,7 +2168,7 @@ impl FlashNextSession {
             &buffers.fe,
             true,
         )?;
-        // `fc_hidden` partagé par les flux : une ligne de `hidden` par flux.
+        // `fc_hidden` shared by the streams: one row of `hidden` per stream.
         self.executor.encode_matmul_weight_buffers(
             encoder,
             &buffers.h_normed,
@@ -2284,7 +2284,7 @@ impl FlashNextSession {
         Ok(())
     }
 
-    /// Encode les couches, le mixer final et le lm_head du token courant.
+    /// Encodes the layers, the final mixer and the lm_head of the current token.
     fn encode_token(
         &mut self,
         encoders: &mut Encoders<'_>,
@@ -2370,7 +2370,7 @@ impl FlashNextSession {
                 .is_some()
             {
                 return Err(InferError::Metal(format!(
-                    "encodage en échec après la couche {index} (injecté)"
+                    "encoding failure after layer {index} (injected)"
                 )));
             }
             if layers {
@@ -2441,20 +2441,20 @@ impl FlashNextSession {
     }
 }
 
-/// Entrées et sorties d'un pas de tronc : octets PLE du token, argmax et, pour
-/// une ligne de vérification, copie du résiduel hc avant le mixer final. Les
-/// lignes d'une même vérification ont chacune les leurs : aucun buffer hôte
-/// n'est réécrit après son encodage.
+/// Inputs and outputs of a trunk step: PLE bytes of the token, argmax and, for
+/// a verification row, the copy of the hc residual before the final mixer. The
+/// rows of one verification each have their own: no host buffer
+/// is rewritten after being encoded.
 struct TokenIo {
     ple_bytes: Buffer,
     index: Buffer,
     residual: Option<Buffer>,
 }
 
-/// Ressources d'encodage partagées par les couches, tronc et MTP : kernels,
-/// scratch et dimensions. Les couches s'encodent l'une après l'autre dans un
-/// même ordre de commandes ; le scratch n'est jamais partagé par deux couches
-/// en vol.
+/// Encoding resources shared by the layers, trunk and MTP: kernels,
+/// scratch and dimensions. Layers are encoded one after another in a
+/// single command order; the scratch is never shared by two layers
+/// in flight.
 struct LayerEncoder<'s> {
     kernels: &'s FlashNextKernels,
     executor: &'s MetalExecutor,
@@ -2473,20 +2473,20 @@ struct LayerEncoder<'s> {
     top_k: usize,
 }
 
-/// Case de capture d'une couche dans les tampons d'oracles.
+/// Capture slot of a layer in the oracle buffers.
 #[cfg(test)]
 struct CaptureSlot<'s> {
     slot: usize,
     selection: &'s Buffer,
     scores: &'s Buffer,
     routing: &'s Buffer,
-    /// Pas des scores par case (`capacité / compress + 1`).
+    /// Stride of the scores per slot (`capacity / compress + 1`).
     stride: usize,
 }
 
-/// Oracles d'une couche : impositions (consommées aux mêmes points qu'avant
-/// la factorisation : sélection dans la branche QSA, experts juste avant le
-/// MoE) et captures.
+/// Oracles of a layer: impositions (consumed at the same points as before
+/// the refactoring: selection in the QSA branch, experts just before the
+/// MoE) and captures.
 #[cfg(test)]
 struct LayerHooks<'s> {
     forced_selection: Option<&'s mut Option<Vec<u32>>>,
@@ -2495,12 +2495,12 @@ struct LayerHooks<'s> {
 }
 
 impl LayerEncoder<'_> {
-    /// Encode une couche (hc d'attention, DeltaNet ou QSA, hc du MLP, MoE) à
-    /// `position` : entrée `h[cur]`, intermédiaire `h[1 − cur]`, sortie de
-    /// nouveau dans `h[cur]` après les deux combine (`cur` inchangé au total).
+    /// Encodes a layer (attention hc, DeltaNet or QSA, MLP hc, MoE) at
+    /// `position`: input `h[cur]`, intermediate `h[1 − cur]`, output back
+    /// into `h[cur]` after the two combines (`cur` unchanged overall).
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal : état, KV compact, résiduels et oracles explicites"
+        reason = "Metal encoding: explicit state, compact KV, residuals and oracles"
     )]
     fn encode(
         &self,
@@ -2550,7 +2550,7 @@ impl LayerEncoder<'_> {
                 let encoder = encoders.at(Brick::Qsa)?;
                 let (kv, indexer_state) = &mut **full;
                 let indexer = w.indexer.as_ref().ok_or_else(|| {
-                    InferError::Config(format!("couche {index} : indexeur QSA absent"))
+                    InferError::Config(format!("layer {index}: QSA indexer missing"))
                 })?;
                 encode_qsa(
                     self.arena,
@@ -2598,7 +2598,7 @@ impl LayerEncoder<'_> {
             }
             _ => {
                 return Err(InferError::Config(format!(
-                    "couche {index} : poids et état de types différents"
+                    "layer {index}: weights and state of different types"
                 )))
             }
         }
@@ -2642,13 +2642,13 @@ impl LayerEncoder<'_> {
         #[cfg(test)]
         if crate::metal_backend::forced_topk_pending() {
             return Err(InferError::Metal(format!(
-                "couche {index} : routage imposé non consommé par le MoE"
+                "layer {index}: forced routing not consumed by the MoE"
             )));
         }
         #[cfg(test)]
         if let Some(capture) = &capture {
             let indices = crate::metal_backend::take_last_topk_indices().ok_or_else(|| {
-                InferError::Metal(format!("couche {index} : routage GPU non capturé"))
+                InferError::Metal(format!("layer {index}: GPU routing not captured"))
             })?;
             encoder.set_compute_pipeline_state(&self.kernels.copy_u32);
             encoder.set_buffer(0, Some(&indices), 0);

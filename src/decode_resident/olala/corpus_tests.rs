@@ -1,78 +1,78 @@
-//! Corpus v3 : goldens greedy 128 du fork llama.cpp OVH BF16 sur 113 prompts
-//! (`SARAGOSSA_OLALA_CORPUS`, `greedy.json` produit par
-//! `olala-ref/scripts/greedy_corpus_v3.py`) ; plancher de bruit, puis
-//! leviers rapides jugés aux tolérances v3.
+//! Corpus v3: greedy-128 goldens from the llama.cpp OVH BF16 fork on 113 prompts
+//! (`SARAGOSSA_OLALA_CORPUS`, `greedy.json` produced by
+//! `olala-ref/scripts/greedy_corpus_v3.py`); noise floor, then
+//! fast levers judged against the v3 tolerances.
 //!
-//! Chaque cas est joué en greedy forcé : prefill du prompt, puis les tokens
-//! du fork un par un ; à chaque pas, les logits de la session donnent la KL
-//! contre les kernels exacts (distribution complète), la KL tronquée contre
-//! le fork (ses 20 meilleurs logprobs) et l'argmax. Tant que l'argmax suit le
-//! fork, le greedy forcé est le greedy libre : l'accord sur N tokens est
-//! « aucun argmax différent avant N ».
+//! Each case is played as forced greedy: prefill of the prompt, then the fork's
+//! tokens one by one; at each step, the session logits give the KL
+//! against the exact kernels (full distribution), the truncated KL against
+//! the fork (its 20 best logprobs) and the argmax. As long as the argmax follows the
+//! fork, forced greedy is free greedy: agreement on N tokens is
+//! "no differing argmax before N".
 //!
-//! Plancher mesuré le 30 nov. 2026 (`olala_corpus_floor_real`), avant toute
-//! comparaison des leviers, 113 cas, 14 434 tokens forcés :
+//! Floor measured on 30 Nov 2026 (`olala_corpus_floor_real`), before any
+//! comparison of the levers, 113 cases, 14,434 forced tokens:
 //!
-//! - kernels exacts contre le fork : KL tronquée top-20 moyenne 3,85e-2, p99
-//!   8,5e-2 ; accord greedy 76/113 sur 32 tokens, 46/113 sur 128 ; écarts
-//!   jusqu'à des marges du fork de 13 nats, sur des tokens d'octets
-//!   (émoji, `π`) que le fork donne sûrs et que la référence moins ;
-//! - états f32 exacts contre états amont arrondis bf16 (bruit propre du
-//!   modèle amont, kernels exacts) : KL par token moyenne 5,38e-4, p50
-//!   1,05e-5, p99 6,84e-3, max 1,09 ;
-//! - kernels exacts contre la référence CPU f32 (16 cas de ≤ 200 tokens, 16
-//!   pas, 256 tokens) : KL moyenne 1,17e-3, p99 4,14e-3, max 0,25 ; 5 cas sur
-//!   16 quittent le greedy du fork avant la référence ou après, marges du
-//!   fork à ces écarts au plus 0,51 nat.
+//! - exact kernels against the fork: truncated top-20 KL mean 3.85e-2, p99
+//!   8.5e-2; greedy agreement 76/113 on 32 tokens, 46/113 on 128; gaps
+//!   up to fork margins of 13 nats, on byte tokens
+//!   (emoji, `π`) that the fork finds certain and the reference less so;
+//! - exact f32 states against upstream states rounded to bf16 (own noise of the
+//!   upstream model, exact kernels): per-token KL mean 5.38e-4, p50
+//!   1.05e-5, p99 6.84e-3, max 1.09;
+//! - exact kernels against the f32 CPU reference (16 cases of ≤ 200 tokens, 16
+//!   steps, 256 tokens): KL mean 1.17e-3, p99 4.14e-3, max 0.25; 5 cases out of
+//!   16 leave the fork's greedy before the reference or after, fork margins
+//!   at these gaps at most 0.51 nat.
 //!
-//! Tolérances v3, pré-enregistrées le 30 nov. 2026 sur ce plancher, avant
-//! toute comparaison des leviers (v1/v2 ne servent pas de critère) ; mode
-//! amont, contre les kernels exacts, tout le corpus :
+//! v3 tolerances, pre-registered on 30 Nov 2026 on this floor, before
+//! any comparison of the levers (v1/v2 are not a criterion); upstream
+//! mode, against the exact kernels, whole corpus:
 //!
-//! - KL par token moyenne < 5,4e-4 et p99 < 6,8e-3 : le bruit d'arrondi bf16
-//!   des états du modèle amont, plancher le plus large en échantillon et sous
-//!   celui des kernels exacts contre la référence CPU (1,17e-3) ;
-//! - greedy : un premier écart au fork que les kernels exacts n'ont pas au
-//!   même pas n'est admis que si la marge du fork y est < 0,51 nat (marge
-//!   maximale des écarts entre kernels exacts et référence CPU) ; taux
-//!   d'accord à 32 et 128 tokens rapportés.
+//! - per-token KL mean < 5.4e-4 and p99 < 6.8e-3: the bf16 rounding noise
+//!   of the upstream model states, widest floor in the sample and below
+//!   that of the exact kernels against the CPU reference (1.17e-3);
+//! - greedy: a first gap to the fork that the exact kernels do not have at the
+//!   same step is only admitted if the fork's margin there is < 0.51 nat (maximum
+//!   margin of the gaps between exact kernels and CPU reference); agreement
+//!   rates at 32 and 128 tokens reported.
 //!
-//! Le défaut est la configuration la plus rapide qui tient v3.
+//! The default is the fastest configuration that meets v3.
 //!
-//! Verdict v3 du 30 nov. 2026 (`olala_corpus_v3_real`, même corpus) :
+//! v3 verdict of 30 Nov 2026 (`olala_corpus_v3_real`, same corpus):
 //!
-//! | configuration | KL moy | KL p99 | accord 32 / 128 | v3 |
+//! | configuration | KL mean | KL p99 | agreement 32 / 128 | v3 |
 //! |---|---|---|---|---|
-//! | exact | 0 | 0 | 76 / 46 | tenu |
-//! | poids bf16 + reorg | 6,56e-4 | 6,21e-3 | 76 / 45 | moyenne ≥ 5,4e-4 |
-//! | + attention en ligne | 5,34e-4 | 7,13e-3 | 78 / 43 | p99 ; écart `bash_loop` marge 0,73 |
-//! | + sommes en arbre | 5,17e-4 | 6,84e-3 | 78 / 45 | p99 ; écart `chat_pt` marge 1,87 |
-//! | tous | 5,96e-4 | 6,89e-3 | 80 / 44 | moyenne, p99, 2 écarts |
+//! | exact | 0 | 0 | 76 / 46 | held |
+//! | bf16 weights + reorg | 6.56e-4 | 6.21e-3 | 76 / 45 | mean ≥ 5.4e-4 |
+//! | + online attention | 5.34e-4 | 7.13e-3 | 78 / 43 | p99; `bash_loop` gap margin 0.73 |
+//! | + tree sums | 5.17e-4 | 6.84e-3 | 78 / 45 | p99; `chat_pt` gap margin 1.87 |
+//! | all | 5.96e-4 | 6.89e-3 | 80 / 44 | mean, p99, 2 gaps |
 //!
-//! Aucun levier numérique ne tient v3 : leurs statistiques tombent sur le
-//! plancher (états bf16 amont : 5,38e-4 / 6,84e-3) et le franchissent par
-//! les mêmes bascules rares (KL max 0,73 à 1,08, médiane ≤ 1,7e-5). Les
-//! réorganisations, identiques au bit, tiennent v3 trivialement : défaut.
+//! No numerical lever meets v3: their statistics land on the
+//! floor (upstream bf16 states: 5.38e-4 / 6.84e-3) and cross it through
+//! the same rare flips (max KL 0.73 to 1.08, median ≤ 1.7e-5). The
+//! reorganizations, bit-identical, meet v3 trivially: default.
 //!
-//! Correctifs du 1er déc. 2026, v3 inchangée, rejugés sur le même corpus :
+//! Fixes of 1 Dec 2026, v3 unchanged, rejudged on the same corpus:
 //!
-//! - poids bf16 : cause localisée au seul prefill (au decode le qmv bf16 est
-//!   identique au bit à l'exact) : le GEMM NAX hi + lo tronque l'activation à
-//!   ~16 bits et change l'ordre des sommes. Correctif : qmv bf16 (lignes de
-//!   16) au prefill aussi. Empreinte identique à l'exact, KL 0 sur les 14 434
-//!   tokens, accord 76/46 comme l'exact : **tenu** ;
-//! - réorganisations, avec experts regroupés exacts au prefill : KL 0,
-//!   **tenu** ;
-//! - attention en ligne : KL moy 4,69e-4, p99 6,31e-3, mais 3 écarts au
-//!   fork hors quasi-égalité (`bash_loop`, `chat_pt`, `multi_quiz`) :
-//!   **non tenu** ;
-//! - sommes en arbre : KL moy 7,03e-4, p99 8,24e-3, 1 écart : **non tenu** ;
-//! - tous : KL moy 6,46e-4, p99 7,52e-3, 3 écarts : **non tenu**.
+//! - bf16 weights: cause localized to the prefill alone (at decode the bf16 qmv is
+//!   bit-identical to the exact one): the NAX hi + lo GEMM truncates the activation to
+//!   ~16 bits and changes the sum order. Fix: bf16 qmv (rows of
+//!   16) at prefill too. Footprint identical to the exact one, KL 0 on the 14,434
+//!   tokens, agreement 76/46 like the exact one: **held**;
+//! - reorganizations, with exact grouped experts at prefill: KL 0,
+//!   **held**;
+//! - online attention: KL mean 4.69e-4, p99 6.31e-3, but 3 gaps to the
+//!   fork outside near-ties (`bash_loop`, `chat_pt`, `multi_quiz`):
+//!   **not held**;
+//! - tree sums: KL mean 7.03e-4, p99 8.24e-3, 1 gap: **not held**;
+//! - all: KL mean 6.46e-4, p99 7.52e-3, 3 gaps: **not held**.
 //!
-//! Ni le softmax en ligne (renormalisation `exp(m − m')`) ni les sommes en
-//! arbre n'ont de variante identique au bit à l'ordre séquentiel de l'exact ;
-//! leurs écarts restent ceux du plancher (bascules d'experts), mais v3, fixée
-//! à ce plancher, les refuse. Défaut : poids bf16 (qmv) + réorganisations.
+//! Neither the online softmax (renormalization `exp(m − m')`) nor the tree
+//! sums have a variant bit-identical to the sequential order of the exact one;
+//! their gaps stay those of the floor (expert flips), but v3, fixed
+//! at this floor, rejects them. Default: bf16 weights (qmv) + reorganizations.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::env_dir;
@@ -80,17 +80,17 @@ use crate::olala_ref::{OlalaCache, OlalaReference};
 use crate::qwen_loader::olala::OlalaCheckpoint;
 use crate::{MemoryGuard, Tensor};
 
-/// Pas forcés par cas (greedy du fork).
+/// Forced steps per case (fork greedy).
 const STEPS: usize = 128;
-/// v3 : KL par token moyenne contre les kernels exacts.
+/// v3: per-token KL mean against the exact kernels.
 const V3_KL_MEAN: f64 = 5.4e-4;
-/// v3 : KL par token, 99e centile.
+/// v3: per-token KL, 99th percentile.
 const V3_KL_P99: f64 = 6.8e-3;
-/// v3 : marge du fork (nats) sous laquelle un écart greedy propre au levier
-/// est une quasi-égalité.
+/// v3: fork margin (nats) below which a greedy gap specific to the lever
+/// is a near-tie.
 const V3_NEAR_TIE: f64 = 0.51;
 
-/// Un cas du corpus : prompt, greedy du fork et ses 20 meilleurs logprobs.
+/// A corpus case: prompt, fork greedy and its 20 best logprobs.
 struct Case {
     name: String,
     ids: Vec<usize>,
@@ -99,7 +99,7 @@ struct Case {
 }
 
 impl Case {
-    /// Marge top-1 − top-2 des logprobs du fork au pas `k`.
+    /// Top-1 − top-2 margin of the fork's logprobs at step `k`.
     fn fork_margin(&self, k: usize) -> f64 {
         self.top[k][0].1 - self.top[k][1].1
     }
@@ -108,21 +108,21 @@ impl Case {
 fn corpus() -> Vec<Case> {
     let path = env_dir("SARAGOSSA_OLALA_CORPUS");
     let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("invariant: corpus lisible"))
+        serde_json::from_slice(&std::fs::read(&path).expect("invariant: readable corpus"))
             .expect("invariant: corpus json");
     let ids = |v: &serde_json::Value| -> Vec<usize> {
         v.as_array()
-            .expect("invariant: liste")
+            .expect("invariant: list")
             .iter()
             .map(|x| x.as_u64().expect("invariant: id") as usize)
             .collect()
     };
     json["cases"]
         .as_array()
-        .expect("invariant: cas")
+        .expect("invariant: case")
         .iter()
         .map(|c| Case {
-            name: c["name"].as_str().expect("invariant: nom").to_string(),
+            name: c["name"].as_str().expect("invariant: name").to_string(),
             ids: ids(&c["ids"]),
             greedy: ids(&c["greedy"]),
             top: c["top"]
@@ -131,7 +131,7 @@ fn corpus() -> Vec<Case> {
                 .iter()
                 .map(|step| {
                     step.as_array()
-                        .expect("invariant: pas")
+                        .expect("invariant: step")
                         .iter()
                         .map(|pair| {
                             (
@@ -157,7 +157,7 @@ fn argmax(x: &[f32]) -> usize {
     crate::olala_ref::tests::argmax(x)
 }
 
-/// KL(p‖q) de deux log-distributions complètes.
+/// KL(p‖q) of two full log-distributions.
 fn kl(lp: &[f32], lq: &[f32]) -> f64 {
     lp.iter()
         .zip(lq)
@@ -165,7 +165,7 @@ fn kl(lp: &[f32], lq: &[f32]) -> f64 {
         .sum()
 }
 
-/// Marge top-1 − top-2 d'une log-distribution.
+/// Top-1 − top-2 margin of a log-distribution.
 fn margin(lp: &[f32]) -> f64 {
     let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     for &v in lp {
@@ -179,29 +179,29 @@ fn margin(lp: &[f32]) -> f64 {
     f64::from(a - b)
 }
 
-/// Joue `case` en greedy forcé sur `steps` pas ; `each(k, logits)`.
+/// Plays `case` as forced greedy over `steps` steps; `each(k, logits)`.
 fn forced(gpu: &mut OlalaSession, case: &Case, steps: usize, mut each: impl FnMut(usize, &[f32])) {
-    gpu.reset().expect("invariant: remise à zéro");
+    gpu.reset().expect("invariant: reset");
     each(0, &gpu.logits(&case.ids).expect("invariant: prefill"));
     for k in 1..steps.min(case.greedy.len()) {
         each(
             k,
-            &gpu.logits(&case.greedy[k - 1..k]).expect("invariant: pas"),
+            &gpu.logits(&case.greedy[k - 1..k]).expect("invariant: step"),
         );
     }
 }
 
-/// Statistiques d'une configuration sur le corpus.
+/// Statistics of a configuration over the corpus.
 #[derive(Default)]
 struct Stats {
-    /// KL par token contre la référence de comparaison (exacte), si fournie.
+    /// Per-token KL against the comparison (exact) reference, if provided.
     kl: Vec<f64>,
-    /// KL tronquée aux 20 meilleurs logprobs du fork, par token.
+    /// KL truncated to the fork's 20 best logprobs, per token.
     kl_fork: Vec<f64>,
-    /// Cas en accord greedy avec le fork sur 32 et 128 tokens.
+    /// Cases in greedy agreement with the fork over 32 and 128 tokens.
     agree: [usize; 2],
     cases: usize,
-    /// Premier écart au fork : (cas, pas, marge du fork, marge de la config).
+    /// First gap to the fork: (case, step, fork margin, config margin).
     divergences: Vec<(String, usize, f64, f64)>,
 }
 
@@ -219,8 +219,8 @@ fn mean(values: &[f64]) -> f64 {
 }
 
 impl Stats {
-    /// Ajoute un pas `k` du cas `case` : log-distribution `lp`, référence
-    /// `want` éventuelle.
+    /// Adds a step `k` of case `case`: log-distribution `lp`, possible
+    /// reference `want`.
     fn step(
         &mut self,
         case: &Case,
@@ -255,9 +255,9 @@ impl Stats {
     fn print(&self, label: &str) {
         let fork_margins: Vec<f64> = self.divergences.iter().map(|d| d.2).collect();
         eprintln!(
-            "{label} : KL moy {:.3e} p50 {:.3e} p99 {:.3e} max {:.3e} ({} tokens) ; \
-             KL fork top-20 moy {:.3e} p99 {:.3e} ; accord greedy 32 {}/{} 128 {}/{} ; \
-             marge fork aux écarts max {:.3e}",
+            "{label}: KL mean {:.3e} p50 {:.3e} p99 {:.3e} max {:.3e} ({} tokens); \
+             fork top-20 KL mean {:.3e} p99 {:.3e}; greedy agreement 32 {}/{} 128 {}/{}; \
+             fork margin at gaps max {:.3e}",
             mean(&self.kl),
             quantile(&self.kl, 0.5),
             quantile(&self.kl, 0.99),
@@ -273,7 +273,7 @@ impl Stats {
         );
         for (name, k, fm, cm) in &self.divergences {
             eprintln!(
-                "  {label} écart {name} pas {k} : marge fork {fm:.3e}, marge config {cm:.3e}"
+                "  {label} gap {name} step {k}: fork margin {fm:.3e}, config margin {cm:.3e}"
             );
         }
     }
@@ -281,7 +281,7 @@ impl Stats {
 
 fn reference() -> OlalaReference {
     OlalaReference::new(
-        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids"),
+        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: weights"),
     )
 }
 
@@ -296,8 +296,8 @@ fn open(reference: &OlalaReference, mode: OlalaStateMode, fast: OlalaFast) -> Ol
     .expect("invariant: session Olala")
 }
 
-/// Log-distributions des kernels exacts (mode amont) à chaque pas de chaque
-/// cas, et leurs statistiques contre le fork.
+/// Log-distributions of the exact kernels (upstream mode) at each step of each
+/// case, and their statistics against the fork.
 fn exact_runs(reference: &OlalaReference, corpus: &[Case]) -> (Vec<Vec<Vec<f32>>>, Stats) {
     let mut gpu = open(reference, OlalaStateMode::Upstream, OlalaFast::EXACT);
     let mut stats = Stats::default();
@@ -318,7 +318,7 @@ fn exact_runs(reference: &OlalaReference, corpus: &[Case]) -> (Vec<Vec<Vec<f32>>
     (runs, stats)
 }
 
-/// Statistiques de `fast` (mode `mode`) contre les kernels exacts et le fork.
+/// Statistics of `fast` (mode `mode`) against the exact kernels and the fork.
 fn config_stats(
     reference: &OlalaReference,
     corpus: &[Case],
@@ -338,16 +338,16 @@ fn config_stats(
     stats
 }
 
-/// Mesure sans seuil, préalable à v3 : kernels exacts contre le fork,
-/// contre la référence CPU (sous-corpus court) et contre les états f32
-/// exacts (bruit d'arrondi bf16 des états amont).
+/// Measurement with no threshold, prior to v3: exact kernels against the fork,
+/// against the CPU reference (short subcorpus) and against the exact f32
+/// states (bf16 rounding noise of the upstream states).
 #[test]
-#[ignore = "poids réels et corpus : SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_CORPUS ; mesure"]
+#[ignore = "real weights and corpus: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_CORPUS; measurement"]
 fn olala_corpus_floor_real() {
     let reference = reference();
     let corpus = corpus();
     let (want, stats) = exact_runs(&reference, &corpus);
-    stats.print("plancher exact contre fork");
+    stats.print("exact floor against fork");
     config_stats(
         &reference,
         &corpus,
@@ -355,8 +355,8 @@ fn olala_corpus_floor_real() {
         OlalaStateMode::Exact,
         OlalaFast::EXACT,
     )
-    .print("plancher états f32 contre amont");
-    // Référence CPU : cas d'au plus 200 tokens, un sur trois, 16 pas.
+    .print("f32 states floor against upstream");
+    // CPU reference: cases of at most 200 tokens, one in three, 16 steps.
     let short: Vec<usize> = (0..corpus.len())
         .filter(|&i| corpus[i].ids.len() <= 200)
         .step_by(3)
@@ -372,13 +372,13 @@ fn olala_corpus_floor_real() {
             let hidden = reference
                 .forward_cached(&mut cache, &feed)
                 .expect("invariant: forward CPU");
-            let last = hidden.last_row().expect("invariant: ligne").to_vec();
+            let last = hidden.last_row().expect("invariant: row").to_vec();
             let logits = reference
-                .logits(&Tensor::from_vec(vec![1, last.len()], last).expect("invariant: forme"))
+                .logits(&Tensor::from_vec(vec![1, last.len()], last).expect("invariant: shape"))
                 .expect("invariant: logits")
                 .into_data();
             let lp_cpu = log_softmax(&logits);
-            // KL(CPU‖exact GPU) : la référence CPU est la distribution vraie.
+            // KL(CPU‖exact GPU): the CPU reference is the true distribution.
             cpu.kl.push(kl(&lp_cpu, exact));
             if first.is_none() && argmax(&lp_cpu) != case.greedy[k] {
                 first = Some(k);
@@ -389,27 +389,27 @@ fn olala_corpus_floor_real() {
         }
         cpu.close(first);
     }
-    eprintln!("référence CPU : {} cas courts, 16 pas", short.len());
-    cpu.print("plancher exact contre référence CPU");
+    eprintln!("CPU reference: {} short cases, 16 steps", short.len());
+    cpu.print("exact floor against CPU reference");
 }
 
-/// Échecs de `stats` aux seuils v3, contre les écarts au fork des kernels
-/// exacts `exact` (un écart que l'exact partage au même pas n'est pas un
-/// écart du levier).
+/// Failures of `stats` at the v3 thresholds, against the gaps to the fork of the exact
+/// kernels `exact` (a gap that the exact one shares at the same step is not a
+/// gap of the lever).
 fn v3_failures(label: &str, stats: &Stats, exact: &Stats) -> Vec<String> {
     let mut out = Vec::new();
     let (m, p99) = (mean(&stats.kl), quantile(&stats.kl, 0.99));
     if m >= V3_KL_MEAN {
-        out.push(format!("{label} : KL moyenne {m:.3e} ≥ {V3_KL_MEAN:.1e}"));
+        out.push(format!("{label}: mean KL {m:.3e} ≥ {V3_KL_MEAN:.1e}"));
     }
     if p99 >= V3_KL_P99 {
-        out.push(format!("{label} : KL p99 {p99:.3e} ≥ {V3_KL_P99:.1e}"));
+        out.push(format!("{label}: KL p99 {p99:.3e} ≥ {V3_KL_P99:.1e}"));
     }
     for d in &stats.divergences {
         let shared = exact.divergences.iter().any(|e| e.0 == d.0 && e.1 == d.1);
         if !shared && d.2 >= V3_NEAR_TIE {
             out.push(format!(
-                "{label} : écart au fork hors quasi-égalité, {} pas {} (marge fork {:.3e})",
+                "{label}: gap to fork outside near-tie, {} step {} (fork margin {:.3e})",
                 d.0, d.1, d.2
             ));
         }
@@ -417,10 +417,10 @@ fn v3_failures(label: &str, stats: &Stats, exact: &Stats) -> Vec<String> {
     out
 }
 
-/// Leviers jugés aux tolérances v3 sur le corpus ; exige que
-/// [`OlalaFast::DEFAULT`] passe.
+/// Levers judged at the v3 tolerances on the corpus; requires that
+/// [`OlalaFast::DEFAULT`] passes.
 #[test]
-#[ignore = "poids réels et corpus : SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_CORPUS"]
+#[ignore = "real weights and corpus: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_CORPUS"]
 fn olala_corpus_v3_real() {
     let reference = reference();
     let corpus = corpus();
@@ -433,28 +433,28 @@ fn olala_corpus_v3_real() {
     };
     let configs = [
         (
-            "reorg seul",
+            "reorg only",
             OlalaFast {
                 reorg: true,
                 ..OlalaFast::EXACT
             },
         ),
-        ("poids bf16 (qmv) + reorg", base),
+        ("bf16 weights (qmv) + reorg", base),
         (
-            "+ attention en ligne",
+            "+ online attention",
             OlalaFast {
                 attention: true,
                 ..base
             },
         ),
         (
-            "+ sommes en arbre",
+            "+ tree sums",
             OlalaFast {
                 reductions: true,
                 ..base
             },
         ),
-        ("tous", OlalaFast::ALL),
+        ("all", OlalaFast::ALL),
     ];
     let mut default_failures = Vec::new();
     for (label, fast) in configs {
@@ -462,7 +462,7 @@ fn olala_corpus_v3_real() {
         stats.print(label);
         let failures = v3_failures(label, &stats, &exact);
         eprintln!(
-            "verdict v3 {label} : {} échecs {failures:#?}",
+            "v3 verdict {label}: {} failures {failures:#?}",
             failures.len()
         );
         if fast == OlalaFast::DEFAULT {
@@ -471,7 +471,7 @@ fn olala_corpus_v3_real() {
     }
     assert!(
         default_failures.is_empty(),
-        "défaut : {default_failures:#?}"
+        "default: {default_failures:#?}"
     );
 }
 

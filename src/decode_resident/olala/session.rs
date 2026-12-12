@@ -1,21 +1,21 @@
-//! Session résidente Olala : un command buffer par token, de l'embedding au
-//! token choisi.
+//! Resident Olala session: one command buffer per token, from the embedding to the
+//! chosen token.
 //!
-//! Chaque token encode l'embedding normalisé (table bf16 sur GPU), les 36
-//! blocs ([`OlalaBlocksMetal`]) puis, au dernier token d'un appel, les
-//! arrondis du cache amont et lm_head bf16 suivi de l'argmax ou du sampler
-//! GPU existant ; seul l'identifiant du token est relu. Le prefill passe par
-//! morceaux de `chunk` tokens, un command buffer par morceau : projections en
-//! matmul sur toutes les lignes, attention causale et récurrence Mamba dans
-//! l'ordre des tokens ; chaque ligne refait le calcul du decode d'un token
-//! dans le même ordre f32. `chunk = 1` rejoue le prefill token par token
+//! Each token encodes the normalized embedding (bf16 table on GPU), the 36
+//! blocks ([`OlalaBlocksMetal`]) then, at the last token of a call, the
+//! upstream cache roundings and bf16 lm_head followed by the argmax or the existing
+//! GPU sampler; only the token id is read back. Prefill goes through
+//! chunks of `chunk` tokens, one command buffer per chunk: projections as
+//! matmul over all rows, causal attention and Mamba recurrence in
+//! token order; each row redoes the decode computation of one token
+//! in the same f32 order. `chunk = 1` replays the prefill token by token
 //! (`SARAGOSSA_OLALA_PREFILL_CHUNK=1`, oracle).
 //!
-//! [`OlalaStateMode::Upstream`] reproduit le cache de `modeling_olala.py`
-//! (`OlalaCache::new` de la référence) : en fin de chaque appel, dernier `k`/`x`
-//! Mamba en bf16, et angle réduit mod 2π après un prefill de plus d'un token.
-//! [`OlalaStateMode::Exact`] garde les états f32 exacts (`OlalaCache::exact`),
-//! pour l'oracle.
+//! [`OlalaStateMode::Upstream`] reproduces the cache of `modeling_olala.py`
+//! (`OlalaCache::new` of the reference): at the end of each call, last Mamba `k`/`x`
+//! in bf16, and angle reduced mod 2π after a prefill of more than one token.
+//! [`OlalaStateMode::Exact`] keeps the exact f32 states (`OlalaCache::exact`),
+//! for the oracle.
 
 use metal::{Buffer, MTLResourceOptions, NSRange};
 
@@ -29,20 +29,20 @@ use crate::metal_backend::{
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, MemoryGuard, Result};
 
-/// Arrondis des états récurrents entre deux appels.
+/// Roundings of the recurrent states between two calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OlalaStateMode {
-    /// Cache amont : `k`/`x` Mamba bf16, angle réduit après prefill.
+    /// Upstream cache: Mamba `k`/`x` in bf16, angle reduced after prefill.
     Upstream,
-    /// États f32 exacts : le decode reproduit le forward complet.
+    /// Exact f32 states: decode reproduces the full forward.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     Exact,
 }
 
-/// Paramètres du sampler GPU (température > 0).
+/// Parameters of the GPU sampler (temperature > 0).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OlalaSampling {
     pub(crate) temperature: f32,
@@ -52,10 +52,10 @@ pub(crate) struct OlalaSampling {
 }
 
 impl OlalaSampling {
-    /// Top-k passé au sampler GPU : `top_p` seul prend le top-k maximal.
+    /// Top-k passed to the GPU sampler: `top_p` alone takes the maximal top-k.
     fn gpu_top_k(&self) -> usize {
-        // ponytail: top_p seul passe par le top-k maximal du sampler GPU (32) ;
-        // sampler CPU si un client l'exige.
+        // ponytail: top_p alone goes through the maximal top-k of the GPU sampler (32);
+        // CPU sampler if a client requires it.
         if self.top_k == 0 {
             MAX_SAMPLER_TOP_K
         } else {
@@ -63,11 +63,11 @@ impl OlalaSampling {
         }
     }
 
-    /// Vérifie les paramètres avant tout dispatch.
+    /// Checks the parameters before any dispatch.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de config hors domaine du sampler GPU.
+    /// Returns a config error for values outside the GPU sampler domain.
     pub(crate) fn check(&self) -> Result<()> {
         let valid = self.temperature.is_finite()
             && self.temperature > 0.0
@@ -79,22 +79,22 @@ impl OlalaSampling {
             Ok(())
         } else {
             Err(InferError::Config(format!(
-                "olala : sampling température {}, top_p {}, top_k {} hors domaine \
-                 (top_k ≤ {MAX_SAMPLER_TOP_K}, top_p dans ]0, 1])",
+                "olala: sampling temperature {}, top_p {}, top_k {} out of range \
+                 (top_k ≤ {MAX_SAMPLER_TOP_K}, top_p in ]0, 1])",
                 self.temperature, self.top_p, self.top_k
             )))
         }
     }
 }
 
-/// Sortie du dernier token d'un appel.
+/// Output of the last token of a call.
 enum Head {
     Token(Option<(OlalaSampling, u64)>),
     #[cfg(test)]
     Logits,
 }
 
-/// Session de génération Olala résidente sur Metal.
+/// Resident Olala generation session on Metal.
 pub(crate) struct OlalaSession {
     pub(super) blocks: OlalaBlocksMetal,
     /// `[vocab, hidden]` bf16.
@@ -102,7 +102,7 @@ pub(crate) struct OlalaSession {
     lm_head: MetalLinearWeightBuffers,
     /// Embeddings `[chunk, hidden]`.
     input: Buffer,
-    /// Résiduel final du dernier token d'un morceau, entrée de lm_head.
+    /// Final residual of the last token of a chunk, input of lm_head.
     last: Buffer,
     index: Buffer,
     #[cfg(test)]
@@ -110,23 +110,23 @@ pub(crate) struct OlalaSession {
     hidden: usize,
     vocab: usize,
     mode: OlalaStateMode,
-    /// Tokens au plus par command buffer de prefill.
+    /// Maximum tokens per prefill command buffer.
     chunk: usize,
-    /// Tokens déjà ajoutés, pour réutiliser un préfixe commun.
+    /// Tokens already added, to reuse a common prefix.
     tokens: Vec<usize>,
-    /// Vrai après une erreur en cours d'appel : états GPU incohérents avec
-    /// `tokens`, remise à zéro obligatoire.
+    /// True after an error mid-call: GPU states inconsistent with
+    /// `tokens`, reset required.
     dirty: bool,
 }
 
 impl OlalaSession {
-    /// Charge le modèle de `reference` sur GPU après admission par `guard`.
+    /// Loads the model of `reference` onto the GPU after admission by `guard`.
     ///
     /// # Errors
     ///
-    /// Renvoie [`InferError::MemoryGuard`] si l'estimation dépasse le plafond,
-    /// une erreur de config si embeddings ou lm_head ne sont pas bf16, de
-    /// lecture ou de compilation Metal.
+    /// Returns [`InferError::MemoryGuard`] if the estimate exceeds the ceiling,
+    /// a config error if embeddings or lm_head are not bf16, a read
+    /// or Metal compilation error.
     pub(crate) fn new(
         reference: &OlalaReference,
         mode: OlalaStateMode,
@@ -141,15 +141,15 @@ impl OlalaSession {
         )
     }
 
-    /// [`Self::new`] avec des morceaux de prefill d'au plus `chunk` tokens
-    /// (1 à [`super::MAX_ROWS`] ; 1 joue le prefill token par token) et
-    /// les leviers rapides `fast` ([`OlalaFast::EXACT`] : kernels exacts,
-    /// oracle identique au bit au token par token).
+    /// [`Self::new`] with prefill chunks of at most `chunk` tokens
+    /// (1 to [`super::MAX_ROWS`]; 1 plays the prefill token by token) and
+    /// the fast levers `fast` ([`OlalaFast::EXACT`]: exact kernels,
+    /// oracle bit-identical to token by token).
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::new`], plus une erreur de config si `chunk`
-    /// est hors bornes.
+    /// Same errors as [`Self::new`], plus a config error if `chunk`
+    /// is out of bounds.
     pub(crate) fn with_chunk(
         reference: &OlalaReference,
         mode: OlalaStateMode,
@@ -167,7 +167,7 @@ impl OlalaSession {
         let c = &ckpt.config;
         let bf16 = |name: &str| -> Result<Vec<u16>> {
             exact_bf16(&ckpt.floats(name)?)
-                .ok_or_else(|| InferError::Config(format!("olala session : {name} bf16 attendu")))
+                .ok_or_else(|| InferError::Config(format!("olala session: {name} bf16 expected")))
         };
         let blocks = OlalaBlocksMetal::new(reference, chunk, fast)?;
         let device = blocks.v.executor.device().clone();
@@ -210,17 +210,17 @@ impl OlalaSession {
         })
     }
 
-    /// Tokens déjà ajoutés à la session.
+    /// Tokens already added to the session.
     #[cfg(test)]
     pub(crate) fn position(&self) -> usize {
         self.tokens.len()
     }
 
-    /// Remet tous les états à zéro.
+    /// Resets all states to zero.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le command buffer de remise à zéro échoue.
+    /// Returns an error if the reset command buffer fails.
     pub(crate) fn reset(&mut self) -> Result<()> {
         let command_buffer = self.blocks.queue.new_command_buffer().to_owned();
         let blit = command_buffer.new_blit_command_encoder();
@@ -236,13 +236,13 @@ impl OlalaSession {
         Ok(())
     }
 
-    /// Ajoute `ids` (prefill si plusieurs tokens) et renvoie le token choisi
-    /// après le dernier : argmax, ou sampler GPU au tirage `draw`.
+    /// Adds `ids` (prefill if several tokens) and returns the token chosen
+    /// after the last one: argmax, or GPU sampler at draw `draw`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur séquence vide, token hors vocabulaire, sampler
-    /// invalide ou échec Metal.
+    /// Returns an error on an empty sequence, out-of-vocabulary token, invalid
+    /// sampler or Metal failure.
     pub(crate) fn next_token(
         &mut self,
         ids: &[usize],
@@ -254,29 +254,29 @@ impl OlalaSession {
         let id = read_u32_buffer(&self.index, 1)?
             .first()
             .copied()
-            .ok_or_else(|| InferError::Metal("olala session : index vide".into()))?;
+            .ok_or_else(|| InferError::Metal("olala session: empty index".into()))?;
         Ok(id as usize)
     }
 
-    /// Logits `[vocab]` après le dernier token de `ids`.
+    /// Logits `[vocab]` after the last token of `ids`.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::next_token`].
+    /// Same errors as [`Self::next_token`].
     #[cfg(test)]
     pub(crate) fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
         self.run(ids, Head::Logits)?;
         crate::metal_backend::read_f32_buffer(&self.logits, self.vocab)
     }
 
-    /// Génère au plus `max_tokens` tokens après `prompt`, en réutilisant les
-    /// tokens déjà en session quand `prompt` les prolonge ; `on_token`
-    /// renvoie faux pour arrêter. Un token de `stop` termine la génération
-    /// (il est rendu mais pas ajouté à la session).
+    /// Generates at most `max_tokens` tokens after `prompt`, reusing the
+    /// tokens already in the session when `prompt` extends them; `on_token`
+    /// returns false to stop. A `stop` token ends the generation
+    /// (it is returned but not added to the session).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur prompt vide ou échec Metal.
+    /// Returns an error on an empty prompt or Metal failure.
     pub(crate) fn generate(
         &mut self,
         prompt: &[usize],
@@ -286,7 +286,7 @@ impl OlalaSession {
         mut on_token: impl FnMut(usize) -> bool,
     ) -> Result<Vec<usize>> {
         if prompt.is_empty() {
-            return Err(InferError::Shape("olala session : prompt vide".into()));
+            return Err(InferError::Shape("olala session: empty prompt".into()));
         }
         let reuse =
             !self.dirty && self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens);
@@ -306,16 +306,16 @@ impl OlalaSession {
         Ok(out)
     }
 
-    /// Valide `ids` et le sampler avant tout dispatch, puis joue l'appel ;
-    /// une erreur en cours d'appel rend la session sale.
+    /// Validates `ids` and the sampler before any dispatch, then plays the call;
+    /// an error mid-call leaves the session dirty.
     fn run(&mut self, ids: &[usize], head: Head) -> Result<()> {
         if self.dirty {
             return Err(InferError::Config(
-                "olala session : état incohérent après une erreur, remise à zéro requise".into(),
+                "olala session: inconsistent state after an error, reset required".into(),
             ));
         }
         if ids.is_empty() {
-            return Err(InferError::Shape("olala session : séquence vide".into()));
+            return Err(InferError::Shape("olala session: empty sequence".into()));
         }
         let vocab = self.vocab;
         let checked = ids
@@ -325,7 +325,7 @@ impl OlalaSession {
                     .ok()
                     .filter(|_| id < vocab)
                     .ok_or_else(|| {
-                        InferError::Shape(format!("olala session : token {id} hors vocabulaire"))
+                        InferError::Shape(format!("olala session: token {id} out of vocabulary"))
                     })
             })
             .collect::<Result<Vec<u32>>>()?;
@@ -357,17 +357,17 @@ impl OlalaSession {
         Ok(())
     }
 
-    /// Joue les appels suivants par morceaux d'au plus `chunk` tokens (borné
-    /// à la capacité de la session ; 1 : token par token).
+    /// Plays the following calls in chunks of at most `chunk` tokens (bounded
+    /// by the session capacity; 1: token by token).
     #[cfg(test)]
     pub(crate) fn set_chunk(&mut self, chunk: usize) {
         let capacity = self.input.length() as usize / (4 * self.hidden);
         self.chunk = chunk.clamp(1, capacity);
     }
 
-    /// Ajoute `ids` en greedy comme [`Self::next_token`], un command buffer
-    /// par poste ; durées GPU (ns) ajoutées à `acc` (`embed`, `V`, `M`,
-    /// `MoE`, `lm_head`). Mesure seule : le résultat est celui de `next_token`.
+    /// Adds `ids` greedily like [`Self::next_token`], one command buffer
+    /// per stage; GPU durations (ns) added to `acc` (`embed`, `V`, `M`,
+    /// `MoE`, `lm_head`). Measurement only: the result is that of `next_token`.
     #[cfg(test)]
     pub(crate) fn profile(
         &mut self,
@@ -422,11 +422,11 @@ impl OlalaSession {
         let id = read_u32_buffer(&self.index, 1)?
             .first()
             .copied()
-            .ok_or_else(|| InferError::Metal("olala session : index vide".into()))?;
+            .ok_or_else(|| InferError::Metal("olala session: empty index".into()))?;
         Ok(id as usize)
     }
 
-    /// États récurrents et KV visibles, bits par couche (V puis M).
+    /// Recurrent states and visible KV, bits per layer (V then M).
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<Vec<(String, Vec<u32>)>> {
         let mut out = self.blocks.v.snapshot()?;
@@ -434,15 +434,15 @@ impl OlalaSession {
         Ok(out)
     }
 
-    /// Simule une erreur en cours d'appel.
+    /// Simulates an error mid-call.
     #[cfg(test)]
     pub(crate) fn poison(&mut self) {
         self.dirty = true;
         self.tokens.clear();
     }
 
-    /// Un morceau de `ids` (au plus `chunk` tokens) dans un command buffer ;
-    /// `last` = `(sortie, prefill)` au dernier morceau de l'appel.
+    /// One chunk of `ids` (at most `chunk` tokens) in a command buffer;
+    /// `last` = `(output, prefill)` at the last chunk of the call.
     fn pass(&mut self, ids: &[u32], last: Option<(Head, bool)>) -> Result<()> {
         let command_buffer = self.blocks.queue.new_command_buffer().to_owned();
         let encoder = command_buffer.new_compute_command_encoder();

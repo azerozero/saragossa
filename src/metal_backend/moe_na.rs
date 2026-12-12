@@ -1,31 +1,31 @@
-//! MoE routé prefill via le kernel `gather_qmm` porté (cooperative_tensor quantifié
-//! groupé `gemm_nax_coop_qb_grouped`, ~7,6× le qmv-gather). Tri+pad des tokens par
-//! expert (16-aligné, CPU à partir d'un readback des indices), UN dispatch par
-//! projection lisant le poids EMPILÉ packed/scales/biases DIRECTEMENT (zéro
-//! matérialisation bf16). Opt-in `SARAGOSSA_RUST_MOE_COOP`.
+//! Routed MoE prefill through the ported `gather_qmm` kernel (quantized cooperative_tensor
+//! grouped `gemm_nax_coop_qb_grouped`, ~7.6× the qmv-gather). Sort+pad of the tokens by
+//! expert (16-aligned, on the CPU from a readback of the indices), ONE dispatch per
+//! projection reading the STACKED packed/scales/biases weight DIRECTLY (zero
+//! bf16 materialization). Opt-in `SARAGOSSA_RUST_MOE_COOP`.
 
 use super::*;
 
-/// Colonnes N (et pas de K) d'une tuile des kernels groupés tuilés.
+/// N columns (and K step) of a tile of the tiled grouped kernels.
 const COOP_TILED_BN: usize = 64;
 
 #[cfg(test)]
 thread_local! {
-    /// Appels du MoE routé coop servis par les kernels tuilés sur ce thread.
+    /// Routed coop MoE calls served by the tiled kernels on this thread.
     static MOE_COOP_TILED_TRACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Compteur des appels du MoE routé coop servis par les kernels tuilés sur ce
-/// thread : prouve le chemin pris.
+/// Counter of routed coop MoE calls served by the tiled kernels on this
+/// thread: proves the path taken.
 #[cfg(test)]
 pub(crate) fn moe_coop_tiled_trace_for_test() -> usize {
     MOE_COOP_TILED_TRACE.with(std::cell::Cell::get)
 }
 
-/// Sous cette densité, le routage uniforme double le padding en BM32.
-/// Les sondes 256/top-8 et 512/top-10 mesurent alors une régression.
-/// À 16 slots/expert, le gain dépend du routage : garder BM32, déjà mesuré
-/// plus rapide sur 256 experts à 512 tokens avec le routage kbench.
+/// Below this density, uniform routing doubles the padding at BM32.
+/// The 256/top-8 and 512/top-10 probes then measure a regression.
+/// At 16 slots/expert, the gain depends on routing: keep BM32, already measured
+/// faster on 256 experts at 512 tokens with the kbench routing.
 fn softmax_coop_tiled_dense_enough(rows: usize, top_k: usize, experts: usize) -> bool {
     rows.saturating_mul(top_k) >= experts.saturating_mul(MOE_COOP_TILE_M)
 }
@@ -64,7 +64,7 @@ fn softmax_coop_tiled_padding_boundary() {
     }
 }
 
-/// Grille des kernels groupés : (tuiles M, tuiles N).
+/// Grid of the grouped kernels: (M tiles, N tiles).
 fn coop_grid(max_m: usize, n: usize, tiled: bool) -> MTLSize {
     if tiled {
         MTLSize::new(
@@ -77,13 +77,13 @@ fn coop_grid(max_m: usize, n: usize, tiled: bool) -> MTLSize {
     }
 }
 
-/// Threads par threadgroup : un simdgroup (16 × 32) ou quatre (tuilé, 2 × 2).
+/// Threads per threadgroup: one simdgroup (16 × 32) or four (tiled, 2 × 2).
 fn coop_threads(tiled: bool) -> MTLSize {
     MTLSize::new(if tiled { 128 } else { 32 }, 1, 1)
 }
 
-/// Préconditions des kernels tuilés, sans masque : u4, M en tuiles entières
-/// de [`MOE_COOP_TILED_BM`], N et K multiples de 64.
+/// Preconditions of the tiled kernels, without a mask: u4, M in whole tiles
+/// of [`MOE_COOP_TILED_BM`], N and K multiples of 64.
 fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Result<()> {
     if bits != FAST_QMV_BITS
         || !max_m.is_multiple_of(MOE_COOP_TILED_BM)
@@ -91,17 +91,17 @@ fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Resu
         || !k.is_multiple_of(COOP_TILED_BN)
     {
         return Err(InferError::Dimension(format!(
-            "coop tuilé exige u4, M%{MOE_COOP_TILED_BM}, N%64 et K%64 : u{bits} M={max_m} N={n} K={k}"
+            "tiled coop requires u4, M%{MOE_COOP_TILED_BM}, N%64 and K%64: u{bits} M={max_m} N={n} K={k}"
         )));
     }
     Ok(())
 }
 
 impl MetalExecutor {
-    /// GEMM groupé + GATHER fusé (gate/up) : lit `input[token]` f32 via `perm`, zéro a_padded.
+    /// Grouped GEMM + fused GATHER (gate/up): reads f32 `input[token]` via `perm`, no a_padded.
     #[expect(
         clippy::too_many_arguments,
-        reason = "GEMM groupé fusé : buffers + dims"
+        reason = "fused grouped GEMM: buffers + dims"
     )]
     fn encode_coop_qb_grouped_gather(
         &self,
@@ -148,12 +148,12 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// GEMM groupé gate+up + SwiGLU fusé : écrit directement hidden bf16.
-    /// `tiled` choisit le kernel u4 tuilé ([`MOE_COOP_TILED_BM`] × 64), dont
-    /// les tuiles de `tile_expert` font [`MOE_COOP_TILED_BM`] lignes.
+    /// Grouped gate+up GEMM + fused SwiGLU: writes bf16 hidden directly.
+    /// `tiled` selects the tiled u4 kernel ([`MOE_COOP_TILED_BM`] × 64), whose
+    /// `tile_expert` tiles are [`MOE_COOP_TILED_BM`] rows.
     #[expect(
         clippy::too_many_arguments,
-        reason = "GEMM groupé fusé : buffers + dims"
+        reason = "fused grouped GEMM: buffers + dims"
     )]
     fn encode_coop_qb_grouped_gate_up_swiglu(
         &self,
@@ -172,7 +172,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if gate.bits != up.bits || gate.group_size != 64 || up.group_size != 64 {
             return Err(InferError::Config(format!(
-                "coop swiglu fusé exige bits identiques gs64, reçu gate=u{} gs{} up=u{} gs{}",
+                "fused coop swiglu requires identical bits and gs64, got gate=u{} gs{} up=u{} gs{}",
                 gate.bits, gate.group_size, up.bits, up.group_size
             )));
         }
@@ -185,7 +185,7 @@ impl MetalExecutor {
             || gate.in_dim != k
         {
             return Err(InferError::Dimension(format!(
-                "coop swiglu fusé dims gate=[e{} n{} k{}] up=[e{} n{} k{}] attendu n={n} k={k}",
+                "fused coop swiglu dims gate=[e{} n{} k{}] up=[e{} n{} k{}] expected n={n} k={k}",
                 gate.experts, gate.out_dim, gate.in_dim, up.experts, up.out_dim, up.in_dim
             )));
         }
@@ -208,7 +208,7 @@ impl MetalExecutor {
             )
         } else {
             return Err(InferError::Config(format!(
-                "coop swiglu fusé bits non supportés u{}",
+                "fused coop swiglu bits not supported u{}",
                 gate.bits
             )));
         };
@@ -238,10 +238,10 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// GEMM groupé + SCATTER fusé (down) : écrit `C[slot]` via `perm`, zéro down_res/scatter.
+    /// Grouped GEMM + fused SCATTER (down): writes `C[slot]` via `perm`, no down_res/scatter.
     #[expect(
         clippy::too_many_arguments,
-        reason = "GEMM groupé fusé : buffers + dims"
+        reason = "fused grouped GEMM: buffers + dims"
     )]
     fn encode_coop_qb_grouped_scatter(
         &self,
@@ -258,7 +258,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if weight.group_size != 64 {
             return Err(InferError::Config(format!(
-                "coop scatter exige gs64, reçu bits={} gs={}",
+                "coop scatter requires gs64, got bits={} gs={}",
                 weight.bits, weight.group_size
             )));
         }
@@ -280,7 +280,7 @@ impl MetalExecutor {
             )
         } else {
             return Err(InferError::Config(format!(
-                "coop scatter bits non supportés u{}",
+                "coop scatter bits not supported u{}",
                 weight.bits
             )));
         };
@@ -356,7 +356,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "kernel de grouping : buffers + dimensions"
+        reason = "grouping kernel: buffers + dimensions"
     )]
     pub(super) fn encode_moe_g_offsets(
         &self,
@@ -423,9 +423,9 @@ impl MetalExecutor {
         weights.coop_compatible() && self.routed_coop_pipelines_ready(&weights.stacked)
     }
 
-    /// Renvoie vrai si tous les pipelines du chemin routed coop existent pour
-    /// cette quantification. Les kernels groupés exigent MPP (macOS 26) : sans
-    /// eux, l'appelant garde le chemin gather qmv au lieu d'échouer.
+    /// Returns true if all the pipelines of the routed coop path exist for
+    /// this quantization. The grouped kernels require MPP (macOS 26): without
+    /// them, the caller keeps the gather qmv path instead of failing.
     pub(crate) fn routed_coop_pipelines_ready(&self, stacked: &StackedMoeBuffers) -> bool {
         let u4 = stacked.gate.bits == FAST_QMV_BITS;
         let gate_up = if moe_coop_fused_swiglu_enabled() {
@@ -435,7 +435,7 @@ impl MetalExecutor {
                 &self.na_gemm_coop_qb_grouped_gate_up_swiglu
             }
         } else {
-            // Le gather non fusionné n'existe qu'en u8.
+            // The unfused gather only exists in u8.
             &self.na_gemm_coop_qb_grouped_gather
         };
         let scatter = if u4 {
@@ -455,9 +455,9 @@ impl MetalExecutor {
         .all(|pso| pso.is_some())
     }
 
-    /// Vrai si les kernels tuilés servent ces poids : u4 gs64, gate+up
-    /// fusionné, pipelines compilés et dimensions multiples de 64 (tuile N et
-    /// pas de K des kernels, sans masque).
+    /// True if the tiled kernels serve these weights: u4 gs64, fused
+    /// gate+up, compiled pipelines and dimensions that are multiples of 64 (N tile and
+    /// K step of the kernels, without a mask).
     fn routed_coop_tiled_ready(&self, stacked: &StackedMoeBuffers) -> bool {
         let aligned = |b: &StackedAffineBuffers| {
             b.out_dim.is_multiple_of(COOP_TILED_BN) && b.in_dim.is_multiple_of(COOP_TILED_BN)
@@ -473,33 +473,33 @@ impl MetalExecutor {
             && self.na_gemm_coop_qb_grouped_scatter_u4_tiled.is_some()
     }
 
-    /// Vrai si la bibliothèque NA (MPP, macOS 26) compile sur cette machine :
-    /// les pipelines coop groupés en font partie et doivent alors exister.
+    /// True if the NA library (MPP, macOS 26) compiles on this machine:
+    /// the grouped coop pipelines are part of it and must then exist.
     #[cfg(test)]
     pub(crate) fn na_library_available_for_test(&self) -> bool {
         self.na_gemm_bf16.is_some()
     }
 
-    /// Retire le pipeline scatter u4 du coop groupé pour exercer le repli qmv.
+    /// Removes the u4 scatter pipeline of the grouped coop to exercise the qmv fallback.
     #[cfg(test)]
     pub(crate) fn drop_routed_coop_scatter_u4_for_test(&mut self) {
         self.na_gemm_coop_qb_grouped_scatter_u4 = None;
     }
 
-    /// Encode MoE routed-only prefill, experts routés sur tensor-cores, dans
-    /// l'encoder appelant. Réutilise les buffers rows déjà alloués par le résident.
+    /// Encodes routed-only MoE prefill, routed experts on tensor cores, into
+    /// the caller's encoder. Reuses the rows buffers already allocated by the resident path.
     ///
-    /// `router_score` choisit le top-k (softmax Qwen ou sigmoïde renormalisée
-    /// flint). Les kernels groupés ne lisent jamais les scores : seule la somme
-    /// pondérée finale les consomme, dans le layout `[rows, top_k]` d'origine.
+    /// `router_score` selects the top-k (Qwen softmax or renormalized sigmoid
+    /// flint). The grouped kernels never read the scores: only the final
+    /// weighted sum consumes them, in the original `[rows, top_k]` layout.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si shapes divergent, NA indispo, quantification non
-    /// supportée, ou Metal échoue.
+    /// Returns an error if shapes diverge, NA is unavailable, the quantization is not
+    /// supported, or Metal fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "chemin MoE routed rows coop : buffers scratch + poids"
+        reason = "routed rows coop MoE path: scratch buffers + weights"
     )]
     pub(crate) fn encode_moe_routed_rows_coop(
         &self,
@@ -525,7 +525,7 @@ impl MetalExecutor {
         trace_dispatch_path("moe_routed_rows_coop", rows, out_dim, in_dim);
         let total = checked_len(rows, top_k, "moe routed coop total")?;
 
-        // Le grouping et les GEMM sont indépendants de la fonction du routeur.
+        // Grouping and the GEMMs do not depend on the router function.
         let tiled = coop_tiled_route_enabled(rows, top_k, experts, router_score)
             && self.routed_coop_tiled_ready(&weights.stacked);
         #[cfg(test)]
@@ -537,8 +537,8 @@ impl MetalExecutor {
         } else {
             MOE_COOP_TILE_M
         };
-        // Pire cas sans readback : chaque expert padé au multiple de `tile_m`
-        // au-dessus, soit au plus une tuile partielle par expert.
+        // Worst case without readback: each expert padded to a multiple of `tile_m`
+        // rounded up, i.e. at most one partial tile per expert.
         let max_tiles = total.div_ceil(tile_m) + experts;
         let max_m = checked_len(max_tiles, tile_m, "moe routed coop max_m")?;
         const SENTINEL: u32 = 0xFFFF_FFFF;
@@ -563,7 +563,7 @@ impl MetalExecutor {
         )?;
         if router_out != experts {
             return Err(InferError::Dimension(format!(
-                "routeur MoE routed coop sort {router_out}, attendu {experts}"
+                "routed coop MoE router outputs {router_out}, expected {experts}"
             )));
         }
         match router_score {
@@ -706,15 +706,15 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode MoE shared-expert prefill, experts routés sur tensor-cores (port
-    /// `gather_qmm`), dans l'encoder appelant.
+    /// Encodes shared-expert MoE prefill, routed experts on tensor cores (port of
+    /// `gather_qmm`), into the caller's encoder.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si shapes divergent, NA indispo, quant ≠ u8 gs64, ou Metal échoue.
+    /// Returns an error if shapes diverge, NA is unavailable, quant ≠ u8 gs64, or Metal fails.
     #[allow(
         clippy::too_many_arguments,
-        reason = "encodeur MoE chaud: buffers, dimensions et poids restent alignés sur les bindings Metal"
+        reason = "hot MoE encoder: buffers, dimensions and weights stay aligned with the Metal bindings"
     )]
     pub(crate) fn encode_moe_shared_rows_coop(
         &self,
@@ -758,17 +758,17 @@ impl MetalExecutor {
         } else {
             MOE_COOP_TILE_M
         };
-        // Pire cas sans readback : au plus une tuile partielle par expert.
+        // Worst case without readback: at most one partial tile per expert.
         let max_tiles = total.div_ceil(tile_m) + experts;
         let max_m = checked_len(max_tiles, tile_m, "moe coop max_m")?;
         const SENTINEL: u32 = 0xFFFF_FFFF;
-        // Buffers de grouping GPU.
+        // GPU grouping buffers.
         let counts = self.private_u32_buffer(experts, "moe_coop_counts")?;
         let padded_offset = self.private_u32_buffer(experts, "moe_coop_padded_offset")?;
         let cursor = self.private_u32_buffer(experts, "moe_coop_cursor")?;
         let tile_expert = self.private_u32_buffer(max_tiles, "moe_coop_tile_expert")?;
         let perm = self.private_u32_buffer(max_m, "moe_coop_perm")?;
-        // Scratch padé (taille worst-case). gather/scatter FUSÉS → ni a_padded ni down_res.
+        // Padded scratch (worst-case size). FUSED gather/scatter → neither a_padded nor down_res.
         let gate_out =
             self.private_f32_buffer(checked_len(max_m, inter, "moe coop go")?, "moe_coop_go")?;
         let up_out =
@@ -790,7 +790,7 @@ impl MetalExecutor {
         )?;
         if router_out != experts {
             return Err(InferError::Dimension(format!(
-                "routeur MoE coop sort {router_out}, attendu {experts}"
+                "coop MoE router outputs {router_out}, expected {experts}"
             )));
         }
         self.encode_topk_softmax_rows(
@@ -817,13 +817,13 @@ impl MetalExecutor {
             tile_m,
         )?;
         self.encode_moe_g_perm(encoder, &scratch.indices, &cursor, &perm, total)?;
-        // gate/up : GEMM + GATHER fusé (lit input via perm). swiglu padé.
-        // down : GEMM + SCATTER fusé (écrit scratch.down[slot] via perm).
-        // DIAGNOSTIC perf : SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM saute les 3 grouped GEMMs
-        // (sortie FAUSSE) → le delta vs la version complète = le coût du GEMM routé.
+        // gate/up: GEMM + fused GATHER (reads input via perm). Padded swiglu.
+        // down: GEMM + fused SCATTER (writes scratch.down[slot] via perm).
+        // DIAGNOSTIC perf: SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM skips the 3 grouped GEMMs
+        // (WRONG output) → the delta vs the full version = the cost of the routed GEMM.
         let fused_swiglu = !skip_gemm && moe_coop_fused_swiglu_enabled();
         if skip_gemm {
-            // Zéro gate/up (0.0f32 = 0u32) pour éviter les dénormaux qui faussent le timing.
+            // Zero gate/up (0.0f32 = 0u32) to avoid denormals that skew the timing.
             self.encode_moe_g_fill(encoder, &gate_out, checked_len(max_m, inter, "skip go")?, 0)?;
             self.encode_moe_g_fill(encoder, &up_out, checked_len(max_m, inter, "skip uo")?, 0)?;
         } else if fused_swiglu {
@@ -892,8 +892,8 @@ impl MetalExecutor {
                 tiled,
             )?;
         }
-        // Expert partagé + combine (même encodeur). DIAGNOSTIC : SKIP_SHARED saute
-        // les 3 projections shared (par-token, qmv) → le delta = leur coût.
+        // Shared expert + combine (same encoder). DIAGNOSTIC: SKIP_SHARED skips
+        // the 3 shared projections (per-token, qmv) → the delta = their cost.
         let skip_shared = crate::runtime_flags::moe_coop_skip_shared();
         let gate_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -990,15 +990,15 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// MoE shared-expert prefill, experts routés sur tensor-cores (port `gather_qmm`).
-    /// `input`/`residual` COMMITÉS. Crée+commit son propre command buffer.
+    /// Shared-expert MoE prefill, routed experts on tensor cores (port of `gather_qmm`).
+    /// `input`/`residual` are COMMITTED. Creates and commits its own command buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si shapes divergent, NA indispo, quant ≠ u8 gs64, ou Metal échoue.
+    /// Returns an error if shapes diverge, NA is unavailable, quant ≠ u8 gs64, or Metal fails.
     #[allow(
         clippy::too_many_arguments,
-        reason = "wrapper MoE chaud: regrouper buffers et dimensions ajouterait un objet intermédiaire au prefill"
+        reason = "hot MoE wrapper: grouping buffers and dimensions would add an intermediate object to the prefill"
     )]
     pub(crate) fn moe_shared_rows_coop(
         &self,

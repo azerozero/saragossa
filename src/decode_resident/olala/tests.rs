@@ -1,79 +1,79 @@
-//! Couches V et M Metal contre la référence CPU f32 (`src/olala_ref`).
+//! Metal V and M layers against the f32 CPU reference (`src/olala_ref`).
 //!
-//! Tolérances pré-enregistrées le 30 nov. 2026, avant toute comparaison :
-//! le GPU refait les opérations de la référence dans le même ordre, sauf les
-//! projections (matmul f32 à réduction GPU) et `exp`/`tanh`/`sqrt` Metal ; ces
-//! écarts f32 de quelques ulp basculent des arrondis bf16 de `q`/`k`/`v` et de
-//! la sortie d'attention, mécanisme mesuré au jalon 1 entre PyTorch et la
-//! référence (couches V à 5,0e-4 au plus, seuil 2e-3 ; garde chaînée 2,28e-2,
-//! seuil 5e-2 ; KL 1,15e-5, seuil 1e-4). Mêmes seuils ici :
+//! Tolerances pre-registered on 30 Nov 2026, before any comparison:
+//! the GPU redoes the reference operations in the same order, except the
+//! projections (f32 matmul with GPU reduction) and Metal `exp`/`tanh`/`sqrt`; these
+//! few-ulp f32 gaps flip bf16 roundings of `q`/`k`/`v` and of the
+//! attention output, a mechanism measured at milestone 1 between PyTorch and the
+//! reference (V layers at 5.0e-4 at most, threshold 2e-3; chained guard 2.28e-2,
+//! threshold 5e-2; KL 1.15e-5, threshold 1e-4). Same thresholds here:
 //!
-//! - entrée CPU de chaque couche V (teacher forcing) : erreur relative du
-//!   résiduel de sortie de couche < 2e-3 ;
-//! - passe chaînée hybride (V Metal, M et MoE CPU) contre la référence avec
-//!   états exacts : KL < 1e-4 et argmax identique à chaque position, erreur
-//!   relative des logits < 5e-2 ; réel : greedy 8 tokens identique.
+//! - CPU input of each V layer (teacher forcing): relative error of the
+//!   layer output residual < 2e-3;
+//! - hybrid chained pass (Metal V, CPU M and MoE) against the reference with
+//!   exact states: KL < 1e-4 and identical argmax at each position, relative
+//!   logits error < 5e-2; real: identical 8-token greedy.
 //!
-//! Le synthétique (`olala_mini`, fenêtre 8 < 20 tokens) franchit la fenêtre
-//! glissante ; le réel prend le prompt `code` (24 tokens), prefill 16.
+//! The synthetic model (`olala_mini`, window 8 < 20 tokens) crosses the sliding
+//! window; the real one takes the `code` prompt (24 tokens), prefill 16.
 //!
-//! Mesures du 30 nov. 2026, seuils tenus. Synthétique : résiduel ≤ 4,3e-8
-//! (mélangeur ≤ 3,0e-7), logits 1,2e-7, KL 1,1e-15. Réel : résiduel de 7,5e-5
-//! (couche 34) à 8,8e-4 (couche 29, mélangeur 1,27e-3), logits 3,1e-3, KL
-//! max 3,8e-5, argmax identiques, greedy 8 identique.
+//! Measurements of 30 Nov 2026, thresholds met. Synthetic: residual <= 4.3e-8
+//! (mixer <= 3.0e-7), logits 1.2e-7, KL 1.1e-15. Real: residual from 7.5e-5
+//! (layer 34) to 8.8e-4 (layer 29, mixer 1.27e-3), logits 3.1e-3, max KL
+//! 3.8e-5, identical argmax, identical 8-token greedy.
 //!
-//! Couches M (Mamba-3 MIMO), tolérances pré-enregistrées le 30 nov. 2026 avant
-//! toute comparaison, seuils du jalon 1 : le GPU refait la récurrence de la
-//! référence dans le même ordre avec des états f32 exacts ; seuls les matmuls
-//! f32 (`in_proj`, `mixer_proj`) et `exp`/`log`/`tanh`/`cos`/`sin` Metal
-//! diffèrent de quelques ulp, sans arrondi bf16 à basculer. Seuil du jalon 1
-//! pour les couches M (PyTorch contre référence, mesuré 1,7e-6) :
+//! M layers (Mamba-3 MIMO), tolerances pre-registered on 30 Nov 2026 before
+//! any comparison, milestone 1 thresholds: the GPU redoes the reference
+//! recurrence in the same order with exact f32 states; only the f32 matmuls
+//! (`in_proj`, `mixer_proj`) and Metal `exp`/`log`/`tanh`/`cos`/`sin`
+//! differ by a few ulp, with no bf16 rounding to flip. Milestone 1 threshold
+//! for the M layers (PyTorch against reference, measured 1.7e-6):
 //!
-//! - entrée CPU de chaque couche M : erreur relative du résiduel < 5e-6 ;
-//! - passe chaînée hybride (V et M Metal, MoE CPU) : mêmes seuils que les
-//!   couches V (KL < 1e-4, argmax identique, logits < 5e-2) ; réel : greedy 8
-//!   identique.
+//! - CPU input of each M layer: relative residual error < 5e-6;
+//! - hybrid chained pass (Metal V and M, CPU MoE): same thresholds as the
+//!   V layers (KL < 1e-4, identical argmax, logits < 5e-2); real: identical
+//!   8-token greedy.
 //!
-//! Mesures du 30 nov. 2026, seuils tenus. Synthétique : résiduel M ≤ 1,6e-7
-//! (mélangeur ≤ 4,5e-7), chaîné V+M logits 2,0e-7, KL 1,5e-15. Réel : résiduel
-//! M de 9,9e-8 (couche 7) à 2,76e-6 (couche 35, mélangeur 3,1e-6 ; mélangeur
-//! au plus 5,6e-6 couche 23), chaîné V+M logits 3,9e-3, KL max 5,2e-5, argmax
-//! identiques, greedy 8 identique.
+//! Measurements of 30 Nov 2026, thresholds met. Synthetic: M residual <= 1.6e-7
+//! (mixer <= 4.5e-7), chained V+M logits 2.0e-7, KL 1.5e-15. Real: M residual
+//! from 9.9e-8 (layer 7) to 2.76e-6 (layer 35, mixer 3.1e-6; mixer
+//! at most 5.6e-6 at layer 23), chained V+M logits 3.9e-3, max KL 5.2e-5, identical
+//! argmax, identical 8-token greedy.
 //!
-//! Blocs complets (géodésiques et MoE relu² latent sur Metal), tolérances
-//! pré-enregistrées le 30 nov. 2026 avant toute comparaison. La fin de bloc
-//! refait la référence dans le même ordre f32 ; le logit du routeur est un
-//! produit séquentiel identique à `linear`, donc la sélection top-k doit être
-//! celle du CPU sur une entrée identique. Restent les matmuls `down_proj`,
-//! `up_proj` et de l'expert partagé (réduction GPU) et `exp`/`sqrt`/`sin`/
-//! `cos` Metal, sans arrondi bf16 : seuil des couches M.
+//! Full blocks (geodesics and latent relu² MoE on Metal), tolerances
+//! pre-registered on 30 Nov 2026 before any comparison. The block tail
+//! redoes the reference in the same f32 order; the router logit is a
+//! sequential product identical to `linear`, so the top-k selection must
+//! be the CPU's on an identical input. What remains is the `down_proj`,
+//! `up_proj` and shared-expert matmuls (GPU reduction) and Metal `exp`/`sqrt`/`sin`/
+//! `cos`, with no bf16 rounding: M-layer threshold.
 //!
-//! - fin de bloc seule, entrées CPU `x` et `y` : erreur relative du résiduel
-//!   < 5e-6 et experts choisis identiques à chaque token (une bascule est
-//!   diagnostiquée par sa marge, jamais absorbée) ;
-//! - bloc complet (mélangeur et fin de bloc Metal), entrée CPU : seuils des
-//!   mélangeurs, V < 2e-3, M < 5e-6 ; bascules de routage imprimées ;
-//! - passe chaînée tout GPU (embeddings et lm_head CPU) contre la référence à
-//!   états exacts : KL < 1e-4, argmax identique, logits < 5e-2 ; réel :
-//!   greedy 8 identique.
+//! - block tail alone, CPU inputs `x` and `y`: relative residual error
+//!   < 5e-6 and identical chosen experts at each token (a flip is
+//!   diagnosed by its margin, never absorbed);
+//! - full block (Metal mixer and block tail), CPU input: the mixer
+//!   thresholds, V < 2e-3, M < 5e-6; routing flips printed;
+//! - all-GPU chained pass (CPU embeddings and lm_head) against the reference with
+//!   exact states: KL < 1e-4, identical argmax, logits < 5e-2; real:
+//!   identical 8-token greedy.
 //!
-//! Mesures du 30 nov. 2026. Premier passage réel, fonctions Metal natives :
-//! deux bascules en fin de bloc seule (couches 7 et 14, marges d'un ulp,
-//! 2,4e-7, dont une égalité exacte côté CPU) et tout GPU KL 6,8e-3 (pos 15,
-//! bascule couche 24 à marge 3e-5 après une dérive amont de 1,3e-3) : seuils
-//! non tenus. Diagnostic (`olala_router_bits_real`) : logits du routeur exacts
-//! au bit ; géodésique différente sur 664 lignes sur 864, σ sur 27 % des experts
-//! (≤ 2 ulp). Correctif : `sqrt`, divisions, `exp`, `sin`, `cos` correctement
-//! arrondis ; la géodésique devient exacte au bit, les σ restent différents
-//! sur 0,4 % des experts (≤ 2 ulp) car l'`expf` de la libm CPU n'est pas
-//! correctement arrondi (écart d'un ulp à l'arrondi correct vérifié en
-//! précision étendue), ce qui reste hors de portée. Seuils tenus ensuite.
-//! Synthétique : fin ≤ 1,6e-7, bloc ≤ 1,5e-7, tout GPU logits 2,2e-7, KL
-//! 1,6e-15. Réel : fin de bloc ≤ 9,4e-7 sans bascule (marge CPU minimale
-//! nulle : égalités exactes reproduites), bloc M ≤ 2,9e-6, bloc V ≤ 8,8e-4
-//! (bascules de bloc seulement sur égalités CPU exactes ou marges d'un ulp
-//! après le mélangeur V), tout GPU logits 2,2e-3, KL max 1,3e-5, argmax
-//! identiques, greedy 8 identique.
+//! Measurements of 30 Nov 2026. First real pass, native Metal functions:
+//! two flips in the block tail alone (layers 7 and 14, margins of one ulp,
+//! 2.4e-7, one of them an exact tie on the CPU side) and all-GPU KL 6.8e-3 (pos 15,
+//! flip at layer 24 with margin 3e-5 after an upstream drift of 1.3e-3): thresholds
+//! not met. Diagnosis (`olala_router_bits_real`): router logits bit-exact;
+//! geodesic different on 664 rows out of 864, σ on 27% of the experts
+//! (<= 2 ulp). Fix: correctly rounded `sqrt`, divisions, `exp`, `sin`, `cos`;
+//! the geodesic becomes bit-exact, the σ still differ
+//! on 0.4% of the experts (<= 2 ulp) because the CPU libm `expf` is not
+//! correctly rounded (one-ulp gap to the correct rounding verified in
+//! extended precision), which stays out of reach. Thresholds met afterwards.
+//! Synthetic: tail <= 1.6e-7, block <= 1.5e-7, all-GPU logits 2.2e-7, KL
+//! 1.6e-15. Real: block tail <= 9.4e-7 with no flip (minimal CPU margin
+//! zero: exact ties reproduced), M block <= 2.9e-6, V block <= 8.8e-4
+//! (block flips only on exact CPU ties or one-ulp margins
+//! after the V mixer), all-GPU logits 2.2e-3, max KL 1.3e-5, identical argmax,
+//! identical 8-token greedy.
 
 use super::block::BlockOutput;
 use super::{OlalaAttnMetal, OlalaBlocksMetal, OlalaMambaMetal};
@@ -83,18 +83,18 @@ use crate::qwen4_exp::math::relative_error;
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
 use crate::{Result, Tensor};
 
-/// Résiduel de sortie d'une couche V, entrée CPU.
+/// Output residual of a V layer, CPU input.
 const LAYER_TOL: f64 = 2.0e-3;
-/// Résiduel de sortie d'une couche M, entrée CPU.
+/// Output residual of an M layer, CPU input.
 const MAMBA_LAYER_TOL: f64 = 5.0e-6;
-/// Résiduel de la fin de bloc seule (géodésiques et MoE), entrées CPU.
+/// Residual of the block tail alone (geodesics and MoE), CPU inputs.
 const FINISH_TOL: f64 = 5.0e-6;
-/// KL(référence‖hybride) des logits à chaque position.
+/// KL(reference‖hybrid) of the logits at each position.
 const KL_TOL: f64 = 1.0e-4;
-/// Erreur relative des logits de la passe chaînée.
+/// Relative error of the chained-pass logits.
 const LOGITS_TOL: f64 = 5.0e-2;
 
-/// Mélangeurs Metal : couches V, et couches M si chargées.
+/// Metal mixers: V layers, and M layers if loaded.
 struct Gpu {
     v: OlalaAttnMetal,
     m: Option<OlalaMambaMetal>,
@@ -104,10 +104,10 @@ impl Gpu {
     fn new(reference: &OlalaReference, mamba: bool) -> Self {
         Self {
             v: OlalaAttnMetal::new(reference, 1, super::OlalaFast::EXACT)
-                .expect("invariant: couches V Metal"),
+                .expect("invariant: Metal V layers"),
             m: mamba.then(|| {
                 OlalaMambaMetal::new(reference, 1, super::OlalaFast::EXACT)
-                    .expect("invariant: couches M Metal")
+                    .expect("invariant: Metal M layers")
             }),
         }
     }
@@ -116,7 +116,7 @@ impl Gpu {
         self.v.is_attention(layer) || self.m.as_ref().is_some_and(|m| m.is_mamba(layer))
     }
 
-    /// Sortie Metal du mélangeur de `layer`, CPU si la couche n'est pas chargée.
+    /// Metal output of the mixer of `layer`, CPU if the layer is not loaded.
     fn mixer(
         &mut self,
         layer: usize,
@@ -131,8 +131,8 @@ impl Gpu {
     }
 }
 
-/// Appelle `forward_cached_with` par morceaux : `split` puis un token par
-/// appel ; renvoie le résiduel final `[T, hidden]` à plat.
+/// Calls `forward_cached_with` in chunks: `split` then one token per
+/// call; returns the final residual `[T, hidden]` flattened.
 fn run(
     reference: &OlalaReference,
     ids: &[usize],
@@ -146,7 +146,7 @@ fn run(
         let len = if start == 0 { split } else { 1 }.min(ids.len() - start);
         let hidden = reference
             .forward_cached_with(&mut cache, &ids[start..start + len], hook)
-            .expect("invariant: forward avec cache");
+            .expect("invariant: cached forward");
         out.extend_from_slice(hidden.data());
         start += len;
     }
@@ -163,8 +163,8 @@ fn logits(reference: &OlalaReference, hidden: &[f32]) -> Vec<f32> {
         .into_data()
 }
 
-/// Pire erreur relative du mélangeur et du résiduel de chaque couche Metal,
-/// entrée CPU.
+/// Worst relative error of the mixer and of the residual of each Metal layer,
+/// CPU input.
 fn teacher_forced(
     reference: &OlalaReference,
     ids: &[usize],
@@ -178,7 +178,7 @@ fn teacher_forced(
         let y = cpu()?;
         if gpu.handles(layer) {
             let y_gpu = gpu.mixer(layer, x, &mut || {
-                Err(crate::InferError::Config("couche chargée".into()))
+                Err(crate::InferError::Config("layer loaded".into()))
             })?;
             let (rel_y, _) = relative_error(y_gpu.data(), y.data());
             let want = reference.finish_layer(layer, x, &y)?.hidden;
@@ -199,18 +199,18 @@ fn teacher_forced(
         .iter()
         .filter(|k| mamba || **k == OlalaLayerKind::Attention)
         .count();
-    assert_eq!(worst.len(), expected, "toutes les couches Metal comparées");
+    assert_eq!(worst.len(), expected, "all Metal layers compared");
     worst
 }
 
-/// Résiduel final hybride : couches chargées sur Metal, le reste sur CPU.
+/// Hybrid final residual: layers loaded on Metal, the rest on CPU.
 fn hybrid(reference: &OlalaReference, gpu: &mut Gpu, ids: &[usize], split: usize) -> Vec<f32> {
     run(reference, ids, split, &mut |layer, x, cpu| {
         gpu.mixer(layer, x, cpu)
     })
 }
 
-/// Compare les deux passes et renvoie les échecs (toutes les mesures imprimées).
+/// Compares the two passes and returns the failures (all measurements printed).
 fn check(reference: &OlalaReference, ids: &[usize], split: usize, mamba: bool) -> Vec<String> {
     let c = &reference.checkpoint().config;
     let vocab = c.vocab;
@@ -220,9 +220,9 @@ fn check(reference: &OlalaReference, ids: &[usize], split: usize, mamba: bool) -
             OlalaLayerKind::Attention => ("V", LAYER_TOL),
             OlalaLayerKind::Mamba => ("M", MAMBA_LAYER_TOL),
         };
-        eprintln!("couche {name} {layer} : mélangeur rel={rel_y:.3e}, résiduel rel={rel_h:.3e}");
+        eprintln!("layer {name} {layer}: mixer rel={rel_y:.3e}, residual rel={rel_h:.3e}");
         if rel_h >= tol {
-            failures.push(format!("couche {layer} : {rel_h:.3e}"));
+            failures.push(format!("layer {layer}: {rel_h:.3e}"));
         }
     }
     let want = logits(
@@ -244,16 +244,16 @@ fn check(reference: &OlalaReference, ids: &[usize], split: usize, mamba: bool) -
             flips.push(pos);
         }
     }
-    eprintln!("chaîné : logits rel={rel:.3e}, KL max={worst_kl:.3e}, argmax ≠ {flips:?}");
+    eprintln!("chained: logits rel={rel:.3e}, max KL={worst_kl:.3e}, argmax ≠ {flips:?}");
     if rel >= LOGITS_TOL || worst_kl >= KL_TOL || !flips.is_empty() {
         failures.push(format!(
-            "chaîné : rel {rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
+            "chained: rel {rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
         ));
     }
     failures
 }
 
-/// Greedy 8 tokens, états exacts des deux côtés ; faux si divergent.
+/// 8-token greedy, exact states on both sides; false if they diverge.
 fn greedy_matches(reference: &OlalaReference, ids: &[usize], mamba: bool) -> bool {
     let steps = 8;
     let mut gpu = Gpu::new(reference, mamba);
@@ -261,7 +261,7 @@ fn greedy_matches(reference: &OlalaReference, ids: &[usize], mamba: bool) -> boo
     let (mut cpu_cache, mut gpu_cache) = (OlalaCache::exact(&c), OlalaCache::exact(&c));
     let (mut cpu_in, mut gpu_in) = (ids.to_vec(), ids.to_vec());
     let (mut want, mut got) = (Vec::new(), Vec::new());
-    let last = |h: Tensor| logits(reference, h.last_row().expect("invariant: ligne"));
+    let last = |h: Tensor| logits(reference, h.last_row().expect("invariant: row"));
     for _ in 0..steps {
         let h = reference
             .forward_cached_with(&mut cpu_cache, &cpu_in, &mut |_, _, cpu| cpu())
@@ -271,38 +271,38 @@ fn greedy_matches(reference: &OlalaReference, ids: &[usize], mamba: bool) -> boo
             .forward_cached_with(&mut gpu_cache, &gpu_in, &mut |layer, x, cpu| {
                 gpu.mixer(layer, x, cpu)
             })
-            .expect("invariant: hybride");
+            .expect("invariant: hybrid");
         got.push(argmax(&last(h)));
         cpu_in = vec![want[want.len() - 1]];
         gpu_in = vec![got[got.len() - 1]];
     }
-    eprintln!("greedy CPU {want:?}, hybride {got:?}");
+    eprintln!("greedy CPU {want:?}, hybrid {got:?}");
     got == want
 }
 
 fn real() -> (OlalaReference, Vec<usize>) {
     let reference = OlalaReference::new(
-        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids"),
+        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: weights"),
     );
     let ids = Golden::open(&env_dir("SARAGOSSA_OLALA_GOLDEN").join("code.safetensors")).ids("ids");
     (reference, ids)
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_v_layers_metal_match_cpu_reference_synthetic() {
     let (reference, golden) = mini();
     let ids = golden.ids("ids");
     assert!(
         reference.checkpoint().config.window < ids.len(),
-        "fenêtre non franchie"
+        "window not crossed"
     );
     let failures = check(&reference, &ids, 5, false);
     assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GOLDEN"]
 fn olala_v_layers_metal_match_cpu_reference_real() {
     let (reference, ids) = real();
     let mut failures = check(&reference, &ids, 16, false);
@@ -313,7 +313,7 @@ fn olala_v_layers_metal_match_cpu_reference_real() {
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_m_layers_metal_match_cpu_reference_synthetic() {
     let (reference, golden) = mini();
     let ids = golden.ids("ids");
@@ -322,7 +322,7 @@ fn olala_m_layers_metal_match_cpu_reference_synthetic() {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GOLDEN"]
 fn olala_m_layers_metal_match_cpu_reference_real() {
     let (reference, ids) = real();
     let mut failures = check(&reference, &ids, 16, true);
@@ -333,20 +333,20 @@ fn olala_m_layers_metal_match_cpu_reference_real() {
 }
 
 fn row(x: &Tensor, t: usize) -> Tensor {
-    let width = x.as_matrix().expect("invariant: matrice").1;
+    let width = x.as_matrix().expect("invariant: matrix").1;
     Tensor::from_vec(
         vec![1, width],
         x.data()[t * width..(t + 1) * width].to_vec(),
     )
-    .expect("invariant: ligne")
+    .expect("invariant: row")
 }
 
-/// Pires écarts d'une couche en entrée CPU.
+/// Worst gaps of a layer with CPU input.
 #[derive(Default)]
 struct BlockStats {
     finish_rel: f64,
     block_rel: f64,
-    /// `(position, marge CPU, marge GPU)` des tokens aux experts différents.
+    /// `(position, CPU margin, GPU margin)` of the tokens with different experts.
     finish_flips: Vec<(usize, f32, f32)>,
     block_flips: Vec<(usize, f32, f32)>,
     min_margin: f32,
@@ -365,14 +365,14 @@ fn route_flips(
     for (t, (w, g)) in want.iter().zip(&got.routes).enumerate() {
         if w != g {
             let cpu = reference.finish_layer(layer, &row(x, t), &row(y, t))?;
-            eprintln!("couche {layer} pos {} : CPU {w:?}, GPU {g:?}", base + t);
+            eprintln!("layer {layer} pos {}: CPU {w:?}, GPU {g:?}", base + t);
             out.push((base + t, cpu.route_margin, got.margins[t]));
         }
     }
     Ok(out)
 }
 
-/// Fin de bloc seule et bloc complet Metal, entrée CPU de chaque couche.
+/// Block tail alone and full Metal block, CPU input of each layer.
 fn block_teacher_forced(
     reference: &OlalaReference,
     ids: &[usize],
@@ -423,7 +423,7 @@ fn block_teacher_forced(
     stats
 }
 
-/// Logits de toutes les positions, tout GPU.
+/// Logits of all positions, all-GPU.
 fn gpu_logits(reference: &OlalaReference, ids: &[usize]) -> Vec<f32> {
     let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
         .expect("invariant: blocs Metal");
@@ -433,7 +433,7 @@ fn gpu_logits(reference: &OlalaReference, ids: &[usize]) -> Vec<f32> {
     logits(reference, hidden.data())
 }
 
-/// Compare blocs et passe chaînée tout GPU ; renvoie les échecs.
+/// Compares blocks and the all-GPU chained pass; returns the failures.
 fn check_blocks(reference: &OlalaReference, ids: &[usize], split: usize) -> Vec<String> {
     let c = &reference.checkpoint().config;
     let mut failures = Vec::new();
@@ -446,15 +446,15 @@ fn check_blocks(reference: &OlalaReference, ids: &[usize], split: usize) -> Vec<
             OlalaLayerKind::Mamba => ("M", MAMBA_LAYER_TOL),
         };
         eprintln!(
-            "bloc {name} {layer} : fin rel={:.3e}, bloc rel={:.3e}, marge min={:.3e}, \
-             bascules fin {:?}, bloc {:?}",
+            "block {name} {layer}: tail rel={:.3e}, block rel={:.3e}, min margin={:.3e}, \
+             tail flips {:?}, block flips {:?}",
             st.finish_rel, st.block_rel, st.min_margin, st.finish_flips, st.block_flips
         );
         if st.finish_rel >= FINISH_TOL || !st.finish_flips.is_empty() {
-            failures.push(format!("fin de bloc {layer} : {:.3e}", st.finish_rel));
+            failures.push(format!("block tail {layer}: {:.3e}", st.finish_rel));
         }
         if st.block_rel >= tol {
-            failures.push(format!("bloc {layer} : {:.3e}", st.block_rel));
+            failures.push(format!("block {layer}: {:.3e}", st.block_rel));
         }
     }
     let want = logits(
@@ -475,16 +475,16 @@ fn check_blocks(reference: &OlalaReference, ids: &[usize], split: usize) -> Vec<
             flips.push(pos);
         }
     }
-    eprintln!("tout GPU : logits rel={rel:.3e}, KL max={worst_kl:.3e}, argmax ≠ {flips:?}");
+    eprintln!("all-GPU: logits rel={rel:.3e}, max KL={worst_kl:.3e}, argmax ≠ {flips:?}");
     if rel >= LOGITS_TOL || worst_kl >= KL_TOL || !flips.is_empty() {
         failures.push(format!(
-            "tout GPU : rel {rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
+            "all-GPU: rel {rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
         ));
     }
     failures
 }
 
-/// Greedy 8 tokens tout GPU contre la référence à états exacts.
+/// 8-token all-GPU greedy against the exact-state reference.
 fn greedy_gpu_matches(reference: &OlalaReference, ids: &[usize]) -> bool {
     let steps = 8;
     let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
@@ -492,7 +492,7 @@ fn greedy_gpu_matches(reference: &OlalaReference, ids: &[usize]) -> bool {
     let mut cache = OlalaCache::exact(&reference.checkpoint().config);
     let (mut cpu_in, mut gpu_in) = (ids.to_vec(), ids.to_vec());
     let (mut want, mut got) = (Vec::new(), Vec::new());
-    let last = |h: Tensor| logits(reference, h.last_row().expect("invariant: ligne"));
+    let last = |h: Tensor| logits(reference, h.last_row().expect("invariant: row"));
     for _ in 0..steps {
         let h = reference
             .forward_cached(&mut cache, &cpu_in)
@@ -505,12 +505,12 @@ fn greedy_gpu_matches(reference: &OlalaReference, ids: &[usize]) -> bool {
         cpu_in = vec![want[want.len() - 1]];
         gpu_in = vec![got[got.len() - 1]];
     }
-    eprintln!("greedy CPU {want:?}, tout GPU {got:?}");
+    eprintln!("CPU greedy {want:?}, all-GPU {got:?}");
     got == want
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_blocks_metal_match_cpu_reference_synthetic() {
     let (reference, golden) = mini();
     let failures = check_blocks(&reference, &golden.ids("ids"), 5);
@@ -518,7 +518,7 @@ fn olala_blocks_metal_match_cpu_reference_synthetic() {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GOLDEN"]
 fn olala_blocks_metal_match_cpu_reference_real() {
     let (reference, ids) = real();
     let mut failures = check_blocks(&reference, &ids, 16);
@@ -528,17 +528,17 @@ fn olala_blocks_metal_match_cpu_reference_real() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// Diagnostic sans seuil : exactitude au bit de l'entrée du routeur
-/// (géodésique), de ses logits (produit séquentiel sur l'entrée GPU) et des σ
-/// (`exp` Metal sur les logits GPU), fin de bloc seule en entrée CPU.
+/// Diagnostic without threshold: bit-exactness of the router input
+/// (geodesic), of its logits (sequential product on the GPU input) and of the σ
+/// (Metal `exp` on the GPU logits), block tail alone with CPU input.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GOLDEN"]
 fn olala_router_bits_real() {
     let (reference, ids) = real();
     let ckpt = reference.checkpoint();
     let mut gpu = OlalaBlocksMetal::new(&reference, 1, super::OlalaFast::EXACT)
         .expect("invariant: blocs Metal");
-    // (valeurs comparées, géodésique ≠, logits ≠, σ ≠, pire écart σ en ulp)
+    // (values compared, geodesic ≠, logits ≠, σ ≠, worst σ gap in ulp)
     let mut counts = (0_usize, 0_usize, 0_usize, 0_usize, 0_u32);
     run(&reference, &ids, 16, &mut |layer, x, mixer| {
         let y = mixer()?;
@@ -576,7 +576,7 @@ fn olala_router_bits_real() {
                 if ulp != 0 && counts.3 < 8 {
                     let e = f64::from(-*l).exp();
                     eprintln!(
-                        "σ({l:e}) : CPU {cpu:e}, GPU {s:e}, f64 {:e} ; exp CPU {:e}, f64 {e:e}",
+                        "σ({l:e}): CPU {cpu:e}, GPU {s:e}, f64 {:e}; exp CPU {:e}, f64 {e:e}",
                         1.0 / (1.0 + e),
                         (-*l).exp()
                     );
@@ -588,16 +588,16 @@ fn olala_router_bits_real() {
         Ok(y)
     });
     eprintln!(
-        "routeur : {} tokens×couches, géodésique ≠ {}, logits ≠ {}, σ ≠ {} (max {} ulp)",
+        "router: {} tokens×layers, geodesic ≠ {}, logits ≠ {}, σ ≠ {} (max {} ulp)",
         counts.0, counts.1, counts.2, counts.3, counts.4
     );
 }
 
-/// Diagnostic sans seuil : le long de la passe tout GPU, dérive de l'entrée
-/// de chaque couche et bascules de routage (marges CPU et GPU du token) ;
-/// KL par position du tout GPU et de l'hybride (MoE CPU).
+/// Diagnostic without threshold: along the all-GPU pass, drift of the input
+/// of each layer and routing flips (CPU and GPU margins of the token);
+/// per-position KL of the all-GPU pass and of the hybrid (CPU MoE).
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GOLDEN"]
 fn olala_blocks_metal_chain_routes_real() {
     let (reference, ids) = real();
     let c = reference.checkpoint().config.clone();
@@ -620,10 +620,10 @@ fn olala_blocks_metal_chain_routes_real() {
         for (layer, states) in cpu.iter().enumerate() {
             let (x_cpu, r_cpu, m_cpu) = &states[t];
             let (rel, _) = relative_error(h.data(), x_cpu.data());
-            let out = gpu.block(layer, &h).expect("invariant: bloc Metal");
+            let out = gpu.block(layer, &h).expect("invariant: Metal block");
             if out.routes[0] != *r_cpu {
                 eprintln!(
-                    "pos {t} couche {layer} : entrée rel {rel:.3e}, marge CPU {m_cpu:.3e}, \
+                    "pos {t} layer {layer}: input rel {rel:.3e}, CPU margin {m_cpu:.3e}, \
                      GPU {:.3e}, CPU {r_cpu:?}, GPU {:?}",
                     out.margins[0], out.routes[0]
                 );
@@ -642,7 +642,7 @@ fn olala_blocks_metal_chain_routes_real() {
         .enumerate()
     {
         eprintln!(
-            "pos {pos} : KL tout GPU {:.3e}, hybride {:.3e}",
+            "pos {pos}: all-GPU KL {:.3e}, hybrid {:.3e}",
             kl(a, b),
             kl(a, m)
         );

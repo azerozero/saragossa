@@ -1,4 +1,4 @@
-// Oracles sans sinks : mêmes entrées bf16 et même seuil que le NAX d256.
+// Oracles without sinks: same bf16 inputs and same threshold as the d256 NAX.
 fn generic_attention_spec(
     seq: usize,
     q_heads: usize,
@@ -62,9 +62,12 @@ fn attention_effective_window_includes_prefix() {
         (usize::MAX, None),
     ] {
         assert_eq!(
-            PrefillAttentionSpec { window: Some(window), ..spec }
-                .with_effective_window(273)
-                .window,
+            PrefillAttentionSpec {
+                window: Some(window),
+                ..spec
+            }
+            .with_effective_window(273)
+            .window,
             expected,
         );
     }
@@ -74,7 +77,7 @@ fn assert_attention_close(got: &[f32], want: &[f32], label: &str) -> f32 {
     assert_eq!(got.len(), want.len(), "{label}");
     assert!(
         got.iter().chain(want).all(|x| x.is_finite()),
-        "{label}: non fini"
+        "{label}: non-finite"
     );
     let gap = got
         .iter()
@@ -88,8 +91,8 @@ fn assert_attention_close(got: &[f32], want: &[f32], label: &str) -> f32 {
     gap
 }
 
-/// Appel de production par morceaux, y compris capacité KV supérieure au préfixe
-/// et miroir bf16. Aucun buffer de sinks n'est lié.
+/// Production chunked call, including a KV capacity larger than the prefix
+/// and the bf16 mirror. No sinks buffer is bound.
 fn generic_attention_chunk(
     executor: &MetalExecutor,
     tensors: (&Tensor, &Tensor, &Tensor),
@@ -129,8 +132,8 @@ fn generic_attention_chunk(
     read_f32_buffer(&out, q.len())
 }
 
-/// Une fenêtre sans effet doit choisir le même kernel, pas seulement le même
-/// masque. Le préfixe d'un morceau compte dans la borne de la fenêtre.
+/// A window with no effect must pick the same kernel, not only the same
+/// mask. The prefix of a chunk counts in the window bound.
 #[test]
 fn windowed_attention_nax_full_window_and_truncated_window() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -140,7 +143,7 @@ fn windowed_attention_nax_full_window_and_truncated_window() -> Result<()> {
     for d in [128, 256] {
         let spec = generic_attention_spec(SEQ, 4, 2, d);
         if executor.causal_attention_prefill_nax(spec).is_none() {
-            eprintln!("NAX d{d} absent : oracle fenêtré sauté");
+            eprintln!("NAX d{d} missing: windowed oracle skipped");
             continue;
         }
         let (q, k, v) = causal_attention_inputs(SEQ, 4, 2, d)?;
@@ -164,7 +167,10 @@ fn windowed_attention_nax_full_window_and_truncated_window() -> Result<()> {
         let causal = run(spec, false)?;
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for window in [SEQ, SEQ + 1] {
-            let full = PrefillAttentionSpec { window: Some(window), ..spec };
+            let full = PrefillAttentionSpec {
+                window: Some(window),
+                ..spec
+            };
             assert!(executor.causal_attention_prefill_chunk_supported(full));
             for windowed in [false, true] {
                 assert_eq!(bits(&run(full, windowed)?), bits(&causal));
@@ -174,31 +180,44 @@ fn windowed_attention_nax_full_window_and_truncated_window() -> Result<()> {
                 let chunk = PrefillAttentionSpec { seq: 33, ..spec };
                 let expected = generic_attention_chunk(&executor, (&tail, &k, &v), chunk, mirror)?;
                 let got = generic_attention_chunk(
-                    &executor, (&tail, &k, &v),
-                    PrefillAttentionSpec { window: Some(window), ..chunk }, mirror,
+                    &executor,
+                    (&tail, &k, &v),
+                    PrefillAttentionSpec {
+                        window: Some(window),
+                        ..chunk
+                    },
+                    mirror,
                 )?;
                 assert_eq!(bits(&got), bits(&expected));
             }
         }
         for window in [1, SEQ - 1] {
-            let truncated = PrefillAttentionSpec { window: Some(window), ..spec };
+            let truncated = PrefillAttentionSpec {
+                window: Some(window),
+                ..spec
+            };
             assert!(!executor.causal_attention_prefill_chunk_supported(truncated));
             let got = run(truncated, true)?;
-            // La dernière requête ne voit que les dernières `window` clés.
+            // The last query only sees the last `window` keys.
             let tq = tail_rows(&q, window)?;
             let tk = tail_rows(&k, window)?;
             let tv = tail_rows(&v, window)?;
-            let expected = cpu_causal_attention_selected_rows_gqa(
-                &tq, &tk, &tv, 4, 2, &[window - 1],
-            )?;
+            let expected =
+                cpu_causal_attention_selected_rows_gqa(&tq, &tk, &tv, 4, 2, &[window - 1])?;
             assert_close_eps(&got[(SEQ - 1) * 4 * d..], &expected[0].1, 2.0e-5);
             assert_ne!(bits(&got), bits(&causal));
-            // Même avec une requête unique, la fenêtre ne couvre pas le KV.
+            // Even with a single query, the window does not cover the KV.
             let tail = tail_rows(&q, 1)?;
             assert!(generic_attention_chunk(
-                &executor, (&tail, &k, &v),
-                PrefillAttentionSpec { seq: 1, ..truncated }, false,
-            ).is_err());
+                &executor,
+                (&tail, &k, &v),
+                PrefillAttentionSpec {
+                    seq: 1,
+                    ..truncated
+                },
+                false,
+            )
+            .is_err());
         }
     }
     Ok(())
@@ -214,7 +233,7 @@ fn generic_attention_oracle(
     let spec = generic_attention_spec(seq, qh, kvh, d);
     assert!(
         executor.causal_attention_prefill_nax(spec).is_some(),
-        "NAX d{d} absent : oracle non exécuté"
+        "NAX d{d} missing: oracle not run"
     );
     assert!(executor.causal_attention_prefill_chunk_supported(spec));
     let round = |t: Tensor| {
@@ -235,7 +254,7 @@ fn generic_attention_oracle(
     };
     let naive =
         causal_attention_prefill_with_pipeline(executor, &q, &k, &v, qh, kvh, pipeline, threads)?;
-    let gap = assert_attention_close(got.data(), naive.data(), "NAX/naïf");
+    let gap = assert_attention_close(got.data(), naive.data(), "NAX/naive");
     let mut rows = vec![
         0,
         1,
@@ -263,9 +282,9 @@ fn generic_attention_oracle(
     for (row, want) in expected {
         let start = row * qh * d;
         assert_attention_close(&got.data()[start..start + qh * d], &want, "NAX/CPU");
-        assert_attention_close(&naive.data()[start..start + qh * d], &want, "naïf/CPU");
+        assert_attention_close(&naive.data()[start..start + qh * d], &want, "naive/CPU");
     }
-    // Décalages non alignés, queue Q partielle et chaque groupe de lignes.
+    // Unaligned offsets, partial Q tail and each row group.
     for chunk in [1, 31, 32, 33, 63, 64, 65] {
         let tail = tail_rows(&q, chunk)?;
         let chunk_spec = PrefillAttentionSpec { seq: chunk, ..spec };
@@ -273,7 +292,7 @@ fn generic_attention_oracle(
         let b = generic_attention_chunk(executor, (&tail, &k, &v), chunk_spec, true)?;
         assert!(
             a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()),
-            "miroir différent"
+            "mirror differs"
         );
         assert_attention_close(
             &a,
@@ -281,7 +300,7 @@ fn generic_attention_oracle(
             "morceau/bloc complet",
         );
     }
-    eprintln!("NAX générique d{d} {qh}/{kvh} seq={seq}: écart naïf {gap:e}, CPU et morceaux OK");
+    eprintln!("generic NAX d{d} {qh}/{kvh} seq={seq}: naive gap {gap:e}, CPU and chunks OK");
     Ok(())
 }
 
@@ -291,7 +310,7 @@ fn causal_attention_generic_nax_matches_naive_cpu() -> Result<()> {
         return Ok(());
     };
     if executor.causal_attention_prefill_nax_d128.is_none() {
-        eprintln!("NAX d128 absent : oracle court sauté");
+        eprintln!("NAX d128 missing: short oracle skipped");
         return Ok(());
     }
     for (qh, kvh) in [(32, 8), (32, 4), (64, 8), (15, 5), (7, 1), (3, 3)] {
@@ -303,10 +322,10 @@ fn causal_attention_generic_nax_matches_naive_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Matrice longue explicite, sans répétitions de benchmark. Échoue si le GPU
-/// ou le NAX manque : une validation demandée ne doit pas réussir par saut.
+/// Explicit long matrix, with no benchmark repetitions. Fails if the GPU
+/// or the NAX is missing: a requested validation must not pass by skipping.
 #[test]
-#[ignore = "oracle GPU long à lancer sous verrou"]
+#[ignore = "long GPU oracle, run under the GPU lock"]
 fn causal_attention_generic_nax_long_oracle() -> Result<()> {
     let executor = MetalExecutor::new()?;
     for d in [128, 256] {
@@ -341,7 +360,7 @@ fn causal_attention_generic_nax_missing_falls_back() -> Result<()> {
     )?;
     assert_eq!(got.data(), naive.data());
     executor.causal_attention_prefill_steel_nax_d256 = None;
-    // Sans NAX, les nouvelles formes d256 doivent aussi emprunter le Steel f32.
+    // Without NAX, the new d256 shapes must also take the Steel f32 path.
     if executor.causal_attention_prefill_steel_d256_f32.is_some() {
         for (qh, kvh) in [(32, 8), (32, 4), (64, 8)] {
             let spec = generic_attention_spec(257, qh, kvh, 256);
@@ -373,18 +392,18 @@ fn causal_attention_generic_nax_missing_falls_back() -> Result<()> {
     Ok(())
 }
 
-/// Reprise de la sonde kb_attn_d128 : entrées f32, médiane commit_and_wait,
-/// mêmes kernels naïfs de production et NAX incluant les conversions Q/K/V.
-/// Le pipeline est retiré pour A, rétabli pour B, sans modifier les flags globaux.
+/// Resumes the kb_attn_d128 probe: f32 inputs, commit_and_wait median,
+/// same naive production kernels and NAX including the Q/K/V conversions.
+/// The pipeline is removed for A and restored for B, without changing the global flags.
 #[test]
-#[ignore = "microbench A/B sous verrou GPU, réservé aux mesures explicites"]
+#[ignore = "A/B microbench under the GPU lock, reserved for explicit measurements"]
 fn causal_attention_generic_nax_ab() -> Result<()> {
     let mut executor = MetalExecutor::new()?;
     assert!(
         executor
             .causal_attention_prefill_nax(generic_attention_spec(257, 32, 8, 128))
             .is_some(),
-        "NAX d128 absent ou désactivé"
+        "NAX d128 missing or disabled"
     );
     let reps = crate::runtime_flags::env_var("KB_REPS")
         .and_then(|s| s.parse::<usize>().ok())
@@ -409,7 +428,7 @@ fn causal_attention_generic_nax_ab() -> Result<()> {
             let nax = executor.causal_attention_prefill_nax_d128.take();
             let mut outputs = Vec::new();
             let mut medians = Vec::new();
-            for mode in ["naïf", "NAX + Q/K/V bf16"] {
+            for mode in ["naive", "NAX + Q/K/V bf16"] {
                 let mut times = Vec::new();
                 for _ in 0..reps {
                     let cb = executor.queue.new_command_buffer();
@@ -425,7 +444,7 @@ fn causal_attention_generic_nax_ab() -> Result<()> {
                 times.sort_by(f64::total_cmp);
                 medians.push(times[times.len() / 2]);
                 eprintln!(
-                    "A/B d128 {qh}/{kvh} seq={seq} {mode}: min {:.3} médiane {:.3} max {:.3} ms",
+                    "A/B d128 {qh}/{kvh} seq={seq} {mode}: min {:.3} median {:.3} max {:.3} ms",
                     times[0] * 1e3,
                     times[times.len() / 2] * 1e3,
                     times[times.len() - 1] * 1e3
@@ -436,21 +455,21 @@ fn causal_attention_generic_nax_ab() -> Result<()> {
                         shape: p.shape,
                     });
             }
-            let gap = assert_attention_close(&outputs[0], &outputs[1], "A/B f32 naïf/NAX");
-            eprintln!("A/B gain {:.2}×, écart {gap:e}", medians[0] / medians[1]);
+            let gap = assert_attention_close(&outputs[0], &outputs[1], "A/B f32 naive/NAX");
+            eprintln!("A/B gain {:.2}x, gap {gap:e}", medians[0] / medians[1]);
         }
     }
     Ok(())
 }
 
-/// À lancer dans deux processus distincts : NAX=0 puis STEEL_D256=0.
+/// To run in two distinct processes: NAX=0 then STEEL_D256=0.
 #[test]
-#[ignore = "validation explicite des kill-switches"]
+#[ignore = "explicit validation of the kill-switches"]
 fn causal_attention_generic_kill_switch() -> Result<()> {
     assert!(
         !crate::runtime_flags::prefill_attn_nax_enabled()
             || !crate::runtime_flags::prefill_attn_steel_d256_enabled(),
-        "désactiver NAX ou STEEL_D256 pour cet oracle"
+        "disable NAX or STEEL_D256 for this oracle"
     );
     let executor = MetalExecutor::new()?;
     for (qh, kvh) in [(32, 8), (32, 4), (64, 8)] {
