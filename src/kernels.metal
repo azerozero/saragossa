@@ -5601,18 +5601,22 @@ kernel void affine_gather_qmv_fast_u3_gs64_f32(
     }
 }
 
-kernel void affine_gather_qmv_fast_u4_gs64_f32(
-    device const float* lhs [[buffer(0)]],
-    device const uint* packed [[buffer(1)]],
-    device const bfloat* scales [[buffer(2)]],
-    device const bfloat* biases [[buffer(3)]],
-    device const uint* expert_indices [[buffer(4)]],
-    device float* out [[buffer(5)]],
-    constant uint4& dims [[buffer(6)]],
-    constant uint4& quant [[buffer(7)]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]],
-    uint2 tile [[threadgroup_position_in_grid]]
+// Shared by the plain kernel and its `_ordered` twin (slot read from
+// `slot_order`): per slot the same lanes and operations, so the same bits.
+template <bool ORDERED>
+static inline void affine_gather_qmv_fast_u4_gs64_f32_body(
+    device const float* lhs,
+    device const uint* packed,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device const uint* expert_indices,
+    device float* out,
+    constant uint4& dims,
+    constant uint4& quant,
+    uint simd_gid,
+    uint simd_lid,
+    uint2 tile,
+    device const uint* slot_order
 ) {
     // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
     // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
@@ -5624,12 +5628,13 @@ kernel void affine_gather_qmv_fast_u4_gs64_f32(
     const uint packed_cols = dims.w;
     const uint groups = quant.z;
     const uint lhs_rows = quant.w;
-    const uint slot = tile.x;
+    const uint slot_index = tile.x;
     const uint results_per_simdgroup = 4u;
     const uint row_base = tile.y * 8u + simd_gid * results_per_simdgroup;
-    if (slot >= topk || row_base >= out_dim) {
+    if (slot_index >= topk || row_base >= out_dim) {
         return;
     }
+    const uint slot = ORDERED ? slot_order[slot_index] : slot_index;
 
     const uint expert = expert_indices[slot];
     uint lhs_row = 0u;
@@ -5695,6 +5700,41 @@ kernel void affine_gather_qmv_fast_u4_gs64_f32(
             out[(slot * out_dim) + row_base + row] = reduced;
         }
     }
+}
+
+kernel void affine_gather_qmv_fast_u4_gs64_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* biases [[buffer(3)]],
+    device const uint* expert_indices [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint4& dims [[buffer(6)]],
+    constant uint4& quant [[buffer(7)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    affine_gather_qmv_fast_u4_gs64_f32_body<false>(lhs, packed, scales, biases, expert_indices, out, dims, quant, simd_gid, simd_lid, tile, nullptr);
+}
+
+// Same body with the slots visited in `slot_order` (sorted by expert by the
+// caller): threadgroups that run together read the same expert weights.
+kernel void affine_gather_qmv_fast_u4_gs64_ordered_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* biases [[buffer(3)]],
+    device const uint* expert_indices [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint4& dims [[buffer(6)]],
+    constant uint4& quant [[buffer(7)]],
+    device const uint* slot_order [[buffer(8)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    affine_gather_qmv_fast_u4_gs64_f32_body<true>(lhs, packed, scales, biases, expert_indices, out, dims, quant, simd_gid, simd_lid, tile, slot_order);
 }
 
 kernel void affine_gather_qmv_fast_u8_gs64_f32(
@@ -6692,22 +6732,26 @@ kernel void affine_gather_gate_up_swiglu_fast_u3_gs64_f32(
     }
 }
 
-kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_f32(
-    device const float* lhs [[buffer(0)]],
-    device const uint* gate_packed [[buffer(1)]],
-    device const bfloat* gate_scales [[buffer(2)]],
-    device const bfloat* gate_biases [[buffer(3)]],
-    device const uint* up_packed [[buffer(4)]],
-    device const bfloat* up_scales [[buffer(5)]],
-    device const bfloat* up_biases [[buffer(6)]],
-    device const uint* expert_indices [[buffer(7)]],
-    device float* out [[buffer(8)]],
-    constant uint4& dims [[buffer(9)]],
-    constant uint4& quant [[buffer(10)]],
-    constant uint& activation [[buffer(11)]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]],
-    uint2 tile [[threadgroup_position_in_grid]]
+// Shared by the plain kernel and its `_ordered` twin (slot read from
+// `slot_order`): per slot the same lanes and operations, so the same bits.
+template <bool ORDERED>
+static inline void affine_gather_gate_up_swiglu_fast_u4_gs64_f32_body(
+    device const float* lhs,
+    device const uint* gate_packed,
+    device const bfloat* gate_scales,
+    device const bfloat* gate_biases,
+    device const uint* up_packed,
+    device const bfloat* up_scales,
+    device const bfloat* up_biases,
+    device const uint* expert_indices,
+    device float* out,
+    constant uint4& dims,
+    constant uint4& quant,
+    constant uint& activation,
+    uint simd_gid,
+    uint simd_lid,
+    uint2 tile,
+    device const uint* slot_order
 ) {
     // NOTE: contrat du qmv u4 gs64 (O1 rows_exact, oracle CPU f32) : produits en
     // fma() explicites, `r = fma(scale, accum, fma(sum, bias, r))`, contraction
@@ -6719,12 +6763,13 @@ kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_f32(
     const uint packed_cols = dims.w;
     const uint groups = quant.z;
     const uint lhs_rows = quant.w;
-    const uint slot = tile.x;
+    const uint slot_index = tile.x;
     const uint results_per_simdgroup = 4u;
     const uint row_base = tile.y * 8u + simd_gid * results_per_simdgroup;
-    if (slot >= topk || row_base >= out_dim) {
+    if (slot_index >= topk || row_base >= out_dim) {
         return;
     }
+    const uint slot = ORDERED ? slot_order[slot_index] : slot_index;
 
     const uint expert = expert_indices[slot];
     uint lhs_row = 0u;
@@ -6822,6 +6867,49 @@ kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_f32(
             out[(slot * out_dim) + row_base + row] = activated * up;
         }
     }
+}
+
+kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* gate_packed [[buffer(1)]],
+    device const bfloat* gate_scales [[buffer(2)]],
+    device const bfloat* gate_biases [[buffer(3)]],
+    device const uint* up_packed [[buffer(4)]],
+    device const bfloat* up_scales [[buffer(5)]],
+    device const bfloat* up_biases [[buffer(6)]],
+    device const uint* expert_indices [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    constant uint4& dims [[buffer(9)]],
+    constant uint4& quant [[buffer(10)]],
+    constant uint& activation [[buffer(11)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    affine_gather_gate_up_swiglu_fast_u4_gs64_f32_body<false>(lhs, gate_packed, gate_scales, gate_biases, up_packed, up_scales, up_biases, expert_indices, out, dims, quant, activation, simd_gid, simd_lid, tile, nullptr);
+}
+
+// Same body with the slots visited in `slot_order` (sorted by expert by the
+// caller): threadgroups that run together read the same expert weights.
+kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* gate_packed [[buffer(1)]],
+    device const bfloat* gate_scales [[buffer(2)]],
+    device const bfloat* gate_biases [[buffer(3)]],
+    device const uint* up_packed [[buffer(4)]],
+    device const bfloat* up_scales [[buffer(5)]],
+    device const bfloat* up_biases [[buffer(6)]],
+    device const uint* expert_indices [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    constant uint4& dims [[buffer(9)]],
+    constant uint4& quant [[buffer(10)]],
+    constant uint& activation [[buffer(11)]],
+    device const uint* slot_order [[buffer(12)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    affine_gather_gate_up_swiglu_fast_u4_gs64_f32_body<true>(lhs, gate_packed, gate_scales, gate_biases, up_packed, up_scales, up_biases, expert_indices, out, dims, quant, activation, simd_gid, simd_lid, tile, slot_order);
 }
 
 kernel void affine_gather_gate_up_swiglu_fast_u8_gs64_f32(

@@ -1438,6 +1438,15 @@ pub(crate) fn moe_verify_tail_level() -> u8 {
     })
 }
 
+/// Routed u4 gather of the row verify MoE with the slots sorted by expert
+/// (`SARAGOSSA_RUST_MOE_SLOT_ORDER`, default on; `=0` keeps the slot order).
+/// Same bits either way: only the order of the threadgroups changes.
+#[cfg(gpu_metal)]
+pub(crate) fn moe_slot_order_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_SLOT_ORDER", true))
+}
+
 /// Lignes maximales pour le gate+up+SwiGLU partagé fusionné de la vérification
 /// (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`) : un threadgroup par ligne
 /// relit les poids partagés, au-delà le qmm2/skinny (lecture unique) reprend.
