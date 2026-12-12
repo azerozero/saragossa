@@ -130,7 +130,8 @@ fn dense_stage(
         executor.encode_matmul_weight_buffers(e, &input, m, k, &target, &output, false)?;
         // Reuse the production quantized activations and bindings to inspect
         // the integer core, without replacing the float output or epilogue.
-        e.set_compute_pipeline_state(&executor.na_int8_pipeline("gemm_nax_w8a8_core")?);
+        let pso = executor.na_int8_pipeline("gemm_nax_w8a8_core")?;
+        e.set_compute_pipeline_state(&pso);
         e.set_buffer(6, Some(&core), 0);
         e.dispatch_thread_groups(
             MTLSize::new(n.div_ceil(128) as u64, m.div_ceil(64) as u64, 1),
@@ -327,22 +328,22 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
             let production_m = ((m * top_k).div_ceil(64) + experts) * 64;
             let production_perm = download::<u32>(
                 &executor,
-                &executor.private_u32_buffer(production_m, "int8_route_perm")?,
+                &*executor.private_u32_buffer(production_m, "int8_route_perm")?,
                 production_m,
             )?;
             let production_hidden = download::<f32>(
                 &executor,
-                &executor.private_f32_buffer(production_m * k, "int8_expert_hidden")?,
+                &*executor.private_f32_buffer(production_m * k, "int8_expert_hidden")?,
                 production_m * k,
             )?;
             let production_gate = download::<f32>(
                 &executor,
-                &executor.private_f32_buffer(production_m * k, "int8_expert_gate")?,
+                &*executor.private_f32_buffer(production_m * k, "int8_expert_gate")?,
                 production_m * k,
             )?;
             let production_up = download::<f32>(
                 &executor,
-                &executor.private_f32_buffer(production_m * k, "int8_expert_up")?,
+                &*executor.private_f32_buffer(production_m * k, "int8_expert_up")?,
                 production_m * k,
             )?;
             for (row, &slot) in production_perm
@@ -496,7 +497,8 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                     } else {
                         "gemm_nax_w4a8_grouped_core"
                     };
-                    e.set_compute_pipeline_state(&executor.na_int8_pipeline(name)?);
+                    let pso = executor.na_int8_pipeline(name)?;
+                    e.set_compute_pipeline_state(&pso);
                     e.set_buffer(9, Some(&core), 0);
                     e.dispatch_thread_groups(
                         MTLSize::new(k.div_ceil(128) as u64, (padded / 64) as u64, 1),

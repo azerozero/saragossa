@@ -592,3 +592,12 @@ impl MetalMoeSharedWeights {
 
 #[cfg(test)]
 mod tests;
+
+impl std::fmt::Debug for Int8Weights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Int8Weights")
+            .field("dense", &self.dense.len())
+            .field("moe", &self.moe.len())
+            .finish()
+    }
+}
