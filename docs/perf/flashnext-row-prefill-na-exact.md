@@ -105,3 +105,42 @@ first; if they do not fit, the chunk halves down to 16 rows, then the prefill
 fails with a memory guard error. The row buffers grow
 with the chunk; the QSA block scores are `rows × capacity / 4` f32, about
 268 MB at 1024 rows for a 256k context.
+
+## Opt-in fast mode: grouped bf16 MoE (`SARAGOSSA_QWEN4_PREFILL_COOP=1`)
+
+Off by default and **not exact**. With the flag, the routed experts of the
+row prefill run on the grouped bf16 NAX kernels instead of the row-exact
+gather: rows are sorted by expert, and the u4 weights are dequantized to bf16
+per tile. The shared expert keeps its usual matmul. Without the grouped
+kernels (no MPP), the flag has no effect. It is for users who choose prefill speed over
+closeness to the exact path. Decode is unchanged.
+
+K2 at 1024 rows with the flag on (main d3e18108 + flag, M5 Max, 12 Dec 2026).
+Bounds as in the K2 table above:
+
+| prompt | KL(f32b‖X) | bound | agree X | bound | KL(metal‖X) | floor | K2 |
+|---|---|---|---|---|---|---|---|
+| court | 0.004417 | 0.057821 | 125 | 120 | 0.006021 | 0.003840 | fail |
+| moyen | 0.019406 | 0.019932 | 118 | 118 | 0.016430 | 0.019932 | pass |
+| code | 0.009694 | 0.030370 | 125 | 121 | 0.010617 | 0.004877 | fail |
+| long | 0.004094 | 0.015294 | 126 | 125 | 0.004615 | 0.003653 | fail |
+
+The mode stays within the accepted baselines on distance to the f32 target
+and on argmax agreement on all four prompts. It fails the closeness check to
+the exact path (`KL(metal‖X) <= floor`) on `court`, `code` and `long`. At 256
+rows on an earlier stack (bcb76e89) it also failed `moyen` on
+`KL(f32b‖X)` (0.02062 > 0.01993).
+
+Speed: paired bench with the flag on (A) against off (B), same binary, 1024
+rows, 3 ABBA blocks per size:
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, exact (off) | 6.056 | 48.975 |
+| prefill s, coop (on) | 4.285 | 32.929 |
+| speed (median of blocks) | 1.41x | 1.50x |
+| block range | 1.412-1.412 | 1.490-1.502 |
+| peak footprint (GB) | 24.25 → 24.26 | 25.42 → 25.42 |
+
+The 128 greedy ids after the prompt were identical with the flag on and off,
+at both sizes.

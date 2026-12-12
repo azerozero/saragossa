@@ -39,9 +39,10 @@ use crate::{InferError, Result};
 // (`guarded_prefill_rows`).
 const DEFAULT_PREFILL_ROWS: usize = 1024;
 
-/// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed and shared MoE of the
-/// row prefill run on the grouped bf16 NAX kernels instead of the row-exact
-/// gather. Faster, not exact: it fails the K2 criterion
+/// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed experts of the row
+/// prefill run on the grouped bf16 NAX kernels instead of the row-exact gather
+/// (the shared expert keeps its matmul); without those kernels (no MPP) the
+/// gather stays. Faster, not exact: it fails the K2 criterion
 /// (docs/perf/flashnext-row-prefill-na-exact.md), so it stays off by default.
 fn prefill_coop_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -570,7 +571,7 @@ impl FlashNextSession {
                 &buffers.x,
             )?;
             let encoder = encoders.at(Brick::Moe)?;
-            if prefill_coop_enabled() && layer.moe.coop_compatible() {
+            if prefill_coop_enabled() && self.executor.shared_rows_coop_ready(&layer.moe) {
                 // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
                 self.executor.encode_moe_shared_rows_coop(
                     encoder,
