@@ -27,16 +27,18 @@ use crate::{InferError, Result};
 /// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
 // NOTE: The row encode runs in a row-exact matmul scope, where the exact NA
-// GEMM (b) is the default from 32 rows. With the NA off
-// (`SARAGOSSA_RUST_NA_EXACT=off`) or below 32 rows per chunk, the full state
-// is bit-identical to the replay at any chunk size (checked at 16 to 2048
-// rows). With b, the logits of the K2 prompts are byte-equal at 256, 512,
-// 1024 and 2048 rows, and K2 passes (docs/perf/flashnext-row-prefill-na-exact.md).
+// GEMM (b) is the default from 32 rows. With dense Steel off
+// (`SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0`), turning the NA off
+// (`SARAGOSSA_RUST_NA_EXACT=off`) or using fewer than 32 rows per chunk makes
+// the full state bit-identical to the replay (checked at 16 to 2048 rows).
+// With dense Steel off and b, the logits of the K2 prompts are byte-equal at
+// 256, 512, 1024 and 2048 rows, and K2 passes
+// (docs/perf/flashnext-row-prefill-na-exact.md).
 // 1024 was selected by screening 512/1024/2048 against 256, then confirmed
 // against 256 in a paired bench: 1.05x at 4096 and 1.06x at 32768 tokens,
 // +0.7 GB peak footprint (M5 Max). Rows 16 (the previous default) restore the
-// replay bits. Under memory pressure the chunk halves down to 16 rows
-// (`guarded_prefill_rows`).
+// replay bits with dense Steel off. Under memory pressure the chunk halves
+// down to 16 rows (`guarded_prefill_rows`).
 const DEFAULT_PREFILL_ROWS: usize = 1024;
 
 /// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed experts of the row

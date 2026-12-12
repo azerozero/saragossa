@@ -5444,12 +5444,14 @@ fn qwen4_routing_proof() -> DiagResult {
 /// `prefill_with_rows` on the sequence minus its last id is compared bit for
 /// bit with the token-by-token replay, then the logits of a step on the last
 /// id. Prints the result per chunk size and fails on any difference. The
-/// exact NA GEMM (the row prefill default, gated by K2) is turned off here:
-/// identity holds for the row-exact kernels only.
+/// exact NA GEMM and dense Steel attention (row prefill defaults, gated by
+/// K2) are turned off here: identity holds for the row-exact kernels only.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS"]
 fn qwen4_prefill_rows_match_replay() -> DiagResult {
-    crate::metal_backend::with_na_exact_variant(None, qwen4_prefill_rows_match_replay_off)
+    crate::metal_backend::with_na_exact_variant(None, || {
+        super::qsa_rows::with_qsa_dense_steel(false, qwen4_prefill_rows_match_replay_off)
+    })
 }
 
 fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
