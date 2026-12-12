@@ -13,16 +13,22 @@
 //! In dynamic mode (the default, `serve.auto_yield_dynamic`), the low share
 //! follows the GPU activity of other processes: `100 - theirs - 10`, clamped
 //! to 10..=50 (see [`dynamic_share`]), averaged over [`WINDOW`] seconds because
-//! the signal is spiky. The measure comes from `ioreg`: the
-//! `accumulatedGPUTime` of each `AGXDeviceUserClient` client, per pid, with
-//! our own pid excluded. Rejected after measurement: IOAccelerator's
+//! the signal is spiky. The measure is the `accumulatedGPUTime` of each
+//! `AGXDeviceUserClient` client, per pid, with our own pid excluded, read
+//! in process through IOKit ([`gpu_time`]; the former `ioreg` child cost
+//! about 10 ms of CPU per sample). Rejected after measurement: IOAccelerator's
 //! `Device Utilization %` minus the `GPUStartTime..GPUEndTime` time of our
 //! command buffers. That time includes the slices where the GPU serves
 //! others, so the subtraction is wrong under contention and the share
 //! oscillated between 14 and 80 % external for a constant load. Without a
-//! measure (no ioreg), the starting share `serve.auto_yield_share` stays in
-//! place.
-//! `serve.auto_yield_share` reste en place.
+//! measure, the starting share `serve.auto_yield_share` stays in place.
+//!
+//! Adaptive mode (`serve.auto_yield_adaptive`, opt-in) is work-conserving: it
+//! ignores keyboard and mouse input and samples the other processes' GPU
+//! time every second, all the time. One sample at or above [`BUSY`] lowers
+//! the share at once to the dynamic share (10..=50); the configured share
+//! comes back only after [`WINDOW`] samples below [`BUSY`]. A missing
+//! measure falls back to `serve.auto_yield_share`, as in dynamic mode.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -37,6 +43,8 @@ pub(super) struct AutoYield {
     pub(super) idle: Duration,
     /// Share adjusted to the GPU activity of other processes.
     pub(super) dynamic: bool,
+    /// Yield only while another process uses the GPU, whatever the input.
+    pub(super) adaptive: bool,
 }
 
 /// Within this delay since the last input, the user is active.
@@ -52,6 +60,11 @@ const MARGIN: f64 = 10.0;
 const HYSTERESIS: u8 = 5;
 /// Averaged samples, one per [`POLL`].
 const WINDOW: usize = 5;
+/// External GPU use (%) from which another process counts as busy in
+/// adaptive mode.
+// ponytail: fixed threshold above WindowServer's compositor baseline while
+// typing; calibrate it with the foreground-smoothness harness.
+const BUSY: f64 = 5.0;
 
 struct State {
     /// Share from launch or the last SIGHUP.
@@ -120,6 +133,8 @@ fn step(config: AutoYield, low: u8, since_input: Duration) -> Option<bool> {
 /// only changes by at least [`HYSTERESIS`] points, except to reach a bound.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn dynamic_share(external: f64, current: u8) -> u8 {
+    // A fallback share outside the bounds must not survive by hysteresis.
+    let current = current.clamp(DYNAMIC_MIN, DYNAMIC_MAX);
     let target = (100.0 - external - MARGIN)
         .round()
         .clamp(f64::from(DYNAMIC_MIN), f64::from(DYNAMIC_MAX)) as u8;
@@ -170,7 +185,78 @@ impl Controller {
     }
 }
 
-/// One thread iteration: `measure` (an `ioreg` reading) is only called while
+/// Adaptive mode: the share only drops while another process uses the GPU.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Adaptive {
+    window: VecDeque<f64>,
+    /// Low share while yielding, `None` at the configured share.
+    share: Option<u8>,
+    /// Share used when the measure is missing.
+    fallback: u8,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Adaptive {
+    fn new(fallback: u8) -> Self {
+        Self {
+            window: VecDeque::with_capacity(WINDOW),
+            share: None,
+            fallback,
+        }
+    }
+
+    /// Adds a sample. A busy sample yields at once (rising edge); the
+    /// configured share returns after a full window of idle samples
+    /// (falling edge); in between, the low share follows the mean. Without a
+    /// measure, the window empties and the fallback share applies: never
+    /// 100 % on a stale measure.
+    fn push(&mut self, external: Option<f64>) -> Option<u8> {
+        let Some(external) = external else {
+            self.window.clear();
+            self.share = Some(self.fallback);
+            return self.share;
+        };
+        if self.window.len() == WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(external);
+        let mean = self.window.iter().sum::<f64>() / self.window.len() as f64;
+        let peak = self.window.iter().copied().fold(0.0, f64::max);
+        self.share = if external >= BUSY {
+            Some(dynamic_share(
+                external.max(mean),
+                self.share.unwrap_or(DYNAMIC_MAX),
+            ))
+        } else if self.window.len() == WINDOW && peak < BUSY {
+            None
+        } else {
+            self.share.map(|current| dynamic_share(mean, current))
+        };
+        self.share
+    }
+}
+
+/// Publishes the adaptive low share (`None`: configured share); `true` if
+/// the effective state changed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn apply_adaptive(low: Option<u8>) -> bool {
+    let mut state = lock();
+    let yielding = low.is_some();
+    let low = low.unwrap_or(100);
+    let changed = yielding != state.yielding || (yielding && low != state.low);
+    if changed {
+        saragossa::set_gpu_duty_share(if yielding {
+            state.configured.min(low)
+        } else {
+            state.configured
+        });
+    }
+    state.low = low;
+    state.yielding = yielding;
+    changed
+}
+
+/// One thread iteration: `measure` (a GPU time reading) is only called while
 /// yielding dynamically, then the state flips or not. Returns `Some(state)` on a flip;
 /// the window then restarts from the starting share.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -212,6 +298,46 @@ fn tick(
 
 /// Starts the yielding thread (macOS only).
 pub(super) fn spawn(config: AutoYield) {
+    #[cfg(target_os = "macos")]
+    if config.adaptive {
+        eprintln!(
+            "saragossa serve auto-yield: adaptive, 10 to 50 % while another process uses \
+             the GPU (>= {BUSY} %), configured share otherwise"
+        );
+        let spawned = std::thread::Builder::new()
+            .name("auto-yield".into())
+            .spawn(move || {
+                let mut adaptive = Adaptive::new(config.share);
+                let mut sampler = Sampler::new();
+                // Reference reading: the first comparison is one POLL later.
+                let _ = sampler.external();
+                loop {
+                    std::thread::sleep(POLL);
+                    let external = sampler.external();
+                    let share = adaptive.push(external);
+                    if apply_adaptive(share) {
+                        match (share, external) {
+                            (None, _) => eprintln!(
+                                "saragossa serve auto-yield: configured share restored \
+                                 (GPU idle)"
+                            ),
+                            (Some(share), Some(external)) => eprintln!(
+                                "saragossa serve auto-yield: share {share} % \
+                                 (external GPU {external:.0} %)"
+                            ),
+                            (Some(share), None) => eprintln!(
+                                "saragossa serve auto-yield: share {share} % \
+                                 (GPU measurement unavailable)"
+                            ),
+                        }
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            eprintln!("saragossa serve auto-yield: thread not started: {error}");
+        }
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         eprintln!(
@@ -268,16 +394,16 @@ fn since_input() -> Duration {
 /// Cumulative GPU time (ns) per `AGXDeviceUserClient` client: (pid, registry id).
 type ClientTimes = HashMap<(u32, u64), u64>;
 
-/// Maximum delay of an `ioreg` reading (about twenty ms normally).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const IOREG_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "FFI IOKit: reads the per-client GPU time")]
+mod gpu_time;
 
 /// Minimum interval between two compared readings: below it, dividing by
 /// a near-zero time would amplify noise up to 100 %.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// GPU use of other processes between two `ioreg` readings.
+/// GPU use of other processes between two readings.
 #[cfg(target_os = "macos")]
 struct Sampler {
     last: Option<(ClientTimes, std::time::Instant)>,
@@ -289,11 +415,10 @@ impl Sampler {
         Self { last: None }
     }
 
-    /// `None` if `ioreg` fails, there is no reference reading, or the reference
-    /// is less than [`MIN_SAMPLE_INTERVAL`] old (it is then kept). Both
-    /// readings are dated at the same point, after `ioreg`.
+    /// `None` if the reading fails, there is no reference reading, or the
+    /// reference is less than [`MIN_SAMPLE_INTERVAL`] old (it is then kept).
     fn external(&mut self) -> Option<f64> {
-        let Some(current) = gpu_time_snapshot() else {
+        let Some(current) = gpu_time::snapshot() else {
             self.last = None;
             return None;
         };
@@ -313,105 +438,6 @@ impl Sampler {
         }
         external
     }
-}
-
-#[cfg(target_os = "macos")]
-fn gpu_time_snapshot() -> Option<ClientTimes> {
-    let mut command = std::process::Command::new("/usr/sbin/ioreg");
-    command.args(["-r", "-c", "AGXDeviceUserClient", "-d", "1", "-w0"]);
-    let stdout = output_within(command, IOREG_TIMEOUT)?;
-    gpu_time_by_client(&String::from_utf8_lossy(&stdout))
-}
-
-/// Standard output of a command that succeeded in time, otherwise `None`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn output_within(mut command: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
-    use std::process::Stdio;
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    collect_within(child, timeout)
-}
-
-/// Waits for `child` at most `timeout`; beyond that, or if the reader thread
-/// does not start, the child is killed then reaped. The thread reads the output so
-/// that a full pipe does not block the child.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn collect_within(mut child: std::process::Child, timeout: Duration) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let abort = |child: &mut std::process::Child| {
-        let _ = child.kill();
-        let _ = child.wait();
-        None
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        return abort(&mut child);
-    };
-    let reader = std::thread::Builder::new()
-        .name("auto-yield-ioreg".into())
-        .spawn(move || {
-            let mut buffer = Vec::new();
-            stdout.read_to_end(&mut buffer).map(|_| buffer)
-        });
-    let Ok(reader) = reader else {
-        return abort(&mut child);
-    };
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = reader.join().ok()?.ok()?;
-                return status.success().then_some(output);
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // NOTE: the reader thread ends when the pipe closes.
-            _ => return abort(&mut child),
-        }
-    }
-}
-
-/// Cumulative GPU time (`accumulatedGPUTime`, ns) of each client: a block
-/// `+-o AGXDeviceUserClient <class …, id 0x…>` carries its `IOUserClientCreator`.
-/// `None` if no client is recognized: measure unavailable, not an idle GPU
-/// (WindowServer always has a client).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn gpu_time_by_client(ioreg: &str) -> Option<ClientTimes> {
-    const PID: &str = "\"IOUserClientCreator\" = \"pid ";
-    const TIME: &str = "\"accumulatedGPUTime\"=";
-    const ID: &str = ", id 0x";
-    let digits = |text: &str, radix: u32| -> Option<u64> {
-        let end = text
-            .find(|c: char| !c.is_digit(radix))
-            .unwrap_or(text.len());
-        u64::from_str_radix(&text[..end], radix).ok()
-    };
-    let mut times = HashMap::new();
-    for client in ioreg.split("+-o ").skip(1) {
-        let header = client.lines().next().unwrap_or_default();
-        let id = header
-            .find(ID)
-            .and_then(|at| digits(&header[at + ID.len()..], 16));
-        let pid = client
-            .find(PID)
-            .and_then(|at| digits(&client[at + PID.len()..], 10))
-            .and_then(|pid| u32::try_from(pid).ok());
-        let (Some(id), Some(pid)) = (id, pid) else {
-            continue;
-        };
-        let counters: Vec<u64> = client
-            .match_indices(TIME)
-            .filter_map(|(at, _)| digits(&client[at + TIME.len()..], 10))
-            .collect();
-        if !counters.is_empty() {
-            times.insert((pid, id), counters.iter().sum());
-        }
-    }
-    (!times.is_empty()).then_some(times)
 }
 
 /// Share of the elapsed time (`elapsed`) spent on the GPU by processes
@@ -466,6 +492,7 @@ mod tests {
             share: 25,
             idle: Duration::from_secs(60),
             dynamic: false,
+            adaptive: false,
         };
         let secs = Duration::from_secs;
         set_configured(80);
@@ -519,6 +546,10 @@ mod tests {
         // A bound is reached even within 5 points.
         assert_eq!(dynamic_share(38.0, 48), 50);
         assert_eq!(dynamic_share(81.0, 12), 10);
+        // A fallback above the cap is clamped even within the hysteresis
+        // (48 is within 5 points of the clamped 50, so 50 stays).
+        assert_eq!(dynamic_share(42.0, 51), 50);
+        assert_eq!(dynamic_share(0.0, 80), 50);
 
         // Sliding average: nothing before the window is full, a spike is diluted.
         let mut controller = Controller::new(25);
@@ -546,31 +577,8 @@ mod tests {
 
     #[test]
     fn external_gpu_time_excludes_the_engine_and_new_processes() {
-        // ioreg key order is arbitrary: AppUsage before or after the pid.
-        let ioreg = r#"+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1a, !registered>
-    {
-      "AppUsage" = ({"API"="Metal","accumulatedGPUTime"=100},{"API"="Metal","accumulatedGPUTime"=20})
-      "IOUserClientCreator" = "pid 7, game"
-    }
-+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1b, !registered>
-    {
-      "IOUserClientCreator" = "pid 7, game"
-      "AppUsage" = ({"API"="Metal","lastSubmittedTime"=5,"accumulatedGPUTime"=30})
-    }
-+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x2c, !registered>
-    {
-      "IOUserClientCreator" = "pid 9, saragossa"
-      "AppUsage" = ({"API"="Metal","accumulatedGPUTime"=500})
-    }
-+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x3d, !registered>
-    {
-      "AppUsage" = ()
-    }"#;
-        let before = gpu_time_by_client(ioreg).expect("clients");
-        assert_eq!(
-            before,
-            HashMap::from([((7, 0x1a), 120), ((7, 0x1b), 30), ((9, 0x2c), 500)])
-        );
+        // Pid 7 (two clients), the engine (pid 9).
+        let before = HashMap::from([((7, 0x1a), 120), ((7, 0x1b), 30), ((9, 0x2c), 500)]);
         let mut after = before.clone();
         after.insert((7, 0x1a), 120 + 600_000_000);
         after.insert((9, 0x2c), 500 + 900_000_000);
@@ -611,56 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn unrecognised_ioreg_output_is_unavailable_not_idle() {
-        assert_eq!(gpu_time_by_client(""), None);
-        assert_eq!(gpu_time_by_client("+-o IOService  <class IOService>"), None);
-        let no_counter = "+-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1a>\n  \"IOUserClientCreator\" = \"pid 7, game\"\n  \"AppUsage\" = ()";
-        assert_eq!(gpu_time_by_client(no_counter), None);
-    }
-
-    // Utilise /bin/sleep, /bin/ps et /bin/echo : absents sous Windows.
-    #[cfg(unix)]
-    #[test]
-    fn slow_collector_is_killed_and_reaped_at_the_deadline() {
-        use std::process::{Command, Stdio};
-        let child = Command::new("/bin/sleep")
-            .arg("5")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sleep");
-        let pid = child.id().to_string();
-        let started = std::time::Instant::now();
-        assert_eq!(collect_within(child, Duration::from_millis(100)), None);
-        let elapsed = started.elapsed();
-        assert!(
-            (Duration::from_millis(100)..Duration::from_millis(400)).contains(&elapsed),
-            "{elapsed:?}"
-        );
-        // Reaped: neither alive nor zombie, `ps` no longer finds it.
-        let ps = Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid])
-            .output()
-            .expect("ps");
-        assert!(
-            !ps.status.success(),
-            "{}",
-            String::from_utf8_lossy(&ps.stdout)
-        );
-        assert!(ps.stdout.is_empty());
-
-        let mut echo = Command::new("/bin/echo");
-        echo.arg("ok");
-        assert_eq!(
-            output_within(echo, Duration::from_secs(5)).as_deref(),
-            Some(&b"ok\n"[..])
-        );
-        assert_eq!(
-            output_within(Command::new("/usr/bin/false"), Duration::from_secs(5)),
-            None
-        );
-    }
-
-    #[test]
     fn fixed_mode_never_measures() {
         let _serial = super::super::reload::TEST_LOCK
             .lock()
@@ -681,6 +639,7 @@ mod tests {
             share: 25,
             idle: Duration::from_secs(60),
             dynamic: false,
+            adaptive: false,
         };
         let calls = std::cell::Cell::new(0);
         let measure = || {
@@ -693,7 +652,7 @@ mod tests {
         for _ in 0..WINDOW + 2 {
             assert_eq!(tick(fixed, &mut controller, active, measure), None);
         }
-        assert_eq!(calls.get(), 0, "ioreg launched in fixed mode");
+        assert_eq!(calls.get(), 0, "GPU measured in fixed mode");
         assert_eq!(saragossa::gpu_share(), 25);
         // In dynamic mode, the same loop measures on every yielding iteration.
         let dynamic = AutoYield {
@@ -705,5 +664,143 @@ mod tests {
         }
         assert_eq!(calls.get(), WINDOW);
         assert_eq!(saragossa::gpu_share(), 50, "GPU libre");
+    }
+
+    #[test]
+    fn adaptive_yields_at_once_and_restores_after_an_idle_window() {
+        let mut adaptive = Adaptive::new(25);
+        // Idle GPU (WindowServer baseline under the threshold): never yields.
+        for _ in 0..2 * WINDOW {
+            assert_eq!(adaptive.push(Some(2.0)), None);
+        }
+        // Rising edge: one busy sample is enough, capped like dynamic mode.
+        assert_eq!(adaptive.push(Some(60.0)), Some(30), "100 - 60 - 10");
+        assert_eq!(adaptive.push(Some(95.0)), Some(10), "floor");
+        // Falling edge: only after a full window of idle samples.
+        for left in (1..WINDOW).rev() {
+            assert!(adaptive.push(Some(0.0)).is_some(), "{left} to go");
+        }
+        assert_eq!(adaptive.push(Some(0.0)), None, "configured share");
+        // A light but busy client (5 %) still caps the share at 50.
+        assert_eq!(adaptive.push(Some(BUSY)), Some(50));
+        // While yielding, idle samples do not raise the share above the cap.
+        assert_eq!(adaptive.push(Some(1.0)), Some(50));
+    }
+
+    #[test]
+    fn adaptive_falls_back_without_a_measure() {
+        let mut adaptive = Adaptive::new(25);
+        assert_eq!(adaptive.push(Some(0.0)), None);
+        assert_eq!(adaptive.push(None), Some(25), "never 100 % unmeasured");
+        // The window restarts: one idle sample does not restore the share.
+        assert_eq!(adaptive.push(Some(0.0)), Some(50), "cap, not 100");
+        for _ in 1..WINDOW {
+            adaptive.push(Some(0.0));
+        }
+        assert_eq!(adaptive.share, None);
+    }
+
+    #[test]
+    fn adaptive_share_never_exceeds_the_configured_one() {
+        let _serial = super::super::reload::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *lock() = State {
+                    configured: 100,
+                    low: 100,
+                    yielding: false,
+                };
+                saragossa::set_gpu_duty_share(100);
+            }
+        }
+        let _reset = Reset;
+        set_configured(80);
+        assert!(!apply_adaptive(None), "idle at the start: no change");
+        assert_eq!(saragossa::gpu_share(), 80);
+        assert!(apply_adaptive(Some(30)));
+        assert_eq!(saragossa::gpu_share(), 30);
+        assert!(!apply_adaptive(Some(30)));
+        set_configured(20);
+        assert_eq!(saragossa::gpu_share(), 20, "SIGHUP below the low share");
+        set_configured(90);
+        assert!(apply_adaptive(None));
+        assert_eq!(saragossa::gpu_share(), 90);
+    }
+
+    /// In-process read of the per-client GPU time: same clients as `ioreg`,
+    /// and its CPU cost (printed). Needs a GPU session (not a headless runner).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "reads the live IORegistry"]
+    fn in_process_gpu_time_matches_ioreg_and_is_cheap() {
+        let before = gpu_time::snapshot().expect("AGX clients");
+        let ioreg = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-c", "AGXDeviceUserClient", "-d", "1", "-w0"])
+            .output()
+            .expect("ioreg");
+        let after = gpu_time::snapshot().expect("AGX clients");
+        assert!(after.values().any(|&time| time > 0), "{after:?}");
+        // (pid, registry id) of each ioreg block, and whether it has a counter.
+        let text = String::from_utf8_lossy(&ioreg.stdout);
+        let mut listed = std::collections::HashSet::new();
+        let mut counted = std::collections::HashSet::new();
+        for block in text.split("+-o ").skip(1) {
+            let header = block.lines().next().unwrap_or_default();
+            let id = header
+                .split(", id 0x")
+                .nth(1)
+                .and_then(|rest| rest.split(',').next())
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+            let pid = block
+                .split("\"IOUserClientCreator\" = \"pid ")
+                .nth(1)
+                .and_then(|rest| rest.split(',').next())
+                .and_then(|pid| pid.parse::<u32>().ok());
+            if let (Some(pid), Some(id)) = (pid, id) {
+                listed.insert((pid, id));
+                if block.contains("\"accumulatedGPUTime\"=") {
+                    counted.insert((pid, id));
+                }
+            }
+        }
+        // Clients may come and go between the three reads: a client seen by
+        // both snapshots is listed by ioreg, and a counted ioreg client is in
+        // one of the snapshots.
+        for client in before.keys().filter(|client| after.contains_key(client)) {
+            assert!(listed.contains(client), "{client:?} not listed by ioreg");
+        }
+        for client in &counted {
+            assert!(
+                before.contains_key(client) || after.contains_key(client),
+                "{client:?} missed by the in-process read"
+            );
+        }
+        let snapshot = after;
+        let cpu = || {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: valid out pointer for getrusage on this thread.
+            #[allow(unsafe_code)]
+            let usage = unsafe {
+                libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+                usage.assume_init()
+            };
+            let micros = |t: libc::timeval| t.tv_sec as f64 * 1e6 + f64::from(t.tv_usec);
+            micros(usage.ru_utime) + micros(usage.ru_stime)
+        };
+        const SAMPLES: u32 = 200;
+        let (wall, before) = (std::time::Instant::now(), cpu());
+        for _ in 0..SAMPLES {
+            assert!(gpu_time::snapshot().is_some());
+        }
+        let per_sample = (cpu() - before) / f64::from(SAMPLES);
+        eprintln!(
+            "in-process sample: {per_sample:.0} us CPU, {:.0} us wall ({} clients)",
+            wall.elapsed().as_micros() as f64 / f64::from(SAMPLES),
+            snapshot.len()
+        );
+        assert!(per_sample < 2_000.0, "{per_sample} us per sample");
     }
 }

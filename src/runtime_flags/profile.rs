@@ -117,6 +117,9 @@ pub struct ServeSection {
     /// Yield share adjusted between 10 and 50 % from other processes' GPU
     /// activity (default `true`); `false` keeps the fixed `auto_yield_share`.
     pub auto_yield_dynamic: Option<bool>,
+    /// Equivalent of `--auto-yield-adaptive`: yields only while another
+    /// process uses the GPU, whatever the input (default `false`).
+    pub auto_yield_adaptive: Option<bool>,
     /// Idle seconds before giving back the configured share (default 60).
     pub auto_yield_idle_secs: Option<u64>,
     /// Equivalent of `--power`: `default`, `quiet`, `auto` (battery only) or `guarded`.
@@ -391,6 +394,12 @@ impl Profile {
                 Some("SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC"),
                 "true",
                 s.auto_yield_dynamic.map(|v| v.to_string()),
+            ),
+            r(
+                "serve.auto_yield_adaptive",
+                Some("SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE"),
+                "false",
+                s.auto_yield_adaptive.map(|v| v.to_string()),
             ),
             r(
                 "serve.auto_yield_idle_secs",

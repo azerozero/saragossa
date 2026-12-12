@@ -172,6 +172,10 @@ impl ServeArgs {
             "SARAGOSSA_SERVE_AUTO_YIELD",
             profile.serve.auto_yield.unwrap_or(false),
         );
+        let mut auto_yield_adaptive = saragossa::runtime_flags::env_flag(
+            "SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE",
+            profile.serve.auto_yield_adaptive.unwrap_or(false),
+        );
         // invariant: `Profile::validate` only admits valid modes and thresholds.
         let mut power = crate::power_mode::PowerConfig {
             mode: match profile.serve.power.as_deref() {
@@ -321,6 +325,10 @@ impl ServeArgs {
                         .map_err(|_| ServeError::args("--idle-unload-secs expects an integer"))?;
                 }
                 "--auto-yield" => auto_yield = true,
+                "--auto-yield-adaptive" => {
+                    auto_yield = true;
+                    auto_yield_adaptive = true;
+                }
                 "--power" => {
                     let value = next_value(&mut iter, "--power")?;
                     crate::power_mode::apply_flag(&mut power, "--power", &value)
@@ -397,13 +405,15 @@ impl ServeArgs {
             gpu_share,
             idle_unload_secs,
             // invariant: `Profile::validate` bounds the share to 10..=100 and the delay to >= 5.
-            auto_yield: auto_yield.then(|| super::auto_yield::AutoYield {
+            // The adaptive mode implies auto-yield from any source.
+            auto_yield: (auto_yield || auto_yield_adaptive).then(|| super::auto_yield::AutoYield {
                 share: profile.serve.auto_yield_share.unwrap_or(25) as u8,
                 idle: Duration::from_secs(profile.serve.auto_yield_idle_secs.unwrap_or(60)),
                 dynamic: saragossa::runtime_flags::env_flag(
                     "SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC",
                     profile.serve.auto_yield_dynamic.unwrap_or(true),
                 ),
+                adaptive: auto_yield_adaptive,
             }),
             power,
             prefix_ssd,
@@ -524,9 +534,13 @@ pub(super) fn help_text() -> String {
          lowers the GPU share while keyboard or mouse input is seen, and restores the \
          configured share after serve.auto_yield_idle_secs (60) idle seconds; output tokens \
          are unchanged, only timing. The share follows the GPU use of other processes \
-         (100 - theirs - 10, within 10..=50, ioreg average over 5 s); \
+         (100 - theirs - 10, within 10..=50, average over 5 s); \
          serve.auto_yield_dynamic = false (SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC=0) pins it to \
-         serve.auto_yield_share (25), also the starting and fallback share.\n\
+         serve.auto_yield_share (25), also the starting and fallback share. \
+         --auto-yield-adaptive (serve.auto_yield_adaptive, SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE, \
+         implies --auto-yield) ignores input and yields only while another process uses \
+         the GPU (>= 5 %, sampled every second): 10..=50 then, the configured share \
+         after 5 idle seconds.\n\
          Quiet mode (macOS Metal, opt-in): --power quiet (serve.power) lowers the GPU share \
          (10..=90) to keep the mean GPU temperature (SMC Tg*) under --power-temp-c (55) and \
          the mean system power (SMC PSTR, 5 s) under --power-watts (30), which kept the fans \
@@ -762,6 +776,7 @@ mod tests {
             share: 25,
             idle: Duration::from_secs(60),
             dynamic: true,
+            adaptive: false,
         });
         let mut cli = base.to_vec();
         cli.push("--auto-yield".into());
@@ -780,9 +795,33 @@ mod tests {
             share: 40,
             idle: Duration::from_secs(9),
             dynamic: false,
+            adaptive: false,
         });
         let parsed = ServeArgs::parse_with(&profile, base.to_vec()).expect("profil");
         assert_eq!(parsed.auto_yield, tuned);
+        // Adaptive mode: opt-in, implies auto-yield, by CLI, env or profile.
+        let adaptive = default.map(|config| AutoYield {
+            adaptive: true,
+            ..config
+        });
+        let mut cli = base.to_vec();
+        cli.push("--auto-yield-adaptive".into());
+        assert_eq!(ServeArgs::parse(cli).expect("cli").auto_yield, adaptive);
+        with_env("SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE", "1", || {
+            assert_eq!(
+                ServeArgs::parse(base.clone()).expect("env").auto_yield,
+                adaptive
+            );
+        });
+        let adaptive_profile =
+            saragossa::runtime_flags::Profile::parse("[serve]\nauto_yield_adaptive = true\n")
+                .expect("profile");
+        assert_eq!(
+            ServeArgs::parse_with(&adaptive_profile, base.to_vec())
+                .expect("profile")
+                .auto_yield,
+            adaptive
+        );
         with_env("SARAGOSSA_SERVE_AUTO_YIELD", "0", || {
             let parsed = ServeArgs::parse_with(&profile, base.to_vec()).expect("env 0");
             assert_eq!(
