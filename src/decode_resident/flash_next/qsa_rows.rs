@@ -368,10 +368,11 @@ impl QsaRowsLayer<'_> {
             value_norm: false,
             eps: 0.0,
         };
-        if qsa_dense_steel_enabled() && self.executor.causal_attention_prefill_chunk_supported(spec)
-        {
+        // `Ok(false)` (Steel f32 pipeline missing, shape or length out of its
+        // scope) encodes nothing: the row attention below takes over.
+        if qsa_dense_steel_enabled() {
             let (keys, values) = self.kv.dense_f32_buffers()?;
-            return self.executor.encode_causal_attention_prefill_chunk(
+            if self.executor.encode_steel_causal_attention_prefill(
                 encoder,
                 &scratch.q_roped,
                 keys,
@@ -382,7 +383,9 @@ impl QsaRowsLayer<'_> {
                 self.kv.capacity(),
                 None,
                 false,
-            );
+            )? {
+                return Ok(());
+            }
         }
         self.kv.encode_attention_decode_rows_chunked(
             encoder,

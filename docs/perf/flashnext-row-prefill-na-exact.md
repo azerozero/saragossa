@@ -177,7 +177,7 @@ rows, 6 ABBA blocks at 4096 and 4 at 32768:
 | prefill s, Steel dense (on) | 5.314 | 46.201 |
 | speed (median of blocks) | 1.10x | 1.015x |
 | block range | 1.103-1.107 | 1.013-1.025 |
-| peak footprint (GB) | 21.46 → 21.46 | 22.67 → 22.67 |
+| peak footprint (GB) | 24.25 → 24.26 | 25.50 → 25.49 |
 
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
