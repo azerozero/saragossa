@@ -3720,3 +3720,95 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
     );
     Ok(())
 }
+
+/// Under `--gpu-share` < 100 the resident prefill commits one command buffer
+/// per chunk; the output and the K/V stay bit-identical to the single-buffer path.
+#[test]
+#[ignore = "Metal device required, changes the process-wide GPU share"]
+fn resident_prefill_chunk_split_under_share_is_bit_exact() -> Result<()> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::set_gpu_duty_share(100);
+        }
+    }
+    let Some(executor) = test_executor()? else {
+        return Ok(());
+    };
+    const SEQ: usize = 546;
+    const CHUNK: usize = 182;
+    const HIDDEN: usize = 8;
+    const HEAD_DIM: usize = 128;
+
+    let input = deterministic_tensor(SEQ, HIDDEN, 653, 0.25)?;
+    let input_norm = deterministic_norm(HIDDEN, 659)?;
+    let post_norm = deterministic_norm(HIDDEN, 661)?;
+    let q_norm = deterministic_norm(HEAD_DIM, 673)?;
+    let k_norm = deterministic_norm(HEAD_DIM, 677)?;
+    let q_proj = Linear::new(deterministic_tensor(HEAD_DIM, HIDDEN, 683, 0.035)?, None)?;
+    let k_proj = Linear::new(deterministic_tensor(HEAD_DIM, HIDDEN, 691, 0.032)?, None)?;
+    let v_proj = Linear::new(deterministic_tensor(HEAD_DIM, HIDDEN, 701, 0.03)?, None)?;
+    let o_proj = Linear::new(deterministic_tensor(HIDDEN, HEAD_DIM, 709, 0.02)?, None)?;
+    let dense_gate = Linear::new(deterministic_tensor(4, HIDDEN, 719, 0.05)?, None)?;
+    let dense_up = Linear::new(deterministic_tensor(4, HIDDEN, 727, 0.05)?, None)?;
+    let dense_down = Linear::new(deterministic_tensor(HIDDEN, 4, 733, 0.05)?, None)?;
+    let spec = PrefillAttentionSpec {
+        seq: SEQ,
+        hidden_dim: HIDDEN,
+        q_heads: 1,
+        kv_heads: 1,
+        head_dim: HEAD_DIM,
+        rope_dims: HEAD_DIM,
+        rope_frequency_dim: HEAD_DIM,
+        rope_theta: 10_000.0,
+        attn_scalar: 256.0,
+        window: None,
+        k_eq_v: false,
+        value_norm: true,
+        eps: 1.0e-6,
+    };
+    if executor.causal_attention_prefill_nax(spec).is_none() {
+        eprintln!("NAX d128 absent: chunk split oracle skipped");
+        return Ok(());
+    }
+    let layer = PrefillMoeLayer {
+        input_norm: &input_norm,
+        attention: PrefillAttentionLayer::Full {
+            q_proj: &q_proj,
+            k_proj: &k_proj,
+            v_proj: &v_proj,
+            o_proj: &o_proj,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            gated: false,
+            sinks: None,
+        },
+        attention_spec: spec,
+        post_norm: &post_norm,
+        post_norm_before_residual: true,
+        tail: PrefillMoeTail::Dense {
+            gate_proj: &dense_gate,
+            up_proj: &dense_up,
+            down_proj: &dense_down,
+        },
+    };
+    let run = |share: u8| -> Result<(Tensor, Tensor, Tensor, usize)> {
+        let _reset = Reset;
+        crate::set_gpu_duty_share(share);
+        let before = resident::PREFILL_CHUNK_SPLITS.with(std::cell::Cell::get);
+        let (output, caches) = with_prefill_kv_layout_override(CHUNK, usize::MAX, || {
+            executor.qwen_moe_prefill_resident(&input, std::slice::from_ref(&layer), spec)
+        })?;
+        let splits = resident::PREFILL_CHUNK_SPLITS.with(std::cell::Cell::get) - before;
+        let (key, value) = full_cache(&caches)?;
+        Ok((output, key, value, splits))
+    };
+    let (output, key, value, splits) = run(100)?;
+    assert_eq!(splits, 0, "share 100 keeps a single command buffer");
+    let (split_output, split_key, split_value, splits) = run(25)?;
+    assert_eq!(splits, SEQ / CHUNK - 1, "one commit per chunk boundary");
+    assert_bit_exact(&split_output, &output, "split prefill output");
+    assert_bit_exact(&split_key, &key, "split prefill key");
+    assert_bit_exact(&split_value, &value, "split prefill value");
+    Ok(())
+}
