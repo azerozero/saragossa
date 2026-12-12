@@ -10,10 +10,12 @@ use std::path::Path;
 
 /// Files allowed to read the environment directly: `runtime_flags`,
 /// the relay handshake (inherited fds) and the Hugging Face cache lookup
-/// (`HF_HOME` and friends, not engine settings).
+/// (`HF_HOME` and friends, not engine settings). `golden/external.rs` is test
+/// code that the binary also includes by `#[path]`, where `crate::` differs.
 fn allowed(rel: &str) -> bool {
     rel.starts_with("runtime_flags")
         || rel == "serve/relay.rs"
+        || rel == "golden/external.rs"
         || rel
             .rsplit('/')
             .next()
