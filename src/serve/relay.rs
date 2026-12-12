@@ -199,11 +199,13 @@ pub(super) fn await_predecessor() -> bool {
 }
 
 /// True once the child is ready: this process must accept nothing more.
+#[cfg(any(feature = "h2", feature = "webtransport"))]
 pub(super) fn draining() -> bool {
     DRAINING.load(Ordering::Relaxed)
 }
 
 /// Registers an enhance listener to pass on to the next relay.
+#[cfg(any(feature = "h2", feature = "webtransport"))]
 pub(super) fn share(name: &'static str, fd: RawFd) {
     lock(&SHARED).push((name, fd));
 }
@@ -272,6 +274,7 @@ pub(super) fn announced() -> bool {
 
 /// Inherited enhance listener `name`, of type `kind` (`SOCK_STREAM` or
 /// `SOCK_DGRAM`); `None` if it was not passed on.
+#[cfg(any(feature = "h2", feature = "webtransport"))]
 pub(super) fn inherited_named(name: &str, kind: libc::c_int) -> ServeResult<Option<OwnedFd>> {
     let mut named = lock(&INHERITED);
     let Some(at) = named.iter().position(|(n, _)| n == name) else {
