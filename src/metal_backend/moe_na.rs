@@ -416,6 +416,13 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, pso, total)
     }
 
+    /// Whether [`Self::encode_moe_shared_rows_coop`] can run on `weights`:
+    /// coop-compatible experts and every grouped pipeline compiled (they need
+    /// MPP). False sends the caller to the row-exact gather.
+    pub(crate) fn shared_rows_coop_ready(&self, weights: &MetalMoeSharedWeights) -> bool {
+        weights.coop_compatible() && self.routed_coop_pipelines_ready(&weights.stacked)
+    }
+
     /// Renvoie vrai si tous les pipelines du chemin routed coop existent pour
     /// cette quantification. Les kernels groupés exigent MPP (macOS 26) : sans
     /// eux, l'appelant garde le chemin gather qmv au lieu d'échouer.
