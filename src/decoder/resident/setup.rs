@@ -18,7 +18,7 @@ fn resolve_gemma_tail_buffers(
     let post_norm = layer
         .post_feedforward_norm
         .as_ref()
-        .ok_or_else(|| InferError::Config("post_feedforward_norm Gemma absent".to_string()))?;
+        .ok_or_else(|| InferError::Config("post_feedforward_norm Gemma missing".to_string()))?;
     let layer_scalar = layer
         .layer_scalar
         .as_ref()
@@ -27,7 +27,7 @@ fn resolve_gemma_tail_buffers(
                 .data()
                 .first()
                 .copied()
-                .ok_or_else(|| InferError::Dimension("layer_scalar Gemma4 vide".to_string()))
+                .ok_or_else(|| InferError::Dimension("layer_scalar Gemma4 empty".to_string()))
         })
         .transpose()?;
     Ok((
@@ -52,17 +52,17 @@ fn resolve_gemma_parallel_moe_buffers(
     };
     let FeedForward::Moe(parallel_moe) = parallel_moe else {
         return Err(InferError::Config(
-            "parallel_moe Gemma4 n'est pas un MoE".to_string(),
+            "parallel_moe Gemma4 is not an MoE".to_string(),
         ));
     };
-    let parts = parallel_moe
-        .gemma4_metal_parts()
-        .ok_or_else(|| InferError::Config("parallel_moe Gemma4 non encodable Metal".to_string()))?;
+    let parts = parallel_moe.gemma4_metal_parts().ok_or_else(|| {
+        InferError::Config("parallel_moe Gemma4 not encodable on Metal".to_string())
+    })?;
     let required_norm = |value: Option<&Tensor>, label: &'static str| -> Result<metal::Buffer> {
-        let value = value.ok_or_else(|| InferError::Config(format!("{label} Gemma4 absent")))?;
+        let value = value.ok_or_else(|| InferError::Config(format!("{label} Gemma4 missing")))?;
         if value.len() != hidden {
             return Err(InferError::Dimension(format!(
-                "{label} Gemma4 len={}, attendu {hidden}",
+                "{label} Gemma4 len={}, expected {hidden}",
                 value.len()
             )));
         }
@@ -73,7 +73,7 @@ fn resolve_gemma_parallel_moe_buffers(
         .map(|(weight, eps)| {
             if weight.len() != hidden || !eps.is_finite() || eps <= 0.0 {
                 return Err(InferError::Dimension(format!(
-                    "router_norm Gemma4 len={} eps={eps}, attendu {hidden}",
+                    "router_norm Gemma4 len={} eps={eps}, expected {hidden}",
                     weight.len()
                 )));
             }
@@ -88,7 +88,7 @@ fn resolve_gemma_parallel_moe_buffers(
         .map(|scale| {
             if scale.len() != parts.experts.len() {
                 return Err(InferError::Dimension(format!(
-                    "per_expert_scale Gemma4 len={}, attendu {}",
+                    "per_expert_scale Gemma4 len={}, expected {}",
                     scale.len(),
                     parts.experts.len()
                 )));
@@ -118,8 +118,8 @@ fn resolve_gemma_parallel_moe_buffers(
     }))
 }
 
-/// Vrai si toutes les projections des experts sont affines : le stack MoE
-/// résident (`build_stacked_affine`) n'accepte rien d'autre.
+/// True if all expert projections are affine: the resident MoE stack
+/// (`build_stacked_affine`) accepts nothing else.
 #[cfg(gpu_metal)]
 fn experts_are_affine(experts: &[GatedMlp]) -> bool {
     experts.iter().all(|expert| {
@@ -131,41 +131,41 @@ fn experts_are_affine(experts: &[GatedMlp]) -> bool {
 }
 
 impl CausalDecoder {
-    /// Vrai si la tête MTP tient le contrat du decode résident. Sinon (MoE sans
-    /// porte de sortie, routeur non softmax, experts non affines), la raison est
-    /// tracée et l'arène MTP reste absente.
+    /// True if the MTP head meets the resident decode contract. Otherwise (MoE without
+    /// output gate, non-softmax router, non-affine experts), the reason is
+    /// traced and the MTP arena stays absent.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn resident_mtp_head_supported(&self, head: &MtpHead) -> bool {
         let FeedForward::Moe(mlp) = &head.layer.mlp else {
             return true;
         };
         let reason = if !self.config.attn_output_gate {
-            Some("attn_output_gate absent")
+            Some("attn_output_gate missing")
         } else {
             match mlp.shared_metal_parts() {
-                None => Some("MoE hors contrat (softmax + expert partagé gated)"),
+                None => Some("MoE outside the contract (softmax + gated shared expert)"),
                 Some((_, experts, ..)) if !experts_are_affine(experts) => {
-                    Some("experts non affines")
+                    Some("non-affine experts")
                 }
                 Some(_) => None,
             }
         };
         if let Some(reason) = reason {
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!("decode résident full: arène MTP désactivée, tête MoE : {reason}");
+                eprintln!("full resident decode: MTP arena disabled, MoE head: {reason}");
             }
             return false;
         }
         true
     }
 
-    /// Buffers résidents de la couche de la tête MTP : MLP dense (27B) ou MoE
-    /// à expert partagé (35B-A3B), même résolution que la couche du tronc.
+    /// Resident buffers of the MTP head layer: dense MLP (27B) or MoE
+    /// with a shared expert (35B-A3B), same resolution as the trunk layer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur typée pour une tête MoE hors du contrat résident
-    /// (routeur non softmax, expert partagé absent, experts non affines).
+    /// Returns a typed error for an MoE head outside the resident contract
+    /// (non-softmax router, missing shared expert, non-affine experts).
     #[cfg(gpu_metal)]
     fn resident_mtp_layer(
         &self,
@@ -177,10 +177,10 @@ impl CausalDecoder {
         k_norm: &Tensor,
     ) -> Result<ResidentMtpLayer> {
         let theta = self.config.rope_theta.ok_or_else(|| {
-            InferError::Config("rope_theta absent (setup MTP résident)".to_string())
+            InferError::Config("rope_theta missing (resident MTP setup)".to_string())
         })?;
         let head_dim = self.config.head_dim.ok_or_else(|| {
-            InferError::Config("head_dim absent (setup MTP résident)".to_string())
+            InferError::Config("head_dim missing (resident MTP setup)".to_string())
         })?;
         let rope_frequencies =
             metal.rope_frequencies(theta, self.config.rope_dims.unwrap_or(head_dim))?;
@@ -236,19 +236,19 @@ impl CausalDecoder {
             FeedForward::Moe(mlp) => {
                 if !self.config.attn_output_gate {
                     return Err(InferError::Config(
-                        "tête MTP MoE résidente : attn_output_gate requis".to_string(),
+                        "resident MoE MTP head: attn_output_gate required".to_string(),
                     ));
                 }
                 let (router, experts, top_k, shared_expert, shared_gate) =
                     mlp.shared_metal_parts().ok_or_else(|| {
                         InferError::Config(
-                            "tête MTP MoE hors contrat résident (softmax + expert partagé gated)"
+                            "MoE MTP head outside the resident contract (softmax + gated shared expert)"
                                 .to_string(),
                         )
                     })?;
                 if !experts_are_affine(experts) {
                     return Err(InferError::Config(
-                        "tête MTP MoE résidente : experts affines requis (quantifier à la charge)"
+                        "resident MoE MTP head: affine experts required (quantize at load)"
                             .to_string(),
                     ));
                 }
@@ -278,20 +278,20 @@ impl CausalDecoder {
         }
     }
 
-    /// Renvoie `true` si le decode résident COMPLET (1c) est applicable : un
-    /// executor Metal, des dimensions GQA valides, un lm_head biasless (argmax
-    /// GPU), et TOUTES les couches encodables en résident
+    /// Returns `true` if the FULL resident decode (1c) applies: a
+    /// Metal executor, valid GQA dimensions, a biasless lm_head (GPU argmax),
+    /// and ALL layers encodable in resident mode
     /// ([`DecoderLayer::supports_resident_full`]).
     ///
-    /// Validation EN AMONT (réserve majeure 6) : le forward résident est
-    /// tout-ou-rien — soit le command buffer unique est entièrement GPU, soit on
-    /// retombe sur le per-op AVANT de commencer, jamais un readback CPU au milieu.
+    /// UPSTREAM validation (major reservation 6): the resident forward is
+    /// all-or-nothing: either the single command buffer is entirely GPU, or we
+    /// fall back to per-op BEFORE starting, never a CPU readback in the middle.
     #[cfg(gpu_metal)]
     pub(crate) fn supports_resident_full_decode(&self) -> bool {
         let unsupported = self.resident_full_decode_unsupported_reason();
         if let Some(reason) = unsupported.as_ref() {
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!("decode résident full désactivé: {reason}");
+                eprintln!("full resident decode disabled: {reason}");
             }
             return false;
         }
@@ -301,20 +301,20 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     fn resident_full_decode_unsupported_reason(&self) -> Option<String> {
         if self.resident_metal().is_none() {
-            return Some("executor Metal absent".to_string());
+            return Some("Metal executor missing".to_string());
         }
         if self.config.head_dim.is_none() {
-            return Some("head_dim absent".to_string());
+            return Some("head_dim missing".to_string());
         }
         if self.config.num_attention_heads == 0 {
-            return Some("num_attention_heads nul".to_string());
+            return Some("num_attention_heads is zero".to_string());
         }
         for index in 0..self.layers.len() {
             if !self.plan.layers[index].resident_full {
                 continue;
             }
             let Ok(head_dim) = self.plan.layers[index].resident.head_dim() else {
-                return Some(format!("couche {index}: head_dim absent"));
+                return Some(format!("layer {index}: head_dim missing"));
             };
             let kv_heads = self.plan.layers[index].resident.kv_heads;
             if head_dim == 0
@@ -322,37 +322,37 @@ impl CausalDecoder {
                 || !self.config.num_attention_heads.is_multiple_of(kv_heads)
             {
                 return Some(format!(
-                    "couche {index}: GQA invalide q_heads={} kv_heads={kv_heads} head_dim={head_dim}",
+                    "layer {index}: invalid GQA q_heads={} kv_heads={kv_heads} head_dim={head_dim}",
                     self.config.num_attention_heads
                 ));
             }
         }
         if self.lm_head.bias().is_some() {
-            return Some("lm_head biaisé".to_string());
+            return Some("biased lm_head".to_string());
         }
-        // Le chemin full-attn résident fusionne TOUJOURS norm+RoPE à la position
-        // (`encode_rms_norm_rope_decode`) → exiger rope_theta présent (sinon le
-        // per-op ferait rms_norm sans RoPE, divergence).
+        // The resident full-attn path ALWAYS fuses norm+RoPE at the position
+        // (`encode_rms_norm_rope_decode`) → require rope_theta present (otherwise the
+        // per-op path would do rms_norm without RoPE, divergence).
         if self.config.rope_theta.is_none() {
-            return Some("rope_theta absent".to_string());
+            return Some("rope_theta missing".to_string());
         }
-        // Les kernels résidents n'implémentent que le rotate-half : tout autre
-        // appariement RoPE retombe sur le chemin per-op (qui le supporte).
+        // The resident kernels only implement rotate-half: any other
+        // RoPE pairing falls back to the per-op path (which supports it).
         if self.config.rope_style != RopeStyle::Halves {
             return Some(format!(
-                "rope_style {:?} non supporté",
+                "rope_style {:?} unsupported",
                 self.config.rope_style
             ));
         }
-        // Les kernels résidents appliquent aussi des positions RoPE brutes :
-        // exclure tout modèle à rope_scaling linear (defense-in-depth — Gemma
-        // est déjà hors périmètre via sa double norme feed-forward par couche).
+        // The resident kernels also apply raw RoPE positions:
+        // exclude any model with linear rope_scaling (defense-in-depth — Gemma
+        // is already out of scope through its per-layer double feed-forward norm).
         if self.config.rope_position_scale.is_some() {
-            return Some("rope_position_scale présent".to_string());
+            return Some("rope_position_scale present".to_string());
         }
         if !decode_resident_full_linear_enabled() && self.has_resident_linear_attention_layer() {
             return Some(
-                "couches linear-attn en decode résident full désactivées \
+                "linear-attn layers in full resident decode disabled \
                  (SARAGOSSA_RUST_DECODE_RESIDENT_FULL_LINEAR=0)"
                     .to_string(),
             );
@@ -362,36 +362,36 @@ impl CausalDecoder {
                 None
             } else {
                 let reason = resident_full_layer_unsupported_reason(layer)
-                    .unwrap_or_else(|| "raison inconnue".to_string());
-                Some(format!("couche {index}: {reason}"))
+                    .unwrap_or_else(|| "unknown reason".to_string());
+                Some(format!("layer {index}: {reason}"))
             }
         })
     }
 
-    /// KV résident bf16 par défaut pour une génération : échantillonnée, ou
-    /// greedy sur un prompt d'au moins `kv_bf16_greedy_min_tokens` positions, où
-    /// la bande passante KV domine le decode (greedy MTP 32k 35,6 → 40,9 tok/s,
-    /// 64k 25,7 → 31,4 tok/s, empreinte −2,3 / −4,6 Go, 25 oct. 2026, 27B 4 bits ;
-    /// seule divergence de texte vue à 64k, un near-tie de marge 0,0015 contre
-    /// 3,09 en médiane). Le greedy court reste f32 pour ses oracles md5 ; les
-    /// arènes d'extension, TTS et oracles passent `false` : leurs lignes relues
-    /// vers le cache CPU restent f32 exactes. Le DFlash résident suit cette règle.
-    // NOTE: Les oracles md5 du harnais pairwise portent sur des prompts courts
-    // (≤ 3,5k tokens) et ne franchissent pas ce seuil ; ctxbench vérifie des
-    // marqueurs, pas des md5.
+    /// bf16 resident KV by default for a generation: sampled, or
+    /// greedy on a prompt of at least `kv_bf16_greedy_min_tokens` positions, where
+    /// KV bandwidth dominates decode (greedy MTP 32k 35.6 → 40.9 tok/s,
+    /// 64k 25.7 → 31.4 tok/s, footprint −2.3 / −4.6 GB, 25 Oct 2026, 27B 4-bit;
+    /// only text divergence seen at 64k, a near-tie with margin 0.0015 against
+    /// 3.09 median). Short greedy stays f32 for its md5 oracles; the
+    /// extension arenas, TTS and oracles pass `false`: their rows read back
+    /// to the CPU cache stay exact f32. Resident DFlash follows this rule.
+    // NOTE: The md5 oracles of the pairwise harness cover short prompts
+    // (≤ 3.5k tokens) and do not cross this threshold; ctxbench checks
+    // markers, not md5.
     pub(in crate::decoder) fn resident_kv_bf16(sampled: bool, prompt_len: usize) -> bool {
         sampled || prompt_len >= crate::runtime_flags::kv_bf16_greedy_min_tokens()
     }
 
-    /// Prépare le decode full-attn résident : alloue les buffers KV GPU des
-    /// couches full-attn et les seed depuis le K/V (rope'd) du prefill (CPU,
-    /// `keys`/`values`). Une couche sans KV prefill cohérent reste sur le chemin
-    /// CPU (`full` laissé à `None`) → l'activation est sûre et incrémentale.
+    /// Prepares resident full-attn decode: allocates the GPU KV buffers of the
+    /// full-attn layers and seeds them from the prefill K/V (rope'd) (CPU,
+    /// `keys`/`values`). A layer without a consistent prefill KV stays on the CPU
+    /// path (`full` left as `None`) → activation is safe and incremental.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la compilation du kernel résident, une allocation ou
-    /// le seed échoue.
+    /// Returns an error if the resident kernel compilation, an allocation or
+    /// the seed fails.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn setup_resident_decode(
         &self,
@@ -409,7 +409,7 @@ impl CausalDecoder {
         let prefill_len = cache.position;
         let capacity = prefill_len
             .checked_add(max_new_tokens)
-            .ok_or_else(|| InferError::Dimension("capacité KV résidente déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("resident KV capacity overflows".to_string()))?;
         if capacity == 0 {
             return Ok(());
         }
@@ -424,10 +424,10 @@ impl CausalDecoder {
                 continue;
             }
             let kv_dim = kv_heads.checked_mul(head_dim).ok_or_else(|| {
-                InferError::Dimension("kv_dim résident full-attn déborde".to_string())
+                InferError::Dimension("resident full-attn kv_dim overflows".to_string())
             })?;
-            // Seed depuis le K/V (rope'd) du prefill ; si absent/incohérent, la
-            // couche reste sur le chemin CPU (oracle), pas d'erreur.
+            // Seed from the prefill K/V (rope'd); if missing/inconsistent, the
+            // layer stays on the CPU path (oracle), no error.
             if layer_cache.keys.len() != prefill_len * kv_dim
                 || layer_cache.values.len() != prefill_len * kv_dim
             {
@@ -449,19 +449,19 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Prépare le decode résident COMPLET (1c) : valide que TOUS les états par
-    /// couche sont prêts (KV full-attn seedable depuis le prefill, état conv/ssm
-    /// linear-attn peuplé par le prefill résident per-op), alloue l'arène + le
-    /// ping-pong hidden + le buffer `u32` du token, puis seed les KV full-attn.
+    /// Prepares the FULL resident decode (1c): validates that ALL per-layer states
+    /// are ready (full-attn KV seedable from the prefill, linear-attn conv/ssm state
+    /// populated by the per-op resident prefill), allocates the arena + the
+    /// hidden ping-pong + the token `u32` buffer, then seeds the full-attn KVs.
     ///
-    /// Renvoie `Ok(false)` (tout-ou-rien, MAJEUR 6) si une précondition manque
-    /// → l'appelant retombe sur le per-op SANS mutation laissée (validation AVANT
-    /// seeding) ; `Ok(true)` si l'arène résidente est prête dans `cache.resident`.
+    /// Returns `Ok(false)` (all-or-nothing, MAJOR 6) if a precondition is missing
+    /// → the caller falls back to per-op with NO mutation left (validation BEFORE
+    /// seeding); `Ok(true)` if the resident arena is ready in `cache.resident`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la compilation des kernels, une allocation ou un seed
-    /// échoue.
+    /// Returns an error if the kernel compilation, an allocation or a seed
+    /// fails.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn setup_resident_full_decode(
         &self,
@@ -473,16 +473,16 @@ impl CausalDecoder {
         self.setup_resident_full_decode_with_slot(cache, max_new_tokens, draft_headroom, 0, kv_bf16)
     }
 
-    /// Variante light-batch de [`Self::setup_resident_full_decode`] : `slot`
-    /// namespace le scratch label-keyed de l'exécuteur partagé pour ce flux
-    /// (slot 0 = chemin mono-flux historique, clés inchangées).
+    /// Light-batch variant of [`Self::setup_resident_full_decode`]: `slot`
+    /// namespaces the executor's label-keyed scratch for this stream
+    /// (slot 0 = historical single-stream path, keys unchanged).
     ///
-    /// `draft_headroom` = profondeur de draft spéculatif (0 hors spéculatif). Le
-    /// decode spéculatif appende les lignes de draft AVANT de tronquer les rejetées :
-    /// la longueur KV dépasse donc transitoirement le nombre de tokens commités, de
-    /// jusqu'à `max_draft`. Sans cette marge, une génération qui va au bout de son
-    /// budget déborde (`append KV résident: capacité N atteinte`) — observé à D3,
-    /// latent à D2 selon l'alignement du dernier pas.
+    /// `draft_headroom` = speculative draft depth (0 outside speculation). Speculative
+    /// decode appends the draft rows BEFORE truncating the rejected ones:
+    /// the KV length therefore transiently exceeds the number of committed tokens, by
+    /// up to `max_draft`. Without this margin, a generation that runs to the end of its
+    /// budget overflows (`resident KV append: capacity N reached`) — seen at D3,
+    /// latent at D2 depending on the alignment of the last step.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn setup_resident_full_decode_with_slot(
         &self,
@@ -524,7 +524,7 @@ impl CausalDecoder {
     #[cfg(gpu_metal)]
     #[allow(
         clippy::too_many_arguments,
-        reason = "setup commun aux slots et au semis MTP"
+        reason = "setup shared by the slots and the MTP seeding"
     )]
     fn setup_resident_full_decode_inner(
         &self,
@@ -554,12 +554,12 @@ impl CausalDecoder {
         let capacity = prefill_len
             .checked_add(max_new_tokens)
             .and_then(|value| value.checked_add(draft_headroom))
-            .ok_or_else(|| InferError::Dimension("capacité KV résidente déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("resident KV capacity overflows".to_string()))?;
         if capacity == 0 {
             return Ok(false);
         }
-        // Validation AVANT toute mutation (tout-ou-rien) : KV full-attn seedable et
-        // état conv/ssm linear-attn présent (peuplé par le prefill résident per-op).
+        // Validation BEFORE any mutation (all-or-nothing): full-attn KV seedable and
+        // linear-attn conv/ssm state present (populated by the per-op resident prefill).
         for (index, layer_cache) in cache.layers.iter().enumerate() {
             if self.plan.layers[index].resident_full {
                 let head_dim = self.plan.layers[index].resident.head_dim()?;
@@ -568,14 +568,14 @@ impl CausalDecoder {
                     return Ok(false);
                 }
                 let kv_dim = kv_heads.checked_mul(head_dim).ok_or_else(|| {
-                    InferError::Dimension("kv_dim résident full-attn déborde".to_string())
+                    InferError::Dimension("resident full-attn kv_dim overflows".to_string())
                 })?;
                 if layer_cache.keys.len() != prefill_len * kv_dim
                     || layer_cache.values.len() != prefill_len * kv_dim
                 {
                     if crate::decoder::flags::trace_resident_enabled() {
                         eprintln!(
-                            "decode résident full setup désactivé: couche {index} KV full len keys={} values={} attendu={}",
+                            "full resident decode setup disabled: layer {index} KV full len keys={} values={} expected={}",
                             layer_cache.keys.len(),
                             layer_cache.values.len(),
                             prefill_len * kv_dim
@@ -586,16 +586,16 @@ impl CausalDecoder {
             } else if layer_cache.linear.metal_state().is_none() {
                 if crate::decoder::flags::trace_resident_enabled() {
                     eprintln!(
-                        "decode résident full setup désactivé: couche {index} état linear-attn Metal absent"
+                        "full resident decode setup disabled: layer {index} Metal linear-attn state missing"
                     );
                 }
                 return Ok(false);
             }
         }
-        // NOTE: arène hors budget mémoire → on DÉGRADE vers le decode per-op
-        // (empreinte plus basse) au lieu d'échouer la génération — même patron
-        // de repli que les early-returns voisins. C'est l'esprit de la garde :
-        // continuer avec moins de mémoire, jamais geler ni casser le tour.
+        // NOTE: arena over the memory budget → we DEGRADE to per-op decode
+        // (lower footprint) instead of failing the generation — same fallback
+        // pattern as the neighboring early returns. That is the spirit of the guard:
+        // keep going with less memory, never freeze or break the turn.
         if let Err(error) = self.check_resident_full_decode_allocation(
             cache,
             capacity,
@@ -605,23 +605,23 @@ impl CausalDecoder {
             mtp_history,
         ) {
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!("decode résident full setup désactivé: budget mémoire ({error})");
+                eprintln!("full resident decode setup disabled: memory budget ({error})");
             }
             return Ok(false);
         }
-        // Instrumentation Phase 2 (byte-id, hors chemin prod) : chiffre les
-        // sous-postes du setup pour distinguer l'invariant (poolable) du
-        // prompt-dépendant. Cf. `SARAGOSSA_RUST_MTP_SETUP_TRACE`.
+        // Phase 2 instrumentation (byte-id, off the prod path): quantifies the
+        // setup sub-items to tell the invariant (poolable) from the
+        // prompt-dependent. See `SARAGOSSA_RUST_MTP_SETUP_TRACE`.
         let trace_setup = crate::decoder::flags::mtp_setup_trace_enabled();
         if trace_setup {
-            // Vide l'accumulateur global avant la boucle pour n'attribuer que
-            // les concats de CE setup.
+            // Empties the global accumulator before the loop to attribute only
+            // the concats of THIS setup.
             let _ = crate::metal_backend::take_concat_profile();
         }
         let t_weights = trace_setup.then(std::time::Instant::now);
-        // Alloc GPU avant la construction des buffers de poids : le delta émis au
-        // trace mesure la VRAM ajoutée par les concats (retenue par le cache concat
-        // quand il est actif, transitoire sinon) — coût mémoire du cache.
+        // GPU alloc before building the weight buffers: the delta emitted in the
+        // trace measures the VRAM added by the concats (held by the concat cache
+        // when active, transient otherwise) — memory cost of the cache.
         let alloc_before = trace_setup.then(|| metal.device().current_allocated_size());
         let mut layer_buffers = Vec::with_capacity(self.layers.len());
         for (index, layer) in self.layers.iter().enumerate() {
@@ -629,14 +629,14 @@ impl CausalDecoder {
                 let AttentionBlock::Full(attention) = &layer.attention else {
                     return Ok(false);
                 };
-                // Sans QK-norm (Llama, Mistral), seul le tail dense est câblé.
+                // Without QK-norm (Llama, Mistral), only the dense tail is wired.
                 let (q_norm, k_norm) = (attention.q_norm.as_ref(), attention.k_norm.as_ref());
                 if q_norm.is_some() != k_norm.is_some() {
                     return Ok(false);
                 }
-                // Même géométrie que le decode, résolue une seule fois par couche.
+                // Same geometry as decode, resolved once per layer.
                 let theta = self.config.rope_theta.ok_or_else(|| {
-                    InferError::Config("rope_theta absent (setup résident)".to_string())
+                    InferError::Config("rope_theta missing (resident setup)".to_string())
                 })?;
                 let rope = self.plan.layers[index]
                     .resident
@@ -650,8 +650,8 @@ impl CausalDecoder {
                 let Some(post_norm) = layer.post_attention_norm.as_ref() else {
                     return Ok(false);
                 };
-                // MoE flint : expert partagé sans gate porté par le tail dense,
-                // routé sigmoïde en plus (cf. `FullAttnDenseLayerWeights::sigmoid_moe`).
+                // flint MoE: shared expert without gate carried by the dense tail,
+                // plus sigmoid routing (see `FullAttnDenseLayerWeights::sigmoid_moe`).
                 let sigmoid_moe = match layer.mlp.as_ref() {
                     Some(FeedForward::Moe(mlp)) => mlp.sigmoid_metal_parts(),
                     _ => None,
@@ -768,7 +768,7 @@ impl CausalDecoder {
                         let dense_inter_dim =
                             gate_proj.weight().shape().first().copied().ok_or_else(|| {
                                 InferError::Dimension(
-                                    "gate_proj Gemma4 sans dimension de sortie".to_string(),
+                                    "Gemma4 gate_proj without an output dimension".to_string(),
                                 )
                             })?;
                         let parallel_moe = resolve_gemma_parallel_moe_buffers(
@@ -782,12 +782,12 @@ impl CausalDecoder {
                             attention.k_proj.weight(),
                             v_proj.weight(),
                         ];
-                        // NOTE: flint (sinks) concatène q/k/v : une projection au
-                        // lieu de trois, chaque ligne de qmv calculée à
-                        // l'identique. Sa copie des poids adossés au stockage
-                        // (~250 Mo) n'est faite que si elle tient, elle comprise,
-                        // dans le budget VRAM ; sinon trois projections. Les
-                        // autres modèles gardent leur règle : aucune duplication.
+                        // NOTE: flint (sinks) concatenates q/k/v: one projection
+                        // instead of three, each qmv row computed
+                        // identically. Its copy of the storage-backed weights
+                        // (~250 MB) is only made if it fits, itself included,
+                        // in the VRAM budget; otherwise three projections. The
+                        // other models keep their rule: no duplication.
                         let concat_allowed = if self.config.attention_sinks {
                             metal.concat_copy_fits_vram_budget(&qkv_sources)
                         } else {
@@ -987,8 +987,8 @@ impl CausalDecoder {
                 (capacity, prefill_len),
                 (q_heads, kv_heads, head_dim),
                 kv_bf16,
-                // Les sinks n'ont pas de variante quantifiée : KV dense, comme
-                // une fenêtre glissante.
+                // Sinks have no quantized variant: dense KV, like
+                // a sliding window.
                 (
                     self.plan.layers[index].resident.sliding_window.is_some() || sinks.is_some(),
                     self.layer_kv_adoption_allowed(index),
@@ -1005,13 +1005,13 @@ impl CausalDecoder {
                     }
                     layer_cache.full = Some(full);
                 }
-                // Adoption ratée hors budget : decode per-op, comme la garde.
+                // Adoption missed outside the budget: per-op decode, like the guard.
                 Err(InferError::MemoryGuard(error)) => {
                     for layer_cache in &mut cache.layers {
                         layer_cache.full = None;
                     }
                     if crate::decoder::flags::trace_resident_enabled() {
-                        eprintln!("decode résident full setup désactivé: budget mémoire ({error})");
+                        eprintln!("full resident decode setup disabled: memory budget ({error})");
                     }
                     return Ok(false);
                 }
@@ -1040,8 +1040,8 @@ impl CausalDecoder {
         for _ in 0..RESIDENT_PIPELINE_WINDOW {
             index_ring.push(arena.persistent(1, GpuElement::U32)?);
         }
-        // Une tête hors contrat résident désactive l'arène MTP (trace) au lieu de
-        // faire échouer tout le decode résident : même politique qu'avant la tête MoE.
+        // A head outside the resident contract disables the MTP arena (trace) instead of
+        // failing the whole resident decode: same policy as before the MoE head.
         let mtp =
             if let Some(head) = self
                 .mtp
@@ -1049,13 +1049,13 @@ impl CausalDecoder {
                 .filter(|head| self.resident_mtp_head_supported(head))
             {
                 let q_norm = head.layer.attention.q_norm.as_ref().ok_or_else(|| {
-                    InferError::Config("q_norm MTP manquant (résident)".to_string())
+                    InferError::Config("MTP q_norm missing (resident)".to_string())
                 })?;
                 let k_norm = head.layer.attention.k_norm.as_ref().ok_or_else(|| {
-                    InferError::Config("k_norm MTP manquant (résident)".to_string())
+                    InferError::Config("MTP k_norm missing (resident)".to_string())
                 })?;
                 let v_proj = head.layer.attention.v_proj.as_ref().ok_or_else(|| {
-                    InferError::Config("v_proj MTP manquant (résident)".to_string())
+                    InferError::Config("MTP v_proj missing (resident)".to_string())
                 })?;
                 let qkv_sources = [
                     head.layer.attention.q_proj.weight(),
@@ -1073,8 +1073,8 @@ impl CausalDecoder {
                         Err(error) => return Err(error),
                     }
                 };
-                // KV de l'arène MTP : même dtype f32/bf16 résolu que le KV principal,
-                // jamais quantifié (son oracle compare les octets bruts).
+                // MTP arena KV: same resolved f32/bf16 dtype as the main KV,
+                // never quantized (its oracle compares the raw bytes).
                 let t_seed = trace_setup.then(std::time::Instant::now);
                 let kv = if let Some(history) = mtp_history {
                     match resident_full_attention_state(
@@ -1088,17 +1088,15 @@ impl CausalDecoder {
                     ) {
                         Ok(kv) => kv,
                         Err(InferError::MemoryGuard(error)) => {
-                            // Le claim peut être pris après l'estimation. Le
-                            // tronc déjà installé doit rendre ses allocations
-                            // et ses claims avant la reconstruction f32.
+                            // The claim can be taken after the estimate. The
+                            // already installed trunk must return its allocations
+                            // and its claims before the f32 rebuild.
                             for layer_cache in &mut cache.layers {
                                 layer_cache.full = None;
                             }
                             cache.resident = None;
                             if crate::decoder::flags::trace_resident_enabled() {
-                                eprintln!(
-                                    "decode résident MTP setup désactivé: budget mémoire ({error})"
-                                );
+                                eprintln!("resident MTP setup disabled: memory budget ({error})");
                             }
                             return Ok(false);
                         }
@@ -1120,8 +1118,8 @@ impl CausalDecoder {
                         history.len(),
                     );
                 }
-                // devtools est aussi actif par défaut en release. Garder le
-                // coût d'allocation au setup lorsque l'oracle est demandé.
+                // devtools is also active by default in release. Keep the
+                // allocation cost at setup when the oracle is requested.
                 #[cfg(feature = "devtools")]
                 let append_oracle_kv =
                     crate::decoder::flags::env_flag("SARAGOSSA_RUST_MTP_APPEND_KV_ORACLE", false)
@@ -1141,7 +1139,7 @@ impl CausalDecoder {
                 let draft_indices = arena.persistent(max_new_tokens.max(1), GpuElement::U32)?;
                 let verify_hidden_rows = arena.persistent(
                     3usize.checked_mul(hidden).ok_or_else(|| {
-                        InferError::Dimension("MTP verify hidden rows déborde".to_string())
+                        InferError::Dimension("MTP verify hidden rows overflows".to_string())
                     })?,
                     GpuElement::F32,
                 )?;
@@ -1149,7 +1147,7 @@ impl CausalDecoder {
                 let embedding = arena.persistent(hidden, GpuElement::F32)?;
                 let concat = arena.persistent(
                     hidden.checked_mul(2).ok_or_else(|| {
-                        InferError::Dimension("MTP concat hidden déborde".to_string())
+                        InferError::Dimension("MTP concat hidden overflows".to_string())
                     })?,
                     GpuElement::F32,
                 )?;
@@ -1216,17 +1214,17 @@ impl CausalDecoder {
         Ok(true)
     }
 
-    /// L'arène peut-elle adopter le K/V du prefill de cette couche ? Oui hors
-    /// fenêtre glissante, et pour une fenêtrée à sinks (flint) : l'arène y
-    /// garde ses lignes à leur position absolue et le decode fenêtré lit
-    /// `window_start..len`, comme sur une copie. Une couche dont le K/V est
-    /// borné à la fenêtre (`SARAGOSSA_RUST_FLINT_WINDOW_KV`, base non nulle)
-    /// n'est jamais adoptée : sa queue est recopiée
+    /// Can the arena adopt this layer's prefill K/V? Yes outside a
+    /// sliding window, and for a windowed layer with sinks (flint): the arena
+    /// keeps its rows at their absolute position and windowed decode reads
+    /// `window_start..len`, as on a copy. A layer whose K/V is
+    /// bounded to the window (`SARAGOSSA_RUST_FLINT_WINDOW_KV`, non-zero base)
+    /// is never adopted: its tail is copied
     /// (`resident_full_attention_state`).
     ///
-    /// TODO: adopter aussi les fenêtrées sans sinks (Gemma 4, prefill résident
-    /// opt-in, NAX d256) une fois couvertes par un test d'adoption contre
-    /// copie ; aucun modèle synthétique ne prend encore ce chemin.
+    /// TODO: also adopt windowed layers without sinks (Gemma 4, opt-in resident prefill,
+    /// NAX d256) once covered by an adoption-versus-copy
+    /// test; no synthetic model takes this path yet.
     #[cfg(gpu_metal)]
     fn layer_kv_adoption_allowed(&self, index: usize) -> bool {
         self.plan.layers[index].resident.sliding_window.is_none()
@@ -1236,9 +1234,9 @@ impl CausalDecoder {
             )
     }
 
-    // Ne sert qu'au chemin résident Metal (`setup_resident_full_decode_with_slot`)
-    // et référence `RESIDENT_PIPELINE_WINDOW`, lui-même gaté : sans ce `cfg`, la
-    // compilation sans la feature `metal` échoue.
+    // Only used by the resident Metal path (`setup_resident_full_decode_with_slot`)
+    // and references `RESIDENT_PIPELINE_WINDOW`, itself gated: without this `cfg`, the
+    // build without the `metal` feature fails.
     #[cfg(gpu_metal)]
     fn check_resident_full_decode_allocation(
         &self,
@@ -1252,10 +1250,10 @@ impl CausalDecoder {
         let Some(guard) = self.memory_guard.as_ref() else {
             return Ok(());
         };
-        // Une couche dont les buffers du prefill ont la place sera adoptée,
-        // sans allocation ; si l'adoption échoue ensuite (droit d'écriture
-        // déjà pris, vue plus longue publiée entre-temps),
-        // `resident_full_attention_state` revérifie le budget avant d'allouer.
+        // A layer whose prefill buffers have room will be adopted,
+        // without allocation; if adoption then fails (write right
+        // already taken, longer view published in the meantime),
+        // `resident_full_attention_state` re-checks the budget before allocating.
         let element = crate::decode_resident::kv_element_bytes(kv_bf16);
         let mut kv_bytes = 0_u64;
         for (index, layer_cache) in cache.layers.iter().enumerate() {
@@ -1275,9 +1273,9 @@ impl CausalDecoder {
             {
                 continue;
             }
-            // Couche bornée à sa fenêtre : l'arène ne porte que sa queue, au
-            // format réellement alloué (dense pour fenêtre et sinks, comme
-            // l'appel de `resident_full_attention_state`).
+            // Layer bounded to its window: the arena only carries its tail, in the
+            // format actually allocated (dense for window and sinks, as in
+            // the `resident_full_attention_state` call).
             let dense = self.plan.layers[index].resident.sliding_window.is_some()
                 || matches!(
                     &self.layers[index].attention,
@@ -1297,12 +1295,12 @@ impl CausalDecoder {
         let base_bytes = checked_bytes(
             &[2, hidden],
             std::mem::size_of::<f32>(),
-            "ping-pong résident",
+            "resident ping-pong",
         )?
         .saturating_add(checked_bytes(
             &[1 + RESIDENT_PIPELINE_WINDOW],
             std::mem::size_of::<u32>(),
-            "index résident",
+            "resident index",
         )?);
         let mtp_bytes = if self.mtp.is_some() {
             let mut mtp_kv_states = 1 + usize::from(
@@ -1313,11 +1311,11 @@ impl CausalDecoder {
                     ),
             );
             let mtp_head_dim = self.config.head_dim.ok_or_else(|| {
-                InferError::Dimension("head_dim MTP résident manquant".to_string())
+                InferError::Dimension("resident MTP head_dim missing".to_string())
             })?;
             let mtp_kv_dim = checked_product(
                 &[self.config.num_key_value_heads, mtp_head_dim],
-                "kv_dim MTP résident",
+                "resident MTP kv_dim",
             )?;
             if mtp_history.is_some_and(|history| {
                 history.base_rows() == 0
@@ -1328,17 +1326,17 @@ impl CausalDecoder {
             checked_bytes(
                 &[mtp_kv_states, 2, capacity, mtp_kv_dim],
                 element,
-                "KV MTP résident",
+                "resident MTP KV",
             )?
             .saturating_add(checked_bytes(
                 &[10, hidden],
                 std::mem::size_of::<f32>(),
-                "buffers MTP résidents",
+                "resident MTP buffers",
             )?)
             .saturating_add(checked_bytes(
                 &[max_new_tokens.max(1) + 3],
                 std::mem::size_of::<u32>(),
-                "indices MTP résidents",
+                "resident MTP indices",
             )?)
         } else {
             0
@@ -1356,11 +1354,11 @@ impl CausalDecoder {
 fn checked_product(factors: &[usize], label: &str) -> Result<usize> {
     factors.iter().try_fold(1_usize, |acc, value| {
         acc.checked_mul(*value)
-            .ok_or_else(|| InferError::Dimension(format!("{label} déborde")))
+            .ok_or_else(|| InferError::Dimension(format!("{label} overflows")))
     })
 }
 
-/// Octets K/V de l'arène d'une couche au format réellement alloué.
+/// K/V bytes of a layer's arena in the format actually allocated.
 #[cfg(gpu_metal)]
 fn resident_kv_budget(
     kv_bf16: bool,
@@ -1369,23 +1367,23 @@ fn resident_kv_budget(
     rows: usize,
 ) -> Result<u64> {
     crate::decode_resident::resident_kv_bytes(kv_bf16, dense, heads, rows)
-        .ok_or_else(|| InferError::Dimension("KV résident bytes déborde".to_string()))
+        .ok_or_else(|| InferError::Dimension("resident KV bytes overflows".to_string()))
 }
 
 fn checked_bytes(factors: &[usize], element_bytes: usize, label: &str) -> Result<u64> {
     let elements = checked_product(factors, label)?;
     let bytes = elements
         .checked_mul(element_bytes)
-        .ok_or_else(|| InferError::Dimension(format!("{label} bytes déborde")))?;
-    u64::try_from(bytes).map_err(|_| InferError::Dimension(format!("{label} hors u64")))
+        .ok_or_else(|| InferError::Dimension(format!("{label} bytes overflows")))?;
+    u64::try_from(bytes).map_err(|_| InferError::Dimension(format!("{label} out of u64 range")))
 }
 
-/// État full-attn résident d'une couche : adopte les buffers K/V bf16 du
-/// prefill quand ils ont la place (préfixe laissé en place, segments suivants
-/// semés à la suite, sans second exemplaire du K/V), sinon alloue et sème tout.
-/// `dense` (fenêtre glissante ou sinks : attention sans variante quantifiée)
-/// impose un KV f32 ou bf16 même si `SARAGOSSA_RUST_KV_QUANT` est posé ;
-/// `adoption_allowed` faux force la copie
+/// Resident full-attn state of a layer: adopts the prefill's bf16 K/V buffers
+/// when they have room (prefix left in place, following segments
+/// seeded after it, with no second copy of the K/V), otherwise allocates and seeds everything.
+/// `dense` (sliding window or sinks: attention without a quantized variant)
+/// forces an f32 or bf16 KV even if `SARAGOSSA_RUST_KV_QUANT` is set;
+/// `adoption_allowed` false forces the copy
 /// ([`CausalDecoder::layer_kv_adoption_allowed`]).
 #[cfg(gpu_metal)]
 fn resident_full_attention_state(
@@ -1399,10 +1397,10 @@ fn resident_full_attention_state(
 ) -> Result<crate::decode_resident::FullAttentionMetalState> {
     let (keys, values) = (layer_cache.keys.segments(), layer_cache.values.segments());
     let kv_dim = kv_heads * head_dim;
-    // K/V borné à la fenêtre (couche glissante à sinks) : l'arène sème la
-    // queue à la ligne 0 de son buffer et traduit les positions absolues.
-    // ponytail: pas d'adoption en v1, la queue (≈ 0,5 Mio par couche) est
-    // recopiée ; adopter exigerait une réserve derrière le buffer de queue.
+    // K/V bounded to the window (sliding layer with sinks): the arena seeds the
+    // tail at row 0 of its buffer and translates the absolute positions.
+    // ponytail: no adoption in v1, the tail (≈ 0.5 MiB per layer) is
+    // copied; adopting would require a reserve behind the tail buffer.
     let base = layer_cache.base_rows();
     let capacity = arena_rows(layer_cache, capacity)?;
     let adoptable = adoption_allowed
@@ -1431,18 +1429,18 @@ fn resident_full_attention_state(
             full.seed_segments(&keys[1..], &values[1..], prefill_len)?;
             if crate::decoder::flags::trace_resident_enabled() {
                 eprintln!(
-                    "kv résident adopté : préfixe {floor} lignes, {} semées",
+                    "adopted resident kv: prefix {floor} rows, {} seeded",
                     prefill_len - floor
                 );
             }
             return Ok(full);
         }
     }
-    // Budget revérifié avant toute allocation de repli, quel que soit
-    // l'indice `adoptable` : il change entre l'estimation de la garde et ici
-    // (un prolongement en place publie une vue plus longue, une arène prend
-    // la réserve), et une couche que la garde a crue adoptée n'a pas été
-    // comptée.
+    // Budget re-checked before any fallback allocation, whatever
+    // the `adoptable` hint: it changes between the guard's estimate and here
+    // (an in-place extension publishes a longer view, an arena takes
+    // the reserve), and a layer the guard believed adopted was not
+    // counted.
     if let Some(guard) = budget {
         guard
             .check_allocation(resident_kv_budget(
@@ -1463,22 +1461,22 @@ fn resident_full_attention_state(
     Ok(full)
 }
 
-/// Lignes de l'arène d'une couche pour `capacity` positions absolues : sans
-/// les lignes sorties de la fenêtre (`LayerKvCache::base_rows`).
+/// Rows of a layer's arena for `capacity` absolute positions: without
+/// the rows that left the window (`LayerKvCache::base_rows`).
 #[cfg(gpu_metal)]
 fn arena_rows(layer_cache: &LayerKvCache, capacity: usize) -> Result<usize> {
     let base = layer_cache.base_rows();
     capacity.checked_sub(base).ok_or_else(|| {
         InferError::Dimension(format!(
-            "arène KV de {capacity} positions sous la base {base}"
+            "KV arena of {capacity} positions below base {base}"
         ))
     })
 }
 
-/// Les buffers K/V du prefill de cette couche seront-ils adoptés par une
-/// arène de `capacity` lignes : bf16 dense résolu, vues entières du prefill
-/// avec la place nécessaire.
-/// Le droit d'écriture, lui, n'est pris qu'à l'adoption.
+/// Will this layer's prefill K/V buffers be adopted by an
+/// arena of `capacity` rows: resolved dense bf16, whole prefill views
+/// with the necessary room.
+/// The write right, for its part, is only taken at adoption.
 #[cfg(gpu_metal)]
 fn layer_adoptable(
     layer_cache: &LayerKvCache,
@@ -1506,10 +1504,10 @@ mod tests {
     use super::*;
     use crate::decoder::attention_ops::AttentionLayout;
 
-    /// Course entre la garde mémoire et l'adoption : la couche était
-    /// adoptable à l'estimation (K/V hors budget), puis un prolongement en
-    /// place publie une vue plus longue. L'adoption refuse, et l'allocation de
-    /// repli repasse par la garde au lieu de la contourner.
+    /// Race between the memory guard and adoption: the layer was
+    /// adoptable at the estimate (K/V over budget), then an in-place extension
+    /// publishes a longer view. Adoption refuses, and the fallback
+    /// allocation goes through the guard again instead of bypassing it.
     #[test]
     fn fallback_allocation_rechecks_budget_after_adoption_race() -> Result<()> {
         let Some(device) = metal::Device::system_default() else {
@@ -1528,9 +1526,9 @@ mod tests {
                 metal::MTLResourceOptions::StorageModeShared,
             )
         };
-        // SAFETY: buffers neufs propres au test, mis à zéro par Metal ; seule
-        // la réserve, hors des vues, serait écrite, sous claim.
-        #[expect(unsafe_code, reason = "vues partagées sur des buffers de test")]
+        // SAFETY: fresh buffers owned by the test, zeroed by Metal; only
+        // the reserve, outside the views, would be written, under claim.
+        #[expect(unsafe_code, reason = "shared views over test buffers")]
         let (key, value) = unsafe {
             (
                 crate::metal_backend::SharedBf16Rows::new(buffer(), 0, prefix * kv_dim)?,
@@ -1553,14 +1551,14 @@ mod tests {
             0,
             &layout,
         )?;
-        // Estimation de la garde : couche adoptée, K/V hors budget.
+        // Guard estimate: layer adopted, K/V over budget.
         assert!(layer_adoptable(&layer_cache, capacity, kv_dim, true, false));
-        // Prolongement en place publié entre l'estimation et l'adoption.
+        // In-place extension published between the estimate and the adoption.
         let claim = crate::metal_backend::InPlaceClaim::try_after([&key, &value])
-            .expect("invariant: réserve libre");
-        // SAFETY: lignes réservées mises à zéro par Metal, aucune commande en
-        // vol ; seule la fin publiée compte ici.
-        #[expect(unsafe_code, reason = "publication de lignes sous claim")]
+            .expect("invariant: reserve free");
+        // SAFETY: reserved rows zeroed by Metal, no command in
+        // flight; only the published end matters here.
+        #[expect(unsafe_code, reason = "publication of rows under claim")]
         let longer = unsafe {
             (
                 key.extended(&claim, published * kv_dim)?,
@@ -1591,9 +1589,9 @@ mod tests {
         };
         assert!(
             matches!(state(Some(&refusing)), Err(InferError::MemoryGuard(_))),
-            "allocation de repli hors budget"
+            "fallback allocation over budget"
         );
-        // Sans garde, le repli alloue et sème une arène propre.
+        // Without the guard, the fallback allocates and seeds a clean arena.
         let fallback = state(None)?;
         assert_ne!(
             fallback.keys().buffer().contents(),

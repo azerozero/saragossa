@@ -1,4 +1,4 @@
-//! Contraintes de génération guidée appliquées côté CPU.
+//! Guided-generation constraints applied on the CPU side.
 
 mod json;
 mod schema;
@@ -9,22 +9,22 @@ pub use json::{JsonTokenCatalog, JsonTokenConstraint};
 
 use crate::Result;
 
-/// Filtre opt-in appliqué aux logits avant le sampling CPU.
+/// Opt-in filter applied to the logits before CPU sampling.
 pub trait TokenConstraint: Send + Sync {
-    /// Masque les logits non admissibles pour l'état courant.
+    /// Masks the logits that are not allowed in the current state.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si aucun token ne peut prolonger la contrainte.
+    /// Returns an error if no token can extend the constraint.
     fn mask_logits(&self, logits: &mut [f32]) -> Result<()>;
 
-    /// Enregistre le token choisi par le sampler.
+    /// Records the token chosen by the sampler.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le token choisi viole la contrainte.
+    /// Returns an error if the chosen token violates the constraint.
     fn accept_token(&self, token: usize) -> Result<()>;
 
-    /// Indique si l'état courant autorise une fin de génération.
+    /// Tells whether the current state allows the generation to end.
     fn is_finished(&self) -> bool;
 }

@@ -1,14 +1,14 @@
-//! Attention TPA différentielle `olala` (modeling l. 575-745).
+//! `olala` differential TPA attention (modeling l. 575-745).
 //!
-//! K et V de rang `R` (`A·B/R`), token shift sur K et V avant `k_norm`,
-//! normes q/k à gain `1+w`, NoPE, softmax scalable `s_h·ln(min(pos+1, W))`,
-//! `q/k/v` arrondis en bf16 avant le produit (l. 720-723), softcap avant le
-//! masque à fenêtre `[i−W, i]`, sortie arrondie en bf16, puis combinaison
-//! différentielle par groupe : `signal − σ(λ)·bruit`.
+//! Rank-`R` K and V (`A·B/R`), token shift on K and V before `k_norm`,
+//! q/k norms with gain `1+w`, NoPE, scalable softmax `s_h·ln(min(pos+1, W))`,
+//! `q/k/v` rounded to bf16 before the product (l. 720-723), softcap before the
+//! `[i−W, i]` window mask, output rounded to bf16, then differential
+//! combination per group: `signal − σ(λ)·noise`.
 //!
-//! Le cache garde les K/V bf16 post-shift (K post-`k_norm`) des `W` dernières
-//! positions, plus les K/V bruts f32 du dernier token pour le token shift
-//! (`set_last_kv`, l. 619) ; la position absolue alimente l'échelle `ln`.
+//! The cache keeps the post-shift bf16 K/V (K post-`k_norm`) of the last `W`
+//! positions, plus the raw f32 K/V of the last token for the token shift
+//! (`set_last_kv`, l. 619); the absolute position feeds the `ln` scale.
 
 use std::collections::VecDeque;
 
@@ -18,7 +18,7 @@ use crate::qwen4_exp::math::{linear, rms_norm_1p, sigmoid};
 use crate::qwen_loader::olala::OlalaConfig;
 use crate::{Result, Tensor};
 
-/// Poids d'une couche d'attention (hors gate et `mixer_proj`).
+/// Weights of an attention layer (excluding gate and `mixer_proj`).
 pub(crate) struct AttnWeights {
     pub(crate) c_q: Tensor,
     pub(crate) a_k: Tensor,
@@ -33,34 +33,34 @@ pub(crate) struct AttnWeights {
     pub(crate) scaler: Vec<f32>,
 }
 
-/// Cache d'une couche d'attention, vide avant le premier token.
+/// Cache of an attention layer, empty before the first token.
 #[derive(Default)]
 pub(super) struct AttnState {
-    /// Tokens déjà vus (position absolue du prochain).
+    /// Tokens already seen (absolute position of the next one).
     pos: usize,
-    /// Lignes `[kv·d]` bf16 des positions `pos − keys.len() .. pos`.
+    /// bf16 rows `[kv·d]` of the positions `pos − keys.len() .. pos`.
     keys: VecDeque<Vec<f32>>,
     values: VecDeque<Vec<f32>>,
-    /// K/V bruts (avant shift) du dernier token.
+    /// Raw K/V (before shift) of the last token.
     last: Option<(Vec<f32>, Vec<f32>)>,
 }
 
-/// Trace de l'attention (vide hors tests).
+/// Attention trace (empty outside tests).
 #[derive(Default)]
 pub(super) struct AttnTrace {
     #[cfg(test)]
     pub(super) flips: FlipStats,
 }
 
-/// Arrondi au plus proche pair vers bf16 (valeurs finies).
+/// Round-to-nearest-even to bf16 (finite values).
 pub(super) fn bf16_round(value: f32) -> f32 {
     let bits = value.to_bits();
     f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
 }
 
-/// `[T, kv·d]` : `(A[t] @ B[t]) / R` puis token shift `α·K_{t-1} + (1-α)·K_t`,
-/// `K_{-1}` valant `prev` (dernier K brut du cache). Renvoie aussi le dernier
-/// K brut.
+/// `[T, kv·d]` : `(A[t] @ B[t]) / R` then token shift `α·K_{t-1} + (1-α)·K_t`,
+/// with `K_{-1}` equal to `prev` (last raw K of the cache). Also returns the last
+/// raw K.
 fn tpa_shifted(
     c: &OlalaConfig,
     x: &Tensor,
@@ -85,7 +85,7 @@ fn tpa_shifted(
         }
     }
     let mut shifted = raw.clone();
-    // Position absolue 0 (pas de `prev`) : α et K_{-1} sont nuls, K inchangé.
+    // Absolute position 0 (no `prev`): α and K_{-1} are zero, K unchanged.
     let first = usize::from(prev.is_none());
     for t in first..tokens {
         for j in 0..kv {
@@ -104,7 +104,7 @@ fn tpa_shifted(
     Ok((shifted, last))
 }
 
-/// `q/k/v` bf16 imposés (oracle), à plat `[T, têtes, d]`.
+/// Forced bf16 `q/k/v` (oracle), flattened `[T, heads, d]`.
 #[cfg(test)]
 pub(super) struct ForcedQkv {
     pub(super) q: Vec<f32>,
@@ -112,20 +112,20 @@ pub(super) struct ForcedQkv {
     pub(super) v: Vec<f32>,
 }
 
-/// Arrondis bf16 qui diffèrent de l'oracle, par tenseur `q`, `k`, `v`.
+/// bf16 roundings that differ from the oracle, per tensor `q`, `k`, `v`.
 #[cfg(test)]
 #[derive(Default, Debug)]
 pub(super) struct FlipStats {
-    /// Éléments dont l'arrondi diffère d'exactement un pas bf16.
+    /// Elements whose rounding differs by exactly one bf16 step.
     pub(super) adjacent: [usize; 3],
-    /// Éléments dont l'écart dépasse un pas bf16 (défaut, pas un arrondi).
+    /// Elements whose gap exceeds one bf16 step (a defect, not a rounding).
     pub(super) distant: [usize; 3],
-    /// Distance maximale de la valeur f32 Rust au milieu des deux arrondis,
-    /// en pas bf16 (une bascule d'arrondi implique une valeur proche du milieu).
+    /// Maximum distance of the Rust f32 value from the midpoint of the two roundings,
+    /// in bf16 steps (a rounding flip implies a value close to the midpoint).
     pub(super) max_mid_distance: f32,
 }
 
-/// Remplace `rounded` par l'oracle et compte les bascules d'arrondi.
+/// Replaces `rounded` with the oracle and counts the rounding flips.
 #[cfg(test)]
 fn force(raw: &[f32], rounded: &mut [f32], oracle: &[f32], slot: usize, stats: &mut FlipStats) {
     for ((r, own), want) in raw.iter().zip(rounded.iter_mut()).zip(oracle) {
@@ -144,8 +144,8 @@ fn force(raw: &[f32], rounded: &mut [f32], oracle: &[f32], slot: usize, stats: &
     }
 }
 
-/// Attention différentielle sur `x` `[T, hidden]` → `[T, signal·d]` (avant
-/// gate), à partir du cache `state` mis à jour en place.
+/// Differential attention on `x` `[T, hidden]` → `[T, signal·d]` (before
+/// gate), starting from the cache `state` updated in place.
 pub(super) fn attention_cached(
     c: &OlalaConfig,
     w: &AttnWeights,
@@ -159,7 +159,7 @@ pub(super) fn attention_cached(
     out.map(|(out, _)| out)
 }
 
-/// [`attention_cached`] avec, en test, `q/k/v` bf16 imposés et statistiques de bascule.
+/// [`attention_cached`] with, in tests, forced bf16 `q/k/v` and flip statistics.
 pub(super) fn attention_with(
     c: &OlalaConfig,
     w: &AttnWeights,
@@ -169,7 +169,7 @@ pub(super) fn attention_with(
 ) -> Result<(Tensor, AttnTrace)> {
     let tokens = x.as_matrix()?.0;
     if tokens == 0 {
-        return Err(crate::InferError::Shape("attention : séquence vide".into()));
+        return Err(crate::InferError::Shape("attention: empty sequence".into()));
     }
     let pos0 = state.pos;
     let (heads, kv, d) = (c.heads, c.noise_heads(), c.head_dim);
@@ -201,7 +201,7 @@ pub(super) fn attention_with(
     #[cfg(test)]
     if let Some(f) = forced {
         if f.q.len() != q.len() || f.k.len() != k.len() || f.v.len() != v.len() {
-            return Err(crate::InferError::Shape("q/k/v imposés : formes".into()));
+            return Err(crate::InferError::Shape("forced q/k/v: shapes".into()));
         }
         force(&q_raw, &mut q, &f.q, 0, &mut trace.flips);
         force(&k_raw, &mut k, &f.k, 1, &mut trace.flips);
@@ -212,10 +212,10 @@ pub(super) fn attention_with(
     state
         .values
         .extend(v.chunks_exact(row).map(<[f32]>::to_vec));
-    // Position absolue de la ligne 0 du cache.
+    // Absolute position of row 0 of the cache.
     let base = pos0 + tokens - state.keys.len();
     let (keys, values) = (&state.keys, &state.values);
-    // Sortie bf16 par (t, h), têtes q dans l'ordre amont.
+    // bf16 output per (t, h), q heads in upstream order.
     let attn: Vec<Vec<f32>> = (0..tokens * heads)
         .into_par_iter()
         .map(|idx| {
@@ -242,7 +242,7 @@ pub(super) fn attention_with(
             out.into_iter().map(bf16_round).collect()
         })
         .collect();
-    // Seules les `W` dernières positions restent visibles au token suivant.
+    // Only the last `W` positions stay visible to the next token.
     let keep = state.keys.len().min(c.window);
     state.keys.drain(..state.keys.len() - keep);
     state.values.drain(..state.values.len() - keep);

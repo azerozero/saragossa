@@ -1,37 +1,37 @@
-//! Lignes K ou V d'une couche full-attn, stockées par segments partagés.
+//! K or V rows of a full-attn layer, stored as shared segments.
 //!
-//! Un snapshot (cache de préfixe, blocs serve, rollback spéculatif) clone la
-//! liste des segments, pas les données. Les ajouts suivants ne touchent que le
-//! dernier segment s'il n'est pas partagé, sinon ils en ouvrent un nouveau :
-//! prolonger un préfixe en cache ne recopie plus jamais le préfixe.
+//! A snapshot (prefix cache, serve blocks, speculative rollback) clones the
+//! segment list, not the data. Later appends only touch the
+//! last segment if it is not shared, otherwise they open a new one:
+//! extending a cached prefix never copies the prefix again.
 //!
-//! Un segment est f32, ou bf16 (bits `u16`) quand le prefill stocke son K/V
-//! arrondi : les lecteurs f32 (attention CPU de repli) l'élargissent à la
-//! volée et voient les valeurs arrondies, pas le f32 d'origine.
+//! A segment is f32, or bf16 (`u16` bits) when prefill stores its K/V
+//! rounded: the f32 readers (CPU fallback attention) widen it on
+//! the fly and see the rounded values, not the original f32.
 
 use super::state_snapshot::BlobDtype;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Taille minimale (en f32) d'un nouveau segment : les ajouts d'une ligne en
-/// decode CPU remplissent ce segment au lieu d'en ouvrir un par token.
-// NOTE: après un snapshot, le premier ajout réserve 1 Mio par K/V et par
-// couche full-attn (~32 Mio sur le 27B), compté par `capacity_bytes_unseen`.
+/// Minimum size (in f32) of a new segment: single-row appends in
+/// CPU decode fill this segment instead of opening one per token.
+// NOTE: after a snapshot, the first append reserves 1 MiB per K/V and per
+// full-attn layer (~32 MiB on the 27B), counted by `capacity_bytes_unseen`.
 const MIN_SEGMENT_FLOATS: usize = 1 << 18;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct KvRows {
     segments: Vec<Arc<Segment>>,
-    /// f32 logiques, `base` compris : les segments couvrent `[base, len)`.
+    /// Logical f32 count, `base` included: the segments cover `[base, len)`.
     len: usize,
-    /// f32 absents devant le premier segment : lignes d'une couche glissante
-    /// sorties de sa fenêtre, jamais relues (cf. `LayerKvCache::base_rows`).
+    /// f32 absent in front of the first segment: rows of a sliding layer
+    /// that left its window, never read again (see `LayerKvCache::base_rows`).
     base: usize,
 }
 
-/// Bloc de lignes : possédé, ou vue figée du buffer GPU d'un prefill (relu en
-/// place, sans copie ni faute de page sur une mémoire neuve), en f32 ou bf16.
+/// Block of rows: owned, or a frozen view of a prefill's GPU buffer (read in
+/// place, without copy or page fault on fresh memory), in f32 or bf16.
 #[derive(Clone, Debug)]
 enum Segment {
     Owned(Vec<f32>),
@@ -42,13 +42,13 @@ enum Segment {
     SharedBf16(crate::metal_backend::SharedBf16Rows),
 }
 
-/// Élargit des bits bf16 en f32 (exact).
+/// Widens bf16 bits to f32 (exact).
 pub(super) fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
 impl Segment {
-    /// Lignes en f32 : empruntées, ou élargies depuis le bf16 (copie).
+    /// Rows as f32: borrowed, or widened from bf16 (copy).
     fn as_f32(&self) -> Cow<'_, [f32]> {
         let bf16 = match self {
             Self::Owned(data) => return Cow::Borrowed(data),
@@ -61,7 +61,7 @@ impl Segment {
         Cow::Owned(bf16.iter().copied().map(bf16_bits_to_f32).collect())
     }
 
-    /// Nombre d'éléments, sans lecture des données.
+    /// Number of elements, without reading the data.
     fn len(&self) -> usize {
         match self {
             Self::Owned(data) => data.len(),
@@ -73,8 +73,8 @@ impl Segment {
         }
     }
 
-    /// Allocation tenue (identité, octets réservés) : une vue partagée, même
-    /// tronquée ou clonée, garde tout son buffer en vie.
+    /// Held allocation (identity, reserved bytes): a shared view, even
+    /// truncated or cloned, keeps its whole buffer alive.
     fn allocation(&self) -> (usize, usize) {
         match self {
             Self::Owned(data) => (
@@ -104,9 +104,9 @@ impl Segment {
     }
 }
 
-/// Lignes de `dim` f32 de `segments` (cf. [`KvRows::f32_segments`]) à partir
-/// de la ligne `first`, sans copie ; les segments entièrement avant `first`
-/// sont sautés sans être parcourus.
+/// Rows of `dim` f32 from `segments` (see [`KvRows::f32_segments`]) starting
+/// at row `first`, without copying; the segments entirely before `first`
+/// are skipped without being traversed.
 pub(super) fn rows_from<'a>(
     segments: &'a [Cow<'_, [f32]>],
     dim: usize,
@@ -124,8 +124,8 @@ pub(super) fn rows_from<'a>(
 }
 
 impl KvRows {
-    /// Copie les seules lignes vivantes, sans retenir la réserve de decode ni
-    /// le reste d'un buffer partagé. Le bf16 reste en bf16, sans réarrondi.
+    /// Copies only the live rows, without retaining the decode reserve or
+    /// the rest of a shared buffer. bf16 stays bf16, with no re-rounding.
     #[cfg(any(feature = "tts", test))]
     pub(super) fn compact_snapshot(&self) -> Self {
         let segments = self
@@ -149,8 +149,8 @@ impl KvRows {
         }
     }
 
-    /// Taille sérialisée sans former de vue CPU sur les buffers Metal :
-    /// l'estimation peut précéder la barrière des calculs GPU en vol.
+    /// Serialized size without forming a CPU view on the Metal buffers:
+    /// the estimate may precede the barrier of in-flight GPU computations.
     pub(super) fn snapshot_bytes(&self) -> u64 {
         self.segments.iter().fold(0u64, |total, segment| {
             let width = match segment.as_ref() {
@@ -163,7 +163,7 @@ impl KvRows {
         })
     }
 
-    /// Vues des seuls octets vivants ; préserver le dtype évite un second arrondi.
+    /// Views of the live bytes only; preserving the dtype avoids a second rounding.
     pub(super) fn snapshot_segments(&self) -> Vec<(BlobDtype, &[u8])> {
         self.segments
             .iter()
@@ -180,7 +180,7 @@ impl KvRows {
             .collect()
     }
 
-    /// Dtype de stockage, sans lecture ni élargissement des valeurs.
+    /// Storage dtype, without reading or widening the values.
     pub(super) fn has_bf16(&self) -> bool {
         self.segments.iter().any(|segment| match segment.as_ref() {
             Segment::OwnedBf16(_) => true,
@@ -190,18 +190,18 @@ impl KvRows {
         })
     }
 
-    /// Nombre de f32 logiques, `base` compris.
+    /// Logical f32 count, `base` included.
     pub(super) fn len(&self) -> usize {
         self.len
     }
 
-    /// f32 absents devant les segments.
+    /// f32 absent in front of the segments.
     pub(super) fn base(&self) -> usize {
         self.base
     }
 
-    /// Déclare `base` f32 absents devant des lignes encore à ajouter ; refusé
-    /// (`false`) sur des lignes non vides.
+    /// Declares `base` absent f32 in front of rows still to be appended; refused
+    /// (`false`) on non-empty rows.
     pub(super) fn set_base(&mut self, base: usize) -> bool {
         if self.len != self.base {
             return false;
@@ -211,8 +211,8 @@ impl KvRows {
         true
     }
 
-    /// Segments f32 dans l'ordre, chacun formé de lignes entières ; un
-    /// segment bf16 est élargi (copie, repli CPU seulement).
+    /// f32 segments in order, each made of whole rows; a
+    /// bf16 segment is widened (copy, CPU fallback only).
     pub(super) fn f32_segments(&self) -> Vec<Cow<'_, [f32]>> {
         self.segments
             .iter()
@@ -220,9 +220,9 @@ impl KvRows {
             .collect()
     }
 
-    /// Octets réservés, capacité comprise, des allocations absentes de `seen` ;
-    /// les allocations comptées y sont ajoutées (un segment partagé entre
-    /// snapshots, ou plusieurs vues d'un même buffer, ne compte qu'une fois).
+    /// Reserved bytes, capacity included, of the allocations absent from `seen`;
+    /// the counted allocations are added to it (a segment shared between
+    /// snapshots, or several views of one buffer, counts only once).
     pub(super) fn capacity_bytes_unseen(&self, seen: &mut HashSet<usize>) -> usize {
         self.segments
             .iter()
@@ -236,8 +236,8 @@ impl KvRows {
         if data.is_empty() {
             return;
         }
-        // Après un segment bf16 ou partagé, un segment f32 neuf : les ajouts
-        // ne sont jamais arrondis.
+        // After a bf16 or shared segment, a new f32 segment: appends
+        // are never rounded.
         if let Some(Segment::Owned(last)) = self.segments.last_mut().and_then(Arc::get_mut) {
             if last.capacity() - last.len() >= data.len() {
                 last.extend_from_slice(data);
@@ -251,7 +251,7 @@ impl KvRows {
         self.len += data.len();
     }
 
-    /// Ajoute un bloc déjà possédé sans le recopier (relecture du prefill).
+    /// Appends an already owned block without copying it (prefill readback).
     pub(super) fn push_owned(&mut self, data: Vec<f32>) {
         if data.is_empty() {
             return;
@@ -260,8 +260,8 @@ impl KvRows {
         self.segments.push(Arc::new(Segment::Owned(data)));
     }
 
-    /// Ajoute un bloc bf16 déjà possédé (lignes nouvelles d'un prolongement
-    /// stocké en bf16).
+    /// Appends an already owned bf16 block (new rows of an extension
+    /// stored as bf16).
     pub(super) fn push_owned_bf16(&mut self, data: Vec<u16>) {
         if data.is_empty() {
             return;
@@ -270,9 +270,9 @@ impl KvRows {
         self.segments.push(Arc::new(Segment::OwnedBf16(data)));
     }
 
-    /// Buffer GPU dont une seule vue porte toutes les lignes depuis son début
-    /// (K ou V d'un prefill à froid) : un prolongement peut y écrire à la
-    /// suite, cf. `PrefillResidentPrefixLayer::Full::in_place`.
+    /// GPU buffer whose single view carries all the rows from its start
+    /// (K or V of a cold prefill): an extension can write after them,
+    /// see `PrefillResidentPrefixLayer::Full::in_place`.
     #[cfg(gpu_metal)]
     pub(super) fn sole_shared_buffer(&self) -> Option<metal::Buffer> {
         match self.segments.as_slice() {
@@ -287,9 +287,9 @@ impl KvRows {
         }
     }
 
-    /// Premier segment, vue bf16 entière (depuis le début, qu'aucune vue
-    /// vivante ne dépasse) : une arène de decode peut adopter son buffer et
-    /// écrire à la suite. Simple indice : l'adoption le revalide sous claim
+    /// First segment, whole bf16 view (from the start, which no live view
+    /// exceeds): a decode arena can adopt its buffer and
+    /// write after it. Mere hint: adoption revalidates it under claim
     /// (`DecodeResidentState::full_attention_adopting`).
     #[cfg(gpu_metal)]
     pub(super) fn adoptable_bf16_prefix(&self) -> Option<&crate::metal_backend::SharedBf16Rows> {
@@ -299,7 +299,7 @@ impl KvRows {
         }
     }
 
-    /// Ajoute le K ou V d'un prefill résident, vue GPU comprise, sans copie.
+    /// Appends the K or V of a resident prefill, GPU view included, without copy.
     #[cfg(gpu_metal)]
     pub(super) fn push_prefill(&mut self, rows: crate::metal_backend::PrefillKvRows) {
         use crate::metal_backend::PrefillKvRows;
@@ -316,8 +316,8 @@ impl KvRows {
         self.segments.push(Arc::new(segment));
     }
 
-    /// Segments dans l'ordre, typés avec leur provenance (semis de l'arène,
-    /// préfixe d'un prolongement résident).
+    /// Segments in order, typed with their provenance (arena seed,
+    /// prefix of a resident extension).
     #[cfg(gpu_metal)]
     pub(super) fn segments(&self) -> Vec<crate::decode_resident::KvSegment<'_>> {
         use crate::decode_resident::KvSegment;
@@ -332,9 +332,9 @@ impl KvRows {
             .collect()
     }
 
-    /// Ramène à `len` f32 ; seul le segment coupé en deux est recopié s'il
-    /// est partagé. `len` au-delà de la longueur actuelle est ignoré, `len`
-    /// sous `base` s'arrête à `base` (refusé plus haut, cf.
+    /// Shrinks to `len` f32; only the segment cut in two is copied if
+    /// it is shared. `len` beyond the current length is ignored, `len`
+    /// below `base` stops at `base` (refused earlier, see
     /// `LayerKvCache::truncate`).
     pub(super) fn truncate(&mut self, len: usize) {
         while self.len > len.max(self.base) {
@@ -412,7 +412,7 @@ mod tests {
         assert!(rows.shares_segments_with(&snapshot));
         assert_eq!(snapshot.to_vec(), vec![1.0, 2.0, 3.0, 4.0]);
         assert_eq!(rows.to_vec(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        // Ajout dans le dernier segment non partagé : pas de nouveau segment.
+        // Append into the last unshared segment: no new segment.
         rows.extend_from_slice(&[7.0, 8.0]);
         assert_eq!(rows.segments.len(), 2);
         rows.truncate(3);
@@ -441,10 +441,10 @@ mod tests {
     #[test]
     fn bf16_segments_widen_count_two_bytes_and_stay_unrounded_on_append() {
         let mut rows = KvRows::default();
-        // 1.0, -2.0, 0.5 et 3.0 en bits bf16.
+        // 1.0, -2.0, 0.5 and 3.0 as bf16 bits.
         rows.push_owned_bf16(vec![0x3f80, 0xc000, 0x3f00, 0x4040]);
         let snapshot = rows.clone();
-        // Un ajout f32 ouvre son propre segment : jamais arrondi.
+        // An f32 append opens its own segment: never rounded.
         rows.extend_from_slice(&[1.000_001, 2.0]);
         assert_eq!(rows.segments.len(), 2);
         assert_eq!(rows.len(), 6);
@@ -462,9 +462,9 @@ mod tests {
         assert_eq!(snapshot.to_vec(), vec![1.0, -2.0, 0.5, 3.0]);
     }
 
-    /// Seule la vue entière d'un prefill bf16 est adoptable : un clone
-    /// tronqué laisserait l'arène écrire dans des lignes encore vues par un
-    /// autre état (snapshot plus long).
+    /// Only the whole view of a bf16 prefill is adoptable: a truncated
+    /// clone would let the arena write into rows still seen by another
+    /// state (longer snapshot).
     #[cfg(gpu_metal)]
     #[test]
     fn only_whole_bf16_prefill_view_is_adoptable() -> crate::Result<()> {
@@ -472,8 +472,8 @@ mod tests {
             return Ok(());
         };
         let buffer = device.new_buffer(64, metal::MTLResourceOptions::StorageModeShared);
-        // SAFETY: buffer neuf propre au test, jamais écrit.
-        #[expect(unsafe_code, reason = "vue partagée sur un buffer de test")]
+        // SAFETY: fresh buffer private to the test, never written.
+        #[expect(unsafe_code, reason = "shared view on a test buffer")]
         let view = unsafe { crate::metal_backend::SharedBf16Rows::new(buffer, 0, 16)? };
         let mut rows = KvRows::default();
         rows.push_prefill(crate::metal_backend::PrefillKvRows::SharedBf16(view));
@@ -485,14 +485,14 @@ mod tests {
         truncated.truncate(8);
         assert!(truncated.adoptable_bf16_prefix().is_none());
         assert!(rows.adoptable_bf16_prefix().is_some());
-        // Une queue possédée après la vue n'empêche pas l'adoption du préfixe.
+        // An owned tail after the view does not prevent adopting the prefix.
         rows.push_owned_bf16(vec![0; 8]);
         assert_eq!(
             rows.adoptable_bf16_prefix().map(|prefix| prefix.len()),
             Some(16)
         );
-        // Rollback (`CausalDecoderCache::truncate`) : l'état tronqué redevient
-        // prolongeable en place dès qu'aucune vue plus longue ne vit.
+        // Rollback (`CausalDecoderCache::truncate`): the truncated state becomes
+        // extendable in place again as soon as no longer view is alive.
         drop(rows);
         assert_eq!(
             truncated.adoptable_bf16_prefix().map(|prefix| prefix.len()),

@@ -1,25 +1,25 @@
-//! Diarisation incrémentale : audio par morceaux, segments émis au fil de l'eau.
+//! Incremental diarization: audio in chunks, segments emitted as they close.
 //!
-//! Même calcul que `DiarizationModel::speaker_probabilities` (mêmes morceaux,
-//! même cache des locuteurs). L'état reste borné : fenêtre de 512 échantillons,
-//! moins de 8 trames mel en attente, embeddings du morceau courant et de son
-//! contexte, cache et FIFO, un début de segment par locuteur. Un morceau
-//! n'est traité qu'une fois son anticipation reçue ; `finish` vide le reste.
+//! Same computation as `DiarizationModel::speaker_probabilities` (same chunks,
+//! same speaker cache). State stays bounded: a 512-sample window, fewer than
+//! 8 pending mel frames, embeddings of the current chunk and its context,
+//! cache and FIFO, one segment start per speaker. A chunk is only processed
+//! once its lookahead has arrived; `finish` flushes the rest.
 
 use super::cache::SpeakerCache;
 use super::frontend::{self, MelStream};
 use super::{DiarizationModel, Resident, SpeakerSegment, DEFAULT_THRESHOLD};
 use crate::{ForwardRuntime, InferError, Result, Tensor};
 
-/// Nouveautés d'un appel : probabilités `[n, num_speakers]` des trames de 10 ms
-/// suivantes et segments clos (ordre de fermeture, pas de début).
+/// New results of a call: probabilities `[n, num_speakers]` of the following
+/// 10 ms frames and closed segments (closing order, not start order).
 #[derive(Clone, Debug, Default)]
 pub struct StreamUpdate {
     pub probabilities: Vec<f32>,
     pub segments: Vec<SpeakerSegment>,
 }
 
-/// Session de diarisation incrémentale sur un signal mono 16 kHz.
+/// Incremental diarization session on a 16 kHz mono signal.
 pub struct DiarizationStream<'m, 'r> {
     model: &'m DiarizationModel,
     runtime: ForwardRuntime<'r>,
@@ -27,9 +27,9 @@ pub struct DiarizationStream<'m, 'r> {
     mel: MelStream,
     pending_mel: Vec<f32>,
     embeds: Vec<f32>,
-    /// Indice (en trames encodeur) de la première trame de `embeds`.
+    /// Index (in encoder frames) of the first frame of `embeds`.
     base: usize,
-    /// Prochain morceau à traiter, en trames encodeur.
+    /// Next chunk to process, in encoder frames.
     start: usize,
     cache: SpeakerCache,
     emitted: usize,
@@ -37,11 +37,11 @@ pub struct DiarizationStream<'m, 'r> {
 }
 
 impl<'m, 'r> DiarizationStream<'m, 'r> {
-    /// Ouvre une session.
+    /// Opens a session.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'encodeur résident ne peut pas être construit.
+    /// Returns an error if the resident encoder cannot be built.
     pub fn new(model: &'m DiarizationModel, runtime: ForwardRuntime<'r>) -> Result<Self> {
         let c = &model.config;
         Ok(Self {
@@ -59,33 +59,33 @@ impl<'m, 'r> DiarizationStream<'m, 'r> {
         })
     }
 
-    /// Ajoute des échantillons et traite les morceaux désormais complets.
+    /// Adds samples and processes the chunks that are now complete.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un calcul échoue.
+    /// Returns an error if a computation fails.
     pub fn push(&mut self, samples: &[f32]) -> Result<StreamUpdate> {
         self.mel.push(samples);
         let rows = self.mel.ready(false);
         self.absorb(rows)
     }
 
-    /// Termine le signal : trame masquée, derniers morceaux, segments ouverts.
+    /// Ends the signal: masked frame, last chunks, open segments.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'audio total est plus court qu'une trame.
+    /// Returns an error if the total audio is shorter than one frame.
     pub fn finish(mut self) -> Result<StreamUpdate> {
         let rows = self.mel.ready(true);
         let valid = self.mel.frames_valid();
         if valid == 0 {
             return Err(InferError::Dimension(
-                "diarisation: audio plus court qu'une trame".into(),
+                "diarization: audio shorter than one frame".into(),
             ));
         }
         let c = &self.model.config;
         self.pending_mel.extend_from_slice(&rows);
-        // Trame de centrage masquée (zéros) puis groupe final complété de zéros.
+        // Masked centering frame (zeros), then the final group padded with zeros.
         let n_mels = c.num_mel_bins;
         self.pending_mel
             .resize(self.pending_mel.len() + n_mels, 0.0);
@@ -164,7 +164,7 @@ impl<'m, 'r> DiarizationStream<'m, 'r> {
         Ok(update)
     }
 
-    /// Ouvre et ferme les segments sur les nouvelles trames.
+    /// Opens and closes segments on the new frames.
     fn track(&mut self, probs: &[f32], closed: &mut Vec<SpeakerSegment>) {
         let s = self.open.len();
         for row in probs.chunks_exact(s) {

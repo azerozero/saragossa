@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 fn qwen_embedding_recast_is_opt_in_and_rounds_to_bf16() {
     let values = vec![1.003_906_2_f32, -0.333_251_95, 42.125];
     let hidden = Tensor::from_vec(vec![1, values.len()], values.clone())
-        .expect("invariant: tenseur embedding valide");
+        .expect("invariant: valid embedding tensor");
 
     let disabled = recast_qwen_embedding(hidden.clone(), true, false);
     let unrelated = recast_qwen_embedding(hidden.clone(), false, true);
@@ -36,46 +36,46 @@ fn qwen_embedding_recast_is_opt_in_and_rounds_to_bf16() {
 #[test]
 fn causal_decoder_generates_expected_token() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let logits = model
         .next_logits(&[0])
-        .expect("invariant: forward décodeur valide");
+        .expect("invariant: valid decoder forward");
     assert_eq!(logits.shape(), &[1, 3]);
     let generated = model
         .generate_greedy(&[0], 2)
-        .expect("invariant: greedy valide");
+        .expect("invariant: valid greedy");
     assert_eq!(generated, vec![0, 0]);
 }
 
 #[test]
 fn causal_decoder_loads_from_safetensors() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     let buffer =
-        serialize(tensor_views(test_weights()), None).expect("invariant: safetensors sérialisable");
-    std::fs::write(tmp.path(), buffer).expect("invariant: écriture temporaire");
+        serialize(tensor_views(test_weights()), None).expect("invariant: serializable safetensors");
+    std::fs::write(tmp.path(), buffer).expect("invariant: temporary write");
     let model = CausalDecoder::from_safetensors(tmp.path(), CausalDecoderConfig::default())
-        .expect("invariant: safetensors chargeable");
+        .expect("invariant: loadable safetensors");
     let generated = model
         .generate_greedy(&[0], 1)
-        .expect("invariant: greedy valide");
+        .expect("invariant: valid greedy");
     assert_eq!(generated, vec![0]);
 }
 
 #[test]
 fn causal_decoder_applies_optional_mlp_block() {
     let base = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids attention valides");
+        .expect("invariant: valid attention weights");
     let mut weights = test_weights();
     insert_identity_mlp(&mut weights);
     let with_mlp = CausalDecoder::from_tensors(weights, CausalDecoderConfig::default())
-        .expect("invariant: poids MLP valides");
+        .expect("invariant: valid MLP weights");
 
     let base_logits = base
         .next_logits(&[0])
-        .expect("invariant: forward attention valide");
+        .expect("invariant: valid attention forward");
     let mlp_logits = with_mlp
         .next_logits(&[0])
-        .expect("invariant: forward MLP valide");
+        .expect("invariant: valid MLP forward");
     assert_ne!(base_logits.data(), mlp_logits.data());
 }
 
@@ -83,17 +83,17 @@ fn causal_decoder_applies_optional_mlp_block() {
 #[cfg(feature = "devtools")]
 fn dflash_acceptance_matches_autoregressive_greedy() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids attention valides");
+        .expect("invariant: valid attention weights");
     let draft = tiny_dflash_draft();
     let options = GenerationOptions::default();
     let prompt = [0_usize, 1];
 
     let ar = model
         .generate_greedy_cached_with_options(&prompt, 5, &options)
-        .expect("invariant: AR greedy valide");
+        .expect("invariant: valid AR greedy");
     let spec = model
         .generate_greedy_dflash_batched_with_options(&prompt, 5, &options, &draft, 2)
-        .expect("invariant: DFlash greedy valide");
+        .expect("invariant: valid DFlash greedy");
 
     assert_eq!(spec.tokens, ar);
     assert!(spec.stats.proposed > 0);
@@ -102,7 +102,7 @@ fn dflash_acceptance_matches_autoregressive_greedy() {
 
 #[test]
 #[cfg(all(gpu_metal, feature = "devtools"))]
-#[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+#[ignore = "requires a Metal device; synthetic weights only"]
 fn dflash_decoder_entry_point_preserves_shared_storage(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "SARAGOSSA_TEST_DFLASH_STORAGE_CHILD";
@@ -121,14 +121,14 @@ fn dflash_decoder_entry_point_preserves_shared_storage(
                 Ok((key, Tensor::zeros(shape)?))
             })
             .collect::<Result<HashMap<_, _>>>()?;
-        // Passer par l'entrée publique rend observable un retour au chargeur CPU,
-        // même si les tests unitaires de DraftWeights continuent à réussir.
+        // Going through the public entry point makes a fallback to the CPU loader observable,
+        // even if the DraftWeights unit tests keep passing.
         let decoder = CausalDecoder::from_tensors(weights, CausalDecoderConfig::default())?
             .with_metal_runtime()?
             .with_dflash_draft_from_env(&target)?;
         let draft = decoder
             .dflash_draft()
-            .ok_or("drafter demandé par l'environnement absent")?;
+            .ok_or("drafter requested by the environment is missing")?;
         assert_eq!(draft.layers.len(), 1);
         let layer = &draft.layers[0];
         let (gate, up, down) = layer.mlp.projections();
@@ -143,7 +143,7 @@ fn dflash_decoder_entry_point_preserves_shared_storage(
             down,
         ] {
             let LinearWeight::AffineQuantized(weight) = linear.weight() else {
-                return Err("la quantification par défaut doit rester u4 gs64".into());
+                return Err("the default quantization must stay u4 gs64".into());
             };
             assert_eq!(weight.bits(), 4);
             assert_eq!(weight.group_size(), 64);
@@ -215,8 +215,8 @@ fn dflash_decoder_entry_point_preserves_shared_storage(
         dir.path().join("model.safetensors"),
         serialize(tensor_views(tensors), None)?,
     )?;
-    // Le flag single-copy est figé par OnceLock : chaque variante doit démarrer
-    // dans un processus neuf, sans modifier l'environnement des autres tests.
+    // The single-copy flag is frozen by OnceLock: each variant must start
+    // in a fresh process, without changing the environment of other tests.
     for single_copy in ["1", "0"] {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -245,11 +245,11 @@ fn causal_decoder_supports_grouped_query_attention() {
         head_dim: Some(2),
         ..CausalDecoderConfig::default()
     };
-    let model =
-        CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: poids GQA cohérents");
+    let model = CausalDecoder::from_tensors(gqa_weights(), config)
+        .expect("invariant: consistent GQA weights");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward GQA valide");
+        .expect("invariant: valid GQA forward");
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
 }
@@ -257,18 +257,18 @@ fn causal_decoder_supports_grouped_query_attention() {
 #[test]
 fn causal_decoder_applies_qk_norm_when_present() {
     let base = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids attention valides");
+        .expect("invariant: valid attention weights");
     let mut weights = test_weights();
     insert_qk_norm(&mut weights, 0, vec![2.0, 0.25], vec![0.25, 2.0]);
     let with_qk_norm = CausalDecoder::from_tensors(weights, CausalDecoderConfig::default())
-        .expect("invariant: q_norm/k_norm valides");
+        .expect("invariant: valid q_norm/k_norm");
 
     let base_logits = base
         .next_logits(&[0, 1])
-        .expect("invariant: forward sans qk norm valide");
+        .expect("invariant: valid forward without qk norm");
     let qk_logits = with_qk_norm
         .next_logits(&[0, 1])
-        .expect("invariant: forward avec qk norm valide");
+        .expect("invariant: valid forward with qk norm");
 
     assert_ne!(base_logits.data(), qk_logits.data());
     assert!(qk_logits.data().iter().all(|value| value.is_finite()));
@@ -282,16 +282,16 @@ fn causal_decoder_applies_attention_output_gate_when_enabled() {
         ..CausalDecoderConfig::default()
     };
     let gated = CausalDecoder::from_tensors(gated_attention_weights(), config)
-        .expect("invariant: attention gated valide");
+        .expect("invariant: valid gated attention");
     let base = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: attention non gated valide");
+        .expect("invariant: valid non-gated attention");
 
     let gated_logits = gated
         .next_logits(&[0, 1])
-        .expect("invariant: forward gated valide");
+        .expect("invariant: valid gated forward");
     let base_logits = base
         .next_logits(&[0, 1])
-        .expect("invariant: forward base valide");
+        .expect("invariant: valid base forward");
 
     assert_ne!(gated_logits.data(), base_logits.data());
     assert!(gated_logits.data().iter().all(|value| value.is_finite()));
@@ -309,10 +309,10 @@ fn causal_decoder_stacks_multiple_layer_counts() {
             ..CausalDecoderConfig::default()
         };
         let model = CausalDecoder::from_tensors(weights, config)
-            .expect("invariant: pile multi-couches valide");
+            .expect("invariant: valid multi-layer stack");
         let logits = model
             .next_logits(&[0, 1])
-            .expect("invariant: forward multi-couches valide");
+            .expect("invariant: valid multi-layer forward");
 
         assert_eq!(logits.shape(), &[1, 3]);
         assert!(logits.data().iter().all(|value| value.is_finite()));
@@ -331,14 +331,14 @@ fn cached_greedy_matches_full_sequence_for_multiple_layer_counts() {
             ..CausalDecoderConfig::default()
         };
         let model = CausalDecoder::from_tensors(weights, config)
-            .expect("invariant: pile multi-couches valide");
+            .expect("invariant: valid multi-layer stack");
 
         let full = model
             .generate_greedy_full_with_options(&[0, 1], 4, &GenerationOptions::default())
-            .expect("invariant: greedy complet valide");
+            .expect("invariant: valid full greedy");
         let cached = model
             .generate_greedy_cached_with_options(&[0, 1], 4, &GenerationOptions::default())
-            .expect("invariant: greedy cache valide");
+            .expect("invariant: valid cached greedy");
 
         assert_eq!(cached, full, "layer_count={layer_count}");
     }
@@ -349,14 +349,14 @@ fn hybrid_cached_greedy_matches_full_sequence_for_multiple_layer_counts() {
     for layer_count in [1_usize, 2, 3, 4, 5, 6] {
         let config = hybrid_config(layer_count);
         let model = CausalDecoder::from_tensors(hybrid_weights(layer_count, 2), config)
-            .expect("invariant: pile hybride valide");
+            .expect("invariant: valid hybrid stack");
 
         let full = model
             .generate_greedy_full_with_options(&[0, 1], 4, &GenerationOptions::default())
-            .expect("invariant: greedy complet hybride valide");
+            .expect("invariant: valid hybrid full greedy");
         let cached = model
             .generate_greedy_cached_with_options(&[0, 1], 4, &GenerationOptions::default())
-            .expect("invariant: greedy cache hybride valide");
+            .expect("invariant: valid hybrid cached greedy");
 
         assert_eq!(cached, full, "layer_count={layer_count}");
     }
@@ -365,23 +365,23 @@ fn hybrid_cached_greedy_matches_full_sequence_for_multiple_layer_counts() {
 #[test]
 fn snapshot_prompt_state_greedy_matches_cold_prefill() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids attention valides");
+        .expect("invariant: valid attention weights");
     let prompt = [0_usize, 1, 2, 1, 0];
     let options = GenerationOptions::default();
     let cold = model
         .generate_greedy_timed_with_options(&prompt, 4, &options)
-        .expect("invariant: génération froide valide")
+        .expect("invariant: valid cold generation")
         .tokens;
 
     let mut state = model
         .prefill_prompt_state_uncached(&prompt[..2])
-        .expect("invariant: snapshot préfixe valide");
+        .expect("invariant: valid prefix snapshot");
     model
         .extend_prompt_state(&mut state, &prompt[2..])
-        .expect("invariant: extension suffixe valide");
+        .expect("invariant: valid suffix extension");
     let warm = model
         .generate_greedy_timed_from_prompt_state_with_options(state, Duration::ZERO, 4, &options)
-        .expect("invariant: génération depuis snapshot valide")
+        .expect("invariant: valid generation from snapshot")
         .tokens;
 
     assert_eq!(warm, cold);
@@ -390,10 +390,10 @@ fn snapshot_prompt_state_greedy_matches_cold_prefill() {
 #[test]
 fn callback_greedy_observes_tokens_and_can_stop() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids attention valides");
+        .expect("invariant: valid attention weights");
     let state = model
         .prefill_prompt_state_uncached(&[0])
-        .expect("invariant: prefill valide");
+        .expect("invariant: valid prefill");
     let mut seen = Vec::new();
 
     let output = model
@@ -407,7 +407,7 @@ fn callback_greedy_observes_tokens_and_can_stop() {
                 seen.len() < 2
             },
         )
-        .expect("invariant: génération callback valide");
+        .expect("invariant: valid callback generation");
 
     assert_eq!(output.tokens, seen);
     assert_eq!(output.tokens.len(), 2);
@@ -417,23 +417,23 @@ fn callback_greedy_observes_tokens_and_can_stop() {
 fn hybrid_snapshot_prompt_state_greedy_matches_cold_prefill() {
     let config = hybrid_config(4);
     let model =
-        CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybride");
+        CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybrid");
     let prompt = [0_usize, 1, 2, 1, 0, 2];
     let options = GenerationOptions::default();
     let cold = model
         .generate_greedy_timed_with_options(&prompt, 4, &options)
-        .expect("invariant: génération froide hybride valide")
+        .expect("invariant: valid hybrid cold generation")
         .tokens;
 
     let mut state = model
         .prefill_prompt_state_uncached(&prompt[..3])
-        .expect("invariant: snapshot préfixe hybride valide");
+        .expect("invariant: valid hybrid prefix snapshot");
     model
         .extend_prompt_state(&mut state, &prompt[3..])
-        .expect("invariant: extension suffixe hybride valide");
+        .expect("invariant: valid hybrid suffix extension");
     let warm = model
         .generate_greedy_timed_from_prompt_state_with_options(state, Duration::ZERO, 4, &options)
-        .expect("invariant: génération hybride depuis snapshot valide")
+        .expect("invariant: valid hybrid generation from snapshot")
         .tokens;
 
     assert_eq!(warm, cold);
@@ -447,45 +447,45 @@ fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
         ..hybrid_config(4)
     };
     let model =
-        CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybride");
+        CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybrid");
     let model = match model.with_metal_runtime() {
         Ok(model) => model,
         Err(InferError::Metal(message)) if message.contains("aucun device") => return,
-        Err(error) => panic!("runtime Metal indisponible: {error:?}"),
+        Err(error) => panic!("Metal runtime unavailable: {error:?}"),
     };
     let prompt = [0_usize, 1, 2, 1, 0, 2];
     let cold_state = model
         .prefill_prompt_state_uncached(&prompt)
-        .expect("invariant: prefill froid hybride Metal valide");
+        .expect("invariant: valid Metal hybrid cold prefill");
 
     let prefix_state = model
         .prefill_prompt_state_uncached(&prompt[..3])
-        .expect("invariant: snapshot préfixe hybride Metal valide");
+        .expect("invariant: valid Metal hybrid prefix snapshot");
     assert!(
         prefix_state
             .cache
             .layers
             .iter()
             .any(|layer| layer.linear.metal_state().is_some()),
-        "le préfill hybride Metal doit porter un état GDN résident"
+        "the Metal hybrid prefill must carry a resident GDN state"
     );
     let snapshot = model
         .snapshot_prompt_state_metal(&prefix_state)
-        .expect("invariant: snapshot Metal hybride valide");
+        .expect("invariant: valid Metal hybrid snapshot");
     assert!(
         snapshot.estimated_bytes() > 0,
-        "le snapshot hybride Metal doit capturer l'état récurrent GDN"
+        "the Metal hybrid snapshot must capture the GDN recurrent state"
     );
     let mut warm_state = prefix_state.clone();
     let snapshot = model
         .copy_prompt_state_metal_snapshot(&snapshot)
-        .expect("invariant: copie snapshot Metal hybride valide");
+        .expect("invariant: valid Metal hybrid snapshot copy");
     model
         .restore_prompt_state_metal(&mut warm_state, snapshot)
-        .expect("invariant: restore snapshot Metal hybride valide");
+        .expect("invariant: valid Metal hybrid snapshot restore");
     model
         .extend_prompt_state(&mut warm_state, &prompt[3..])
-        .expect("invariant: extension suffixe hybride Metal valide");
+        .expect("invariant: valid Metal hybrid suffix extension");
 
     assert_eq!(warm_state.final_state.data(), cold_state.final_state.data());
 }
@@ -494,15 +494,15 @@ fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
 fn hybrid_batched_prefill_matches_tokenwise_prefill_state() {
     let config = hybrid_config(4);
     let model =
-        CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybride");
+        CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybrid");
     let prompt = [0_usize, 1, 2, 1, 0, 2];
 
     let (mut tokenwise_cache, tokenwise_state) = model
         .prefill_cache_state_tokenwise(&prompt)
-        .expect("invariant: prefill tokenwise valide");
+        .expect("invariant: valid tokenwise prefill");
     let (mut batched_cache, batched_state) = model
         .prefill_cache_state_batched_for_test(&prompt)
-        .expect("invariant: prefill batched hybride valide");
+        .expect("invariant: valid hybrid batched prefill");
 
     assert_eq!(tokenwise_cache.position(), prompt.len());
     assert_eq!(batched_cache.position(), prompt.len());
@@ -510,10 +510,10 @@ fn hybrid_batched_prefill_matches_tokenwise_prefill_state() {
 
     let tokenwise_next = model
         .next_final_state_cached(&mut tokenwise_cache, 1)
-        .expect("invariant: next token tokenwise valide");
+        .expect("invariant: valid tokenwise next token");
     let batched_next = model
         .next_final_state_cached(&mut batched_cache, 1)
-        .expect("invariant: next token batched valide");
+        .expect("invariant: valid batched next token");
 
     assert_close(tokenwise_next.data(), batched_next.data(), 1.0e-5);
 }
@@ -522,16 +522,16 @@ fn hybrid_batched_prefill_matches_tokenwise_prefill_state() {
 fn hybrid_chunked_batched_prefill_matches_tokenwise_prefill_state() {
     let config = hybrid_config(5);
     let model =
-        CausalDecoder::from_tensors(hybrid_weights(5, 2), config).expect("invariant: hybride");
+        CausalDecoder::from_tensors(hybrid_weights(5, 2), config).expect("invariant: hybrid");
     let prompt = [0_usize, 1, 2, 1, 0, 2, 2, 1];
     let (tokenwise_cache, tokenwise_state) = model
         .prefill_cache_state_tokenwise(&prompt)
-        .expect("invariant: prefill tokenwise valide");
+        .expect("invariant: valid tokenwise prefill");
 
     for chunk_size in [1_usize, 2, 3, 5] {
         let (mut chunked_cache, chunked_state) = model
             .prefill_cache_state_batched_chunked_for_test(&prompt, chunk_size)
-            .expect("invariant: prefill chunked hybride valide");
+            .expect("invariant: valid hybrid chunked prefill");
 
         assert_eq!(chunked_cache.position(), prompt.len());
         assert_close(tokenwise_state.data(), chunked_state.data(), 1.0e-5);
@@ -539,10 +539,10 @@ fn hybrid_chunked_batched_prefill_matches_tokenwise_prefill_state() {
         let mut tokenwise_next_cache = tokenwise_cache.clone();
         let tokenwise_next = model
             .next_final_state_cached(&mut tokenwise_next_cache, 1)
-            .expect("invariant: next token tokenwise valide");
+            .expect("invariant: valid tokenwise next token");
         let chunked_next = model
             .next_final_state_cached(&mut chunked_cache, 1)
-            .expect("invariant: next token chunked valide");
+            .expect("invariant: valid chunked next token");
 
         assert_close(tokenwise_next.data(), chunked_next.data(), 1.0e-5);
     }
@@ -551,7 +551,7 @@ fn hybrid_chunked_batched_prefill_matches_tokenwise_prefill_state() {
 #[test]
 fn cached_next_logits_match_full_prefix_logits() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let mut cache = model.empty_cache();
     let tokens = [0_usize, 1, 2];
 
@@ -559,10 +559,10 @@ fn cached_next_logits_match_full_prefix_logits() {
         let prompt = &tokens[..prefix_len];
         let cached = model
             .next_logits_cached(&mut cache, prompt[prefix_len - 1])
-            .expect("invariant: forward cache valide");
+            .expect("invariant: valid cached forward");
         let full = model
             .next_logits(prompt)
-            .expect("invariant: forward complet valide");
+            .expect("invariant: valid full forward");
 
         assert_close(cached.data(), full.data(), 1.0e-5);
         assert_eq!(cache.position(), prefix_len);
@@ -573,8 +573,8 @@ fn cached_next_logits_match_full_prefix_logits() {
 #[test]
 fn prefix_cache_selects_longest_append_prefix() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
-    let final_state = Tensor::row(vec![0.0]).expect("invariant: tenseur test valide");
+        .expect("invariant: consistent weights");
+    let final_state = Tensor::row(vec![0.0]).expect("invariant: valid test tensor");
     let entries = vec![
         PrefixCacheEntry {
             tokens: vec![1, 2],
@@ -616,13 +616,13 @@ fn prefix_cache_selects_longest_append_prefix() {
     assert_eq!(generation::longest_prefix_entry_index(&entries, &[9]), None);
 }
 
-/// Le plafond en octets compte une fois les segments partagés et garde
-/// toujours l'entrée la plus récente.
+/// The byte cap counts shared segments once and always keeps
+/// the most recent entry.
 #[test]
 fn prefix_cache_byte_cap_counts_shared_segments_once() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
-    let final_state = Tensor::row(vec![0.0]).expect("invariant: tenseur test valide");
+        .expect("invariant: consistent weights");
+    let final_state = Tensor::row(vec![0.0]).expect("invariant: valid test tensor");
     let history = || {
         let mut history = LayerKvCache::default();
         history.keys.push_owned(vec![0.0; 1000]);
@@ -648,16 +648,16 @@ fn prefix_cache_byte_cap_counts_shared_segments_once() {
     };
     let newest = cache.entries[0].estimated_bytes_unseen(&mut Default::default());
     cache.enforce_byte_cap(newest + 1000);
-    assert_eq!(cache.entries.len(), 2, "segments partagés comptés une fois");
+    assert_eq!(cache.entries.len(), 2, "shared segments counted once");
     cache.enforce_byte_cap(0);
-    assert_eq!(cache.entries.len(), 1, "entrée la plus récente gardée");
+    assert_eq!(cache.entries.len(), 1, "most recent entry kept");
 }
 
-/// `prefix_cache_put` retire l'entrée dont le prolongement a recopié le K/V et
-/// toute entrée, même divergente, qui partage son allocation sans en partager
-/// avec le nouvel état ; il garde celles qui partagent une allocation avec le
-/// nouvel état, et les branches divergentes ou entrées plus courtes à buffer
-/// propre.
+/// `prefix_cache_put` removes the entry whose extension copied the K/V and
+/// any entry, even a diverging one, that shares its allocation without sharing
+/// any with the new state. It keeps those that share an allocation with the
+/// new state, and the diverging branches or shorter entries that have their
+/// own buffer.
 #[test]
 fn prefix_cache_put_removes_superseded_copies() -> Result<()> {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
@@ -674,39 +674,39 @@ fn prefix_cache_put_removes_superseded_copies() -> Result<()> {
         let cache = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
         Ok(cache.entries.iter().map(|e| e.tokens.clone()).collect())
     };
 
-    // Retour en arrière : [1] a son propre buffer, inséré après [1, 2].
+    // Step back: [1] has its own buffer, inserted after [1, 2].
     let turn2 = own(None);
     put(&[1, 2], turn2.clone())?;
-    // Branche divergente, buffer propre.
+    // Diverging branch, own buffer.
     put(&[1, 3], own(None))?;
     put(&[1], own(None))?;
-    // Prolongement en place : la vue partage l'allocation de [1, 2].
+    // In-place extension: the view shares the allocation of [1, 2].
     let turn3 = own(Some(&turn2));
     put(&[1, 2, 4], turn3.clone())?;
     assert_eq!(
         cached()?,
         vec![vec![1, 2, 4], vec![1], vec![1, 3], vec![1, 2]]
     );
-    // Branche [1, 2, 4, 9] en place sur [1, 2, 4] ; le plafond de 4 entrées
-    // pousse [1, 2] dehors.
+    // Branch [1, 2, 4, 9] in place over [1, 2, 4]; the cap of 4 entries
+    // pushes [1, 2] out.
     put(&[1, 2, 4, 9], own(Some(&turn3)))?;
     assert_eq!(
         cached()?,
         vec![vec![1, 2, 4, 9], vec![1, 2, 4], vec![1], vec![1, 3]]
     );
-    // Prolongement par copie de [1, 2, 4] : elle est retirée, et la branche
-    // divergente [1, 2, 4, 9] aussi, puisqu'elle partage l'allocation remplacée
-    // et aucune du nouvel état ; [1] et [1, 3] restent.
+    // Extension by copy of [1, 2, 4]: it is removed, and so is the diverging
+    // branch [1, 2, 4, 9], since it shares the replaced allocation
+    // and none of the new state's; [1] and [1, 3] stay.
     put(&[1, 2, 4, 5], own(None))?;
     assert_eq!(cached()?, vec![vec![1, 2, 4, 5], vec![1], vec![1, 3]]);
     Ok(())
 }
 
-/// Le remplacement exact d'une entrée garde son historique MTP.
+/// Exact replacement of an entry keeps its MTP history.
 #[test]
 fn prefix_cache_put_exact_replacement_keeps_metadata() -> Result<()> {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
@@ -718,14 +718,14 @@ fn prefix_cache_put_exact_replacement_keeps_metadata() -> Result<()> {
     let cache = model
         .prefix_cache
         .lock()
-        .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+        .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
     assert_eq!(cache.entries.len(), 1);
     assert!(cache.entries[0].mtp_history.is_some());
     Ok(())
 }
 
-/// Insertion, hits et remplacement sans captures partagent les mêmes octets ;
-/// une éviction laisse le consommateur vivant sans réécrire ses données.
+/// Insertion, hits and replacement without captures share the same bytes;
+/// an eviction leaves the consumer alive without rewriting its data.
 #[test]
 #[cfg(feature = "devtools")]
 fn prefix_cache_dflash_shares_captures_until_eviction() -> Result<()> {
@@ -739,22 +739,22 @@ fn prefix_cache_dflash_shares_captures_until_eviction() -> Result<()> {
         Tensor::from_vec(vec![4, 1], bits.map(f32::from_bits).to_vec())?,
     );
     model.prefix_cache_put(&prompt, &state, None, Some(&captures))?;
-    // Un chemin AR réinsère le même préfixe : conserver aussi le partage.
+    // An AR path reinserts the same prefix: keep the sharing too.
     model.prefix_cache_put(&prompt, &state, None, None)?;
     let (_, _, hidden, from) = model
         .prefix_cache_get_with_captures(&prompt, &[0], 4)?
-        .ok_or_else(|| InferError::Config("hit attendu".to_string()))?;
+        .ok_or_else(|| InferError::Config("hit expected".to_string()))?;
     assert_eq!(from, 0);
     assert!(Arc::ptr_eq(&hidden, &captures.hidden));
     {
         let mut cache = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
         let stored = cache.entries[0]
             .captures
             .as_ref()
-            .ok_or_else(|| InferError::Config("captures attendues".to_string()))?;
+            .ok_or_else(|| InferError::Config("captures expected".to_string()))?;
         assert!(Arc::ptr_eq(&hidden, &stored.hidden));
         cache.evict_lru_entry();
     }
@@ -771,8 +771,8 @@ fn prefix_cache_dflash_shares_captures_until_eviction() -> Result<()> {
     Ok(())
 }
 
-/// Le plafond compte les captures partagées une fois, même avec un consommateur
-/// externe ; l'éviction ne les libère qu'au départ du dernier propriétaire.
+/// The cap counts shared captures once, even with an external consumer;
+/// eviction frees them only when the last owner leaves.
 #[test]
 fn prefix_cache_byte_cap_counts_shared_captures_once() -> Result<()> {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
@@ -825,8 +825,8 @@ fn prefix_cache_byte_cap_counts_shared_captures_once() -> Result<()> {
     Ok(())
 }
 
-/// Un hit DFlash exige les mêmes couches et des captures couvrant la fenêtre
-/// demandée ; une entrée à fenêtre plus courte est ignorée (prefill complet).
+/// A DFlash hit requires the same layers and captures covering the requested
+/// window; an entry with a shorter window is ignored (full prefill).
 #[test]
 #[cfg(feature = "devtools")]
 fn prefix_cache_dflash_hit_requires_capture_coverage() -> Result<()> {
@@ -843,7 +843,7 @@ fn prefix_cache_dflash_hit_requires_capture_coverage() -> Result<()> {
     model.prefix_cache_put(&prompt, &state, None, Some(&captures))?;
     let hit = model
         .prefix_cache_get_with_captures(&prompt, &[0], 2)?
-        .ok_or_else(|| InferError::Config("hit attendu".to_string()))?;
+        .ok_or_else(|| InferError::Config("hit expected".to_string()))?;
     assert_eq!(hit.3, 2);
     assert_eq!(hit.2.data(), &[3.0, 4.0]);
     assert!(model
@@ -857,7 +857,7 @@ fn prefix_cache_dflash_hit_requires_capture_coverage() -> Result<()> {
 
 #[test]
 fn prefix_captures_tail_preserves_absolute_range_cpu() -> Result<()> {
-    // Une queue déjà bornée garde sa position absolue et son allocation.
+    // An already bounded tail keeps its absolute position and its allocation.
     let hidden = Tensor::from_vec(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])?;
     let ptr = hidden.data().as_ptr();
     let captures = PrefixCaptures::tail(&[1, 0], 17, hidden, 2)?;
@@ -873,7 +873,7 @@ fn prefix_captures_tail_preserves_absolute_range_cpu() -> Result<()> {
 #[test]
 #[cfg(feature = "devtools")]
 fn prefix_captures_stitch_tail_boundaries_cpu() -> Result<()> {
-    // Deux colonnes distinguent les couches, chaque valeur encode sa position.
+    // Two columns tell the layers apart, each value encodes its position.
     let captures = |from: usize, to: usize| -> Result<PrefixCaptures> {
         let data = (from..to)
             .flat_map(|row| [row as f32, 100.0 + row as f32])
@@ -886,11 +886,11 @@ fn prefix_captures_stitch_tail_boundaries_cpu() -> Result<()> {
     };
     for (prefix_from, cached_len, prompt_len, keep, suffix_from) in [
         (0, 6, 8, 4, 6),  // suffix.len() < keep, suffix_from == cached_len.
-        (0, 6, 10, 4, 6), // suffix.len() == keep, frontière sans troncature.
-        (0, 6, 13, 4, 9), // suffix.len() > keep, suffixe résident tronqué.
-        (0, 6, 13, 4, 6), // Même suffixe entier, repli per-op.
-        (3, 6, 8, 4, 6),  // Anciennes captures déjà bornées, encore nécessaires.
-        (3, 6, 13, 4, 9), // Anciennes captures bornées devenues inutiles.
+        (0, 6, 10, 4, 6), // suffix.len() == keep, boundary without truncation.
+        (0, 6, 13, 4, 9), // suffix.len() > keep, resident suffix truncated.
+        (0, 6, 13, 4, 6), // Same whole suffix, per-op fallback.
+        (3, 6, 8, 4, 6),  // Older captures already bounded, still needed.
+        (3, 6, 13, 4, 9), // Older bounded captures that became useless.
     ] {
         let prefix = captures(prefix_from, cached_len)?;
         let suffix = captures(suffix_from, prompt_len)?;
@@ -901,7 +901,7 @@ fn prefix_captures_stitch_tail_boundaries_cpu() -> Result<()> {
         assert_eq!(
             Arc::ptr_eq(&result.hidden, &suffix_snapshot),
             prompt_len - suffix_from == keep,
-            "adopter le suffixe qui couvre exactement la fenêtre"
+            "adopt the suffix that exactly covers the window"
         );
         assert_eq!(prefix_snapshot, captures(prefix_from, cached_len)?.hidden);
         assert_eq!(suffix_snapshot, captures(suffix_from, prompt_len)?.hidden);
@@ -918,7 +918,7 @@ fn prefix_captures_stitch_tail_boundaries_cpu() -> Result<()> {
 #[test]
 #[cfg(feature = "devtools")]
 fn prefix_captures_stitch_rejects_shifted_from_cpu() -> Result<()> {
-    // L'invariant du préfixe est exigé même quand seul le suffixe est conservé.
+    // The prefix invariant is required even when only the suffix is kept.
     for (prompt_len, suffix_from) in [(8, 6), (13, 9)] {
         for shifted_from in [2, 4] {
             let prefix = PrefixCaptures::new(&[0], shifted_from, Tensor::zeros(vec![3, 1])?);
@@ -933,7 +933,7 @@ fn prefix_captures_stitch_rejects_shifted_from_cpu() -> Result<()> {
             ));
         }
     }
-    // Un suffixe décalé, ou tronqué au-delà de la fenêtre, est également refusé.
+    // A shifted suffix, or one truncated beyond the window, is also refused.
     for (suffix_from, rows) in [(5, 2), (7, 2), (7, 1)] {
         let prefix = PrefixCaptures::new(&[0], 3, Tensor::zeros(vec![3, 1])?);
         let suffix = PrefixCaptures::new(&[0], suffix_from, Tensor::zeros(vec![rows, 1])?);
@@ -945,8 +945,8 @@ fn prefix_captures_stitch_rejects_shifted_from_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Un recollage impossible à l'extension MTP ou AR n'échoue pas la requête :
-/// l'entrée est écrite sans captures.
+/// A rebind that is impossible for the MTP or AR extension does not fail the request:
+/// the entry is written without captures.
 #[test]
 #[cfg(feature = "devtools")]
 fn carry_captures_drops_unstitchable_captures_cpu() -> Result<()> {
@@ -979,22 +979,22 @@ fn prefix_cache_dflash_exact_hit_bounds_unlimited_captures_cpu() -> Result<()> {
     for keep in [2, 1, 6, usize::MAX] {
         let hit = model
             .prefix_cache_get_with_captures(&prompt, &[0], keep)?
-            .ok_or_else(|| InferError::Config("hit exact attendu".to_string()))?;
+            .ok_or_else(|| InferError::Config("exact hit expected".to_string()))?;
         let from = prompt.len().saturating_sub(keep);
         assert_eq!(hit.3, from);
         assert_eq!(hit.2.shape(), &[prompt.len() - from, 1]);
         assert_eq!(hit.2.data(), &captures.hidden.data()[from..]);
         assert_eq!(Arc::ptr_eq(&hit.2, &captures.hidden), from == 0);
     }
-    // La queue copiée et le hit partagé conservent la couverture de l'entrée.
+    // The copied tail and the shared hit keep the entry coverage.
     let cache = model
         .prefix_cache
         .lock()
-        .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+        .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
     let stored = cache.entries[0]
         .captures
         .as_ref()
-        .ok_or_else(|| InferError::Config("captures attendues".to_string()))?;
+        .ok_or_else(|| InferError::Config("captures expected".to_string()))?;
     assert_eq!(stored.from, 0);
     assert_eq!(stored.hidden, captures.hidden);
     Ok(())
@@ -1008,32 +1008,32 @@ fn prefix_cache_extends_append_suffix_with_batched_prefill() {
     let prompt = [0_usize, 1, 2, 1, 0, 2, 2];
 
     let state_model = CausalDecoder::from_tensors(weights.clone(), config.clone())
-        .expect("invariant: pile hybride valide");
+        .expect("invariant: valid hybrid stack");
     let _ = state_model
         .prefill_cache_state(&prefix)
-        .expect("invariant: prefix cache préchauffé");
+        .expect("invariant: prefix cache warmed up");
     let (cached_cache, cached_state) = state_model
         .prefill_cache_state(&prompt)
-        .expect("invariant: suffixe prefix-cache valide");
+        .expect("invariant: valid prefix-cache suffix");
     let (batched_cache, batched_state) = state_model
         .prefill_cache_state_batched_for_test(&prompt)
-        .expect("invariant: prefill batché référence valide");
+        .expect("invariant: valid batched reference prefill");
 
     assert_eq!(cached_cache.position(), prompt.len());
     assert_eq!(batched_cache.position(), prompt.len());
     assert_close(cached_state.data(), batched_state.data(), 1.0e-5);
 
     let token_model =
-        CausalDecoder::from_tensors(weights, config).expect("invariant: pile hybride valide");
+        CausalDecoder::from_tensors(weights, config).expect("invariant: valid hybrid stack");
     let _ = token_model
         .prefill_cache_state(&prefix)
-        .expect("invariant: prefix cache préchauffé");
+        .expect("invariant: prefix cache warmed up");
     let cached = token_model
         .generate_greedy_cached_with_options(&prompt, 5, &GenerationOptions::default())
-        .expect("invariant: greedy cache suffixe valide");
+        .expect("invariant: valid cached greedy suffix");
     let full = token_model
         .generate_greedy_full_with_options(&prompt, 5, &GenerationOptions::default())
-        .expect("invariant: greedy complet valide");
+        .expect("invariant: valid full greedy");
 
     assert_eq!(cached, full);
 }
@@ -1047,15 +1047,15 @@ fn cached_greedy_matches_full_sequence_with_grouped_query_attention() {
         head_dim: Some(2),
         ..CausalDecoderConfig::default()
     };
-    let model =
-        CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: poids GQA cohérents");
+    let model = CausalDecoder::from_tensors(gqa_weights(), config)
+        .expect("invariant: consistent GQA weights");
 
     let full = model
         .generate_greedy_full_with_options(&[0, 1], 3, &GenerationOptions::default())
-        .expect("invariant: greedy complet GQA valide");
+        .expect("invariant: valid GQA full greedy");
     let cached = model
         .generate_greedy_cached_with_options(&[0, 1], 3, &GenerationOptions::default())
-        .expect("invariant: greedy cache GQA valide");
+        .expect("invariant: valid GQA cached greedy");
 
     assert_eq!(cached, full);
 }
@@ -1063,7 +1063,7 @@ fn cached_greedy_matches_full_sequence_with_grouped_query_attention() {
 #[test]
 fn cached_sampling_is_seed_deterministic() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let options = GenerationOptions {
         temperature: 0.8,
         top_p: 1.0,
@@ -1073,10 +1073,10 @@ fn cached_sampling_is_seed_deterministic() {
 
     let left = model
         .generate_greedy_cached_with_options(&[0, 1], 4, &options)
-        .expect("invariant: sampling cache valide");
+        .expect("invariant: valid cached sampling");
     let right = model
         .generate_greedy_cached_with_options(&[0, 1], 4, &options)
-        .expect("invariant: sampling cache valide");
+        .expect("invariant: valid cached sampling");
 
     assert_eq!(left, right);
     assert_eq!(left.len(), 4);
@@ -1085,7 +1085,7 @@ fn cached_sampling_is_seed_deterministic() {
 #[test]
 fn cached_decoder_stops_before_emitting_stop_token() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let generated = model
         .generate_greedy_cached_with_options(
             &[0],
@@ -1095,14 +1095,14 @@ fn cached_decoder_stops_before_emitting_stop_token() {
                 ..GenerationOptions::default()
             },
         )
-        .expect("invariant: greedy cache avec stop valide");
+        .expect("invariant: valid cached greedy with stop");
     assert!(generated.is_empty());
 }
 
 #[test]
 fn cached_decoder_stops_after_emitting_stop_sequence() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let generated = model
         .generate_greedy_cached_with_options(
             &[0],
@@ -1112,24 +1112,24 @@ fn cached_decoder_stops_after_emitting_stop_sequence() {
                 ..GenerationOptions::default()
             },
         )
-        .expect("invariant: greedy cache avec séquence stop valide");
+        .expect("invariant: valid cached greedy with stop sequence");
     assert_eq!(generated, vec![0, 0]);
 }
 
 #[test]
 fn causal_decoder_rejects_empty_prompt() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let err = model
         .generate_greedy(&[], 1)
-        .expect_err("invariant: prompt vide rejeté");
+        .expect_err("invariant: empty prompt rejected");
     assert!(matches!(err, InferError::Dimension(_)));
 }
 
 #[test]
 fn causal_decoder_stops_before_emitting_stop_token() {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())
-        .expect("invariant: poids cohérents");
+        .expect("invariant: consistent weights");
     let generated = model
         .generate_greedy_with_options(
             &[0],
@@ -1139,7 +1139,7 @@ fn causal_decoder_stops_before_emitting_stop_token() {
                 ..GenerationOptions::default()
             },
         )
-        .expect("invariant: greedy avec stop valide");
+        .expect("invariant: valid greedy with stop");
     assert!(generated.is_empty());
 }
 
@@ -1152,7 +1152,7 @@ fn layer_overrides_follow_gemma3_sliding_pattern() {
         sliding_window_pattern: Some(6),
         ..CausalDecoderConfig::default()
     };
-    // Couches locales : toutes sauf la 6e du motif (indices 5, 11, 17, 23…).
+    // Local layers: all but the 6th of the pattern (indices 5, 11, 17, 23...).
     for layer in [0_usize, 1, 4, 6, 10, 24] {
         assert_eq!(
             LayerPlan::build(&config, layer)
@@ -1204,9 +1204,9 @@ fn layer_overrides_absent_without_sliding_pattern() {
 
 #[test]
 fn layer_rope_position_scale_targets_global_layers_only() {
-    // Gemma 3 4B : rope_scaling linear ×8 appliqué aux SEULES couches globales
-    // (la 6e du motif), les locales gardent leurs positions brutes sur
-    // rope_local_base_freq — même câblage que gemma3_text.py de mlx_lm.
+    // Gemma 3 4B: linear rope_scaling x8 applied to the global layers ONLY
+    // (the 6th of the pattern); local layers keep their raw positions on
+    // rope_local_base_freq, same wiring as mlx_lm's gemma3_text.py.
     let config = CausalDecoderConfig {
         rope_theta: Some(1_000_000.0),
         rope_local_base_freq: Some(10_000.0),
@@ -1243,7 +1243,7 @@ fn layer_rope_position_scale_targets_global_layers_only() {
             None
         );
     }
-    // Linear historique (Llama 2) : pas de motif sliding → toutes les couches.
+    // Legacy linear (Llama 2): no sliding pattern, so all layers.
     let uniform = CausalDecoderConfig {
         rope_position_scale: Some(0.25),
         ..CausalDecoderConfig::default()
@@ -1284,7 +1284,7 @@ fn resident_full_attention_uses_gemma4_layer_types() {
     let global_head_dim = LayerPlan::build(&config, 2)
         .resident
         .head_dim()
-        .expect("invariant: global_head_dim Gemma4 présent");
+        .expect("invariant: Gemma4 global_head_dim present");
     assert_eq!(global_head_dim, 512);
     assert_eq!(LayerPlan::build(&config, 2).resident.kv_heads, 2);
     assert_eq!(
@@ -1319,7 +1319,7 @@ fn resident_full_attention_keeps_qwen_interval_and_uniform_dims() {
     let head_dim = LayerPlan::build(&config, 4)
         .resident
         .head_dim()
-        .expect("invariant: head_dim Qwen présent");
+        .expect("invariant: Qwen head_dim present");
     assert_eq!(head_dim, 128);
     assert_eq!(
         LayerPlan::build(&config, 4).resident.kv_heads,
@@ -1337,16 +1337,16 @@ fn resident_linear_detection_uses_attention_block_variants() {
     gemma_weights.insert(
         "embed_tokens.weight".to_string(),
         Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("invariant: embedding valide"),
+            .expect("invariant: valid embedding"),
     );
     gemma_weights.insert(
         "norm.weight".to_string(),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     gemma_weights.insert(
         "lm_head.weight".to_string(),
         Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0])
-            .expect("invariant: lm_head valide"),
+            .expect("invariant: valid lm_head"),
     );
     insert_attention_layer(&mut gemma_weights, 0);
     insert_attention_layer(&mut gemma_weights, 1);
@@ -1372,7 +1372,7 @@ fn resident_linear_detection_uses_attention_block_variants() {
             ..CausalDecoderConfig::default()
         },
     )
-    .expect("invariant: Gemma synthétique chargeable");
+    .expect("invariant: loadable synthetic Gemma");
 
     assert!(gemma.plan.layers[0].resident_full);
     assert!(matches!(
@@ -1382,17 +1382,17 @@ fn resident_linear_detection_uses_attention_block_variants() {
     assert!(!gemma.has_resident_linear_attention_layer());
 
     let qwen = CausalDecoder::from_tensors(hybrid_weights(2, 2), hybrid_config(2))
-        .expect("invariant: hybride Qwen synthétique chargeable");
+        .expect("invariant: loadable synthetic Qwen hybrid");
     assert!(qwen.has_resident_linear_attention_layer());
 }
 
 #[test]
 fn gemma_layer_wiring_matches_manual_reference() {
-    // Câblage Gemma : norme post-attention AVANT le résiduel, double norme
-    // pre/post feed-forward, MLP GeGLU, embeddings mis à l'échelle.
-    let post_attn = Tensor::from_vec(vec![2], vec![0.5, 1.5]).expect("invariant: norm valide");
-    let pre_ffn = Tensor::from_vec(vec![2], vec![1.25, 0.75]).expect("invariant: norm valide");
-    let post_ffn = Tensor::from_vec(vec![2], vec![2.0, 0.5]).expect("invariant: norm valide");
+    // Gemma wiring: post-attention norm BEFORE the residual, double
+    // pre/post feed-forward norm, GeGLU MLP, scaled embeddings.
+    let post_attn = Tensor::from_vec(vec![2], vec![0.5, 1.5]).expect("invariant: valid norm");
+    let pre_ffn = Tensor::from_vec(vec![2], vec![1.25, 0.75]).expect("invariant: valid norm");
+    let post_ffn = Tensor::from_vec(vec![2], vec![2.0, 0.5]).expect("invariant: valid norm");
     let mut weights = test_weights();
     weights.insert(
         "layers.0.post_attention_layernorm.weight".to_string(),
@@ -1413,7 +1413,7 @@ fn gemma_layer_wiring_matches_manual_reference() {
     ] {
         weights.insert(
             format!("{prefix}.weight"),
-            identity2().expect("invariant: identité valide"),
+            identity2().expect("invariant: valid identity"),
         );
     }
     let config = CausalDecoderConfig {
@@ -1423,35 +1423,35 @@ fn gemma_layer_wiring_matches_manual_reference() {
     };
     let eps = config.rms_eps;
     let model =
-        CausalDecoder::from_tensors(weights, config).expect("invariant: poids Gemma valides");
+        CausalDecoder::from_tensors(weights, config).expect("invariant: valid Gemma weights");
     let logits = model
         .next_logits(&[2])
-        .expect("invariant: forward Gemma valide");
+        .expect("invariant: valid Gemma forward");
 
-    // Référence manuelle : projections identité + prompt d'un seul token à la
-    // position 0 → la sortie d'attention vaut exactement l'entrée normalisée.
-    let ones = Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide");
-    let x = Tensor::from_vec(vec![1, 2], vec![2.0, 2.0]).expect("invariant: embed ×2 valide");
-    let attn_out = rms_norm(&x, &ones, eps).expect("invariant: rms valide");
+    // Manual reference: identity projections + a single-token prompt at
+    // position 0, so the attention output is exactly the normalized input.
+    let ones = Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm");
+    let x = Tensor::from_vec(vec![1, 2], vec![2.0, 2.0]).expect("invariant: valid embed ×2");
+    let attn_out = rms_norm(&x, &ones, eps).expect("invariant: valid rms");
     let hidden = x
-        .add(&rms_norm(&attn_out, &post_attn, eps).expect("invariant: rms valide"))
-        .expect("invariant: add valide");
-    let ffn_in = rms_norm(&hidden, &pre_ffn, eps).expect("invariant: rms valide");
+        .add(&rms_norm(&attn_out, &post_attn, eps).expect("invariant: valid rms"))
+        .expect("invariant: valid add");
+    let ffn_in = rms_norm(&hidden, &pre_ffn, eps).expect("invariant: valid rms");
     let ffn_out = crate::gelu_tanh(&ffn_in)
         .mul_elementwise(&ffn_in)
-        .expect("invariant: GeGLU valide");
+        .expect("invariant: valid GeGLU");
     let y = hidden
-        .add(&rms_norm(&ffn_out, &post_ffn, eps).expect("invariant: rms valide"))
-        .expect("invariant: add valide");
-    let final_state = rms_norm(&y, &ones, eps).expect("invariant: rms valide");
-    let final_row = final_state.as_row().expect("invariant: ligne valide");
+        .add(&rms_norm(&ffn_out, &post_ffn, eps).expect("invariant: valid rms"))
+        .expect("invariant: valid add");
+    let final_state = rms_norm(&y, &ones, eps).expect("invariant: valid rms");
+    let final_row = final_state.as_row().expect("invariant: valid row");
     let lm_head = [[1.0_f32, 0.0], [-1.0, 0.0], [0.0, 1.0]];
     let expected = lm_head
         .iter()
         .map(|row| row[0] * final_row[0] + row[1] * final_row[1])
         .collect::<Vec<_>>();
     assert_close(
-        logits.as_row().expect("invariant: logits ligne"),
+        logits.as_row().expect("invariant: row logits"),
         &expected,
         1.0e-6,
     );
@@ -1472,20 +1472,20 @@ fn causal_attention_sliding_window_matches_truncated_context() {
         ..full_layout
     };
     let q = Tensor::from_vec(vec![4, 2], vec![1.0, 0.0, 0.5, 0.5, 0.0, 1.0, 1.0, 1.0])
-        .expect("invariant: q valide");
+        .expect("invariant: valid q");
     let k = Tensor::from_vec(vec![4, 2], vec![0.5, 0.0, 1.0, 0.5, 0.25, 1.0, 0.0, 0.75])
-        .expect("invariant: k valide");
+        .expect("invariant: valid k");
     let v = Tensor::from_vec(vec![4, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
-        .expect("invariant: v valide");
+        .expect("invariant: valid v");
     let windowed =
-        causal_attention(&q, &k, &v, &windowed_layout, None).expect("invariant: attention valide");
+        causal_attention(&q, &k, &v, &windowed_layout, None).expect("invariant: valid attention");
 
     let truncate = |tensor: &Tensor, start: usize, end: usize| -> Tensor {
         let mut data = Vec::new();
         for row in start..end {
-            data.extend_from_slice(tensor.row_slice(row).expect("invariant: ligne valide"));
+            data.extend_from_slice(tensor.row_slice(row).expect("invariant: valid row"));
         }
-        Tensor::from_vec(vec![end - start, 2], data).expect("invariant: tronqué valide")
+        Tensor::from_vec(vec![end - start, 2], data).expect("invariant: valid truncated tensor")
     };
     for pos in 0..4_usize {
         let start = (pos + 1).saturating_sub(2);
@@ -1496,12 +1496,12 @@ fn causal_attention_sliding_window_matches_truncated_context() {
             &full_layout,
             None,
         )
-        .expect("invariant: référence valide");
+        .expect("invariant: valid reference");
         assert_close(
-            windowed.row_slice(pos).expect("invariant: ligne valide"),
+            windowed.row_slice(pos).expect("invariant: valid row"),
             reference
                 .row_slice(pos - start)
-                .expect("invariant: ligne valide"),
+                .expect("invariant: valid row"),
             1.0e-6,
         );
     }
@@ -1562,36 +1562,35 @@ fn cached_attention_sliding_window_matches_truncated_cache() {
         [7.0, 8.0],
         [9.0, 10.0],
     ];
-    let row = |data: [f32; 2]| {
-        Tensor::from_vec(vec![1, 2], data.to_vec()).expect("invariant: ligne valide")
-    };
+    let row =
+        |data: [f32; 2]| Tensor::from_vec(vec![1, 2], data.to_vec()).expect("invariant: valid row");
     let mut windowed_cache = LayerKvCache::default();
     for (k, v) in keys.iter().zip(values.iter()) {
         windowed_cache
             .append(&row(*k), &row(*v), &windowed_layout)
-            .expect("invariant: append valide");
+            .expect("invariant: valid append");
     }
     let mut truncated_cache = LayerKvCache::default();
     for (k, v) in keys.iter().zip(values.iter()).skip(2) {
         truncated_cache
             .append(&row(*k), &row(*v), &full_layout)
-            .expect("invariant: append valide");
+            .expect("invariant: valid append");
     }
     let q = row([1.0, 0.25]);
     let windowed = cached_attention_one(&q, &mut windowed_cache, &windowed_layout, None)
-        .expect("invariant: attention fenêtrée valide");
+        .expect("invariant: valid windowed attention");
     let reference = cached_attention_one(&q, &mut truncated_cache, &full_layout, None)
-        .expect("invariant: attention référence valide");
+        .expect("invariant: valid reference attention");
     assert_close(
-        windowed.as_row().expect("invariant: ligne valide"),
-        reference.as_row().expect("invariant: ligne valide"),
+        windowed.as_row().expect("invariant: valid row"),
+        reference.as_row().expect("invariant: valid row"),
         1.0e-6,
     );
 }
 
 #[test]
 fn attention_scale_uses_query_pre_attn_scalar() {
-    // Échelle Gemma : scores · 1/√query_pre_attn_scalar au lieu de 1/√head_dim.
+    // Gemma scale: scores · 1/√query_pre_attn_scalar instead of 1/√head_dim.
     let layout = AttentionLayout {
         num_attention_heads: 1,
         num_key_value_heads: 1,
@@ -1600,22 +1599,21 @@ fn attention_scale_uses_query_pre_attn_scalar() {
         attn_scalar: 8.0,
         sliding_window: None,
     };
-    let row = |data: [f32; 2]| {
-        Tensor::from_vec(vec![1, 2], data.to_vec()).expect("invariant: ligne valide")
-    };
+    let row =
+        |data: [f32; 2]| Tensor::from_vec(vec![1, 2], data.to_vec()).expect("invariant: valid row");
     let mut cache = LayerKvCache::default();
     cache
         .append(&row([1.0, 0.0]), &row([1.0, 0.0]), &layout)
-        .expect("invariant: append valide");
+        .expect("invariant: valid append");
     cache
         .append(&row([0.0, 0.0]), &row([0.0, 1.0]), &layout)
-        .expect("invariant: append valide");
+        .expect("invariant: valid append");
     let out = cached_attention_one(&row([1.0, 0.0]), &mut cache, &layout, None)
-        .expect("invariant: attention valide");
-    // scores = [1/√8, 0] → p0 = 1/(1 + e^{-1/√8}), sortie = p0·v0 + (1−p0)·v1.
+        .expect("invariant: valid attention");
+    // scores = [1/√8, 0] → p0 = 1/(1 + e^{-1/√8}), output = p0·v0 + (1−p0)·v1.
     let p0 = 1.0 / (1.0 + (-1.0_f32 / 8.0_f32.sqrt()).exp());
     assert_close(
-        out.as_row().expect("invariant: ligne valide"),
+        out.as_row().expect("invariant: valid row"),
         &[p0, 1.0 - p0],
         1.0e-6,
     );
@@ -1623,10 +1621,10 @@ fn attention_scale_uses_query_pre_attn_scalar() {
 
 #[test]
 fn apply_rope_styles_match_mlx_reference() {
-    // Références : mx.fast.rope(x, 4, base=10000, scale=1.0, offset=1) —
-    // traditional=True pour Interleaved, traditional=False (rotate-half) pour
+    // References: mx.fast.rope(x, 4, base=10000, scale=1.0, offset=1) with
+    // traditional=True for Interleaved, traditional=False (rotate-half) for
     // Halves.
-    let x = Tensor::from_vec(vec![1, 4], vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: x valide");
+    let x = Tensor::from_vec(vec![1, 4], vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: valid x");
     let rope = RopeParams {
         theta: 10_000.0,
         frequency_dim: 4,
@@ -1634,16 +1632,16 @@ fn apply_rope_styles_match_mlx_reference() {
         llama3: None,
     };
     let interleaved = apply_rope_heads_at(&x, 1, 4, 4, rope, 1, RopeStyle::Interleaved)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
     assert_close(
-        interleaved.as_row().expect("invariant: ligne valide"),
+        interleaved.as_row().expect("invariant: valid row"),
         &[-1.142_64, 1.922_08, 2.959_85, 4.029_8],
         1.0e-4,
     );
     let halves = apply_rope_heads_at(&x, 1, 4, 4, rope, 1, RopeStyle::Halves)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
     assert_close(
-        halves.as_row().expect("invariant: ligne valide"),
+        halves.as_row().expect("invariant: valid row"),
         &[-1.984_11, 1.959_9, 2.462_38, 4.019_8],
         1.0e-4,
     );
@@ -1651,10 +1649,10 @@ fn apply_rope_styles_match_mlx_reference() {
 
 #[test]
 fn apply_rope_halves_partial_rotates_inside_rope_dims() {
-    // Qwen3.5/Qwen3.6 full-attn utilise un RoPE partiel: seule la tranche
-    // rotative tourne, puis le reste de la tête est concaténé inchangé.
+    // Qwen3.5/Qwen3.6 full-attn uses a partial RoPE: only the rotary slice
+    // rotates, then the rest of the head is concatenated unchanged.
     let x = Tensor::from_vec(vec![1, 8], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
-        .expect("invariant: x valide");
+        .expect("invariant: valid x");
     let rope = RopeParams {
         theta: 10_000.0,
         frequency_dim: 4,
@@ -1663,10 +1661,10 @@ fn apply_rope_halves_partial_rotates_inside_rope_dims() {
     };
 
     let halves = apply_rope_heads_at(&x, 1, 8, 4, rope, 1, RopeStyle::Halves)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
 
     assert_close(
-        halves.as_row().expect("invariant: ligne valide"),
+        halves.as_row().expect("invariant: valid row"),
         &[-1.984_11, 1.959_9, 2.462_38, 4.019_8, 5.0, 6.0, 7.0, 8.0],
         1.0e-4,
     );
@@ -1674,11 +1672,11 @@ fn apply_rope_halves_partial_rotates_inside_rope_dims() {
 
 #[test]
 fn apply_rope_position_scale_matches_mlx_reference() {
-    // Références : mx.fast.rope(x, 4, base=…, scale=0.125, offset=…) — le
-    // scaling linear ×8 des couches globales Gemma 3 multiplie les positions
-    // par 1/8 AVANT la fréquence (traditional=False pour Halves, True pour
+    // References: mx.fast.rope(x, 4, base=…, scale=0.125, offset=…). The
+    // linear ×8 scaling of the Gemma 3 global layers multiplies the positions
+    // by 1/8 BEFORE the frequency (traditional=False for Halves, True for
     // Interleaved).
-    let x = Tensor::from_vec(vec![1, 4], vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: x valide");
+    let x = Tensor::from_vec(vec![1, 4], vec![1.0, 2.0, 3.0, 4.0]).expect("invariant: valid x");
     let gemma_global = RopeParams {
         theta: 1_000_000.0,
         frequency_dim: 4,
@@ -1686,16 +1684,16 @@ fn apply_rope_position_scale_matches_mlx_reference() {
         llama3: None,
     };
     let halves = apply_rope_heads_at(&x, 1, 4, 4, gemma_global, 5, RopeStyle::Halves)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
     assert_close(
-        halves.as_row().expect("invariant: ligne valide"),
+        halves.as_row().expect("invariant: valid row"),
         &[-0.944_329, 1.997_5, 3.017_987, 4.001_249],
         1.0e-4,
     );
     let interleaved = apply_rope_heads_at(&x, 1, 4, 4, gemma_global, 5, RopeStyle::Interleaved)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
     assert_close(
-        interleaved.as_row().expect("invariant: ligne valide"),
+        interleaved.as_row().expect("invariant: valid row"),
         &[-0.359_231, 2.207_024, 2.997_5, 4.001_874],
         1.0e-4,
     );
@@ -1706,9 +1704,9 @@ fn apply_rope_position_scale_matches_mlx_reference() {
         llama3: None,
     };
     let halves = apply_rope_heads_at(&x, 1, 4, 4, scaled_small_base, 3, RopeStyle::Halves)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
     assert_close(
-        halves.as_row().expect("invariant: ligne valide"),
+        halves.as_row().expect("invariant: valid row"),
         &[-0.168_310, 1.984_986, 3.157_795, 4.007_472],
         1.0e-4,
     );
@@ -1717,7 +1715,7 @@ fn apply_rope_position_scale_matches_mlx_reference() {
 #[test]
 fn apply_rope_halves_partial_uses_rotary_slice_half_offset() {
     let x = Tensor::from_vec(vec![1, 8], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
-        .expect("invariant: x valide");
+        .expect("invariant: valid x");
     let rope = RopeParams {
         theta: 10_000.0,
         frequency_dim: 4,
@@ -1726,7 +1724,7 @@ fn apply_rope_halves_partial_uses_rotary_slice_half_offset() {
     };
 
     let out = apply_rope_heads_at(&x, 1, 8, 4, rope, 1, RopeStyle::Halves)
-        .expect("invariant: rope valide");
+        .expect("invariant: valid rope");
     let angle0 = 1.0_f32;
     let angle1 = 1.0_f32 / 10_000.0_f32.powf(0.5);
     let expected = vec![
@@ -1745,10 +1743,10 @@ fn apply_rope_halves_partial_uses_rotary_slice_half_offset() {
 
 #[test]
 fn rope_position_scale_one_is_bit_identical_to_raw_positions() {
-    // Byte-identité des modèles non scalés : `pos × 1.0` doit produire des
-    // rotations bit-identiques aux positions brutes (chemin Qwen prod).
+    // Byte identity of unscaled models: `pos × 1.0` must produce
+    // rotations bit-identical to the raw positions (Qwen prod path).
     let x = Tensor::from_vec(vec![2, 4], vec![1.0, 2.0, 3.0, 4.0, -0.5, 0.25, 1.5, -2.0])
-        .expect("invariant: x valide");
+        .expect("invariant: valid x");
     for style in [RopeStyle::Interleaved, RopeStyle::Halves] {
         let raw = apply_rope_heads_at(
             &x,
@@ -1764,8 +1762,8 @@ fn rope_position_scale_one_is_bit_identical_to_raw_positions() {
             7,
             style,
         )
-        .expect("invariant: rope valide");
-        // Même fréquence commune, mais positions brutes sans multiplication par l’échelle.
+        .expect("invariant: valid rope");
+        // Same common frequency, but raw positions without multiplication by the scale.
         let mut expected = x.data().to_vec();
         let inv = crate::rope::inv_freq(4, 1_000_000.0);
         for pos in 0..2 {
@@ -1787,8 +1785,8 @@ fn rope_position_scale_one_is_bit_identical_to_raw_positions() {
     }
 }
 
-/// Verrouille l’ordre des opérations aux longues positions et la clé du cache,
-/// y compris la dimension fréquentielle globale distincte de la largeur rotée.
+/// Locks the operation order at long positions and the cache key,
+/// including the global frequency dimension, distinct from the rotated width.
 #[test]
 fn rope_rotations_use_scaled_positions_times_common_frequencies() -> Result<()> {
     for frequency_dim in [128, 256] {
@@ -1811,15 +1809,15 @@ fn rope_rotations_use_scaled_positions_times_common_frequencies() -> Result<()> 
                         assert_eq!(rotations.len(), rope_dims / 2);
                         for ((cos, sin), frequency) in rotations.iter().zip(&inv) {
                             let angle = (position as f32 * position_scale) * frequency;
-                            // `cosf`/`sinf` peuvent différer d'un ulp entre debug
-                            // et release (optimisations de libm) : 2 ulp admis.
-                            // L'ancienne forme `/powf` décale l'angle d'environ
-                            // un ulp d'angle, soit bien plus de 2 ulp de cos/sin
-                            // aux positions longues.
+                            // `cosf`/`sinf` may differ by one ulp between debug
+                            // and release (libm optimizations): 2 ulp allowed.
+                            // The old `/powf` form shifts the angle by about
+                            // one angle ulp, which is far more than 2 ulp of cos/sin
+                            // at long positions.
                             let ulps =
                                 |a: f32, b: f32| (a.to_bits() as i64 - b.to_bits() as i64).abs();
-                            assert!(ulps(*cos, angle.cos()) <= 2, "cos à {position}");
-                            assert!(ulps(*sin, angle.sin()) <= 2, "sin à {position}");
+                            assert!(ulps(*cos, angle.cos()) <= 2, "cos at {position}");
+                            assert!(ulps(*sin, angle.sin()) <= 2, "sin at {position}");
                         }
                     }
                 }
@@ -1835,9 +1833,9 @@ fn fused_rms_rope_matches_two_step_for_both_styles() {
         vec![2, 4],
         vec![0.5, -1.0, 2.0, 0.25, -0.75, 1.5, -2.0, 0.125],
     )
-    .expect("invariant: x valide");
+    .expect("invariant: valid x");
     let weight =
-        Tensor::from_vec(vec![4], vec![1.5, 0.5, 1.0, 2.0]).expect("invariant: poids valide");
+        Tensor::from_vec(vec![4], vec![1.5, 0.5, 1.0, 2.0]).expect("invariant: valid weights");
     for position_scale in [1.0_f32, 0.125] {
         let rope = RopeParams {
             theta: 10_000.0,
@@ -1847,10 +1845,10 @@ fn fused_rms_rope_matches_two_step_for_both_styles() {
         };
         for style in [RopeStyle::Interleaved, RopeStyle::Halves] {
             let fused = rms_norm_rope_heads_at(&x, 1, 4, 4, &weight, 1.0e-6, rope, 3, style)
-                .expect("invariant: fused valide");
-            let normed = rms_norm_heads(&x, 1, 4, &weight, 1.0e-6).expect("invariant: rms valide");
+                .expect("invariant: valid fused");
+            let normed = rms_norm_heads(&x, 1, 4, &weight, 1.0e-6).expect("invariant: valid rms");
             let two_step = apply_rope_heads_at(&normed, 1, 4, 4, rope, 3, style)
-                .expect("invariant: rope valide");
+                .expect("invariant: valid rope");
             assert_close(fused.data(), two_step.data(), 1.0e-6);
         }
     }
@@ -1862,7 +1860,7 @@ fn attention_layout_wires_scale_and_window() {
     for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
         tensors.insert(
             format!("layers.0.self_attn.{name}.weight"),
-            DecoderTensor::Dense(identity2().expect("invariant: identité valide")),
+            DecoderTensor::Dense(identity2().expect("invariant: valid identity")),
         );
     }
     let config = CausalDecoderConfig {
@@ -1876,13 +1874,13 @@ fn attention_layout_wires_scale_and_window() {
         "layers.0",
         &LayerPlan::build(&config, 0).resident,
     )
-    .expect("invariant: attention valide");
+    .expect("invariant: valid attention");
     let AttentionBlock::Full(mut attention) = attention else {
-        panic!("invariant: attention full attendue");
+        panic!("invariant: full attention expected");
     };
-    let q = Tensor::from_vec(vec![1, 2], vec![1.0, 0.0]).expect("invariant: q valide");
+    let q = Tensor::from_vec(vec![1, 2], vec![1.0, 0.0]).expect("invariant: valid q");
 
-    // Gemma : query_pre_attn_scalar + fenêtre de couche locale.
+    // Gemma: query_pre_attn_scalar + local layer window.
     attention.sliding_window = Some(512);
     let gemma_config = CausalDecoderConfig {
         head_dim: Some(2),
@@ -1890,18 +1888,18 @@ fn attention_layout_wires_scale_and_window() {
         ..CausalDecoderConfig::default()
     };
     let layout =
-        attention_layout(&gemma_config, &attention, &q, &q, &q).expect("invariant: layout valide");
+        attention_layout(&gemma_config, &attention, &q, &q, &q).expect("invariant: valid layout");
     assert_eq!(layout.attn_scalar, 168.0);
     assert_eq!(layout.sliding_window, Some(512));
 
-    // Défauts Qwen/Llama : échelle head_dim, attention pleine.
+    // Qwen/Llama defaults: head_dim scale, full attention.
     attention.sliding_window = None;
     let default_config = CausalDecoderConfig {
         head_dim: Some(2),
         ..CausalDecoderConfig::default()
     };
-    let layout = attention_layout(&default_config, &attention, &q, &q, &q)
-        .expect("invariant: layout valide");
+    let layout =
+        attention_layout(&default_config, &attention, &q, &q, &q).expect("invariant: valid layout");
     assert_eq!(layout.attn_scalar, 2.0);
     assert_eq!(layout.sliding_window, None);
 }
@@ -1928,7 +1926,7 @@ fn layer_kv_cache_clone_shares_rows_until_written() -> Result<()> {
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot.keys.to_vec(), vec![1.0, 2.0]);
     assert_eq!(cache.keys.to_vec(), vec![1.0, 2.0, 5.0, 6.0]);
-    // Le préfixe reste partagé après l'ajout : aucune recopie.
+    // The prefix stays shared after the append: no copy.
     assert!(cache.keys.shares_segments_with(&snapshot.keys));
 
     let shared = cache.clone();
@@ -1942,8 +1940,8 @@ fn layer_kv_cache_clone_shares_rows_until_written() -> Result<()> {
 
 #[test]
 fn full_attention_append_kv_rows_matches_prefill_cache_bytes() -> Result<()> {
-    // Hidden 4, deux têtes q de dim 2, une tête kv, qk norm et RoPE : le semis
-    // MTP sans attention doit laisser exactement les mêmes K/V dans le cache.
+    // Hidden 4, two q heads of dim 2, one kv head, qk norm and RoPE: the MTP
+    // seed without attention must leave exactly the same K/V in the cache.
     let mut tensors: HashMap<String, DecoderTensor> = HashMap::new();
     let dense = |rows: usize, cols: usize, seed: f32| -> Result<DecoderTensor> {
         let data = (0..rows * cols)
@@ -1980,7 +1978,7 @@ fn full_attention_append_kv_rows_matches_prefill_cache_bytes() -> Result<()> {
         &LayerPlan::build(&config, 0).resident,
     )?
     else {
-        return Err(InferError::Config("attention full attendue".to_string()));
+        return Err(InferError::Config("full attention expected".to_string()));
     };
     let rows = |n: usize, seed: f32| -> Result<Tensor> {
         Tensor::from_vec(
@@ -2019,14 +2017,14 @@ fn gemma4_global_attention_aliases_k_as_resident_v_projection() -> Result<()> {
     for name in ["q_proj", "k_proj", "o_proj"] {
         tensors.insert(
             format!("layers.0.self_attn.{name}.weight"),
-            DecoderTensor::Dense(identity2().expect("invariant: identité valide")),
+            DecoderTensor::Dense(identity2().expect("invariant: valid identity")),
         );
     }
     for name in ["q_norm", "k_norm"] {
         tensors.insert(
             format!("layers.0.self_attn.{name}.weight"),
             DecoderTensor::Dense(
-                Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norme valide"),
+                Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
             ),
         );
     }
@@ -2043,10 +2041,10 @@ fn gemma4_global_attention_aliases_k_as_resident_v_projection() -> Result<()> {
         "layers.0",
         &LayerPlan::build(&config, 0).resident,
     )
-    .expect("invariant: attention Gemma4 valide");
+    .expect("invariant: valid Gemma4 attention");
     let AttentionBlock::Full(attention) = attention else {
         return Err(InferError::Config(
-            "attention full Gemma4 attendue".to_string(),
+            "Gemma4 full attention expected".to_string(),
         ));
     };
 
@@ -2060,15 +2058,15 @@ pub(super) fn test_weights() -> HashMap<String, Tensor> {
     tensors.insert(
         "embed_tokens.weight".to_string(),
         Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("invariant: embedding valide"),
+            .expect("invariant: valid embedding"),
     );
     tensors.insert(
         "layers.0.input_layernorm.weight".to_string(),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     tensors.insert(
         "norm.weight".to_string(),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     for prefix in [
         "layers.0.self_attn.q_proj",
@@ -2078,13 +2076,13 @@ pub(super) fn test_weights() -> HashMap<String, Tensor> {
     ] {
         tensors.insert(
             format!("{prefix}.weight"),
-            identity2().expect("invariant: identité valide"),
+            identity2().expect("invariant: valid identity"),
         );
     }
     tensors.insert(
         "lm_head.weight".to_string(),
         Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0])
-            .expect("invariant: lm_head valide"),
+            .expect("invariant: valid lm_head"),
     );
     tensors
 }
@@ -2117,39 +2115,37 @@ pub(super) fn tiny_dflash_draft() -> crate::DFlashDraft {
             selector_top_k: 0,
         },
         quant: None,
-        hidden_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
-        fc: Linear::new(identity2().expect("invariant: fc valide"), None)
-            .expect("invariant: linear valide"),
+        hidden_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
+        fc: Linear::new(identity2().expect("invariant: valid fc"), None)
+            .expect("invariant: valid linear"),
         layers: vec![crate::DFlashDraftLayer {
-            input_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+            input_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
             attention: crate::DFlashAttentionWeights {
-                q_proj: Linear::new(identity2().expect("invariant: q valide"), None)
-                    .expect("invariant: linear valide"),
-                k_proj: Linear::new(identity2().expect("invariant: k valide"), None)
-                    .expect("invariant: linear valide"),
-                v_proj: Linear::new(identity2().expect("invariant: v valide"), None)
-                    .expect("invariant: linear valide"),
-                o_proj: Linear::new(identity2().expect("invariant: o valide"), None)
-                    .expect("invariant: linear valide"),
-                q_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0])
-                    .expect("invariant: q norm valide"),
-                k_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0])
-                    .expect("invariant: k norm valide"),
+                q_proj: Linear::new(identity2().expect("invariant: valid q"), None)
+                    .expect("invariant: valid linear"),
+                k_proj: Linear::new(identity2().expect("invariant: valid k"), None)
+                    .expect("invariant: valid linear"),
+                v_proj: Linear::new(identity2().expect("invariant: valid v"), None)
+                    .expect("invariant: valid linear"),
+                o_proj: Linear::new(identity2().expect("invariant: valid o"), None)
+                    .expect("invariant: valid linear"),
+                q_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid q norm"),
+                k_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid k norm"),
             },
             post_attention_norm: Tensor::from_vec(vec![2], vec![1.0, 1.0])
-                .expect("invariant: post norm valide"),
+                .expect("invariant: valid post norm"),
             mlp: GatedMlp::new(
-                Linear::new(identity2().expect("invariant: gate valide"), None)
-                    .expect("invariant: linear valide"),
-                Linear::new(identity2().expect("invariant: up valide"), None)
-                    .expect("invariant: linear valide"),
-                Linear::new(identity2().expect("invariant: down valide"), None)
-                    .expect("invariant: linear valide"),
+                Linear::new(identity2().expect("invariant: valid gate"), None)
+                    .expect("invariant: valid linear"),
+                Linear::new(identity2().expect("invariant: valid up"), None)
+                    .expect("invariant: valid linear"),
+                Linear::new(identity2().expect("invariant: valid down"), None)
+                    .expect("invariant: valid linear"),
             ),
             attention_conv: None,
             mlp_conv: None,
         }],
-        norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        norm: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
         selector: None,
     }
 }
@@ -2162,16 +2158,16 @@ pub(super) fn hybrid_weights(
     tensors.insert(
         "embed_tokens.weight".to_string(),
         Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("invariant: embedding valide"),
+            .expect("invariant: valid embedding"),
     );
     tensors.insert(
         "norm.weight".to_string(),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     tensors.insert(
         "lm_head.weight".to_string(),
         Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0])
-            .expect("invariant: lm_head valide"),
+            .expect("invariant: valid lm_head"),
     );
     for layer in 0..layer_count {
         if (layer + 1) % full_attention_interval == 0 {
@@ -2201,7 +2197,7 @@ fn gated_attention_weights() -> HashMap<String, Tensor> {
     tensors.insert(
         "layers.0.self_attn.q_proj.weight".to_string(),
         Tensor::from_vec(vec![4, 2], vec![1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0])
-            .expect("invariant: q_proj gated valide"),
+            .expect("invariant: valid gated q_proj"),
     );
     tensors
 }
@@ -2209,7 +2205,7 @@ fn gated_attention_weights() -> HashMap<String, Tensor> {
 fn insert_attention_layer(tensors: &mut HashMap<String, Tensor>, layer: usize) {
     tensors.insert(
         format!("layers.{layer}.input_layernorm.weight"),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     for prefix in [
         format!("layers.{layer}.self_attn.q_proj"),
@@ -2219,7 +2215,7 @@ fn insert_attention_layer(tensors: &mut HashMap<String, Tensor>, layer: usize) {
     ] {
         tensors.insert(
             format!("{prefix}.weight"),
-            identity2().expect("invariant: identité valide"),
+            identity2().expect("invariant: valid identity"),
         );
     }
 }
@@ -2227,7 +2223,7 @@ fn insert_attention_layer(tensors: &mut HashMap<String, Tensor>, layer: usize) {
 fn insert_linear_attention_layer(tensors: &mut HashMap<String, Tensor>, layer: usize) {
     tensors.insert(
         format!("layers.{layer}.input_layernorm.weight"),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.in_proj_qkv.weight"),
@@ -2235,23 +2231,23 @@ fn insert_linear_attention_layer(tensors: &mut HashMap<String, Tensor>, layer: u
             vec![6, 2],
             vec![1.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0],
         )
-        .expect("invariant: qkv valide"),
+        .expect("invariant: valid qkv"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.in_proj_z.weight"),
-        identity2().expect("invariant: z valide"),
+        identity2().expect("invariant: valid z"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.in_proj_b.weight"),
-        Tensor::from_vec(vec![1, 2], vec![1.0, 0.0]).expect("invariant: b valide"),
+        Tensor::from_vec(vec![1, 2], vec![1.0, 0.0]).expect("invariant: valid b"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.in_proj_a.weight"),
-        Tensor::from_vec(vec![1, 2], vec![0.0, 1.0]).expect("invariant: a valide"),
+        Tensor::from_vec(vec![1, 2], vec![0.0, 1.0]).expect("invariant: valid a"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.out_proj.weight"),
-        identity2().expect("invariant: out valide"),
+        identity2().expect("invariant: valid out"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.conv1d.weight"),
@@ -2261,47 +2257,47 @@ fn insert_linear_attention_layer(tensors: &mut HashMap<String, Tensor>, layer: u
                 0.25, 1.0, 0.25, 1.0, 0.25, 1.0, 0.25, 1.0, 0.25, 1.0, 0.25, 1.0,
             ],
         )
-        .expect("invariant: conv valide"),
+        .expect("invariant: valid conv"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.A_log"),
-        Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: A_log valide"),
+        Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: valid A_log"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.dt_bias"),
-        Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: dt_bias valide"),
+        Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: valid dt_bias"),
     );
     tensors.insert(
         format!("layers.{layer}.linear_attn.norm.weight"),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm lin valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid linear norm"),
     );
 }
 
 fn insert_qk_norm(tensors: &mut HashMap<String, Tensor>, layer: usize, q: Vec<f32>, k: Vec<f32>) {
     tensors.insert(
         format!("layers.{layer}.self_attn.q_norm.weight"),
-        Tensor::from_vec(vec![q.len()], q).expect("invariant: q_norm valide"),
+        Tensor::from_vec(vec![q.len()], q).expect("invariant: valid q_norm"),
     );
     tensors.insert(
         format!("layers.{layer}.self_attn.k_norm.weight"),
-        Tensor::from_vec(vec![k.len()], k).expect("invariant: k_norm valide"),
+        Tensor::from_vec(vec![k.len()], k).expect("invariant: valid k_norm"),
     );
 }
 
 fn insert_identity_mlp(tensors: &mut HashMap<String, Tensor>) {
     tensors.insert(
         "layers.0.post_attention_layernorm.weight".to_string(),
-        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     );
     for prefix in ["layers.0.mlp.gate_proj", "layers.0.mlp.up_proj"] {
         tensors.insert(
             format!("{prefix}.weight"),
-            identity2().expect("invariant: identité valide"),
+            identity2().expect("invariant: valid identity"),
         );
     }
     tensors.insert(
         "layers.0.mlp.down_proj.weight".to_string(),
-        identity2().expect("invariant: identité valide"),
+        identity2().expect("invariant: valid identity"),
     );
 }
 
@@ -2313,31 +2309,31 @@ pub(super) fn gqa_weights() -> HashMap<String, Tensor> {
             vec![3, 4],
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         )
-        .expect("invariant: embedding GQA valide"),
+        .expect("invariant: valid GQA embedding"),
     );
     tensors.insert(
         "layers.0.input_layernorm.weight".to_string(),
-        Tensor::from_vec(vec![4], vec![1.0, 1.0, 1.0, 1.0]).expect("invariant: norm GQA valide"),
+        Tensor::from_vec(vec![4], vec![1.0, 1.0, 1.0, 1.0]).expect("invariant: valid GQA norm"),
     );
     tensors.insert(
         "norm.weight".to_string(),
         Tensor::from_vec(vec![4], vec![1.0, 1.0, 1.0, 1.0])
-            .expect("invariant: norm finale GQA valide"),
+            .expect("invariant: valid GQA final norm"),
     );
     tensors.insert(
         "layers.0.self_attn.q_proj.weight".to_string(),
-        identity4().expect("invariant: q_proj GQA valide"),
+        identity4().expect("invariant: valid GQA q_proj"),
     );
     for prefix in ["layers.0.self_attn.k_proj", "layers.0.self_attn.v_proj"] {
         tensors.insert(
             format!("{prefix}.weight"),
             Tensor::from_vec(vec![2, 4], vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-                .expect("invariant: projection KV GQA valide"),
+                .expect("invariant: valid GQA KV projection"),
         );
     }
     tensors.insert(
         "layers.0.self_attn.o_proj.weight".to_string(),
-        identity4().expect("invariant: o_proj GQA valide"),
+        identity4().expect("invariant: valid GQA o_proj"),
     );
     tensors.insert(
         "lm_head.weight".to_string(),
@@ -2345,7 +2341,7 @@ pub(super) fn gqa_weights() -> HashMap<String, Tensor> {
             vec![3, 4],
             vec![1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         )
-        .expect("invariant: lm_head GQA valide"),
+        .expect("invariant: valid GQA lm_head"),
     );
     tensors
 }
@@ -2406,10 +2402,10 @@ pub(super) fn tensor_views(tensors: HashMap<String, Tensor>) -> Vec<(String, F32
         .collect()
 }
 
-// --- 1b.3 : oracle du decode full-attn résident (GPU) vs CPU ---
+// --- 1b.3: oracle of the resident full-attn decode (GPU) vs CPU ---
 
-/// Modèle GQA synthétique (q=2, kv=1, hd=2) **métal-activé**, ou `None` si
-/// aucun device Metal (skip propre, comme les tests `metal_backend`).
+/// Synthetic GQA model (q=2, kv=1, hd=2) **Metal-enabled**, or `None` if
+/// there is no Metal device (clean skip, like the `metal_backend` tests).
 #[cfg(gpu_metal)]
 fn resident_test_model() -> Option<CausalDecoder> {
     let config = CausalDecoderConfig {
@@ -2420,16 +2416,16 @@ fn resident_test_model() -> Option<CausalDecoder> {
         ..CausalDecoderConfig::default()
     };
     let model =
-        CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: modèle GQA valide");
+        CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: valid GQA model");
     match model.with_metal_runtime() {
         Ok(model) => Some(model),
         Err(InferError::Metal(message)) if message.contains("aucun device") => None,
-        Err(error) => panic!("runtime Metal indisponible: {error:?}"),
+        Err(error) => panic!("Metal runtime unavailable: {error:?}"),
     }
 }
 
-/// Le cap du modèle doit atteindre le sampler non résident partagé avec MTP.
-/// Le greedy conserve son argmax et n'avance pas le RNG.
+/// The model cap must reach the non-resident sampler shared with MTP.
+/// Greedy keeps its argmax and does not advance the RNG.
 #[cfg(gpu_metal)]
 #[test]
 fn softcap_sampling_decoder_routes_and_greedy() -> Result<()> {
@@ -2479,7 +2475,7 @@ fn softcap_sampling_decoder_routes_and_greedy() -> Result<()> {
         );
         assert_eq!(rng.state(), cpu_rng.state());
     }
-    assert!(differences > 10, "l'oracle doit détecter l'absence de cap");
+    assert!(differences > 10, "the oracle must detect the missing cap");
     for cap in [None, Some(30.0)] {
         model.config.final_logit_softcapping = cap;
         let mut rng = DeterministicSampler::new(123);
@@ -2492,7 +2488,7 @@ fn softcap_sampling_decoder_routes_and_greedy() -> Result<()> {
     Ok(())
 }
 
-/// Décode `n` tokens en greedy T=0, chemin résident forcé (`resident`) ou CPU.
+/// Decodes `n` tokens in greedy T=0, resident path forced (`resident`) or CPU.
 #[cfg(gpu_metal)]
 fn greedy_resident_ab(
     model: &CausalDecoder,
@@ -2504,30 +2500,30 @@ fn greedy_resident_ab(
     let mut sampler = DeterministicSampler::new(options.seed);
     let (mut cache, final_state) = model
         .prefill_cache_state_tokenwise(prompt)
-        .expect("invariant: prefill valide");
+        .expect("invariant: valid prefill");
     if resident {
         model
             .setup_resident_decode(&mut cache, n + 1, false)
-            .expect("invariant: setup résident valide");
+            .expect("invariant: valid resident setup");
     }
     let mut tokens = Vec::with_capacity(n);
     let mut token = model
         .sample_token_from_state(&final_state, &options, &mut sampler)
-        .expect("invariant: sampling valide");
+        .expect("invariant: valid sampling");
     for _ in 0..n {
         tokens.push(token);
         let state = model
             .next_final_state_cached(&mut cache, token)
-            .expect("invariant: decode valide");
+            .expect("invariant: valid decode");
         token = model
             .sample_token_from_state(&state, &options, &mut sampler)
-            .expect("invariant: sampling valide");
+            .expect("invariant: valid sampling");
     }
     tokens
 }
 
-/// 1b.3 / R2 — le clone du cache (prefix-cache) DROP l'état Metal résident
-/// (`full` → None) sans toucher l'original (pas de double-ownership MTLBuffer).
+/// 1b.3 / R2: the cache clone (prefix-cache) DROPs the resident Metal state
+/// (`full` → None) without touching the original (no MTLBuffer double ownership).
 #[cfg(gpu_metal)]
 #[test]
 fn resident_cache_clone_drops_metal() {
@@ -2537,29 +2533,29 @@ fn resident_cache_clone_drops_metal() {
     let prompt = [0_usize, 1];
     let (mut cache, _) = model
         .prefill_cache_state_tokenwise(&prompt)
-        .expect("invariant: prefill valide");
+        .expect("invariant: valid prefill");
     model
         .setup_resident_decode(&mut cache, 16, false)
-        .expect("invariant: setup résident valide");
+        .expect("invariant: valid resident setup");
     assert!(
         cache.layers.iter().any(|layer| layer.full.is_some()),
-        "le setup résident doit poser au moins un KV full-attn"
+        "the resident setup must set at least one full-attn KV"
     );
     let clone = cache.clone();
     assert!(
         clone.layers.iter().all(|layer| layer.full.is_none()),
-        "le clone doit dropper l'état Metal résident (full = None)"
+        "the clone must drop the resident Metal state (full = None)"
     );
     assert!(
         cache.layers.iter().any(|layer| layer.full.is_some()),
-        "l'original conserve son KV résident après le clone"
+        "the original keeps its resident KV after the clone"
     );
 }
 
-/// 1b.3 — oracle teacher-forced : sur > 256 tokens (KV croissant, au-delà du
-/// plafond 256 du kernel de prefill), l'état final par token du chemin
-/// résident GPU est numériquement identique au chemin CPU (tolérance, réserve
-/// E : le kernel change l'ordre de réduction f32).
+/// 1b.3: teacher-forced oracle: over > 256 tokens (growing KV, beyond the
+/// 256 cap of the prefill kernel), the final per-token state of the resident
+/// GPU path is numerically identical to the CPU path (tolerance, reserve
+/// E: the kernel changes the f32 reduction order).
 #[cfg(gpu_metal)]
 #[test]
 fn resident_decode_state_matches_cpu_over_long_kv() {
@@ -2577,7 +2573,7 @@ fn resident_decode_state_matches_cpu_over_long_kv() {
         .expect("invariant: prefill ON");
     model
         .setup_resident_decode(&mut cache_on, n + 1, false)
-        .expect("invariant: setup résident");
+        .expect("invariant: resident setup");
     let mut max_abs = 0.0_f32;
     for &token in &feed {
         let off = model
@@ -2591,16 +2587,16 @@ fn resident_decode_state_matches_cpu_over_long_kv() {
             max_abs = max_abs.max((a - b).abs());
         }
     }
-    // Résidu mesuré : max_abs ≈ 6.6e-7 sur 320 tokens (l'erreur f32 de l'ordre
-    // de réduction ne diverge pas). Borne = garde-fou de régression robuste.
+    // Measured residual: max_abs ≈ 6.6e-7 over 320 tokens (the f32 error of the reduction
+    // order does not diverge). Bound = robust regression guard.
     assert!(
         max_abs <= 1.0e-4,
-        "état résident vs CPU: max_abs={max_abs:e} sur {n} tokens"
+        "resident vs CPU state: max_abs={max_abs:e} over {n} tokens"
     );
 }
 
-/// 1b.3 — oracle greedy : séquences T=0 token-identiques OFF vs ON, sur ≥256
-/// tokens, pour deux prompts (multi-tour à cache frais → reset propre).
+/// 1b.3: greedy oracle: T=0 sequences token-identical OFF vs ON, over ≥256
+/// tokens, for two prompts (multi-turn with a fresh cache → clean reset).
 #[cfg(gpu_metal)]
 #[test]
 fn resident_decode_greedy_tokens_match_cpu() {
@@ -2611,15 +2607,15 @@ fn resident_decode_greedy_tokens_match_cpu() {
         let n = 256;
         let off = greedy_resident_ab(&model, &prompt, n, false);
         let on = greedy_resident_ab(&model, &prompt, n, true);
-        assert_eq!(off, on, "greedy OFF vs ON divergent (prompt {prompt:?})");
+        assert_eq!(off, on, "greedy OFF vs ON diverge (prompt {prompt:?})");
     }
 }
 
-// --- 1c.0 : ossature decode résident complet (préconditions + délégation) ---
+// --- 1c.0: full resident decode skeleton (preconditions + delegation) ---
 
-/// 1c.0 / MAJEUR 6 — la validation des préconditions REFUSE un modèle non
-/// supporté en résident (ici le modèle GQA de test n'a pas de MoE/shared-expert)
-/// → tout-ou-rien : on ne démarre jamais le command buffer unique sans garantie.
+/// 1c.0 / MAJOR 6: the precondition validation REFUSES a model not
+/// supported in resident mode (here the test GQA model has no MoE/shared-expert)
+/// → all-or-nothing: the single command buffer is never started without a guarantee.
 #[cfg(gpu_metal)]
 #[test]
 fn resident_full_precondition_rejects_model_without_moe() {
@@ -2628,7 +2624,7 @@ fn resident_full_precondition_rejects_model_without_moe() {
     };
     assert!(
         !model.supports_resident_full_decode(),
-        "un modèle sans MoE/shared-expert ne doit PAS être déclaré supporté en résident"
+        "a model without MoE/shared-expert must NOT be declared supported in resident mode"
     );
 }
 
@@ -2648,7 +2644,7 @@ fn mtp_final_state_cpu_roundtrip() -> Result<()> {
     Ok(())
 }
 
-// --- MTP : oracle résident two-row committed-history (GPU + modèle réel) ---
+// --- MTP: resident two-row committed-history oracle (GPU + real model) ---
 
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn mtp_verifier_env_ready() -> bool {
@@ -2666,7 +2662,7 @@ fn mtp_verifier_env_ready() -> bool {
                 eprintln!("skip MTP verifier integration: {key}={actual}, expected {expected}");
                 let _ = crate::test_support::require_real_model(
                     None::<()>,
-                    &format!("{key}={expected} pour le test MTP"),
+                    &format!("{key}={expected} for the MTP test"),
                 );
                 return false;
             }
@@ -2674,7 +2670,7 @@ fn mtp_verifier_env_ready() -> bool {
                 eprintln!("skip MTP verifier integration: {key} is not set to {expected}");
                 let _ = crate::test_support::require_real_model(
                     None::<()>,
-                    &format!("{key}={expected} pour le test MTP"),
+                    &format!("{key}={expected} for the MTP test"),
                 );
                 return false;
             }
@@ -2706,7 +2702,7 @@ fn mtp_verifier_model_dir() -> Option<PathBuf> {
     };
     crate::test_support::require_real_model(
         model_dir,
-        "SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL pointant vers le modèle MTP",
+        "SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL pointing to the MTP model",
     )
 }
 
@@ -2736,7 +2732,7 @@ fn mtp_verifier_prompt_ids(assets: &crate::ModelAssets, prompt: &str) -> Result<
         .into_iter()
         .map(|id| {
             usize::try_from(id)
-                .map_err(|_| InferError::Dimension(format!("token id hors plage: {id}")))
+                .map_err(|_| InferError::Dimension(format!("token id out of range: {id}")))
         })
         .collect()
 }
@@ -2754,11 +2750,11 @@ fn mtp_verifier_options(stop_token_ids: Vec<usize>) -> GenerationOptions {
     }
 }
 
-/// Stop sequences couvrant chaque position de `generated` : pour `end`, le plus
-/// court suffixe de `generated[..=end]` dont la première occurrence finit en
-/// `end`. L'AR avec cette seule séquence rend donc exactement
-/// `generated[..=end]` ; balayer toutes les positions couvre les arrêts au
-/// milieu des drafts acceptés comme les séquences à cheval sur deux tours.
+/// Stop sequences covering each position of `generated`: for `end`, the
+/// shortest suffix of `generated[..=end]` whose first occurrence ends at
+/// `end`. AR with only this sequence therefore returns exactly
+/// `generated[..=end]`; sweeping all positions covers stops in
+/// the middle of accepted drafts as well as sequences straddling two turns.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn stop_sequence_cases(generated: &[usize]) -> Vec<(Vec<usize>, usize)> {
     (0..generated.len())
@@ -2772,18 +2768,18 @@ fn stop_sequence_cases(generated: &[usize]) -> Vec<(Vec<usize>, usize)> {
         .collect()
 }
 
-/// Stop sequence qui traverse une frontière de tour observée sur un flux
-/// horodaté : chaque tour émet ses tokens en rafale, séparées par le travail
-/// GPU. Rend la plus courte séquence (première occurrence) finissant en `end`
-/// et commençant avant `end`, où `end` ouvre une rafale et est suivi d'un token
-/// de la même rafale : le stop tombe au milieu des tokens d'un tour, la
-/// séquence commence dans le tour précédent.
+/// Stop sequence that crosses a turn boundary observed on a timed
+/// stream: each turn emits its tokens in a burst, separated by GPU
+/// work. Returns the shortest sequence (first occurrence) ending at `end`
+/// and starting before `end`, where `end` opens a burst and is followed by a token
+/// of the same burst: the stop lands in the middle of a turn's tokens, the
+/// sequence starts in the previous turn.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn crossing_stop_case(tokens: &[usize], times: &[Instant]) -> Option<(Vec<usize>, usize)> {
     let gap = Duration::from_millis(2);
     let burst = Duration::from_micros(500);
-    // Au-delà des premiers tokens : le premier est émis à part (prefill ou
-    // émission anticipée), la frontière cherchée est celle d'un tour plein.
+    // Beyond the first tokens: the first is emitted separately (prefill or
+    // early emission), the boundary sought is that of a full turn.
     (3..tokens.len().saturating_sub(1)).find_map(|end| {
         let opens_burst = times[end].duration_since(times[end - 1]) >= gap
             && times[end + 1].duration_since(times[end]) <= burst;
@@ -2797,8 +2793,8 @@ fn crossing_stop_case(tokens: &[usize], times: &[Instant]) -> Option<(Vec<usize>
     })
 }
 
-/// Annulation par le callback avant ou sur le stop : aucun callback après
-/// `false`, tokens émis = préfixe de l'oracle = tokens rendus.
+/// Cancellation by the callback before or on the stop: no callback after
+/// `false`, emitted tokens = oracle prefix = returned tokens.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn assert_cancelled_stream(
     label: &str,
@@ -2814,11 +2810,11 @@ fn assert_cancelled_stream(
     assert_eq!(
         seen,
         oracle[..=cancel_at],
-        "{label}, annulation en {cancel_at}"
+        "{label}, cancellation at {cancel_at}"
     );
     assert_eq!(
         output.tokens, seen,
-        "{label}, sortie après annulation en {cancel_at}"
+        "{label}, output after cancellation at {cancel_at}"
     );
     Ok(())
 }
@@ -2851,9 +2847,9 @@ fn mtp_verifier_case(
     Ok(spec)
 }
 
-/// Valide le chemin GPU-only `next_mtp_spec_one_resident` en historique MTP
-/// committed depth-1. Le test est ignoré par défaut car il charge le 27B réel ;
-/// il se lance explicitement avec les flags résident/MTP ci-dessous.
+/// Validates the GPU-only path `next_mtp_spec_one_resident` in committed
+/// depth-1 MTP history. The test is ignored by default because it loads the real 27B;
+/// it is run explicitly with the resident/MTP flags below.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
 #[ignore = "requires Metal + 27B MTP model; set SARAGOSSA_RUST_MTP_HISTORY=committed and resident decode flags"]
@@ -2972,7 +2968,7 @@ fn mtp_committed_two_row_verifier_edges_match_ar() -> Result<()> {
     Ok(())
 }
 
-// --- MTP D1 : états hidden résidents (harnais pairwise `Case::hidden`) ---
+// --- MTP D1: resident hidden states (pairwise harness `Case::hidden`) ---
 
 #[cfg(gpu_metal)]
 #[test]
@@ -2985,7 +2981,7 @@ fn mtp_hidden_and_embedding_off_outside_harness() {
     assert!(!crate::runtime_flags::mtp_gpu_embedding_enabled());
 }
 
-/// Garde pairwise D1/Fresh selon l'environnement courant, hidden forcé.
+/// Pairwise D1/Fresh guard according to the current environment, hidden forced.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn d1_hidden_guard(resident: bool) -> Result<crate::runtime_flags::pairwise::Guard> {
     use crate::runtime_flags::pairwise::{Case, Guard, Mode};
@@ -3033,12 +3029,12 @@ fn d1_transfers() -> (usize, usize) {
 #[cfg(gpu_metal)]
 fn d1_strict_arena() -> Result<DecodeResidentState> {
     let device = metal::Device::system_default()
-        .ok_or_else(|| InferError::Metal("test D1 strict : aucun device Metal".to_string()))?;
+        .ok_or_else(|| InferError::Metal("strict D1 test: no Metal device".to_string()))?;
     DecodeResidentState::new(device)
 }
 
-/// Bail résident : survit à la réallocation du pool et au drop de l'arène, sans
-/// alias ; `into_cpu` relit exactement les valeurs (1 lecture, 0 upload).
+/// Resident lease: survives pool reallocation and arena drop, without
+/// alias; `into_cpu` rereads exactly the values (1 read, 0 upload).
 #[cfg(gpu_metal)]
 #[test]
 #[ignore = "requires Metal device"]
@@ -3054,7 +3050,7 @@ fn mtp_d1_resident_state_lease_survives_pool_reuse() -> Result<()> {
     assert_ne!(
         other.tensor().buffer().gpu_address(),
         kept,
-        "bail vivant aliasé"
+        "live lease aliased"
     );
     arena.upload(other.tensor(), &[9.0; 64])?;
     let freed = other.tensor().buffer().gpu_address();
@@ -3063,16 +3059,16 @@ fn mtp_d1_resident_state_lease_survives_pool_reuse() -> Result<()> {
     assert_ne!(
         reused.tensor().buffer().gpu_address(),
         kept,
-        "slot réattribué au bail vivant"
+        "slot reassigned to the live lease"
     );
     arena.upload(reused.tensor(), &[7.0; 64])?;
     assert_eq!(
         reused.tensor().buffer().gpu_address(),
         freed,
-        "le slot libéré doit être réemployé"
+        "the freed slot must be reused"
     );
 
-    // Repli : `from_lease(.., false)` matérialise immédiatement.
+    // Fallback: `from_lease(.., false)` materializes immediately.
     let cpu_lease = arena.scratch().lease(values.len(), GpuElement::F32)?;
     arena.upload(cpu_lease.tensor(), &values)?;
     d1_transfers_reset();
@@ -3088,7 +3084,7 @@ fn mtp_d1_resident_state_lease_survives_pool_reuse() -> Result<()> {
     assert_eq!(
         cpu.data(),
         values.as_slice(),
-        "bail relu après drop de l'arène"
+        "lease reread after arena drop"
     );
     assert_eq!(d1_transfers(), (1, 0));
     Ok(())
@@ -3098,16 +3094,16 @@ fn mtp_d1_resident_state_lease_survives_pool_reuse() -> Result<()> {
 fn d1_strict_model() -> Result<(crate::ModelAssets, CausalDecoder)> {
     if !mtp_verifier_env_ready() {
         return Err(InferError::Config(
-            "test D1 strict : flags MTP/résident absents".to_string(),
+            "strict D1 test: MTP/resident flags absent".to_string(),
         ));
     }
     if super::flags::mtp_adaptive_depth_override() == Some(true) {
         return Err(InferError::Config(
-            "test D1 strict : ADAPTIVE_DEPTH off requis".to_string(),
+            "strict D1 test: ADAPTIVE_DEPTH off required".to_string(),
         ));
     }
     let model_dir = mtp_verifier_model_dir().ok_or_else(|| {
-        InferError::Config("test D1 strict : SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL".to_string())
+        InferError::Config("strict D1 test: SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL".to_string())
     })?;
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let _mtp_path = assets
@@ -3123,18 +3119,18 @@ fn d1_strict_model() -> Result<(crate::ModelAssets, CausalDecoder)> {
         .with_mtp_weights(&assets.mtp)?;
     if model.mtp.is_none() || !model.supports_resident_full_decode() {
         return Err(InferError::Config(
-            "test D1 strict : MTP résident non supporté".to_string(),
+            "strict D1 test: resident MTP unsupported".to_string(),
         ));
     }
     Ok((assets, model))
 }
 
-/// (sortie, (lectures, uploads) hidden D1, delta (CB, dispatchs) profilé).
+/// (output, hidden D1 (reads, uploads), profiled delta (CB, dispatches)).
 #[cfg(all(gpu_metal, feature = "devtools"))]
 type D1Run = (SpeculativeOutput, (usize, usize), Option<(u64, u64)>);
 
-/// Une génération MTP sous flag D1 forcé : sortie, compteurs D1 hors prefill, et
-/// delta (CB, dispatchs) si `SARAGOSSA_RUST_DECODE_PROFILE=1`.
+/// One MTP generation under forced D1 flag: output, D1 counters outside prefill, and
+/// delta (CB, dispatches) if `SARAGOSSA_RUST_DECODE_PROFILE=1`.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn d1_run(
     model: &CausalDecoder,
@@ -3155,7 +3151,7 @@ fn d1_run(
     Ok((output, transfers, delta))
 }
 
-/// Vérifie OFF/ON == AR, stats identiques et compteurs D1 attendus.
+/// Checks OFF/ON == AR, identical stats and expected D1 counters.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn d1_check_off_on(
     model: &CausalDecoder,
@@ -3167,19 +3163,19 @@ fn d1_check_off_on(
     let ar = model.generate_greedy_cached_with_options(prompt, budget, options)?;
     let (off, off_io, off_profile) = d1_run(model, prompt, budget, options, 1, false)?;
     let (on, on_io, on_profile) = d1_run(model, prompt, budget, options, 1, true)?;
-    assert_eq!(off.tokens, ar, "{name}: D1 OFF diverge de l'AR");
-    assert_eq!(on.tokens, ar, "{name}: D1 ON diverge de l'AR");
-    assert_eq!(on.stats, off.stats, "{name}: stats OFF/ON différentes");
+    assert_eq!(off.tokens, ar, "{name}: D1 OFF diverges from AR");
+    assert_eq!(on.tokens, ar, "{name}: D1 ON diverges from AR");
+    assert_eq!(on.stats, off.stats, "{name}: OFF/ON stats differ");
     let cycles = off.stats.proposed;
-    assert_eq!(off_io, (2 * cycles, cycles), "{name}: transferts D1 OFF");
+    assert_eq!(off_io, (2 * cycles, cycles), "{name}: D1 transfers OFF");
     assert_eq!(
         on_io,
         (0, usize::from(cycles > 0)),
-        "{name}: transferts D1 ON"
+        "{name}: D1 transfers ON"
     );
     assert_eq!(
         on_profile, off_profile,
-        "{name}: (CB, dispatchs) OFF/ON différents"
+        "{name}: (CB, dispatches) OFF/ON differ"
     );
     eprintln!(
         "D1 hidden {name}: n={} proposed={cycles} accepted={} rejected={} off={off_io:?} on={on_io:?} profile={on_profile:?}",
@@ -3193,30 +3189,30 @@ fn d1_check_off_on(
 #[cfg(all(gpu_metal, feature = "devtools"))]
 const D1_MERGE_SORT_PROMPT: &str = "Écris une fonction Python de tri fusion avec une explication.";
 
-/// Oracle 64 tokens : OFF == ON == AR, acceptations et rejets présents,
-/// OFF=(2n,n) et ON=(0,1) transferts hidden D1, CB/dispatchs égaux si profilés.
+/// 64-token oracle: OFF == ON == AR, acceptances and rejections present,
+/// OFF=(2n,n) and ON=(0,1) hidden D1 transfers, CB/dispatches equal if profiled.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
-#[ignore = "requires Metal + 27B MTP model; committed history, resident flags; FRESH_CACHE=0 (D1) ou 1 (Fresh)"]
+#[ignore = "requires Metal + 27B MTP model; committed history, resident flags; FRESH_CACHE=0 (D1) or 1 (Fresh)"]
 fn mtp_d1_resident_hidden_oracle_matches_ar() -> Result<()> {
     let (assets, model) = d1_strict_model()?;
     let prompt = mtp_verifier_prompt_ids(&assets, D1_MERGE_SORT_PROMPT)?;
     let plain = mtp_verifier_options(Vec::new());
-    // Exclure l'initialisation paresseuse du contrôle de cardinalité CB/dispatchs.
+    // Exclude the lazy initialization of the CB/dispatch cardinality check.
     for resident in [false, true] {
         let _ = d1_run(&model, &prompt, 4, &plain, 1, resident)?;
     }
     let out = d1_check_off_on(&model, "tri-fusion-64", &prompt, 64, &plain)?;
     assert_eq!(out.tokens.len(), 64);
-    assert!(out.stats.accepted > 0, "aucune acceptation D1");
-    assert!(out.stats.rejected > 0, "aucun rejet D1");
+    assert!(out.stats.accepted > 0, "no D1 acceptance");
+    assert!(out.stats.rejected > 0, "no D1 rejection");
     Ok(())
 }
 
-/// Budgets : séparés des arrêts pour borner chaque exécution Metal.
+/// Budgets: separate from stops to bound each Metal run.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
-#[ignore = "requires Metal + 27B MTP model; committed history, resident flags; FRESH_CACHE=0 (D1) ou 1 (Fresh)"]
+#[ignore = "requires Metal + 27B MTP model; committed history, resident flags; FRESH_CACHE=0 (D1) or 1 (Fresh)"]
 fn mtp_d1_resident_hidden_edges_match_ar() -> Result<()> {
     let (assets, model) = d1_strict_model()?;
     let prompt = mtp_verifier_prompt_ids(&assets, D1_MERGE_SORT_PROMPT)?;
@@ -3227,15 +3223,15 @@ fn mtp_d1_resident_hidden_edges_match_ar() -> Result<()> {
 
     for budget in [0, 1, 2, 3, 4, 9] {
         let out = d1_check_off_on(&model, &format!("budget-{budget}"), &prompt, budget, &plain)?;
-        assert_eq!(out.tokens.len(), budget, "budget {budget} non respecté");
+        assert_eq!(out.tokens.len(), budget, "budget {budget} not respected");
     }
     Ok(())
 }
 
-/// EOS, arrêt streaming, D2 hors compteurs D1 et repli direct, sans refaire les budgets.
+/// EOS, streaming stop, D2 outside D1 counters and direct fallback, without redoing the budgets.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
-#[ignore = "requires Metal + 27B MTP model; committed history, resident flags; FRESH_CACHE=0 (D1) ou 1 (Fresh)"]
+#[ignore = "requires Metal + 27B MTP model; committed history, resident flags; FRESH_CACHE=0 (D1) or 1 (Fresh)"]
 fn mtp_d1_resident_hidden_stop_and_fallback_match_ar() -> Result<()> {
     let (assets, model) = d1_strict_model()?;
     let prompt = mtp_verifier_prompt_ids(&assets, D1_MERGE_SORT_PROMPT)?;
@@ -3247,12 +3243,12 @@ fn mtp_d1_resident_hidden_stop_and_fallback_match_ar() -> Result<()> {
     for position in 0..4 {
         let stop = *probe
             .get(position)
-            .ok_or_else(|| InferError::Dimension("sonde AR D1 trop courte".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("AR D1 probe too short".to_string()))?;
         let options = mtp_verifier_options(vec![stop]);
         let out = d1_check_off_on(&model, &format!("eos-{position}"), &prompt, 16, &options)?;
         assert!(
             out.tokens.len() <= position,
-            "EOS en position {position} ignoré"
+            "EOS at position {position} ignored"
         );
     }
 
@@ -3271,17 +3267,17 @@ fn mtp_d1_resident_hidden_stop_and_fallback_match_ar() -> Result<()> {
                     seen.len() < stop_after
                 },
             )?;
+            assert_eq!(seen.len(), stop_after, "extra callback after stop");
             assert_eq!(
-                seen.len(),
-                stop_after,
-                "callback supplémentaire après arrêt"
+                seen.as_slice(),
+                &probe[..stop_after],
+                "emitted tokens != AR"
             );
-            assert_eq!(seen.as_slice(), &probe[..stop_after], "tokens émis != AR");
             outputs.push((out.tokens, out.stats));
         }
         assert_eq!(
             outputs[0], outputs[1],
-            "arrêt streaming {stop_after}: OFF/ON différents"
+            "streaming stop {stop_after}: OFF/ON differ"
         );
     }
 
@@ -3289,15 +3285,11 @@ fn mtp_d1_resident_hidden_stop_and_fallback_match_ar() -> Result<()> {
     let (d2_on, d2_on_io, _) = d1_run(&model, &prompt, 9, &plain, 2, true)?;
     assert_eq!(d2_on.tokens, d2_off.tokens, "D2 flag ON diverge");
     assert_eq!(d2_on.stats, d2_off.stats);
-    assert_eq!(d2_off_io, (0, 0), "D2 ne doit pas passer par le D1 fused");
-    assert_eq!(
-        d2_on_io,
-        (0, 0),
-        "D2 ne doit pas utiliser les transferts du chemin D1"
-    );
+    assert_eq!(d2_off_io, (0, 0), "D2 must not go through the fused D1");
+    assert_eq!(d2_on_io, (0, 0), "D2 must not use the D1 path transfers");
 
-    // Repli : sans arène résidente, le D1 rend None sans lire ni uploader l'état,
-    // et `into_cpu` matérialise le bail une seule fois.
+    // Fallback: without a resident arena, D1 returns None without reading or uploading the state,
+    // and `into_cpu` materializes the lease only once.
     let arena = d1_strict_arena()?;
     let hidden = model.final_norm.data().len();
     let values: Vec<f32> = (0..hidden).map(|i| (i % 17) as f32 - 8.0).collect();
@@ -3338,14 +3330,14 @@ fn mtp_gpu_block_d2_and_capacity_fallback_without_mutation() -> Result<()> {
     assert_eq!(
         pairwise::hits()[Hit::Block as usize],
         0,
-        "D2 doit contourner bloc2"
+        "D2 must bypass bloc2"
     );
     let (mut cache, state) = model.prefill_cache_state(&prompt)?;
     assert!(model.setup_resident_full_decode(&mut cache, 2, 1, false)?);
     let arena = cache
         .resident
         .as_ref()
-        .expect("invariant: setup résident réussi");
+        .expect("invariant: resident setup succeeded");
     let kernels = crate::metal_backend::mtp_control::MtpD1Kernels::new(arena.state.device())?;
     let position = cache.position;
     let lengths: Vec<_> = cache
@@ -3356,7 +3348,7 @@ fn mtp_gpu_block_d2_and_capacity_fallback_without_mutation() -> Result<()> {
             assert_eq!(
                 kv.capacity(),
                 position + 3,
-                "capacité volontairement insuffisante pour quatre écritures"
+                "capacity deliberately insufficient for four writes"
             );
             kv.len()
         })
@@ -3380,13 +3372,13 @@ fn mtp_gpu_block_d2_and_capacity_fallback_without_mutation() -> Result<()> {
     assert_eq!(
         pairwise::io(),
         before_io,
-        "aucun transfert partagé avant repli"
+        "no shared transfer before fallback"
     );
     let after = crate::metal_backend::decode_profile_snapshot();
     assert_eq!(
         (after.0, after.3),
         (before.0, before.3),
-        "aucune soumission ni dispatch avant repli"
+        "no submission or dispatch before fallback"
     );
     Ok(())
 }
@@ -3423,19 +3415,19 @@ fn resident_sampling_predicates_route_default_and_readback() {
     assert!(!super::resident::resident_sampling_on_device(&nucleus));
 }
 
-// NOTE: l'ancien test d'ossature 1c.0 (`next_final_state_resident` déléguant au
-// per-op) est retiré : le corps résident est désormais l'assemblage complet 1c
-// (`decode_token_resident`), non instanciable par le modèle synthétique de test
-// (sans MoE → `supports_resident_full_decode()=false`). La validation 1c est
-// l'oracle 35B réel (texte greedy ==CPU + A/B).
+// NOTE: the old 1c.0 skeleton test (`next_final_state_resident` delegating to
+// per-op) is removed: the resident body is now the full 1c assembly
+// (`decode_token_resident`), which the synthetic test model cannot instantiate
+// (no MoE → `supports_resident_full_decode()=false`). The 1c validation is
+// the real 35B oracle (greedy text ==CPU + A/B).
 
-// --- MTP échantillonné : accept/reject lossless sur le modèle réel ---
+// --- Sampled MTP: lossless accept/reject on the real model ---
 
-/// À température quasi nulle la trajectoire est celle de l'AR greedy, une même
-/// graine rejoue la même sortie ; à 0,7 le decode accepte des drafts et va au
-/// budget. Requiert `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` avec sidecar MTP.
+/// At near-zero temperature the trajectory is that of greedy AR, the same
+/// seed replays the same output; at 0.7 the decode accepts drafts and goes to
+/// the budget. Requires `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` with an MTP sidecar.
 #[test]
-#[ignore = "modèle réel avec sidecar MTP requis"]
+#[ignore = "real model with MTP sidecar required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn mtp_sampled_matches_ar_at_low_temperature_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -3443,7 +3435,7 @@ fn mtp_sampled_matches_ar_at_low_temperature_real_model() -> Result<()> {
     };
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let Some(_) = assets.mtp.path.as_ref() else {
-        eprintln!("skip MTP échantillonné : sidecar MTP absent");
+        eprintln!("skip sampled MTP: MTP sidecar absent");
         return Ok(());
     };
     let model = crate::load_causal_decoder(&assets)?
@@ -3467,18 +3459,18 @@ fn mtp_sampled_matches_ar_at_low_temperature_real_model() -> Result<()> {
     let first = model.generate_greedy_mtp_core(&prompt, max_new_tokens, &cold, 2, |_| true)?;
     let second = model.generate_greedy_mtp_core(&prompt, max_new_tokens, &cold, 2, |_| true)?;
     eprintln!(
-        "MTP échantillonné T=0,05 : {} ms, {} acceptés / {} proposés",
+        "sampled MTP T=0.05: {} ms, {} accepted / {} proposed",
         first.loop_duration.as_millis(),
         first.stats.accepted,
         first.stats.proposed
     );
     assert_eq!(
         first.tokens, greedy,
-        "MTP échantillonné à T=0,05 divergent de l'AR greedy"
+        "sampled MTP at T=0.05 diverges from greedy AR"
     );
     assert_eq!(
         first.tokens, second.tokens,
-        "MTP échantillonné non déterministe à seed fixe"
+        "sampled MTP not deterministic at fixed seed"
     );
     let warm = GenerationOptions {
         temperature: 0.7,
@@ -3486,24 +3478,24 @@ fn mtp_sampled_matches_ar_at_low_temperature_real_model() -> Result<()> {
     };
     let sampled = model.generate_greedy_mtp_core(&prompt, max_new_tokens, &warm, 2, |_| true)?;
     eprintln!(
-        "MTP échantillonné T=0,7 : {} ms, {} acceptés / {} proposés",
+        "sampled MTP T=0.7: {} ms, {} accepted / {} proposed",
         sampled.loop_duration.as_millis(),
         sampled.stats.accepted,
         sampled.stats.proposed
     );
     assert_eq!(sampled.tokens.len(), max_new_tokens);
-    assert!(sampled.stats.accepted > 0, "aucun draft accepté à T=0,7");
+    assert!(sampled.stats.accepted > 0, "no draft accepted at T=0.7");
     Ok(())
 }
 
-/// Stop sequences dans le cœur MTP sans drafter : sortie et flux identiques à
-/// l'AR avec les mêmes séquences, à toutes les positions, en défaut de
-/// production (fresh adaptatif) et forcés D1, D2, émission différée et lookup
-/// (vérifieur général). En échantillonné, la sortie est le préfixe de la
-/// trajectoire sans séquence, terminé par la séquence. Requiert
-/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` avec sidecar MTP.
+/// Stop sequences in the MTP core without a drafter: output and stream identical to
+/// AR with the same sequences, at all positions, in the production
+/// default (adaptive fresh) and forced D1, D2, deferred emission and lookup
+/// (general verifier). When sampled, the output is the prefix of the
+/// trajectory without a sequence, ended by the sequence. Requires
+/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` with an MTP sidecar.
 #[test]
-#[ignore = "modèle réel avec sidecar MTP requis"]
+#[ignore = "real model with MTP sidecar required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
     use crate::runtime_flags::pairwise::{Case, Guard, Mode};
@@ -3512,7 +3504,7 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
     };
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let Some(_) = assets.mtp.path.as_ref() else {
-        eprintln!("skip stop sequences MTP : sidecar MTP absent");
+        eprintln!("skip MTP stop sequences: MTP sidecar absent");
         return Ok(());
     };
     let model = crate::load_causal_decoder(&assets)?
@@ -3536,9 +3528,9 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
             max_new_tokens,
             &with_sequence(sequence.clone(), &options),
         )?;
-        assert_eq!(ar_seq, ar[..=*end], "AR, stop sequence en {end}");
+        assert_eq!(ar_seq, ar[..=*end], "AR, stop sequence at {end}");
     }
-    // Frontière de tour observée sur le flux par défaut (horodaté).
+    // Turn boundary observed on the default (timed) stream.
     let mut times = Vec::new();
     let timed = model.generate_greedy_mtp_streaming_with_options(
         &prompt,
@@ -3550,20 +3542,20 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
             true
         },
     )?;
-    assert_eq!(timed.tokens, ar, "MTP horodaté divergent de l'AR");
+    assert_eq!(timed.tokens, ar, "timed MTP diverges from AR");
     let crossing = crossing_stop_case(&ar, &times)
-        .ok_or_else(|| InferError::Config("aucune frontière de tour MTP observée".into()))?;
+        .ok_or_else(|| InferError::Config("no MTP turn boundary observed".into()))?;
     eprintln!(
-        "stop sequence MTP à cheval : {:?} en {}",
+        "MTP stop sequence straddling turns: {:?} at {}",
         crossing.0, crossing.1
     );
     let mut cases = cases;
     cases.push(crossing.clone());
     let configs = [
-        ("défaut", None),
+        ("default", None),
         ("D1", Some(Case::default())),
         (
-            "D1 différé",
+            "D1 deferred",
             Some(Case {
                 overlap: true,
                 ..Case::default()
@@ -3577,7 +3569,7 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
             }),
         ),
         (
-            "D2 différé",
+            "D2 deferred",
             Some(Case {
                 mode: Mode::D2,
                 overlap: true,
@@ -3602,19 +3594,19 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
     for (name, case) in configs {
         let _guard = case.map(|case| Guard::set(case, false)).transpose()?;
         let depth = case.map_or(2, Case::depth);
-        // Le chemin attendu accepte bien des drafts (deux par tour en D2).
+        // The expected path does accept drafts (two per turn in D2).
         let free = model.generate_greedy_mtp_batched_with_options(
             &prompt,
             max_new_tokens,
             &options,
             depth,
         )?;
-        assert_eq!(free.tokens, ar, "MTP {name} sans séquence");
-        assert!(free.stats.accepted > 0, "MTP {name} : aucun draft accepté");
+        assert_eq!(free.tokens, ar, "MTP {name} without sequence");
+        assert!(free.stats.accepted > 0, "MTP {name}: no draft accepted");
         if depth == 2 && case.is_some() {
             assert!(
                 free.stats.accepted_by_position[1] > 0,
-                "MTP {name} : second draft jamais accepté"
+                "MTP {name}: second draft never accepted"
             );
         }
         let crossing_options = with_sequence(crossing.0.clone(), &options);
@@ -3644,23 +3636,23 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
             assert_eq!(
                 spec.tokens,
                 ar[..=*end],
-                "MTP {name}, stop sequence en {end}"
+                "MTP {name}, stop sequence at {end}"
             );
             assert_eq!(
                 streamed, spec.tokens,
-                "flux MTP {name}, stop sequence en {end}"
+                "MTP stream {name}, stop sequence at {end}"
             );
         }
-        eprintln!("stop sequences MTP {name} : {} positions ok", cases.len());
+        eprintln!("MTP stop sequences {name}: {} positions ok", cases.len());
     }
-    // Plusieurs séquences et stop token au même token, chemin par défaut.
+    // Several sequences and stop token at the same token, default path.
     let multiple = GenerationOptions {
         stop_sequences: vec![cases[20].0.clone(), cases[8].0.clone()],
         ..options.clone()
     };
     let spec =
         model.generate_greedy_mtp_batched_with_options(&prompt, max_new_tokens, &multiple, 2)?;
-    assert_eq!(spec.tokens, ar[..=8], "MTP, séquences multiples");
+    assert_eq!(spec.tokens, ar[..=8], "MTP, multiple sequences");
     let both = GenerationOptions {
         stop_sequences: vec![cases[10].0.clone()],
         ..mtp_verifier_options(vec![ar[10]])
@@ -3669,9 +3661,9 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
     let spec = model.generate_greedy_mtp_batched_with_options(&prompt, max_new_tokens, &both, 2)?;
     assert_eq!(
         spec.tokens, ar_both,
-        "MTP, stop token et séquence au même token"
+        "MTP, stop token and sequence at the same token"
     );
-    // Échantillonné : préfixe de la trajectoire libre, à seed fixe.
+    // Sampled: prefix of the free trajectory, at fixed seed.
     let warm = GenerationOptions {
         temperature: 0.7,
         seed: 7,
@@ -3690,22 +3682,22 @@ fn mtp_stop_sequences_match_ar_real_model() -> Result<()> {
                 true
             },
         )?;
-        assert_eq!(streamed, sampled.tokens, "flux MTP échantillonné en {end}");
+        assert_eq!(streamed, sampled.tokens, "sampled MTP stream at {end}");
         assert_eq!(
             sampled.tokens,
             free.tokens[..=end],
-            "MTP échantillonné, stop sequence en {end}"
+            "sampled MTP, stop sequence at {end}"
         );
     }
     Ok(())
 }
 
-/// Premier token MTP émis avant le semis de l'historique : le flux émet chaque
-/// token une seule fois, et un refus dès le premier rend ce seul token, à froid
-/// comme en extension du cache de préfixe. Requiert
-/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` avec sidecar MTP.
+/// First MTP token emitted before the history seed: the stream emits each
+/// token only once, and a refusal on the very first returns that single token, cold
+/// as well as when extending the prefix cache. Requires
+/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` with an MTP sidecar.
 #[test]
-#[ignore = "modèle réel avec sidecar MTP requis"]
+#[ignore = "real model with MTP sidecar required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn mtp_early_first_token_streams_once_and_stops_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -3713,7 +3705,7 @@ fn mtp_early_first_token_streams_once_and_stops_real_model() -> Result<()> {
     };
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let Some(_) = assets.mtp.path.as_ref() else {
-        eprintln!("skip premier token MTP : sidecar MTP absent");
+        eprintln!("skip first MTP token: MTP sidecar absent");
         return Ok(());
     };
     let model = crate::load_causal_decoder(&assets)?
@@ -3730,7 +3722,7 @@ fn mtp_early_first_token_streams_once_and_stops_real_model() -> Result<()> {
         streamed.push(token);
         true
     })?;
-    assert_eq!(streamed, full.tokens, "flux MTP différent de la sortie");
+    assert_eq!(streamed, full.tokens, "MTP stream differs from the output");
 
     for prompt in [prompt.clone(), [prompt.as_slice(), &full.tokens].concat()] {
         let mut seen = Vec::new();
@@ -3739,35 +3731,35 @@ fn mtp_early_first_token_streams_once_and_stops_real_model() -> Result<()> {
                 seen.push(token);
                 false
             })?;
-        assert_eq!(seen.len(), 1, "un seul token émis avant l'arrêt");
-        assert_eq!(cut.tokens, seen, "sortie après refus au premier token");
+        assert_eq!(seen.len(), 1, "a single token emitted before the stop");
+        assert_eq!(cut.tokens, seen, "output after refusal at the first token");
     }
     assert_eq!(
         full.tokens,
         model
             .generate_greedy_mtp_core(&prompt, max_new_tokens, &options, 2, |_| true)?
             .tokens,
-        "un refus précoce ne doit pas polluer le cache de préfixe"
+        "an early refusal must not pollute the prefix cache"
     );
     Ok(())
 }
 
-// --- DFlash : vérification en arbre (GPU + modèle réel + draft) ---
+// --- DFlash: tree verification (GPU + real model + draft) ---
 
-/// Vérification en arbre DFlash 2 sur le modèle réel :
-/// - la chaîne gloutonne passée par la plomberie arbre (scan arbre, rollback
-///   par chemin, compaction KV, rassemblement des hidden) redonne exactement la
-///   boucle en chaîne : tokens, statistiques et contexte du drafter ;
-/// - l'arbre best-first B=8 sort les tokens de l'AR et de la boucle CPU f32
-///   (code et prose), y compris sous KV bf16, arrêt par callback, stop token
-///   et petites limites de sortie ; B = 1, 4, 10, 12, 15 aussi, B = 16 refusé ;
-/// - le contexte du drafter (hidden des lignes du chemin) reste celui de la
-///   chaîne aux réductions près.
+/// DFlash 2 tree verification on the real model:
+/// - the greedy chain run through the tree plumbing (tree scan, per-path
+///   rollback, KV compaction, hidden gathering) gives back exactly the
+///   chain loop: tokens, statistics and drafter context;
+/// - the best-first tree B=8 outputs the tokens of AR and of the f32 CPU loop
+///   (code and prose), including under bf16 KV, callback stop, stop token
+///   and small output limits; B = 1, 4, 10, 12, 15 too, B = 16 refused;
+/// - the drafter context (hidden of the path rows) stays that of the
+///   chain up to reduction differences.
 ///
-/// Requiert `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` et
+/// Requires `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` and
 /// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`.
 #[test]
-#[ignore = "modèle réel + draft DFlash requis"]
+#[ignore = "real model + DFlash draft required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
     use crate::decoder::resident::dflash::{DFlashTreeMode, DFLASH_APPENDED_CONTEXT};
@@ -3775,7 +3767,7 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
         return Ok(());
     };
     if crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR").is_none() {
-        eprintln!("skip DFlash arbre: SARAGOSSA_RUST_DFLASH_DRAFT_DIR absent");
+        eprintln!("skip DFlash tree: SARAGOSSA_RUST_DFLASH_DRAFT_DIR absent");
         return Ok(());
     }
     let assets = crate::ModelAssets::load_local(&model_dir)?;
@@ -3784,7 +3776,7 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
         .with_dflash_draft_from_env(&assets.config)?;
     let draft = model
         .dflash_draft()
-        .ok_or_else(|| InferError::Config("drafter DFlash non chargé".to_string()))?
+        .ok_or_else(|| InferError::Config("DFlash drafter not loaded".to_string()))?
         .clone();
     let block = draft.info.block_size;
     let options = mtp_verifier_options(Vec::new());
@@ -3818,7 +3810,7 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
         let (plumbing, plumbing_context) = recorded(&prompt, max_new, DFlashTreeMode::Chain)?;
         let (tree, tree_context) = recorded(&prompt, max_new, DFlashTreeMode::BestFirst(8))?;
         eprintln!(
-            "DFlash arbre « {} » : chaîne {} acceptés / {} vérifiés, arbre B=8 {} / {} ({} tokens)",
+            "DFlash tree \"{}\": chain {} accepted / {} verified, tree B=8 {} / {} ({} tokens)",
             &text[..20],
             chain.stats.accepted,
             chain.stats.proposed,
@@ -3826,9 +3818,9 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
             tree.stats.proposed,
             tree.tokens.len()
         );
-        assert_eq!(chain.tokens, ar, "chaîne divergente de l'AR");
-        // Plomberie arbre en chaîne dégénérée : bit à bit la chaîne.
-        assert_eq!(plumbing.tokens, chain.tokens, "plomberie arbre : tokens");
+        assert_eq!(chain.tokens, ar, "chain diverges from AR");
+        // Tree plumbing as a degenerate chain: bit for bit the chain.
+        assert_eq!(plumbing.tokens, chain.tokens, "tree plumbing: tokens");
         assert_eq!(plumbing.stats.accepted, chain.stats.accepted);
         assert_eq!(plumbing.stats.proposed, chain.stats.proposed);
         assert_eq!(plumbing.stats.rejected, chain.stats.rejected);
@@ -3836,28 +3828,28 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
             plumbing.stats.accepted_by_position,
             chain.stats.accepted_by_position
         );
-        // Le dernier tour s'arrête à la limite de sortie : la chaîne appende
-        // encore ses lignes, l'arbre non (génération finie). Préfixe commun.
+        // The last turn stops at the output limit: the chain still appends
+        // its rows, the tree does not (finished generation). Common prefix.
         let common = plumbing_context.len().min(chain_context.len());
         assert!(chain_context.len() - common <= (block + 1) * cols);
         let first_diff = (0..common).find(|&i| plumbing_context[i].to_bits() != chain_context[i].to_bits());
         assert_eq!(
             first_diff.map(|i| (i / cols, i % cols)),
             None,
-            "plomberie arbre : contexte du drafter (ligne, colonne) sur {} lignes",
+            "tree plumbing: drafter context (row, column) over {} rows",
             common / cols
         );
-        assert_eq!(tree.tokens, ar, "arbre B=8 divergent de l'AR");
-        // Oracle f32 : la boucle CPU de référence sort les mêmes tokens.
+        assert_eq!(tree.tokens, ar, "tree B=8 diverges from AR");
+        // f32 oracle: the reference CPU loop outputs the same tokens.
         let cpu = model.generate_greedy_dflash_batched_with_options(
             &prompt, max_new, &options, &draft, block,
         )?;
-        assert_eq!(cpu.tokens, tree.tokens, "arbre B=8 contre la boucle CPU f32");
-        // Contexte du drafter : mêmes positions dans le même ordre, calculées
-        // dans des lots différents (écart de réduction seul). Une ligne mal
-        // rassemblée s'écarterait d'un ordre de grandeur.
+        assert_eq!(cpu.tokens, tree.tokens, "tree B=8 against the f32 CPU loop");
+        // Drafter context: same positions in the same order, computed
+        // in different batches (reduction gap only). A badly
+        // gathered row would be off by an order of magnitude.
         let rows = chain_context.len().min(tree_context.len()) / cols;
-        assert!(rows > prompt.len(), "contexte du drafter trop court ({rows} lignes)");
+        assert!(rows > prompt.len(), "drafter context too short ({rows} rows)");
         let mut worst = 0.0_f32;
         for row in 0..rows {
             let range = row * cols..(row + 1) * cols;
@@ -3872,11 +3864,11 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
                 / scale;
             worst = worst.max(delta);
         }
-        eprintln!("DFlash arbre : écart relatif max du contexte drafter {worst:e} sur {rows} lignes");
-        assert!(worst <= 1.0e-3, "contexte du drafter divergent : {worst:e}");
+        eprintln!("DFlash tree: max relative drafter context gap {worst:e} over {rows} rows");
+        assert!(worst <= 1.0e-3, "drafter context diverges: {worst:e}");
     }
-    // Bords : KV bf16 (compaction bf16), arrêt par callback, stop token, petites
-    // limites de sortie (profondeur bornée par les tokens restants).
+    // Edges: bf16 KV (bf16 compaction), callback stop, stop token, small
+    // output limits (depth bounded by the remaining tokens).
     let prompt = mtp_verifier_prompt_ids(
         &assets,
         "Write a Rust function that parses a semantic version string and returns its three components.",
@@ -3886,7 +3878,7 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
         crate::decode_resident::KvFormat::Bf16,
         || run(&prompt, 32, &options, DFlashTreeMode::BestFirst(8)),
     )?;
-    assert_eq!(bf16.tokens, ar, "arbre B=8 sous KV bf16");
+    assert_eq!(bf16.tokens, ar, "tree B=8 under bf16 KV");
     let mut seen = 0usize;
     let early = model.generate_greedy_dflash_resident_tree(
         &prompt,
@@ -3900,45 +3892,45 @@ fn dflash_tree_resident_matches_chain_and_ar_real_model() -> Result<()> {
             seen < 5
         },
     )?;
-    assert_eq!(early.tokens, ar[..5], "arbre : arrêt par callback");
+    assert_eq!(early.tokens, ar[..5], "tree: callback stop");
     let stop = ar[10];
     let options_stop = mtp_verifier_options(vec![stop]);
     let ar_stop = model.generate_greedy_cached_with_options(&prompt, 32, &options_stop)?;
     let tree_stop = run(&prompt, 32, &options_stop, DFlashTreeMode::BestFirst(8))?;
-    assert_eq!(tree_stop.tokens, ar_stop, "arbre avec stop token");
+    assert_eq!(tree_stop.tokens, ar_stop, "tree with stop token");
     for max_new in [1, 2, 3, 9] {
         let tree = run(&prompt, max_new, &options, DFlashTreeMode::BestFirst(8))?;
-        assert_eq!(tree.tokens, ar[..max_new], "arbre, {max_new} tokens");
+        assert_eq!(tree.tokens, ar[..max_new], "tree, {max_new} tokens");
     }
-    // Budgets sous la chaîne et au-delà (jusqu'aux 16 lignes du journal).
+    // Budgets under the chain and beyond (up to the 16 rows of the journal).
     for budget in [1, 4, 10, 12, 15] {
         let tree = run(&prompt, 32, &options, DFlashTreeMode::BestFirst(budget))?;
-        assert_eq!(tree.tokens, ar, "arbre B={budget}");
+        assert_eq!(tree.tokens, ar, "tree B={budget}");
     }
-    // Stop sequences, toutes positions : oracle AR par construction de
-    // `stop_sequence_cases` (vérifié dans le test de la chaîne), B = 8 partout,
-    // B = 1 sur quelques positions.
+    // Stop sequences, all positions: AR oracle by construction from
+    // `stop_sequence_cases` (checked in the chain test), B = 8 everywhere,
+    // B = 1 on a few positions.
     for (sequence, end) in stop_sequence_cases(&ar) {
         let mut options_seq = options.clone();
         options_seq.stop_sequences = vec![sequence];
         let tree = run(&prompt, 32, &options_seq, DFlashTreeMode::BestFirst(8))?;
-        assert_eq!(tree.tokens, ar[..=end], "arbre B=8, stop sequence en {end}");
+        assert_eq!(tree.tokens, ar[..=end], "tree B=8, stop sequence at {end}");
         if [3, 11, 22].contains(&end) {
             let tree = run(&prompt, 32, &options_seq, DFlashTreeMode::BestFirst(1))?;
-            assert_eq!(tree.tokens, ar[..=end], "arbre B=1, stop sequence en {end}");
+            assert_eq!(tree.tokens, ar[..=end], "tree B=1, stop sequence at {end}");
         }
     }
-    // Au-delà du journal (17 lignes) : refus explicite avant toute génération.
+    // Beyond the journal (17 rows): explicit refusal before any generation.
     assert!(run(&prompt, 32, &options, DFlashTreeMode::BestFirst(16)).is_err());
     Ok(())
 }
 
-/// Défaut greedy sur cible dense BF16 : l'entrée publique (sans
-/// `SARAGOSSA_RUST_DFLASH_TREE`) vérifie un arbre B = 4 et sort exactement les
-/// tokens de l'AR. Requiert une cible BF16 (`SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`)
-/// et `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`.
+/// Greedy default on a dense BF16 target: the public entry point (without
+/// `SARAGOSSA_RUST_DFLASH_TREE`) verifies a B = 4 tree and outputs exactly the
+/// AR tokens. Requires a BF16 target (`SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`)
+/// and `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`.
 #[test]
-#[ignore = "modèle réel BF16 + draft DFlash requis"]
+#[ignore = "real BF16 model + DFlash draft required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_default_tree_b4_bf16_matches_ar_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -3947,11 +3939,11 @@ fn dflash_default_tree_b4_bf16_matches_ar_real_model() -> Result<()> {
     if crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR").is_none()
         || crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_TREE").is_some()
     {
-        eprintln!("skip DFlash B=4 : drafter absent ou SARAGOSSA_RUST_DFLASH_TREE posée");
+        eprintln!("skip DFlash B=4: drafter absent or SARAGOSSA_RUST_DFLASH_TREE set");
         return Ok(());
     }
     let assets = crate::ModelAssets::load_local(&model_dir)?;
-    // Chargement de `serve` : poids créés directement en Metal (MLP bf16 gardés).
+    // `serve` loading: weights created directly in Metal (bf16 MLPs kept).
     let executor = crate::MetalExecutor::new_with_kernel_profile(
         crate::KernelProfile::for_model_dir(&assets.model_dir),
     )?;
@@ -3960,13 +3952,16 @@ fn dflash_default_tree_b4_bf16_matches_ar_real_model() -> Result<()> {
         .with_dflash_draft_from_env(&assets.config)?;
     let draft = model
         .dflash_draft()
-        .ok_or_else(|| InferError::Config("drafter DFlash non chargé".to_string()))?
+        .ok_or_else(|| InferError::Config("DFlash drafter not loaded".to_string()))?
         .clone();
-    assert!(model.dense_bf16_mlp(), "le test exige une cible dense BF16");
+    assert!(
+        model.dense_bf16_mlp(),
+        "the test requires a dense BF16 target"
+    );
     assert_eq!(
         crate::runtime_flags::dflash_tree_default_budget(true, true),
         4,
-        "défaut greedy BF16 : B = 4 (hors mode strict)"
+        "BF16 greedy default: B = 4 (outside strict mode)"
     );
     let options = mtp_verifier_options(Vec::new());
     for text in [
@@ -3983,48 +3978,48 @@ fn dflash_default_tree_b4_bf16_matches_ar_real_model() -> Result<()> {
             draft.info.block_size,
         )?;
         assert!(spec.stats.verifications > 0 && spec.stats.accepted > 0);
-        assert_eq!(spec.tokens, ar, "DFlash arbre B=4 diverge de l'AR");
+        assert_eq!(spec.tokens, ar, "DFlash tree B=4 diverges from AR");
     }
     Ok(())
 }
 
-// --- DFlash : boucle résidente contre boucle CPU (GPU + modèle réel + draft) ---
+// --- DFlash: resident loop vs CPU loop (GPU + real model + draft) ---
 
-/// Oracle de la boucle DFlash résidente : mêmes tokens que la boucle CPU et que
-/// l'AR, même acceptance que la boucle CPU pour la chaîne résidente (tolérance
-/// de deux) ; la variante streamée émet exactement ces tokens et
-/// s'arrête sur le callback ; le greedy MTP route vers DFlash quand le drafter
-/// est chargé. Requiert `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` et
-/// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` (quantification via
-/// `SARAGOSSA_RUST_DFLASH_QUANT_BITS`, u4 si absente, appliquée aux deux boucles).
+/// Oracle of the resident DFlash loop: same tokens as the CPU loop and as
+/// AR, same acceptance as the CPU loop for the resident chain (tolerance
+/// of two); the streamed variant emits exactly these tokens and
+/// stops on the callback; greedy MTP routes to DFlash when the drafter
+/// is loaded. Requires `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` and
+/// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` (quantization via
+/// `SARAGOSSA_RUST_DFLASH_QUANT_BITS`, u4 if absent, applied to both loops).
 #[test]
-#[ignore = "modèle réel + draft DFlash requis"]
+#[ignore = "real model + DFlash draft required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
     use crate::decoder::resident::dflash::DFlashTreeMode;
-    // NOTE: les points d'entrée publics lisent `SARAGOSSA_RUST_DFLASH_TREE` ; sans
-    // la variable, l'identité des tokens porte sur l'arbre par défaut (B = 8, ou
-    // B = 3 en greedy strict). L'acceptance comparée à la boucle CPU porte, quelle
-    // que soit la variable, sur la chaîne résidente explicite (mode `Off`).
+    // NOTE: the public entry points read `SARAGOSSA_RUST_DFLASH_TREE`; without
+    // the variable, token identity is checked on the default tree (B = 8, or
+    // B = 3 in strict greedy). The acceptance compared to the CPU loop is checked, whatever
+    // the variable, on the explicit resident chain (`Off` mode).
     let Some(model_dir) = mtp_verifier_model_dir() else {
         return Ok(());
     };
     let Some(draft_dir) = crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
     else {
-        eprintln!("skip DFlash résident: SARAGOSSA_RUST_DFLASH_DRAFT_DIR absent");
+        eprintln!("skip resident DFlash: SARAGOSSA_RUST_DFLASH_DRAFT_DIR absent");
         return Ok(());
     };
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let mut model = crate::load_causal_decoder(&assets)?
         .with_metal_runtime()?
         .with_dflash_draft_from_env(&assets.config)?;
-    // Sidecar MTP pour le repli après bascule (section ignorée sans sidecar).
+    // MTP sidecar for the fallback after the switch (section skipped without a sidecar).
     if assets.mtp.path.is_some() {
         model = model.with_mtp_weights(&assets.mtp)?;
     }
     let draft = model
         .dflash_draft()
-        .ok_or_else(|| InferError::Config(format!("drafter non chargé depuis {draft_dir:?}")))?
+        .ok_or_else(|| InferError::Config(format!("drafter not loaded from {draft_dir:?}")))?
         .clone();
     let prompt = mtp_verifier_prompt_ids(
         &assets,
@@ -4048,7 +4043,7 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         draft.info.block_size,
     )?;
     eprintln!(
-        "DFlash résident: cpu {} ms ({} acceptés / {} proposés), résident {} ms ({} / {})",
+        "resident DFlash: cpu {} ms ({} accepted / {} proposed), resident {} ms ({} / {})",
         cpu.loop_duration.as_millis(),
         cpu.stats.accepted,
         cpu.stats.proposed,
@@ -4056,18 +4051,18 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         resident.stats.accepted,
         resident.stats.proposed
     );
-    assert_eq!(resident.tokens, ar, "boucle résidente divergente de l'AR");
-    assert_eq!(cpu.tokens, ar, "boucle CPU divergente de l'AR");
-    // Plancher du chemin par défaut : un arbre qui n'accepte rien garderait les
-    // tokens de l'AR par construction.
+    assert_eq!(resident.tokens, ar, "resident loop diverges from AR");
+    assert_eq!(cpu.tokens, ar, "CPU loop diverges from AR");
+    // Floor of the default path: a tree that accepts nothing would keep the
+    // AR tokens by construction.
     assert!(
         resident.stats.accepted > 0,
-        "arbre résident par défaut : aucun draft accepté"
+        "default resident tree: no draft accepted"
     );
-    // L'acceptance se compare à structure égale : la boucle CPU est une chaîne,
-    // alors que le résident par défaut est un arbre dont le budget plafonne les
-    // acceptés par tour (B = 3 en greedy strict, d'où 23 contre 26 sur ce
-    // prompt). Le résident est donc forcé en chaîne pour cette comparaison.
+    // Acceptance is compared on equal structure: the CPU loop is a chain,
+    // while the default resident is a tree whose budget caps the
+    // accepted per turn (B = 3 in strict greedy, hence 23 versus 26 on this
+    // prompt). The resident is therefore forced to a chain for this comparison.
     let chain = model.generate_greedy_dflash_resident_tree(
         &prompt,
         max_new_tokens,
@@ -4078,22 +4073,22 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         |_| true,
     )?;
     eprintln!(
-        "DFlash résident en chaîne: {} acceptés / {} proposés",
+        "resident DFlash chain: {} accepted / {} proposed",
         chain.stats.accepted, chain.stats.proposed
     );
-    assert_eq!(chain.tokens, ar, "chaîne résidente divergente de l'AR");
-    // Le drafter résident tourne sur le kernel skinny bf16 : ses propositions
-    // peuvent différer de la boucle CPU f32, pas les tokens. Tolérance de deux
-    // acceptations sur 32 tokens.
+    assert_eq!(chain.tokens, ar, "resident chain diverges from AR");
+    // The resident drafter runs on the bf16 skinny kernel: its proposals
+    // may differ from the f32 CPU loop, the tokens may not. Tolerance of two
+    // acceptances over 32 tokens.
     assert!(
         chain.stats.accepted + 2 >= cpu.stats.accepted,
-        "drafter résident moins accepté : {} contre {}",
+        "resident drafter accepted less: {} versus {}",
         chain.stats.accepted,
         cpu.stats.accepted
     );
-    // Au-delà du seuil greedy, l'arène du vérifieur passe en bf16
-    // (`resident_kv_bf16`) : forcée ici sur un prompt court, déjà en cache de
-    // préfixe, elle exerce adoption, vérification bf16 et rollback par troncature.
+    // Beyond the greedy threshold, the verifier arena switches to bf16
+    // (`resident_kv_bf16`): forced here on a short prompt, already in the prefix
+    // cache, it exercises adoption, bf16 verification and rollback by truncation.
     let resident_bf16 = crate::decode_resident::with_kv_format_override(
         crate::decode_resident::KvFormat::Bf16,
         || {
@@ -4108,7 +4103,7 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
     )?;
     assert_eq!(
         resident_bf16.tokens, ar,
-        "boucle résidente bf16 divergente de l'AR"
+        "resident bf16 loop diverges from AR"
     );
     let mut streamed = Vec::new();
     let streaming = model.generate_greedy_dflash_resident_streaming_with_options(
@@ -4122,8 +4117,8 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
             true
         },
     )?;
-    assert_eq!(streaming.tokens, ar, "boucle streamée divergente de l'AR");
-    assert_eq!(streamed, ar, "callback DFlash divergent de la sortie");
+    assert_eq!(streaming.tokens, ar, "streamed loop diverges from AR");
+    assert_eq!(streamed, ar, "DFlash callback diverges from the output");
     let mut seen = 0usize;
     let early = model.generate_greedy_dflash_resident_streaming_with_options(
         &prompt,
@@ -4136,9 +4131,9 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
             seen < 5
         },
     )?;
-    assert_eq!(early.tokens, ar[..5], "arrêt par callback DFlash");
-    // Stop token au milieu de la sortie AR : exclu de la sortie, que DFlash le
-    // rencontre en primaire ou en draft accepté (CPU, résident, streamé).
+    assert_eq!(early.tokens, ar[..5], "DFlash callback stop");
+    // Stop token in the middle of the AR output: excluded from the output, whether DFlash
+    // meets it as primary or in an accepted draft (CPU, resident, streamed).
     let stop = ar[10];
     let options_stop = mtp_verifier_options(vec![stop]);
     let ar_stop =
@@ -4147,7 +4142,7 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         .iter()
         .position(|token| *token == stop)
         .unwrap_or(ar.len());
-    assert_eq!(ar_stop, ar[..cut], "AR avec stop token");
+    assert_eq!(ar_stop, ar[..cut], "AR with stop token");
     let cpu_stop = model.generate_greedy_dflash_batched_with_options(
         &prompt,
         max_new_tokens,
@@ -4155,7 +4150,7 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         &draft,
         draft.info.block_size,
     )?;
-    assert_eq!(cpu_stop.tokens, ar_stop, "boucle CPU avec stop token");
+    assert_eq!(cpu_stop.tokens, ar_stop, "CPU loop with stop token");
     let mut streamed_stop = Vec::new();
     let resident_stop = model.generate_greedy_dflash_resident_streaming_with_options(
         &prompt,
@@ -4170,30 +4165,30 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
     )?;
     assert_eq!(
         resident_stop.tokens, ar_stop,
-        "boucle résidente avec stop token"
+        "resident loop with stop token"
     );
-    assert_eq!(streamed_stop, ar_stop, "callback avec stop token");
-    // Stop sequences (incluses dans la sortie) contre l'oracle AR, toutes
-    // positions. Un tour au moins accepte deux drafts : une séquence finissant
-    // sur le premier tombe au milieu des tokens acceptés.
+    assert_eq!(streamed_stop, ar_stop, "callback with stop token");
+    // Stop sequences (included in the output) against the AR oracle, all
+    // positions. At least one turn accepts two drafts: a sequence ending
+    // on the first lands in the middle of the accepted tokens.
     assert!(
         resident
             .stats
             .accepted_by_position
             .get(1)
             .is_some_and(|&count| count > 0),
-        "aucun tour à deux drafts acceptés : milieu de tour non couvert"
+        "no turn with two accepted drafts: middle of turn not covered"
     );
     let with_stops = |sequences: Vec<Vec<usize>>, stop_token_ids: Vec<usize>| {
         let mut options = mtp_verifier_options(stop_token_ids);
         options.stop_sequences = sequences;
         options
     };
-    // Point d'entrée public (selon l'environnement ; sinon arbre B = 8, ou B = 3 en
-    // greedy strict) et chaîne explicite.
+    // Public entry point (depending on the environment; otherwise tree B = 8, or B = 3 in
+    // strict greedy) and explicit chain.
     let resident_modes = [
-        ("défaut", None),
-        ("chaîne", Some((DFlashTreeMode::Off, true))),
+        ("default", None),
+        ("chain", Some((DFlashTreeMode::Off, true))),
     ];
     let run_resident = |options: &GenerationOptions,
                         mode: Option<(DFlashTreeMode, bool)>,
@@ -4235,48 +4230,47 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         Ok(ar)
     };
     for (sequence, end) in stop_sequence_cases(&ar) {
-        let label = format!("finissant en {end}");
+        let label = format!("ending at {end}");
         let ar_seq = check_chain(&with_stops(vec![sequence], Vec::new()), &label)?;
         assert_eq!(ar_seq, ar[..=end], "AR, stop sequence {label}");
     }
     let cases = stop_sequence_cases(&ar);
-    // Plusieurs séquences : la première terminée gagne.
+    // Several sequences: the first to finish wins.
     let multiple = with_stops(vec![cases[20].0.clone(), cases[8].0.clone()], Vec::new());
     assert_eq!(check_chain(&multiple, "multiple")?, ar[..=8]);
-    // Séquence présente seulement dans le prompt : sans effet.
+    // Sequence present only in the prompt: no effect.
     if let Some(window) = prompt
         .windows(2)
         .find(|window| !ar.windows(2).any(|other| other == *window))
     {
         let prompt_only = with_stops(vec![window.to_vec()], Vec::new());
-        assert_eq!(check_chain(&prompt_only, "du prompt")?, ar);
+        assert_eq!(check_chain(&prompt_only, "of the prompt")?, ar);
     }
-    // Stop token et séquence finissant au même token : le stop token gagne.
+    // Stop token and sequence ending at the same token: the stop token wins.
     let both = with_stops(vec![cases[10].0.clone()], vec![ar[10]]);
-    check_chain(&both, "et stop token")?;
-    // Frontière de tour observée (flux horodaté) : séquence commencée dans un
-    // tour, stop au milieu des drafts acceptés du suivant ; annulation par le
-    // callback juste avant et sur le stop.
+    check_chain(&both, "and stop token")?;
+    // Observed turn boundary (timed stream): sequence started in one
+    // turn, stop in the middle of the next turn's accepted drafts; cancellation by the
+    // callback just before and on the stop.
     for (mode_name, mode) in resident_modes {
         let mut times = Vec::new();
         let timed = run_resident(&options, mode, &mut |_| {
             times.push(Instant::now());
             true
         })?;
-        assert_eq!(timed.tokens, ar, "DFlash {mode_name} horodaté");
-        let (sequence, end) = crossing_stop_case(&ar, &times).ok_or_else(|| {
-            InferError::Config(format!("aucune frontière de tour DFlash {mode_name}"))
-        })?;
-        eprintln!("stop sequence DFlash {mode_name} à cheval : {sequence:?} en {end}");
+        assert_eq!(timed.tokens, ar, "DFlash {mode_name} timed");
+        let (sequence, end) = crossing_stop_case(&ar, &times)
+            .ok_or_else(|| InferError::Config(format!("no DFlash {mode_name} turn boundary")))?;
+        eprintln!("DFlash {mode_name} straddling stop sequence: {sequence:?} at {end}");
         let crossing = with_stops(vec![sequence], Vec::new());
-        assert_eq!(check_chain(&crossing, "à cheval")?, ar[..=end]);
+        assert_eq!(check_chain(&crossing, "straddling")?, ar[..=end]);
         for cancel_at in [end - 1, end] {
             assert_cancelled_stream(&format!("DFlash {mode_name}"), &ar, cancel_at, |on_token| {
                 run_resident(&crossing, mode, on_token)
             })?;
         }
     }
-    // Routage MTP → DFlash avec stop sequence.
+    // MTP → DFlash routing with stop sequence.
     let routed_seq = model.generate_greedy_mtp_streaming_with_options(
         &prompt,
         max_new_tokens,
@@ -4287,10 +4281,10 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
     assert_eq!(
         routed_seq.tokens,
         ar[..=13],
-        "routage DFlash, stop sequence"
+        "DFlash routing, stop sequence"
     );
-    // Extension du cache de préfixe : prompt + 3 tokens déjà générés, suffixe
-    // et captures calculés per-op sur l'entrée précédente, même sortie que l'AR.
+    // Prefix cache extension: prompt + 3 tokens already generated, suffix
+    // and captures computed per-op on the previous entry, same output as AR.
     let mut extended = prompt.clone();
     extended.extend_from_slice(&ar[..3]);
     let resident_ext = model.generate_greedy_dflash_resident_with_options(
@@ -4300,7 +4294,7 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         &draft,
         draft.info.block_size,
     )?;
-    // Référence AR sans cache de préfixe : l'oracle ne partage pas l'état étendu.
+    // AR reference without a prefix cache: the oracle does not share the extended state.
     let ar_ext = model
         .generate_greedy_timed_from_prompt_state_with_options(
             model.prefill_prompt_state_uncached(&extended)?,
@@ -4311,20 +4305,23 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
         .tokens;
     assert_eq!(
         resident_ext.tokens, ar_ext,
-        "extension du cache de préfixe avec captures"
+        "prefix cache extension with captures"
     );
-    // Repli MTP après bascule : le cœur MTP sur prompt + généré retrouve
-    // l'entrée DFlash (avec historique si `SARAGOSSA_RUST_DFLASH_SWITCH_MIN` est
-    // posé, sinon prefill complet) et produit la même suite que l'AR.
+    // MTP fallback after the switch: the MTP core on prompt + generated finds
+    // the DFlash entry (with history if `SARAGOSSA_RUST_DFLASH_SWITCH_MIN` is
+    // set, otherwise full prefill) and produces the same sequence as AR.
     if model.mtp.is_some() {
         let mtp_ext =
             model.generate_greedy_mtp_core(&extended, max_new_tokens - 3, &options, 2, |_| true)?;
-        assert_eq!(mtp_ext.tokens, ar_ext, "repli MTP après extension DFlash");
+        assert_eq!(
+            mtp_ext.tokens, ar_ext,
+            "MTP fallback after DFlash extension"
+        );
     } else {
-        eprintln!("skip repli MTP : sidecar MTP absent");
+        eprintln!("skip MTP fallback: MTP sidecar absent");
     }
-    // Extension longue (32 lignes : matmuls GEMM, attention en lignes par
-    // groupes) : prompt + toute la génération, suite comparée à l'AR non caché.
+    // Long extension (32 rows: GEMM matmuls, row attention in
+    // groups): prompt + the whole generation, sequence compared to uncached AR.
     let mut extended_long = prompt.clone();
     extended_long.extend_from_slice(&ar);
     let resident_long = model.generate_greedy_dflash_resident_with_options(
@@ -4342,11 +4339,8 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
             &options,
         )?
         .tokens;
-    assert_eq!(
-        resident_long.tokens, ar_long,
-        "extension longue du cache de préfixe"
-    );
-    // Routage : le greedy MTP passe par DFlash (8 positions de draft, pas 2).
+    assert_eq!(resident_long.tokens, ar_long, "long prefix cache extension");
+    // Routing: greedy MTP goes through DFlash (8 draft positions, not 2).
     let routed = model.generate_greedy_mtp_streaming_with_options(
         &prompt,
         max_new_tokens,
@@ -4356,14 +4350,14 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
     )?;
     assert_eq!(
         routed.tokens, ar,
-        "greedy MTP routé vers DFlash divergent de l'AR"
+        "greedy MTP routed to DFlash diverges from AR"
     );
     assert_eq!(
         routed.stats.proposed_by_position.len(),
         draft.info.block_size
     );
-    // Routage par classe de prompt : sans DFlash, la tête MTP (2 positions)
-    // sert la requête et rend la même suite.
+    // Routing by prompt class: without DFlash, the MTP head (2 positions)
+    // serves the request and returns the same sequence.
     if model.mtp.is_some() {
         let prose = model.generate_greedy_mtp_routed(
             &prompt,
@@ -4373,19 +4367,19 @@ fn dflash_resident_matches_cpu_loop_real_model() -> Result<()> {
             false,
             |_| true,
         )?;
-        assert_eq!(prose.tokens, ar, "greedy routé vers MTP divergent de l'AR");
+        assert_eq!(prose.tokens, ar, "greedy routed to MTP diverges from AR");
         assert!(prose.stats.proposed_by_position.len() <= 2);
     }
     Ok(())
 }
 
-/// Semis MTP Metal contre l'oracle CPU sur la vraie tête : deux blocs pour
-/// couvrir le décalage de position RoPE, dérive bornée. Le GEMM tuilé du FC et
-/// de K|V accumule en bf16 (2e-3 relatif mesuré sur K) ; statistiques de draft
-/// et texte restent identiques sur quatre prompts de 8k à 32k. Requiert
-/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` avec sidecar MTP.
+/// Metal MTP seed against the CPU oracle on the real head: two blocks to
+/// cover the RoPE position offset, bounded drift. The tiled GEMM of the FC and
+/// of K|V accumulates in bf16 (2e-3 relative measured on K); draft statistics
+/// and text stay identical on four prompts from 8k to 32k. Requires
+/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` with an MTP sidecar.
 #[test]
-#[ignore = "modèle réel avec sidecar MTP requis"]
+#[ignore = "real model with MTP sidecar required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn mtp_seed_metal_matches_cpu_oracle_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -4393,7 +4387,7 @@ fn mtp_seed_metal_matches_cpu_oracle_real_model() -> Result<()> {
     };
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let Some(_) = assets.mtp.path.as_ref() else {
-        eprintln!("skip semis MTP : sidecar MTP absent");
+        eprintln!("skip MTP seed: MTP sidecar absent");
         return Ok(());
     };
     let model = crate::load_causal_decoder(&assets)?
@@ -4402,14 +4396,14 @@ fn mtp_seed_metal_matches_cpu_oracle_real_model() -> Result<()> {
     let head = model
         .mtp
         .as_ref()
-        .ok_or_else(|| InferError::Config("tête MTP absente".to_string()))?;
+        .ok_or_else(|| InferError::Config("MTP head absent".to_string()))?;
     let metal = model
         .forward_runtime()
         .metal_executor()
         .ok_or_else(|| InferError::Config("runtime Metal absent".to_string()))?;
     let hidden = model.final_norm.data().len();
     let tokens: Vec<usize> = (0..1500).map(|i| (i * 7919 + 13) % 50_000).collect();
-    // Embeddings en guise de hidden final : même échelle, sans prefill.
+    // Embeddings as the final hidden: same scale, no prefill.
     let raw = model.embed_scaled(&tokens)?;
     let states = rms_norm(&raw, &model.final_norm, model.config.rms_eps)?;
     let mut cpu = LayerKvCache::default();
@@ -4419,7 +4413,7 @@ fn mtp_seed_metal_matches_cpu_oracle_real_model() -> Result<()> {
         let states = crate::metal_backend::MtpSeedStates::Normed(states);
         assert!(model.seed_mtp_history_chunk_metal(metal, head, states, tokens, &mut gpu)?);
     }
-    // Hidden non normé lu en place, norme finale sur le GPU.
+    // Unnormalized hidden read in place, final norm on the GPU.
     let mut gpu_raw = LayerKvCache::default();
     let raw = metal.shared_f32_rows_for_test(raw.data())?;
     assert!(model.seed_mtp_history_raw(&raw, &tokens, &mut gpu_raw)?);
@@ -4428,32 +4422,32 @@ fn mtp_seed_metal_matches_cpu_oracle_real_model() -> Result<()> {
     for (label, cpu, gpu) in [
         ("K", cpu.keys.to_vec(), gpu.keys.to_vec()),
         ("V", cpu.values.to_vec(), gpu.values.to_vec()),
-        ("K brut", cpu.keys.to_vec(), gpu_raw.keys.to_vec()),
-        ("V brut", cpu.values.to_vec(), gpu_raw.values.to_vec()),
+        ("raw K", cpu.keys.to_vec(), gpu_raw.keys.to_vec()),
+        ("raw V", cpu.values.to_vec(), gpu_raw.values.to_vec()),
     ] {
-        assert_eq!(cpu.len(), gpu.len(), "longueur {label}");
+        assert_eq!(cpu.len(), gpu.len(), "length {label}");
         assert!(
             cpu.iter().chain(&gpu).all(|value| value.is_finite()),
-            "{label} non fini"
+            "{label} non-finite"
         );
         let scale = cpu.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
         let max_err = cpu
             .iter()
             .zip(&gpu)
             .fold(0.0f32, |acc, (a, b)| acc.max((a - b).abs()));
-        eprintln!("semis MTP {label} : max_abs={scale:e} max_err={max_err:e}");
+        eprintln!("MTP seed {label}: max_abs={scale:e} max_err={max_err:e}");
         assert!(
             max_err <= 5e-3 * scale,
-            "dérive {label} {max_err:e} / {scale:e}"
+            "{label} drift {max_err:e} / {scale:e}"
         );
     }
     Ok(())
 }
 
-/// Logits des tokens `forced` après le prompt, sur un KV résident forcé au
-/// format `format` : vérification résidente alternant une ligne (boucle
-/// mono-ligne) et trois lignes (chemin en lignes fusionné), comme le decode
-/// AR et la vérification MTP.
+/// Logits of the `forced` tokens after the prompt, on a resident KV forced to
+/// format `format`: resident verification alternating one row (single-row
+/// loop) and three rows (fused row path), like AR decode
+/// and MTP verification.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn kv_quant_forced_logits(
     model: &CausalDecoder,
@@ -4467,11 +4461,11 @@ fn kv_quant_forced_logits(
     })?;
     if !ready {
         return Err(InferError::Config(format!(
-            "setup résident refusé pour {format:?}"
+            "resident setup refused for {format:?}"
         )));
     }
-    // Un repli silencieux (kill-switch, forme refusée) comparerait bf16 à
-    // lui-même : au moins une couche doit porter le format demandé.
+    // A silent fallback (kill-switch, refused shape) would compare bf16 to
+    // itself: at least one layer must carry the requested format.
     let exercised = cache
         .layers
         .iter()
@@ -4479,7 +4473,7 @@ fn kv_quant_forced_logits(
         .any(|full| full.format() == format);
     if !exercised {
         return Err(InferError::Config(format!(
-            "aucune couche n'exerce le format KV {format:?}"
+            "no layer exercises the KV format {format:?}"
         )));
     }
     let hidden = model.final_norm.data().len();
@@ -4498,7 +4492,7 @@ fn kv_quant_forced_logits(
                 None,
                 None,
             )?
-            .ok_or_else(|| InferError::Config("vérification résidente non exercée".into()))?;
+            .ok_or_else(|| InferError::Config("resident verification not exercised".into()))?;
         for row in output.states.data().chunks(hidden) {
             let state = Tensor::from_vec(vec![1, hidden], row.to_vec())?;
             logits.push(model.logits_from_final_state(&state)?.as_row()?.to_vec());
@@ -4508,7 +4502,7 @@ fn kv_quant_forced_logits(
     Ok(logits)
 }
 
-/// Rang 1 et 2 d'une ligne de logits : `(argmax, marge top1 − top2)`.
+/// Rank 1 and 2 of a logits row: `(argmax, top1 − top2 margin)`.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn top2(logits: &[f32]) -> (usize, f32) {
     let mut best = (0, f32::NEG_INFINITY);
@@ -4524,14 +4518,14 @@ fn top2(logits: &[f32]) -> (usize, f32) {
     (best.0, best.1 - second)
 }
 
-/// Dérive du KV résident quantifié contre bf16 sur le vrai modèle : prompt de
-/// ~6k tokens (source de ce dépôt) puis 64 tokens imposés (la suite du texte),
-/// identiques pour tous les formats ; f32 donne l'échelle de la dérive bf16.
-/// Affiche par format la dérive max et médiane des logits, l'accord top-1 et
-/// la marge bf16 aux désaccords. Seul garde-fou : logits finis et accord
-/// top-1 Q8 ≥ 90 %. Requiert `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`.
+/// Drift of the quantized resident KV against bf16 on the real model: a prompt of
+/// ~6k tokens (source of this repository) then 64 forced tokens (the rest of the text),
+/// identical for all formats; f32 gives the scale of the bf16 drift.
+/// Prints per format the max and median logits drift, the top-1 agreement and
+/// the bf16 margin at disagreements. Only guard: finite logits and Q8
+/// top-1 agreement ≥ 90 %. Requires `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`.
 #[test]
-#[ignore = "modèle réel requis"]
+#[ignore = "real model required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn kv_quant_logit_drift_vs_bf16_real_model() -> Result<()> {
     use crate::decode_resident::KvFormat;
@@ -4560,7 +4554,7 @@ fn kv_quant_logit_drift_vs_bf16_real_model() -> Result<()> {
         for (step, (row, base)) in logits.iter().zip(&reference).enumerate() {
             assert!(
                 row.iter().all(|value| value.is_finite()),
-                "{format:?} pas {step}: logit non fini"
+                "{format:?} step {step}: non-finite logit"
             );
             step_max.push(
                 row.iter()
@@ -4571,15 +4565,15 @@ fn kv_quant_logit_drift_vs_bf16_real_model() -> Result<()> {
             if top == base_top {
                 agree += 1;
             } else {
-                flips.push(format!("pas {step} marge bf16 {base_margin:.4}"));
+                flips.push(format!("step {step} bf16 margin {base_margin:.4}"));
             }
         }
         let max = step_max.iter().copied().fold(0.0_f32, f32::max);
         step_max.sort_by(f32::total_cmp);
         let median = step_max[step_max.len() / 2];
         eprintln!(
-            "kv_quant {format:?} vs bf16 (prompt {prompt_len}, {FORCED} pas) : dérive logits \
-             max={max:.4} médiane={median:.4} top-1={agree}/{FORCED} désaccords=[{}]",
+            "kv_quant {format:?} vs bf16 (prompt {prompt_len}, {FORCED} steps): logits drift \
+             max={max:.4} median={median:.4} top-1={agree}/{FORCED} disagreements=[{}]",
             flips.join(", ")
         );
         if format == KvFormat::Q8 {
@@ -4588,17 +4582,17 @@ fn kv_quant_logit_drift_vs_bf16_real_model() -> Result<()> {
     }
     let margins: Vec<f32> = reference.iter().map(|row| top2(row).1).collect();
     let min_margin = margins.iter().copied().fold(f32::INFINITY, f32::min);
-    eprintln!("kv_quant marge top1-top2 bf16 : min={min_margin:.4}");
+    eprintln!("kv_quant bf16 top1-top2 margin: min={min_margin:.4}");
     assert!(
         q8_agree * 10 >= FORCED * 9,
-        "Q8 : accord top-1 {q8_agree}/{FORCED} < 90 %"
+        "Q8: top-1 agreement {q8_agree}/{FORCED} < 90 %"
     );
     Ok(())
 }
 
-/// Poids d'un Qwen dense synthétique à une couche full-attention d256
-/// (16 têtes Q, 2 K/V, QK-norm, MLP SwiGLU) : la forme qu'emprunte le
-/// prefill résident par morceaux avec K/V stocké en bf16 (NAX d256).
+/// Weights of a synthetic dense Qwen with one d256 full-attention layer
+/// (16 Q heads, 2 K/V, QK-norm, SwiGLU MLP): the shape taken by the
+/// chunked resident prefill with K/V stored in bf16 (NAX d256).
 #[cfg(gpu_metal)]
 fn resident_bf16_qwen_weights(
     vocab: usize,
@@ -4668,19 +4662,19 @@ fn resident_bf16_qwen_weights(
     Ok(weights)
 }
 
-/// Parcours multi-tours par le vrai cache de préfixe du décodeur
+/// Multi-turn walk through the decoder's real prefix cache
 /// (`prefill_cache_state` → `prefix_cache_get`/`prefix_cache_put`,
-/// `PrefillKvPlacement` raccordé à `replace_prefill`), alignement de 64 actif
-/// et longueurs multiples de 64 :
-/// - tour 1 : ancre (1024) et prompt complet (1088) au cache, queue
-///   prolongée en place ;
-/// - tour 2 : hit sur le tour 1 (1088, aligné), nouvelle ancre (1152) puis queue,
-///   prolongés en place dans l'allocation du tour 1, K/V identique au prefill
-///   à froid, ancre du tour 1 conservée et intacte (1216, aligné, entre
-///   aussi au cache) ;
-/// - autre branche depuis l'ancre du tour 1 sous une vue plus longue (tour 2) :
-///   copie, lignes publiées intactes, entrées remplacées libérées ;
-/// - rollback (troncature du cache) puis prolongement : de nouveau en place.
+/// `PrefillKvPlacement` wired to `replace_prefill`), alignment of 64 active
+/// and lengths that are multiples of 64:
+/// - turn 1: anchor (1024) and full prompt (1088) in the cache, tail
+///   extended in place;
+/// - turn 2: hit on turn 1 (1088, aligned), new anchor (1152) then tail,
+///   extended in place in the allocation of turn 1, K/V identical to the cold
+///   prefill, anchor of turn 1 kept and intact (1216, aligned, also
+///   enters the cache);
+/// - another branch from the anchor of turn 1 under a longer view (turn 2):
+///   copy, published rows intact, replaced entries freed;
+/// - rollback (cache truncation) then extension: in place again.
 #[cfg(gpu_metal)]
 #[test]
 fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
@@ -4700,7 +4694,7 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         rope_theta: Some(10_000_000.0),
         ..CausalDecoderConfig::default()
     };
-    // Alignement de 64 fixé au chargement : ancres et queues sur 64 lignes.
+    // Alignment of 64 set at load: anchors and tails on 64 rows.
     let model = match crate::runtime_flags::with_prefix_align_for_test(Some(64), || {
         CausalDecoder::from_tensors(resident_bf16_qwen_weights(VOCAB, HIDDEN, false)?, config)
     })?
@@ -4711,7 +4705,7 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         Err(error) => return Err(error),
     };
     if model.prefix_resume_align().map(|(align, _)| align) != Some(64) {
-        eprintln!("prolongement en place sauté : alignement de 64 indisponible");
+        eprintln!("in-place extension skipped: alignment of 64 unavailable");
         return Ok(());
     }
     let ids = |len: usize, step: usize, offset: usize| -> Vec<usize> {
@@ -4721,8 +4715,8 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
     let (p1, p2) = (&tokens[..1088], &tokens[..1216]);
     let branch = [&tokens[..1024], &ids(128, 17, 3)].concat();
     let p3 = [&tokens[..1152], &ids(64, 13, 5)].concat();
-    // Vue bf16 unique de K et de V : (allocations K/V, éléments). K et V
-    // doivent suivre le même placement (même allocation propre, même longueur).
+    // Single bf16 view of K and V: (K/V allocations, elements). K and V
+    // must follow the same placement (same own allocation, same length).
     let sole_view = |cache: &CausalDecoderCache| {
         let layer = &cache.layers[0];
         match (
@@ -4746,7 +4740,7 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         let cache = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
         Ok(cache
             .entries
             .iter()
@@ -4757,7 +4751,7 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         let cache = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
         Ok(cache
             .entries
             .iter()
@@ -4765,53 +4759,53 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
             .map(|entry| kv(&entry.cache)))
     };
 
-    // Morceaux de 512 et stockage bf16 dès la première ligne : le chemin de
-    // production des longs prompts, à l'échelle d'un modèle synthétique.
+    // Chunks of 512 and bf16 storage from the first row: the production
+    // path for long prompts, at the scale of a synthetic model.
     crate::metal_backend::with_prefill_kv_layout_override(512, 0, || -> Result<()> {
         let (turn1, _) = model.prefill_cache_state(p1)?;
         let Some((home, len)) = sole_view(&turn1) else {
-            eprintln!("prolongement en place du décodeur sauté : K/V bf16 indisponible (NAX)");
+            eprintln!("in-place decoder extension skipped: bf16 K/V unavailable (NAX)");
             return Ok(());
         };
         assert_eq!(len, 1088 * KV_DIM);
         assert_eq!(
             cached()?,
             vec![1088, 1024],
-            "tour 1 : prompt complet et ancre"
+            "turn 1: full prompt and anchor"
         );
         let anchor1 = anchor_kv()?;
-        // Fin de la requête : plus aucune vue au-delà de l'ancre.
+        // End of the request: no view left beyond the anchor.
         drop(turn1);
 
-        // Tour 2 : hit sur le prompt du tour 1 (aligné), prolongé en place.
+        // Turn 2: hit on the turn 1 prompt (aligned), extended in place.
         let (turn2, _) = model.prefill_cache_state(p2)?;
         assert_eq!(
             sole_view(&turn2),
             Some((home, 1216 * KV_DIM)),
-            "tour 2 en place"
+            "turn 2 in place"
         );
-        assert_eq!(kv(&turn2), cold(p2)?, "tour 2 : K/V vs froid");
-        assert_eq!(cached()?, vec![1216, 1152, 1088, 1024], "tours et ancres");
-        assert_eq!(anchor_kv()?, anchor1, "ancre du tour 1 intacte");
+        assert_eq!(kv(&turn2), cold(p2)?, "turn 2: K/V vs cold");
+        assert_eq!(cached()?, vec![1216, 1152, 1088, 1024], "turns and anchors");
+        assert_eq!(anchor_kv()?, anchor1, "turn 1 anchor intact");
 
-        // Autre branche depuis l'ancre du tour 1 : une vue plus longue vit
-        // (tour 2), le prolongement recopie sans toucher aux lignes publiées.
+        // Another branch from the turn 1 anchor: a longer view lives
+        // (turn 2), the extension copies without touching the published rows.
         let turn2_kv = kv(&turn2);
         let (branched, _) = model.prefill_cache_state(&branch)?;
-        let (copy, _) = sole_view(&branched).expect("invariant: vue entière d'un buffer neuf");
-        assert_ne!(copy, home, "branche recopiée");
-        assert_eq!(kv(&branched), cold(&branch)?, "branche : K/V vs froid");
-        assert_eq!(kv(&turn2), turn2_kv, "lignes publiées intactes");
-        // Les entrées de l'allocation remplacée sont libérées.
+        let (copy, _) = sole_view(&branched).expect("invariant: whole view of a fresh buffer");
+        assert_ne!(copy, home, "branch copied");
+        assert_eq!(kv(&branched), cold(&branch)?, "branch: K/V vs cold");
+        assert_eq!(kv(&turn2), turn2_kv, "published rows intact");
+        // The entries of the replaced allocation are freed.
         assert_eq!(
             cached()?,
             vec![1152, 1088],
-            "seules les entrées de la branche restent"
+            "only the entries of the branch remain"
         );
         drop(branched);
 
-        // Rollback du tour 2 à 1152 positions, mémorisé, puis prolongé :
-        // plus aucune vue ne couvre au-delà, le prolongement reste en place.
+        // Rollback of turn 2 to 1152 positions, stored, then extended:
+        // no view covers beyond it any more, the extension stays in place.
         let mut rolled = turn2;
         for layer in &mut rolled.layers {
             layer.truncate(1152)?;
@@ -4823,28 +4817,28 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         assert_eq!(
             sole_view(&turn3),
             Some((home, 1216 * KV_DIM)),
-            "rollback puis prolongement en place"
+            "rollback then in-place extension"
         );
-        assert_eq!(kv(&turn3), cold(&p3)?, "rollback : K/V vs froid");
+        assert_eq!(kv(&turn3), cold(&p3)?, "rollback: K/V vs cold");
         Ok(())
     })
 }
 
-/// Hits du cache de préfixe (ancre alignée, extension résidente) contre le
-/// prefill à froid d'un seul tenant : K/V et état final identiques au bit, y
-/// compris pour des préfixes non alignés et des suffixes de moins de 32 tokens
-/// qui prenaient avant l’extension en lignes. Seules les ancres alignées et les
-/// prompts complets entrent au cache.
-/// Projections f32 : alignement automatique de 16 (queue de 32).
+/// Prefix cache hits (aligned anchor, resident extension) against the
+/// single-piece cold prefill: K/V and final state bit-identical, including
+/// for unaligned prefixes and suffixes of fewer than 32 tokens
+/// that used to take the row extension. Only aligned anchors and
+/// full prompts enter the cache.
+/// f32 projections: automatic alignment of 16 (tail of 32).
 #[cfg(gpu_metal)]
 #[test]
 fn prefix_cache_aligned_hits_match_cold_prefill() -> Result<()> {
     check_prefix_cache_aligned_hits(false)
 }
 
-/// Comme [`prefix_cache_aligned_hits_match_cold_prefill`] avec q/o en dense
-/// bf16 (GEMM NA dès 64 lignes, qmv en dessous) : alignement automatique de 64.
-/// Témoin : une queue de 40 lignes après un préfixe aligné sur 16 diffère.
+/// Like [`prefix_cache_aligned_hits_match_cold_prefill`] with q/o in dense
+/// bf16 (NA GEMM from 64 rows, qmv below): automatic alignment of 64.
+/// Witness: a 40-row tail after a prefix aligned on 16 differs.
 #[cfg(gpu_metal)]
 #[test]
 fn prefix_cache_aligned_hits_match_cold_prefill_dense_bf16() -> Result<()> {
@@ -4907,21 +4901,21 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
     };
     if crate::runtime_flags::env_var("SARAGOSSA_RUST_PREFIX_ALIGN").is_none() {
         let expected = if dense_bf16 { (64, 64) } else { (16, 32) };
-        assert_eq!((align, tail), expected, "alignement automatique");
+        assert_eq!((align, tail), expected, "automatic alignment");
     }
     let tokens: Vec<usize> = (0..1300).map(|i| (i * 31 + 7) % VOCAB).collect();
     if !model.prefix_extend_as_cheap_as_cold(tokens.len()) {
-        eprintln!("extension résidente indisponible : test sauté");
+        eprintln!("resident extension unavailable: test skipped");
         return Ok(());
     }
     if dense_bf16 {
         let cold = model.prefill_prompt_state_uncached(&tokens[..1072])?;
         let mut warm = model.prefill_prompt_state_uncached(&tokens[..1032])?;
         model.extend_prompt_state(&mut warm, &tokens[1032..1072])?;
-        // NOTE: témoin informatif seulement : selon le GPU, le GEMM d'une queue
-        // de 40 lignes peut coïncider avec le froid, ce qui ne prouve rien.
+        // NOTE: informative witness only: depending on the GPU, the GEMM of a
+        // 40-row tail may coincide with the cold one, which proves nothing.
         if warm.final_state.data() == cold.final_state.data() {
-            eprintln!("queue de 40 lignes identique au froid sur ce GPU : témoin muet");
+            eprintln!("40-row tail identical to cold on this GPU: witness silent");
         }
     }
     for (prefix, len) in [
@@ -4938,40 +4932,40 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
         let entries = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?
             .entries
             .iter()
             .map(|entry| entry.tokens.len())
             .collect::<Vec<_>>();
-        // Ancres alignées pour les extensions, prompts complets pour les
-        // hits exacts.
+        // Aligned anchors for extensions, full prompts for
+        // exact hits.
         assert!(
             entries.iter().any(|len| len % align == 0)
                 && entries
                     .iter()
                     .all(|entry| entry % align == 0 || *entry == prefix || *entry == len),
-            "{prefix}→{len} : entrées {entries:?}"
+            "{prefix}→{len}: entries {entries:?}"
         );
         for layer in 0..model.layers.len() {
             assert_eq!(
                 warm.layer_kv_for_test(layer),
                 cold.cache.layer_kv_for_test(layer),
-                "{prefix}→{len} : K/V couche {layer}"
+                "{prefix}→{len}: K/V layer {layer}"
             );
         }
         assert_eq!(
             final_state.data(),
             cold.final_state.data(),
-            "{prefix}→{len} : état final"
+            "{prefix}→{len}: final state"
         );
     }
     model.clear_prefix_cache();
     Ok(())
 }
 
-/// Seul un Qwen dense à k/v 5120→1024 (Qwen3.8 27B) ouvre ses k/v au
-/// bf16×3 : Qwen 30B et Qwen3-Next (MoE), flint (sinks), un autre Qwen dense
-/// et un modèle hétérogène gardent le plancher.
+/// Only a dense Qwen with k/v 5120→1024 (Qwen3.8 27B) opens its k/v to
+/// bf16×3: Qwen 30B and Qwen3-Next (MoE), flint (sinks), another dense Qwen
+/// and a heterogeneous model keep the floor.
 #[cfg(gpu_metal)]
 #[test]
 fn qwen_kv_nax_x3_shape_targets_dense_qwen_27b_only() {
@@ -4988,11 +4982,11 @@ fn qwen_kv_nax_x3_shape_targets_dense_qwen_27b_only() {
         num_experts: Some(experts),
         ..qwen.clone()
     };
-    // Qwen 30B-A3B (2048→512, 128 experts) et Qwen3-Next (2048→512, 512).
+    // Qwen 30B-A3B (2048→512, 128 experts) and Qwen3-Next (2048→512, 512).
     let kv_moe: &[usize] = &[512, 2048];
     assert_eq!(qwen_kv_nax_x3_shape(&moe(128), &[kv_moe; 4]), None);
     assert_eq!(qwen_kv_nax_x3_shape(&moe(512), &[kv_moe; 4]), None);
-    // Même forme k/v sous MoE : refusée par l'identité, pas par la forme.
+    // Same k/v shape under MoE: refused by identity, not by shape.
     assert_eq!(qwen_kv_nax_x3_shape(&moe(128), &[kv_27b; 4]), None);
     let flint = CausalDecoderConfig {
         attention_sinks: true,
@@ -5001,30 +4995,30 @@ fn qwen_kv_nax_x3_shape_targets_dense_qwen_27b_only() {
     assert_eq!(qwen_kv_nax_x3_shape(&flint, &[kv_27b; 4]), None);
     let not_qwen = CausalDecoderConfig::default();
     assert_eq!(qwen_kv_nax_x3_shape(&not_qwen, &[kv_27b; 4]), None);
-    // Autre Qwen dense (4096→1024) et modèle hétérogène.
+    // Other dense Qwen (4096→1024) and heterogeneous model.
     let kv_8b: &[usize] = &[1024, 4096];
     assert_eq!(qwen_kv_nax_x3_shape(&qwen, &[kv_8b; 4]), None);
     assert_eq!(qwen_kv_nax_x3_shape(&qwen, &[kv_27b, kv_8b]), None);
     assert_eq!(qwen_kv_nax_x3_shape(&qwen, &[]), None);
 }
 
-/// Coût de la vérification résidente en fonction du nombre de lignes, au contexte
-/// `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_CTX` (défaut 4096). Avec
-/// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` : substitut de coût pour un arbre DFlash de
-/// B nœuds (B + 1 lignes), 9 et 11 lignes mesurées avec et sans captures. Sans
-/// drafter (modèles MoE, lookup) : `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_ROWS=1,2,4`
-/// choisit les lignes, captures linéaires actives si le modèle en a. Médiane de
-/// 8 répétitions après 2 d'échauffement, temps mural (soumission, attente et
-/// relecture comprises). Entre deux répétitions : avec captures, rollback réel à
-/// une position acceptée (le KV et les états linéaires avancent d'un token,
-/// comme un pas où seul le premier token est gardé) ; sans (dont la référence
-/// séquentielle, qui n'en rend pas), troncature du KV seule : les états
-/// linéaires avancent à chaque répétition, donc entrées et routage MoE dérivent.
-/// Ces temps-là sont synthétiques, pas une comparaison contrôlée. Échoue si plus d'une ligne est
-/// demandée sans le chemin en lignes, sauf `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_SEQUENTIAL=1`
-/// (référence séquentielle voulue).
+/// Cost of resident verification as a function of the number of rows, at context
+/// `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_CTX` (default 4096). With
+/// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`: cost substitute for a DFlash tree of
+/// B nodes (B + 1 rows), 9 and 11 rows measured with and without captures. Without a
+/// drafter (MoE models, lookup): `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_ROWS=1,2,4`
+/// picks the rows, linear captures active if the model has any. Median of
+/// 8 repetitions after 2 warmups, wall-clock time (submission, wait and
+/// readback included). Between two repetitions: with captures, real rollback to
+/// an accepted position (the KV and the linear states advance by one token,
+/// like a step where only the first token is kept); without (including the sequential
+/// reference, which returns none), KV truncation only: the linear
+/// states advance at every repetition, so inputs and MoE routing drift.
+/// These timings are synthetic, not a controlled comparison. Fails if more than one row is
+/// requested without the row path, unless `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_SEQUENTIAL=1`
+/// (sequential reference wanted).
 #[test]
-#[ignore = "modèle réel requis, bench"]
+#[ignore = "real model required, bench"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn verify_rows_cost_bench_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -5032,13 +5026,13 @@ fn verify_rows_cost_bench_real_model() -> Result<()> {
     };
     let assets = crate::ModelAssets::load_local(&model_dir)?;
     let mut model = crate::load_causal_decoder(&assets)?.with_metal_runtime()?;
-    // Captures hidden du drafter DFlash si présent (coût DFlash), sinon aucune.
+    // DFlash drafter hidden captures if present (DFlash cost), otherwise none.
     let layer_ids = if crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR").is_some()
     {
         model = model.with_dflash_draft_from_env(&assets.config)?;
         model
             .dflash_draft()
-            .ok_or_else(|| InferError::Config("drafter non chargé".to_string()))?
+            .ok_or_else(|| InferError::Config("drafter not loaded".to_string()))?
             .info
             .target_layer_ids
             .clone()
@@ -5079,9 +5073,9 @@ fn verify_rows_cost_bench_real_model() -> Result<()> {
                 (33, false),
             ],
         };
-    // Tokens synthétiques : le coût ne dépend pas du contenu, au routage MoE
-    // près. `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_TEXT=1` prend préfixe et lignes
-    // candidates dans du code réel (recouvrement d'experts représentatif).
+    // Synthetic tokens: the cost does not depend on the content, apart from MoE
+    // routing. `SARAGOSSA_RUST_VERIFY_ROWS_BENCH_TEXT=1` takes prefix and candidate
+    // rows from real code (representative expert overlap).
     let text_ids = if crate::runtime_flags::env_flag("SARAGOSSA_RUST_VERIFY_ROWS_BENCH_TEXT", false)
     {
         let text = concat!(
@@ -5092,7 +5086,7 @@ fn verify_rows_cost_bench_real_model() -> Result<()> {
         let ids = mtp_verifier_prompt_ids(&assets, text)?;
         if ids.len() < context + 64 {
             return Err(InferError::Config(format!(
-                "texte du bench trop court: {} tokens pour un contexte {context}",
+                "bench text too short: {} tokens for a context of {context}",
                 ids.len()
             )));
         }
@@ -5112,18 +5106,18 @@ fn verify_rows_cost_bench_real_model() -> Result<()> {
             .0
     };
     let kv_bf16 = CausalDecoder::resident_kv_bf16(false, cache.position);
-    // Une avance d'un token par répétition avec captures : réserve large.
+    // One-token advance per repetition with captures: wide reserve.
     assert!(model.setup_resident_full_decode(&mut cache, 512, 0, kv_bf16)?);
     let batched = cache
         .resident
         .as_ref()
         .is_some_and(|arena| model.resident_layer_batch_supported(arena));
-    // Seule portée où `SARAGOSSA_RUST_VERIFY_SKIP` agit (ablation par poste).
+    // Only scope where `SARAGOSSA_RUST_VERIFY_SKIP` acts (per-stage ablation).
     let _skip_scope = crate::runtime_flags::VerifySkipScope::install();
     for (rows, capture) in rows_list {
         if rows > 1 && !batched && !sequential_ok {
             return Err(InferError::Config(format!(
-                "bench {rows} lignes: chemin en lignes indisponible (repli séquentiel)"
+                "bench {rows} rows: row path unavailable (sequential fallback)"
             )));
         }
         let tokens: Vec<usize> = match &text_ids {
@@ -5143,7 +5137,7 @@ fn verify_rows_cost_bench_real_model() -> Result<()> {
                     (!layer_ids.is_empty()).then_some(layer_ids.as_slice()),
                     None,
                 )?
-                .ok_or_else(|| InferError::Config("vérification indisponible".to_string()))?;
+                .ok_or_else(|| InferError::Config("verification unavailable".to_string()))?;
             if rep >= 2 {
                 times.push(started.elapsed().as_secs_f64() * 1e3);
             }
@@ -5171,24 +5165,24 @@ fn verify_rows_cost_bench_real_model() -> Result<()> {
     Ok(())
 }
 
-/// Oracle de la vérification MoE en lignes (`SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`,
-/// modèle `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`, Qwen3.5/3.6 MoE) : R lignes
-/// d'un coup contre R pas mono-ligne sur le même texte imposé. Exige des
-/// comptes exacts (tokens et états), l'argmax identique (aucune quasi-égalité
-/// tolérée : la référence documentée est zéro) et des états finaux à 5e-3
-/// relatif. Le passage avec captures est comparé lui aussi. Puis, pour
-/// plusieurs longueurs acceptées `j`, rollback par captures à `j`, nouvelle
-/// vérification en lignes, puis suite mono-ligne : KV et états linéaires
-/// restaurés sont validés contre la référence.
+/// Oracle of MoE row verification (`SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`,
+/// model `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`, Qwen3.5/3.6 MoE): R rows
+/// at once against R single-row steps on the same forced text. Requires
+/// exact counts (tokens and states), identical argmax (no near-tie
+/// tolerated: the documented reference is zero) and final states within 5e-3
+/// relative. The pass with captures is compared too. Then, for
+/// several accepted lengths `j`, rollback by captures to `j`, a new row
+/// verification, then a single-row continuation: the restored KV and linear states
+/// are validated against the reference.
 #[test]
-#[ignore = "modèle MoE réel requis"]
+#[ignore = "real MoE model required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
     const PROMPT_TOKENS: usize = 512;
     const FORCED: usize = 16;
     const NEAR_TIE: f32 = 0.05;
     if crate::runtime_flags::moe_verify_rows_override() != Some(true) {
-        eprintln!("skip oracle MoE en lignes: SARAGOSSA_RUST_MOE_VERIFY_ROWS absent");
+        eprintln!("skip MoE row oracle: SARAGOSSA_RUST_MOE_VERIFY_ROWS absent");
         return Ok(());
     }
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -5206,7 +5200,7 @@ fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
     let fresh = || -> Result<CausalDecoderCache> {
         let mut cache = model.prefill_cache_state(prompt)?.0;
         if !model.setup_resident_full_decode(&mut cache, FORCED + 8, 0, false)? {
-            return Err(InferError::Config("setup résident refusé".to_string()));
+            return Err(InferError::Config("resident setup refused".to_string()));
         }
         Ok(cache)
     };
@@ -5224,15 +5218,15 @@ fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
                 None,
                 None,
             )?
-            .ok_or_else(|| InferError::Config("vérification résidente non exercée".into()))?;
+            .ok_or_else(|| InferError::Config("resident verification not exercised".into()))?;
         let argmax = output
             .tokens
             .clone()
-            .ok_or_else(|| InferError::Config("argmax de vérification absent".to_string()))?;
+            .ok_or_else(|| InferError::Config("verification argmax missing".to_string()))?;
         let states = output.states.data().to_vec();
         if argmax.len() != tokens.len() || states.len() != tokens.len() * hidden {
             return Err(InferError::Dimension(format!(
-                "vérification de {} lignes: {} argmax, {} valeurs d'état",
+                "verification of {} rows: {} argmax, {} state values",
                 tokens.len(),
                 argmax.len(),
                 states.len()
@@ -5241,13 +5235,13 @@ fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
         Ok((argmax, states, capture.then_some(output)))
     };
 
-    // Référence : un pas mono-ligne par token imposé.
+    // Reference: one single-row step per forced token.
     let mut reference = fresh()?;
     let batched = reference
         .resident
         .as_ref()
         .is_some_and(|arena| model.resident_layer_batch_supported(arena));
-    assert!(batched, "chemin MoE en lignes non éligible sur ce modèle");
+    assert!(batched, "MoE row path not eligible on this model");
     let mut ref_states = Vec::with_capacity(FORCED);
     let mut ref_tokens = Vec::with_capacity(FORCED);
     let mut ref_margins = Vec::with_capacity(FORCED);
@@ -5264,11 +5258,7 @@ fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
     }
 
     let compare = |label: &str, offset: usize, tokens: &[usize], states: &[f32]| {
-        assert_eq!(
-            states.len(),
-            tokens.len() * hidden,
-            "{label}: taille d'état"
-        );
+        assert_eq!(states.len(), tokens.len() * hidden, "{label}: state size");
         for (row, (token, state)) in tokens.iter().zip(states.chunks(hidden)).enumerate() {
             let at = offset + row;
             let expected = &ref_states[at];
@@ -5279,15 +5269,15 @@ fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
                 .fold(0.0f32, |acc, (a, b)| acc.max((a - b).abs()));
             assert!(
                 state.iter().all(|value| value.is_finite()),
-                "{label} ligne {at}: état non fini"
+                "{label} row {at}: non-finite state"
             );
             assert!(
                 max_err <= 5e-3 * scale,
-                "{label} ligne {at}: dérive {max_err:e} / {scale:e}"
+                "{label} row {at}: drift {max_err:e} / {scale:e}"
             );
             assert_eq!(
                 *token, ref_tokens[at],
-                "{label} ligne {at}: argmax divergent (marge de référence {}, < {NEAR_TIE} = quasi-égalité)",
+                "{label} row {at}: argmax diverges (reference margin {}, < {NEAR_TIE} = near-tie)",
                 ref_margins[at]
             );
         }
@@ -5302,48 +5292,49 @@ fn moe_verify_rows_match_single_rows_real_model() -> Result<()> {
         };
 
     for rows in [2, 3, 5, 9] {
-        // Tout accepté : R lignes puis la suite mono-ligne.
+        // All accepted: R rows then the single-row continuation.
         let mut cache = fresh()?;
         let (tokens, states, _) = verify(&mut cache, &forced[..rows], false)?;
-        compare(&format!("lignes={rows}"), 0, &tokens, &states);
-        continue_single(&mut cache, &format!("lignes={rows} suite"), rows)?;
-        // Rollback par captures à `accepted` lignes, nouvelle vérification en
-        // lignes depuis l'état restauré, puis suite mono-ligne.
+        compare(&format!("rows={rows}"), 0, &tokens, &states);
+        continue_single(&mut cache, &format!("rows={rows} continuation"), rows)?;
+        // Rollback by captures to `accepted` rows, new row verification
+        // from the restored state, then single-row continuation.
         for accepted in [1, rows / 2, rows - 1] {
             if accepted == 0 {
                 continue;
             }
-            let label = format!("lignes={rows} rollback={accepted}");
+            let label = format!("rows={rows} rollback={accepted}");
             let mut cache = fresh()?;
             let (tokens, states, output) = verify(&mut cache, &forced[..rows], true)?;
             compare(&format!("{label} captures"), 0, &tokens, &states);
             let output = output
-                .ok_or_else(|| InferError::Config("sortie avec captures absente".to_string()))?;
-            let captures = output.captures.as_ref().ok_or_else(|| {
-                InferError::Config("captures de vérification absentes".to_string())
-            })?;
+                .ok_or_else(|| InferError::Config("output with captures absent".to_string()))?;
+            let captures = output
+                .captures
+                .as_ref()
+                .ok_or_else(|| InferError::Config("verification captures absent".to_string()))?;
             model.restore_mtp_resident_progress(&mut cache, captures, accepted)?;
             assert_eq!(cache.position, prompt_len + accepted);
             let again = accepted + 2;
             let (tokens, states, _) = verify(&mut cache, &forced[accepted..again], false)?;
-            compare(&format!("{label} relance"), accepted, &tokens, &states);
-            continue_single(&mut cache, &format!("{label} suite"), again)?;
+            compare(&format!("{label} rerun"), accepted, &tokens, &states);
+            continue_single(&mut cache, &format!("{label} continuation"), again)?;
         }
     }
-    eprintln!("oracle MoE en lignes: vert, aucune quasi-égalité");
+    eprintln!("MoE row oracle: green, no near-tie");
     Ok(())
 }
 
-/// Pairwise ABBA de la boucle lookup greedy (`SARAGOSSA_RUST_LOOKUP_GREEDY`)
-/// contre le greedy AR, même processus, même modèle : `SARAGOSSA_RUST_MOESPEC_PAIRS`
-/// paires (défaut 3) par cas, drafts `SARAGOSSA_RUST_MOESPEC_LOOKUP` (défaut 2),
-/// prompts JSON `SARAGOSSA_RUST_MOESPEC_PROMPTS` (`{nom: texte}`), budget
-/// `SARAGOSSA_RUST_MOESPEC_TOKENS` (défaut 256).
-/// Affiche le débit de decode de chaque passage et le gain médian ; échoue si
-/// une sortie diffère de l'AR. Exige `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1` sur
-/// un modèle MoE.
+/// Pairwise ABBA of the greedy lookup loop (`SARAGOSSA_RUST_LOOKUP_GREEDY`)
+/// against greedy AR, same process, same model: `SARAGOSSA_RUST_MOESPEC_PAIRS`
+/// pairs (default 3) per case, drafts `SARAGOSSA_RUST_MOESPEC_LOOKUP` (default 2),
+/// JSON prompts `SARAGOSSA_RUST_MOESPEC_PROMPTS` (`{name: text}`), budget
+/// `SARAGOSSA_RUST_MOESPEC_TOKENS` (default 256).
+/// Prints the decode throughput of each pass and the median gain; fails if
+/// an output differs from AR. Requires `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1` on
+/// a MoE model.
 #[test]
-#[ignore = "modèle réel requis, bench"]
+#[ignore = "real model required, bench"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn lookup_greedy_abba_vs_ar_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -5356,9 +5347,9 @@ fn lookup_greedy_abba_vs_ar_real_model() -> Result<()> {
     };
     let prompts: std::collections::BTreeMap<String, String> = serde_json::from_str(
         &std::fs::read_to_string(&prompts_path)
-            .map_err(|error| InferError::Config(format!("prompts lookup: {error}")))?,
+            .map_err(|error| InferError::Config(format!("lookup prompts: {error}")))?,
     )
-    .map_err(|error| InferError::Config(format!("prompts lookup: {error}")))?;
+    .map_err(|error| InferError::Config(format!("lookup prompts: {error}")))?;
     let env_usize = |name: &str, default: usize| {
         crate::runtime_flags::env_var(name)
             .and_then(|value| value.trim().parse::<usize>().ok())
@@ -5385,7 +5376,7 @@ fn lookup_greedy_abba_vs_ar_real_model() -> Result<()> {
             .get(name)
             .ok_or_else(|| InferError::Config(format!("prompt {name} absent")))?;
         let prompt = mtp_verifier_prompt_ids(&assets, text)?;
-        // Échauffement des deux chemins (pipelines, scratch).
+        // Warmup of both paths (pipelines, scratch).
         let (reference, _) = run(&prompt, 0)?;
         run(&prompt, drafts)?;
         let mut gains = Vec::with_capacity(pairs * 2);
@@ -5393,10 +5384,10 @@ fn lookup_greedy_abba_vs_ar_real_model() -> Result<()> {
             let mut rates = [0.0f64; 2];
             for (slot, lookup) in [(0, 0), (1, drafts), (1, drafts), (0, 0)] {
                 let (tokens, rate) = run(&prompt, lookup)?;
-                assert_eq!(tokens, reference, "{name} lookup={lookup}: sortie ≠ AR");
+                assert_eq!(tokens, reference, "{name} lookup={lookup}: output ≠ AR");
                 rates[slot] += rate / 2.0;
                 eprintln!(
-                    "lookup_abba case={name} paire={pair} lookup={lookup} tokens={} tok_s={rate:.1}",
+                    "lookup_abba case={name} pair={pair} lookup={lookup} tokens={} tok_s={rate:.1}",
                     tokens.len()
                 );
             }
@@ -5404,7 +5395,7 @@ fn lookup_greedy_abba_vs_ar_real_model() -> Result<()> {
         }
         gains.sort_by(f64::total_cmp);
         eprintln!(
-            "lookup_abba case={name} drafts={drafts} sortie={} gain_median={:+.1}% gains={gains:.1?}",
+            "lookup_abba case={name} drafts={drafts} output={} gain_median={:+.1}% gains={gains:.1?}",
             reference.len(),
             gains[gains.len() / 2],
         );
@@ -5412,17 +5403,17 @@ fn lookup_greedy_abba_vs_ar_real_model() -> Result<()> {
     Ok(())
 }
 
-/// Oracle de la boucle lookup greedy contre le greedy AR, modèle réel
-/// (`SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` ; MoE : avec
-/// `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`). Prompt qui fait recopier un fichier de
-/// ce dépôt, pour que le lookup propose et que le pipeline soit vidangé. Sorties
-/// identiques exigées pour 0, 1, 2 et 8 drafts et des budgets de 0, 1, 2, 9 et
-/// 96 tokens ; arrêts sur des tokens de la sortie AR ; callback qui interrompt
-/// le streaming. Les compteurs de la boucle prouvent qu'au moins une proposition
-/// est acceptée, qu'au moins une vidange du pipeline est suivie d'une reprise et
-/// qu'au moins un arrêt tombe parmi des drafts acceptés.
+/// Oracle of the greedy lookup loop against greedy AR, real model
+/// (`SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`; MoE: with
+/// `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`). Prompt that makes the model copy a file of
+/// this repository, so that the lookup proposes and the pipeline gets drained. Identical
+/// outputs required for 0, 1, 2 and 8 drafts and budgets of 0, 1, 2, 9 and
+/// 96 tokens; stops on tokens of the AR output; callback that interrupts
+/// streaming. The loop counters prove that at least one proposal
+/// is accepted, that at least one pipeline drain is followed by a resume and
+/// that at least one stop falls among accepted drafts.
 #[test]
-#[ignore = "modèle réel requis"]
+#[ignore = "real model required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn lookup_greedy_matches_ar_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -5436,14 +5427,14 @@ fn lookup_greedy_matches_ar_real_model() -> Result<()> {
     );
     let prompt = mtp_verifier_prompt_ids(&assets, &text)?;
     let options = mtp_verifier_options(assets.stop_token_ids());
-    // Éligibilité réelle : sans elle, l'égalité serait triviale.
+    // Real eligibility: without it, the equality would be trivial.
     let mut cache = model.prefill_cache_state(&prompt)?.0;
     assert!(model.setup_resident_full_decode(&mut cache, 96, 0, false)?);
     assert!(
         crate::runtime_flags::with_lookup_greedy_override(2, || {
             model.lookup_greedy_eligible(&cache, &options)
         }),
-        "boucle lookup inéligible sur ce modèle (MoE : SARAGOSSA_RUST_MOE_VERIFY_ROWS=1)"
+        "lookup loop ineligible on this model (MoE: SARAGOSSA_RUST_MOE_VERIFY_ROWS=1)"
     );
     drop(cache);
     let generate = |drafts: usize, max_new: usize, options: &GenerationOptions| {
@@ -5468,8 +5459,8 @@ fn lookup_greedy_matches_ar_real_model() -> Result<()> {
             traces.accepted_verifies += trace.accepted_verifies;
             traces.drains += trace.drains;
         }
-        // Arrêt sur un token de la sortie : la sortie AR s'arrête juste avant
-        // sa première occurrence, la boucle lookup doit faire de même.
+        // Stop on a token of the output: the AR output stops right before
+        // its first occurrence, the lookup loop must do the same.
         for &at in &[5, 20, 40, 70] {
             let Some(&stop) = reference.get(at) else {
                 continue;
@@ -5481,11 +5472,11 @@ fn lookup_greedy_matches_ar_real_model() -> Result<()> {
             assert_eq!(
                 generate(drafts, 96, &stopping)?,
                 expected,
-                "drafts={drafts} arrêt sur {stop}"
+                "drafts={drafts} stop on {stop}"
             );
             stops_in_drafts += crate::decoder::resident::take_lookup_greedy_trace().stop_in_drafts;
         }
-        // Callback qui interrompt : mêmes tokens émis qu'en AR.
+        // Callback that interrupts: same emitted tokens as AR.
         for limit in [1, 7, 33] {
             let stream = |lookup: usize| -> Result<Vec<usize>> {
                 let mut seen = Vec::new();
@@ -5504,25 +5495,25 @@ fn lookup_greedy_matches_ar_real_model() -> Result<()> {
             );
         }
     }
-    // Le scénario doit être exercé : propositions vérifiées et acceptées, et
-    // pipeline vidangé puis repris (chemin non streamé) ; arrêt sur un token
-    // d'arrêt tombé parmi des drafts acceptés (tokens fréquents de la sortie
-    // recopiée : retour à la ligne, indentation).
+    // The scenario must be exercised: proposals verified and accepted, and
+    // pipeline drained then resumed (non-streamed path); stop on a
+    // stop token that falls among accepted drafts (frequent tokens of the
+    // copied output: newline, indentation).
     eprintln!(
-        "lookup greedy ≡ AR : {} tokens de référence, {traces:?}, arrêts dans les drafts={stops_in_drafts}",
+        "greedy lookup ≡ AR: {} reference tokens, {traces:?}, stops in drafts={stops_in_drafts}",
         reference.len()
     );
-    assert!(traces.accepted_verifies > 0, "aucune proposition acceptée");
-    assert!(traces.drains > 0, "aucune vidange du pipeline");
-    assert!(stops_in_drafts > 0, "aucun arrêt parmi des drafts acceptés");
+    assert!(traces.accepted_verifies > 0, "no proposal accepted");
+    assert!(traces.drains > 0, "no pipeline drain");
+    assert!(stops_in_drafts > 0, "no stop among accepted drafts");
     Ok(())
 }
 
-// --- DFlash échantillonné : tirage par ligne et descente, modèle réel ---
+// --- Sampled DFlash: per-row draw and descent, real model ---
 
-/// Diagnostic d'un écart AR/DFlash au token `index` : probabilités, sous la
-/// cible filtrée de l'AR (logits du decode résident forcé sur le préfixe
-/// commun), des deux tokens et uniforme du tirage `index` de la graine.
+/// Diagnostic of an AR/DFlash gap at token `index`: probabilities, under the
+/// filtered AR target (logits of the forced resident decode on the common
+/// prefix), of the two tokens and the uniform of draw `index` of the seed.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_sampled_divergence(
     model: &CausalDecoder,
@@ -5532,10 +5523,10 @@ fn dflash_sampled_divergence(
     options: &GenerationOptions,
 ) -> Result<String> {
     let Some(index) = ar.iter().zip(other).position(|(a, b)| a != b) else {
-        return Ok(format!("longueurs {} contre {}", ar.len(), other.len()));
+        return Ok(format!("lengths {} versus {}", ar.len(), other.len()));
     };
     if index == 0 {
-        return Ok("premier token différent".to_string());
+        return Ok("first token differs".to_string());
     }
     let kv_bf16 = CausalDecoder::resident_kv_bf16(true, prompt.len());
     let forced = model.resident_forced_logits_for_test(prompt, &ar[..index], kv_bf16)?;
@@ -5555,7 +5546,7 @@ fn dflash_sampled_divergence(
         crate::DeterministicSampler::new(crate::sampling::rng_state_for_draw(options.seed, index))
             .next_unit_f32();
     Ok(format!(
-        "écart au token {index} : AR {} (p = {}) contre {} (p = {}), u = {u}",
+        "gap at token {index}: AR {} (p = {}) versus {} (p = {}), u = {u}",
         ar[index],
         probability(ar[index]),
         other[index],
@@ -5563,18 +5554,18 @@ fn dflash_sampled_divergence(
     ))
 }
 
-/// DFlash échantillonné sur le modèle réel (défaut, coupé par `SARAGOSSA_RUST_DFLASH_SAMPLED=0`) :
-/// - à T = 0,05 (top-k 20, top-p 0,9), chaîne et arbre B = 8 sortent les tokens
-///   de l'AR échantillonné de même graine, et une graine rejoue sa sortie ;
-/// - à T = 0,7, sur `SARAGOSSA_RUST_DFLASH_SAMPLED_SEEDS` graines (24 par
-///   défaut), chaîne et arbre B = 8 sortent exactement les tokens de l'AR de
-///   même graine (campagne déterministe : 96/96 le 3 novembre). Un écart échoue
-///   avec son diagnostic (probabilités des deux tokens sous l'AR, uniforme).
+/// Sampled DFlash on the real model (default, disabled by `SARAGOSSA_RUST_DFLASH_SAMPLED=0`):
+/// - at T = 0.05 (top-k 20, top-p 0.9), chain and tree B = 8 output the tokens
+///   of the sampled AR with the same seed, and a seed replays its output;
+/// - at T = 0.7, over `SARAGOSSA_RUST_DFLASH_SAMPLED_SEEDS` seeds (24 by
+///   default), chain and tree B = 8 output exactly the tokens of the AR with
+///   the same seed (deterministic campaign: 96/96 on November 3). A gap fails
+///   with its diagnostic (probabilities of the two tokens under AR, uniform).
 ///
-/// Requiert `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`,
-/// et `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`.
+/// Requires `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`,
+/// and `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`.
 #[test]
-#[ignore = "modèle réel + draft DFlash requis"]
+#[ignore = "real model + DFlash draft required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_sampled_matches_ar_real_model() -> Result<()> {
     use crate::decoder::resident::dflash::DFlashTreeMode;
@@ -5610,8 +5601,8 @@ fn dflash_sampled_matches_ar_real_model() -> Result<()> {
         for mode in [DFlashTreeMode::Off, DFlashTreeMode::BestFirst(8)] {
             let first = run(&prompt, 32, &cold, mode)?;
             let second = run(&prompt, 32, &cold, mode)?;
-            assert_eq!(first.tokens, ar, "T=0,05 {mode:?} « {} »", &text[..20]);
-            assert_eq!(first.tokens, second.tokens, "rejeu de graine {mode:?}");
+            assert_eq!(first.tokens, ar, "T=0.05 {mode:?} \"{}\"", &text[..20]);
+            assert_eq!(first.tokens, second.tokens, "seed replay {mode:?}");
         }
         let max_new = 32;
         for mode in [DFlashTreeMode::Off, DFlashTreeMode::BestFirst(8)] {
@@ -5628,11 +5619,11 @@ fn dflash_sampled_matches_ar_real_model() -> Result<()> {
                 proposed += spec.stats.proposed;
                 if spec.tokens != ar {
                     let why = dflash_sampled_divergence(&model, &prompt, &ar, &spec.tokens, &warm)?;
-                    panic!("DFlash échantillonné {mode:?} graine {seed} différent de l'AR : {why}");
+                    panic!("sampled DFlash {mode:?} seed {seed} differs from AR: {why}");
                 }
             }
             eprintln!(
-                "DFlash échantillonné T=0,7 {mode:?} « {} » : {seeds}/{seeds} sorties identiques à l'AR, acceptance {accepted}/{proposed}",
+                "sampled DFlash T=0.7 {mode:?} \"{}\": {seeds}/{seeds} outputs identical to AR, acceptance {accepted}/{proposed}",
                 &text[..20],
             );
         }
@@ -5640,7 +5631,7 @@ fn dflash_sampled_matches_ar_real_model() -> Result<()> {
     Ok(())
 }
 
-/// Modèle, assets et drafter des tests DFlash échantillonnés (`None` : skip).
+/// Model, assets and drafter of the sampled DFlash tests (`None`: skip).
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_sampled_model() -> Result<Option<(CausalDecoder, crate::ModelAssets, crate::DFlashDraft)>>
 {
@@ -5650,7 +5641,7 @@ fn dflash_sampled_model() -> Result<Option<(CausalDecoder, crate::ModelAssets, c
     if crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_DRAFT_DIR").is_none()
         || !crate::runtime_flags::dflash_sampled_enabled()
     {
-        eprintln!("skip DFlash échantillonné: drafter absent ou SARAGOSSA_RUST_DFLASH_SAMPLED=0");
+        eprintln!("skip sampled DFlash: drafter absent or SARAGOSSA_RUST_DFLASH_SAMPLED=0");
         return Ok(None);
     }
     let assets = crate::ModelAssets::load_local(&model_dir)?;
@@ -5659,7 +5650,7 @@ fn dflash_sampled_model() -> Result<Option<(CausalDecoder, crate::ModelAssets, c
         .with_dflash_draft_from_env(&assets.config)?;
     let draft = model
         .dflash_draft()
-        .ok_or_else(|| InferError::Config("drafter DFlash non chargé".to_string()))?
+        .ok_or_else(|| InferError::Config("DFlash drafter not loaded".to_string()))?
         .clone();
     Ok(Some((model, assets, draft)))
 }
@@ -5674,17 +5665,17 @@ fn dflash_sampled_options() -> GenerationOptions {
     }
 }
 
-/// Arrêts du DFlash échantillonné sur les entrées de production, chaîne
-/// (`Off`) et arbre B = 8, à T = 0,7 : stop token à chaque position de la
-/// trajectoire libre (stop initial, stop accepté parmi les drafts, rejet ou
-/// bonus devenu stop), stop sequence de deux tokens à chaque position (donc à
-/// cheval sur deux tours quelque part), callback qui arrête et limite de sortie
-/// à chaque longueur. Les tokens rendus ET émis valent ceux de l'AR
-/// échantillonné de même graine avec les mêmes arrêts.
+/// Stops of the sampled DFlash on the production entry points, chain
+/// (`Off`) and tree B = 8, at T = 0.7: stop token at each position of the
+/// free trajectory (initial stop, stop accepted among the drafts, rejection or
+/// bonus turned into a stop), two-token stop sequence at each position (so
+/// straddling two turns somewhere), callback that stops and output limit
+/// at each length. The returned AND emitted tokens equal those of the sampled
+/// AR with the same seed and the same stops.
 ///
-/// Requiert les mêmes variables que `dflash_sampled_matches_ar_real_model`.
+/// Requires the same variables as `dflash_sampled_matches_ar_real_model`.
 #[test]
-#[ignore = "modèle réel + draft DFlash requis"]
+#[ignore = "real model + DFlash draft required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn dflash_sampled_stops_match_ar_real_model() -> Result<()> {
     use crate::decoder::resident::dflash::DFlashTreeMode;
@@ -5703,11 +5694,7 @@ fn dflash_sampled_stops_match_ar_real_model() -> Result<()> {
             ..dflash_sampled_options()
         };
         let free = model.generate_greedy_cached_with_options(&prompt, max_new, &base)?;
-        assert_eq!(
-            free.len(),
-            max_new,
-            "trajectoire libre courte (graine {seed})"
-        );
+        assert_eq!(free.len(), max_new, "short free trajectory (seed {seed})");
         let mut cases: Vec<(String, GenerationOptions, usize, usize)> = Vec::new();
         for position in 0..max_new {
             cases.push((
@@ -5721,7 +5708,7 @@ fn dflash_sampled_stops_match_ar_real_model() -> Result<()> {
             ));
             if position + 1 < max_new {
                 cases.push((
-                    format!("stop sequence en {position}"),
+                    format!("stop sequence at {position}"),
                     GenerationOptions {
                         stop_sequences: vec![free[position..position + 2].to_vec()],
                         ..base.clone()
@@ -5737,7 +5724,7 @@ fn dflash_sampled_stops_match_ar_real_model() -> Result<()> {
                 position + 1,
             ));
             cases.push((
-                format!("limite {}", position + 1),
+                format!("limit {}", position + 1),
                 base.clone(),
                 position + 1,
                 usize::MAX,
@@ -5762,7 +5749,7 @@ fn dflash_sampled_stops_match_ar_real_model() -> Result<()> {
                     recorder(&mut ar_emitted, *callback),
                 )?
                 .tokens;
-            assert_eq!(ar, ar_emitted, "AR {label} : sortie et flux");
+            assert_eq!(ar, ar_emitted, "AR {label}: output and stream");
             for mode in [DFlashTreeMode::Off, DFlashTreeMode::BestFirst(8)] {
                 let mut emitted = Vec::new();
                 let spec = model.generate_greedy_dflash_resident_tree(
@@ -5774,21 +5761,21 @@ fn dflash_sampled_stops_match_ar_real_model() -> Result<()> {
                     (mode, true),
                     recorder(&mut emitted, *callback),
                 )?;
-                assert_eq!(spec.tokens, ar, "graine {seed} {mode:?} {label}");
-                assert_eq!(emitted, ar, "flux graine {seed} {mode:?} {label}");
+                assert_eq!(spec.tokens, ar, "seed {seed} {mode:?} {label}");
+                assert_eq!(emitted, ar, "stream seed {seed} {mode:?} {label}");
             }
         }
         eprintln!(
-            "DFlash échantillonné arrêts graine {seed} : {} cas identiques à l'AR",
+            "sampled DFlash stops seed {seed}: {} cases identical to AR",
             cases.len()
         );
     }
     Ok(())
 }
 
-/// Prompts du corpus figé (`tests/fixtures/rowsexact`) : liste de noms sans
-/// extension (`SARAGOSSA_RUST_IDENTITY_PROMPTS`, virgules), sinon les prompts
-/// courts (chat et code 4k ; le cas prose32k-1 se demande explicitement).
+/// Prompts of the frozen corpus (`tests/fixtures/rowsexact`): list of names without
+/// extension (`SARAGOSSA_RUST_IDENTITY_PROMPTS`, commas), otherwise the
+/// short prompts (chat and code 4k; the prose32k-1 case is requested explicitly).
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn identity_corpus() -> Result<Vec<(String, String)>> {
     let names =
@@ -5797,7 +5784,7 @@ fn identity_corpus() -> Result<Vec<(String, String)>> {
         });
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rowsexact");
     let manifest = std::fs::read_to_string(fixtures.join("MANIFEST.tsv"))
-        .map_err(|error| InferError::Config(format!("manifeste du corpus: {error}")))?;
+        .map_err(|error| InferError::Config(format!("corpus manifest: {error}")))?;
     let external =
         crate::runtime_flags::env_var_os("SARAGOSSA_RUST_IDENTITY_EXTERNAL_DIR").map(PathBuf::from);
     let mut corpus = Vec::new();
@@ -5809,8 +5796,8 @@ fn identity_corpus() -> Result<Vec<(String, String)>> {
                 let mut fields = line.split('\t');
                 (fields.next() == Some(file.as_str())).then(|| fields.nth(1))?
             })
-            .ok_or_else(|| InferError::Config(format!("{file} absent du manifeste")))?;
-        // Versionné dans le dépôt, sinon (texte sous licence tierce) dossier externe.
+            .ok_or_else(|| InferError::Config(format!("{file} absent from the manifest")))?;
+        // Versioned in the repository, otherwise (text under a third-party license) external directory.
         let candidates = [
             Some(fixtures.join(&file)),
             external.as_ref().map(|dir| dir.join(&file)),
@@ -5820,7 +5807,7 @@ fn identity_corpus() -> Result<Vec<(String, String)>> {
             &format!("{file} (SARAGOSSA_RUST_IDENTITY_EXTERNAL_DIR)"),
         ) else {
             eprintln!(
-                "skip corpus {file}: hors dépôt, SARAGOSSA_RUST_IDENTITY_EXTERNAL_DIR absent"
+                "skip corpus {file}: outside the repository, SARAGOSSA_RUST_IDENTITY_EXTERNAL_DIR absent"
             );
             continue;
         };
@@ -5840,28 +5827,28 @@ fn identity_corpus() -> Result<Vec<(String, String)>> {
     Ok(corpus)
 }
 
-/// Bilan d'un mode spéculatif contre l'AR sur un prompt.
+/// Summary of a speculative mode against AR on a prompt.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[derive(Default, Debug)]
 struct IdentityTally {
-    /// Lignes vérifiées dont le chemin d'entrée est celui de l'AR.
+    /// Verified rows whose input path is that of AR.
     compared_rows: usize,
-    /// Parmi elles, lignes d'un lot d'au moins deux lignes passé par les
-    /// kernels en lignes (le repli séquentiel, enregistré comme tel, est exclu).
+    /// Among them, rows of a batch of at least two rows that went through the
+    /// row kernels (the sequential fallback, recorded as such, is excluded).
     multi_row_compared: usize,
-    /// Vérifications en arbre réellement branché (au moins un frère).
+    /// Tree verifications actually branched (at least one sibling).
     branched_records: usize,
-    /// Parmi elles, lignes dont l'état final diffère de l'AR en bits.
+    /// Among them, rows whose final state differs from AR in bits.
     state_mismatches: usize,
-    /// Premier écart (position absolue, valeurs différentes, lignes du lot, ligne).
+    /// First gap (absolute position, differing values, batch rows, row).
     first_mismatch: Option<(usize, usize, usize, usize)>,
-    /// Premier token généré différent de l'AR.
+    /// First generated token that differs from AR.
     first_token_divergence: Option<usize>,
 }
 
-/// Compare les vérifications enregistrées (`VERIFY_RECORDER`) aux états AR :
-/// une ligne n'est comparée que si toute sa chaîne d'ancêtres (chaîne ou
-/// arbre) porte les tokens de l'AR aux mêmes positions.
+/// Compares the recorded verifications (`VERIFY_RECORDER`) to the AR states:
+/// a row is compared only if its whole ancestor chain (chain or
+/// tree) carries the AR tokens at the same positions.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn identity_compare_records(
     records: &[super::resident::VerifyRecord],
@@ -5930,25 +5917,25 @@ fn identity_compare_records(
     }
 }
 
-/// Oracles O2 et O3 de l'identité greedy sur modèle réel
-/// (`SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`), corpus figé du dépôt :
-/// - O3 : tokens de chaque mode spéculatif disponible (MTP si sidecar,
-///   lookup, DFlash chaîne et arbre B = 8 si `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`)
-///   identiques à l'AR, avec le compteur des quasi-égalités traversées (marge
-///   top-1/top-2 de la tête AR de production < 1e-2 et < 1e-3) ;
-/// - O2 : l'état final de chaque ligne vérifiée dont le chemin d'entrée est
-///   celui de l'AR égale en bits l'état AR à la même position, relevé depuis
-///   les entrées de production (captures linéaires comprises).
+/// Oracles O2 and O3 of greedy identity on the real model
+/// (`SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL`), frozen corpus of the repository:
+/// - O3: tokens of each available speculative mode (MTP if sidecar,
+///   lookup, DFlash chain and tree B = 8 if `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`)
+///   identical to AR, with the counter of near-ties crossed (top-1/top-2
+///   margin of the production AR head < 1e-2 and < 1e-3);
+/// - O2: the final state of each verified row whose input path is
+///   that of AR equals the AR state at the same position bit for bit, taken from
+///   the production entries (linear captures included).
 ///
-/// Budget : `SARAGOSSA_RUST_IDENTITY_TOKENS` (128 par défaut, au moins 200
-/// pour `prose32k-1`, dont l'écart historique tombe au token 182). Échoue si
-/// un mode n'est pas identique, si un mode n'a comparé aucune ligne issue d'un
-/// lot de plusieurs lignes sur tout le corpus, si l'arbre DFlash n'a jamais
-/// été branché, ou si tout le corpus est sauté. La promesse ne vaut que pour la
-/// configuration (flags, GPU) du lancement ; commandes et résultats attendus
-/// dans docs/perf/greedy-identity.md.
+/// Budget: `SARAGOSSA_RUST_IDENTITY_TOKENS` (128 by default, at least 200
+/// for `prose32k-1`, whose historical gap falls at token 182). Fails if
+/// a mode is not identical, if a mode compared no row coming from a
+/// multi-row batch over the whole corpus, if the DFlash tree was never
+/// branched, or if the whole corpus is skipped. The promise only holds for the
+/// configuration (flags, GPU) of the run; commands and expected results
+/// in docs/perf/greedy-identity.md.
 #[test]
-#[ignore = "modèle réel requis"]
+#[ignore = "real model required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn greedy_identity_states_real_model() -> Result<()> {
     use crate::decoder::resident::dflash::DFlashTreeMode;
@@ -5960,8 +5947,8 @@ fn greedy_identity_states_real_model() -> Result<()> {
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(128);
     let assets = crate::ModelAssets::load_local(&model_dir)?;
-    // Chargement de production : un modèle bf16 garde ses poids en bf16 (le
-    // chargement CPU les doublerait en f32).
+    // Production loading: a bf16 model keeps its weights in bf16 (CPU
+    // loading would double them to f32).
     let executor = crate::MetalExecutor::new()?;
     let mut model =
         crate::load_causal_decoder_for_metal(&assets, &executor)?.with_metal_executor(executor)?;
@@ -5986,13 +5973,13 @@ fn greedy_identity_states_real_model() -> Result<()> {
     let mut tree_widths: std::collections::BTreeMap<&str, usize> = Default::default();
     let mut skip_coverage: std::collections::BTreeMap<&str, usize> = Default::default();
     let mut replay_coverage: std::collections::BTreeMap<&str, usize> = Default::default();
-    // Modes sélectionnés, enregistrés avant tout saut : un mode dont tous les
-    // prompts sont sautés échoue au lieu de passer sans couverture.
+    // Selected modes, recorded before any skip: a mode whose prompts are all
+    // skipped fails instead of passing without coverage.
     let mut selected: std::collections::BTreeSet<&str> = Default::default();
     let corpus = identity_corpus()?;
     if corpus.is_empty() {
         return Err(InferError::Config(
-            "corpus d'identité entièrement sauté".into(),
+            "identity corpus entirely skipped".into(),
         ));
     }
     for (name, text) in corpus {
@@ -6004,7 +5991,7 @@ fn greedy_identity_states_real_model() -> Result<()> {
         };
         let ar = model.generate_greedy_cached_with_options(&prompt, max_new, &options)?;
         let kv_bf16 = CausalDecoder::resident_kv_bf16(false, prompt.len());
-        // Marges de la tête de production : logits du decode résident forcé.
+        // Margins of the production head: logits of the forced resident decode.
         let logits = model.resident_forced_logits_for_test(&prompt, &ar, kv_bf16)?;
         let mut min_margin = (f32::INFINITY, 0usize);
         for (i, row) in logits.iter().enumerate().take(ar.len().saturating_sub(1)) {
@@ -6012,7 +5999,7 @@ fn greedy_identity_states_real_model() -> Result<()> {
             assert_eq!(
                 top,
                 ar[i + 1],
-                "{name}: tête forcée ≠ AR au token {}",
+                "{name}: forced head ≠ AR at token {}",
                 i + 1
             );
             tokens_seen += 1;
@@ -6022,10 +6009,10 @@ fn greedy_identity_states_real_model() -> Result<()> {
                 min_margin = (margin, i + 1);
             }
         }
-        // États AR : pas mono-ligne de production après le même prefill.
+        // AR states: production single-row steps after the same prefill.
         let mut cache = model.prefill_cache_state(&prompt)?.0;
         if !model.setup_resident_full_decode(&mut cache, max_new + 16, 16, kv_bf16)? {
-            return Err(InferError::Config("setup résident refusé".to_string()));
+            return Err(InferError::Config("resident setup refused".to_string()));
         }
         let mut ar_states = Vec::with_capacity(ar.len());
         for &token in &ar[..ar.len().saturating_sub(1)] {
@@ -6038,7 +6025,7 @@ fn greedy_identity_states_real_model() -> Result<()> {
                     None,
                     None,
                 )?
-                .ok_or_else(|| InferError::Config("pas mono indisponible".into()))?;
+                .ok_or_else(|| InferError::Config("single step unavailable".into()))?;
             ar_states.push(out.states.data().to_vec());
         }
         drop(cache);
@@ -6046,14 +6033,14 @@ fn greedy_identity_states_real_model() -> Result<()> {
         sequence.extend_from_slice(&ar);
         let mut modes: Vec<&str> = vec!["lookup"];
         if has_mtp {
-            // `mtp-skip` : repli sans argmax GPU (tête `Skip`) avec une
-            // proposition lookup multiligne, posés par le test lui-même.
+            // `mtp-skip`: fallback without GPU argmax (`Skip` head) with a
+            // multi-row lookup proposal, set by the test itself.
             modes.extend(["mtp", "mtp-skip"]);
         }
         if draft.is_some() {
-            // `dflash-défaut` : entrée publique, arbre choisi par l'environnement
-            // (B = 3 en mode strict greedy, B = 8 sinon, sauf `SARAGOSSA_RUST_DFLASH_TREE`).
-            // `dflash-cpu` : boucle batchée de référence, rejeu en lignes après rejet.
+            // `dflash-défaut`: public entry point, tree chosen by the environment
+            // (B = 3 in strict greedy mode, B = 8 otherwise, except `SARAGOSSA_RUST_DFLASH_TREE`).
+            // `dflash-cpu`: reference batched loop, row replay after a rejection.
             modes.extend([
                 "dflash-chaîne",
                 "dflash-arbre",
@@ -6061,24 +6048,24 @@ fn greedy_identity_states_real_model() -> Result<()> {
                 "dflash-cpu",
             ]);
         }
-        // Sélection explicite (`SARAGOSSA_RUST_IDENTITY_MODES`, virgules) : un mode
-        // demandé mais indisponible (sidecar ou drafter absent) fait échouer.
+        // Explicit selection (`SARAGOSSA_RUST_IDENTITY_MODES`, commas): a requested
+        // mode that is unavailable (sidecar or drafter absent) fails.
         if let Some(wanted) = crate::runtime_flags::env_var("SARAGOSSA_RUST_IDENTITY_MODES") {
             let wanted: Vec<String> = wanted.split(',').map(|m| m.trim().to_string()).collect();
             if let Some(missing) = wanted.iter().find(|m| !modes.contains(&m.as_str())) {
                 return Err(InferError::Config(format!(
-                    "mode d'identité {missing} indisponible"
+                    "identity mode {missing} unavailable"
                 )));
             }
             modes.retain(|mode| wanted.iter().any(|m| m == mode));
         }
         for mode in modes {
             selected.insert(mode);
-            // NOTE: la boucle DFlash CPU de référence prend son propre prefill avec
-            // captures, distinct de celui de l'AR au-delà de 16k : hors périmètre.
+            // NOTE: the reference CPU DFlash loop takes its own prefill with
+            // captures, distinct from that of AR beyond 16k: out of scope.
             if mode == "dflash-cpu" && prompt.len() > 16 * 1024 {
                 eprintln!(
-                    "identité {name} dflash-cpu : prompt de {} tokens sauté",
+                    "identity {name} dflash-cpu: prompt of {} tokens skipped",
                     prompt.len()
                 );
                 continue;
@@ -6098,8 +6085,8 @@ fn greedy_identity_states_real_model() -> Result<()> {
                         |_| true,
                     )
                     .map(|output| output.tokens),
-                // Boucle MTP directe : avec un drafter chargé, l'entrée publique
-                // MTP passe par DFlash (tête argmax) et ne vérifie jamais en `Skip`.
+                // Direct MTP loop: with a drafter loaded, the public MTP entry
+                // goes through DFlash (argmax head) and never verifies in `Skip`.
                 "mtp-skip" => crate::runtime_flags::with_mtp_skip_override(8, || {
                     model.generate_greedy_mtp_core(&prompt, max_new, &options, 2, |_| true)
                 })
@@ -6119,11 +6106,11 @@ fn greedy_identity_states_real_model() -> Result<()> {
                         .map(|output| output.tokens)
                 }
                 "dflash-défaut" => {
-                    // Le défaut se lit sans surcharge : un `DFLASH_TREE` hérité
-                    // mesurerait autre chose que le budget choisi par le mode.
+                    // The default is read without override: an inherited `DFLASH_TREE`
+                    // would measure something other than the budget chosen by the mode.
                     if crate::runtime_flags::env_var_os("SARAGOSSA_RUST_DFLASH_TREE").is_some() {
                         return Err(InferError::Config(
-                            "dflash-défaut : SARAGOSSA_RUST_DFLASH_TREE hérité refusé".into(),
+                            "dflash-défaut: inherited SARAGOSSA_RUST_DFLASH_TREE refused".into(),
                         ));
                     }
                     let draft = draft
@@ -6183,7 +6170,7 @@ fn greedy_identity_states_real_model() -> Result<()> {
                 &mut tally,
             );
             eprintln!(
-                "identité {name} {mode}: {} vérifications, {tally:?}, marge AR min {:.6} au token {}",
+                "identity {name} {mode}: {} verifications, {tally:?}, min AR margin {:.6} at token {}",
                 records.len(),
                 min_margin.0,
                 min_margin.1
@@ -6191,7 +6178,7 @@ fn greedy_identity_states_real_model() -> Result<()> {
             let seen = coverage.entry(mode).or_default();
             seen.0 += tally.multi_row_compared;
             seen.1 += tally.branched_records;
-            // Largeur d'arbre réellement vérifiée (B + 1 lignes au plus).
+            // Tree width actually verified (B + 1 rows at most).
             let widest_tree = records
                 .iter()
                 .filter(|record| record.parents.is_some())
@@ -6200,15 +6187,15 @@ fn greedy_identity_states_real_model() -> Result<()> {
                 .unwrap_or(0);
             let tree_width = tree_widths.entry(mode).or_insert(0);
             *tree_width = (*tree_width).max(widest_tree);
-            // Repli sans argmax GPU : vérifications `Skip` de 5 lignes et plus
-            // (lookup multiligne), lignes comparées à l'AR comprises.
+            // Fallback without GPU argmax: `Skip` verifications of 5 rows and more
+            // (multi-row lookup), rows compared to AR included.
             let skip_rows = records
                 .iter()
                 .filter(|record| record.skip_head && record.batched && record.tokens.len() >= 5)
                 .count();
             *skip_coverage.entry(mode).or_insert(0) += skip_rows;
-            // Rejeux en lignes après rejet : lot `Skip` de 5 lignes et plus qui
-            // reprend, à la même position, le début de la vérification précédente.
+            // Row replays after rejection: `Skip` batch of 5 rows and more that
+            // resumes, at the same position, the start of the previous verification.
             let replays = records
                 .windows(2)
                 .filter(|pair| {
@@ -6228,32 +6215,30 @@ fn greedy_identity_states_real_model() -> Result<()> {
         }
     }
     eprintln!(
-        "identité : {tokens_seen} tokens AR, quasi-égalités traversées < 1e-2 : {ties_2}, < 1e-3 : {ties_3}, couverture {coverage:?}"
+        "identity: {tokens_seen} AR tokens, near-ties crossed < 1e-2: {ties_2}, < 1e-3: {ties_3}, coverage {coverage:?}"
     );
     for (mode, (multi, branched)) in &coverage {
         if *multi == 0 {
-            failures.push(format!(
-                "{mode}: aucune ligne d'un lot de plusieurs lignes comparée"
-            ));
+            failures.push(format!("{mode}: no row of a multi-row batch compared"));
         }
         if matches!(*mode, "dflash-arbre" | "dflash-défaut") && *branched == 0 {
-            failures.push(format!("{mode}: aucun arbre branché vérifié"));
+            failures.push(format!("{mode}: no branched tree verified"));
         }
     }
-    eprintln!("identité : largeur d'arbre max {tree_widths:?}, vérifications Skip ≥ 5 lignes {skip_coverage:?}");
-    // `dflash-défaut` : la largeur observée est celle du budget par défaut
-    // (B = 4 sur cible bf16 dense, B = 3 sinon en greedy), pas une autre.
+    eprintln!(
+        "identity: max tree width {tree_widths:?}, Skip verifications ≥ 5 rows {skip_coverage:?}"
+    );
+    // `dflash-défaut`: the observed width is that of the default budget
+    // (B = 4 on a dense bf16 target, B = 3 otherwise in greedy), not another.
     for mode in &selected {
         if !coverage.contains_key(mode) {
-            failures.push(format!(
-                "{mode}: tous ses prompts sautés, aucune vérification"
-            ));
+            failures.push(format!("{mode}: all its prompts skipped, no verification"));
         }
     }
     if selected.contains("dflash-défaut") {
         let width = tree_widths.get("dflash-défaut").copied().unwrap_or(0);
-        // Lignes littérales (budget + ancre) : ne pas recalculer par la fonction
-        // de production, sinon un changement de défaut passerait inaperçu.
+        // Literal rows (budget + anchor): do not recompute through the production
+        // function, otherwise a change of default would go unnoticed.
         let expected = match (
             crate::runtime_flags::verify_strict_enabled(),
             model.dense_bf16_mlp(),
@@ -6264,39 +6249,36 @@ fn greedy_identity_states_real_model() -> Result<()> {
         };
         if width != expected {
             failures.push(format!(
-                "dflash-défaut : arbre de {width} lignes au plus, {expected} attendu"
+                "dflash-défaut: tree of at most {width} rows, {expected} expected"
             ));
         }
     }
-    eprintln!("identité : rejeux en lignes ≥ 5 lignes {replay_coverage:?}");
-    // Couvertures obligatoires des modes de repli : `mtp-skip` a vérifié par la
-    // tête `Skip` des lots de 5 lignes et plus (proposition lookup), `dflash-cpu`
-    // a rejoué en lignes au moins 5 tokens acceptés après un rejet.
+    eprintln!("identity: row replays ≥ 5 rows {replay_coverage:?}");
+    // Mandatory coverage of the fallback modes: `mtp-skip` verified through the
+    // `Skip` head batches of 5 rows and more (lookup proposal), `dflash-cpu`
+    // replayed in rows at least 5 accepted tokens after a rejection.
     if selected.contains("mtp-skip") && skip_coverage.get("mtp-skip").copied().unwrap_or(0) == 0 {
-        failures.push("mtp-skip : aucune vérification Skip de 5 lignes et plus".to_string());
+        failures.push("mtp-skip: no Skip verification of 5 rows and more".to_string());
     }
     if selected.contains("dflash-cpu")
         && replay_coverage.get("dflash-cpu").copied().unwrap_or(0) == 0
     {
-        failures.push("dflash-cpu : aucun rejeu de 5 lignes et plus".to_string());
+        failures.push("dflash-cpu: no replay of 5 rows and more".to_string());
     }
-    assert!(
-        failures.is_empty(),
-        "identité greedy rompue : {failures:#?}"
-    );
+    assert!(failures.is_empty(), "greedy identity broken: {failures:#?}");
     Ok(())
 }
 
-/// Oracle O2 de la réutilisation partielle du cache de préfixe : le prompt moins
-/// un suffixe de 5, 17 ou 31 tokens est mis en cache par le mode lui-même, puis
-/// le prompt complet le reprend et prolonge le suffixe. Les tokens et les états
-/// des lignes vérifiées doivent égaler ceux de l'AR soumis à la même reprise :
-/// la portée greedy (mode strict compris) ne couvre que les vérifications
-/// spéculatives, pas l'extension du préfixe. Exige le cache de préfixe actif ;
-/// à lancer en mode strict et en défaut (le défaut peut diverger par le skinny
-/// et le NAX des vérifications, voir docs/perf/greedy-identity.md).
+/// Oracle O2 of the partial reuse of the prefix cache: the prompt minus
+/// a suffix of 5, 17 or 31 tokens is cached by the mode itself, then
+/// the full prompt resumes it and extends the suffix. The tokens and the states
+/// of the verified rows must equal those of AR subjected to the same resume:
+/// the greedy scope (strict mode included) only covers speculative
+/// verifications, not the prefix extension. Requires the prefix cache active;
+/// to run in strict mode and by default (the default may diverge through skinny
+/// and NAX of the verifications, see docs/perf/greedy-identity.md).
 #[test]
-#[ignore = "modèle réel requis"]
+#[ignore = "real model required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
     use crate::decoder::resident::VERIFY_RECORDER;
@@ -6309,12 +6291,12 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
     ] {
         if crate::runtime_flags::env_var(name).is_some_and(|v| v.trim() == "0") {
             return Err(InferError::Config(format!(
-                "{name}=0 : oracle de réutilisation sans objet"
+                "{name}=0: reuse oracle pointless"
             )));
         }
     }
-    // Chaque génération du prompt complet doit reprendre exactement le préfixe
-    // déposé et prolonger le suffixe une seule fois, par le chemin résident.
+    // Each generation of the full prompt must resume exactly the deposited
+    // prefix and extend the suffix once, through the resident path.
     let traced = |label: &str, suffix: usize, run: &mut dyn FnMut() -> Result<()>| -> Result<()> {
         super::generation::PREFIX_EXTEND_TRACE.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
         let result = run();
@@ -6324,7 +6306,7 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
         result?;
         if trace != [(suffix, true)] {
             return Err(InferError::Config(format!(
-                "{label} : extension {trace:?}, attendu une reprise de suffixe {suffix} résidente"
+                "{label}: extension {trace:?}, expected a resident resume of suffix {suffix}"
             )));
         }
         Ok(())
@@ -6353,7 +6335,9 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
         modes.push("dflash-défaut");
     }
     if modes.is_empty() {
-        return Err(InferError::Config("ni tête MTP ni drafter DFlash".into()));
+        return Err(InferError::Config(
+            "neither MTP head nor DFlash drafter".into(),
+        ));
     }
     let options = mtp_verifier_options(Vec::new());
     let hidden = model.final_norm.data().len();
@@ -6380,15 +6364,15 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
     for (name, text) in identity_corpus()? {
         let prompt = mtp_verifier_prompt_ids(&assets, &text)?;
         for suffix in [5usize, 17, 31] {
-            // Le cache de préfixe refuse une reprise dont le suffixe dépasse la
-            // moitié du prompt (repli à froid, plus rapide) : cas sauté ici, mais
-            // chaque taille de suffixe doit être exercée au moins une fois.
+            // The prefix cache refuses a resume whose suffix exceeds half of the
+            // prompt (cold fallback, faster): case skipped here, but
+            // each suffix size must be exercised at least once.
             if suffix * 2 > prompt.len() {
                 continue;
             }
             exercised.insert(suffix);
             let head = &prompt[..prompt.len() - suffix];
-            // AR : préfixe en cache, puis le prompt complet le reprend.
+            // AR: prefix in cache, then the full prompt resumes it.
             model.clear_prefix_cache();
             model.generate_greedy_cached_with_options(head, 1, &options)?;
             let mut ar = Vec::new();
@@ -6396,19 +6380,19 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
                 ar = model.generate_greedy_cached_with_options(&prompt, max_new, &options)?;
                 Ok(())
             })?;
-            // États AR après la même reprise partielle : pas mono-ligne.
+            // AR states after the same partial resume: single-row steps.
             model.clear_prefix_cache();
             model.generate_greedy_cached_with_options(head, 1, &options)?;
             let kv_bf16 = CausalDecoder::resident_kv_bf16(false, prompt.len());
             let mut cache = None;
-            traced(&format!("{name} {suffix} états AR"), suffix, &mut || {
+            traced(&format!("{name} {suffix} AR states"), suffix, &mut || {
                 cache = Some(model.prefill_cache_state(&prompt)?.0);
                 Ok(())
             })?;
             let mut cache =
                 cache.ok_or_else(|| InferError::Config("cache AR absent".to_string()))?;
             if !model.setup_resident_full_decode(&mut cache, max_new + 16, 16, kv_bf16)? {
-                return Err(InferError::Config("setup résident refusé".to_string()));
+                return Err(InferError::Config("resident setup refused".to_string()));
             }
             let mut ar_states = Vec::with_capacity(ar.len());
             for &token in &ar[..ar.len().saturating_sub(1)] {
@@ -6421,14 +6405,14 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
                         None,
                         None,
                     )?
-                    .ok_or_else(|| InferError::Config("pas mono indisponible".into()))?;
+                    .ok_or_else(|| InferError::Config("single step unavailable".into()))?;
                 ar_states.push(out.states.data().to_vec());
             }
             drop(cache);
             let mut sequence = prompt.clone();
             sequence.extend_from_slice(&ar);
             for &mode in &modes {
-                // Préfixe déposé par le mode lui-même (historique MTP, captures DFlash).
+                // Prefix deposited by the mode itself (MTP history, DFlash captures).
                 model.clear_prefix_cache();
                 run_mode(mode, head, 1)?;
                 VERIFY_RECORDER.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
@@ -6458,36 +6442,30 @@ fn greedy_identity_prefix_reuse_real_model() -> Result<()> {
                     hidden,
                     &mut tally,
                 );
-                eprintln!("réutilisation {name} suffixe {suffix} {mode}: {tally:?}");
+                eprintln!("reuse {name} suffix {suffix} {mode}: {tally:?}");
                 compared += tally.compared_rows;
                 if tally.first_token_divergence.is_some() || tally.state_mismatches > 0 {
-                    failures.push(format!("{name} suffixe {suffix} {mode}: {tally:?}"));
+                    failures.push(format!("{name} suffix {suffix} {mode}: {tally:?}"));
                 }
             }
         }
     }
     model.clear_prefix_cache();
-    assert!(
-        compared > 0,
-        "réutilisation de préfixe : aucune ligne comparée"
-    );
+    assert!(compared > 0, "prefix reuse: no row compared");
     assert_eq!(
         exercised.into_iter().collect::<Vec<_>>(),
         vec![5, 17, 31],
-        "réutilisation de préfixe : chaque suffixe doit être exercé (prompts trop courts ?)"
+        "prefix reuse: each suffix must be exercised (prompts too short?)"
     );
-    assert!(
-        failures.is_empty(),
-        "réutilisation de préfixe ≠ AR : {failures:#?}"
-    );
+    assert!(failures.is_empty(), "prefix reuse ≠ AR: {failures:#?}");
     Ok(())
 }
 
-/// Le branchement du prefill MTP doit être exercé par la génération : le repli
-/// calcule aussi les bons K/V, mais les matérialise sur CPU avant leur publication.
+/// The MTP prefill wiring must be exercised by the generation: the fallback
+/// also computes the right K/V, but materializes them on CPU before publishing them.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
     use crate::decode_resident::KvSegment;
 
@@ -6499,17 +6477,17 @@ fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
         let cache = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".into()))?;
+            .map_err(|_| InferError::Config("prefix cache poisoned".into()))?;
         cache
             .entries
             .iter()
             .find(|entry| entry.tokens == prompt)
             .and_then(|entry| entry.mtp_history.clone())
-            .ok_or_else(|| InferError::Config("historique MTP absent du préfixe".into()))
+            .ok_or_else(|| InferError::Config("MTP history absent from the prefix".into()))
     };
-    // Respecter la cible minimale du runtime (512) : les trois morceaux
-    // ouvrent Steel/NAX dès le premier bloc (342 > 256). Une cible
-    // artificielle de 32 force un repli per-op avant même le semis MTP.
+    // Respect the runtime minimum target (512): the three chunks
+    // open Steel/NAX from the first block (342 > 256). An
+    // artificial target of 32 forces a per-op fallback even before the MTP seed.
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || -> Result<()> {
         let mut emitted = Vec::new();
         let first = model.generate_greedy_mtp_streaming_with_options(
@@ -6531,7 +6509,7 @@ fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
             let segments = rows.segments();
             let [KvSegment::Shared(shared)] = segments.as_slice() else {
                 return Err(InferError::Config(
-                    "semis intégré non emprunté : historique MTP sur CPU".into(),
+                    "integrated seed not taken: MTP history on CPU".into(),
                 ));
             };
             assert_eq!(shared.len(), (prompt.len() - 1) * KV_DIM);
@@ -6553,7 +6531,7 @@ fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
             let ([KvSegment::Shared(before)], [KvSegment::Shared(after)]) =
                 (before.as_slice(), after.as_slice())
             else {
-                return Err(InferError::Config("historique MTP recopié sur CPU".into()));
+                return Err(InferError::Config("MTP history copied to CPU".into()));
             };
             assert_eq!(before.allocation_id(), after.allocation_id());
             assert_eq!(before.as_slice().as_ptr(), after.as_slice().as_ptr());
@@ -6562,11 +6540,11 @@ fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
     })
 }
 
-/// Le préfixe retient les buffers MTP figés ; prolonger ou tronquer la copie
-/// de travail ne réécrit aucune ligne publiée et ne matérialise pas de Vec.
+/// The prefix retains the frozen MTP buffers; extending or truncating the working
+/// copy rewrites no published row and materializes no Vec.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_seed_shared_prefix_keeps_allocations() -> Result<()> {
     use crate::metal_backend::{MetalExecutor, PrefillKvRows};
     let metal = MetalExecutor::new()?;
@@ -6591,7 +6569,7 @@ fn mtp_seed_shared_prefix_keeps_allocations() -> Result<()> {
     )?;
     let state = (model.empty_cache(), Tensor::row(vec![0.0])?);
     model.prefix_cache_put(&[0, 1, 2], &state, Some(&history), None)?;
-    // Un remplacement exact sans historique doit garder les mêmes segments.
+    // An exact replacement without history must keep the same segments.
     model.prefix_cache_put(&[0, 1, 2], &state, None, None)?;
     history.append(
         &Tensor::row(vec![9.0, 10.0])?,
@@ -6602,18 +6580,18 @@ fn mtp_seed_shared_prefix_keeps_allocations() -> Result<()> {
     let cache = model
         .prefix_cache
         .lock()
-        .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?;
+        .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
     let saved = cache
         .entries
         .first()
         .and_then(|entry| entry.mtp_history.as_ref())
-        .ok_or_else(|| InferError::Config("historique MTP absent du préfixe".to_string()))?;
+        .ok_or_else(|| InferError::Config("MTP history absent from the prefix".to_string()))?;
     assert_eq!(saved.len(), 2);
     for (rows, source) in [(&saved.keys, &k), (&saved.values, &v)] {
         let segments = rows.segments();
         let [crate::decode_resident::KvSegment::Shared(shared)] = segments.as_slice() else {
             return Err(InferError::Dimension(
-                "segment MTP recopié sur CPU".to_string(),
+                "MTP segment copied to CPU".to_string(),
             ));
         };
         assert_eq!(shared.allocation_id(), source.allocation_id());
@@ -6623,12 +6601,12 @@ fn mtp_seed_shared_prefix_keeps_allocations() -> Result<()> {
     Ok(())
 }
 
-/// Profondeurs MTP fixes 1 à 4 (cycle fusionné en D2, chemin général sinon) :
-/// la sortie greedy reste celle de l'AR, avec acceptations à chaque position et
-/// rejets, donc retour arrière du KV MTP exercé à chaque profondeur.
+/// Fixed MTP depths 1 to 4 (fused cycle at D2, general path otherwise):
+/// the greedy output stays that of AR, with acceptances at each position and
+/// rejections, so the MTP KV rollback is exercised at each depth.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     let (model, prompt) = mtp_sign_synthetic_model()?;
@@ -6644,25 +6622,25 @@ fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
             })?;
             let accepted = &output.stats.accepted_by_position;
             eprintln!(
-                "D{depth}: proposés={:?} acceptés={accepted:?}",
+                "D{depth}: proposed={:?} accepted={accepted:?}",
                 output.stats.proposed_by_position
             );
-            assert_eq!(output.tokens, ar, "D{depth} diverge de l'AR");
+            assert_eq!(output.tokens, ar, "D{depth} diverges from AR");
             assert!(
                 accepted.iter().take(depth).all(|&count| count > 0),
-                "D{depth} : une position de draft jamais acceptée ({accepted:?})"
+                "D{depth}: a draft position never accepted ({accepted:?})"
             );
-            assert!(output.stats.rejected > 0, "D{depth} : aucun rejet");
+            assert!(output.stats.rejected > 0, "D{depth}: no rejection");
         }
         Ok(())
     })
 }
 
-/// Bridage `--gpu-share` : la sortie greedy (AR et MTP D2) est celle du chemin
-/// non bridé, seul le temps change.
+/// `--gpu-share` throttling: the greedy output (AR and MTP D2) is that of the
+/// unthrottled path, only the time changes.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
     struct Reset;
     impl Drop for Reset {
@@ -6685,12 +6663,12 @@ fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
     };
     let normal = run(100)?;
     let throttled = run(50)?;
-    assert_eq!(throttled, normal, "le bridage ne doit changer aucun token");
-    // Bascule à chaud pendant la génération, comme le cédage automatique de
-    // `serve` : la part change entre deux command buffers, pas les tokens.
+    assert_eq!(throttled, normal, "throttling must not change any token");
+    // Hot switch during generation, like the automatic yielding of
+    // `serve`: the share changes between two command buffers, not the tokens.
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (done, flips) = (AtomicBool::new(false), AtomicUsize::new(0));
-    // Arrête la bascule même si la génération panique, sinon le scope attend.
+    // Stops the switch even if the generation panics, otherwise the scope waits.
     struct Stop<'a>(&'a AtomicBool);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
@@ -6713,28 +6691,25 @@ fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
     crate::set_gpu_duty_share(100);
     assert!(
         during >= 4,
-        "la part doit basculer pendant la génération ({during})"
+        "the share must switch during the generation ({during})"
     );
-    assert_eq!(
-        toggled?, normal,
-        "la bascule à chaud ne doit changer aucun token"
-    );
+    assert_eq!(toggled?, normal, "the hot switch must not change any token");
     Ok(())
 }
 
-/// Profondeur fixe 2 avec tête de draft u4 tirée du lm_head bf16 du tronc
-/// (`quantize_draft_lm_head_u4`, défaut des cibles bf16) : la vérification reste
-/// faite par le lm_head bf16, la sortie greedy est donc celle de l'AR.
+/// Fixed depth 2 with a u4 draft head drawn from the trunk's bf16 lm_head
+/// (`quantize_draft_lm_head_u4`, default for bf16 targets): verification is still
+/// done by the bf16 lm_head, so the greedy output is that of AR.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_d2_u4_draft_head_matches_ar_synthetic() -> Result<()> {
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     let (mut model, prompt) = mtp_sign_synthetic_model()?;
     let device = metal::Device::system_default()
         .ok_or_else(|| InferError::Config("device Metal absent".into()))?;
-    // Tête bf16 du tronc : même motif de signes que la fixture, plus un bruit
-    // hors des colonnes vues par la norme, pour que la quantification u4 arrondisse.
+    // Trunk bf16 head: same sign pattern as the fixture, plus noise
+    // outside the columns seen by the norm, so that u4 quantization rounds.
     let (hidden, vocab) = (model.final_norm.len(), 97);
     let mut head = vec![0.0_f32; vocab * hidden];
     for (i, value) in head.iter_mut().enumerate().skip(3 * hidden) {
@@ -6755,7 +6730,7 @@ fn mtp_d2_u4_draft_head_matches_ar_synthetic() -> Result<()> {
     )?;
     model.mtp_draft_lm_head = Some(
         mtp::quantize_draft_lm_head_u4(&model.lm_head)?
-            .ok_or_else(|| InferError::Config("tête u4 refusée".into()))?,
+            .ok_or_else(|| InferError::Config("u4 head refused".into()))?,
     );
     let options = GenerationOptions::default();
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || -> Result<()> {
@@ -6767,11 +6742,11 @@ fn mtp_d2_u4_draft_head_matches_ar_synthetic() -> Result<()> {
             model.generate_greedy_mtp_batched_with_options(&prompt, 48, &options, 2)
         })?;
         eprintln!(
-            "D2 u4 : proposés={:?} acceptés={:?}",
+            "D2 u4: proposed={:?} accepted={:?}",
             output.stats.proposed_by_position, output.stats.accepted_by_position
         );
-        assert_eq!(output.tokens, ar, "D2 + tête u4 diverge de l'AR");
-        assert!(output.stats.accepted > 0, "aucun draft accepté");
+        assert_eq!(output.tokens, ar, "D2 + u4 head diverges from AR");
+        assert!(output.stats.accepted > 0, "no draft accepted");
         Ok(())
     })
 }
@@ -6781,13 +6756,13 @@ pub(super) fn mtp_seed_synthetic_model() -> Result<(CausalDecoder, Vec<usize>)> 
     mtp_synthetic_model_with(|_| Ok(()))
 }
 
-/// Comme [`mtp_seed_synthetic_model`], logits restreints aux tokens 0 à 2 : la
-/// norme finale ne laisse passer que h₀ et h₁, et le lm_head donne `+h₀` au
-/// token 0, `−h₀` au token 1 et `−h₁` au token 2. Tronc et tête MTP partagent
-/// norme et lm_head mais pas leurs états cachés : le token 2 sort de façon
-/// irrégulière chez l'un ou l'autre. Avec ce poids `−1` (mesuré : `−0,5` et
-/// `−2` ne laissent que des acceptations ou que des rejets), chaque profondeur
-/// 1 à 4 voit des acceptations à toutes les positions et des rejets.
+/// Like [`mtp_seed_synthetic_model`], logits restricted to tokens 0 to 2: the
+/// final norm only lets h₀ and h₁ through, and the lm_head gives `+h₀` to
+/// token 0, `−h₀` to token 1 and `−h₁` to token 2. Trunk and MTP head share
+/// norm and lm_head but not their hidden states: token 2 comes out
+/// irregularly on one or the other. With this weight `−1` (measured: `−0.5` and
+/// `−2` leave only acceptances or only rejections), each depth
+/// 1 to 4 sees acceptances at all positions and rejections.
 #[cfg(gpu_metal)]
 fn mtp_sign_synthetic_model() -> Result<(CausalDecoder, Vec<usize>)> {
     mtp_synthetic_model_with(|weights| {
@@ -6820,8 +6795,8 @@ fn mtp_synthetic_model_with(
         num_key_value_heads: 2,
         head_dim: Some(256),
         rope_theta: Some(10_000_000.0),
-        // Le vérificateur dense batché exige une porte de sortie ; la
-        // projection Q porte donc Q et gate, dans le tronc comme dans MTP.
+        // The batched dense verifier requires an output gate; the
+        // Q projection therefore carries Q and gate, in the trunk as in MTP.
         attn_output_gate: true,
         ..CausalDecoderConfig::default()
     };
@@ -6830,7 +6805,7 @@ fn mtp_synthetic_model_with(
     let mut model = CausalDecoder::from_tensors(weights, config)?;
     let layer = &model.layers[0];
     let AttentionBlock::Full(attention) = &layer.attention else {
-        return Err(InferError::Config("fixture sans attention complète".into()));
+        return Err(InferError::Config("fixture without full attention".into()));
     };
     model.mtp = Some(MtpHead {
         pre_fc_norm_embedding: layer.input_norm.clone(),
@@ -6850,11 +6825,11 @@ fn mtp_synthetic_model_with(
             post_attention_norm: layer
                 .post_attention_norm
                 .clone()
-                .ok_or_else(|| InferError::Config("fixture sans norme MLP".into()))?,
+                .ok_or_else(|| InferError::Config("fixture without MLP norm".into()))?,
             mlp: layer
                 .mlp
                 .clone()
-                .ok_or_else(|| InferError::Config("fixture sans MLP".into()))?,
+                .ok_or_else(|| InferError::Config("fixture without MLP".into()))?,
         },
         norm: model.final_norm.clone(),
     });
@@ -6863,19 +6838,19 @@ fn mtp_synthetic_model_with(
     Ok((model, prompt))
 }
 
-/// Couvre le branchement réel, l'adoption, la copie sous contention, les
-/// préfixes chauds/étendus et le retour au contrat f32 forcé.
+/// Covers the real wiring, adoption, the copy under contention, the
+/// warm/extended prefixes and the return to the forced f32 contract.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
     use crate::decode_resident::{with_kv_format_override, KvFormat, KvSegment};
     assert!(decode_resident_full_enabled());
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     assert!(prefix_cache_enabled());
-    // POURQUOI : depuis bbe5b4f, un prompt à froid est calculé en deux temps
-    // (ancre alignée puis queue), donc l'historique MTP compte deux segments.
-    // Ce test vérifie le semis d'un seul tenant : reprises à la longueur exacte.
+    // WHY: since bbe5b4f, a cold prompt is computed in two steps
+    // (aligned anchor then tail), so the MTP history counts two segments.
+    // This test checks the single-piece seed: resumes at the exact length.
     let (model, prompt) =
         crate::runtime_flags::with_prefix_align_for_test(None, mtp_seed_synthetic_model)?;
     let capacity = prompt.len() + 16;
@@ -6903,7 +6878,7 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
             let mtp = &cache
                 .resident
                 .as_ref()
-                .expect("arène")
+                .expect("arena")
                 .mtp
                 .as_ref()
                 .expect("MTP")
@@ -6911,7 +6886,7 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
             let copy = &concurrent
                 .resident
                 .as_ref()
-                .expect("arène")
+                .expect("arena")
                 .mtp
                 .as_ref()
                 .expect("MTP")
@@ -6923,7 +6898,9 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
             ] {
                 let segments = rows.segments();
                 let [KvSegment::SharedBf16(view)] = segments.as_slice() else {
-                    return Err(InferError::Config("semis bf16 intégré non exercé".into()));
+                    return Err(InferError::Config(
+                        "integrated bf16 seed not exercised".into(),
+                    ));
                 };
                 assert_eq!(view.buffer().contents(), adopted.buffer().contents());
                 assert_ne!(view.buffer().contents(), copied.buffer().contents());
@@ -6933,8 +6910,8 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
                 );
                 assert_eq!(rows.capacity_bytes_unseen(&mut seen), capacity * 512 * 2);
             }
-            // Le cache de préfixe doit conserver ces mêmes allocations.
-            let prefixes = model.prefix_cache.lock().expect("préfixe");
+            // The prefix cache must keep these same allocations.
+            let prefixes = model.prefix_cache.lock().expect("prefix");
             let saved = prefixes.entries[0]
                 .mtp_history
                 .as_ref()
@@ -6956,7 +6933,7 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
                 for warm in [false, true] {
                     let output = model
                         .generate_greedy_mtp_batched_with_options(&prompt, 8, &options, depth)?;
-                    assert_eq!(output.tokens, ar, "D{depth}, chaud={warm}");
+                    assert_eq!(output.tokens, ar, "D{depth}, warm={warm}");
                     assert_eq!(
                         output.stats.reused_prefix_tokens,
                         if warm { prompt.len() } else { 0 }
@@ -6969,14 +6946,14 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
                 let ar = model.generate_greedy_cached_with_options(&extended, 8, &options)?;
                 assert_eq!(output.tokens, ar, "D{depth}, extension");
             }
-            // Remettre une entrée bf16, puis exiger une reconstruction f32.
+            // Put back a bf16 entry, then require an f32 rebuild.
             model.clear_prefix_cache();
             model.generate_greedy_mtp_batched_with_options(&prompt, 8, &options, 1)?;
             with_kv_format_override(KvFormat::F32, || -> Result<()> {
                 let output =
                     model.generate_greedy_mtp_batched_with_options(&prompt, 8, &options, 1)?;
                 assert_eq!(output.stats.reused_prefix_tokens, 0);
-                let prefixes = model.prefix_cache.lock().expect("préfixe");
+                let prefixes = model.prefix_cache.lock().expect("prefix");
                 let saved = prefixes.entries[0]
                     .mtp_history
                     .as_ref()
@@ -6995,8 +6972,8 @@ fn mtp_bf16_history_generation_adoption_and_f32_fallback() -> Result<()> {
 
 const GUARD_LIMIT: u64 = 1 << 30;
 
-/// Qwen dense synthétique à une couche kv_dim 512, sans exécuteur Metal : les
-/// prefills passent par leurs replis per-op. En bf16, 2 Kio de K/V par token.
+/// Synthetic dense Qwen with one kv_dim 512 layer, without a Metal executor: the
+/// prefills go through their per-op fallbacks. In bf16, 2 KiB of K/V per token.
 #[cfg(gpu_metal)]
 fn guarded_cpu_model() -> Result<CausalDecoder> {
     let config = CausalDecoderConfig {
@@ -7010,8 +6987,8 @@ fn guarded_cpu_model() -> Result<CausalDecoder> {
     CausalDecoder::from_tensors(resident_bf16_qwen_weights(97, 64, true)?, config)
 }
 
-/// Garde de plafond [`GUARD_LIMIT`] dont il ne reste que 64 Kio, moins que
-/// les 96 Kio de K/V d'un prompt de 48 tokens ; `free` rend tout le budget.
+/// Cap guard [`GUARD_LIMIT`] of which only 64 KiB remain, less than
+/// the 96 KiB of K/V of a 48-token prompt; `free` returns the whole budget.
 #[cfg(gpu_metal)]
 fn tight_guard() -> (MemoryGuard, impl Fn()) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -7030,7 +7007,7 @@ fn tight_guard() -> (MemoryGuard, impl Fn()) {
     (guard, move || footprint.store(0, Ordering::SeqCst))
 }
 
-/// Repli per-op à froid du prefill MTP : contrôlé avant d'allouer son K/V.
+/// Cold per-op fallback of the MTP prefill: checked before allocating its K/V.
 #[cfg(gpu_metal)]
 #[test]
 fn memory_guard_refuses_cold_mtp_prefill_fallback() -> Result<()> {
@@ -7040,14 +7017,14 @@ fn memory_guard_refuses_cold_mtp_prefill_fallback() -> Result<()> {
     let prompt: Vec<usize> = (0..48).map(|token| token * 11 % 97).collect();
     let refused = model.prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true));
     assert!(matches!(refused, Err(InferError::MemoryGuard(_))));
-    // Sous budget, le même repli n'est pas refusé par la garde.
+    // Under budget, the same fallback is not refused by the guard.
     free();
     let accepted = model.prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true));
     assert!(!matches!(accepted, Err(InferError::MemoryGuard(_))));
     Ok(())
 }
 
-/// Repli per-op à froid du prefill DFlash à captures : même contrôle.
+/// Cold per-op fallback of the DFlash prefill with captures: same check.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
 fn memory_guard_refuses_cold_dflash_prefill_fallback() -> Result<()> {
@@ -7063,9 +7040,9 @@ fn memory_guard_refuses_cold_dflash_prefill_fallback() -> Result<()> {
     Ok(())
 }
 
-/// La garde ne budgète que le K/V réellement alloué : un prefill à froid qui
-/// ne tient pas est refusé, mais un hit exact du cache de préfixe et un
-/// suffixe court sur un gros préfixe déjà dans l'empreinte passent.
+/// The guard only budgets the K/V actually allocated: a cold prefill that
+/// does not fit is refused, but an exact prefix cache hit and a
+/// short suffix on a large prefix already in the footprint pass.
 #[cfg(gpu_metal)]
 #[test]
 fn memory_guard_budgets_only_cold_prefill_kv() -> Result<()> {
@@ -7080,7 +7057,7 @@ fn memory_guard_budgets_only_cold_prefill_kv() -> Result<()> {
     };
     let mut model = CausalDecoder::from_tensors(resident_bf16_qwen_weights(97, 64, true)?, config)?;
     let prompt: Vec<usize> = (0..48).map(|token| token * 7 % 97).collect();
-    // Une couche kv_dim 512 en bf16 : 2 Kio par token, 96 Kio pour le prompt.
+    // One kv_dim 512 layer in bf16: 2 KiB per token, 96 KiB for the prompt.
     const LIMIT: u64 = 1 << 30;
     let footprint = Arc::new(AtomicU64::new(0));
     let probe = Arc::clone(&footprint);
@@ -7094,17 +7071,17 @@ fn memory_guard_budgets_only_cold_prefill_kv() -> Result<()> {
         },
         Arc::new(move || Some(probe.load(Ordering::SeqCst))),
     );
-    // Préfixe chargé, cache de préfixe peuplé, hors garde.
+    // Prefix loaded, prefix cache populated, outside the guard.
     let (_, cold_logits) = model.prefill_cache(&prompt)?;
     let mut state = model.prefill_prompt_state_uncached(&prompt)?;
-    // L'empreinte simule un gros préfixe déjà résident : il reste 64 Kio,
-    // moins que le K/V du prompt entier.
+    // The footprint simulates a large prefix already resident: 64 KiB remain,
+    // less than the K/V of the whole prompt.
     footprint.store(LIMIT - (64 << 10), Ordering::SeqCst);
     model.memory_guard = Some(guard);
     let refused = model.prefill_cache_uncached(&prompt);
     assert!(
         matches!(refused, Err(InferError::MemoryGuard(_))),
-        "prefill à froid hors budget accepté"
+        "cold prefill over budget accepted"
     );
     let (_, hit_logits) = model.prefill_cache(&prompt)?;
     assert_eq!(hit_logits.data(), cold_logits.data());
@@ -7113,11 +7090,11 @@ fn memory_guard_budgets_only_cold_prefill_kv() -> Result<()> {
     Ok(())
 }
 
-/// La copie MTP refuse après l'installation du tronc : tous ses claims
-/// doivent être rendus, et le refus doit rester un repli, pas une erreur.
+/// The MTP copy refuses after the trunk is installed: all its claims
+/// must be returned, and the refusal must stay a fallback, not an error.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_bf16_busy_claim_memory_guard_cleans_setup() -> Result<()> {
     use crate::decode_resident::{with_kv_format_override, KvFormat};
     use crate::metal_backend::InPlaceClaim;
@@ -7130,11 +7107,11 @@ fn mtp_bf16_busy_claim_memory_guard_cleans_setup() -> Result<()> {
                     model.prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true))
                 })
             })?;
-            let keys = history.keys.adoptable_bf16_prefix().expect("semis bf16");
-            let values = history.values.adoptable_bf16_prefix().expect("semis bf16");
-            let claim = InPlaceClaim::try_after([keys, values]).expect("claim MTP libre");
-            // Le tronc f32 impose une copie : estimation et copie passent,
-            // puis la copie MTP sous claim occupé épuise le budget.
+            let keys = history.keys.adoptable_bf16_prefix().expect("bf16 seed");
+            let values = history.values.adoptable_bf16_prefix().expect("bf16 seed");
+            let claim = InPlaceClaim::try_after([keys, values]).expect("free MTP claim");
+            // The f32 trunk forces a copy: estimate and copy pass,
+            // then the MTP copy under an occupied claim exhausts the budget.
             assert_eq!(cache.layers.len(), 1);
             assert!(!cache.layers[0].keys.has_bf16());
             let probes = Arc::new(AtomicUsize::new(0));
@@ -7182,11 +7159,11 @@ fn mtp_bf16_busy_claim_memory_guard_cleans_setup() -> Result<()> {
     })
 }
 
-/// Refus réel de la garde APRÈS semis bf16, à froid et après extension.
-/// Compare le triplet reconstruit et la génération, émission précoce comprise.
+/// Real refusal of the guard AFTER the bf16 seed, cold and after extension.
+/// Compares the rebuilt triplet and the generation, early emission included.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
     use crate::decode_resident::{with_kv_format_override, KvFormat};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7198,16 +7175,13 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
     let (mut model, prompt) = mtp_seed_synthetic_model()?;
     let mut extended = prompt.clone();
     extended.extend_from_slice(&[3, 7, 11]);
-    // L'extension de trois tokens reprend l'ancre du premier prompt quand
-    // le prefill exige une queue minimale. En mode exact, elle le reprend entier.
+    // The three-token extension resumes the anchor of the first prompt when
+    // the prefill requires a minimal tail. In exact mode, it resumes it whole.
     let warm_reuse = match model.prefix_resume_align() {
         Some((align, tail)) => prompt.len().saturating_sub(tail) / align * align,
         None => prompt.len(),
     };
-    assert!(
-        warm_reuse > 0,
-        "la fixture chaude doit reprendre un préfixe"
-    );
+    assert!(warm_reuse > 0, "the warm fixture must resume a prefix");
     let options = GenerationOptions::default();
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || {
         with_kv_format_override(KvFormat::Bf16, || -> Result<()> {
@@ -7248,13 +7222,13 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                     let (cache, state, history, reused) = seed()?;
                     assert_eq!(reused, if warm { warm_reuse } else { 0 });
                     assert!(history.keys.has_bf16() && history.values.has_bf16());
-                    // Refuser l'arène, mais autoriser le K/V du prefill de repli.
-                    // Un plafond de 1 octet refuse aussi ce second chemin et ne
-                    // teste donc pas une reconstruction réussie. La garde du
-                    // prefill est rappelée après retrait des préfixes bf16.
-                    // Simuler une empreinte au plafond tant que ces préfixes
-                    // sont publiés, puis libérée après leur retrait : même une
-                    // arène qui adopte ses K/V doit refuser ses petits scratchs.
+                    // Refuse the arena, but allow the K/V of the fallback prefill.
+                    // A cap of 1 byte also refuses this second path and therefore does not
+                    // test a successful rebuild. The prefill guard
+                    // is called again after the bf16 prefixes are removed.
+                    // Simulate a footprint at the cap while these prefixes
+                    // are published, then released after their removal: even an
+                    // arena that adopts its K/V must refuse its small scratches.
                     let fallback_cap = model.cold_prefill_kv_bytes(target.len()).max(1);
                     let prefixes = model.prefix_cache.clone();
                     let refusals = Arc::new(AtomicUsize::new(0));
@@ -7270,20 +7244,20 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                             metal_cap: None,
                         },
                         Arc::new(move || {
-                            let prefixes = prefixes.lock().expect("préfixe");
+                            let prefixes = prefixes.lock().expect("prefix");
                             let bf16 = prefixes.entries.iter().any(|entry| {
                                 entry
                                     .mtp_history
                                     .as_ref()
                                     .is_some_and(|h| h.keys.has_bf16() && h.values.has_bf16())
                             });
-                            formats.lock().expect("formats du probe").push(bf16);
+                            formats.lock().expect("probe formats").push(bf16);
                             observed.fetch_add(1, Ordering::SeqCst);
                             Some(if bf16 { fallback_cap } else { 0 })
                         }),
                     ));
-                    // Un état sentinelle détecte la conservation accidentelle du
-                    // premier final_state, même si les deux prefills coïncident.
+                    // A sentinel state detects accidental retention of the
+                    // first final_state, even if the two prefills coincide.
                     let stale_state = Tensor::row(vec![f32::NAN; state.data().len()])?;
                     let (rebuilt, final_state, history) = model.prepare_mtp_decode(
                         target,
@@ -7293,15 +7267,15 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                         (cache, stale_state, Some(history)),
                     )?;
                     let first_phase_probes = refusals.load(Ordering::SeqCst);
-                    let formats = probe_formats.lock().expect("formats du probe");
+                    let formats = probe_formats.lock().expect("probe formats");
                     assert!(
                         formats.len() >= 2,
-                        "setup puis prefill de repli : {formats:?}"
+                        "setup then fallback prefill: {formats:?}"
                     );
-                    assert_eq!(formats.first(), Some(&true), "refus après semis bf16");
+                    assert_eq!(formats.first(), Some(&true), "refusal after bf16 seed");
                     assert!(
                         formats[1..].iter().all(|bf16| !bf16),
-                        "préfixes retirés avant repli : {formats:?}"
+                        "prefixes removed before fallback: {formats:?}"
                     );
                     drop(formats);
                     assert_eq!(final_state.data(), reference_state.data());
@@ -7316,7 +7290,7 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                             expected.values.snapshot_segments()
                         );
                     }
-                    let history = history.expect("historique reconstruit");
+                    let history = history.expect("rebuilt history");
                     assert!(!history.keys.has_bf16() && !history.values.has_bf16());
                     assert_eq!(
                         history.keys.snapshot_segments(),
@@ -7344,9 +7318,9 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                     let observed = refusals.clone();
                     let emissions = Arc::new(AtomicUsize::new(0));
                     let before_setup = emissions.clone();
-                    // NOTE: l'extension du préfixe peut aussi tenter le résident
-                    // pendant le prefill, avant toute émission ; seul le dernier
-                    // refus est celui du setup MTP après le premier token.
+                    // NOTE: the prefix extension may also try the resident path
+                    // during the prefill, before any emission; only the last
+                    // refusal is that of the MTP setup after the first token.
                     let contexts = Arc::new(Mutex::new(Vec::new()));
                     let seen = contexts.clone();
                     model.memory_guard = Some(MemoryGuard::from_limits(
@@ -7361,7 +7335,7 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                             let bf16 =
                                 prefixes
                                     .lock()
-                                    .expect("préfixe")
+                                    .expect("prefix")
                                     .entries
                                     .iter()
                                     .any(|entry| {
@@ -7406,23 +7380,20 @@ fn mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once() -> Result<()> {
                     assert_eq!(
                         contexts.last().copied(),
                         Some((1, false)),
-                        "prefill de repli après retrait du préfixe bf16, sans réémission"
+                        "fallback prefill after removal of the bf16 prefix, without re-emission"
                     );
                     assert_eq!(
                         output.stats.reused_prefix_tokens,
                         if warm { warm_reuse } else { 0 }
                     );
                     assert_eq!(output.tokens, ar, "D{depth}, extension={warm}");
-                    assert_eq!(
-                        emitted, output.tokens,
-                        "chaque position émise une seule fois"
-                    );
-                    let prefixes = model.prefix_cache.lock().expect("préfixe");
+                    assert_eq!(emitted, output.tokens, "each position emitted only once");
+                    let prefixes = model.prefix_cache.lock().expect("prefix");
                     let saved = prefixes
                         .entries
                         .iter()
                         .find(|entry| entry.tokens == *target)
-                        .expect("préfixe reconstruit");
+                        .expect("rebuilt prefix");
                     assert_eq!(saved.final_state.data(), reference_state.data());
                     assert!(prefixes.entries.iter().all(|entry| entry
                         .mtp_history
@@ -7444,19 +7415,19 @@ fn mtp_f32_fallback_discards_all_bf16_prefix_references_cpu() -> Result<()> {
     let mut bf16 = LayerKvCache::default();
     bf16.keys.push_owned_bf16(vec![0x3f80]);
     bf16.values.push_owned_bf16(vec![0x4000]);
-    // Entrées de branches différentes partageant le même historique compact.
+    // Entries of different branches sharing the same compact history.
     model.prefix_cache_put(&[1, 2], &state, Some(&bf16), None)?;
     model.prefix_cache_put(&[1, 3], &state, Some(&bf16), None)?;
     let f32 = LayerKvCache::default();
     model.prefix_cache_put(&[4, 5], &state, Some(&f32), None)?;
     model.discard_bf16_mtp_prefixes()?;
-    let prefixes = model.prefix_cache.lock().expect("préfixe");
+    let prefixes = model.prefix_cache.lock().expect("prefix");
     assert_eq!(prefixes.entries.len(), 1);
     assert_eq!(prefixes.entries[0].tokens, [4, 5]);
     Ok(())
 }
 
-/// Une entrée compacte est un état résident, jamais un oracle f32 de draft.
+/// A compact entry is a resident state, never an f32 draft oracle.
 #[test]
 fn mtp_bf16_prefix_compatibility_and_shared_accounting_cpu() -> Result<()> {
     let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
@@ -7473,7 +7444,7 @@ fn mtp_bf16_prefix_compatibility_and_shared_accounting_cpu() -> Result<()> {
     super::mtp_history::with_storage(Some(16), || -> Result<()> {
         let (_, _, hit, _) = model
             .prefix_cache_hit(&[1, 2], true, usize::MAX)?
-            .expect("préfixe bf16");
+            .expect("bf16 prefix");
         let hit = hit.expect("historique");
         let mut seen = std::collections::HashSet::new();
         assert_eq!(
@@ -7495,7 +7466,7 @@ fn mtp_bf16_prefix_compatibility_and_shared_accounting_cpu() -> Result<()> {
         );
         Ok(())
     })?;
-    // Un historique f32 reste réutilisable dans les deux contrats.
+    // An f32 history stays reusable in both contracts.
     history.keys = kv_rows::KvRows::default();
     history.values = kv_rows::KvRows::default();
     history.keys.push_owned(vec![1.000_001, -0.0]);
@@ -7503,7 +7474,7 @@ fn mtp_bf16_prefix_compatibility_and_shared_accounting_cpu() -> Result<()> {
     model.prefix_cache_put(&[1, 2], &state, Some(&history), None)?;
     let (_, _, hit, _) = model
         .prefix_cache_hit(&[1, 2], true, usize::MAX)?
-        .expect("préfixe f32");
+        .expect("f32 prefix");
     let hit = hit.expect("historique");
     assert_eq!(
         hit.keys.snapshot_segments(),
@@ -7516,31 +7487,31 @@ fn mtp_bf16_prefix_compatibility_and_shared_accounting_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Validation explicite sur poids locaux : taille configurable pour 4k/32k/256k.
-/// Aucune recherche ni acquisition de modèle ; absence de paramètres = échec.
+/// Explicit validation on local weights: configurable size for 4k/32k/256k.
+/// No model search or acquisition; missing parameters = failure.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
-#[ignore = "requiert Metal et un modèle MTP local explicitement fourni"]
+#[ignore = "requires Metal and an explicitly provided local MTP model"]
 fn mtp_bf16_real_greedy_ids_and_memory() -> Result<()> {
     assert!(decode_resident_full_enabled());
     assert!(prefix_cache_enabled());
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     assert_eq!(crate::decode_resident::kv_element_bytes(true), 2);
     let dir = mtp_verifier_model_dir()
-        .ok_or_else(|| InferError::Config("modèle local MTP requis".into()))?;
+        .ok_or_else(|| InferError::Config("local MTP model required".into()))?;
     let assets = crate::ModelAssets::load_local(&dir)?;
     let _sidecar = assets
         .mtp
         .path
         .as_ref()
-        .ok_or_else(|| InferError::Config("sidecar MTP local requis".into()))?;
+        .ok_or_else(|| InferError::Config("local MTP sidecar required".into()))?;
     let model = crate::load_causal_decoder(&assets)?
         .with_metal_runtime()?
         .with_mtp_weights(&assets.mtp)?;
     let number = |name: &str, default| -> Result<usize> {
         std::env::var(name).ok().map_or(Ok(default), |s| {
             s.parse()
-                .map_err(|_| InferError::Config(format!("{name} invalide")))
+                .map_err(|_| InferError::Config(format!("{name} invalid")))
         })
     };
     let count = number("SARAGOSSA_MTP_VALIDATION_TOKENS", 4096)?;
@@ -7564,26 +7535,26 @@ fn mtp_bf16_real_greedy_ids_and_memory() -> Result<()> {
     for warm in [false, true] {
         let output =
             model.generate_greedy_mtp_batched_with_options(&prompt, generated, &options, depth)?;
-        assert_eq!(output.tokens, ar, "greedy AR ≠ MTP, D{depth}, chaud={warm}");
+        assert_eq!(output.tokens, ar, "greedy AR ≠ MTP, D{depth}, warm={warm}");
         assert_eq!(
             output.stats.reused_prefix_tokens,
             if warm { count } else { 0 }
         );
-        let prefixes = model.prefix_cache.lock().expect("préfixe");
+        let prefixes = model.prefix_cache.lock().expect("prefix");
         let history = prefixes
             .entries
             .iter()
             .find(|e| e.tokens == prompt)
             .and_then(|e| e.mtp_history.as_ref())
-            .expect("historique committed publié");
+            .expect("committed history published");
         assert!(history.keys.has_bf16() && history.values.has_bf16());
         let mut seen = std::collections::HashSet::new();
         let bytes = history.keys.capacity_bytes_unseen(&mut seen)
             + history.values.capacity_bytes_unseen(&mut seen);
-        let kv_dim = history.kv_dim.expect("dimension KV");
+        let kv_dim = history.kv_dim.expect("KV dimension");
         let f32_bytes = (count - 1) * kv_dim * 2 * size_of::<f32>();
-        eprintln!("MTP prompt={count} D{depth} chaud={warm}: historique={bytes} octets, ancien f32={f32_bytes}, ids={:?}", output.tokens);
-        assert!(bytes < f32_bytes, "historique compact attendu");
+        eprintln!("MTP prompt={count} D{depth} warm={warm}: history={bytes} bytes, old f32={f32_bytes}, ids={:?}", output.tokens);
+        assert!(bytes < f32_bytes, "compact history expected");
     }
     Ok(())
 }
@@ -7600,7 +7571,7 @@ fn gemma4_proportional_cpu_paths_match_independent_oracle() -> Result<()> {
     input[0] = 1.0;
     let x = Tensor::from_vec(vec![rows, heads * head_dim], input.clone())?;
     let weight = Tensor::from_vec(vec![head_dim], vec![1.0; head_dim])?;
-    // Gemma global 0.25 et 0.5, sliding complet, Qwen partiel.
+    // Gemma global 0.25 and 0.5, full sliding, partial Qwen.
     for (rotated_dims, rotation_dim, theta) in [
         (128, 512, 1_000_000.0),
         (256, 512, 1_000_000.0),
@@ -7681,7 +7652,7 @@ fn gemma4_explicit_rope_parameters_reach_decoder() -> Result<()> {
             "sliding_attention": {"rope_theta": 20000.0}
         }
     }))
-    .expect("invariant: JSON de test valide");
+    .expect("invariant: valid test JSON");
     let resolved = raw.resolve()?;
     let config = CausalDecoderConfig::from(&resolved);
     let full = LayerPlan::build(&config, 1).resident;
@@ -7701,7 +7672,7 @@ fn prefix_cache_purge_recovers_poisoned_mutex() -> Result<()> {
     let entry = |token| PrefixCacheEntry {
         tokens: vec![token],
         cache: model.empty_cache(),
-        final_state: Tensor::row(vec![0.0]).expect("invariant: ligne non vide"),
+        final_state: Tensor::row(vec![0.0]).expect("invariant: non-empty row"),
         mtp_history: None,
         captures: None,
         #[cfg(gpu_metal)]
@@ -7713,8 +7684,8 @@ fn prefix_cache_purge_recovers_poisoned_mutex() -> Result<()> {
         });
         if poisoned {
             let result = std::panic::catch_unwind(|| {
-                let _guard = cache.lock().expect("invariant: mutex neuf");
-                panic!("empoisonnement volontaire du cache");
+                let _guard = cache.lock().expect("invariant: fresh mutex");
+                panic!("deliberate cache poisoning");
             });
             assert!(result.is_err());
             assert!(cache.is_poisoned());
@@ -7734,18 +7705,18 @@ fn prefix_cache_purge_recovers_poisoned_mutex() -> Result<()> {
     Ok(())
 }
 
-/// Alternance du routage par classe de prompt sur un même décodeur, cache de
-/// préfixe actif : DFlash (tour 1), MTP sur l'entrée DFlash (tour 2), DFlash
-/// sur l'entrée MTP (tour 3), sous 16k et au-delà. Chaque tour égale l'AR non
-/// caché ; l'historique MTP semé sur GPU par le prefill DFlash (captures et
-/// semis fusionnés) égale, à la tolérance du semis, celui de la référence
-/// semée depuis les états normés de toutes les positions ; le tour MTP reprend
-/// tout le tour 1 avec cet historique et le tour DFlash trouve une entrée avec
-/// captures, donc aucun prefill complet. Requiert
-/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` (sidecar MTP) et
-/// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`, routage et cache de préfixe actifs.
+/// Alternation of the routing by prompt class on a single decoder, prefix
+/// cache active: DFlash (turn 1), MTP on the DFlash entry (turn 2), DFlash
+/// on the MTP entry (turn 3), under 16k and beyond. Each turn equals uncached
+/// AR; the MTP history seeded on GPU by the DFlash prefill (captures and
+/// fused seed) equals, to the seed tolerance, that of the reference
+/// seeded from the normed states of all positions; the MTP turn resumes
+/// all of turn 1 with this history and the DFlash turn finds an entry with
+/// captures, hence no full prefill. Requires
+/// `SARAGOSSA_RUST_MTP_VERIFIER_TEST_MODEL` (MTP sidecar) and
+/// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`, routing and prefix cache active.
 #[test]
-#[ignore = "modèle réel + sidecar MTP + draft DFlash requis"]
+#[ignore = "real model + MTP sidecar + DFlash draft required"]
 #[cfg(all(gpu_metal, feature = "devtools"))]
 fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
     let Some(model_dir) = mtp_verifier_model_dir() else {
@@ -7755,7 +7726,7 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
         || !crate::runtime_flags::spec_route_enabled()
         || !prefix_cache_enabled()
     {
-        eprintln!("skip alternance : drafter absent, routage ou cache de préfixe coupé");
+        eprintln!("skip alternation: drafter absent, routing or prefix cache disabled");
         return Ok(());
     }
     let assets = crate::ModelAssets::load_local(&model_dir)?;
@@ -7763,14 +7734,14 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
         .mtp
         .path
         .clone()
-        .ok_or_else(|| InferError::Config("sidecar MTP requis".to_string()))?;
+        .ok_or_else(|| InferError::Config("MTP sidecar required".to_string()))?;
     let model = crate::load_causal_decoder(&assets)?
         .with_metal_runtime()?
         .with_mtp_weights(&assets.mtp)?
         .with_dflash_draft_from_env(&assets.config)?;
     let draft = model
         .dflash_draft()
-        .ok_or_else(|| InferError::Config("drafter non chargé".to_string()))?
+        .ok_or_else(|| InferError::Config("drafter not loaded".to_string()))?
         .clone();
     let layer_ids = draft.info.target_layer_ids.clone();
     let keep_rows =
@@ -7783,7 +7754,7 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
             .into_iter()
             .map(|id| {
                 usize::try_from(id)
-                    .map_err(|_| InferError::Dimension(format!("token id hors plage: {id}")))
+                    .map_err(|_| InferError::Dimension(format!("token id out of range: {id}")))
             })
             .collect()
     };
@@ -7810,42 +7781,42 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
         )?;
         assert!(
             (min_len..=max_len).contains(&p1.len()),
-            "longueur {}",
+            "length {}",
             p1.len()
         );
         let turn1 = model.generate_greedy_mtp_routed(&p1, 24, &options, 2, true, |_| true)?;
-        assert_eq!(turn1.tokens, ar(&p1)?, "tour DFlash {}", p1.len());
+        assert_eq!(turn1.tokens, ar(&p1)?, "DFlash turn {}", p1.len());
         let seeded = model
             .prefix_cache
             .lock()
-            .map_err(|_| InferError::Config("cache préfixe empoisonné".to_string()))?
+            .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?
             .entries
             .iter()
             .find(|entry| entry.tokens == p1)
             .and_then(|entry| entry.mtp_history.clone())
-            .ok_or_else(|| InferError::Config("entrée DFlash sans historique MTP".to_string()))?;
+            .ok_or_else(|| InferError::Config("DFlash entry without MTP history".to_string()))?;
         let (_, final_states, _) =
             model.prefill_cache_state_with_layer_capture_all(&p1, &layer_ids, keep_rows, true)?;
         let reference = model.dflash_switch_mtp_history(&p1, &final_states)?;
-        assert_eq!(seeded.len(), p1.len() - 1, "historique semé incomplet");
+        assert_eq!(seeded.len(), p1.len() - 1, "seeded history incomplete");
         assert_eq!(seeded.len(), reference.len());
         for (label, gpu, cpu) in [
             ("K", seeded.keys.to_vec(), reference.keys.to_vec()),
             ("V", seeded.values.to_vec(), reference.values.to_vec()),
         ] {
-            assert_eq!(gpu.len(), cpu.len(), "longueur {label}");
+            assert_eq!(gpu.len(), cpu.len(), "length {label}");
             let scale = cpu.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
             let max_err = cpu
                 .iter()
                 .zip(&gpu)
                 .fold(0.0f32, |acc, (a, b)| acc.max((a - b).abs()));
             eprintln!(
-                "historique semé {label} prompt={} : max_abs={scale:e} max_err={max_err:e}",
+                "seeded history {label} prompt={}: max_abs={scale:e} max_err={max_err:e}",
                 p1.len()
             );
             assert!(
                 gpu.iter().all(|value| value.is_finite()) && max_err <= 5e-3 * scale,
-                "historique {label} : dérive {max_err:e} / {scale:e}"
+                "history {label}: drift {max_err:e} / {scale:e}"
             );
         }
         let mut p2 = p1.clone();
@@ -7854,10 +7825,10 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
             "<|im_end|>\n<|im_start|>user\nRaconte la journée en prose.<|im_end|>\n<|im_start|>assistant\n",
         )?);
         let turn2 = model.generate_greedy_mtp_routed(&p2, 24, &options, 2, false, |_| true)?;
-        assert_eq!(turn2.tokens, ar(&p2)?, "tour MTP {}", p2.len());
+        assert_eq!(turn2.tokens, ar(&p2)?, "MTP turn {}", p2.len());
         assert!(
             turn2.stats.reused_prefix_tokens >= p1.len(),
-            "tour MTP sans reprise de l'entrée DFlash : {} sur {}",
+            "MTP turn without resume of the DFlash entry: {} of {}",
             turn2.stats.reused_prefix_tokens,
             p1.len()
         );
@@ -7866,18 +7837,18 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
         p3.extend(encode(
             "<|im_end|>\n<|im_start|>user\nÉcris maintenant le code complet.<|im_end|>\n<|im_start|>assistant\n",
         )?);
-        // Le hit avec captures est ce que le tour DFlash lit en premier : s'il
-        // échoue, le tour 3 refait un prefill complet.
+        // The hit with captures is what the DFlash turn reads first: if it
+        // fails, turn 3 redoes a full prefill.
         let hit = model.prefix_cache_get_with_captures(&p3, &layer_ids, keep_rows)?;
         assert!(
             hit.is_some(),
-            "tour DFlash sans entrée à captures : prefill complet ({})",
+            "DFlash turn without an entry with captures: full prefill ({})",
             p3.len()
         );
         let turn3 = model.generate_greedy_mtp_routed(&p3, 24, &options, 2, true, |_| true)?;
-        assert_eq!(turn3.tokens, ar(&p3)?, "tour DFlash après MTP {}", p3.len());
+        assert_eq!(turn3.tokens, ar(&p3)?, "DFlash turn after MTP {}", p3.len());
         eprintln!(
-            "alternance prompt={} : MTP reprend {} tokens, DFlash reprend l'entrée MTP",
+            "alternation prompt={}: MTP resumes {} tokens, DFlash resumes the MTP entry",
             p1.len(),
             turn2.stats.reused_prefix_tokens
         );
@@ -7887,8 +7858,8 @@ fn spec_route_alternation_reuses_prefix_real_model() -> Result<()> {
 
 #[test]
 fn llama3_rotations_use_scaled_table_at_long_positions() {
-    // Llama 3.2 1B : d64, θ 5e5, llama3 ×32. Le cache de rotations ne doit
-    // jamais servir la table non scalée à la même (θ, dim, position).
+    // Llama 3.2 1B: d64, θ 5e5, llama3 ×32. The rotation cache must
+    // never serve the unscaled table for the same (θ, dim, position).
     let llama3 = crate::rope::Llama3RopeScaling {
         factor: 32.0,
         low_freq_factor: 1.0,
@@ -7908,10 +7879,10 @@ fn llama3_rotations_use_scaled_table_at_long_positions() {
     let table = crate::rope::inv_freq_scaled(64, 500_000.0, Some(llama3));
     for position in [0_usize, 1, 8191, 8192, 30_000, 131_071] {
         let rotations = super::attention_ops::rope_rotations(position, 64, scaled)
-            .expect("invariant: rotations llama3");
+            .expect("invariant: llama3 rotations");
         let unscaled = super::attention_ops::rope_rotations(position, 64, plain)
-            .expect("invariant: rotations par défaut");
-        // transformers : angle f32 = position f32 × fréquence f32, puis cos/sin.
+            .expect("invariant: default rotations");
+        // transformers: f32 angle = f32 position × f32 frequency, then cos/sin.
         for (pair, (&(cos, sin), &frequency)) in rotations.iter().zip(&table).enumerate() {
             let angle = f64::from(position as f32 * frequency);
             assert!(
@@ -7923,11 +7894,11 @@ fn llama3_rotations_use_scaled_table_at_long_positions() {
                 "{position}/{pair}"
             );
         }
-        // Paires 0 à 14 (longueur d'onde < 2048) non scalées : seul l'écart
-        // d'un ulp entre `powf` et la puissance arrondie (paire 3) subsiste.
-        // Paires 18 à 31 divisées par 32.
+        // Pairs 0 to 14 (wavelength < 2048) unscaled: only the one-ulp gap
+        // between `powf` and the rounded power (pair 3) remains.
+        // Pairs 18 to 31 divided by 32.
         for (scaled, plain) in rotations[..15].iter().zip(&unscaled[..15]) {
-            // Corde entre les deux points du cercle ≈ écart d'angle, sans repli à 2π.
+            // Chord between the two points of the circle ≈ angle gap, without wrapping at 2π.
             let chord = f64::from(scaled.0 - plain.0).hypot(f64::from(scaled.1 - plain.1));
             assert!(chord < 1.0e-6 + 1.0e-7 * position as f64, "{position}");
         }
@@ -7937,8 +7908,8 @@ fn llama3_rotations_use_scaled_table_at_long_positions() {
     }
 }
 
-/// Mini-Llama à poids pseudo-aléatoires : 2 couches, hidden 64, vocab 97,
-/// MLP 128, `qk_norm` ajoute des QK-norm Qwen3.
+/// Mini-Llama with pseudo-random weights: 2 layers, hidden 64, vocab 97,
+/// MLP 128, `qk_norm` adds Qwen3 QK-norms.
 fn mini_llama_weights(
     heads: usize,
     kv_heads: usize,
@@ -8009,7 +7980,7 @@ fn mini_llama_weights(
     Ok(weights)
 }
 
-/// Configuration du mini-Llama de [`mini_llama_weights`].
+/// Configuration of the mini-Llama of [`mini_llama_weights`].
 fn mini_llama_config(
     heads: usize,
     kv_heads: usize,
@@ -8027,8 +7998,8 @@ fn mini_llama_config(
     }
 }
 
-/// Le tail dense résident fige l'activation (SwiGLU, GeGLU sous normes FFN
-/// Gemma) : un GeGLU sans ces normes, avec ou sans QK-norm, reste au per-op.
+/// The resident dense tail freezes the activation (SwiGLU, GeGLU under Gemma
+/// FFN norms): a GeGLU without these norms, with or without QK-norm, stays per-op.
 #[cfg(gpu_metal)]
 #[test]
 fn resident_full_refuses_dense_activation_without_its_tail() -> Result<()> {
@@ -8055,8 +8026,8 @@ fn resident_full_refuses_dense_activation_without_its_tail() -> Result<()> {
     Ok(())
 }
 
-/// La trame TTS fusionnée applique toujours la QK-norm : une couche sans
-/// QK-norm est écartée en amont, avant toute résolution de poids.
+/// The fused TTS frame always applies the QK-norm: a layer without
+/// QK-norm is rejected upstream, before any weight resolution.
 #[cfg(all(gpu_metal, feature = "tts"))]
 #[test]
 fn tts_cp_fused_layer_requires_qk_norm() -> Result<()> {
@@ -8070,7 +8041,7 @@ fn tts_cp_fused_layer_requires_qk_norm() -> Result<()> {
             let (AttentionBlock::Full(attention), Some(FeedForward::Dense(mlp))) =
                 (&layer.attention, layer.mlp.as_ref())
             else {
-                panic!("mini-Llama : couche full-attn dense attendue");
+                panic!("mini-Llama: dense full-attn layer expected");
             };
             assert_eq!(tts_cp_fused_layer_eligible(attention, mlp), qk_norm);
         }
@@ -8078,19 +8049,19 @@ fn tts_cp_fused_layer_requires_qk_norm() -> Result<()> {
     Ok(())
 }
 
-/// Sans porte de sortie (Llama, Mistral), la vérification en lignes n'existe
-/// pas : la boucle lookup est inéligible et la génération reste celle du
-/// decode ordinaire, au lieu d'échouer au premier draft.
+/// Without an output gate (Llama, Mistral), row verification does not
+/// exist: the lookup loop is ineligible and the generation stays that of
+/// ordinary decode, instead of failing at the first draft.
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn lookup_greedy_falls_back_without_output_gate() -> Result<()> {
     let model = CausalDecoder::from_tensors(
         mini_llama_weights(2, 1, 64, false)?,
         mini_llama_config(2, 1, 64, None),
     )?
     .with_metal_runtime()?;
-    // Motif répété : le lookup n-grammes propose des drafts dès le premier pas.
+    // Repeated pattern: the n-gram lookup proposes drafts from the first step.
     let prompt: Vec<usize> = (0..64).map(|i| [5, 17, 29, 41][i % 4]).collect();
     let options = GenerationOptions {
         temperature: 0.0,
@@ -8101,7 +8072,7 @@ fn lookup_greedy_falls_back_without_output_gate() -> Result<()> {
     let arena = cache
         .resident
         .as_ref()
-        .expect("invariant: arène résidente après setup");
+        .expect("invariant: resident arena after setup");
     assert!(!model.resident_layer_batch_supported(arena));
     assert!(!crate::runtime_flags::with_lookup_greedy_override(
         4,
@@ -8120,13 +8091,13 @@ fn lookup_greedy_falls_back_without_output_gate() -> Result<()> {
     Ok(())
 }
 
-/// Decode résident forcé d'un mini-Llama sous RoPE llama3 (d64 ×32 comme
-/// Llama 3.2 1B, d128 ×8 comme Llama 3.1 8B, contexte d'origine 8192) contre
-/// le CPU, sur des positions qui franchissent 8192. Le témoin non scalé prouve
-/// que l'écart serait vu si le setup résident perdait la table scalée.
+/// Forced resident decode of a mini-Llama under llama3 RoPE (d64 ×32 like
+/// Llama 3.2 1B, d128 ×8 like Llama 3.1 8B, original context 8192) against
+/// the CPU, on positions that cross 8192. The unscaled witness proves
+/// that the gap would be seen if the resident setup lost the scaled table.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn resident_llama3_rope_matches_cpu_oracle() -> Result<()> {
     const PROMPT: usize = 8186;
     const STEPS: usize = 12;
@@ -8155,7 +8126,7 @@ fn resident_llama3_rope_matches_cpu_oracle() -> Result<()> {
         let (mut worst, mut witness, mut scale) = (0.0_f32, 0.0_f32, 1.0_f32);
         for &token in &feed {
             let expected = cpu.next_final_state_cached(&mut cpu_cache, token)?;
-            // Pas résident complet (arène, RoPE GPU), sans repli per-op.
+            // Full resident step (arena, GPU RoPE), without per-op fallback.
             let actual = metal
                 .next_final_states_resident_verify(
                     &mut gpu_cache,
@@ -8165,14 +8136,14 @@ fn resident_llama3_rope_matches_cpu_oracle() -> Result<()> {
                     None,
                     None,
                 )?
-                .ok_or_else(|| InferError::Config("pas résident indisponible".into()))?
+                .ok_or_else(|| InferError::Config("resident step unavailable".into()))?
                 .states;
             let actual = actual.row_slice(0)?;
             let unscaled = plain.next_final_state_cached(&mut plain_cache, token)?;
             assert_eq!(actual.len(), expected.data().len());
             assert!(
                 actual.iter().all(|value| value.is_finite()),
-                "sortie non finie"
+                "non-finite output"
             );
             for ((e, a), u) in expected.data().iter().zip(actual).zip(unscaled.data()) {
                 scale = scale.max(e.abs());
@@ -8181,27 +8152,27 @@ fn resident_llama3_rope_matches_cpu_oracle() -> Result<()> {
             }
         }
         assert_eq!(gpu_cache.position, PROMPT + STEPS);
-        eprintln!("d{head_dim} ×{factor}: écart {worst:e}, témoin {witness:e}, échelle {scale}");
-        // Mesuré : écart 1,1e-6 (d64) et 3,0e-6 (d128) ; témoin 2,2e-2 et
-        // 5,6e-3, échelle ≈ 1,6. Le témoin doit dépasser dix fois la porte.
+        eprintln!("d{head_dim} ×{factor}: gap {worst:e}, witness {witness:e}, scale {scale}");
+        // Measured: gap 1.1e-6 (d64) and 3.0e-6 (d128); witness 2.2e-2 and
+        // 5.6e-3, scale ≈ 1.6. The witness must exceed the gate tenfold.
         assert!(
             worst <= 1.0e-4 * scale,
-            "d{head_dim} ×{factor}: écart résident/CPU {worst} (échelle {scale})"
+            "d{head_dim} ×{factor}: resident/CPU gap {worst} (scale {scale})"
         );
         assert!(
             witness > 1.0e-3 * scale,
-            "d{head_dim} ×{factor}: témoin non scalé trop proche ({witness})"
+            "d{head_dim} ×{factor}: unscaled witness too close ({witness})"
         );
     }
     Ok(())
 }
 
-/// RoPE llama3 : les logits d'un mini-Llama à poids pseudo-aléatoires sont ceux
-/// du CPU, sur ~300 positions bien au-delà de `original_max_position_embeddings`
-/// (64) avec un facteur 32, là où la table scalée diffère de la table standard.
+/// llama3 RoPE: the logits of a mini-Llama with pseudo-random weights are those
+/// of the CPU, over ~300 positions well beyond `original_max_position_embeddings`
+/// (64) with a factor 32, where the scaled table differs from the standard one.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn llama3_rope_metal_matches_cpu_oracle() -> Result<()> {
     const VOCAB: usize = 97;
     let build = || mini_llama_weights(4, 2, 16, false);
@@ -8233,7 +8204,7 @@ fn llama3_rope_metal_matches_cpu_oracle() -> Result<()> {
         .fold(0.0_f32, |acc, (a, b)| acc.max((a - b).abs()));
     assert!(
         worst <= 1.0e-3 * scale,
-        "écart Metal/CPU {worst} (échelle {scale})"
+        "Metal/CPU gap {worst} (scale {scale})"
     );
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Qualification réelle Gemma 4, sans cache de préfixe ni repli silencieux.
+//! Real Gemma 4 qualification, without prefix cache or silent fallback.
 use super::*;
 use crate::argmax;
 
@@ -9,7 +9,7 @@ fn gemma4_prefill_override_is_thread_local_and_restored() {
         let _outer = crate::runtime_flags::override_prefill_resident_gemma4_for_test(!original);
         let other = std::thread::spawn(crate::runtime_flags::prefill_resident_gemma4_enabled)
             .join()
-            .expect("invariant: lecture du flag sans panique");
+            .expect("invariant: flag read does not panic");
         assert_eq!(other, original);
         {
             let _inner = crate::runtime_flags::override_prefill_resident_gemma4_for_test(original);
@@ -65,8 +65,8 @@ fn small_gemma4_model() -> Result<CausalDecoder> {
 fn gemma4_resident_prefill_token_limit_before_embedding() -> Result<()> {
     let model = small_gemma4_model()?;
     let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(true);
-    // À la borne, le résident atteint l'embedding (ids volontairement invalides).
-    // Au-delà, il refuse avant toute allocation dépendant du prompt.
+    // At the bound, the resident path reaches the embedding (ids deliberately invalid).
+    // Beyond it, it refuses before any prompt-dependent allocation.
     let max_tokens = crate::runtime_flags::prefill_resident_gemma4_max_tokens();
     let mut invalid_prompt = vec![usize::MAX; max_tokens];
     assert!(model
@@ -76,7 +76,7 @@ fn gemma4_resident_prefill_token_limit_before_embedding() -> Result<()> {
     assert!(model
         .prefill_cache_state_metal_resident_for_test(&invalid_prompt)?
         .is_none());
-    // Le dispatch ordinaire essaie bien le per-op après l'inéligibilité.
+    // The ordinary dispatch does try the per-op path after the ineligibility.
     assert!(model
         .prefill_cache_state_batched_for_test(&invalid_prompt)
         .is_err());
@@ -90,14 +90,14 @@ fn gemma4_resident_prefill_propagates_execution_error() -> Result<()> {
     assert!(model
         .prefill_cache_state_metal_resident_for_test(&[0, 1])?
         .is_some());
-    // La spec devient incohérente avec l'embedding après le chargement :
-    // le backend doit renvoyer Dimension, jamais Ok(None) suivi d'un repli.
+    // The spec becomes inconsistent with the embedding after loading:
+    // the backend must return Dimension, never Ok(None) followed by a fallback.
     model.final_norm = Tensor::from_vec(vec![3], vec![1.0; 3])?;
     let result = model.prefill_cache_state_metal_resident_for_test(&[0, 1]);
     assert!(matches!(result, Err(InferError::Dimension(ref message))
         if message.contains("prefill résident input=")));
-    // Vérifier aussi le dispatch : il doit propager la même erreur au lieu
-    // d'essayer le per-op après l'échec résident (y compris un kernel d512).
+    // Also check the dispatch: it must propagate the same error instead
+    // of trying the per-op path after the resident failure (including a d512 kernel).
     let result = model.prefill_cache_state_batched_for_test(&[0, 1]);
     assert!(matches!(result, Err(InferError::Dimension(ref message))
         if message.contains("prefill résident input=")));
@@ -105,12 +105,13 @@ fn gemma4_resident_prefill_propagates_execution_error() -> Result<()> {
 }
 
 fn model_and_prompt(tokens: usize) -> Result<(CausalDecoder, Vec<usize>)> {
-    let path = crate::runtime_flags::env_var("SARAGOSSA_GEMMA4_DIR")
-        .ok_or_else(|| InferError::Config("SARAGOSSA_GEMMA4_DIR requis pour cet oracle".into()))?;
+    let path = crate::runtime_flags::env_var("SARAGOSSA_GEMMA4_DIR").ok_or_else(|| {
+        InferError::Config("SARAGOSSA_GEMMA4_DIR required for this oracle".into())
+    })?;
     let assets = crate::ModelAssets::load_local(path)?;
     assert!(assets.config.is_gemma4());
-    // Corpus fixe, tronqué avant l'enveloppe chat : les deux tailles traversent
-    // les frontières 1024/2048 et la fenêtre glissante pendant le decode.
+    // Fixed corpus, truncated before the chat envelope: both sizes cross
+    // the 1024/2048 boundaries and the sliding window during decode.
     let text = include_str!("../../tests/fixtures/goldens/kld/corpus.txt");
     let mut body = assets.encode_prompt(text)?;
     assert!(!body.is_empty());
@@ -154,7 +155,7 @@ fn resident_tokens(
 fn prefill_comparison(tokens: usize) -> Result<(Vec<usize>, Vec<usize>)> {
     let (model, prompt) = model_and_prompt(tokens)?;
     if tokens < 64 {
-        assert!(prompt.len() < 64, "enveloppe chat comprise");
+        assert!(prompt.len() < 64, "chat envelope included");
     }
     let (cache, state) = {
         let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(false);
@@ -165,7 +166,7 @@ fn prefill_comparison(tokens: usize) -> Result<(Vec<usize>, Vec<usize>)> {
         let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(true);
         model
             .prefill_cache_state_metal_resident_for_test(&prompt)?
-            .ok_or_else(|| InferError::Config("oracle: prefill résident refusé".into()))?
+            .ok_or_else(|| InferError::Config("oracle: resident prefill refused".into()))?
     };
     let actual = resident_tokens(&model, cache, &state)?;
     let first = reference.iter().zip(&actual).position(|(a, b)| a != b);
@@ -178,104 +179,104 @@ fn prefill_comparison(tokens: usize) -> Result<(Vec<usize>, Vec<usize>)> {
     Ok((reference, actual))
 }
 
-// Les deux oracles externes ci-dessous ne préremplissent que 88–96 tokens
-// (chunks de 216–224 moins 128 positions notées). Ils couvrent le kernel court,
-// ni mid (>256), ni long d512 (>2048). Les A/B 1k/4k restent des diagnostics
-// greedy sans seuil de qualité. L'oracle long enregistre le per-op (attention
-// CPU f32, GEMM selon les flags) à ~4100 tokens et compare le résident, avec
-// trace du dispatch long d512 et les mêmes seuils KL/p99/top-1 ; ce n'est pas
-// une référence MLX longue.
-// L'identité stricte reste exigée pour le decode seul et le prompt français
-// court historique (32 tokens générés).
+// The two external oracles below prefill only 88-96 tokens
+// (chunks of 216-224 minus 128 scored positions). They cover the short kernel,
+// neither mid (>256) nor long d512 (>2048). The 1k/4k A/B runs stay greedy
+// diagnostics without a quality threshold. The long oracle records the per-op path (attention
+// CPU f32, GEMM per the flags) at ~4100 tokens and compares the resident path, with
+// a trace of the long d512 dispatch and the same KL/p99/top-1 thresholds; it is not
+// a long MLX reference.
+// Strict identity is still required for decode alone and the historical short
+// French prompt (32 generated tokens).
 #[test]
-#[ignore = "oracle 4bit de référence local, lancer sous verrou GPU"]
+#[ignore = "local 4bit reference oracle, run under the GPU lock"]
 fn gemma4_prefill_reference_kld_per_op() -> crate::golden::external::TestResult {
     crate::golden::kld::compare_gemma4_prefill(false)
 }
 
 #[test]
-#[ignore = "oracle 4bit de référence local, lancer sous verrou GPU"]
+#[ignore = "local 4bit reference oracle, run under the GPU lock"]
 fn gemma4_prefill_reference_kld_resident() -> crate::golden::external::TestResult {
     crate::golden::kld::compare_gemma4_prefill(true)
 }
 
 #[test]
-#[ignore = "échec KL/top-1 connu à 4109, borne explicite et poids réels, lancer sous verrou GPU"]
+#[ignore = "known KL/top-1 failure at 4109, explicit bound and real weights, run under the GPU lock"]
 fn gemma4_prefill_long_per_op_kld_resident() -> crate::golden::external::TestResult {
     let (model, prompt) = model_and_prompt(4096)?;
     crate::golden::kld::compare_gemma4_long_prefill(&model, &prompt)
 }
 
-// Longueurs totales, enveloppe chat comprise : ne pas déplacer le seuil
-// mid/long de 2048 en ajoutant implicitement les 13 tokens de l'enveloppe.
+// Total lengths, chat envelope included: do not move the mid/long
+// threshold of 2048 by implicitly adding the 13 envelope tokens.
 fn prefill_kld_at_length(total: usize) -> crate::golden::external::TestResult {
     let (model, prompt) = model_and_prompt(total - 13)?;
-    assert_eq!(prompt.len(), total, "longueur chat de l'oracle");
+    assert_eq!(prompt.len(), total, "chat length of the oracle");
     crate::golden::kld::compare_gemma4_prefill_at_length(&model, &prompt)
 }
 
 #[test]
-#[ignore = "échec top-1 connu à 64 tokens, poids réels, lancer sous verrou GPU"]
+#[ignore = "known top-1 failure at 64 tokens, real weights, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_64() -> crate::golden::external::TestResult {
     prefill_kld_at_length(64)
 }
 
 #[test]
-#[ignore = "échec top-1 connu à 128 tokens, poids réels, lancer sous verrou GPU"]
+#[ignore = "known top-1 failure at 128 tokens, real weights, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_128() -> crate::golden::external::TestResult {
     prefill_kld_at_length(128)
 }
 
 #[test]
-#[ignore = "oracle 256 tokens sur poids réels, lancer sous verrou GPU"]
+#[ignore = "256-token oracle on real weights, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_256() -> crate::golden::external::TestResult {
     prefill_kld_at_length(256)
 }
 
 #[test]
-#[ignore = "oracle 512 tokens sur poids réels, lancer sous verrou GPU"]
+#[ignore = "512-token oracle on real weights, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_512() -> crate::golden::external::TestResult {
     prefill_kld_at_length(512)
 }
 
 #[test]
-#[ignore = "oracle 1024 tokens sur poids réels, lancer sous verrou GPU"]
+#[ignore = "1024-token oracle on real weights, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_1024() -> crate::golden::external::TestResult {
     prefill_kld_at_length(1024)
 }
 
 #[test]
-#[ignore = "oracle 2048 tokens sur poids réels, lancer sous verrou GPU"]
+#[ignore = "2048-token oracle on real weights, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_2048() -> crate::golden::external::TestResult {
     prefill_kld_at_length(2048)
 }
 
 #[test]
-#[ignore = "oracle 3000 tokens sur poids réels, borne explicite, lancer sous verrou GPU"]
+#[ignore = "3000-token oracle on real weights, explicit bound, run under the GPU lock"]
 fn gemma4_prefill_per_op_kld_resident_3000() -> crate::golden::external::TestResult {
     prefill_kld_at_length(3000)
 }
 
 #[test]
-#[ignore = "diagnostic court q4a8-ls divergent ; qualité exigée par les deux tests KL"]
+#[ignore = "short q4a8-ls diagnostic diverges; quality required by the two KL tests"]
 fn gemma4_prefill_ab_short() -> Result<()> {
     prefill_comparison(32).map(|_| ())
 }
 
 #[test]
-#[ignore = "diagnostic A/B modèle local ; qualité exigée par les deux tests KL"]
+#[ignore = "local-model A/B diagnostic; quality required by the two KL tests"]
 fn gemma4_prefill_ab_1k() -> Result<()> {
     prefill_comparison(1024).map(|_| ())
 }
 
 #[test]
-#[ignore = "diagnostic A/B modèle local ; qualité exigée par les deux tests KL"]
+#[ignore = "local-model A/B diagnostic; quality required by the two KL tests"]
 fn gemma4_prefill_ab_4k() -> Result<()> {
     prefill_comparison(4096).map(|_| ())
 }
 
 #[test]
-#[ignore = "oracle modèle local, lancer sous verrou GPU"]
+#[ignore = "local-model oracle, run under the GPU lock"]
 fn gemma4_decode_identity_200() -> Result<()> {
     let (model, prompt) = model_and_prompt(1024)?;
     let (mut cache, state) = {
@@ -293,7 +294,7 @@ fn gemma4_decode_identity_200() -> Result<()> {
     eprintln!("Gemma4 decode greedy=200 first_div={first:?}");
     assert_eq!(
         actual, reference,
-        "decode résident/per-op: première divergence {first:?}"
+        "resident/per-op decode: first divergence {first:?}"
     );
     Ok(())
 }

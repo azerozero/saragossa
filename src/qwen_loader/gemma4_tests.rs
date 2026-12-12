@@ -35,10 +35,10 @@ fn resolves_gemma4_unified_dense_text_config_with_gemma4_flags() {
             }
         }
     }"#;
-    let cfg: RawModelConfig = serde_json::from_str(raw).expect("invariant: JSON valide");
+    let cfg: RawModelConfig = serde_json::from_str(raw).expect("invariant: valid JSON");
     let cfg = cfg
         .resolve()
-        .expect("invariant: config Gemma 4 unified valide");
+        .expect("invariant: valid Gemma 4 unified config");
 
     assert_eq!(cfg.model_type, "gemma4_unified");
     assert!(cfg.is_gemma4());
@@ -74,43 +74,43 @@ fn resolves_gemma4_unified_dense_text_config_with_gemma4_flags() {
 
 #[test]
 fn loads_gemma4_moe_switch_glu_with_all_decoder_keys_mapped() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma4_moe_safetensors(tmp.path());
     let config = gemma4_moe_config();
     let catalog = catalog_for(tmp.path());
 
     assert_all_decoder_keys_mapped(&config, &catalog);
     verify_decoder_contract_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: contrat Gemma 4 MoE tiny valide");
+        .expect("invariant: tiny Gemma 4 MoE contract valid");
 
     let model = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: Gemma 4 MoE switch_glu chargeable");
+        .expect("invariant: Gemma 4 MoE switch_glu loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward Gemma 4 MoE valide");
+        .expect("invariant: Gemma 4 MoE forward valid");
 
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
 
     let full = model
         .generate_greedy_full_with_options(&[0, 1], 3, &GenerationOptions::default())
-        .expect("invariant: greedy full Gemma 4 MoE valide");
+        .expect("invariant: Gemma 4 MoE full greedy valid");
     let cached = model
         .generate_greedy_cached_with_options(&[0, 1], 3, &GenerationOptions::default())
-        .expect("invariant: greedy cache Gemma 4 MoE valide");
+        .expect("invariant: Gemma 4 MoE cached greedy valid");
     assert_eq!(cached, full);
 }
 
 #[test]
 fn loads_gemma4_unified_dense_with_all_decoder_keys_mapped() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma4_unified_dense_safetensors(tmp.path());
     let config = gemma4_unified_dense_config();
     let catalog = catalog_for(tmp.path());
 
     assert_all_decoder_keys_mapped(&config, &catalog);
     verify_decoder_contract_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: contrat Gemma 4 unified tiny valide");
+        .expect("invariant: tiny Gemma 4 unified contract valid");
 
     let decoder_config = crate::CausalDecoderConfig::from(&config);
     assert!(decoder_config.is_gemma4);
@@ -122,26 +122,26 @@ fn loads_gemma4_unified_dense_with_all_decoder_keys_mapped() {
     assert_eq!(decoder_config.activation, crate::Activation::GeluTanh);
 
     let model = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: Gemma 4 unified dense chargeable");
+        .expect("invariant: dense Gemma 4 unified loadable");
     let logits = model
         .next_logits(&[0, 1])
-        .expect("invariant: forward Gemma 4 unified valide");
+        .expect("invariant: Gemma 4 unified forward valid");
     assert_eq!(logits.shape(), &[1, 3]);
     assert!(logits.data().iter().all(|value| value.is_finite()));
 }
 
 #[test]
 fn gemma4_unified_tied_embeddings_match_explicit_lm_head() {
-    let tied = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tied = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma4_unified_dense_safetensors(tied.path());
     let tied_catalog = catalog_for(tied.path());
     let tied_config = gemma4_unified_dense_config();
     assert!(!tied_catalog.contains("language_model.lm_head.weight"));
     let tied_model =
         load_causal_decoder_from_shards(&tied_config, &[tied.path().to_path_buf()], &tied_catalog)
-            .expect("invariant: modèle Gemma 4 unified lié chargeable");
+            .expect("invariant: tied Gemma 4 unified model loadable");
 
-    let explicit = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let explicit = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma4_unified_dense_explicit_lm_head(explicit.path());
     let explicit_catalog = catalog_for(explicit.path());
     let mut explicit_config = gemma4_unified_dense_config();
@@ -153,10 +153,10 @@ fn gemma4_unified_tied_embeddings_match_explicit_lm_head() {
         &explicit_catalog,
         &QwenPrefixes::detect(&explicit_catalog),
     )
-    .expect("invariant: tenseurs explicites chargeables");
+    .expect("invariant: explicit tensors loadable");
     let DecoderTensor::Dense(explicit_head) = explicit_tensors
         .get("lm_head.weight")
-        .expect("invariant: lm_head explicite présent")
+        .expect("invariant: explicit lm_head present")
     else {
         panic!("invariant: lm_head explicite dense");
     };
@@ -167,14 +167,14 @@ fn gemma4_unified_tied_embeddings_match_explicit_lm_head() {
         &[explicit.path().to_path_buf()],
         &explicit_catalog,
     )
-    .expect("invariant: modèle Gemma 4 unified explicite chargeable");
+    .expect("invariant: explicit Gemma 4 unified model loadable");
 
     let tied_logits = tied_model
         .next_logits(&[0, 1])
-        .expect("invariant: forward lié valide");
+        .expect("invariant: tied forward valid");
     let explicit_logits = explicit_model
         .next_logits(&[0, 1])
-        .expect("invariant: forward explicite valide");
+        .expect("invariant: explicit forward valid");
     assert_eq!(tied_logits.shape(), &[1, 3]);
     assert_eq!(tied_logits.data(), explicit_logits.data());
 }
@@ -182,15 +182,15 @@ fn gemma4_unified_tied_embeddings_match_explicit_lm_head() {
 #[cfg(gpu_metal)]
 #[test]
 fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
-    let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma4_moe_safetensors(tmp.path());
     let config = gemma4_moe_config();
     let catalog = catalog_for(tmp.path());
     let cpu = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-        .expect("invariant: modèle CPU chargeable");
+        .expect("invariant: CPU model loadable");
     let load_gpu = || {
         load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
-            .expect("invariant: modèle GPU chargeable")
+            .expect("invariant: GPU model loadable")
             .with_metal_runtime()
     };
     let gpu_per_op = match load_gpu() {
@@ -198,7 +198,7 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
         Err(InferError::Metal(message)) if message.contains("aucun device") => return,
         Err(error) => panic!("runtime Metal indisponible: {error:?}"),
     };
-    let gpu_resident = load_gpu().expect("invariant: second runtime Metal disponible");
+    let gpu_resident = load_gpu().expect("invariant: second Metal runtime available");
     assert!(gpu_per_op.supports_resident_full_decode());
     assert!(gpu_resident.supports_resident_full_decode());
 
@@ -206,23 +206,23 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
     let prompt = [0_usize, 1];
     let cpu_tokens = cpu
         .generate_greedy_cached_with_options(&prompt, 4, &options)
-        .expect("invariant: greedy CPU valide");
+        .expect("invariant: CPU greedy valid");
     let (per_op_cache, per_op_state) = {
         let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(false);
         assert!(gpu_per_op
             .prefill_cache_state_metal_resident_for_test(&prompt)
-            .expect("invariant: gate per-op interrogeable")
+            .expect("invariant: per-op gate queryable")
             .is_none());
         gpu_per_op
             .prefill_cache_state_batched_for_test(&prompt)
-            .expect("invariant: prefill GPU per-op valide")
+            .expect("invariant: per-op GPU prefill valid")
     };
     let (resident_cache, resident_state) = {
         let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(true);
         gpu_resident
             .prefill_cache_state_metal_resident_for_test(&prompt)
-            .expect("invariant: prefill résident Gemma 4 valide")
-            .expect("invariant: le gate Gemma 4 atteint le prefill résident")
+            .expect("invariant: Gemma 4 resident prefill valid")
+            .expect("invariant: the Gemma 4 gate reaches the resident prefill")
     };
     let diagnostics = compare_prefill_paths(
         &gpu_per_op,
@@ -238,7 +238,7 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
             4,
             &options,
         )
-        .expect("invariant: greedy GPU per-op valide")
+        .expect("invariant: per-op GPU greedy valid")
         .tokens;
     let resident_tokens = gpu_resident
         .generate_greedy_timed_from_prompt_state_with_options(
@@ -247,7 +247,7 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
             4,
             &options,
         )
-        .expect("invariant: greedy GPU résident valide")
+        .expect("invariant: resident GPU greedy valid")
         .tokens;
     assert_eq!(per_op_tokens, cpu_tokens);
     assert_eq!(resident_tokens, cpu_tokens, "{diagnostics}");
@@ -278,7 +278,7 @@ fn compare_prefill_paths(
             || per_value.len() != resident_value.len()
         {
             return format!(
-                "prefill A/B forme KV divergente couche {layer}: per-op dim={per_dim:?} K={} V={}, résident dim={resident_dim:?} K={} V={}",
+                "prefill A/B KV shape mismatch at layer {layer}: per-op dim={per_dim:?} K={} V={}, resident dim={resident_dim:?} K={} V={}",
                 per_key.len(),
                 per_value.len(),
                 resident_key.len(),
@@ -299,7 +299,7 @@ fn compare_prefill_paths(
     let state_delta = max_abs_delta(per_op_state.data(), resident_state.data());
     assert!(
         first_gross.is_none(),
-        "prefill A/B: divergence KV grossière {first_gross:?}; max KV=couche {} {} {}",
+        "prefill A/B: gross KV divergence {first_gross:?}; max KV=layer {} {} {}",
         largest.0,
         largest.1,
         largest.2
@@ -311,9 +311,9 @@ fn compare_prefill_paths(
                 .logits_from_final_state(resident_state)
                 .map(|resident| max_abs_delta(per_op.data(), resident.data()))
         })
-        .map_or_else(|error| format!("erreur={error}"), |delta| delta.to_string());
+        .map_or_else(|error| format!("error={error}"), |delta| delta.to_string());
     format!(
-        "prefill A/B première divergence grossière={first_gross:?}; max KV=couche {} {} {}; final_state max={state_delta}; logits max={logits}",
+        "prefill A/B first gross divergence={first_gross:?}; max KV=layer {} {} {}; final_state max={state_delta}; logits max={logits}",
         largest.0, largest.1, largest.2
     )
 }
@@ -327,18 +327,18 @@ fn max_abs_delta(left: &[f32], right: &[f32]) -> f32 {
 }
 
 #[test]
-#[ignore = "requiert le snapshot HF local gemma-4-26b-a4b-it-4bit"]
+#[ignore = "requires the local HF snapshot gemma-4-26b-a4b-it-4bit"]
 #[cfg(gpu_metal)]
 fn gemma4_resident_prefill_tokens_match_per_op() {
     let Some(model_dir) = real_gemma4_snapshot() else {
-        eprintln!("snapshot Gemma 4 réel absent, test ignoré proprement");
+        eprintln!("real Gemma 4 snapshot absent, test skipped cleanly");
         return;
     };
-    let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets Gemma 4 lisibles");
+    let assets = ModelAssets::load_local(&model_dir).expect("invariant: Gemma 4 assets readable");
     let decoder = load_causal_decoder(&assets)
-        .expect("invariant: Gemma 4 réel chargeable")
+        .expect("invariant: real Gemma 4 loadable")
         .with_metal_runtime()
-        .expect("invariant: runtime Metal disponible");
+        .expect("invariant: Metal runtime available");
     let prompt = render_gemma4_chat(
         &[ChatTemplateMessage::new(
             "user",
@@ -349,13 +349,13 @@ fn gemma4_resident_prefill_tokens_match_per_op() {
     );
     let prompt_ids = assets
         .encode_prompt(&prompt)
-        .expect("invariant: prompt Gemma 4 encodable")
+        .expect("invariant: Gemma 4 prompt encodable")
         .into_iter()
-        .map(|id| usize::try_from(id).expect("invariant: id tokenizer représentable"))
+        .map(|id| usize::try_from(id).expect("invariant: tokenizer id representable"))
         .collect::<Vec<_>>();
-    // Décision du 2026-11-14 : les prefills longs sont qualifiés par KL,
-    // mais ce contrôle court garde son assertion d'identité stricte et son
-    // budget historique de 32 tokens générés. L'enveloppe chat compte aussi.
+    // Decision of 2026-11-14: long prefills are qualified by KL,
+    // but this short check keeps its strict identity assertion and its
+    // historical budget of 32 generated tokens. The chat envelope counts too.
     assert!(prompt_ids.len() < 64);
     let options = GenerationOptions {
         stop_token_ids: assets.stop_token_ids(),
@@ -365,15 +365,15 @@ fn gemma4_resident_prefill_tokens_match_per_op() {
         let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(false);
         decoder
             .generate_greedy_timed_with_options(&prompt_ids, 32, &options)
-            .expect("invariant: génération Gemma 4 per-op valide")
+            .expect("invariant: Gemma 4 per-op generation valid")
             .tokens
     };
     let resident = {
         let _flag = crate::runtime_flags::override_prefill_resident_gemma4_for_test(true);
         let (cache, state) = decoder
             .prefill_cache_state_metal_resident_for_test(&prompt_ids)
-            .expect("invariant: gate résident Gemma 4 interrogeable")
-            .expect("invariant: le gate Gemma 4 réel atteint le prefill résident");
+            .expect("invariant: Gemma 4 resident gate queryable")
+            .expect("invariant: the real Gemma 4 gate reaches the resident prefill");
         decoder
             .generate_greedy_timed_from_prompt_state_with_options(
                 crate::CausalDecoderPromptState::new(cache, state),
@@ -381,7 +381,7 @@ fn gemma4_resident_prefill_tokens_match_per_op() {
                 32,
                 &options,
             )
-            .expect("invariant: génération Gemma 4 résidente valide")
+            .expect("invariant: Gemma 4 resident generation valid")
             .tokens
     };
     let first_div = per_op
@@ -396,25 +396,25 @@ fn gemma4_resident_prefill_tokens_match_per_op() {
     );
     assert_eq!(
         per_op, resident,
-        "les tokens du prefill résident Gemma 4 doivent égaler le chemin per-op"
+        "the Gemma 4 resident prefill tokens must equal the per-op path"
     );
 }
 
 #[test]
-#[ignore = "requiert le snapshot HF local gemma-4-26b-a4b-it-4bit"]
+#[ignore = "requires the local HF snapshot gemma-4-26b-a4b-it-4bit"]
 fn generates_coherent_french_gemma4_moe() {
     let Some(model_dir) = real_gemma4_snapshot() else {
-        eprintln!("snapshot Gemma 4 réel absent, test ignoré proprement");
+        eprintln!("real Gemma 4 snapshot absent, test skipped cleanly");
         return;
     };
-    let assets = ModelAssets::load_local(&model_dir).expect("invariant: assets Gemma 4 lisibles");
+    let assets = ModelAssets::load_local(&model_dir).expect("invariant: Gemma 4 assets readable");
     let contract =
-        verify_decoder_contract(&assets).expect("invariant: contrat Gemma 4 réel valide");
+        verify_decoder_contract(&assets).expect("invariant: real Gemma 4 contract valid");
     assert_eq!(contract.shard_count, 3);
     assert!(contract.required_specs > 0);
     assert!(contract.present_specs >= contract.required_specs);
 
-    let decoder = load_causal_decoder(&assets).expect("invariant: Gemma 4 réel chargeable");
+    let decoder = load_causal_decoder(&assets).expect("invariant: real Gemma 4 loadable");
     let prompt = render_gemma4_chat(
         &[ChatTemplateMessage::new(
             "user",
@@ -425,27 +425,27 @@ fn generates_coherent_french_gemma4_moe() {
     );
     let prompt_ids = assets
         .encode_prompt(&prompt)
-        .expect("invariant: prompt Gemma 4 encodable")
+        .expect("invariant: Gemma 4 prompt encodable")
         .into_iter()
-        .map(|id| usize::try_from(id).expect("invariant: id tokenizer représentable"))
+        .map(|id| usize::try_from(id).expect("invariant: tokenizer id representable"))
         .collect::<Vec<_>>();
     let options = GenerationOptions {
         stop_token_ids: assets.stop_token_ids(),
         ..GenerationOptions::default()
     };
-    // NOTE: 80 tokens laissent la phrase atteindre « bleu » ; avec la RoPE
-    // proportionnelle corrigée, Gemma 4 développe la diffusion avant de conclure.
+    // NOTE: 80 tokens let the sentence reach "bleu". With the corrected proportional
+    // RoPE, Gemma 4 elaborates on scattering before concluding.
     let output = decoder
         .generate_greedy_timed_with_options(&prompt_ids, 80, &options)
-        .expect("invariant: génération Gemma 4 réelle valide");
+        .expect("invariant: real Gemma 4 generation valid");
     let tokens = output
         .tokens
         .into_iter()
-        .map(|id| u32::try_from(id).expect("invariant: id généré représentable"))
+        .map(|id| u32::try_from(id).expect("invariant: generated id representable"))
         .collect::<Vec<_>>();
     let text = assets
         .decode_tokens(&tokens, true)
-        .expect("invariant: sortie Gemma 4 décodable");
+        .expect("invariant: Gemma 4 output decodable");
     println!("gemma4_output={}", text.trim());
     let normalized = text.to_lowercase();
     assert!(
@@ -453,28 +453,28 @@ fn generates_coherent_french_gemma4_moe() {
             && ["lumière", "diffus", "rayleigh"]
                 .iter()
                 .any(|keyword| normalized.contains(keyword)),
-        "la réponse doit expliquer le ciel bleu par la lumière ou sa diffusion: {text:?}"
+        "the answer must explain the blue sky by light or its scattering: {text:?}"
     );
     assert!(!text.contains('\u{FFFD}'));
 }
 
 #[test]
-#[ignore = "requiert un snapshot HF local gemma4_unified coder"]
+#[ignore = "requires a local HF gemma4_unified coder snapshot"]
 fn generates_if_present_gemma4_unified_dense() {
     let Some(model_dir) = real_gemma4_unified_snapshot() else {
-        eprintln!("snapshot Gemma 4 unified coder absent, test ignoré proprement");
+        eprintln!("Gemma 4 unified coder snapshot absent, test skipped cleanly");
         return;
     };
     let assets =
-        ModelAssets::load_local(&model_dir).expect("invariant: assets Gemma 4 unified lisibles");
+        ModelAssets::load_local(&model_dir).expect("invariant: Gemma 4 unified assets readable");
     assert!(assets.config.is_gemma4());
     assert!(!assets.config.enable_moe_block);
     let contract =
-        verify_decoder_contract(&assets).expect("invariant: contrat Gemma 4 unified valide");
+        verify_decoder_contract(&assets).expect("invariant: Gemma 4 unified contract valid");
     assert!(contract.required_specs > 0);
     assert!(contract.present_specs >= contract.required_specs);
 
-    let decoder = load_causal_decoder(&assets).expect("invariant: Gemma 4 unified chargeable");
+    let decoder = load_causal_decoder(&assets).expect("invariant: Gemma 4 unified loadable");
     let prompt = render_gemma4_chat(
         &[ChatTemplateMessage::new(
             "user",
@@ -485,9 +485,9 @@ fn generates_if_present_gemma4_unified_dense() {
     );
     let prompt_ids = assets
         .encode_prompt(&prompt)
-        .expect("invariant: prompt Gemma 4 unified encodable")
+        .expect("invariant: Gemma 4 unified prompt encodable")
         .into_iter()
-        .map(|id| usize::try_from(id).expect("invariant: id tokenizer représentable"))
+        .map(|id| usize::try_from(id).expect("invariant: tokenizer id representable"))
         .collect::<Vec<_>>();
     let options = GenerationOptions {
         stop_token_ids: assets.stop_token_ids(),
@@ -495,12 +495,12 @@ fn generates_if_present_gemma4_unified_dense() {
     };
     let output = decoder
         .generate_greedy_timed_with_options(&prompt_ids, 16, &options)
-        .expect("invariant: génération Gemma 4 unified valide");
+        .expect("invariant: Gemma 4 unified generation valid");
     assert!(!output.tokens.is_empty());
 }
 
 fn catalog_for(path: &Path) -> WeightCatalog {
-    WeightCatalog::from_shards(&[path.to_path_buf()]).expect("invariant: catalog chargeable")
+    WeightCatalog::from_shards(&[path.to_path_buf()]).expect("invariant: catalog loadable")
 }
 
 fn assert_all_decoder_keys_mapped(config: &ModelConfig, catalog: &WeightCatalog) {
@@ -511,9 +511,9 @@ fn assert_all_decoder_keys_mapped(config: &ModelConfig, catalog: &WeightCatalog)
         .map(|spec| spec.source.as_str())
         .collect::<HashSet<_>>();
     for key in catalog.keys() {
-        // NOTE: les sidecars affines .scales/.biases sont consommés indirectement par
-        // le loader via leur poids .weight frère (cf. quantized_tensor_from_entry) ; ils
-        // n'apparaissent donc pas comme source de spec mais restent bien mappés.
+        // NOTE: the affine .scales/.biases sidecars are consumed indirectly by
+        // the loader through their sibling .weight (see quantized_tensor_from_entry), so they
+        // do not appear as a spec source but are still mapped.
         if let Some(base) = key
             .strip_suffix(".scales")
             .or_else(|| key.strip_suffix(".biases"))
@@ -521,15 +521,15 @@ fn assert_all_decoder_keys_mapped(config: &ModelConfig, catalog: &WeightCatalog)
             let weight_key = format!("{base}.weight");
             assert!(
                 sources.contains(weight_key.as_str()),
-                "sidecar quantifié orphelin: {key}"
+                "orphan quantized sidecar: {key}"
             );
             continue;
         }
-        assert!(sources.contains(key.as_str()), "clé non mappée: {key}");
+        assert!(sources.contains(key.as_str()), "unmapped key: {key}");
     }
 }
 
-/// Renvoie le hub HF local configuré comme le résolveur de production.
+/// Returns the local HF hub configured like the production resolver.
 fn hf_hub() -> Option<PathBuf> {
     crate::hf_resolve::hf_cache_dir_from_env()
 }
@@ -571,7 +571,7 @@ fn first_snapshot_dir(path: &Path) -> Option<PathBuf> {
 #[cfg(feature = "devtools")]
 fn gemma4_layer_dump_is_passive_complete_and_preserves_residual_boundaries(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    // Poids synthétiques uniquement ; aucun executor Metal, même avec --all-features.
+    // Synthetic weights only; no Metal executor, even with --all-features.
     let tmp = tempfile::NamedTempFile::new()?;
     write_gemma4_moe_safetensors(tmp.path());
     let config = gemma4_moe_config();
@@ -585,7 +585,7 @@ fn gemma4_layer_dump_is_passive_complete_and_preserves_residual_boundaries(
     let root = tempfile::tempdir()?;
     let directory = root.path().join("capture");
     let actual = model.dump_gemma4_layers(&prompt, &directory)?;
-    assert_eq!(actual, expected, "la capture ne change aucun calcul");
+    assert_eq!(actual, expected, "the capture changes no computation");
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.join("index.json"))?)?;
     assert_eq!(index["prompt_ids"], serde_json::json!(prompt));
@@ -603,7 +603,7 @@ fn gemma4_layer_dump_is_passive_complete_and_preserves_residual_boundaries(
     assert_eq!(read("logits")?, expected.data());
     let scale = crate::CausalDecoderConfig::from(&config)
         .embed_scale
-        .ok_or("échelle absente")?;
+        .ok_or("scale missing")?;
     let scaled: Vec<_> = EMBED_VALUES.iter().map(|v| v * scale).collect();
     assert_eq!(read("embeddings")?, scaled);
     assert_eq!(read("layers.000.input")?, scaled);
@@ -642,9 +642,9 @@ fn gemma4_layer_dump_is_passive_complete_and_preserves_residual_boundaries(
     }
     assert!(
         model.dump_gemma4_layers(&prompt, &directory).is_err(),
-        "refuse l'écrasement"
+        "refuses overwriting"
     );
-    // Un échec ne doit pas laisser de capture active dans ce thread.
+    // A failure must not leave an active capture in this thread.
     assert_eq!(
         model.dump_gemma4_layers(&prompt, &root.path().join("second"))?,
         expected

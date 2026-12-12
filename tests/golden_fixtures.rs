@@ -1,5 +1,5 @@
-//! Cohérence json/bin des goldens TTS et Whisper : un fixture ne dérive pas
-//! de son en-tête (dtype, forme, taille) sans que la suite ordinaire le voie.
+//! json/bin consistency of the TTS and Whisper goldens: a fixture does not drift
+//! from its header (dtype, shape, size) without the ordinary suite noticing.
 
 use std::path::Path;
 
@@ -9,7 +9,7 @@ fn golden_headers_match_payload_sizes() {
     let mut checked = 0;
     let mut orphans = Vec::new();
     for entry in std::fs::read_dir(&dir).expect("invariant: tests/golden lisible") {
-        let path = entry.expect("invariant: entrée lisible").path();
+        let path = entry.expect("invariant: readable entry").path();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext == "json" {
             let header: serde_json::Value =
@@ -19,12 +19,12 @@ fn golden_headers_match_payload_sizes() {
                 .as_array()
                 .unwrap_or_else(|| panic!("{}: shape absent", path.display()))
                 .iter()
-                .map(|d| d.as_u64().expect("invariant: dimension entière"))
+                .map(|d| d.as_u64().expect("invariant: integer dimension"))
                 .product();
             let dtype = header["dtype"].as_str().unwrap_or("");
             let (payload, expected) = match dtype {
                 "f32" | "i32" => (path.with_extension("bin"), vec![elements * 4]),
-                // Les `.txt` portent un saut de ligne final facultatif.
+                // The `.txt` files carry an optional trailing newline.
                 "utf8" => (path.with_extension("txt"), vec![elements, elements + 1]),
                 other => panic!("{}: dtype inconnu {other}", path.display()),
             };
@@ -33,7 +33,7 @@ fn golden_headers_match_payload_sizes() {
                 .len();
             assert!(
                 expected.contains(&size),
-                "{}: {size} octets, attendu {expected:?}",
+                "{}: {size} bytes, expected {expected:?}",
                 payload.display()
             );
             checked += 1;
@@ -43,7 +43,7 @@ fn golden_headers_match_payload_sizes() {
     }
     assert!(
         orphans.is_empty(),
-        "charges sans en-tête json : {orphans:?}"
+        "payloads without a json header: {orphans:?}"
     );
     assert!(checked >= 20, "fixtures golden introuvables ({checked})");
 }

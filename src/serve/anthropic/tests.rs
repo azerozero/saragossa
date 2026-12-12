@@ -446,12 +446,12 @@ fn sse_events(body: &str) -> Vec<(String, Value)> {
             let event = lines
                 .next()
                 .and_then(|line| line.strip_prefix("event: "))
-                .expect("invariant: ligne event SSE")
+                .expect("invariant: SSE event line")
                 .to_string();
             let data = lines
                 .next()
                 .and_then(|line| line.strip_prefix("data: "))
-                .expect("invariant: ligne data SSE");
+                .expect("invariant: SSE data line");
             let value = serde_json::from_str(data).expect("invariant: data JSON SSE");
             (event, value)
         })

@@ -1,25 +1,25 @@
-//! Arbre de vérification DFlash 2 (`SARAGOSSA_RUST_DFLASH_TREE=B`) : construction
-//! CPU best-first sur le treillis du sélecteur et parcours d'acceptation.
+//! DFlash 2 verification tree (`SARAGOSSA_RUST_DFLASH_TREE=B`): CPU best-first
+//! construction on the selector lattice and acceptance walk.
 //!
-//! Le sélecteur ne donne pas de probabilité cible : chaque ligne du treillis
-//! (`top_k` scores d'une position sachant le token précédent) est normalisée par
-//! un log-softmax sur ses seuls candidats, heuristique qui suffit à classer les
-//! branches. Un nœud vaut la somme des log-softmax de son chemin ; les `B`
-//! meilleurs nœuds sont développés dans l'ordre (score décroissant, puis
-//! position, rang du candidat et parent croissants), ce qui reproduit l'analyse
-//! hors ligne des traces `SARAGOSSA_RUST_DFLASH_TREE_TRACE`. Un nœud n'est
-//! développé qu'après son parent : l'ordre de sortie est topologique (parent <
-//! enfant), ce que supposent les kernels (ancêtres d'une ligne avant elle).
+//! The selector gives no target probability: each lattice row
+//! (`top_k` scores of a position given the previous token) is normalized by
+//! a log-softmax over its own candidates only, a heuristic good enough to rank
+//! branches. A node is worth the sum of the log-softmax along its path; the `B`
+//! best nodes are expanded in order (decreasing score, then
+//! increasing position, candidate rank and parent), which reproduces the offline
+//! analysis of the `SARAGOSSA_RUST_DFLASH_TREE_TRACE` traces. A node is
+//! expanded only after its parent: the output order is topological (parent <
+//! child), which the kernels assume (ancestors of a row before it).
 
 use crate::{InferError, Result};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-/// Lignes maximales d'un arbre : le masque d'ancêtres tient dans un `u32`.
+/// Maximum rows of a tree: the ancestor mask fits in a `u32`.
 pub(in crate::decoder) const DFLASH_TREE_MAX_ROWS: usize = 32;
 
-/// Arbre aplati en ordre topologique : la ligne 0 est l'ancre (token déjà
-/// commité, racine), chaque autre ligne un draft dont le parent la précède.
+/// Tree flattened in topological order: row 0 is the anchor (already
+/// committed token, root), every other row is a draft whose parent precedes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::decoder) struct DFlashTree {
     tokens: Vec<usize>,
@@ -28,8 +28,8 @@ pub(in crate::decoder) struct DFlashTree {
     masks: Vec<u32>,
 }
 
-/// Candidat de la file best-first : enfant `candidate` (rang dans la position
-/// `position`) du nœud `parent`, de score cumulé `score`.
+/// Candidate of the best-first queue: child `candidate` (rank in position
+/// `position`) of node `parent`, with cumulative score `score`.
 struct Frontier {
     score: f64,
     position: usize,
@@ -52,8 +52,8 @@ impl PartialOrd for Frontier {
 }
 
 impl Ord for Frontier {
-    // Tas max : meilleur score d'abord, puis position, rang et parent les plus
-    // petits (départage déterministe, identique au tuple du script hors ligne).
+    // Max-heap: best score first, then smallest position, rank and parent
+    // (deterministic tie-break, identical to the tuple of the offline script).
     fn cmp(&self, other: &Self) -> Ordering {
         self.score
             .total_cmp(&other.score)
@@ -63,7 +63,7 @@ impl Ord for Frontier {
     }
 }
 
-/// Log-softmax en f64 sur les scores d'une ligne du treillis.
+/// Log-softmax in f64 over the scores of a lattice row.
 fn log_softmax(scores: &[f32]) -> Vec<f64> {
     let max = scores
         .iter()
@@ -81,12 +81,12 @@ fn log_softmax(scores: &[f32]) -> Vec<f64> {
 }
 
 impl DFlashTree {
-    /// Arbre dégénéré `ancre → drafts[0] → drafts[1] → …` : mêmes lignes que la
-    /// vérification en chaîne (oracle de la plomberie arbre).
+    /// Degenerate tree `anchor → drafts[0] → drafts[1] → …`: same rows as the
+    /// chain verification (oracle of the tree plumbing).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la chaîne dépasse [`DFLASH_TREE_MAX_ROWS`] lignes.
+    /// Returns an error if the chain exceeds [`DFLASH_TREE_MAX_ROWS`] rows.
     #[cfg(test)]
     pub(in crate::decoder) fn chain(anchor: usize, drafts: &[usize]) -> Result<Self> {
         let mut tree = Self::root(anchor);
@@ -96,18 +96,18 @@ impl DFlashTree {
         Ok(tree)
     }
 
-    /// Construit l'arbre best-first de `budget` nœuds hors ancre, de profondeur
-    /// au plus `max_depth` (et au plus `candidates.len()` positions).
-    /// `candidates[p]` liste les tokens candidats de la position `p` (profondeur
-    /// `p + 1`) ; `edge_scores(p, précédent)` rend leurs scores sachant le token
-    /// précédent (ancre pour `p = 0`), dans le même ordre. Seuls les nœuds
-    /// développés demandent leur ligne du treillis.
+    /// Builds the best-first tree of `budget` nodes excluding the anchor, with depth
+    /// at most `max_depth` (and at most `candidates.len()` positions).
+    /// `candidates[p]` lists the candidate tokens of position `p` (depth
+    /// `p + 1`); `edge_scores(p, previous)` returns their scores given the
+    /// previous token (anchor for `p = 0`), in the same order. Only the expanded
+    /// nodes request their lattice row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le budget dépasse [`DFLASH_TREE_MAX_ROWS`] − 1, si
-    /// une ligne de scores n'a pas la taille de ses candidats, ou si
-    /// `edge_scores` échoue.
+    /// Returns an error if the budget exceeds [`DFLASH_TREE_MAX_ROWS`] − 1, if
+    /// a score row does not have the size of its candidates, or if
+    /// `edge_scores` fails.
     pub(in crate::decoder) fn best_first(
         anchor: usize,
         candidates: &[Vec<usize>],
@@ -117,7 +117,7 @@ impl DFlashTree {
     ) -> Result<Self> {
         if budget >= DFLASH_TREE_MAX_ROWS {
             return Err(InferError::Config(format!(
-                "arbre DFlash: budget {budget} ≥ {DFLASH_TREE_MAX_ROWS} lignes"
+                "DFlash tree: budget {budget} ≥ {DFLASH_TREE_MAX_ROWS} rows"
             )));
         }
         let positions = candidates.len().min(max_depth);
@@ -135,7 +135,7 @@ impl DFlashTree {
             let row = edge_scores(depth, token)?;
             if row.len() != candidates[depth].len() {
                 return Err(InferError::Dimension(format!(
-                    "arbre DFlash: {} scores pour {} candidats (position {depth})",
+                    "DFlash tree: {} scores for {} candidates (position {depth})",
                     row.len(),
                     candidates[depth].len()
                 )));
@@ -171,12 +171,12 @@ impl DFlashTree {
         }
     }
 
-    /// Ajoute `token` sous `parent` et rend l'indice de la nouvelle ligne.
+    /// Adds `token` under `parent` and returns the index of the new row.
     fn push(&mut self, parent: usize, token: usize) -> Result<usize> {
         let row = self.tokens.len();
         if row >= DFLASH_TREE_MAX_ROWS || parent >= row {
             return Err(InferError::Dimension(format!(
-                "arbre DFlash: ligne {row} sous le parent {parent} (max {DFLASH_TREE_MAX_ROWS})"
+                "DFlash tree: row {row} under parent {parent} (max {DFLASH_TREE_MAX_ROWS})"
             )));
         }
         self.tokens.push(token);
@@ -186,43 +186,43 @@ impl DFlashTree {
         Ok(row)
     }
 
-    /// Lignes de l'arbre, ancre comprise.
+    /// Rows of the tree, anchor included.
     pub(in crate::decoder) fn len(&self) -> usize {
         self.tokens.len()
     }
 
-    /// Tokens des lignes (ligne 0 = ancre).
+    /// Tokens of the rows (row 0 = anchor).
     pub(in crate::decoder) fn tokens(&self) -> &[usize] {
         &self.tokens
     }
 
-    /// Parent de chaque ligne (0 pour la racine, sans signification).
+    /// Parent of each row (0 for the root, meaningless).
     pub(in crate::decoder) fn parents(&self) -> &[usize] {
         &self.parents
     }
 
-    /// Profondeur de chaque ligne (0 pour l'ancre) : décalage RoPE et taps conv.
+    /// Depth of each row (0 for the anchor): RoPE offset and conv taps.
     pub(in crate::decoder) fn depths(&self) -> &[usize] {
         &self.depths
     }
 
-    /// Masque d'ancêtres de chaque ligne : bit `j` levé si la ligne `j` est la
-    /// ligne elle-même ou l'un de ses ancêtres (lignes visibles en attention).
+    /// Ancestor mask of each row: bit `j` set if row `j` is the row
+    /// itself or one of its ancestors (rows visible to attention).
     pub(in crate::decoder) fn masks(&self) -> &[u32] {
         &self.masks
     }
 
-    /// Enfant de `node` portant `token`, s'il existe (au plus un : les
-    /// candidats d'une position sont distincts).
+    /// Child of `node` carrying `token`, if it exists (at most one: the
+    /// candidates of a position are distinct).
     pub(in crate::decoder) fn child(&self, node: usize, token: usize) -> Option<usize> {
         (node + 1..self.len()).find(|&row| self.parents[row] == node && self.tokens[row] == token)
     }
 
-    /// Chemin accepté depuis la racine selon `targets` (argmax de chaque ligne) :
-    /// on descend vers l'enfant dont le token égale la cible du nœud courant.
-    /// Rend les lignes du chemin (racine comprise) ; la cible du dernier nœud est
-    /// le token suivant. Sans arrêt ni stop token : la boucle de génération
-    /// applique les siens en parcourant [`Self::child`].
+    /// Path accepted from the root according to `targets` (argmax of each row):
+    /// we descend to the child whose token equals the target of the current node.
+    /// Returns the rows of the path (root included); the target of the last node is
+    /// the next token. No stop or stop token handling: the generation loop
+    /// applies its own while walking [`Self::child`].
     #[cfg(test)]
     pub(in crate::decoder) fn accepted_path(&self, targets: &[usize]) -> Vec<usize> {
         let mut path = vec![0];
@@ -239,8 +239,8 @@ impl DFlashTree {
 mod tests {
     use super::*;
 
-    /// Treillis synthétique déterministe : `k` candidats par position, scores
-    /// pseudo-aléatoires dépendant de la position, du précédent et du candidat.
+    /// Deterministic synthetic lattice: `k` candidates per position, pseudo-random
+    /// scores depending on the position, the previous token and the candidate.
     fn lattice(
         positions: usize,
         k: usize,
@@ -265,7 +265,7 @@ mod tests {
     fn check_topology(tree: &DFlashTree) {
         for row in 1..tree.len() {
             let parent = tree.parents()[row];
-            assert!(parent < row, "parent {parent} après la ligne {row}");
+            assert!(parent < row, "parent {parent} after row {row}");
             assert_eq!(tree.depths()[row], tree.depths()[parent] + 1);
             assert_eq!(tree.masks()[row], tree.masks()[parent] | (1 << row));
         }
@@ -284,8 +284,8 @@ mod tests {
         Ok(())
     }
 
-    /// Une seule branche dominante (scores très piqués) : l'arbre best-first
-    /// redevient la chaîne gloutonne du sélecteur.
+    /// A single dominant branch (very peaked scores): the best-first tree
+    /// becomes the selector's greedy chain again.
     #[test]
     fn peaked_lattice_degenerates_to_greedy_chain() -> Result<()> {
         let candidates: Vec<Vec<usize>> = (0..5).map(|p| vec![10 + p, 20 + p, 30 + p]).collect();
@@ -302,15 +302,11 @@ mod tests {
                 let tree = DFlashTree::best_first(5, &candidates, budget, max_depth, |p, prev| {
                     Ok(score(p, prev))
                 })?;
-                assert_eq!(
-                    tree.len(),
-                    budget + 1,
-                    "budget {budget} profondeur {max_depth}"
-                );
+                assert_eq!(tree.len(), budget + 1, "budget {budget} depth {max_depth}");
                 check_topology(&tree);
                 let deepest = tree.depths().iter().copied().max().unwrap_or(0);
                 assert!(deepest <= max_depth.min(8));
-                // Frères distincts : un même token n'apparaît qu'une fois sous un parent.
+                // Distinct siblings: a given token appears only once under a parent.
                 for row in 1..tree.len() {
                     assert_eq!(
                         tree.child(tree.parents()[row], tree.tokens()[row]),
@@ -319,7 +315,7 @@ mod tests {
                 }
             }
         }
-        // Profondeur 1 avec 3 candidats : l'arbre s'arrête à 3 nœuds.
+        // Depth 1 with 3 candidates: the tree stops at 3 nodes.
         let (small, score) = lattice(4, 3, 1);
         let tree = DFlashTree::best_first(5, &small, 8, 1, |p, prev| Ok(score(p, prev)))?;
         assert_eq!(tree.len(), 4);
@@ -327,13 +323,13 @@ mod tests {
         Ok(())
     }
 
-    /// Égalités de scores : départage par rang du candidat (le plus petit d'abord),
-    /// résultat stable d'un appel à l'autre.
+    /// Score ties: broken by candidate rank (smallest first),
+    /// result stable from one call to the next.
     #[test]
     fn ties_break_on_candidate_rank() -> Result<()> {
         let candidates: Vec<Vec<usize>> = (0..3).map(|p| vec![10 + p, 20 + p, 30 + p]).collect();
         let tree = DFlashTree::best_first(1, &candidates, 3, 3, |_, _| Ok(vec![1.0; 3]))?;
-        // Les trois enfants de l'ancre (log 1/3) battent tout petit-enfant (log 1/9).
+        // The three children of the anchor (log 1/3) beat any grandchild (log 1/9).
         assert_eq!(tree.tokens(), &[1, 10, 20, 30]);
         assert_eq!(tree.parents(), &[0, 0, 0, 0]);
         let again = DFlashTree::best_first(1, &candidates, 3, 3, |_, _| Ok(vec![1.0; 3]))?;
@@ -341,7 +337,7 @@ mod tests {
         Ok(())
     }
 
-    /// Même token sous deux historiques différents : deux nœuds distincts.
+    /// Same token under two different histories: two distinct nodes.
     #[test]
     fn duplicate_tokens_keep_their_history() -> Result<()> {
         let candidates = vec![vec![4, 5], vec![4, 5]];
@@ -356,9 +352,9 @@ mod tests {
         Ok(())
     }
 
-    /// Force brute : le chemin accepté est le plus long préfixe de la
-    /// continuation `truth` présent dans l'arbre, pour des arbres et des
-    /// continuations aléatoires.
+    /// Brute force: the accepted path is the longest prefix of the
+    /// `truth` continuation present in the tree, for random trees and
+    /// continuations.
     #[test]
     fn accepted_path_is_longest_prefix_in_tree() -> Result<()> {
         for seed in 0..40u64 {
@@ -368,7 +364,7 @@ mod tests {
             let truth: Vec<usize> = (0..6)
                 .map(|p| candidates[p][((seed as usize) * 7 + p * 3) % 4])
                 .collect();
-            // Cibles par ligne : la ligne de profondeur d prédit truth[d].
+            // Targets per row: the row at depth d predicts truth[d].
             let targets: Vec<usize> = tree
                 .depths()
                 .iter()
@@ -388,21 +384,21 @@ mod tests {
                 })
             };
             let longest = (1..=6).rev().find(|&len| prefix_in_tree(len)).unwrap_or(0);
-            assert_eq!(path.len() - 1, longest, "graine {seed}");
+            assert_eq!(path.len() - 1, longest, "seed {seed}");
         }
         Ok(())
     }
 
-    /// Rejeu hors ligne des traces `SARAGOSSA_RUST_DFLASH_TREE_TRACE` (JSONL) :
-    /// tokens par tour de la chaîne observée et de l'arbre best-first à budget
-    /// B, avec la même règle que l'analyse de référence (vérité = sortie greedy,
-    /// tours censurés en fin ignorés). `SARAGOSSA_RUST_DFLASH_TREE_REPLAY` liste
-    /// les traces séparées par `:` ; sans elle, le test ne fait rien.
+    /// Offline replay of the `SARAGOSSA_RUST_DFLASH_TREE_TRACE` traces (JSONL):
+    /// tokens per tour of the observed chain and of the best-first tree at budget
+    /// B, with the same rule as the reference analysis (truth = greedy output,
+    /// censored tours at the end ignored). `SARAGOSSA_RUST_DFLASH_TREE_REPLAY` lists
+    /// the traces separated by `:`; without it, the test does nothing.
     #[test]
-    #[ignore = "traces DFlash requises (SARAGOSSA_RUST_DFLASH_TREE_REPLAY)"]
+    #[ignore = "DFlash traces required (SARAGOSSA_RUST_DFLASH_TREE_REPLAY)"]
     fn replay_traces_tokens_per_tour() -> Result<()> {
         let Some(paths) = crate::runtime_flags::env_var("SARAGOSSA_RUST_DFLASH_TREE_REPLAY") else {
-            eprintln!("skip rejeu arbre DFlash: SARAGOSSA_RUST_DFLASH_TREE_REPLAY absent");
+            eprintln!("skip DFlash tree replay: SARAGOSSA_RUST_DFLASH_TREE_REPLAY missing");
             return Ok(());
         };
         let as_usize = |value: &serde_json::Value| -> Vec<usize> {
@@ -483,7 +479,7 @@ mod tests {
                                     .position(|&t| t == prev)
                                     .ok_or_else(|| {
                                         InferError::Dimension(format!(
-                                            "précédent {prev} absent (position {p})"
+                                            "previous {prev} missing (position {p})"
                                         ))
                                     })?
                             };
@@ -512,7 +508,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", ");
             eprintln!(
-                "{path}: {counted} tours, chaîne {:.3} tokens/tour, {gains}",
+                "{path}: {counted} tours, chain {:.3} tokens/tour, {gains}",
                 mean(chain)
             );
         }

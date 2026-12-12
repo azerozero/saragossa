@@ -1,4 +1,4 @@
-//! Contrat des poids vision Qwen et lecture des payloads BF16 pour l'encodeur CPU.
+//! Qwen vision weight contract and BF16 payload reads for the CPU encoder.
 
 use super::{TensorEntryRef, WeightCatalog};
 use crate::{InferError, ModelConfig, Result};
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 const PREFIXES: [&str; 3] = ["model.visual.", "vision_tower.", "visual."];
 
-/// Reconnaît les trois espaces de noms observés dans les checkpoints Qwen.
+/// Recognizes the three namespaces observed in Qwen checkpoints.
 #[must_use]
 pub fn tensor_name(name: &str) -> Option<(&str, &str)> {
     PREFIXES
@@ -16,7 +16,7 @@ pub fn tensor_name(name: &str) -> Option<(&str, &str)> {
         .find_map(|prefix| name.strip_prefix(prefix).map(|suffix| (*prefix, suffix)))
 }
 
-/// Nombre de tenseurs vision, sans lire leurs payloads.
+/// Number of vision tensors, without reading their payloads.
 #[must_use]
 pub fn tensor_count(catalog: &WeightCatalog) -> usize {
     catalog
@@ -26,19 +26,19 @@ pub fn tensor_count(catalog: &WeightCatalog) -> usize {
         .count()
 }
 
-/// Point de refus commun à toute demande de vision.
+/// Common refusal point for any vision request.
 ///
 /// # Errors
-/// Refuse toujours : le kill-switch ne peut pas rendre l'encodeur disponible.
+/// Always refuses: the kill-switch cannot make the encoder available.
 pub fn require_implementation(catalog: &WeightCatalog) -> Result<()> {
     let enabled = crate::runtime_flags::vision_enabled()?;
     Err(InferError::Config(format!(
-        "vision non implémentée : {} tenseurs vision reconnus ; {}",
+        "vision not implemented: {} vision tensors recognized; {}",
         tensor_count(catalog),
         if enabled {
-            "VISION=1 ne permet pas encore de traiter des médias"
+            "VISION=1 does not yet allow processing media"
         } else {
-            "VISION=0 interdit les médias (chargement texte seul autorisé)"
+            "VISION=0 forbids media (text-only loading allowed)"
         }
     )))
 }
@@ -55,7 +55,7 @@ fn expected_shapes(raw: &serde_json::Value, mlx: bool) -> Result<BTreeMap<String
         raw[key]
             .as_u64()
             .and_then(|value| usize::try_from(value).ok())
-            .ok_or_else(|| incompatible(format!("dimension absente ou invalide : {key}")))
+            .ok_or_else(|| incompatible(format!("dimension missing or invalid: {key}")))
     };
     let (depth, h, mid, out) = (
         dimension("depth")?,
@@ -63,13 +63,13 @@ fn expected_shapes(raw: &serde_json::Value, mlx: bool) -> Result<BTreeMap<String
         dimension("intermediate_size")?,
         dimension("out_hidden_size")?,
     );
-    // Liste bornée des quatre profils audités : aucune taille non fiable ne
-    // sert d'allocation ou de multiplicateur avant ce contrôle.
+    // Bounded list of the four audited profiles: no untrusted size
+    // is used as an allocation or multiplier before this check.
     if !matches!(
         (depth, h, mid, out),
         (27, 1152, 4304, 5120 | 2048 | 4096) | (24, 1024, 4096, 2560)
     ) {
-        return Err(incompatible("profil non inventorié"));
+        return Err(incompatible("profile not inventoried"));
     }
     for (key, expected) in [
         ("patch_size", 16),
@@ -88,11 +88,11 @@ fn expected_shapes(raw: &serde_json::Value, mlx: bool) -> Result<BTreeMap<String
             .as_array()
             .is_none_or(|v| !v.is_empty())
     {
-        return Err(incompatible("activation ou DeepStack"));
+        return Err(incompatible("activation or DeepStack"));
     }
     if let Some(rope) = raw.get("rope_parameters") {
         if rope["rope_theta"].as_f64() != Some(10_000.0) || rope["rope_type"] != "axial" {
-            return Err(incompatible("RoPE du ViT"));
+            return Err(incompatible("ViT RoPE"));
         }
     }
     let mut shapes = BTreeMap::from([
@@ -138,11 +138,11 @@ pub(super) fn validate_headers(
         if enabled {
             return Err(error);
         }
-        // Les chemins dense et quantifié peuvent contrôler le même catalogue.
-        // Une tour inutilisée ne doit ni bloquer le texte ni répéter le diagnostic.
+        // The dense and quantized paths may check the same catalog.
+        // An unused tower must neither block text nor repeat the diagnostic.
         static WARNING: std::sync::Once = std::sync::Once::new();
         WARNING.call_once(|| {
-            eprintln!("avertissement : VISION=0, tour vision ignorée : {error}");
+            eprintln!("warning: VISION=0, vision tower ignored: {error}");
         });
     }
     Ok(())
@@ -158,7 +158,7 @@ fn validate_supported_headers(
             .any(|part| matches!(part, "visual" | "vision_tower"))
             && tensor_name(name).is_none()
         {
-            return Err(incompatible(format!("préfixe inconnu : {name}")));
+            return Err(incompatible(format!("unknown prefix: {name}")));
         }
     }
     let mut vision = entries
@@ -168,49 +168,46 @@ fn validate_supported_headers(
         })
         .peekable();
     let Some(&(prefix, _, _)) = vision.peek() else {
-        // Les exports texte seuls peuvent conserver vision_config sans poids.
+        // Text-only exports may keep vision_config without weights.
         return Ok(());
     };
     let raw = config
         .vision_config
         .as_ref()
-        .ok_or_else(|| incompatible("vision_config absente"))?;
+        .ok_or_else(|| incompatible("vision_config missing"))?;
     if raw["out_hidden_size"].as_u64() != Some(config.hidden_size as u64) {
         return Err(incompatible(
-            "projection vision différente de la largeur texte",
+            "vision projection differs from the text width",
         ));
     }
     let mut expected = expected_shapes(raw, prefix == "vision_tower.")?;
     let mut seen = HashSet::new();
     for (current_prefix, suffix, entry) in vision {
         if current_prefix != prefix || !seen.insert(suffix) {
-            return Err(incompatible("préfixes mélangés ou tenseur dupliqué"));
+            return Err(incompatible("mixed prefixes or duplicated tensor"));
         }
         let shape = expected
             .remove(suffix)
-            .ok_or_else(|| incompatible(format!("tenseur inconnu : {suffix}")))?;
+            .ok_or_else(|| incompatible(format!("unknown tensor: {suffix}")))?;
         if entry.entry.shape != shape || entry.entry.dtype != safetensors::Dtype::BF16 {
-            return Err(incompatible(format!("forme/dtype de {suffix}")));
+            return Err(incompatible(format!("shape/dtype of {suffix}")));
         }
         entry.entry.payload_len(suffix)?;
     }
     if !expected.is_empty() {
-        return Err(incompatible(format!(
-            "{} tenseurs manquants",
-            expected.len()
-        )));
+        return Err(incompatible(format!("{} missing tensors", expected.len())));
     }
     Ok(())
 }
 
-/// Lit les tenseurs vision BF16 promus en f32, indexés par nom canonique.
+/// Reads the BF16 vision tensors promoted to f32, indexed by canonical name.
 ///
-/// Les headers passent d'abord le contrat strict (forme, dtype, exhaustivité) ;
-/// la convolution MLX `[out,T,H,W,in]` est remise au layout HF `[out,in,T,H,W]`.
+/// The headers first pass the strict contract (shape, dtype, exhaustiveness);
+/// the MLX convolution `[out,T,H,W,in]` is put back into the HF layout `[out,in,T,H,W]`.
 ///
 /// # Errors
-/// Refuse un catalogue sans tour vision, un contrat incompatible ou une
-/// lecture de shard en échec.
+/// Refuses a catalog without a vision tower, an incompatible contract or a
+/// failed shard read.
 pub fn load_f32_weights(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -245,23 +242,23 @@ pub fn load_f32_weights(
         weights.insert(suffix.to_string(), values);
     }
     if weights.is_empty() {
-        return Err(incompatible("aucun tenseur vision dans les shards"));
+        return Err(incompatible("no vision tensor in the shards"));
     }
     if mlx {
         let raw = config
             .vision_config
             .as_ref()
-            .ok_or_else(|| incompatible("vision_config absente"))?;
+            .ok_or_else(|| incompatible("vision_config missing"))?;
         let hidden = expected_shapes(raw, true)?["patch_embed.proj.weight"][0];
         let conv = weights
             .get_mut("patch_embed.proj.weight")
-            .ok_or_else(|| incompatible("patch_embed absent"))?;
+            .ok_or_else(|| incompatible("patch_embed missing"))?;
         *conv = mlx_conv_to_hf(conv, hidden);
     }
     Ok(weights)
 }
 
-/// `[out,T,H,W,in]` → `[out,in,T,H,W]` pour le noyau (2,16,16) à 3 canaux.
+/// `[out,T,H,W,in]` → `[out,in,T,H,W]` for the (2,16,16) kernel with 3 channels.
 fn mlx_conv_to_hf(conv: &[f32], out: usize) -> Vec<f32> {
     const SPATIAL: usize = 2 * 16 * 16;
     let mut hf = vec![0.0; conv.len()];
@@ -396,11 +393,11 @@ mod tests {
             if mode == "0" {
                 assert!(result.is_ok());
             } else {
-                let error = result.err().ok_or("demande vision acceptée")?.to_string();
+                let error = result.err().ok_or("vision request accepted")?.to_string();
                 assert!(error.contains(if mode == "1" {
-                    "vision non implémentée"
+                    "vision not implemented"
                 } else {
-                    "booléen invalide"
+                    "invalid boolean"
                 }));
             }
             return Ok(());
@@ -477,8 +474,8 @@ mod tests {
                     if let Some(expected) = &reference {
                         assert_eq!(result?.next_logits(&[0, 1])?.data(), expected);
                     } else {
-                        let error = result.err().ok_or("demande vision acceptée")?.to_string();
-                        assert!(error.contains("vision non implémentée"));
+                        let error = result.err().ok_or("vision request accepted")?.to_string();
+                        assert!(error.contains("vision not implemented"));
                     }
                 }
             }
@@ -501,7 +498,7 @@ mod tests {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{stderr}");
             assert_eq!(
-                stderr.matches("tour vision ignorée").count(),
+                stderr.matches("vision tower ignored").count(),
                 usize::from(mode != "1"),
                 "{stderr}"
             );

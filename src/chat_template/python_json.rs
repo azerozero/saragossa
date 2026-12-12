@@ -1,20 +1,19 @@
-//! `tojson(ensure_ascii=False)` du Jinja de transformers : `json.dumps` de
-//! Python sur la valeur que `json.loads` a lue dans la requête.
+//! `tojson(ensure_ascii=False)` of the transformers Jinja: Python's
+//! `json.dumps` on the value `json.loads` read from the request.
 //!
-//! NOTE: llguidance active `serde_json/preserve_order` pour tout le crate :
-//! `Value` conserve désormais l'ordre d'insertion dans un `IndexMap`.
-//! Le JSON historique trié du shim Anthropic et de Gemma utilise le helper
-//! partagé `canonical_json`. Ce modèle local reste nécessaire pour reproduire
-//! `json.dumps` (espaces, flottants, clés répétées) depuis le texte brut,
-//! indépendamment des features de serde_json et sans trier l'ordre du client.
+//! NOTE: llguidance enables `serde_json/preserve_order` for the whole crate:
+//! `Value` now keeps insertion order in an `IndexMap`.
+//! The legacy sorted JSON of the Anthropic shim and Gemma uses the shared
+//! `canonical_json` helper. This local model is still needed to reproduce
+//! `json.dumps` (spaces, floats, repeated keys) from the raw text,
+//! independently of the serde_json features and without sorting the client's order.
 //!
-//! Fidélité à Python : clés dans l'ordre source, une clé répétée garde la
-//! position de sa première occurrence et la valeur de la dernière, chaînes
-//! réécrites avec les échappements minimaux et l'unicode en clair, flottants
-//! au format `repr` (`1e2` → `100.0`, `1.50` → `1.5`, `1e16` → `1e+16`).
-//! Limites, propres à serde_json sans `arbitrary_precision` : `-0` est lu en
-//! flottant (`-0.0`, Python écrit `0`) et un entier hors de `i64`/`u64` aussi,
-//! alors que Python garde l'un et l'autre en entier.
+//! Python fidelity: keys in source order, a repeated key keeps the position
+//! of its first occurrence and the value of the last, strings rewritten with
+//! minimal escapes and plain unicode, floats in `repr` format (`1e2` → `100.0`, `1.50` → `1.5`, `1e16` → `1e+16`).
+//! Limits specific to serde_json without `arbitrary_precision`: `-0` is read
+//! as a float (`-0.0`, Python writes `0`) and so is an integer outside
+//! `i64`/`u64`, whereas Python keeps both as integers.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,24 +21,24 @@ use std::fmt;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Number;
 
-/// Valeur JSON dont les objets gardent l'ordre de leurs clés.
+/// JSON value whose objects keep the order of their keys.
 #[derive(Debug, PartialEq)]
 pub(super) enum JsonValue {
     /// `null`.
     Null,
-    /// Booléen.
+    /// Boolean.
     Bool(bool),
-    /// Nombre.
+    /// Number.
     Number(Number),
-    /// Chaîne.
+    /// String.
     String(String),
-    /// Tableau.
+    /// Array.
     Array(Vec<JsonValue>),
-    /// Objet ordonné.
+    /// Ordered object.
     Object(JsonObject),
 }
 
-/// Objet JSON ordonné, indexé par clé.
+/// Ordered JSON object, indexed by key.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct JsonObject {
     members: Vec<(String, JsonValue)>,
@@ -47,7 +46,7 @@ pub(super) struct JsonObject {
 }
 
 impl JsonObject {
-    /// Lit un objet JSON ; `None` pour tout autre texte.
+    /// Reads a JSON object; `None` for any other text.
     pub(super) fn parse(json: &str) -> Option<Self> {
         match serde_json::from_str(json).ok()? {
             JsonValue::Object(object) => Some(object),
@@ -55,19 +54,19 @@ impl JsonObject {
         }
     }
 
-    /// Valeur du membre `key`.
+    /// Value of member `key`.
     pub(super) fn get(&self, key: &str) -> Option<&JsonValue> {
         self.index.get(key).map(|&slot| &self.members[slot].1)
     }
 
-    /// Membres dans l'ordre source.
+    /// Members in source order.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &JsonValue)> {
         self.members
             .iter()
             .map(|(key, value)| (key.as_str(), value))
     }
 
-    /// Comme un `dict` Python : la dernière valeur gagne, à la première place.
+    /// Like a Python `dict`: the last value wins, at the first position.
     fn insert(&mut self, key: String, value: JsonValue) {
         match self.index.get(&key) {
             Some(&slot) => self.members[slot].1 = value,
@@ -80,7 +79,7 @@ impl JsonObject {
 }
 
 impl JsonValue {
-    /// Texte d'une chaîne JSON.
+    /// Text of a JSON string.
     pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(text) => Some(text),
@@ -132,11 +131,11 @@ impl JsonValue {
     }
 }
 
-/// `repr(float)` de Python : plus courte écriture exacte, notation
-/// scientifique quand l'exposant décimal sort de `[-4, 16)`.
+/// Python's `repr(float)`: shortest exact form, scientific notation
+/// when the decimal exponent leaves `[-4, 16)`.
 fn python_float_repr(value: f64) -> String {
     if !value.is_finite() {
-        // `json.dumps` écrit les non-finis ainsi ; serde_json n'en lit pas.
+        // `json.dumps` writes non-finite values this way; serde_json does not read them.
         return if value.is_nan() {
             "NaN".to_string()
         } else if value > 0.0 {
@@ -190,7 +189,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
     type Value = JsonValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("une valeur JSON")
+        formatter.write_str("a JSON value")
     }
 
     fn visit_unit<E>(self) -> Result<JsonValue, E> {

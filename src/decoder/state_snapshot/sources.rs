@@ -1,4 +1,4 @@
-//! Identité du contenu relu à chaque chargement, sans cache de hachage disque.
+//! Content identity re-read at each load, with no on-disk hash cache.
 use super::storage::{invalid, io};
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ struct Stamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    // Restaurer le mtime après une écriture change encore le ctime Unix.
+    // Restoring the mtime after a write still changes the Unix ctime.
     #[cfg(unix)]
     changed: (i64, i64),
 }
@@ -28,13 +28,13 @@ impl Stamp {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         if !metadata.is_file() {
-            return Err(invalid("source non régulière"));
+            return Err(invalid("source is not a regular file"));
         }
         Ok(Self {
             bytes: metadata.len(),
             modified_ns: io(path, metadata.modified())?
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| invalid("mtime antérieur à UNIX_EPOCH"))?
+                .map_err(|_| invalid("mtime earlier than UNIX_EPOCH"))?
                 .as_nanos(),
             #[cfg(unix)]
             device: metadata.dev(),
@@ -47,9 +47,7 @@ impl Stamp {
 
     fn verify(&self, path: &Path, metadata: &Metadata) -> Result<()> {
         if Self::read(path, metadata)? != *self {
-            return Err(invalid(
-                "source modifiée depuis le chargement ou pendant le hachage",
-            ));
+            return Err(invalid("source modified since load or during hashing"));
         }
         Ok(())
     }
@@ -59,7 +57,7 @@ impl Stamp {
 pub(super) struct Source {
     path: PathBuf,
     stamp: Stamp,
-    // SHA-256 de la taille, du découpage et des SHA-256 des blocs dans l'ordre.
+    // SHA-256 of the size, the chunking and the block SHA-256s in order.
     content_sha256: String,
 }
 impl Source {
@@ -93,13 +91,15 @@ impl Source {
 }
 
 impl Source {
-    /// Identité d'octets déjà lus en mémoire : `before` est la métadonnée prise
-    /// avant la lecture. Le fichier doit être inchangé après la lecture, et
-    /// l'empreinte porte sur `bytes` eux-mêmes, jamais sur une relecture.
+    /// Identity of bytes already read into memory: `before` is the metadata taken
+    /// before the read. The file must be unchanged after the read, and the
+    /// fingerprint covers `bytes` themselves, never a re-read.
     pub(super) fn from_read(path: &Path, before: &Metadata, bytes: &[u8]) -> Result<Self> {
         let stamp = Stamp::read(path, before)?;
         if stamp.bytes != bytes.len() as u64 {
-            return Err(invalid("source lue de taille différente de sa métadonnée"));
+            return Err(invalid(
+                "source read has a size different from its metadata",
+            ));
         }
         stamp.verify(path, &io(path, fs::metadata(path))?)?;
         let hashes = bytes
@@ -113,7 +113,7 @@ impl Source {
     }
 }
 
-/// Empreinte finale : format, taille, découpage, puis SHA-256 des blocs dans l'ordre.
+/// Final fingerprint: format, size, chunking, then the block SHA-256s in order.
 fn digest_blocks(bytes: u64, blocks: impl IntoIterator<Item = [u8; 32]>) -> String {
     let mut hash = Sha256::new();
     hash.update(b"saragossa-state-source-blocks-v1\0");
@@ -125,16 +125,16 @@ fn digest_blocks(bytes: u64, blocks: impl IntoIterator<Item = [u8; 32]>) -> Stri
     crate::hex(hash.finalize())
 }
 
-/// Un buffer de 4 Mio par thread (au plus huit), plus 32 octets par bloc.
-/// Le nombre de threads et leur ordonnancement ne changent jamais l'empreinte.
+/// One 4 MiB buffer per thread (at most eight), plus 32 bytes per block.
+/// The number of threads and their scheduling never change the fingerprint.
 fn hash_blocks(path: &Path, stamp: &Stamp, workers: usize) -> Result<String> {
     stamp.verify(path, &io(path, fs::metadata(path))?)?;
     let blocks = usize::try_from(stamp.bytes.div_ceil(BLOCK_BYTES as u64))
-        .map_err(|_| invalid("source trop grande"))?;
+        .map_err(|_| invalid("source too large"))?;
     let mut hashes = Vec::<[u8; 32]>::new();
     hashes
         .try_reserve_exact(blocks)
-        .map_err(|_| invalid("trop de blocs source"))?;
+        .map_err(|_| invalid("too many source blocks"))?;
     hashes.resize(blocks, [0; 32]);
     let per_worker = blocks.div_ceil(workers.clamp(1, MAX_WORKERS)).max(1);
     std::thread::scope(|scope| -> Result<()> {
@@ -144,7 +144,7 @@ fn hash_blocks(path: &Path, stamp: &Stamp, workers: usize) -> Result<String> {
             let spawned = io(
                 path,
                 std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                    // Une ouverture par thread : try_clone partagerait le curseur.
+                    // One open per thread: try_clone would share the cursor.
                     let mut file = io(path, File::open(path))?;
                     stamp.verify(path, &io(path, file.metadata())?)?;
                     let mut offset = (group * per_worker) as u64 * BLOCK_BYTES as u64;
@@ -167,12 +167,12 @@ fn hash_blocks(path: &Path, stamp: &Stamp, workers: usize) -> Result<String> {
                 }
             }
         }
-        // Joindre tous les threads, même si un autre a échoué : aucun panic
-        // de worker ne doit être propagé par la fermeture implicite de scope.
+        // Join all threads, even if another failed: no worker panic
+        // must be propagated by the implicit scope closure.
         for thread in threads {
             let joined = thread
                 .join()
-                .map_err(|_| invalid("thread de hachage interrompu"))
+                .map_err(|_| invalid("hashing thread interrupted"))
                 .and_then(|result| result);
             if result.is_ok() {
                 result = joined;
@@ -217,9 +217,9 @@ mod tests {
         Ok(())
     }
 
-    /// Régression LoRA : l'identité d'une source lue en mémoire vient de ces
-    /// octets. Un fichier réécrit ensuite ne lui prête pas son empreinte, et
-    /// la vérification de fin de chargement refuse l'instantané.
+    /// LoRA regression: the identity of a source read into memory comes from these
+    /// bytes. A file rewritten afterwards does not lend it its fingerprint, and
+    /// the end-of-load check rejects the snapshot.
     #[test]
     fn read_source_hashes_consumed_bytes_not_a_reread() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
@@ -232,8 +232,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         fs::write(&path, vec![8_u8; BLOCK_BYTES + 3]).unwrap();
         assert_ne!(read.content_sha256, Source::read(&path)?.content_sha256);
-        assert!(read.verify().is_err(), "fichier réécrit après lecture");
-        // Métadonnée prise avant une réécriture : la lecture est refusée.
+        assert!(read.verify().is_err(), "file rewritten after read");
+        // Metadata taken before a rewrite: the read is rejected.
         let stale = fs::metadata(&path).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
         fs::write(&path, vec![9_u8; BLOCK_BYTES + 3]).unwrap();
@@ -250,8 +250,8 @@ mod tests {
         let empty = Source::read(&path)?;
         assert_eq!(empty.content_sha256, hash_blocks(&path, &empty.stamp, 8)?);
         file.write_all(b"changed before hashing").unwrap();
-        assert!(hash_blocks(&path, &empty.stamp, 1).is_err()); // même sans bloc à lire
-        assert!(empty.verify().is_err()); // contrôle final, même pour zéro octet
+        assert!(hash_blocks(&path, &empty.stamp, 1).is_err()); // even with no block to read
+        assert!(empty.verify().is_err()); // final check, even for zero bytes
         let before = Source::read(&path)?;
         file.set_len(1).unwrap();
         assert!(hash_blocks(&path, &before.stamp, 1).is_err());

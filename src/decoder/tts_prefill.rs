@@ -1,4 +1,4 @@
-//! Extension VoiceDesign conservant l'arithmétique du prefill per-op.
+//! VoiceDesign extension that keeps the per-op prefill arithmetic.
 
 use super::attention_ops::{causal_attention_suffix, full_attention_prepare_rows, sigmoid_scalar};
 use super::*;
@@ -27,8 +27,8 @@ impl CausalDecoderCache {
         };
         crate::tts::memory::checkpoint(phase, &fields);
     }
-    /// Un préfixe mémorisé ne grandit plus : sa copie ne doit pas immobiliser
-    /// la réserve d'ajout de chaque couche. Clone écarte les états résidents.
+    /// A stored prefix no longer grows: its copy must not pin the append
+    /// reserve of each layer. The clone drops the resident states.
     pub(crate) fn compact_tts_snapshot(&self) -> Self {
         let mut snapshot = self.clone();
         for layer in &mut snapshot.layers {
@@ -71,11 +71,11 @@ impl CausalDecoder {
         let runtime = self.forward_runtime();
         let mut hidden = input.clone();
         for (layer, kv) in self.layers.iter().zip(&mut cache.layers) {
-            // VoiceDesign ne contient ni récurrence ni MoE ; refuser une autre
-            // architecture plutôt que réutiliser un état incomplet.
+            // VoiceDesign has no recurrence and no MoE; reject any other
+            // architecture rather than reuse an incomplete state.
             let AttentionBlock::Full(attention) = &layer.attention else {
                 return Err(InferError::Config(
-                    "prefill TTS sans attention pleine".into(),
+                    "TTS prefill without full attention".into(),
                 ));
             };
             if matches!(layer.mlp, Some(FeedForward::Moe(_)))

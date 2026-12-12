@@ -1,56 +1,56 @@
-//! Contrôleur de profondeur de draft MTP **adaptative** (GammaTune-style).
+//! **Adaptive** MTP draft depth controller (GammaTune-style).
 //!
-//! Le decode MTP à profondeur fixe D2 (`max_draft=2`) ≈ D1 : l'acceptance du 2ᵉ
-//! token de draft (pos-2) n'est PAS uniforme — sur certains pas le draft profond
-//! est accepté (gain d'un token), sur d'autres rejeté (l'overhead draft+verify du
-//! 2ᵉ token est payé pour rien). Le levier : choisir la profondeur PAR PAS. On
-//! draft profond quand la pos-2 est *probablement* acceptée (régime facile,
-//! répétitif/code), court sinon.
+//! Fixed-depth D2 MTP decode (`max_draft=2`) ≈ D1: the acceptance of the 2nd
+//! draft token (pos-2) is NOT uniform. On some steps the deep draft
+//! is accepted (one token gained), on others rejected (the draft+verify overhead of the
+//! 2nd token is paid for nothing). The lever: choose the depth PER STEP. We
+//! draft deep when pos-2 is *probably* accepted (easy regime,
+//! repetitive/code), short otherwise.
 //!
-//! Politique (la plus simple qui capte l'auto-corrélation de l'acceptance) :
-//! une EMA de la « deep-acceptance » (le 2ᵉ draft a-t-il été accepté ?) pilote la
-//! décision, avec un **sondage périodique** qui force un pas profond même en
-//! régime réputé court, pour garder l'EMA fraîche (sans probe, une fois passé en
-//! court on n'observe plus jamais la pos-2 → l'estimateur gèle).
+//! Policy (the simplest that captures the autocorrelation of acceptance):
+//! an EMA of the "deep-acceptance" (was the 2nd draft accepted?) drives the
+//! decision, with a **periodic probe** that forces a deep step even in the
+//! supposedly short regime, to keep the EMA fresh (without a probe, once in
+//! short mode pos-2 is never observed again, so the estimator freezes).
 //!
-//! **Byte-identité** : ce contrôleur ne décide QUE *combien* de tokens on
-//! propose. Le vérifieur trunk exact décide *lesquels* sont acceptés. La séquence
-//! générée est donc indépendante de la profondeur choisie (garantie par l'oracle
-//! `oracle_ids` OFF ≡ profondeur fixe ≡ adaptatif). Zéro readback CPU ajouté : le
-//! seul signal consommé (acceptance) est déjà calculé par le chemin fused.
+//! **Byte-identity**: this controller decides ONLY *how many* tokens are
+//! proposed. The exact trunk verifier decides *which* are accepted. The generated
+//! sequence is therefore independent of the chosen depth (guaranteed by the oracle
+//! `oracle_ids` OFF ≡ fixed depth ≡ adaptive). No added CPU readback: the
+//! only signal consumed (acceptance) is already computed by the fused path.
 
-/// Décide dynamiquement la profondeur de draft MTP par pas de decode.
+/// Dynamically decides the MTP draft depth per decode step.
 ///
-/// L'état tient dans quelques scalaires (aucune allocation, aucun accès GPU) :
-/// l'appel par pas est négligeable devant un forward de tête MTP.
+/// The state fits in a few scalars (no allocation, no GPU access):
+/// the per-step call is negligible next to an MTP head forward.
 #[derive(Clone, Debug)]
 pub(super) struct AdaptiveDepthController {
-    /// Plafond de profondeur (= `max_draft` du run). La profondeur choisie est
-    /// dans `1..=cap`, re-bornée par le nombre de tokens restants.
+    /// Depth cap (= `max_draft` of the run). The chosen depth is
+    /// in `1..=cap`, bounded again by the number of remaining tokens.
     cap: usize,
-    /// Lissage EMA (`alpha` ∈ ]0,1]) : plus grand = plus réactif, plus bruité.
+    /// EMA smoothing (`alpha` ∈ ]0,1]): larger = more reactive, noisier.
     alpha: f32,
-    /// Seuil de deep-acceptance au-delà duquel drafter profond « paie ».
+    /// Deep-acceptance threshold above which drafting deep "pays".
     threshold: f32,
-    /// Force un pas profond tous les `probe_period` pas courts (rafraîchit l'EMA).
+    /// Forces a deep step every `probe_period` short steps (refreshes the EMA).
     probe_period: u32,
-    /// EMA de la deep-acceptance récente (init 1.0 = optimiste → démarre profond).
+    /// EMA of the recent deep-acceptance (init 1.0 = optimistic, starts deep).
     ema_deep: f32,
-    /// Nombre de pas courts consécutifs depuis le dernier pas profond.
+    /// Number of consecutive short steps since the last deep step.
     steps_since_deep: u32,
-    /// Total des profondeurs planifiées (pour la profondeur moyenne effective).
+    /// Total of the planned depths (for the effective average depth).
     total_depth: u64,
-    /// Nombre de pas planifiés.
+    /// Number of planned steps.
     steps: u64,
-    /// Nombre de pas où un draft profond (≥ 2) a réellement été observé.
+    /// Number of steps where a deep draft (≥ 2) was actually observed.
     deep_steps: u64,
 }
 
 impl AdaptiveDepthController {
-    /// Construit un contrôleur pour un plafond `cap` et des hyperparamètres.
+    /// Builds a controller for a cap `cap` and hyperparameters.
     ///
-    /// `alpha` est borné dans `]0,1]`, `probe_period` dans `>= 1`, pour éviter
-    /// qu'une configuration d'environnement dégénérée fige la politique.
+    /// `alpha` is clamped to `]0,1]`, `probe_period` to `>= 1`, so that
+    /// a degenerate environment configuration cannot freeze the policy.
     pub(super) fn new(cap: usize, alpha: f32, threshold: f32, probe_period: u32) -> Self {
         Self {
             cap: cap.max(1),
@@ -65,25 +65,25 @@ impl AdaptiveDepthController {
         }
     }
 
-    /// Renvoie la profondeur de draft à utiliser à ce pas (`1..=cap`).
+    /// Returns the draft depth to use at this step (`1..=cap`).
     ///
-    /// `remaining` = tokens encore à générer : la profondeur ne dépasse jamais ce
-    /// budget (un draft profond n'a de sens que s'il reste la place de l'accepter).
-    /// Enregistre le choix pour le retour d'expérience [`Self::observe`] et la
-    /// profondeur moyenne.
+    /// `remaining` = tokens still to generate: the depth never exceeds this
+    /// budget (a deep draft only makes sense if there is room to accept it).
+    /// Records the choice for the feedback [`Self::observe`] and the
+    /// average depth.
     pub(super) fn plan(&mut self, remaining: usize) -> usize {
         self.steps = self.steps.saturating_add(1);
         let ceiling = self.cap.min(remaining.max(1));
         if ceiling <= 1 {
-            // Pas de marge pour un draft profond : reste court, mais compte le pas
-            // comme « court » pour la cadence de sondage.
+            // No room for a deep draft: stays short, but counts the step
+            // as "short" for the probe cadence.
             self.steps_since_deep = self.steps_since_deep.saturating_add(1);
             self.total_depth = self.total_depth.saturating_add(1);
             return 1;
         }
-        // POURQUOI le probe : en régime court on n'observe plus la pos-2 ; sans un
-        // pas profond forcé de temps en temps, l'EMA gèle et on rate le retour d'un
-        // régime facile (bursty). `+1` car on décide AVANT d'incrémenter le compteur.
+        // WHY the probe: in the short regime pos-2 is no longer observed; without a
+        // deep step forced from time to time, the EMA freezes and we miss the return of an
+        // easy (bursty) regime. `+1` because we decide BEFORE incrementing the counter.
         let force_probe = self.steps_since_deep.saturating_add(1) >= self.probe_period;
         let go_deep = self.ema_deep >= self.threshold || force_probe;
         let depth = if go_deep { ceiling } else { 1 };
@@ -96,12 +96,12 @@ impl AdaptiveDepthController {
         depth
     }
 
-    /// Intègre le résultat d'un pas : profondeur réellement proposée et nombre de
-    /// tokens de draft acceptés (`0..=depth_used`).
+    /// Integrates the result of a step: the depth actually proposed and the number of
+    /// accepted draft tokens (`0..=depth_used`).
     ///
-    /// Ne met à jour l'EMA que sur un pas profond (`depth_used >= 2`), seul cas où
-    /// la pos-2 est observable : `deep_paid = 1` si le 2ᵉ draft a été accepté,
-    /// sinon `0` (y compris pos-1 rejetée = draft profond payé pour rien).
+    /// Updates the EMA only on a deep step (`depth_used >= 2`), the only case where
+    /// pos-2 is observable: `deep_paid = 1` if the 2nd draft was accepted,
+    /// otherwise `0` (including pos-1 rejected = deep draft paid for nothing).
     pub(super) fn observe(&mut self, depth_used: usize, accepted_drafts: usize) {
         if depth_used < 2 {
             return;
@@ -111,7 +111,7 @@ impl AdaptiveDepthController {
         self.ema_deep = (1.0 - self.alpha) * self.ema_deep + self.alpha * deep_paid;
     }
 
-    /// Renvoie la synthèse du run : (pas, pas profonds, profondeur moyenne, EMA).
+    /// Returns the run summary: (steps, deep steps, average depth, EMA).
     pub(super) fn summary(&self) -> AdaptiveDepthSummary {
         let avg_depth = if self.steps > 0 {
             self.total_depth as f32 / self.steps as f32
@@ -127,14 +127,14 @@ impl AdaptiveDepthController {
     }
 }
 
-/// Synthèse d'un run adaptatif, pour la trace de profondeur moyenne effective.
+/// Summary of an adaptive run, for the effective average depth trace.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AdaptiveDepthSummary {
-    /// Nombre total de pas de decode planifiés.
+    /// Total number of planned decode steps.
     pub(super) steps: u64,
-    /// Nombre de pas où un draft profond a été proposé (pos-2 observée).
+    /// Number of steps where a deep draft was proposed (pos-2 observed).
     pub(super) deep_steps: u64,
-    /// Profondeur moyenne effective (somme des profondeurs / pas).
+    /// Effective average depth (sum of depths / steps).
     pub(super) avg_depth: f32,
     /// Valeur finale de l'EMA de deep-acceptance.
     pub(super) ema_deep: f32,
@@ -145,19 +145,19 @@ mod tests {
     use super::AdaptiveDepthController;
 
     fn ctl(cap: usize) -> AdaptiveDepthController {
-        // alpha franc, seuil 0.5, probe rare pour isoler la logique d'EMA.
+        // Sharp alpha, threshold 0.5, rare probe to isolate the EMA logic.
         AdaptiveDepthController::new(cap, 0.5, 0.5, 1_000)
     }
 
     #[test]
     fn plan_stays_shallow_when_no_budget() {
         let mut c = ctl(2);
-        assert_eq!(c.plan(1), 1, "un seul token restant → jamais profond");
+        assert_eq!(c.plan(1), 1, "a single remaining token → never deep");
     }
 
     #[test]
     fn plan_starts_deep_optimistic() {
-        // EMA init 1.0 ≥ seuil → premier pas profond quand le budget le permet.
+        // Initial EMA 1.0 ≥ threshold → first step deep when the budget allows.
         let mut c = ctl(2);
         assert_eq!(c.plan(8), 2);
     }
@@ -165,14 +165,14 @@ mod tests {
     #[test]
     fn ema_collapses_to_shallow_after_repeated_deep_rejections() {
         let mut c = ctl(2);
-        // Régime difficile : la pos-2 est systématiquement rejetée.
+        // Hard regime: pos-2 is systematically rejected.
         for _ in 0..10 {
             let d = c.plan(8);
-            // Pos-1 acceptée mais pos-2 rejetée → accepted_drafts = 1.
+            // Pos-1 accepted but pos-2 rejected → accepted_drafts = 1.
             c.observe(d, 1);
         }
-        // L'EMA a chuté sous le seuil → la politique bascule en court.
-        assert_eq!(c.plan(8), 1, "après des rejets pos-2 répétés, reste court");
+        // The EMA dropped below the threshold → the policy switches to short.
+        assert_eq!(c.plan(8), 1, "after repeated pos-2 rejections, stays short");
     }
 
     #[test]
@@ -184,25 +184,25 @@ mod tests {
             c.observe(d, 1);
         }
         assert_eq!(c.plan(8), 1);
-        // Sondage manuel : on observe une pos-2 acceptée plusieurs fois de suite.
+        // Manual probe: a pos-2 is observed accepted several times in a row.
         for _ in 0..10 {
             c.observe(2, 2);
         }
-        assert_eq!(c.plan(8), 2, "régime facile retrouvé → redevient profond");
+        assert_eq!(c.plan(8), 2, "easy regime found again → deep again");
     }
 
     #[test]
     fn probe_forces_deep_after_period() {
-        // Seuil impossible → jamais profond via l'EMA ; seul le probe déclenche.
+        // Impossible threshold → never deep via the EMA; only the probe triggers.
         let mut c = AdaptiveDepthController::new(2, 0.5, 2.0, 3);
-        // ema_deep=1.0 mais seuil 2.0 → go_deep uniquement par probe.
+        // ema_deep=1.0 but threshold 2.0 → go_deep only through the probe.
         // Pas 1 : steps_since_deep=0, +1=1 <3 → court.
         assert_eq!(c.plan(8), 1);
         // Pas 2 : 1+1=2 <3 → court.
         assert_eq!(c.plan(8), 1);
-        // Pas 3 : 2+1=3 >=3 → probe profond.
+        // Pas 3 : 2+1=3 >=3 → deep probe.
         assert_eq!(c.plan(8), 2);
-        // Après un pas profond, le compteur repart.
+        // After a deep step, the counter restarts.
         assert_eq!(c.plan(8), 1);
     }
 
@@ -210,7 +210,7 @@ mod tests {
     fn observe_ignores_shallow_steps() {
         let mut c = ctl(2);
         let before = c.summary().ema_deep;
-        c.observe(1, 1); // pas court → pas d'observation pos-2
+        c.observe(1, 1); // short step → no pos-2 observation
         assert_eq!(c.summary().ema_deep, before);
         assert_eq!(c.summary().deep_steps, 0);
     }
@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn summary_tracks_average_depth() {
         let mut c = ctl(2);
-        c.plan(8); // profond (2)
-        c.plan(8); // profond (2)
+        c.plan(8); // deep (2)
+        c.plan(8); // deep (2)
         let s = c.summary();
         assert_eq!(s.steps, 2);
         assert!((s.avg_depth - 2.0).abs() < 1e-6);

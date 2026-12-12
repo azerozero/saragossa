@@ -143,7 +143,7 @@ fn count_equals_messages_and_chat_usage_for_every_family_with_and_without_tools(
                         ids.len(),
                         tokenizer
                             .encode(&rendered)
-                            .expect("invariant: sans BOS")
+                            .expect("invariant: no BOS")
                             .len()
                             + 1
                     );
@@ -225,7 +225,7 @@ fn responses_uses_chat_tool_policy_before_loading_weights() {
                 (Err(expected), Err(actual)) => {
                     assert_eq!(expected.to_string(), actual.to_string())
                 }
-                _ => panic!("invariant: politique outils divergente pour {family}"),
+                _ => panic!("invariant: tool policy differs for {family}"),
             }
         }
         if family == "gemma3" {

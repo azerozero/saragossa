@@ -1,4 +1,4 @@
-//! Oracle interne image → LLM, sans ouverture des transports média.
+//! Internal image → LLM oracle, without opening the media transports.
 
 use super::*;
 #[cfg(feature = "vision")]
@@ -9,7 +9,7 @@ use crate::vision::prompt::{insert_embeddings, SuppliedImage};
 pub(super) mod tests;
 
 impl CausalDecoderCache {
-    /// Position RoPE du prochain token. L'adresse KV reste `position()`.
+    /// RoPE position of the next token. The KV address stays `position()`.
     pub(crate) fn current_pos(&self) -> Result<usize> {
         let tokens = i64::try_from(self.position)
             .map_err(|_| InferError::Dimension("compteur KV hors i64".into()))?;
@@ -31,7 +31,7 @@ impl CausalDecoder {
     ) -> Result<Vec<Vec<f32>>> {
         if resident && !self.setup_resident_full_decode(cache, tokens.len(), 0, false)? {
             return Err(InferError::Config(
-                "oracle vision sans decode résident".into(),
+                "vision oracle without resident decode".into(),
             ));
         }
         tokens
@@ -47,12 +47,12 @@ impl CausalDecoder {
             .collect()
     }
 
-    /// Entrée réservée aux oracles : embeddings validés, aucune lecture média.
+    /// Entry point reserved for oracles: validated embeddings, no media read.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "API interne de qualification vision, transport encore fermé"
+            reason = "internal vision qualification API, transport still closed"
         )
     )]
     pub(crate) fn prefill_supplied_vision(
@@ -105,7 +105,7 @@ impl CausalDecoder {
                     None,
                     Some((&input, &positions.rows)),
                 )?
-                .ok_or_else(|| InferError::Config("prefill vision résident indisponible".into()))?;
+                .ok_or_else(|| InferError::Config("resident vision prefill unavailable".into()))?;
             cache.rope_delta = delta;
             cache.vision_positions = Some(positions);
             let hidden = hidden.into_tensor(self.final_norm.len())?;

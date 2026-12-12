@@ -1,4 +1,4 @@
-//! Cas analytiques de l'oracle CPU flint : sinks, fenêtre 513 et NoPE.
+//! Analytic cases of the flint CPU oracle: sinks, window 513 and NoPE.
 
 use super::attention_ops::{
     cached_attention_one, causal_attention, full_attention_context_prefill,
@@ -18,7 +18,7 @@ fn layout(heads: usize, window: Option<usize>) -> AttentionLayout {
 }
 
 fn rows(n: usize, row: impl Fn(usize) -> [f32; 2]) -> Tensor {
-    Tensor::from_vec(vec![n, 2], (0..n).flat_map(row).collect()).expect("invariant: lignes")
+    Tensor::from_vec(vec![n, 2], (0..n).flat_map(row).collect()).expect("invariant: rows")
 }
 
 fn close(actual: &[f32], expected: &[f32], tol: f32) {
@@ -33,8 +33,8 @@ fn sink_enters_max_and_denominator_once_per_head() {
     let layout = layout(2, None);
     let keys = [[1.0_f32, 0.0], [0.0, 1.0]];
     let values = keys;
-    // Tête 0 : scores [2, 0], sink 3 (le sink relève le max).
-    // Tête 1 : scores [0, 0], sink -1.
+    // Head 0: scores [2, 0], sink 3 (the sink raises the max).
+    // Head 1: scores [0, 0], sink -1.
     let q = Tensor::from_vec(vec![1, 4], vec![2.0, 0.0, 0.0, 0.0]).expect("invariant: q");
     let sinks = [3.0_f32, -1.0];
     let d0 = 1.0 + (-1.0_f32).exp() + (-3.0_f32).exp();
@@ -52,7 +52,7 @@ fn sink_enters_max_and_denominator_once_per_head() {
         .expect("invariant: attention cache");
     close(cached.data(), &expected, 1.0e-6);
 
-    // Même formule sur le chemin prefill (dernière ligne causale).
+    // Same formula on the prefill path (last causal row).
     let q_rows = Tensor::from_vec(vec![2, 4], vec![0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0])
         .expect("invariant: q prefill");
     let prefill = causal_attention(
@@ -64,17 +64,17 @@ fn sink_enters_max_and_denominator_once_per_head() {
     )
     .expect("invariant: attention prefill");
     close(
-        prefill.row_slice(1).expect("invariant: ligne"),
+        prefill.row_slice(1).expect("invariant: row"),
         &expected,
         1.0e-6,
     );
-    // Un sink absorbe de la masse : la somme des poids reste < 1.
+    // A sink absorbs mass: the sum of the weights stays < 1.
     assert!(expected[0] + expected[1] < 1.0);
 }
 
 #[test]
 fn sliding_window_513_includes_current_token() {
-    // q nul : poids uniformes, la sortie est la moyenne des valeurs visibles.
+    // Zero q: uniform weights, the output is the mean of the visible values.
     let layout = layout(1, Some(513));
     let mean =
         |start: usize, end: usize| (start..=end).sum::<usize>() as f32 / (end - start + 1) as f32;
@@ -83,13 +83,13 @@ fn sliding_window_513_includes_current_token() {
     let k = rows(seq, |i| [i as f32 * 1e-3, 1.0]);
     let v = rows(seq, |i| [i as f32, 1.0]);
     let out = causal_attention(&q, &k, &v, &layout, None).expect("invariant: prefill");
-    let probe = |pos: usize| out.row_slice(pos).expect("invariant: ligne")[0];
-    // 512 tokens visibles (0..=511), 513 (0..=512), puis 513 (1..=513).
+    let probe = |pos: usize| out.row_slice(pos).expect("invariant: row")[0];
+    // 512 visible tokens (0..=511), 513 (0..=512), then 513 (1..=513).
     assert!((probe(511) - mean(0, 511)).abs() < 1e-3);
     assert!((probe(512) - mean(0, 512)).abs() < 1e-3);
     assert!((probe(513) - mean(1, 513)).abs() < 1e-3);
 
-    // Chemin decode avec cache : 512, 513 puis 514 lignes en cache.
+    // Decode path with cache: 512, 513 then 514 rows in cache.
     let mut cache = LayerKvCache::default();
     let zero_q = rows(1, |_| [0.0, 0.0]);
     for (len, expected) in [
@@ -108,7 +108,7 @@ fn sliding_window_513_includes_current_token() {
                 .expect("invariant: append");
         }
         let out = cached_attention_one(&zero_q, &mut cache, &layout, None)
-            .expect("invariant: decode fenêtré");
+            .expect("invariant: windowed decode");
         assert!((out.data()[0] - expected).abs() < 1e-3, "len={len}");
     }
 }
@@ -129,7 +129,7 @@ fn flint_config() -> CausalDecoderConfig {
             "rope_theta": 10000.0,
             "vocab_size": 4,
         }))
-        .expect("invariant: JSON flint")
+        .expect("invariant: flint JSON")
         .resolve()
         .expect("invariant: config flint");
     CausalDecoderConfig::from(&config)
@@ -147,7 +147,7 @@ fn flint_layer_types_drive_window_and_nope() {
         LayerPlan::build(&config, 0).resident.no_rope
             && !LayerPlan::build(&config, 1).resident.no_rope
     );
-    // Gemma 3 garde son motif historique même avec des `layer_types`.
+    // Gemma 3 keeps its historical pattern even with `layer_types`.
     let gemma3 = CausalDecoderConfig {
         sliding_from_layer_types: false,
         ..config.clone()
@@ -166,7 +166,7 @@ fn nope_layer_normalizes_qk_without_rotation() {
                     .map(|i| (i as f32 * 0.37 + seed).sin())
                     .collect(),
             )
-            .expect("invariant: poids"),
+            .expect("invariant: weights"),
         )
     };
     let attention_at = |layer: usize| {
@@ -191,7 +191,7 @@ fn nope_layer_normalizes_qk_without_rotation() {
             &LayerPlan::build(&config, layer).resident,
         )
         .expect("invariant: attention flint") else {
-            panic!("invariant: attention full attendue");
+            panic!("invariant: full attention expected");
         };
         attention.no_rope = LayerPlan::build(&config, layer).resident.no_rope;
         attention
@@ -212,19 +212,19 @@ fn nope_layer_normalizes_qk_without_rotation() {
         .expect("invariant: prefill");
         cache.keys.to_vec()
     };
-    // NoPE : K identique quelle que soit la position, mais normalisé.
+    // NoPE: K is identical whatever the position, but normalized.
     let nope = keys_at(0, 0);
     assert_eq!(nope, keys_at(0, 37));
     let rms = (nope.iter().map(|x| x * x).sum::<f32>() / 2.0).sqrt();
     assert!(rms > 0.0 && rms.is_finite());
-    // Couche RoPE : la position change K.
+    // RoPE layer: the position changes K.
     assert_ne!(keys_at(1, 0), keys_at(1, 37));
 }
 
-/// K/V borné à la fenêtre 513 (base + queue) contre le K/V plein, sur
-/// l'oracle CPU à sinks : sorties bit-identiques à `base + 513`, `+ 1` et
-/// `+ 513` lignes, troncature jusqu'à la base seulement, lecture sous la base
-/// refusée, et un snapshot intact après le prolongement de son clone.
+/// K/V bounded to the 513 window (base + tail) against the full K/V, on the
+/// CPU oracle with sinks: bit-identical outputs at `base + 513`, `+ 1` and
+/// `+ 513` rows, truncation down to the base only, read below the base
+/// refused, and a snapshot left intact after its clone is extended.
 #[cfg(gpu_metal)]
 #[test]
 fn bounded_window_kv_matches_full_kv_on_cpu_oracle() {
@@ -249,7 +249,7 @@ fn bounded_window_kv_matches_full_kv_on_cpu_oracle() {
             base,
             &layout,
         )
-        .expect("invariant: K/V borné");
+        .expect("invariant: bounded K/V");
     assert_eq!((bounded.len(), bounded.base_rows()), (base + tail, base));
     let q = Tensor::from_vec(vec![1, 4], vec![0.3, -0.2, 0.1, 0.4]).expect("invariant: q");
     let attend = |cache: &mut LayerKvCache| {
@@ -275,24 +275,24 @@ fn bounded_window_kv_matches_full_kv_on_cpu_oracle() {
                 .expect("invariant: append");
         }
     }
-    // Le snapshot garde sa propre fenêtre, à sa position.
+    // The snapshot keeps its own window, at its position.
     let mut restored = snapshot.clone();
     assert_eq!(restored.len(), base + tail);
     assert_eq!(attend(&mut restored), at_window);
-    // Troncature : jusqu'à la base, jamais en dessous ; une lecture dont la
-    // fenêtre descend sous la base est refusée, pas fausse.
+    // Truncation: down to the base, never below; a read whose window goes
+    // below the base is refused, not wrong.
     assert!(restored.truncate(base - 1).is_err());
     assert_eq!(restored.len(), base + tail);
     restored
         .truncate(base + 100)
-        .expect("invariant: troncature au-dessus de la base");
+        .expect("invariant: truncation above the base");
     assert!(matches!(
         cached_attention_one(&q, &mut restored, &layout, Some(&sinks)),
         Err(InferError::Dimension(_))
     ));
     restored
         .truncate(base)
-        .expect("invariant: troncature à la base");
+        .expect("invariant: truncation to the base");
     assert_eq!(restored.len(), base);
     assert!(snapshot.len() == base + tail && snapshot.keys.to_vec() == stored(0));
 }

@@ -1,4 +1,4 @@
-//! Poids synthétiques communs à l'oracle moteur et aux tests de transport.
+//! Synthetic weights shared by the engine oracle and the transport tests.
 use std::collections::HashMap;
 const FREQ_BINS: usize = 481;
 const NB_ERB: usize = 32;
@@ -17,7 +17,7 @@ pub fn weights(recurrent: bool, widths: &[usize]) -> HashMap<String, (Vec<usize>
         };
         weights.insert(name, (shape.to_vec(), values));
     };
-    // Préfixe, canaux entrée/sortie, groupes, noyau temps/fréquence, séparable.
+    // Prefix, input/output channels, groups, time/frequency kernel, separable.
     for (p, ci, co, g, kt, kf, separable) in [
         ("enc.erb_conv0", 1, 64, 1, 3, 3, false),
         ("enc.erb_conv1", 64, 64, 64, 1, 3, true),

@@ -1,5 +1,5 @@
-//! Instantané diagnostic post-prefill. Le decode reprend le format du cache de
-//! préfixe ; seules les données persistantes traversent la frontière disque.
+//! Post-prefill diagnostic snapshot. Decode follows the prefix cache format;
+//! only the persistent data crosses the disk boundary.
 pub(crate) mod persistent;
 mod sources;
 mod storage;
@@ -54,7 +54,7 @@ impl BlobDtype {
     }
 }
 
-/// Contenu et métadonnées figés avant la lecture des poids, uniquement en mode diagnostic.
+/// Content and metadata frozen before the weights are read, in diagnostic mode only.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SnapshotSources(Option<std::result::Result<Vec<Source>, String>>);
 
@@ -94,8 +94,8 @@ impl SnapshotSources {
         ))
     }
 
-    /// Comme [`Self::capture`], suivi des sources déjà lues en mémoire
-    /// (`read`), dont l'empreinte vient des octets effectivement consommés.
+    /// Like [`Self::capture`], followed by the sources already read into memory
+    /// (`read`), whose fingerprint comes from the bytes actually consumed.
     pub(crate) fn capture_with_read<'a>(
         paths: impl IntoIterator<Item = &'a Path>,
         read: &[ReadSource],
@@ -110,7 +110,7 @@ impl SnapshotSources {
                         break;
                     }
                     None => {
-                        sources.0 = Some(Err("identité d'une source lue absente".into()));
+                        sources.0 = Some(Err("identity of a read source missing".into()));
                         break;
                     }
                 }
@@ -124,11 +124,11 @@ impl SnapshotSources {
         let sources = self
             .0
             .as_ref()
-            .ok_or_else(|| invalid("identité des poids absente au chargement"))?
+            .ok_or_else(|| invalid("weights identity missing at load"))?
             .as_ref()
             .map_err(invalid)?;
         if sources.is_empty() {
-            return Err(invalid("poids sans chemin source"));
+            return Err(invalid("weights without a source path"));
         }
         for source in sources {
             source.verify()?;
@@ -150,19 +150,19 @@ impl SnapshotSources {
             match other.finish_loading().0 {
                 Some(Ok(extra)) => sources.extend(extra),
                 Some(Err(error)) => self.0 = Some(Err(error)),
-                None => self.0 = Some(Err("identité du sidecar absente".into())),
+                None => self.0 = Some(Err("sidecar identity missing".into())),
             }
         }
     }
 }
 
-/// Identité d'un fichier lu entièrement en mémoire, prise au moment de la
-/// lecture. Vide quand aucun instantané n'est actif : rien n'est haché.
+/// Identity of a file read entirely into memory, taken at the time of the
+/// read. Empty when no snapshot is active: nothing is hashed.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadSource(Option<std::result::Result<Source, String>>);
 
 impl ReadSource {
-    /// `before` est la métadonnée prise avant de lire `bytes` depuis `path`.
+    /// `before` is the metadata taken before reading `bytes` from `path`.
     pub(crate) fn new(path: &Path, before: &std::fs::Metadata, bytes: &[u8]) -> Self {
         if crate::runtime_flags::state_snapshot_dir().is_none() && !persistent::enabled() {
             return Self::default();
@@ -173,11 +173,11 @@ impl ReadSource {
     }
 }
 
-/// Les ablations ne doivent ni relire un calcul complet ni publier un calcul tronqué.
+/// Ablations must neither re-read a full computation nor publish a truncated one.
 fn snapshot_calculations_complete() -> Result<()> {
     if let Some(flag) = crate::runtime_flags::state_snapshot_ablation() {
         return Err(invalid(format!(
-            "diagnostic {flag} observé actif, instantané désactivé jusqu'à la fin du processus"
+            "diagnostic {flag} observed active, snapshot disabled until the process ends"
         )));
     }
     Ok(())
@@ -215,7 +215,7 @@ pub(super) struct State {
         not(feature = "devtools"),
         allow(
             dead_code,
-            reason = "Format commun des snapshots avec ou sans capture DFlash"
+            reason = "Common snapshot format with or without a DFlash capture"
         )
     )]
     pub(super) captures: Option<PrefixCaptures>,
@@ -241,7 +241,7 @@ impl Rows {
     }
     fn read(&self, root: &Path) -> Result<kv_rows::KvRows> {
         if self.base > self.len {
-            return Err(invalid("base KV hors longueur"));
+            return Err(invalid("KV base beyond length"));
         }
         let mut rows = kv_rows::KvRows::default();
         rows.set_base(self.base);
@@ -252,11 +252,11 @@ impl Rows {
                 BlobDtype::Bf16 => rows.push_owned_bf16(storage::bf16_values(&bytes)?),
             }
             if rows.len() > self.len {
-                return Err(invalid("segments KV trop longs"));
+                return Err(invalid("KV segments too long"));
             }
         }
         if rows.len() != self.len {
-            return Err(invalid("segments KV incomplets"));
+            return Err(invalid("incomplete KV segments"));
         }
         Ok(rows)
     }
@@ -306,7 +306,7 @@ impl Layer {
             let executor = model
                 .forward_runtime()
                 .metal_executor()
-                .ok_or_else(|| invalid("executor absent"))?;
+                .ok_or_else(|| invalid("executor missing"))?;
             let (layout, conv, ssm) = state.disk_parts(executor)?;
             let dtype = if layout.ssm_bf16 {
                 BlobDtype::Bf16
@@ -343,7 +343,7 @@ impl Layer {
                     .kv_dim
                     .is_none_or(|dim| dim == 0 || keys.len() % dim != 0 || keys.base() % dim != 0))
         {
-            return Err(invalid("dimensions K/V incohérentes"));
+            return Err(invalid("inconsistent K/V dimensions"));
         }
         let mut layer = LayerKvCache {
             keys,
@@ -357,7 +357,7 @@ impl Layer {
         layer.linear.ssm_shape = self.ssm_shape;
         if let Some((a, b, c)) = self.ssm_shape {
             if a.checked_mul(b).and_then(|n| n.checked_mul(c)) != Some(layer.linear.ssm.len()) {
-                return Err(invalid("dimensions SSM CPU incohérentes"));
+                return Err(invalid("inconsistent CPU SSM dimensions"));
             }
         }
         Ok(layer)
@@ -377,12 +377,12 @@ impl Layer {
                     BlobDtype::F32
                 };
                 if state.ssm.dtype != expected {
-                    return Err(invalid("dtype SSM incohérent"));
+                    return Err(invalid("inconsistent SSM dtype"));
                 }
                 let metal = model
                     .forward_runtime()
                     .metal_executor()
-                    .ok_or_else(|| invalid("executor absent"))?;
+                    .ok_or_else(|| invalid("executor missing"))?;
                 metal.linear_state_from_disk(
                     &state.layout,
                     &state.conv.f32(root)?,
@@ -410,8 +410,8 @@ struct Manifest {
     captures: Option<Captures>,
 }
 
-/// Majorant sans copie des blobs et du pic de préparation. Seules les tailles
-/// KV sont lues ; chaque occurrence sérialisée compte, même aliasée.
+/// Upper bound with no blob copy and the preparation peak. Only the KV
+/// sizes are read; each serialized occurrence counts, even if aliased.
 fn staging_estimate(
     cache: &CausalDecoderCache,
     final_state: &Tensor,
@@ -436,7 +436,7 @@ fn staging_estimate(
         if let Some(state) = layer.linear.metal_state() {
             let bytes = state.estimated_bytes() as u64;
             blobs = blobs.saturating_add(bytes);
-            // disk_parts : blit GPU, lecture CPU et conversion temporaire.
+            // disk_parts: GPU blit, CPU read and temporary conversion.
             scratch = scratch.max(bytes.saturating_mul(3));
         }
     }
@@ -444,7 +444,7 @@ fn staging_estimate(
         blobs = blobs.saturating_add((captures.hidden.data().len() as u64).saturating_mul(4));
     }
     let disk = blobs.saturating_add(MAX_MANIFEST_BYTES).saturating_add(64);
-    // Manifeste, métadonnées et réécriture JSON du worker : marge conservatrice.
+    // Manifest, metadata and the worker's JSON rewrite: conservative margin.
     let ram = blobs
         .saturating_add(scratch)
         .saturating_add(MAX_MANIFEST_BYTES * 8);
@@ -486,7 +486,7 @@ impl CausalDecoder {
         let sources = match self.snapshot_sources.verified() {
             Ok(sources) => sources,
             Err(error) => {
-                eprintln!("state_snapshot refusé : {error}; prefill normal, sans écriture");
+                eprintln!("state_snapshot refused: {error}; normal prefill, no write");
                 return Ok(None);
             }
         };
@@ -518,8 +518,8 @@ impl CausalDecoder {
             hash.update(identity.as_bytes());
         }
         let prompt_sha256 = crate::hex(hash.finalize());
-        // Une bascule DFlash vers MTP préremplit un autre prompt : son écriture
-        // ne doit pas remplacer l'instantané du prompt initial à accélérer.
+        // A DFlash to MTP switch prefills another prompt: its write
+        // must not replace the snapshot of the initial prompt to speed up.
         let entry = storage::digest(format!("{prompt_sha256}:{mode}").as_bytes());
         let mut request = Request {
             root: root.join(format!("entry-{entry}")),
@@ -582,7 +582,7 @@ impl CausalDecoder {
                         .push_str(&format!(";draft={:?};quant={:?}", draft.info, draft.quant));
                 }
                 Err(error) => {
-                    eprintln!("state_snapshot refusé : {error}; prefill normal, sans écriture");
+                    eprintln!("state_snapshot refused: {error}; normal prefill, no write");
                     return Ok(None);
                 }
             }
@@ -618,7 +618,7 @@ impl CausalDecoder {
                 #[cfg(test)]
                 HITS.set(HITS.get() + 1);
                 eprintln!(
-                    "state_snapshot hit mode={} tokens={} (prefill sauté)",
+                    "state_snapshot hit mode={} tokens={} (prefill skipped)",
                     request.key.mode, request.key.tokens
                 );
                 Some(state)
@@ -628,13 +628,13 @@ impl CausalDecoder {
                     && source.kind() == std::io::ErrorKind::NotFound =>
             {
                 eprintln!(
-                    "state_snapshot absent mode={} tokens={}",
+                    "state_snapshot missing mode={} tokens={}",
                     request.key.mode, request.key.tokens
                 );
                 None
             }
             Err(error) => {
-                eprintln!("state_snapshot refusé : {error}; prefill normal");
+                eprintln!("state_snapshot refused: {error}; normal prefill");
                 None
             }
         }
@@ -648,26 +648,26 @@ impl CausalDecoder {
         let path = request.root.join("manifest.json");
         let file = io(&path, std::fs::File::open(&path))?;
         if io(&path, file.metadata())?.len() > MAX_MANIFEST_BYTES {
-            return Err(invalid("manifeste trop grand"));
+            return Err(invalid("manifest too large"));
         }
         let manifest: Manifest =
             serde_json::from_reader(std::io::Read::take(file, MAX_MANIFEST_BYTES + 1))
                 .map_err(|source| InferError::Json { path, source })?;
         if manifest.key.binary_sha256 != request.key.binary_sha256 {
-            return Err(invalid("binaire différent (sha256), autre build refusé"));
+            return Err(invalid("binary differs (sha256), other build rejected"));
         }
         if manifest.key != request.key {
             return Err(invalid(
-                "clé différente (prompt, poids, mode, dtype ou réglages)",
+                "key differs (prompt, weights, mode, dtype or settings)",
             ));
         }
         if manifest.position != request.key.tokens || manifest.layers.len() != self.layers.len() {
-            return Err(invalid("position ou nombre de couches incorrect"));
+            return Err(invalid("incorrect position or number of layers"));
         }
         if position_digest(manifest.vision_positions.as_ref(), request.key.tokens)?
             != request.key.position_sha256
         {
-            return Err(invalid("contexte positionnel différent de la clé"));
+            return Err(invalid("positional context differs from the key"));
         }
         manifest.validate(self, request.key.tokens)?;
         let root = &request.root;
@@ -683,7 +683,7 @@ impl CausalDecoder {
         cache.current_pos()?;
         let final_state = manifest.final_state.read(root)?;
         if final_state.shape() != [1, self.final_norm.data().len()] {
-            return Err(invalid("dernière ligne invalide"));
+            return Err(invalid("invalid last row"));
         }
         let history = manifest
             .history
@@ -691,14 +691,14 @@ impl CausalDecoder {
             .map(|layer| layer.read(root))
             .transpose()?;
         if request.key.mode == SnapshotMode::MtpCommitted && history.is_none() {
-            return Err(invalid("historique MTP absent"));
+            return Err(invalid("MTP history missing"));
         }
         if matches!(
             request.key.mode,
             SnapshotMode::DflashReference | SnapshotMode::Dflash(_)
         ) && manifest.captures.is_none()
         {
-            return Err(invalid("captures DFlash absentes"));
+            return Err(invalid("DFlash captures missing"));
         }
         let captures = manifest
             .captures
@@ -710,7 +710,7 @@ impl CausalDecoder {
                     || c.layer_ids.len().checked_mul(self.final_norm.data().len()) != Some(cols)
                     || c.layer_ids.iter().any(|&i| i >= self.layers.len())
                 {
-                    return Err(invalid("captures DFlash incohérentes"));
+                    return Err(invalid("inconsistent DFlash captures"));
                 }
                 Ok(PrefixCaptures::new(&c.layer_ids, c.from, hidden))
             })
@@ -756,7 +756,7 @@ impl CausalDecoder {
             .as_ref()
             != Some(&request.key.position_sha256)
         {
-            eprintln!("state_snapshot refusé : contexte positionnel différent de la clé");
+            eprintln!("state_snapshot refused: positional context differs from the key");
             return;
         }
         let store = persistent::store().filter(|store| request.root.starts_with(&store.root));
@@ -838,7 +838,7 @@ impl CausalDecoder {
             }
             writer.publish(&manifest)?;
             eprintln!(
-                "state_snapshot écrit mode={} tokens={}",
+                "state_snapshot written mode={} tokens={}",
                 request.key.mode, cache.position
             );
             Ok(())
@@ -847,17 +847,17 @@ impl CausalDecoder {
             if let Some(store) = store {
                 store.refuse(request, &error.to_string());
             }
-            eprintln!("state_snapshot refusé : {error}; sans écriture");
+            eprintln!("state_snapshot refused: {error}; no write");
         }
     }
 }
 
 impl CausalDecoder {
-    /// Recherche une frontière AR sur SSD sans déclencher de prefill.
-    /// Les tokens doivent être le préfixe exact, sous la portée de session serve.
+    /// Looks up an AR boundary on SSD without triggering a prefill.
+    /// The tokens must be the exact prefix, within the serve session scope.
     ///
     /// # Errors
-    /// Renvoie une erreur si l'identité du modèle ne peut pas être établie.
+    /// Returns an error if the model identity cannot be established.
     pub fn load_persistent_prompt(
         &self,
         tokens: &[usize],
@@ -871,11 +871,11 @@ impl CausalDecoder {
             .map(|state| CausalDecoderPromptState::new(state.cache, state.final_state)))
     }
 
-    /// Recherche la frontière persistante la plus longue au-delà de `minimum`.
-    /// Seules les longueurs présentes dans l'index disque sont hachées.
+    /// Looks up the longest persistent boundary beyond `minimum`.
+    /// Only the lengths present in the disk index are hashed.
     ///
     /// # Errors
-    /// Renvoie une erreur si l'identité du modèle ne peut pas être établie.
+    /// Returns an error if the model identity cannot be established.
     pub fn load_persistent_prefix(
         &self,
         tokens: &[usize],
@@ -887,8 +887,8 @@ impl CausalDecoder {
             .map(|state| CausalDecoderPromptState::new(state.cache, state.final_state)))
     }
 
-    /// Frontière persistante la plus longue de `tokens` dans `mode`, multiple
-    /// de `block` et au-delà de `minimum`. Seules les longueurs indexées sont hachées.
+    /// Longest persistent boundary of `tokens` in `mode`, a multiple
+    /// of `block` and beyond `minimum`. Only the indexed lengths are hashed.
     pub(super) fn load_persistent_boundary(
         &self,
         tokens: &[usize],
@@ -908,16 +908,16 @@ impl CausalDecoder {
         Ok(None)
     }
 
-    /// Programme la persistance d'une frontière AR nouvellement étendue.
+    /// Schedules persistence of a newly extended AR boundary.
     ///
     /// # Errors
-    /// Renvoie une erreur si l'identité du modèle ne peut pas être établie.
+    /// Returns an error if the model identity cannot be established.
     pub fn persist_prompt(&self, tokens: &[usize], state: &CausalDecoderPromptState) -> Result<()> {
         if !persistent::enabled() {
             return Ok(());
         }
         if tokens.len() != state.position() {
-            return Err(invalid("frontière SSD incohérente"));
+            return Err(invalid("inconsistent SSD boundary"));
         }
         let request = self.snapshot_request(tokens, SnapshotMode::Ar)?;
         self.snapshot_save(&request, &state.cache, &state.final_state, None, None);

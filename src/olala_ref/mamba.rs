@@ -1,17 +1,17 @@
-//! Mamba-3 MIMO `olala`, récurrence séquentielle f32 à état explicite.
+//! `olala` Mamba-3 MIMO, sequential f32 recurrence with explicit state.
 //!
-//! Transcription de `OlalaMamba3MimoFast.forward` et de `_mamba3_mimo_torch`
-//! (modeling l. 764-829, 1103-1238). Par tête `h` et token `t` :
-//! `h_t = a_t·(h_{t-1} + (1-trap_t)·dt_t·u_{t-1}) + trap_t·dt_t·u_t`, avec
-//! `a_t = e^{A_t dt_t}` et `u_t = Σ_r v_{t,r} k_{t,r}ᵀ`. Le scan amont par blocs
-//! de 64 est la même récurrence réassociée ; la forme pas à pas sert d'oracle
-//! indépendant du découpage.
+//! Transcription of `OlalaMamba3MimoFast.forward` and `_mamba3_mimo_torch`
+//! (modeling l. 764-829, 1103-1238). Per head `h` and token `t`:
+//! `h_t = a_t·(h_{t-1} + (1-trap_t)·dt_t·u_{t-1}) + trap_t·dt_t·u_t`, with
+//! `a_t = e^{A_t dt_t}` and `u_t = Σ_r v_{t,r} k_{t,r}ᵀ`. The upstream
+//! 64-block scan is the same recurrence reassociated; the step-by-step form
+//! serves as an oracle independent of the chunking.
 //!
-//! L'état porté d'un appel à l'autre reproduit le cache amont
-//! (`allocate_inference_cache`, l. 1376-1410) : angle et SSM f32, dernier `k`
-//! (biaisé, tourné) et dernier `x` brut. En mode arrondi, `k`/`x` sont stockés
-//! en bf16 (dtype du modèle, l. 864 et 1370) et l'angle est réduit mod 2π après
-//! un prefill (`T > 1`, l. 864) mais pas après un pas de decode (l. 864, 870).
+//! The state carried from one call to the next reproduces the upstream cache
+//! (`allocate_inference_cache`, l. 1376-1410): f32 angle and SSM, last `k`
+//! (biased, rotated) and last raw `x`. In rounding mode, `k`/`x` are stored
+//! in bf16 (model dtype, l. 864 and 1370) and the angle is reduced mod 2π
+//! after a prefill (`T > 1`, l. 864) but not after a decode step (l. 864, 870).
 
 use rayon::prelude::*;
 
@@ -20,8 +20,8 @@ use crate::qwen4_exp::math::{linear, rms_norm_1p, sigmoid, silu};
 use crate::qwen_loader::olala::OlalaConfig;
 use crate::{Result, Tensor};
 
-/// État d'une tête : angle cumulé, état SSM `[P, N]`, facteurs `(k [R·N],
-/// x [P])` du dernier token (absents avant le premier).
+/// State of one head: accumulated angle, SSM state `[P, N]`, factors `(k [R·N],
+/// x [P])` of the last token (absent before the first).
 #[derive(Clone)]
 struct HeadState {
     angle: Vec<f32>,
@@ -29,7 +29,7 @@ struct HeadState {
     prev: Option<(Vec<f32>, Vec<f32>)>,
 }
 
-/// État récurrent d'une couche Mamba-3, vide avant le premier token.
+/// Recurrent state of a Mamba-3 layer, empty before the first token.
 #[derive(Clone)]
 pub(super) struct MambaState {
     heads: Vec<HeadState>,
@@ -48,7 +48,7 @@ impl MambaState {
     }
 }
 
-/// Poids d'une couche Mamba-3 (hors `mixer_proj`).
+/// Weights of a Mamba-3 layer (excluding `mixer_proj`).
 pub(crate) struct MambaWeights {
     pub(crate) in_proj: Tensor,
     pub(crate) in_proj_dyn: Tensor,
@@ -66,7 +66,7 @@ pub(crate) struct MambaWeights {
 }
 
 fn softplus(x: f32) -> f32 {
-    // Seuil 20 de `F.softplus` : au-delà, l'identité.
+    // `F.softplus` threshold 20: above it, the identity.
     if x > 20.0 {
         x
     } else {
@@ -74,7 +74,7 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// Rotation des paires `(i, i + N/2)`, `i < cos.len()` (`_mamba3_rotate`).
+/// Rotation of the pairs `(i, i + N/2)`, `i < cos.len()` (`_mamba3_rotate`).
 fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = x.len() / 2;
     for (i, (&c, &s)) in cos.iter().zip(sin).enumerate() {
@@ -84,8 +84,8 @@ fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// Mélangeur Mamba-3 sur `x` `[T, hidden]` → `[T, H·P]`, à partir de `state`
-/// mis à jour en place ; `round` applique les arrondis du cache amont.
+/// Mamba-3 mixer on `x` `[T, hidden]` → `[T, H·P]`, starting from `state`
+/// updated in place; `round` applies the upstream cache roundings.
 pub(super) fn mamba(
     c: &OlalaConfig,
     w: &MambaWeights,
@@ -107,7 +107,7 @@ pub(super) fn mamba(
     let (pw, dw) = (c.in_proj_width(), c.in_proj_dyn_width());
     let per_head = 2 * p + 3;
     let rn = r * n;
-    // B et C normalisés par groupe N (gain 1+w), partagés entre les têtes.
+    // B and C normalized per group N (gain 1+w), shared across heads.
     let mut b_all = Vec::with_capacity(tokens * rn);
     let mut c_all = Vec::with_capacity(tokens * rn);
     for t in 0..tokens {

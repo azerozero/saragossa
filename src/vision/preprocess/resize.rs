@@ -1,9 +1,9 @@
-//! Bicubique séparable uint8 : noyau de Keys a=-0,5 et support antialiasé,
-//! avec les poids int16 de torchvision (ATen `UpSampleKernelAVXAntialias`).
+//! Separable uint8 bicubic: Keys kernel a=-0.5 and antialiased support,
+//! with torchvision's int16 weights (ATen `UpSampleKernelAVXAntialias`).
 
 use super::{allocate, Result, RgbImage};
 
-/// Borne int16 des poids : la précision est la plus grande qui y tient.
+/// int16 bound of the weights: the precision is the largest that fits.
 const WEIGHT_LIMIT: f64 = 32768.0;
 
 #[derive(Clone, Default)]
@@ -51,9 +51,9 @@ fn coefficients(input: usize, output: usize) -> Result<Axis> {
         contribution.start = start;
         normalized[position] = weights;
     }
-    // torchvision quantifie sur int16 avec une précision commune à l'axe,
-    // arrondit chaque passe à l'entier et sature en uint8 ; PIL fixe 22 bits,
-    // d'où jusqu'à 2 niveaux d'écart entre les deux références.
+    // torchvision quantizes to int16 with a precision common to the axis,
+    // rounds each pass to an integer and saturates to uint8; PIL fixes 22 bits,
+    // hence up to 2 levels of gap between the two references.
     let mut precision = 0_u32;
     while maximum * f64::from(1_u32 << (precision + 1)) < WEIGHT_LIMIT {
         precision += 1;

@@ -1,4 +1,4 @@
-//! Cycles MTP fusionnés D1/D2 et bloc GPU.
+//! Fused MTP D1/D2 cycles and GPU block.
 
 use super::*;
 
@@ -11,13 +11,13 @@ impl CausalDecoder {
         on_token: &mut impl FnMut(usize) -> bool,
     ) -> Result<MtpStepOutcome> {
         let mut stop_streaming = false;
-        // POURQUOI : le chemin fused D2 diffère l'append KV MTP (mécanisme
-        // « pending ») au pas suivant, qui le matérialise à son démarrage.
-        // Le chemin fused D1 ne vide PAS ce pending → en adaptatif, une
-        // transition D2→D1 laisserait le KV MTP plus court que l'offset
-        // committed suivi, et `truncate(offset)` échouerait (offset > len).
-        // On matérialise donc le pending avant (no-op sans pending, coût
-        // nul hors transition).
+        // WHY: the fused D2 path defers the MTP KV append (the
+        // "pending" mechanism) to the next step, which materializes it at its start.
+        // The fused D1 path does NOT flush this pending, so in adaptive mode a
+        // D2->D1 transition would leave the MTP KV shorter than the tracked
+        // committed offset, and `truncate(offset)` would fail (offset > len).
+        // So the pending is materialized beforehand (no-op without pending, zero
+        // cost outside a transition).
         if cycle.adaptive_depth {
             self.flush_mtp_resident_pending_append(&mut state.cache, cycle.history_offset)?;
         }
@@ -57,14 +57,15 @@ impl CausalDecoder {
             state.stats.verifications += 1;
             state.stats.proposed += 1;
             state.stats.proposed_by_position[0] += 1;
-            // En mode fresh, les drafts utilisent un historique self-only
-            // (prédictions différentes, oracle AR conservé) : on ne le fait pas
-            // croître ni ne le tronque (évite un truncate au-delà de la
-            // longueur réelle, qui exposerait des lignes KV périmées).
+            // In fresh mode, the drafts use a self-only history
+            // (different predictions, AR oracle kept): it is neither grown
+            // nor truncated (avoids a truncate beyond the
+            // real length, which would expose stale KV rows).
             let fresh = mtp_fresh_cache_enabled();
-            let committed_len = cycle.history_offset.checked_add(1).ok_or_else(|| {
-                InferError::Dimension("taille historique MTP déborde".to_string())
-            })?;
+            let committed_len = cycle
+                .history_offset
+                .checked_add(1)
+                .ok_or_else(|| InferError::Dimension("MTP history size overflows".to_string()))?;
             if cycle.options.stop_token_ids.contains(&target) {
                 if draft == target {
                     state.stats.accepted += 1;
@@ -87,7 +88,7 @@ impl CausalDecoder {
                 if !fresh {
                     state.resident_mtp_history_len =
                         committed_len.checked_add(1).ok_or_else(|| {
-                            InferError::Dimension("taille historique MTP déborde".to_string())
+                            InferError::Dimension("MTP history size overflows".to_string())
                         })?;
                 }
                 if let Some((bonus_token, bonus_state)) = bonus {
@@ -162,8 +163,8 @@ impl CausalDecoder {
         }
         if let Some(output) = output {
             if cycle.adaptive_depth {
-                // `accepted_generated` = nb de tokens de draft acceptés
-                // (0..=2). deep_paid ⇔ le 2ᵉ draft a été accepté.
+                // `accepted_generated` = number of accepted draft tokens
+                // (0..=2). deep_paid <=> the 2nd draft was accepted.
                 state.depth_ctl.observe(2, output.accepted_generated);
             }
             mtp_profile_record(&mut state.mtp_step_profile.fused_two, profile_start);
@@ -197,9 +198,7 @@ impl CausalDecoder {
             state.resident_mtp_history_len = cycle
                 .history_offset
                 .checked_add(output.committed_rows)
-                .ok_or_else(|| {
-                    InferError::Dimension("taille historique MTP déborde".to_string())
-                })?;
+                .ok_or_else(|| InferError::Dimension("MTP history size overflows".to_string()))?;
             return Ok(MtpStepOutcome::Committed);
         } else {
             mtp_profile_record(&mut state.mtp_step_profile.fused_two, profile_start);
@@ -222,8 +221,8 @@ impl CausalDecoder {
             && mtp_fresh_cache_enabled()
             && options.temperature.abs() <= f32::EPSILON
             && options.token_constraint.is_none()
-            // Le bloc GPU enchaîne des tours sans rendre la main à l'hôte entre
-            // deux tokens : il reste réservé aux requêtes sans stop sequence.
+            // The GPU block chains turns without handing control back to the host between
+            // two tokens: it stays reserved for requests without a stop sequence.
             && options.stop_sequences.is_empty()
             {
                 cache
@@ -247,7 +246,9 @@ impl CausalDecoder {
     ) -> Result<Option<bool>> {
         let primary = state.pending;
         let MtpFinalState::Cpu(cpu_state) = &state.final_state else {
-            return Err(InferError::Config("bloc2 sans état CPU matérialisé".into()));
+            return Err(InferError::Config(
+                "block2 without materialized CPU state".into(),
+            ));
         };
         if let Some(output) = self.next_mtp_gpu_block(
             &mut state.cache,

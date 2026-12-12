@@ -1,4 +1,4 @@
-//! Références transformers 5.22.2 copiées de test/goldens-reference.
+//! transformers 5.22.2 references copied from test/goldens-reference.
 use crate::chat_template::*;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -74,7 +74,7 @@ fn templates_match_all_36_transformers_references() {
             let actual = match model {
                 "gemma3" => render_gemma_chat(&messages, case.add_generation_prompt)
                     .map(|s| format!("<bos>{s}")),
-                // Sans outils : tout outil déclaré doit être refusé.
+                // No tools: any declared tool must be rejected.
                 "llama31" => render_llama3_chat(
                     &messages,
                     case.add_generation_prompt,
@@ -106,7 +106,7 @@ fn templates_match_all_36_transformers_references() {
                 (Ok(actual), Some(expected), None) => {
                     assert_eq!(actual, expected, "{model}/{}", case.name)
                 }
-                // Mistral refuse aussi, avec son propre message d'erreur.
+                // Mistral rejects too, with its own error message.
                 (Err(_), None, Some(_)) if model == "mistral7b" => {}
                 (Err(error), None, Some(expected)) => assert_eq!(
                     format!("TemplateError: {error}"),
@@ -114,7 +114,7 @@ fn templates_match_all_36_transformers_references() {
                     "{model}/{}",
                     case.name
                 ),
-                other => panic!("{model}/{}: résultat inattendu {other:?}", case.name),
+                other => panic!("{model}/{}: unexpected result {other:?}", case.name),
             }
             count += 1;
         }
@@ -123,7 +123,7 @@ fn templates_match_all_36_transformers_references() {
 }
 
 #[test]
-#[ignore = "tokenizer Mistral 7B v0.3 local : SARAGOSSA_MISTRAL7B_DIR"]
+#[ignore = "local Mistral 7B v0.3 tokenizer: SARAGOSSA_MISTRAL7B_DIR"]
 fn external_mistral7b_template_token_ids() -> super::external::TestResult {
     #[derive(Deserialize)]
     struct Ids {
@@ -143,7 +143,7 @@ fn external_mistral7b_template_token_ids() -> super::external::TestResult {
     let mut checked = 0;
     for case in fixture.cases {
         if let (Some(rendered), Some(expected)) = (case.rendered, case.token_ids) {
-            // BOS littéral `<s>` : encodage sans post-processeur, un seul BOS.
+            // Literal `<s>` BOS: encoding without post-processor, a single BOS.
             let ids = tokenizer.encode(&rendered)?;
             assert_eq!(ids, expected, "{rendered}");
             assert_eq!(ids.iter().filter(|&&id| id == 1).count(), 1);

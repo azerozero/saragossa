@@ -1,35 +1,35 @@
-//! Spéculation par n-grammes sans drafter : quand les trois derniers tokens sont
-//! déjà apparus dans le prompt ou la sortie, la continuation observée la plus
-//! récente est proposée à la place des drafts de la tête MTP. Sans perte : le
-//! tronc vérifie chaque token. Rentable sur les sorties qui recopient (édition
-//! de code, citations), nul sur du texte libre, d'où la porte d'acceptation.
-//! Actif par défaut sur prompt long seulement (`runtime_flags::mtp_lookup_draft_tokens`).
-//! `runtime_flags::suffix_draft` remplace l'index n-grammes par l'arbre de
-//! suffixes (`decoder::suffix`) ; repos et synchronisation restent communs.
+//! N-gram speculation without a drafter: when the last three tokens already
+//! appeared in the prompt or the output, the most recent observed continuation
+//! is proposed in place of the MTP head drafts. Lossless: the trunk verifies
+//! each token. Pays off on outputs that copy text (code editing, quotes),
+//! useless on free text, hence the acceptance gate.
+//! Active by default on long prompts only (`runtime_flags::mtp_lookup_draft_tokens`).
+//! `runtime_flags::suffix_draft` replaces the n-gram index with the suffix
+//! tree (`decoder::suffix`); rest and synchronization stay shared.
 
 use std::collections::HashMap;
 
 use super::suffix::{SuffixParams, SuffixTree};
 
 const N: usize = 3;
-/// Longueur minimale de la correspondance (suffixe commun) : les 3-grammes seuls
-/// accrochent trop souvent sur du texte libre (T1 et T2 perdaient 5 à 20 %).
+/// Minimum match length (common suffix): 3-grams alone
+/// hit too often on free text (T1 and T2 lost 5 to 20 %).
 const MIN_MATCH: usize = 6;
 
 pub(super) struct NgramLookup {
     tokens: Vec<usize>,
-    /// n-gramme -> index du token qui a suivi sa dernière occurrence.
+    /// n-gram -> index of the token that followed its last occurrence.
     next_after: HashMap<[usize; N], usize>,
-    /// Source suffixe à la place de `next_after` quand elle est demandée.
+    /// Suffix source used in place of `next_after` when requested.
     suffix: Option<SuffixTree>,
-    /// Prochain index de fin de n-gramme à indexer (la fin courante est indexée
-    /// au moment de la proposition, après la consultation).
+    /// Next n-gram end index to index (the current end is indexed
+    /// when proposing, after the lookup).
     indexed_end: usize,
     consumed_generated: usize,
     cooldown: usize,
-    /// Repos à appliquer au prochain échec, doublé à chaque échec, remis à 8 au succès.
+    /// Rest to apply at the next failure, doubled on each failure, reset to 8 on success.
     next_cooldown: usize,
-    /// Vérifications, drafts proposés et acceptés (`SARAGOSSA_RUST_LOOKUP_STATS=1`).
+    /// Verifications, proposed and accepted drafts (`SARAGOSSA_RUST_LOOKUP_STATS=1`).
     stats: [usize; 3],
 }
 
@@ -53,13 +53,13 @@ impl NgramLookup {
         lookup
     }
 
-    /// Ajoute les tokens générés non encore vus (`generated` est la sortie complète).
+    /// Adds the generated tokens not yet seen (`generated` is the full output).
     pub(super) fn sync(&mut self, generated: &[usize]) {
         self.sync_from(0, generated);
     }
 
-    /// [`Self::sync`] d'une sortie dont seule la fin `tail` (à partir de
-    /// `offset`) est passée : les tokens avant `offset` sont déjà indexés.
+    /// [`Self::sync`] for an output of which only the end `tail` (from
+    /// `offset`) is passed: tokens before `offset` are already indexed.
     pub(super) fn sync_from(&mut self, offset: usize, tail: &[usize]) {
         let start = self
             .consumed_generated
@@ -75,7 +75,7 @@ impl NgramLookup {
             tokens.iter().for_each(|&token| tree.push(token));
             return;
         }
-        // Indexe toutes les fins de n-gramme sauf la dernière, consultée d'abord.
+        // Indexes all n-gram ends except the last one, which is looked up first.
         while self.indexed_end + 1 < self.tokens.len() {
             self.index_ending_at(self.indexed_end);
             self.indexed_end += 1;
@@ -89,8 +89,8 @@ impl NgramLookup {
         }
     }
 
-    /// Continuation observée après la dernière occurrence antérieure du suffixe,
-    /// au plus `max_draft` tokens ; `None` sans occurrence ou en période de repos.
+    /// Continuation observed after the last earlier occurrence of the suffix,
+    /// at most `max_draft` tokens; `None` without an occurrence or during a rest period.
     pub(super) fn propose(&mut self, max_draft: usize) -> Option<Vec<usize>> {
         if let Some(tree) = self.suffix.as_ref() {
             if max_draft == 0 {
@@ -125,8 +125,8 @@ impl NgramLookup {
         (start < stop).then(|| self.tokens[start..stop].to_vec())
     }
 
-    /// Longueur du suffixe commun entre l'occurrence qui finit en `start - 1` et
-    /// celle qui finit en `end`.
+    /// Length of the common suffix between the occurrence ending at `start - 1` and
+    /// the one ending at `end`.
     fn match_len(&self, start: usize, end: usize) -> usize {
         let mut len = 0;
         while len < start && self.tokens[start - 1 - len] == self.tokens[end - len] {
@@ -135,9 +135,9 @@ impl NgramLookup {
         len
     }
 
-    /// Retour de la vérification : une tentative acceptée à moins de 75 % met le
-    /// lookup au repos, de plus en plus longtemps à chaque échec (8, 16, ... 64
-    /// pas). Une vérification large ne paie que presque entièrement acceptée.
+    /// Verification feedback: an attempt accepted below 75 % puts the
+    /// lookup to rest, for longer after each failure (8, 16, ... 64
+    /// steps). A wide verification only pays when almost fully accepted.
     pub(super) fn observe(&mut self, proposed: usize, accepted: usize) {
         if proposed == 0 {
             return;
@@ -154,7 +154,7 @@ impl NgramLookup {
     }
 }
 
-/// Bilan sur stderr à la fin de la génération, diagnostic opt-in des benchs.
+/// Summary on stderr at the end of generation, opt-in diagnostic for benches.
 impl Drop for NgramLookup {
     fn drop(&mut self) {
         if crate::runtime_flags::env_flag("SARAGOSSA_RUST_LOOKUP_STATS", false) {
@@ -183,12 +183,12 @@ mod tests {
 
     #[test]
     fn proposes_long_matches_and_rests_longer_after_each_miss() {
-        // Suffixe [1..=6] déjà vu (6 tokens), continuation [9, 1, 2].
+        // Suffix [1..=6] already seen (6 tokens), continuation [9, 1, 2].
         let mut lookup = NgramLookup::new(&[1, 2, 3, 4, 5, 6, 9, 1, 2, 0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(lookup.propose(4), Some(vec![9, 1, 2, 0]));
         lookup.sync(&[9, 7]);
-        assert_eq!(lookup.propose(4), None, "[2,9,7] jamais vu");
-        // [4,5,6] vu, mais correspondance de 3 tokens seulement : refusé.
+        assert_eq!(lookup.propose(4), None, "[2,9,7] never seen");
+        // [4,5,6] seen, but only a 3-token match: rejected.
         let mut short = NgramLookup::new(&[4, 5, 6, 8, 0, 4, 5, 6]);
         assert_eq!(short.propose(4), None);
         assert_eq!(NgramLookup::new(&[1, 2]).propose(4), None);
@@ -202,25 +202,26 @@ mod tests {
         split.sync(&[1, 2]);
         split.sync_from(1, &[2, 3, 4]);
         split.sync_from(3, &[4, 5, 6]);
-        assert_eq!(
-            whole.tokens, split.tokens,
-            "sync par morceaux = sync entier"
-        );
+        assert_eq!(whole.tokens, split.tokens, "chunked sync = full sync");
         assert_eq!(whole.propose(4), split.propose(4));
 
         let mut cold = NgramLookup::new(&[1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6]);
         assert_eq!(cold.propose(4), Some(vec![7, 1, 2, 3]));
         cold.observe(4, 3);
-        assert_eq!(cold.cooldown, 0, "75 % acceptés : pas de repos");
+        assert_eq!(cold.cooldown, 0, "75 % accepted: no rest");
         cold.observe(4, 2);
         assert_eq!(cold.cooldown, 8);
         cold.sync(&[7]);
-        assert_eq!(cold.propose(4), None, "en repos malgré [..,6,7] déjà vu");
+        assert_eq!(
+            cold.propose(4),
+            None,
+            "resting despite [..,6,7] already seen"
+        );
         assert_eq!(cold.cooldown, 7);
         cold.observe(4, 0);
-        assert_eq!(cold.cooldown, 16, "repos doublé");
+        assert_eq!(cold.cooldown, 16, "rest doubled");
         cold.observe(4, 4);
-        assert_eq!(cold.next_cooldown, 8, "succès : repos remis à 8");
+        assert_eq!(cold.next_cooldown, 8, "success: rest reset to 8");
     }
 
     #[test]
@@ -230,11 +231,11 @@ mod tests {
             min_prob: 0.1,
         });
         let mut lookup = NgramLookup::with_source(&[1, 2, 3, 4, 5, 6, 9, 1, 2], params);
-        assert_eq!(lookup.propose(4), None, "correspondance de 2");
+        assert_eq!(lookup.propose(4), None, "match of 2");
         lookup.sync(&[3]);
         lookup.sync_from(0, &[3, 4]);
         assert_eq!(lookup.propose(8), Some(vec![5, 6, 9, 1]));
         lookup.observe(4, 0);
-        assert_eq!(lookup.propose(8), None, "en repos");
+        assert_eq!(lookup.propose(8), None, "resting");
     }
 }

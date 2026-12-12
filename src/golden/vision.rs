@@ -1,4 +1,4 @@
-//! Oracle LLM sur le vocabulaire entier ; seuils figés avant comparaison Rust.
+//! LLM oracle over the full vocabulary; thresholds frozen before the Rust comparison.
 use super::external::TestResult;
 #[cfg(gpu_metal)]
 use crate::vision::prompt::SuppliedImage;
@@ -66,8 +66,8 @@ struct Metrics {
 }
 
 fn exact_f64s<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<f64>, D::Error> {
-    // Conserver l'arrondi IEEE du décimal Python. Le parseur rapide JSON peut
-    // perdre un ulp et casser l'égalité exacte seuil = 2 × bruit.
+    // Keep the IEEE rounding of the Python decimal. The fast JSON parser can
+    // lose one ulp and break the exact equality threshold = 2 × noise.
     Vec::<Box<serde_json::value::RawValue>>::deserialize(deserializer)?
         .into_iter()
         .map(|number| {
@@ -112,7 +112,7 @@ fn validate(case: &CalibratedCase) {
         assert_eq!(threshold.len(), 17);
         for (&n, &t) in noise.iter().zip(threshold) {
             assert!(n.is_finite() && n >= 0.0);
-            assert_eq!(t, 2.0 * n, "seuil modifié après calibration");
+            assert_eq!(t, 2.0 * n, "threshold changed after calibration");
         }
     }
 }
@@ -198,8 +198,8 @@ fn calibration_is_frozen() -> TestResult {
                 case.noise.max_abs[step],
                 case.noise.max_probability[step],
             ]) {
-                // Tolérance de sommation f64 NumPy/Rust, pas de modification
-                // du seuil d'acceptation des logits Rust.
+                // f64 summation tolerance between NumPy and Rust, not a change
+                // of the acceptance threshold of the Rust logits.
                 assert!((actual - recorded).abs() <= 1e-12 * recorded.abs().max(1.0));
             }
         }
@@ -209,7 +209,7 @@ fn calibration_is_frozen() -> TestResult {
 
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids locaux, calibration préalable et verrou GPU requis"]
+#[ignore = "local weights, prior calibration and GPU lock required"]
 fn vision_llm_logits_against_frozen_transformers() -> TestResult {
     let Some(model_path) = crate::test_support::local_dir("SARAGOSSA_QWEN38_BF16_DIR") else {
         return Ok(());
@@ -225,7 +225,7 @@ fn vision_llm_logits_against_frozen_transformers() -> TestResult {
             model_path.join("config.json")
         )?)),
         calibration.config_sha256,
-        "la calibration BF16 exige le checkpoint natif, sans quantification"
+        "BF16 calibration requires the native checkpoint, without quantization"
     );
     let assets = crate::ModelAssets::load_local(model_path)?;
     let executor = crate::MetalExecutor::new()?;

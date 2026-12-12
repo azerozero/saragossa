@@ -1,4 +1,4 @@
-//! Insertion stricte et positions Qwen M-RoPE (fusion spatiale 2 × 2).
+//! Strict insertion and Qwen M-RoPE positions (2 × 2 spatial merge).
 
 #[cfg(feature = "vision")]
 use crate::Tensor;
@@ -6,8 +6,8 @@ use crate::{InferError, Result};
 #[cfg(feature = "vision")]
 use sha2::{Digest, Sha256};
 
-/// Les paramètres sont sérialisés canoniquement par le producteur : resize,
-/// normalisation, timestamps éventuels et identité des poids vision compris.
+/// Parameters are serialized canonically by the producer: resize,
+/// normalization, optional timestamps and the identity of the vision weights.
 #[cfg(feature = "vision")]
 pub(crate) struct SuppliedImage<'a> {
     pub start: usize,
@@ -42,7 +42,7 @@ impl VisionPositions {
             )
     }
 
-    /// Conserve uniquement le contexte déjà calculé à une frontière sûre.
+    /// Keeps only the context already computed at a safe boundary.
     pub(crate) fn prefix(&self, tokens: usize) -> Result<Option<Self>> {
         self.delta_at(tokens)?;
         let media: Vec<_> = self
@@ -57,13 +57,13 @@ impl VisionPositions {
         }))
     }
 
-    /// Une frontière interne à une image n'est pas un préfixe réutilisable.
+    /// A boundary inside an image is not a reusable prefix.
     pub(crate) fn delta_at(&self, tokens: usize) -> Result<i64> {
         let mut previous_end = 0;
         for media in &self.media {
             if media.start < previous_end || media.start >= media.end || media.end > self.rows.len()
             {
-                return Err(invalid("spans du contexte positionnel incohérents"));
+                return Err(invalid("positional context spans inconsistent"));
             }
             previous_end = media.end;
         }
@@ -73,7 +73,7 @@ impl VisionPositions {
                 .iter()
                 .any(|m| m.start < tokens && tokens < m.end)
         {
-            return Err(invalid("frontière interne au média ou hors prompt"));
+            return Err(invalid("boundary inside media or outside the prompt"));
         }
         let next = self.rows[..tokens]
             .iter()
@@ -93,7 +93,7 @@ fn invalid(message: &str) -> InferError {
     InferError::Dimension(format!("vision: {message}"))
 }
 
-/// Valide tout avant de copier ; aucune insertion partielle en cas d'erreur.
+/// Validates everything before copying; no partial insertion on error.
 #[cfg(feature = "vision")]
 pub(crate) fn insert_embeddings(
     tokens: &[usize],
@@ -103,7 +103,7 @@ pub(crate) fn insert_embeddings(
 ) -> Result<(Tensor, VisionPositions)> {
     let (seq, width) = text.as_matrix()?;
     if seq != tokens.len() || width == 0 || images.is_empty() {
-        return Err(invalid("prompt, largeur ou médias vides/incompatibles"));
+        return Err(invalid("prompt, width or media empty/incompatible"));
     }
     let mut previous_end = 0;
     let mut count = 0usize;
@@ -111,7 +111,7 @@ pub(crate) fn insert_embeddings(
     for image in images {
         let [t, h, w] = image.grid;
         if t != 1 || h == 0 || w == 0 || h % 2 != 0 || w % 2 != 0 {
-            return Err(invalid("image attendue T=1, H/W positifs et pairs"));
+            return Err(invalid("expected image with T=1, positive and even H/W"));
         }
         let rows = t
             .checked_mul(h / 2)
@@ -128,7 +128,7 @@ pub(crate) fn insert_embeddings(
             || tokens[image.start..end].iter().any(|&id| id != image_pad)
         {
             return Err(invalid(
-                "ordre, placeholders ou lignes d'embeddings incompatibles",
+                "inconsistent order, placeholders or embedding rows",
             ));
         }
         let mut hash = Sha256::new();
@@ -139,8 +139,8 @@ pub(crate) fn insert_embeddings(
         }
         hash.update((image.parameters.len() as u64).to_le_bytes());
         hash.update(image.parameters);
-        // L'API interne accepte des embeddings fournis : leur contenu fait
-        // aussi partie de l'identité, même si les métadonnées sont erronées.
+        // The internal API accepts supplied embeddings: their content is
+        // also part of the identity, even if the metadata is wrong.
         for v in image.embeddings.data() {
             hash.update(v.to_le_bytes());
         }
@@ -156,7 +156,7 @@ pub(crate) fn insert_embeddings(
     }
     if tokens.iter().filter(|&&id| id == image_pad).count() != count {
         return Err(invalid(
-            "nombre de placeholders différent du nombre de lignes vision",
+            "placeholder count differs from the number of vision rows",
         ));
     }
     let mut hidden = text.data().to_vec();

@@ -1,4 +1,4 @@
-//! Sortie des commandes d’information, accessibles sans poids de modèle.
+//! Output of the information commands, available without model weights.
 
 use std::process::Command;
 

@@ -47,24 +47,23 @@ fn accepts_escapes_and_unicode_sequences() {
 
 #[test]
 fn accepts_paired_surrogates_but_rejects_lone_ones() {
-    let paired = br#"{"s":"\uD83D\uDE00"}"#; // \uD83D\uDE00 en paire de surrogates
+    let paired = br#"{"s":"\uD83D\uDE00"}"#; // \uD83D\uDE00 as a surrogate pair
     let mut automaton = JsonAutomaton::new(false);
     assert!(automaton.advance_bytes(paired));
     assert!(automaton.is_final());
-    serde_json::from_slice::<serde_json::Value>(paired)
-        .expect("invariant: paire de surrogates valide");
+    serde_json::from_slice::<serde_json::Value>(paired).expect("invariant: valid surrogate pair");
 
     for json in [
-        br#"{"s":"\uD800"}"#.as_slice(),  // surrogate haut isolé
-        br#"{"s":"\uDC00"}"#.as_slice(),  // surrogate bas isolé
-        br#"{"s":"\uD83DA"}"#.as_slice(), // haut + \u non-bas
-        br#"{"s":"\uD800A"}"#.as_slice(), // haut non complété par \u
+        br#"{"s":"\uD800"}"#.as_slice(),  // lone high surrogate
+        br#"{"s":"\uDC00"}"#.as_slice(),  // lone low surrogate
+        br#"{"s":"\uD83DA"}"#.as_slice(), // high + non-low \u
+        br#"{"s":"\uD800A"}"#.as_slice(), // high not completed by \u
     ] {
         let mut automaton = JsonAutomaton::new(false);
         assert!(!automaton.advance_bytes(json), "{json:?}");
         assert!(
             serde_json::from_slice::<serde_json::Value>(json).is_err(),
-            "oracle serde_json refuse aussi: {json:?}"
+            "serde_json oracle rejects it too: {json:?}"
         );
     }
 }
@@ -107,38 +106,38 @@ fn json_lines_accepts_multiple_objects_and_eot_boundaries() {
     assert_eot_masked(&constraint);
     constraint
         .accept_token(0)
-        .expect("invariant: premier objet admissible");
+        .expect("invariant: first object allowed");
     assert_eot_allowed(&constraint);
     constraint
         .accept_token(1)
-        .expect("invariant: séparateur NDJSON admissible");
+        .expect("invariant: NDJSON separator allowed");
     assert_eot_allowed(&constraint);
     constraint
         .accept_token(2)
-        .expect("invariant: deuxième objet admissible");
+        .expect("invariant: second object allowed");
     assert_eot_allowed(&constraint);
     constraint
         .accept_token(1)
-        .expect("invariant: deuxième séparateur admissible");
+        .expect("invariant: second separator allowed");
     constraint
         .accept_token(3)
-        .expect("invariant: troisième objet admissible");
+        .expect("invariant: third object allowed");
     assert!(constraint.is_finished());
 
     for line in ndjson.split('\n') {
         let value: serde_json::Value =
-            serde_json::from_str(line).expect("invariant: ligne NDJSON parseable");
+            serde_json::from_str(line).expect("invariant: parseable NDJSON line");
         assert!(value.is_object());
     }
 
     let partial = JsonTokenConstraint::new(catalog, &[EOT], true);
     partial
         .accept_token(4)
-        .expect("invariant: début d'objet admissible");
+        .expect("invariant: object start allowed");
     assert_eot_masked(&partial);
     partial
         .accept_token(EOT)
-        .expect_err("invariant: EOT refusé pendant un objet");
+        .expect_err("invariant: EOT rejected inside an object");
 }
 
 #[test]
@@ -183,18 +182,18 @@ fn eot_is_allowed_only_after_root_object_closed() {
 
     constraint
         .mask_logits(&mut logits)
-        .expect("invariant: début contraignable");
+        .expect("invariant: constrainable start");
     assert!(logits[EOT].is_infinite() && logits[EOT].is_sign_negative());
 
     for token in [0, 2, 3, 4, 1] {
         constraint
             .accept_token(token)
-            .expect("invariant: token test admissible");
+            .expect("invariant: test token allowed");
     }
     let mut logits = vec![0.0; 100];
     constraint
         .mask_logits(&mut logits)
-        .expect("invariant: état final contraignable");
+        .expect("invariant: constrainable final state");
     assert!(logits[EOT].is_finite());
     assert!(constraint.is_finished());
 }
@@ -222,17 +221,15 @@ fn closed_object_allows_only_model_stops_even_with_higher_whitespace_logits() {
         b"<eos>",
         b"<end_of_turn>",
     ]));
-    // Un EOS ou plusieurs fins de tour : la règle ne dépend pas de la famille.
+    // One EOS or several end-of-turn tokens: the rule does not depend on the family.
     for stops in [&[6][..], &[7, 6][..]] {
         let constraint = JsonTokenConstraint::new(Arc::clone(&catalog), stops, false);
-        constraint.accept_token(0).expect("objet fermé");
+        constraint.accept_token(0).expect("closed object");
         let mut logits = vec![100.0; 8];
         for &stop in stops {
             logits[stop] = -10.0;
         }
-        constraint
-            .mask_logits(&mut logits)
-            .expect("masque terminal");
+        constraint.mask_logits(&mut logits).expect("terminal mask");
         for (token, logit) in logits.iter().enumerate() {
             assert_eq!(logit.is_finite(), stops.contains(&token), "token {token}");
         }
@@ -240,7 +237,7 @@ fn closed_object_allows_only_model_stops_even_with_higher_whitespace_logits() {
             assert!(constraint.accept_token(token).is_err(), "token {token}");
         }
         for &stop in stops {
-            constraint.accept_token(stop).expect("stop du modèle");
+            constraint.accept_token(stop).expect("model stop");
         }
     }
 }
@@ -256,22 +253,20 @@ fn closing_token_may_include_whitespace_but_next_token_must_stop() {
     ]));
     let constraint = JsonTokenConstraint::new(catalog, &[EOT], false);
     for token in [0, 1, 2] {
-        constraint.accept_token(token).expect("préfixe JSON");
+        constraint.accept_token(token).expect("JSON prefix");
     }
     assert!(
         !constraint.is_finished(),
-        "l'objet imbriqué ne ferme pas la racine"
+        "the nested object does not close the root"
     );
     constraint
         .accept_token(4)
-        .expect("espace avant fermeture racine");
+        .expect("whitespace before root close");
     constraint
         .accept_token(3)
-        .expect("fermeture et espaces dans un même token");
+        .expect("close and whitespace in a single token");
     let mut logits = vec![0.0; EOT + 1];
-    constraint
-        .mask_logits(&mut logits)
-        .expect("masque terminal");
+    constraint.mask_logits(&mut logits).expect("terminal mask");
     assert_eq!(logits.iter().filter(|x| x.is_finite()).count(), 1);
     assert!(logits[EOT].is_finite());
 }
@@ -286,7 +281,7 @@ fn mask_rejects_tokens_that_break_the_prefix() {
 
     constraint
         .mask_logits(&mut logits)
-        .expect("invariant: début contraignable");
+        .expect("invariant: constrainable start");
 
     assert!(logits[0].is_finite());
     assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
@@ -300,16 +295,16 @@ fn reports_empty_candidate_set() {
 
     let error = constraint
         .mask_logits(&mut logits)
-        .expect_err("invariant: aucun token ne peut ouvrir l'objet racine");
+        .expect_err("invariant: no token can open the root object");
 
-    assert!(error.to_string().contains("aucun token admissible"));
+    assert!(error.to_string().contains("no allowed token"));
 }
 
 fn assert_eot_allowed(constraint: &JsonTokenConstraint) {
     let mut logits = vec![0.0; 100];
     constraint
         .mask_logits(&mut logits)
-        .expect("invariant: état final contraignable");
+        .expect("invariant: constrainable final state");
     assert!(logits[EOT].is_finite());
 }
 
@@ -317,11 +312,11 @@ fn assert_eot_masked(constraint: &JsonTokenConstraint) {
     let mut logits = vec![0.0; 100];
     constraint
         .mask_logits(&mut logits)
-        .expect("invariant: état non final contraignable");
+        .expect("invariant: constrainable non-final state");
     assert!(logits[EOT].is_infinite() && logits[EOT].is_sign_negative());
 }
 
-/// Oracle historique : clone indépendant par candidat, sans préfiltre.
+/// Legacy oracle: independent clone per candidate, no prefilter.
 #[test]
 fn reused_automaton_preserves_every_mask_bit() -> Result<()> {
     let mut tokens: Vec<Vec<u8>> = (0..=255).map(|byte| vec![byte]).collect();
@@ -348,7 +343,7 @@ fn reused_automaton_preserves_every_mask_bit() -> Result<()> {
             let constraint = JsonTokenConstraint::new(catalog.clone(), &[eot], repeat);
             let mut state = JsonAutomaton::new(repeat);
             for offset in 0..=document.len() {
-                *constraint.state.lock().expect("invariant: mutex sain") = state.clone();
+                *constraint.state.lock().expect("invariant: healthy mutex") = state.clone();
                 let mut logits: Vec<f32> = (0..=eot + 1)
                     .map(|i| match i % 5 {
                         0 => f32::NAN,

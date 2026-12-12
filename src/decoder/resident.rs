@@ -1,4 +1,4 @@
-//! Decode résident Metal complet et préparation des arènes.
+//! Full resident Metal decode and arena preparation.
 
 mod decode;
 #[cfg(all(gpu_metal, feature = "devtools"))]

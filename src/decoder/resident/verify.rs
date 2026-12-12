@@ -4,10 +4,10 @@ use super::types::*;
 #[cfg(gpu_metal)]
 use crate::decoder::ResidentVerifyHead;
 
-/// Vérification enregistrée par l'oracle O2 (tests seulement) : position de la
-/// première ligne, tokens d'entrée, parents de l'arbre éventuel, états finaux
-/// normés `[lignes, hidden]` et chemin réellement exécuté (`batched` : kernels
-/// en lignes ; faux pour le repli séquentiel, un pas mono par token).
+/// Verification recorded by the O2 oracle (tests only): position of the
+/// first row, input tokens, parents of the optional tree, final states
+/// normalized `[rows, hidden]` and the path actually executed (`batched`: row
+/// kernels; false for the sequential fallback, one single-row step per token).
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 #[derive(Clone, Debug)]
 pub(in crate::decoder) struct VerifyRecord {
@@ -16,13 +16,13 @@ pub(in crate::decoder) struct VerifyRecord {
     pub(in crate::decoder) parents: Option<Vec<u32>>,
     pub(in crate::decoder) states: Vec<f32>,
     pub(in crate::decoder) batched: bool,
-    /// Vérification par la tête `Skip` (repli sans argmax GPU, états seuls).
+    /// Verification through the `Skip` head (fallback without GPU argmax, states only).
     pub(in crate::decoder) skip_head: bool,
 }
 
 #[cfg(all(test, gpu_metal, feature = "devtools"))]
 thread_local! {
-    /// Enregistreur des vérifications résidentes : `Some` pendant un oracle O2.
+    /// Recorder of resident verifications: `Some` during an O2 oracle.
     pub(in crate::decoder) static VERIFY_RECORDER: std::cell::RefCell<Option<Vec<VerifyRecord>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -56,11 +56,11 @@ pub(super) fn record_verify(
 }
 
 impl CausalDecoder {
-    /// Vérification MoE en lignes : la valeur explicite de
-    /// `SARAGOSSA_RUST_MOE_VERIFY_ROWS`, sinon active dès qu'une tête MTP MoE est
-    /// chargée. Ses cycles D1/D2 fusionnés n'existent qu'en lignes et portent tout
-    /// le gain (×1,2 à ×1,6 contre l'AR, docs/perf/mtp-pairwise.md) ; sans tête,
-    /// le défaut reste OFF (lookup seul : régression sur T0 et T7).
+    /// Row MoE verification: the explicit value of
+    /// `SARAGOSSA_RUST_MOE_VERIFY_ROWS`, otherwise active as soon as an MoE MTP head is
+    /// loaded. Its fused D1/D2 cycles only exist in rows and carry all
+    /// the gain (×1.2 to ×1.6 against AR, docs/perf/mtp-pairwise.md); without a head,
+    /// the default stays OFF (lookup only: regression on T0 and T7).
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn moe_verify_rows(&self) -> bool {
         crate::runtime_flags::moe_verify_rows_override().unwrap_or_else(|| {
@@ -71,15 +71,15 @@ impl CausalDecoder {
         })
     }
 
-    /// Vrai si toutes les couches ont leurs buffers résidents en lignes : la
-    /// vérification batchée (captures, rollback par troncature) est possible.
+    /// True if all layers have their resident row buffers: batched
+    /// verification (captures, rollback by truncation) is possible.
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn resident_layer_batch_supported(&self, arena: &ResidentArena) -> bool {
         self.layers.iter().enumerate().all(|(index, layer)| {
             match (self.plan.layers[index].resident_full, layer.mlp.as_ref()) {
-                // Les lignes full-attn exigent la porte de sortie
-                // (`encode_full_attn_dense_layer_rows_impl`) : sans elle (Llama,
-                // Mistral, Gemma), la vérification reste au decode ordinaire.
+                // The full-attn rows require the output gate
+                // (`encode_full_attn_dense_layer_rows_impl`): without it (Llama,
+                // Mistral, Gemma), verification stays on ordinary decode.
                 (true, _) if !self.config.attn_output_gate => false,
                 (true, Some(FeedForward::Dense(_))) => {
                     matches!(
@@ -110,10 +110,10 @@ impl CausalDecoder {
         })
     }
 
-    /// Vérification résidente de `token_ids` en lignes. `tree` (DFlash) : les
-    /// lignes forment cet arbre (positions par profondeur, attention et états
-    /// linéaires par ancêtres) ; exige le chemin batché et des captures, laisse
-    /// les états linéaires d'entrée intacts (rollback obligatoire, cf.
+    /// Resident verification of `token_ids` in rows. `tree` (DFlash): the
+    /// rows form this tree (positions by depth, attention and linear
+    /// states by ancestors); requires the batched path and captures, leaves
+    /// the input linear states intact (rollback mandatory, see
     /// `restore_tree_resident_progress`).
     #[cfg(gpu_metal)]
     pub(in crate::decoder) fn next_final_states_resident_verify(
@@ -129,10 +129,10 @@ impl CausalDecoder {
             return Ok(None);
         }
         if let Some(tree) = &tree {
-            tree.check_rows(token_ids.len(), "vérification résidente")?;
+            tree.check_rows(token_ids.len(), "resident verification")?;
             if !capture_linear {
                 return Err(InferError::Config(
-                    "vérification en arbre sans captures linéaires".to_string(),
+                    "tree verification without linear captures".to_string(),
                 ));
             }
         }
@@ -140,7 +140,7 @@ impl CausalDecoder {
             return Ok(None);
         };
         let theta = self.config.rope_theta.ok_or_else(|| {
-            InferError::Config("rope_theta manquant (verify résident)".to_string())
+            InferError::Config("rope_theta missing (resident verify)".to_string())
         })?;
         let eps = self.config.rms_eps;
         let hidden = self.final_norm.data().len();
@@ -161,7 +161,7 @@ impl CausalDecoder {
                 .checked_mul(2)
                 .and_then(|twice| twice.checked_add(value_dim))
                 .ok_or_else(|| {
-                    InferError::Shape("conv_dim déborde (verify résident)".to_string())
+                    InferError::Shape("conv_dim overflows (resident verify)".to_string())
                 })?;
             Some((la_spec, key_dim, value_dim, conv_dim))
         } else {
@@ -183,13 +183,12 @@ impl CausalDecoder {
             token_ids.len() > 1 && self.resident_layer_batch_supported(arena);
         if matches!(head, ResidentVerifyHead::Sample { .. }) && !layer_batch_supported {
             return Err(InferError::Config(
-                "vérification échantillonnée: couches en lignes et au moins deux lignes requises"
-                    .to_string(),
+                "sampled verification: row layers and at least two rows required".to_string(),
             ));
         }
         if tree.is_some() && !layer_batch_supported {
             return Err(InferError::Config(
-                "vérification en arbre: couches en lignes requises".to_string(),
+                "tree verification: row layers required".to_string(),
             ));
         }
         if layer_batch_supported {
@@ -198,13 +197,13 @@ impl CausalDecoder {
             let (batch, embed_hidden) = embed.as_matrix()?;
             if batch != token_ids.len() || embed_hidden != hidden {
                 return Err(InferError::Dimension(format!(
-                    "embedding batch={batch} hidden={embed_hidden}, attendu batch={} hidden={hidden}",
+                    "embedding batch={batch} hidden={embed_hidden}, expected batch={} hidden={hidden}",
                     token_ids.len()
                 )));
             }
-            let batch_elements = batch
-                .checked_mul(hidden)
-                .ok_or_else(|| InferError::Dimension("verify batch hidden déborde".to_string()))?;
+            let batch_elements = batch.checked_mul(hidden).ok_or_else(|| {
+                InferError::Dimension("verify batch hidden overflows".to_string())
+            })?;
             let batch_a = arena
                 .state
                 .scratch()
@@ -224,7 +223,7 @@ impl CausalDecoder {
                 .unwrap_or(0);
             let target_captures = if target_capture_cols > 0 {
                 let capture_elements = batch.checked_mul(target_capture_cols).ok_or_else(|| {
-                    InferError::Dimension("capture hidden résident déborde".to_string())
+                    InferError::Dimension("resident hidden capture overflows".to_string())
                 })?;
                 Some(
                     arena
@@ -236,8 +235,8 @@ impl CausalDecoder {
                 None
             };
             let linear_captures = if capture_linear {
-                // Arbre : une capture par ligne (la feuille acceptée peut être la
-                // dernière) ; chaîne : la dernière ligne vit dans l'état lui-même.
+                // Tree: one capture per row (the accepted leaf can be the
+                // last one); chain: the last row lives in the state itself.
                 let capture_rows = if tree.is_some() {
                     batch
                 } else {
@@ -268,10 +267,10 @@ impl CausalDecoder {
             let _tree_guard = tree
                 .clone()
                 .map(crate::metal_backend::install_verify_tree_scope);
-            // Politique d'exactitude de la requête : posée par la boucle
-            // spéculative (température nulle), quel que soit le type de tête
-            // (`Skip` sous `SARAGOSSA_RUST_GPU_ARGMAX=0`) ; à défaut, seule la
-            // tête argmax est greedy.
+            // Request exactness policy: set by the speculative
+            // loop (zero temperature), whatever the head type
+            // (`Skip` under `SARAGOSSA_RUST_GPU_ARGMAX=0`); by default, only the
+            // argmax head is greedy.
             let _greedy_guard = crate::metal_backend::install_verify_greedy_scope(
                 crate::metal_backend::request_greedy()
                     .unwrap_or(matches!(head, ResidentVerifyHead::Argmax)),
@@ -284,8 +283,8 @@ impl CausalDecoder {
             for (index, layer) in self.layers.iter().enumerate() {
                 let layer_cache = &mut layers[index];
                 if self.plan.layers[index].resident_full {
-                    // Toutes les lignes en un passage, comme le pas D2 fusionné :
-                    // ligne par ligne, chaque ligne relisait les poids de la couche.
+                    // All rows in one pass, like the fused D2 step:
+                    // row by row, each row re-read the layer weights.
                     let dims = self.plan.layers[index]
                         .resident
                         .resident_windowed_full_attn_layer_dims(
@@ -294,8 +293,8 @@ impl CausalDecoder {
                             eps,
                             theta,
                         )?;
-                    // flint (MoE sigmoïde) est résolu en `FullDense` : seul le
-                    // type des buffers résidents choisit la queue MoE shared.
+                    // flint (sigmoid MoE) is resolved as `FullDense`: only the
+                    // type of the resident buffers selects the shared MoE tail.
                     if matches!(
                         arena.layers.get(index),
                         Some(ResidentLayerBuffers::FullMoe(_))
@@ -341,7 +340,7 @@ impl CausalDecoder {
                 } else {
                     let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                         return Err(InferError::Config(
-                            "dims linear-attn résidentes absentes".to_string(),
+                            "resident linear-attn dims missing".to_string(),
                         ));
                     };
                     let res_dims = LinearAttnResidentDims {
@@ -392,7 +391,7 @@ impl CausalDecoder {
                             )?,
                         _ => {
                             return Err(InferError::Config(
-                                "MLP attendu (verify résident batché)".to_string(),
+                                "MLP expected (batched resident verify)".to_string(),
                             ));
                         }
                     }
@@ -408,7 +407,7 @@ impl CausalDecoder {
                                 .and_then(|value| u64::try_from(value).ok())
                                 .ok_or_else(|| {
                                     InferError::Metal(
-                                        "capture hidden source offset déborde".to_string(),
+                                        "hidden capture source offset overflows".to_string(),
                                     )
                                 })?;
                             let target_offset = row
@@ -418,7 +417,7 @@ impl CausalDecoder {
                                 .and_then(|value| u64::try_from(value).ok())
                                 .ok_or_else(|| {
                                     InferError::Metal(
-                                        "capture hidden target offset déborde".to_string(),
+                                        "hidden capture target offset overflows".to_string(),
                                     )
                                 })?;
                             metal.encode_copy_with_offsets(
@@ -443,12 +442,12 @@ impl CausalDecoder {
                 hidden,
                 eps,
             )?;
-            // Ablation devtools de la tête : aucun token rendu (le scratch des
-            // indices n'est pas réinitialisé, il serait lu comme des tokens).
+            // Devtools ablation of the head: no token returned (the index scratch
+            // is not reinitialized, it would be read as tokens).
             let skip_head = crate::runtime_flags::verify_skip("head");
             let final_indices = if head == ResidentVerifyHead::Argmax && !skip_head {
                 let indices = arena.state.scratch().lease(batch, GpuElement::U32)?;
-                // lm_head projeté une fois pour toutes les lignes, argmax par ligne.
+                // lm_head projected once for all rows, argmax per row.
                 metal.encode_lm_head_argmax_rows_buffers(
                     encoder,
                     final_states.tensor().buffer(),
@@ -471,8 +470,8 @@ impl CausalDecoder {
             } = head
             {
                 let indices = arena.state.scratch().lease(batch, GpuElement::U32)?;
-                // NOTE: les lignes sœurs d'un arbre partagent l'état de leur
-                // profondeur ; le parcours n'en visite qu'une par profondeur.
+                // NOTE: sibling rows of a tree share the state of their
+                // depth; the walk visits only one per depth.
                 let rng_states = (0..batch)
                     .map(|row| {
                         let depth = match &tree {
@@ -521,9 +520,7 @@ impl CausalDecoder {
                         .into_iter()
                         .map(|index| {
                             usize::try_from(index).map_err(|_| {
-                                InferError::Metal(format!(
-                                    "verify argmax index trop grand: {index}"
-                                ))
+                                InferError::Metal(format!("verify argmax index too large: {index}"))
                             })
                         })
                         .collect::<Result<Vec<_>>>()
@@ -573,7 +570,7 @@ impl CausalDecoder {
             let (_, embed_hidden) = embed.as_matrix()?;
             if embed_hidden != hidden {
                 return Err(InferError::Dimension(format!(
-                    "embedding hidden={embed_hidden}, attendu {hidden}"
+                    "embedding hidden={embed_hidden}, expected {hidden}"
                 )));
             }
             let input = arena.state.persistent(hidden, GpuElement::F32)?;
@@ -593,7 +590,7 @@ impl CausalDecoder {
                 .len()
                 .checked_mul(target_capture_cols)
                 .ok_or_else(|| {
-                    InferError::Dimension("capture hidden résident déborde".to_string())
+                    InferError::Dimension("resident hidden capture overflows".to_string())
                 })?;
             Some(
                 arena
@@ -642,7 +639,7 @@ impl CausalDecoder {
                 } else {
                     let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
                         return Err(InferError::Config(
-                            "dims linear-attn résidentes absentes".to_string(),
+                            "resident linear-attn dims missing".to_string(),
                         ));
                     };
                     let res_dims = LinearAttnResidentDims {
@@ -678,7 +675,7 @@ impl CausalDecoder {
                             .and_then(|value| u64::try_from(value).ok())
                             .ok_or_else(|| {
                                 InferError::Metal(
-                                    "capture hidden target offset déborde".to_string(),
+                                    "hidden capture target offset overflows".to_string(),
                                 )
                             })?;
                         metal.encode_copy_with_offsets(
@@ -706,7 +703,7 @@ impl CausalDecoder {
                 .checked_mul(hidden)
                 .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("verify final offset déborde".to_string()))?;
+                .ok_or_else(|| InferError::Metal("verify final offset overflows".to_string()))?;
             metal.encode_copy_with_offsets(
                 encoder,
                 final_normed.tensor().buffer(),
@@ -716,8 +713,8 @@ impl CausalDecoder {
                 hidden,
             )?;
         }
-        // Ablation devtools de la tête : aucun token rendu (voir le chemin en
-        // lignes).
+        // Devtools ablation of the head: no token returned (see the row
+        // path).
         let skip_head = crate::runtime_flags::verify_skip("head");
         let final_indices = if head == ResidentVerifyHead::Argmax && !skip_head {
             let indices = arena
@@ -730,13 +727,13 @@ impl CausalDecoder {
                     .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or_else(|| {
-                        InferError::Metal("verify argmax input offset déborde".to_string())
+                        InferError::Metal("verify argmax input offset overflows".to_string())
                     })?;
                 let index_offset = row
                     .checked_mul(std::mem::size_of::<u32>())
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or_else(|| {
-                        InferError::Metal("verify argmax index offset déborde".to_string())
+                        InferError::Metal("verify argmax index offset overflows".to_string())
                     })?;
                 metal.encode_lm_head_argmax_buffers_with_index_offset(
                     encoder,
@@ -778,7 +775,7 @@ impl CausalDecoder {
                     .into_iter()
                     .map(|index| {
                         usize::try_from(index).map_err(|_| {
-                            InferError::Metal(format!("verify argmax index trop grand: {index}"))
+                            InferError::Metal(format!("verify argmax index too large: {index}"))
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -797,8 +794,8 @@ impl CausalDecoder {
         Ok(Some(ResidentVerifyOutput {
             states: Tensor::from_vec(vec![token_ids.len(), hidden], output)?,
             tokens,
-            // NOTE: le chemin séquentiel ne rend pas les logits ; l'appelant
-            // retombe sur le lm_head CPU par ligne.
+            // NOTE: the sequential path does not return the logits; the caller
+            // falls back to the CPU lm_head per row.
             logits: None,
             captures: None,
             target_hidden,

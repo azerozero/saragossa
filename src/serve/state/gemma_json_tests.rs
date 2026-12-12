@@ -101,7 +101,7 @@ fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
     let mut allowed = Vec::new();
     for (id, logit) in logits.iter().enumerate() {
         let id = id as u32;
-        let surface = reference.id_to_token(id).expect("token du vocabulaire");
+        let surface = reference.id_to_token(id).expect("vocabulary token");
         // Oracle independent of the catalog: HF decoding and raw fallback
         // bytes (an isolated UTF-8 byte must not become U+FFFD).
         let bytes = if surface.starts_with("<0x") && surface.len() == 6 {

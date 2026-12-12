@@ -1,4 +1,4 @@
-//! Oracle de la fusion LoRA au chargement, sur un modèle synthétique.
+//! Oracle for the load-time LoRA merge, on a synthetic model.
 
 use super::lora::tests::{f32_view, lora_config, write_adapter, TestModule};
 use super::test_fixtures::*;
@@ -44,10 +44,10 @@ fn modules() -> Vec<Module> {
     ]
 }
 
-/// Réécrit `base` avec `W + s·B·A` calculé en f64, indépendamment du chargeur.
+/// Rewrites `base` with `W + s·B·A` computed in f64, independently of the loader.
 fn write_merged_by_hand(base: &Path, out: &Path, scale: f64, modules: &[Module]) {
-    let bytes = std::fs::read(base).expect("invariant: lecture base");
-    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("invariant: base lisible");
+    let bytes = std::fs::read(base).expect("invariant: base read");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("invariant: base readable");
     let mut views = Vec::new();
     for (name, view) in tensors.tensors() {
         let mut values: Vec<f32> = view
@@ -71,8 +71,8 @@ fn write_merged_by_hand(base: &Path, out: &Path, scale: f64, modules: &[Module])
         }
         views.push((name, f32_view(view.shape().to_vec(), &values)));
     }
-    let bytes = safetensors::serialize(views, None).expect("invariant: sérialisable");
-    std::fs::write(out, bytes).expect("invariant: écriture");
+    let bytes = safetensors::serialize(views, None).expect("invariant: serializable");
+    std::fs::write(out, bytes).expect("invariant: write");
 }
 
 fn load(path: &Path, lora: Option<&LoraAdapter>) -> Result<CausalDecoder> {
@@ -88,41 +88,41 @@ fn load(path: &Path, lora: Option<&LoraAdapter>) -> Result<CausalDecoder> {
 
 #[test]
 fn fused_logits_match_hand_merged_checkpoint() {
-    let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let base = dir.path().join("base.safetensors");
     write_safetensors_with_mlp(&base);
     let modules = modules();
     // r = 2, alpha = 3 : s = 1,5.
     write_adapter(dir.path(), &lora_config(2, 3.0), &modules);
-    let adapter = LoraAdapter::load(dir.path()).expect("invariant: adaptateur valide");
+    let adapter = LoraAdapter::load(dir.path()).expect("invariant: valid adapter");
     let merged = dir.path().join("merged.safetensors");
     write_merged_by_hand(&base, &merged, 1.5, &modules);
 
-    let fused = load(&base, Some(&adapter)).expect("invariant: fusion chargeable");
-    let oracle = load(&merged, None).expect("invariant: oracle chargeable");
-    let plain = load(&base, None).expect("invariant: base chargeable");
+    let fused = load(&base, Some(&adapter)).expect("invariant: merge loadable");
+    let oracle = load(&merged, None).expect("invariant: oracle loadable");
+    let plain = load(&base, None).expect("invariant: base loadable");
     for prompt in [&[0_usize][..], &[2, 1, 0], &[1, 1, 2, 0]] {
         let got = fused
             .next_logits(prompt)
-            .expect("invariant: forward fusionné");
+            .expect("invariant: merged forward");
         let want = oracle
             .next_logits(prompt)
             .expect("invariant: forward oracle");
         let base_logits = plain.next_logits(prompt).expect("invariant: forward base");
         for (g, w) in got.data().iter().zip(want.data()) {
-            assert!((g - w).abs() <= 1e-5 * w.abs().max(1.0), "{g} contre {w}");
+            assert!((g - w).abs() <= 1e-5 * w.abs().max(1.0), "{g} vs {w}");
         }
         assert_ne!(
             got.data(),
             base_logits.data(),
-            "l'adaptateur doit changer les logits"
+            "the adapter must change the logits"
         );
     }
 }
 
 #[test]
 fn zero_b_keeps_base_logits_bit_exact() {
-    let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let base = dir.path().join("base.safetensors");
     write_safetensors_with_mlp(&base);
     let zeroed: Vec<Module> = modules()
@@ -130,9 +130,9 @@ fn zero_b_keeps_base_logits_bit_exact() {
         .map(|(name, a, a_shape, b, b_shape)| (name, a, a_shape, vec![0.0; b.len()], b_shape))
         .collect();
     write_adapter(dir.path(), &lora_config(2, 3.0), &zeroed);
-    let adapter = LoraAdapter::load(dir.path()).expect("invariant: adaptateur valide");
-    let fused = load(&base, Some(&adapter)).expect("invariant: fusion chargeable");
-    let plain = load(&base, None).expect("invariant: base chargeable");
+    let adapter = LoraAdapter::load(dir.path()).expect("invariant: valid adapter");
+    let fused = load(&base, Some(&adapter)).expect("invariant: merge loadable");
+    let plain = load(&base, None).expect("invariant: base loadable");
     let prompt = [2, 0, 1];
     assert_eq!(
         fused
@@ -148,7 +148,7 @@ fn zero_b_keeps_base_logits_bit_exact() {
 
 #[test]
 fn adapter_without_base_target_is_refused() {
-    let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let base = dir.path().join("base.safetensors");
     write_safetensors_with_mlp(&base);
     write_adapter(
@@ -162,14 +162,14 @@ fn adapter_without_base_target_is_refused() {
             vec![2, 1],
         )],
     );
-    let adapter = LoraAdapter::load(dir.path()).expect("invariant: adaptateur lisible");
-    let error = load(&base, Some(&adapter)).expect_err("cible absente refusée");
+    let adapter = LoraAdapter::load(dir.path()).expect("invariant: adapter readable");
+    let error = load(&base, Some(&adapter)).expect_err("missing target refused");
     assert!(error.to_string().contains("x_proj"), "{error}");
 }
 
 #[test]
 fn quantized_base_target_is_refused() {
-    let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let base = dir.path().join("base.safetensors");
     write_quantized_q_proj_safetensors(&base);
     write_adapter(
@@ -183,7 +183,7 @@ fn quantized_base_target_is_refused() {
             vec![4, 1],
         )],
     );
-    let adapter = LoraAdapter::load(dir.path()).expect("invariant: adaptateur lisible");
+    let adapter = LoraAdapter::load(dir.path()).expect("invariant: adapter readable");
     let shards = [base.clone()];
     let catalog = WeightCatalog::from_shards(&shards).expect("invariant: catalog");
     let mut config = test_config();
@@ -202,22 +202,22 @@ fn quantized_base_target_is_refused() {
         &catalog,
         &DecoderLoadContext::cpu().with_lora(&adapter),
     )
-    .expect_err("base quantifiée refusée");
+    .expect_err("quantized base refused");
     assert!(error.to_string().contains("quantifiée"), "{error}");
 }
 
-/// Adaptateur thinker de THX-02 (r = 32, alpha = 32) sur sa base bf16 : chaque
-/// module trouve sa cible, `W'·x` suit `W·x + s·B·(A·x)` calculé à part, et le
-/// modèle fusionné se charge sur Metal. `mtp.safetensors` n'est pas lu.
+/// THX-02 thinker adapter (r = 32, alpha = 32) on its bf16 base: each
+/// module finds its target, `W'·x` follows `W·x + s·B·(A·x)` computed separately, and the
+/// merged model loads on Metal. `mtp.safetensors` is not read.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids THX-02 locaux (SARAGOSSA_DECISION_MODEL) et verrou GPU requis"]
+#[ignore = "local THX-02 weights (SARAGOSSA_DECISION_MODEL) and GPU lock required"]
 fn thx02_thinker_adapter_fuses_on_metal() {
     let root = PathBuf::from(
         crate::runtime_flags::env_var_os("SARAGOSSA_DECISION_MODEL")
-            .expect("invariant: SARAGOSSA_DECISION_MODEL requis (répertoire THX-02)"),
+            .expect("invariant: SARAGOSSA_DECISION_MODEL required (THX-02 directory)"),
     );
-    let adapter = LoraAdapter::load(root.join("thinker")).expect("invariant: adaptateur thinker");
+    let adapter = LoraAdapter::load(root.join("thinker")).expect("invariant: thinker adapter");
     assert_eq!(adapter.module_count(), 200);
     let top: serde_json::Value = serde_json::from_slice(
         &std::fs::read(root.join("config.json")).expect("invariant: config.json"),
@@ -225,11 +225,11 @@ fn thx02_thinker_adapter_fuses_on_metal() {
     .expect("invariant: config JSON");
     let raw: crate::config::RawModelConfig =
         serde_json::from_value(top["backbone_config"].clone()).expect("invariant: backbone");
-    let config = raw.resolve().expect("invariant: config résolue");
+    let config = raw.resolve().expect("invariant: config resolved");
     let shards = [root.join("model.safetensors")];
     let catalog = WeightCatalog::from_shards(&shards).expect("invariant: catalog");
 
-    let headers = read_shard_headers(&shards).expect("invariant: en-têtes");
+    let headers = read_shard_headers(&shards).expect("invariant: headers");
     let entries = index_shard_entries(&headers).expect("invariant: index");
     for name in [
         "language_model.layers.3.self_attn.q_proj.weight",
@@ -241,10 +241,10 @@ fn thx02_thinker_adapter_fuses_on_metal() {
             .expect("invariant: payload");
         let base = bytes_to_dense_f32(&bytes, entry.entry.dtype, name).expect("invariant: bf16");
         let mut fused = base.clone();
-        let module = adapter.module(name).expect("invariant: module ciblé");
+        let module = adapter.module(name).expect("invariant: targeted module");
         module
             .merge_into(name, &entry.entry.shape, &mut fused)
-            .expect("invariant: fusion");
+            .expect("invariant: merge");
         let (outputs, inputs) = (entry.entry.shape[0], entry.entry.shape[1]);
         let x: Vec<f64> = (0..inputs).map(|i| ((i as f64) * 0.37).sin()).collect();
         let ax: Vec<f64> = (0..module.rank())
@@ -268,7 +268,7 @@ fn thx02_thinker_adapter_fuses_on_metal() {
             let scale = expected.abs().max(1.0);
             worst = worst.max((dot(&fused) - expected).abs() / scale);
         }
-        eprintln!("{name} : écart relatif max {worst:e}");
+        eprintln!("{name}: max relative error {worst:e}");
         assert!(worst <= 1e-5, "{name} : {worst:e}");
     }
 
@@ -281,5 +281,5 @@ fn thx02_thinker_adapter_fuses_on_metal() {
             &DecoderLoadContext::metal(&executor).with_lora(&adapter),
         )
     });
-    decoder.expect("invariant: modèle fusionné chargeable");
+    decoder.expect("invariant: merged model loadable");
 }

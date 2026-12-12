@@ -1,4 +1,4 @@
-//! Comparaison des chargements CPU et Metal sur des safetensors synthétiques.
+//! Comparison of CPU and Metal loads on synthetic safetensors.
 
 use super::*;
 use crate::metal_backend::weight_file_tests::buffer_bytes;
@@ -8,13 +8,13 @@ fn affine_weights(tensor: DecoderTensor) -> Vec<AffineQuantizedTensor> {
     let weights = match tensor {
         DecoderTensor::LinearWeight(weight) => vec![weight],
         DecoderTensor::ExpertLinearWeights { weights, .. } => weights,
-        _ => panic!("poids affine attendu"),
+        _ => panic!("affine weight expected"),
     };
     weights
         .into_iter()
         .map(|weight| match weight {
             LinearWeight::AffineQuantized(weight) => weight,
-            _ => panic!("poids affine attendu"),
+            _ => panic!("affine weight expected"),
         })
         .collect()
 }
@@ -33,7 +33,7 @@ fn direct_file_dense_and_moe_match_old_buffers() -> Result<()> {
                 } else {
                     "layers.0.mlp.switch_mlp.gate_proj.weight"
                 };
-                let base = name.strip_suffix(".weight").expect("invariant: suffixe");
+                let base = name.strip_suffix(".weight").expect("invariant: suffix");
                 let scales_name = format!("{base}.scales");
                 let biases_name = format!("{base}.biases");
                 let codes: Vec<u32> = (0..experts * 16)
@@ -81,13 +81,13 @@ fn direct_file_dense_and_moe_match_old_buffers() -> Result<()> {
                     ),
                 ]
                 .into_iter()
-                .map(|(name, view)| (name, view.expect("invariant: fixture valide")));
-                let file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+                .map(|(name, view)| (name, view.expect("invariant: valid fixture")));
+                let file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
                 std::fs::write(
                     file.path(),
-                    safetensors::serialize(tensors, None).expect("invariant: sérialisation"),
+                    safetensors::serialize(tensors, None).expect("invariant: serialization"),
                 )
-                .expect("invariant: fixture écrite");
+                .expect("invariant: fixture written");
                 let headers = read_shard_headers(&[file.path().to_path_buf()])?;
                 let entries = index_shard_entries(&headers)?;
                 let spec = TensorSpec {
@@ -116,7 +116,7 @@ fn direct_file_dense_and_moe_match_old_buffers() -> Result<()> {
                         continue;
                     }
                     let (buffer, offset) =
-                        got.packed_metal_view().expect("invariant: buffer direct");
+                        got.packed_metal_view().expect("invariant: direct buffer");
                     assert_eq!(offset, expert * 16 * 4);
                     assert_eq!(
                         buffer_bytes(buffer),
@@ -127,7 +127,7 @@ fn direct_file_dense_and_moe_match_old_buffers() -> Result<()> {
                             (got.scales_metal_view(), &scales),
                             (got.biases_metal_view(), &biases),
                         ] {
-                            let (buffer, offset) = view.expect("invariant: paramètres natifs");
+                            let (buffer, offset) = view.expect("invariant: native parameters");
                             assert_eq!(offset, expert * 2 * 2);
                             assert_eq!(
                                 buffer_bytes(buffer),
@@ -136,12 +136,12 @@ fn direct_file_dense_and_moe_match_old_buffers() -> Result<()> {
                         }
                     }
                 }
-                // Même fichier, header incohérent : refus avant lecture de chaque payload.
+                // Same file, inconsistent header: rejected before reading each payload.
                 for key in [name, scales_name.as_str(), biases_name.as_str()] {
                     let mut invalid = entries.clone();
                     invalid
                         .get_mut(key)
-                        .expect("invariant: clé présente")
+                        .expect("invariant: key present")
                         .entry
                         .data_offsets[1] -= 1;
                     assert!(tensor_from_entry(

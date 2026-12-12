@@ -1,13 +1,13 @@
-//! Garde de la liste fermée de `.github/workflows/gpu-synthetic.yml` : tout
-//! test `#[ignore]` dont la raison se dit « synthétique » doit y figurer, ou
-//! être exempté ici avec sa raison.
+//! Guard for the closed list in `.github/workflows/gpu-synthetic.yml`: every
+//! `#[ignore]` test whose reason says "synthetic" must be listed there, or
+//! be exempted here with its reason.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Tests synthétiques volontairement hors CI GPU.
-/// NOTE: `na` exige GEMM/NAX, absent du runner macos-15 ; `bench` mesure la
-/// vitesse ; `a-trier` reste à qualifier (candidats à la liste).
+/// Synthetic tests deliberately kept out of GPU CI.
+/// NOTE: `na` requires GEMM/NAX, absent from the macos-15 runner; `bench` measures
+/// speed; `a-trier` still has to be qualified (candidates for the list).
 const EXEMPT: &[(&str, &str)] = &[
     ("dense_bf16_prefill_gemm_matches_f32", "na"),
     ("decision_dense_bf16_gemm_rounds_activation_once", "na"),
@@ -55,7 +55,7 @@ const EXEMPT: &[(&str, &str)] = &[
 
 fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("invariant: src lisible") {
-        let path = entry.expect("invariant: entrée lisible").path();
+        let path = entry.expect("invariant: readable entry").path();
         if path.is_dir() {
             rust_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
@@ -64,7 +64,7 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Noms de fonctions `#[ignore]` dont la raison contient « synth ».
+/// Names of `#[ignore]` functions whose reason contains "synth".
 fn synthetic_ignored() -> BTreeSet<String> {
     let mut files = Vec::new();
     rust_files(
@@ -108,10 +108,10 @@ fn synthetic_ignored() -> BTreeSet<String> {
     names
 }
 
-/// Noms de la liste `tests=( ... )` du workflow, dernier segment du chemin.
+/// Names from the workflow's `tests=( ... )` list, last path segment.
 fn workflow_names() -> BTreeSet<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/gpu-synthetic.yml");
-    let text = std::fs::read_to_string(path).expect("invariant: workflow présent");
+    let text = std::fs::read_to_string(path).expect("invariant: workflow present");
     let mut names = BTreeSet::new();
     let mut inside = false;
     for line in text.lines() {
@@ -130,7 +130,7 @@ fn workflow_names() -> BTreeSet<String> {
 #[test]
 fn every_synthetic_ignored_test_is_listed_or_exempt() {
     let listed = workflow_names();
-    assert!(listed.len() > 40, "liste du workflow illisible");
+    assert!(listed.len() > 40, "workflow list unreadable");
     let exempt: BTreeSet<&str> = EXEMPT.iter().map(|(name, _)| *name).collect();
     let missing: Vec<String> = synthetic_ignored()
         .into_iter()
@@ -138,7 +138,7 @@ fn every_synthetic_ignored_test_is_listed_or_exempt() {
         .collect();
     assert!(
         missing.is_empty(),
-        "tests synthétiques ignorés absents de gpu-synthetic.yml (les ajouter, ou les exempter ici) :\n{}",
+        "ignored synthetic tests missing from gpu-synthetic.yml (add them, or exempt them here):\n{}",
         missing.join("\n")
     );
 }

@@ -1,9 +1,9 @@
-//! Boucle DFlash avec drafter résident : proposition du bloc sur GPU
-//! (`decode_resident::dflash`), vérification résidente en lignes avec captures
-//! (rollback par troncature, sans rejeu), contexte du drafter nourri des hidden
-//! states cibles commités. Même acceptance que la boucle CPU
-//! `generate_greedy_dflash_batched_with_options` (oracle), coût par tour borné
-//! par la vérification.
+//! DFlash loop with a resident drafter: block proposal on GPU
+//! (`decode_resident::dflash`), resident row verification with captures
+//! (rollback by truncation, no replay), drafter context fed with the committed
+//! target hidden states. Same acceptance as the CPU loop
+//! `generate_greedy_dflash_batched_with_options` (oracle), per-turn cost bounded
+//! by the verification.
 
 use super::super::*;
 use super::dflash_tree::DFlashTree;
@@ -12,7 +12,7 @@ use crate::decode_resident::GpuTensor;
 use crate::metal_backend::{commit_and_wait, read_f32_buffer, read_u32_buffer, MetalExecutor};
 use crate::DFlashDraft;
 
-/// Le loader valide les types et le nombre de couches avant cette décision.
+/// The loader validates the types and the number of layers before this decision.
 pub(in crate::decoder) fn drafter_window(types: &[String], window: Option<usize>) -> Option<usize> {
     types
         .iter()
@@ -22,7 +22,7 @@ pub(in crate::decoder) fn drafter_window(types: &[String], window: Option<usize>
         .filter(|&window| window > 0)
 }
 
-/// Valide la couverture avant l'allocation et calcule la réserve physique.
+/// Validates coverage before allocation and computes the physical reserve.
 fn drafter_layout(
     prompt: usize,
     max_new: usize,
@@ -39,7 +39,7 @@ fn drafter_layout(
         .is_some_and(|end| end >= prompt);
     if skip > required_from || !covered {
         return Err(InferError::Dimension(format!(
-            "DFlash captures insuffisantes: origine={captured_from}, lignes={captured_rows}, suffixe requis={required_from}..{prompt}"
+            "DFlash captures insufficient: origin={captured_from}, rows={captured_rows}, required suffix={required_from}..{prompt}"
         )));
     }
     let base = if fixed_base && window.is_some() {
@@ -47,21 +47,21 @@ fn drafter_layout(
     } else {
         0
     };
-    // NOTE: la base fixe supprime le coût du préfixe, mais la mémoire résiduelle
-    // reste O(max_new). Ajouter un compactage seulement si un cas serve à très
-    // grand max_new l'exige ; aucun déplacement KV dans cette version.
+    // NOTE: the fixed base removes the prefix cost, but the residual memory
+    // stays O(max_new). Add compaction only if a serve case with a very
+    // large max_new requires it; no KV move in this version.
     let capacity = prompt
         .checked_sub(base)
         .and_then(|n| n.checked_add(max_new))
         .and_then(|n| n.checked_add(block))
         .and_then(|n| n.checked_add(1))
-        .ok_or_else(|| InferError::Shape("DFlash capacité déborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("DFlash capacity overflows".to_string()))?;
     Ok((skip, capacity))
 }
 
-/// Vrai si les trois projections (gate, up, down) du MLP gardent leurs poids en
-/// bf16 dense : la vérification relit alors tous les poids bf16 et son coût
-/// suit le qmv bf16 en lignes (budget d'arbre `DFLASH_TREE_BF16_DEFAULT_BUDGET`).
+/// True if the three MLP projections (gate, up, down) keep their weights in
+/// dense bf16: verification then re-reads all the bf16 weights and its cost
+/// follows the bf16 row qmv (tree budget `DFLASH_TREE_BF16_DEFAULT_BUDGET`).
 fn gated_mlp_dense_bf16(mlp: &crate::GatedMlp) -> bool {
     let (gate, up, down) = mlp.projections();
     [gate, up, down]
@@ -69,24 +69,24 @@ fn gated_mlp_dense_bf16(mlp: &crate::GatedMlp) -> bool {
         .all(|projection| matches!(projection.weight(), crate::LinearWeight::DenseBf16(_)))
 }
 
-/// Forme des drafts vérifiés à chaque tour.
+/// Shape of the drafts verified at each turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::decoder) enum DFlashTreeMode {
-    /// Chaîne gloutonne du sélecteur, vérifiée par le chemin historique.
+    /// Greedy chain of the selector, verified through the historical path.
     Off,
-    /// Même chaîne, vérifiée par la plomberie arbre (oracle : sorties
-    /// identiques à `Off`).
+    /// Same chain, verified through the tree plumbing (oracle: outputs
+    /// identical to `Off`).
     #[cfg(test)]
     Chain,
-    /// Arbre best-first de `B` nœuds (`SARAGOSSA_RUST_DFLASH_TREE=B`).
+    /// Best-first tree of `B` nodes (`SARAGOSSA_RUST_DFLASH_TREE=B`).
     BestFirst(usize),
 }
 
 impl DFlashTreeMode {
-    /// Mode demandé par l'environnement et s'il est explicite : sans
-    /// `SARAGOSSA_RUST_DFLASH_TREE`, l'arbre par défaut retombe sur la chaîne
-    /// quand le modèle ne le supporte pas, au lieu d'échouer. `greedy` : requête
-    /// à température nulle (le mode strict n'abaisse le défaut qu'en greedy).
+    /// Mode requested by the environment and whether it is explicit: without
+    /// `SARAGOSSA_RUST_DFLASH_TREE`, the default tree falls back to the chain
+    /// when the model does not support it, instead of failing. `greedy`: request
+    /// at zero temperature (strict mode only lowers the default for greedy).
     fn from_env(greedy: bool, dense_bf16: bool) -> Result<(Self, bool)> {
         Self::from_flag(
             crate::runtime_flags::dflash_tree_budget(),
@@ -94,9 +94,9 @@ impl DFlashTreeMode {
         )
     }
 
-    /// `None` : variable absente, arbre de `default_budget` nœuds ;
-    /// `Some(Err(valeur))` : valeur invalide, refusée comme toute demande
-    /// explicite hors périmètre.
+    /// `None`: variable absent, tree of `default_budget` nodes;
+    /// `Some(Err(value))`: invalid value, refused like any explicit
+    /// out-of-scope request.
     fn from_flag(
         flag: Option<std::result::Result<usize, String>>,
         default_budget: usize,
@@ -106,12 +106,12 @@ impl DFlashTreeMode {
             Some(Ok(0)) => Ok((Self::Off, true)),
             Some(Ok(budget)) => Ok((Self::BestFirst(budget), true)),
             Some(Err(value)) => Err(InferError::Config(format!(
-                "SARAGOSSA_RUST_DFLASH_TREE={value:?} invalide (entier B ≥ 0)"
+                "SARAGOSSA_RUST_DFLASH_TREE={value:?} invalid (integer B ≥ 0)"
             ))),
         }
     }
 
-    /// Lignes de vérification au plus, au-delà du bloc du drafter.
+    /// At most this many verification rows, beyond the drafter block.
     fn budget(self) -> usize {
         match self {
             Self::Off => 0,
@@ -121,15 +121,12 @@ impl DFlashTreeMode {
         }
     }
 
-    /// Lignes de vérification au plus d'un tour : `B + 1` pour l'arbre
-    /// best-first (même si le bloc du drafter est plus long : l'arbre n'a que
-    /// `B` nœuds), le bloc entier pour la chaîne passée par la plomberie arbre.
+    /// At most this many verification rows in a turn: `B + 1` for the
+    /// best-first tree (even if the drafter block is longer: the tree has only
+    /// `B` nodes), the whole block for the chain run through the tree plumbing.
     #[cfg_attr(
         not(test),
-        expect(
-            unused_variables,
-            reason = "le bloc ne compte que pour la chaîne de test"
-        )
+        expect(unused_variables, reason = "the block only counts for the test chain")
     )]
     fn verify_rows(self, draft_limit: usize) -> usize {
         match self {
@@ -141,10 +138,10 @@ impl DFlashTreeMode {
     }
 }
 
-/// Raison du refus de la vérification en arbre (`None` : supportée), sur les
-/// propriétés du modèle : couches glissantes, norme V (hors du chemin en lignes
-/// fusionné), couches full-attn sans variante arbre (KV quantifié, sinks, chemin
-/// en lignes fusionné désactivé), refus des états linéaires (cf.
+/// Reason for refusing tree verification (`None`: supported), based on the
+/// model properties: sliding layers, V norm (outside the fused row path),
+/// full-attn layers without a tree variant (quantized KV, sinks, fused row path
+/// disabled), linear-state refusals (see
 /// `linear_tree_journal_refusal`).
 fn dflash_tree_refusal(
     sliding: bool,
@@ -153,24 +150,24 @@ fn dflash_tree_refusal(
     linear_refusals: impl IntoIterator<Item = Option<String>>,
 ) -> Option<String> {
     if sliding {
-        return Some("couches à fenêtre glissante".to_string());
+        return Some("sliding window layers".to_string());
     }
     if value_norm {
-        return Some("norme V hors du chemin en lignes fusionné".to_string());
+        return Some("V norm outside the fused row path".to_string());
     }
     if full_supported.into_iter().any(|supported| !supported) {
-        return Some("KV quantifié, sinks ou chemin en lignes fusionné indisponible".to_string());
+        return Some("quantized KV, sinks or fused row path unavailable".to_string());
     }
     linear_refusals
         .into_iter()
         .flatten()
         .next()
-        .map(|reason| format!("états linéaires : {reason}"))
+        .map(|reason| format!("linear states: {reason}"))
 }
 
-/// Refus de l'arbre : erreur pour une demande explicite ; l'arbre par défaut
-/// retombe sur la chaîne avec un diagnostic, pour qu'un bench ne mesure pas la
-/// chaîne en croyant mesurer l'arbre.
+/// Tree refusal: an error for an explicit request; the default tree
+/// falls back to the chain with a diagnostic, so that a bench does not measure the
+/// chain believing it measures the tree.
 fn tree_fallback(
     tree_mode: &mut DFlashTreeMode,
     explicit: bool,
@@ -179,25 +176,25 @@ fn tree_fallback(
     if explicit {
         return Err(refusal);
     }
-    eprintln!("saragossa: arbre DFlash par défaut indisponible, chaîne ({refusal})");
+    eprintln!("saragossa: default DFlash tree unavailable, chain ({refusal})");
     *tree_mode = DFlashTreeMode::Off;
     Ok(())
 }
 
-/// Lignes de hidden states cibles téléversées par command buffer (prefill du
-/// contexte du drafter et append des lignes commitées).
+/// Rows of target hidden states uploaded per command buffer (drafter context
+/// prefill and append of committed rows).
 const CONTEXT_UPLOAD_ROWS: usize = 64;
 
 #[cfg(test)]
 thread_local! {
-    /// Lignes de contexte données au drafter, enregistrées si `Some` (tests :
-    /// le rassemblement des hidden du chemin arbre contre la chaîne).
+    /// Context rows given to the drafter, recorded if `Some` (tests:
+    /// the gathering of the tree path hiddens against the chain).
     pub(in crate::decoder) static DFLASH_APPENDED_CONTEXT: std::cell::RefCell<Option<Vec<f32>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 struct DFlashResidentBuffers {
-    /// Kernel skinny bf16 pour les matmuls du drafter (−20 % sur le bloc).
+    /// bf16 skinny kernel for the drafter matmuls (−20 % on the block).
     skinny_bf16: bool,
     context_upload: GpuTensor,
     noise: GpuTensor,
@@ -212,17 +209,17 @@ struct DFlashResidentBuffers {
 }
 
 impl CausalDecoder {
-    /// Génère en greedy avec le drafter DFlash résident et la vérification
-    /// résidente en lignes. Sorties identiques à l'AR résident de même précision
-    /// KV (vérifieur exact) ; face à la boucle CPU f32, l'écart vient des matmuls
-    /// de la proposition et, au-delà du seuil greedy, du KV bf16 du vérifieur
-    /// (`resident_kv_bf16`), qui peut trancher autrement un quasi-ex aequo.
+    /// Generates in greedy with the resident DFlash drafter and resident
+    /// row verification. Outputs identical to resident AR of the same KV
+    /// precision (exact verifier); against the f32 CPU loop, the gap comes from the proposal
+    /// matmuls and, above the greedy threshold, from the verifier's bf16 KV
+    /// (`resident_kv_bf16`), which can break a near-tie differently.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'échantillonnage (température > 0) n'est pas permis
-    /// (`SARAGOSSA_RUST_DFLASH_SAMPLED=0` ou paramètres hors du sampler GPU), si le decode résident
-    /// complet n'est pas disponible pour ce modèle, ou si un encodage échoue.
+    /// Returns an error if sampling (temperature > 0) is not allowed
+    /// (`SARAGOSSA_RUST_DFLASH_SAMPLED=0` or parameters outside the GPU sampler), if the full resident decode
+    /// is not available for this model, or if an encoding fails.
     pub fn generate_greedy_dflash_resident_with_options(
         &self,
         prompt: &[usize],
@@ -241,15 +238,15 @@ impl CausalDecoder {
         )
     }
 
-    /// Comme `generate_greedy_dflash_resident_with_options` mais émet chaque
-    /// token via `on_token` (qui renvoie `false` pour arrêter). Tout token poussé
-    /// est définitif (vérifieur exact), donc émis aussitôt : la séquence reste
-    /// byte-identique à la variante non streamée, le callback ne fait
-    /// qu'observer ou arrêter.
+    /// Like `generate_greedy_dflash_resident_with_options` but emits each
+    /// token through `on_token` (which returns `false` to stop). Every pushed token
+    /// is final (exact verifier), hence emitted right away: the sequence stays
+    /// byte-identical to the non-streamed variant, the callback only
+    /// observes or stops.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que `generate_greedy_dflash_resident_with_options`.
+    /// Same errors as `generate_greedy_dflash_resident_with_options`.
     pub fn generate_greedy_dflash_resident_streaming_with_options(
         &self,
         prompt: &[usize],
@@ -270,18 +267,18 @@ impl CausalDecoder {
         )
     }
 
-    /// Vrai si un MLP dense de la cible garde ses poids en bf16 (budget d'arbre
-    /// par défaut, cf. `dflash_tree_default_budget`).
+    /// True if a dense MLP of the target keeps its weights in bf16 (default tree
+    /// budget, see `dflash_tree_default_budget`).
     pub(in crate::decoder) fn dense_bf16_mlp(&self) -> bool {
         self.layers.iter().any(|layer| {
             matches!(&layer.mlp, Some(crate::FeedForward::Dense(mlp)) if gated_mlp_dense_bf16(mlp))
         })
     }
 
-    /// Boucle DFlash résidente, vérification en chaîne ou en arbre (`tree`).
+    /// Resident DFlash loop, chain or tree verification (`tree`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "options de génération, drafter, mode d'arbre et callback de streaming"
+        reason = "generation options, drafter, tree mode and streaming callback"
     )]
     pub(in crate::decoder) fn generate_greedy_dflash_resident_tree(
         &self,
@@ -293,26 +290,26 @@ impl CausalDecoder {
         (tree_mode, tree_explicit): (DFlashTreeMode, bool),
         mut on_token: impl FnMut(usize) -> bool,
     ) -> Result<SpeculativeOutput> {
-        // Arbre par défaut (non explicite) : toute raison de refus le ramène à la
-        // chaîne ; une demande explicite reste refusée avec son erreur.
+        // Default tree (non-explicit): any refusal reason brings it back to the
+        // chain; an explicit request stays refused with its error.
         let mut tree_mode = tree_mode;
         if let Some(reason) = dflash_sampling_refusal(options) {
             return Err(InferError::Config(format!(
-                "decode DFlash résident: {reason}"
+                "resident DFlash decode: {reason}"
             )));
         }
         if max_draft_tokens == 0 {
             return Err(InferError::Config(
-                "decode DFlash résident sans draft token".to_string(),
+                "resident DFlash decode without a draft token".to_string(),
             ));
         }
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         if options.token_constraint.is_some() {
-            // Les cibles viennent de l'argmax GPU, hors `mask_logits`/`accept_token`.
+            // The targets come from the GPU argmax, outside `mask_logits`/`accept_token`.
             return Err(InferError::Config(
-                "decode DFlash résident sans contrainte de tokens (sélecteur greedy)".to_string(),
+                "resident DFlash decode without token constraint (greedy selector)".to_string(),
             ));
         }
         self.validate_dflash_draft(draft)?;
@@ -325,7 +322,7 @@ impl CausalDecoder {
         }
         let Some(metal) = self.forward_runtime().metal_executor() else {
             return Err(InferError::Config(
-                "decode DFlash résident sans exécuteur Metal".to_string(),
+                "resident DFlash decode without a Metal executor".to_string(),
             ));
         };
         let draft_limit = max_draft_tokens
@@ -333,23 +330,23 @@ impl CausalDecoder {
             .min(max_new_tokens);
         let block = draft_limit
             .checked_add(1)
-            .ok_or_else(|| InferError::Shape("DFlash bloc déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("DFlash block overflows".to_string()))?;
         if let DFlashTreeMode::BestFirst(budget) = tree_mode {
-            // Arbre du sélecteur DFlash 2, au plus `B + 1` lignes dans le journal
-            // linéaire (16, vérifié couche par couche plus bas).
+            // DFlash 2 selector tree, at most `B + 1` rows in the linear
+            // journal (16, verified layer by layer below).
             if draft.selector.is_none() || budget >= super::dflash_tree::DFLASH_TREE_MAX_ROWS {
                 tree_fallback(
                     &mut tree_mode,
                     tree_explicit,
                     InferError::Config(format!(
-                        "decode DFlash résident: arbre B={budget} exige DFlash 2 (sélecteur) et B < {}",
+                        "resident DFlash decode: tree B={budget} requires DFlash 2 (selector) and B < {}",
                         super::dflash_tree::DFLASH_TREE_MAX_ROWS
                     )),
                 )?;
             }
         }
-        // La trace d'arbre décrit la chaîne gloutonne : refus avant d'ouvrir
-        // (et tronquer) le fichier plutôt qu'une trace incohérente.
+        // The tree trace describes the greedy chain: refuse before opening
+        // (and truncating) the file rather than an inconsistent trace.
         if tree_mode != DFlashTreeMode::Off
             && crate::runtime_flags::dflash_tree_trace_path().is_some()
         {
@@ -357,30 +354,30 @@ impl CausalDecoder {
                 &mut tree_mode,
                 tree_explicit,
                 InferError::Config(
-                    "decode DFlash résident: SARAGOSSA_RUST_DFLASH_TREE et SARAGOSSA_RUST_DFLASH_TREE_TRACE sont exclusifs".to_string(),
+                    "resident DFlash decode: SARAGOSSA_RUST_DFLASH_TREE and SARAGOSSA_RUST_DFLASH_TREE_TRACE are mutually exclusive".to_string(),
                 ),
             )?;
         }
-        // Après les replis qui précèdent l'allocation : une chaîne repliée réserve
-        // les lignes de la chaîne. Le repli sur le support du modèle vient après
-        // l'allocation (il lit l'arène) et garde la réserve de l'arbre.
+        // After the fallbacks that precede allocation: a folded chain reserves
+        // the chain rows. The fallback on model support comes after
+        // allocation (it reads the arena) and keeps the tree reserve.
         let tree_budget = tree_mode.budget();
         let layer_ids = draft.info.target_layer_ids.as_slice();
         let hidden = self.final_norm.len();
         let context_cols = layer_ids
             .len()
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Shape("DFlash contexte déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("DFlash context overflows".to_string()))?;
 
-        // Toutes les couches fenêtrées : seules les `window` dernières positions du
-        // prompt sont attendues, les précédentes ne sont jamais lues (ni gardées
-        // dans le cache de préfixe).
+        // All layers windowed: only the last `window` positions of the
+        // prompt are expected, the earlier ones are never read (nor kept
+        // in the prefix cache).
         let window = drafter_window(&draft.info.layer_types, draft.info.sliding_window);
         let fixed_base = window.is_some() && crate::runtime_flags::dflash_drafter_base();
         let keep_rows = window.unwrap_or(usize::MAX);
-        // Réserve du decode demandée dès le prefill : sans elle, la croissance
-        // bornée au contexte du modèle peut laisser le K/V trop court pour être
-        // adopté, d'où une recopie complète près de la fenêtre.
+        // Decode reserve requested from the prefill: without it, growth
+        // bounded to the model context can leave the K/V too short to be
+        // adopted, hence a full copy near the window.
         let decode_reserve = max_new_tokens + draft_limit.max(tree_budget) + 1;
         let (mut cache, final_state, target_hidden, captured_from) =
             crate::metal_backend::with_prefill_kv_reserve(decode_reserve, || {
@@ -394,7 +391,7 @@ impl CausalDecoder {
         let (captured_rows, captured_cols) = target_hidden.as_matrix()?;
         if captured_cols != context_cols {
             return Err(InferError::Dimension(
-                "DFlash captures: largeur invalide".to_string(),
+                "DFlash captures: invalid width".to_string(),
             ));
         }
         let (skip, capacity) = drafter_layout(
@@ -406,28 +403,28 @@ impl CausalDecoder {
             captured_rows,
             fixed_base,
         )?;
-        // Même règle KV que la vérification MTP (`resident_kv_bf16`) : bf16 au-delà du
-        // seuil greedy, où la lecture du KV domine la vérification en lignes. Le
-        // drafter garde son propre KV dense ; la boucle CPU de référence reste f32.
+        // Same KV rule as the MTP verification (`resident_kv_bf16`): bf16 above the
+        // greedy threshold, where KV reading dominates row verification. The
+        // drafter keeps its own dense KV; the reference CPU loop stays f32.
         let kv_bf16 = Self::resident_kv_bf16(options.temperature > f32::EPSILON, cache.position);
         if self.config.metal_unsupported_reason().is_some()
             || !self.supports_resident_full_decode()
             || !self.setup_resident_full_decode(&mut cache, decode_reserve, 0, kv_bf16)?
         {
             return Err(InferError::Config(
-                "decode DFlash résident: decode résident complet indisponible".to_string(),
+                "resident DFlash decode: full resident decode unavailable".to_string(),
             ));
         }
-        // Le rollback par troncature exige la vérification batchée (captures) ; le
-        // repli séquentiel (`SARAGOSSA_RUST_PREFILL_MOE_ROWS=0`, ou couches full-attn
-        // MoE sans `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`) n'en fournit pas.
+        // Rollback by truncation requires batched verification (captures); the
+        // sequential fallback (`SARAGOSSA_RUST_PREFILL_MOE_ROWS=0`, or full-attn
+        // MoE layers without `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`) provides none.
         if !cache
             .resident
             .as_ref()
             .is_some_and(|arena| self.resident_layer_batch_supported(arena))
         {
             return Err(InferError::Config(
-                "decode DFlash résident: vérification résidente batchée indisponible (couches en lignes requises)"
+                "resident DFlash decode: batched resident verification unavailable (row layers required)"
                     .to_string(),
             ));
         }
@@ -442,7 +439,7 @@ impl CausalDecoder {
         let rank = draft.selector.as_ref().map_or(0, |selector| selector.rank);
         let (mut drafter, buffers) = {
             let arena = cache.resident.as_mut().ok_or_else(|| {
-                InferError::Config("decode DFlash résident: arène absente".to_string())
+                InferError::Config("resident DFlash decode: arena missing".to_string())
             })?;
             let drafter = DFlashResident::new(&arena.state, metal, draft, capacity)?;
             let state = &mut arena.state;
@@ -464,8 +461,8 @@ impl CausalDecoder {
             };
             (drafter, buffers)
         };
-        // Les captures ne couvrent que `captured_from..prompt.len()` : le contexte
-        // du drafter commence au plus tôt là.
+        // The captures only cover `captured_from..prompt.len()`: the drafter
+        // context starts there at the earliest.
         if fixed_base {
             drafter.rebase(skip)?;
         } else {
@@ -480,8 +477,8 @@ impl CausalDecoder {
             skip - captured_from,
             prompt.len() - captured_from,
         )?;
-        // L'append attend la fin des commandes Metal : le KV du drafter suffit
-        // désormais, sans garder les captures du prompt pendant le decode.
+        // The append waits for the Metal commands to finish: the drafter KV is enough
+        // from now on, without keeping the prompt captures during decode.
         drop(target_hidden);
 
         let mut sampler = DeterministicSampler::new(options.seed);
@@ -491,16 +488,16 @@ impl CausalDecoder {
         stats.proposed_by_position.resize(draft_limit, 0);
         stats.accepted_by_position.resize(draft_limit, 0);
         let loop_started = Instant::now();
-        // Profil par segment du tour (devtools) : draft, vérification, rollback,
-        // append du contexte.
+        // Per-segment profile of the turn (devtools): draft, verification, rollback,
+        // context append.
         let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
-        // Bascule par acceptance observée : sous `switch_min` tokens par tour en
-        // moyenne après `switch_warmup` tours, la boucle rend la main (le reste de
-        // la génération revient à la boucle MTP, cf. harnais d'acceptance).
-        // NOTE: le repli MTP repart avec une sortie vide et manquerait une stop
-        // sequence à cheval sur la bascule : pas de bascule avec des séquences.
-        // À T > 0 le repli MTP repartirait de la graine et rejouerait les aléas
-        // déjà consommés : pas de bascule non plus.
+        // Switch on observed acceptance: under `switch_min` tokens per turn on
+        // average after `switch_warmup` turns, the loop hands control back (the rest of
+        // the generation returns to the MTP loop, see the acceptance harness).
+        // NOTE: the MTP fallback restarts with an empty output and would miss a stop
+        // sequence straddling the switch: no switch with sequences.
+        // At T > 0 the MTP fallback would restart from the seed and replay the random draws
+        // already consumed: no switch either.
         let switch_min = if options.stop_sequences.is_empty() && options.temperature <= f32::EPSILON
         {
             crate::runtime_flags::dflash_switch_min()
@@ -587,9 +584,9 @@ impl CausalDecoder {
             }
             segments[0] += segment_started.elapsed();
             segment_started = Instant::now();
-            // Bloc de vérification = ancre + tous les drafts : la dernière ligne
-            // fournit le token suivant quand tout est accepté, sans pas bonus
-            // séquentiel (un forward complet, ~33 ms, par tour entièrement accepté).
+            // Verification block = anchor + all drafts: the last row
+            // provides the next token when everything is accepted, without a sequential
+            // bonus step (one full forward, ~33 ms, per fully accepted turn).
             let mut verify_tokens = Vec::with_capacity(drafts.len() + 1);
             verify_tokens.push(primary);
             verify_tokens.extend(drafts.iter().copied());
@@ -604,15 +601,15 @@ impl CausalDecoder {
                 )?
                 .ok_or_else(|| {
                     InferError::Config(
-                        "decode DFlash résident: vérification résidente indisponible".to_string(),
+                        "resident DFlash decode: resident verification unavailable".to_string(),
                     )
                 })?;
             segments[1] += segment_started.elapsed();
             let targets = output.tokens.ok_or_else(|| {
-                InferError::Config("decode DFlash résident: argmax résident absent".to_string())
+                InferError::Config("resident DFlash decode: resident argmax missing".to_string())
             })?;
             let committed_hidden = output.target_hidden.ok_or_else(|| {
-                InferError::Config("decode DFlash résident: capture cible absente".to_string())
+                InferError::Config("resident DFlash decode: target capture missing".to_string())
             })?;
             let mut accepted_all = true;
             let mut stopped = false;
@@ -620,7 +617,7 @@ impl CausalDecoder {
             for (position, draft_token) in drafts.iter().copied().enumerate() {
                 let target = *targets.get(position).ok_or_else(|| {
                     InferError::Dimension(format!(
-                        "decode DFlash résident: {} cibles pour la position {position}",
+                        "resident DFlash decode: {} targets for position {position}",
                         targets.len()
                     ))
                 })?;
@@ -636,8 +633,8 @@ impl CausalDecoder {
                         *slot += 1;
                     }
                     if options.stop_token_ids.contains(&draft_token) {
-                        // Stop token accepté : exclu de la sortie comme en AR et
-                        // MTP ; le tour suivant s'arrête sur ce `pending`.
+                        // Accepted stop token: excluded from the output as in AR and
+                        // MTP; the next turn stops on this `pending`.
                         pending = draft_token;
                         accepted_all = false;
                         break;
@@ -664,7 +661,7 @@ impl CausalDecoder {
             if accepted_all {
                 pending = *targets.get(drafts.len()).ok_or_else(|| {
                     InferError::Dimension(format!(
-                        "decode DFlash résident: {} cibles pour le token suivant",
+                        "resident DFlash decode: {} targets for the next token",
                         targets.len()
                     ))
                 })?;
@@ -674,7 +671,7 @@ impl CausalDecoder {
                 stats.rollbacks += 1;
                 let captures = output.captures.as_ref().ok_or_else(|| {
                     InferError::Config(
-                        "decode DFlash résident: captures linéaires absentes pour le rollback"
+                        "resident DFlash decode: linear captures missing for the rollback"
                             .to_string(),
                     )
                 })?;
@@ -707,7 +704,7 @@ impl CausalDecoder {
         }
         if profile && tours > 0 {
             let per_tour = |d: std::time::Duration| d.as_secs_f64() * 1e3 / tours as f64;
-            // Arbre : construction CPU comptée à part (incluse dans draft).
+            // Tree: CPU construction counted separately (included in draft).
             let tree = if tree_mode == DFlashTreeMode::Off {
                 String::new()
             } else {
@@ -731,12 +728,12 @@ impl CausalDecoder {
         })
     }
 
-    /// Un tour du drafter : embeddings ancre + masques, bloc résident, top-k et
-    /// projection, parcours du sélecteur sur CPU. Renvoie `draft_limit` tokens et,
-    /// si `lattice` (diagnostic d'arbre), les candidats et le treillis des scores.
+    /// One drafter turn: anchor embeddings + masks, resident block, top-k and
+    /// projection, selector walk on CPU. Returns `draft_limit` tokens and,
+    /// if `lattice` (tree diagnostic), the candidates and the score lattice.
     #[expect(
         clippy::too_many_arguments,
-        reason = "cache résident, exécuteur, drafter, buffers persistants et draft"
+        reason = "resident cache, executor, drafter, persistent buffers and draft"
     )]
     fn dflash_resident_drafts(
         &self,
@@ -781,15 +778,15 @@ impl CausalDecoder {
                 }
                 drafts
             }
-            // DFlash 1 : argmax par position (top-1).
+            // DFlash 1: argmax per position (top-1).
             _ => tokens.iter().step_by(buffers.top_k).copied().collect(),
         };
         Ok((drafts.into_iter().take(draft_limit).collect(), trace))
     }
 
-    /// Bloc du drafter sur GPU (embeddings ancre + masques, bloc résident, top-k
-    /// et projection) ; rend les `top_k` tokens candidats de chaque position, les
-    /// valeurs et la projection restant dans `buffers`.
+    /// Drafter block on GPU (anchor embeddings + masks, resident block, top-k
+    /// and projection); returns the `top_k` candidate tokens of each position, the
+    /// values and the projection staying in `buffers`.
     fn dflash_resident_block(
         &self,
         cache: &mut CausalDecoderCache,
@@ -805,7 +802,7 @@ impl CausalDecoder {
         noise_tokens.resize(block, draft.info.mask_token_id);
         let noise = self.embed_scaled(&noise_tokens)?;
         let arena = cache.resident.as_mut().ok_or_else(|| {
-            InferError::Config("decode DFlash résident: arène absente".to_string())
+            InferError::Config("resident DFlash decode: arena missing".to_string())
         })?;
         arena.state.upload(&buffers.noise, noise.data())?;
         let command_buffer = arena.state.queue().new_command_buffer();
@@ -848,19 +845,19 @@ impl CausalDecoder {
             .iter()
             .map(|index| {
                 usize::try_from(*index).map_err(|_| {
-                    InferError::Metal(format!("drafter résident: index trop grand {index}"))
+                    InferError::Metal(format!("resident drafter: index too large {index}"))
                 })
             })
             .collect::<Result<Vec<_>>>()
     }
 
-    /// Arbre best-first du tour : bloc du drafter puis construction CPU sur le
-    /// treillis du sélecteur, une ligne de scores par nœud développé (le
-    /// parcours glouton de la chaîne n'est pas calculé). Rend l'arbre et la durée
-    /// de sa construction.
+    /// Best-first tree of the turn: drafter block then CPU construction on the
+    /// selector lattice, one score row per expanded node (the
+    /// greedy chain walk is not computed). Returns the tree and the duration
+    /// of its construction.
     #[expect(
         clippy::too_many_arguments,
-        reason = "cache résident, exécuteur, drafter, buffers, draft et forme de l'arbre"
+        reason = "resident cache, executor, drafter, buffers, draft and tree shape"
     )]
     fn dflash_resident_tree(
         &self,
@@ -879,7 +876,7 @@ impl CausalDecoder {
             (draft.selector.as_ref(), buffers.projected.as_ref())
         else {
             return Err(InferError::Config(
-                "decode DFlash résident: arbre sans sélecteur DFlash 2".to_string(),
+                "resident DFlash decode: tree without DFlash 2 selector".to_string(),
             ));
         };
         let positions = buffers.block - 1;
@@ -897,7 +894,7 @@ impl CausalDecoder {
             .map(|row| row.iter().map(|&(token, _)| token).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let projection = read_f32_buffer(projected.buffer(), buffers.block * buffers.rank)?;
-        // Ligne 0 de la projection : l'ancre, sans candidats (comme la chaîne).
+        // Row 0 of the projection: the anchor, without candidates (like the chain).
         let projection = &projection[buffers.rank..];
         let rank = buffers.rank;
         let tree = DFlashTree::best_first(
@@ -916,13 +913,13 @@ impl CausalDecoder {
         Ok((tree, started.elapsed()))
     }
 
-    /// Un tour en arbre : drafts, vérification des lignes de l'arbre, parcours
-    /// d'acceptation depuis la racine, rollback le long du chemin accepté
-    /// (toujours : la vérification laisse les états linéaires d'entrée intacts)
-    /// et append au drafter des hidden des lignes du chemin.
+    /// One tree turn: drafts, verification of the tree rows, acceptance
+    /// walk from the root, rollback along the accepted path
+    /// (always: verification leaves the input linear states intact)
+    /// and append to the drafter of the path rows' hiddens.
     #[expect(
         clippy::too_many_arguments,
-        reason = "cache résident, exécuteur, drafter, buffers, draft, forme et état du tour"
+        reason = "resident cache, executor, drafter, buffers, draft, shape and turn state"
     )]
     fn dflash_resident_tree_tour(
         &self,
@@ -940,7 +937,7 @@ impl CausalDecoder {
         let mut segment_started = Instant::now();
         let tree = match mode {
             DFlashTreeMode::BestFirst(budget) => {
-                // Pas de nœud au-delà des tokens encore permis.
+                // No node beyond the tokens still allowed.
                 let max_depth = draft_limit.min(max_new_tokens - state.generated.len());
                 let (tree, build) = self.dflash_resident_tree(
                     cache, metal, drafter, buffers, draft, primary, budget, max_depth,
@@ -964,7 +961,7 @@ impl CausalDecoder {
             }
             DFlashTreeMode::Off => {
                 return Err(InferError::Config(
-                    "decode DFlash résident: tour en arbre sans arbre".to_string(),
+                    "resident DFlash decode: tree turn without a tree".to_string(),
                 ));
             }
         };
@@ -986,24 +983,24 @@ impl CausalDecoder {
             )?
             .ok_or_else(|| {
                 InferError::Config(
-                    "decode DFlash résident: vérification en arbre indisponible".to_string(),
+                    "resident DFlash decode: tree verification unavailable".to_string(),
                 )
             })?;
         state.segments[1] += segment_started.elapsed();
         let targets = output.tokens.as_ref().ok_or_else(|| {
-            InferError::Config("decode DFlash résident: argmax résident absent".to_string())
+            InferError::Config("resident DFlash decode: resident argmax missing".to_string())
         })?;
         let hidden = output.target_hidden.as_ref().ok_or_else(|| {
-            InferError::Config("decode DFlash résident: capture cible absente".to_string())
+            InferError::Config("resident DFlash decode: target capture missing".to_string())
         })?;
         let captures = output.captures.as_ref().ok_or_else(|| {
             InferError::Config(
-                "decode DFlash résident: captures linéaires absentes pour le rollback".to_string(),
+                "resident DFlash decode: linear captures missing for the rollback".to_string(),
             )
         })?;
         if targets.len() != tree.len() {
             return Err(InferError::Dimension(format!(
-                "decode DFlash résident: {} cibles pour {} lignes d'arbre",
+                "resident DFlash decode: {} targets for {} tree rows",
                 targets.len(),
                 tree.len()
             )));
@@ -1018,8 +1015,8 @@ impl CausalDecoder {
         self.restore_tree_resident_progress(cache, captures, &path)?;
         state.segments[2] += segment_started.elapsed();
         segment_started = Instant::now();
-        // Contexte du drafter : hidden des lignes commitées (ancre comprise,
-        // sans le `pending`), dans l'ordre du chemin.
+        // Drafter context: hiddens of the committed rows (anchor included,
+        // without the `pending`), in path order.
         let (_, cols) = hidden.as_matrix()?;
         let mut gathered = Vec::with_capacity(path.len() * cols);
         for &row in &path {
@@ -1039,14 +1036,14 @@ impl CausalDecoder {
         Ok(TourEnd::Continue)
     }
 
-    /// Rollback d'un tour en arbre le long de `path` (lignes acceptées, racine
-    /// comprise) : KV full-attn compacté au bout du préfixe, états linéaires
-    /// rejoués depuis leur état d'entrée, position = base + `path.len()`.
+    /// Rollback of a tree turn along `path` (accepted rows, root
+    /// included): full-attn KV compacted at the end of the prefix, linear states
+    /// replayed from their input state, position = base + `path.len()`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le chemin est vide ou invalide, ou si la
-    /// restauration GPU échoue.
+    /// Returns an error if the path is empty or invalid, or if the
+    /// GPU restore fails.
     fn restore_tree_resident_progress(
         &self,
         cache: &mut CausalDecoderCache,
@@ -1056,7 +1053,7 @@ impl CausalDecoder {
         cache.position = captures
             .base_position
             .checked_add(path.len())
-            .ok_or_else(|| InferError::Dimension("position rollback arbre déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("tree rollback position overflows".to_string()))?;
         for layer in &mut cache.layers {
             if let Some(full) = layer.full.as_mut() {
                 full.compact_tree_rows(captures.base_position, path)?;
@@ -1076,9 +1073,9 @@ impl CausalDecoder {
         metal.restore_linear_attn_tree(&layers, path)
     }
 
-    /// Refus avant la boucle des configurations sans variante arbre : couches
-    /// glissantes, KV quantifié ou à sinks, chemin en lignes fusionné désactivé,
-    /// états linéaires hors du journal arbre pour `rows` lignes.
+    /// Refusal before the loop of configurations without a tree variant: sliding
+    /// layers, quantized KV or sinks, fused row path disabled,
+    /// linear states outside the tree journal for `rows` rows.
     fn check_dflash_tree_supported(&self, cache: &CausalDecoderCache, rows: usize) -> Result<()> {
         let sliding = (0..self.layers.len())
             .any(|index| self.plan.layers[index].resident.sliding_window.is_some());
@@ -1096,26 +1093,26 @@ impl CausalDecoder {
         );
         if let Some(reason) = refusal {
             return Err(InferError::Config(format!(
-                "decode DFlash résident: vérification en arbre non supportée ({reason})"
+                "resident DFlash decode: tree verification unsupported ({reason})"
             )));
         }
-        // Compilation des kernels arbre ici, hors encodeur et hors du tour 1.
+        // Compilation of the tree kernels here, outside the encoder and outside turn 1.
         let mut head_dims = full.map(|full| full.head_dim()).collect::<Vec<_>>();
         head_dims.sort_unstable();
         head_dims.dedup();
         cache
             .resident
             .as_ref()
-            .ok_or_else(|| InferError::Config("decode DFlash résident: arène absente".to_string()))?
+            .ok_or_else(|| InferError::Config("resident DFlash decode: arena missing".to_string()))?
             .state
             .warm_verify_tree_kernels(&head_dims)
     }
 
-    /// Projette les lignes `start..end` de `hidden` (`[rows, context_cols]`) dans
-    /// le contexte du drafter, par tranches de [`CONTEXT_UPLOAD_ROWS`].
+    /// Projects the rows `start..end` of `hidden` (`[rows, context_cols]`) into
+    /// the drafter context, in slices of [`CONTEXT_UPLOAD_ROWS`].
     #[expect(
         clippy::too_many_arguments,
-        reason = "cache résident, exécuteur, drafter, buffers et plage de lignes"
+        reason = "resident cache, executor, drafter, buffers and row range"
     )]
     fn dflash_resident_append_context(
         &self,
@@ -1130,7 +1127,7 @@ impl CausalDecoder {
         let (rows, cols) = hidden.as_matrix()?;
         if cols != buffers.context_cols || end > rows || start > end {
             return Err(InferError::Dimension(format!(
-                "drafter résident: contexte {:?}, lignes {start}..{end}, attendu [*, {}]",
+                "resident drafter: context {:?}, rows {start}..{end}, expected [*, {}]",
                 hidden.shape(),
                 buffers.context_cols
             )));
@@ -1142,7 +1139,7 @@ impl CausalDecoder {
             }
         });
         let arena = cache.resident.as_mut().ok_or_else(|| {
-            InferError::Config("decode DFlash résident: arène absente".to_string())
+            InferError::Config("resident DFlash decode: arena missing".to_string())
         })?;
         let mut row = start;
         while row < end {
@@ -1176,15 +1173,15 @@ impl CausalDecoder {
     }
 }
 
-/// Fin d'un tour en arbre.
+/// End of a tree turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TourEnd {
     Continue,
-    /// Arrêt : callback de streaming, stop sequence ou limite de sortie.
+    /// Stop: streaming callback, stop sequence or output limit.
     Stop,
 }
 
-/// État de la génération que modifie un tour en arbre.
+/// State of the generation that a tree turn modifies.
 struct DFlashTourState<'a, F> {
     generated: &'a mut Vec<usize>,
     stats: &'a mut SpeculativeStats,
@@ -1193,10 +1190,10 @@ struct DFlashTourState<'a, F> {
     on_token: &'a mut F,
 }
 
-/// Raison du refus de l'échantillonnage DFlash (`None` : greedy, ou
-/// échantillonnage permis) : le flag opt-in et des paramètres que le sampler
-/// GPU de l'AR sait tirer (sinon l'AR relit les logits et tire sur le CPU, et
-/// l'identité à graine fixée avec l'AR se perdrait).
+/// Reason for refusing DFlash sampling (`None`: greedy, or
+/// sampling allowed): the opt-in flag and parameters that the AR
+/// GPU sampler can draw (otherwise AR reads the logits back and draws on the CPU, and
+/// identity with AR at a fixed seed would be lost).
 pub(in crate::decoder) fn dflash_sampling_refusal(
     options: &GenerationOptions,
 ) -> Option<&'static str> {
@@ -1204,21 +1201,21 @@ pub(in crate::decoder) fn dflash_sampling_refusal(
         return None;
     }
     if !crate::runtime_flags::dflash_sampled_enabled() {
-        return Some("échantillonnage (temperature > 0) coupé par SARAGOSSA_RUST_DFLASH_SAMPLED=0");
+        return Some("sampling (temperature > 0) disabled by SARAGOSSA_RUST_DFLASH_SAMPLED=0");
     }
     if !super::resident_sampling_on_device(options) {
         return Some(
-            "échantillonnage hors du sampler GPU (top_k entre 1 et 32, ou top_k = 0 et top_p = 1)",
+            "sampling outside the GPU sampler (top_k between 1 and 32, or top_k = 0 and top_p = 1)",
         );
     }
     None
 }
 
-/// Tête de vérification d'un tour dont l'ancre est le token d'indice
-/// `generated - 1` : argmax en greedy ; en échantillonné, la ligne de
-/// profondeur `d` produit le token d'indice `generated + d` et tire avec l'aléa
-/// de cet indice, celui que l'AR de même graine utiliserait (un tirage par
-/// token, le premier consommé au prefill).
+/// Verification head of a turn whose anchor is the token at index
+/// `generated - 1`: argmax in greedy; when sampled, the row at
+/// depth `d` produces the token at index `generated + d` and draws with the random
+/// value of that index, the one AR with the same seed would use (one draw per
+/// token, the first consumed at prefill).
 fn dflash_verify_head(
     options: &GenerationOptions,
     generated: usize,
@@ -1235,12 +1232,12 @@ fn dflash_verify_head(
     }
 }
 
-/// Parcours d'acceptation d'un tour en arbre sur les cibles de chaque ligne
-/// (argmax en greedy, tirage en échantillonné) : descente vers l'enfant dont le
-/// token égale la cible du nœud courant, arrêt sur une feuille (bonus), un rejet
-/// ou un stop token accepté, qui deviennent `pending`. Rend le chemin commité
-/// (racine comprise), ou `None` si la génération s'arrête dans le tour
-/// (callback, stop sequence, limite de sortie).
+/// Acceptance walk of a tree turn over the targets of each row
+/// (argmax in greedy, draw when sampled): descent to the child whose
+/// token equals the target of the current node, stop on a leaf (bonus), a rejection
+/// or an accepted stop token, which become `pending`. Returns the committed path
+/// (root included), or `None` if the generation stops within the turn
+/// (callback, stop sequence, output limit).
 fn walk_tree_tour(
     tree: &DFlashTree,
     targets: &[usize],
@@ -1248,15 +1245,15 @@ fn walk_tree_tour(
     options: &GenerationOptions,
     state: &mut DFlashTourState<'_, impl FnMut(usize) -> bool>,
 ) -> Option<Vec<usize>> {
-    // Parcours : même acceptation que la chaîne, nœud par nœud ; les
-    // statistiques par position comptent les profondeurs parcourues.
+    // Walk: same acceptance as the chain, node by node; the
+    // per-position statistics count the depths traversed.
     let mut path = vec![0usize];
     let mut node = 0usize;
     loop {
         let target = targets[node];
         let depth = tree.depths()[node];
         if !tree.parents()[node + 1..].contains(&node) {
-            // Feuille : sa cible devient le token suivant (bonus).
+            // Leaf: its target becomes the next token (bonus).
             *state.pending = target;
             break;
         }
@@ -1275,15 +1272,15 @@ fn walk_tree_tour(
             *slot += 1;
         }
         if options.stop_token_ids.contains(&target) {
-            // Stop token accepté : exclu de la sortie comme en chaîne ; le
-            // tour suivant s'arrête sur ce `pending`.
+            // Accepted stop token: excluded from the output as in the chain; the
+            // next turn stops on this `pending`.
             *state.pending = target;
             break;
         }
-        // NOTE: arrêt (callback, stop sequence ou limite de sortie) : sortie
-        // sans rollback ni append. Le cache est local à la génération et
-        // détruit avec elle ; ses états (KV non compacté, états linéaires
-        // d'entrée) ne sont plus relus.
+        // NOTE: stop (callback, stop sequence or output limit): exit
+        // without rollback or append. The cache is local to the generation and
+        // destroyed with it; its states (uncompacted KV, input linear
+        // states) are not read again.
         if !commit_token(state.generated, target, options, state.on_token) {
             return None;
         }
@@ -1296,10 +1293,10 @@ fn walk_tree_tour(
     Some(path)
 }
 
-/// Pousse un token définitif, l'émet, puis dit si la génération continue :
-/// `false` si le callback arrête ou si une stop sequence vient de se terminer
-/// (incluse dans la sortie, comme en AR). La limite de sortie reste à
-/// l'appelant ; les stop tokens, exclus, sont testés avant.
+/// Pushes a final token, emits it, then says whether generation continues:
+/// `false` if the callback stops or if a stop sequence just ended
+/// (included in the output, as in AR). The output limit stays with
+/// the caller; stop tokens, excluded, are tested before.
 fn commit_token(
     generated: &mut Vec<usize>,
     token: usize,
@@ -1314,7 +1311,7 @@ fn commit_token(
         )
 }
 
-/// Une ligne JSONL de la trace d'arbre (`SARAGOSSA_RUST_DFLASH_TREE_TRACE`).
+/// One JSONL line of the tree trace (`SARAGOSSA_RUST_DFLASH_TREE_TRACE`).
 fn write_trace_line(
     writer: &mut impl std::io::Write,
     path: &std::path::Path,
@@ -1428,37 +1425,37 @@ mod tests {
 
     #[test]
     fn verify_rows_follow_the_tree_budget() {
-        // Bloc long (16 drafts) et B = 8 : 9 lignes, pas 17.
+        // Long block (16 drafts) and B = 8: 9 rows, not 17.
         assert_eq!(DFlashTreeMode::BestFirst(8).verify_rows(16), 9);
         assert_eq!(DFlashTreeMode::BestFirst(15).verify_rows(8), 16);
         assert_eq!(DFlashTreeMode::Chain.verify_rows(16), 17);
         assert_eq!(DFlashTreeMode::Off.verify_rows(8), 0);
     }
 
-    /// Variable absente = arbre du budget par défaut, non explicite ; 0, B et
-    /// valeur invalide sont explicites et l'emportent sur le défaut ; un refus
-    /// replie seulement le défaut. Indépendant de l'environnement.
+    /// Variable absent = tree of the default budget, non-explicit; 0, B and an
+    /// invalid value are explicit and override the default; a refusal
+    /// only folds the default. Independent of the environment.
     fn quantized_linear() -> crate::Linear {
-        let scales = Tensor::from_vec(vec![1, 1], vec![0.5])
-            .expect("invariant: échelles quantifiées valides");
+        let scales =
+            Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: valid quantized scales");
         let biases =
-            Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: biais quantifiés valides");
+            Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: valid quantized biases");
         let weight =
             crate::AffineQuantizedTensor::new(&[1, 1], vec![0x7654_3210], scales, biases, 8, 4)
-                .expect("invariant: poids quantifié valide");
-        crate::Linear::new_quantized(weight, None).expect("invariant: projection quantifiée valide")
+                .expect("invariant: valid quantized weight");
+        crate::Linear::new_quantized(weight, None).expect("invariant: valid quantized projection")
     }
 
     fn bf16_linear(device: &metal::DeviceRef) -> crate::Linear {
         let buffer = device.new_buffer(2 * 8, metal::MTLResourceOptions::StorageModeShared);
         let weight = crate::DenseBf16Tensor::new(&[1, 8], buffer)
-            .expect("invariant: poids bf16 dense valide");
+            .expect("invariant: valid dense bf16 weight");
         crate::Linear::from_weight(crate::LinearWeight::DenseBf16(weight), None)
-            .expect("invariant: projection bf16 valide")
+            .expect("invariant: valid bf16 projection")
     }
 
-    /// Sélection automatique sans `SARAGOSSA_RUST_DFLASH_TREE` (hors strict) :
-    /// MLP quantifié ou f32 → B = 3, valeurs littérales.
+    /// Automatic selection without `SARAGOSSA_RUST_DFLASH_TREE` (non-strict):
+    /// quantized or f32 MLP → B = 3, literal values.
     #[test]
     fn tree_default_budget_follows_quantized_mlp() {
         let dense = || {
@@ -1466,7 +1463,7 @@ mod tests {
                 Tensor::from_vec(vec![1, 8], vec![0.25; 8]).expect("invariant"),
                 None,
             )
-            .expect("invariant: projection f32 valide")
+            .expect("invariant: valid f32 projection")
         };
         for mlp in [
             crate::GatedMlp::new(quantized_linear(), quantized_linear(), quantized_linear()),
@@ -1487,12 +1484,12 @@ mod tests {
         }
     }
 
-    /// MLP bf16 dense sur ses trois projections → B = 4 ; une projection
-    /// quantifiée suffit à rester à B = 3. Poids synthétiques.
+    /// Dense bf16 MLP on its three projections → B = 4; one quantized
+    /// projection is enough to stay at B = 3. Synthetic weights.
     #[test]
-    #[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+    #[ignore = "requires a Metal device; synthetic weights only"]
     fn tree_default_budget_follows_bf16_mlp_synthetic() {
-        let device = metal::Device::system_default().expect("invariant: device Metal requis");
+        let device = metal::Device::system_default().expect("invariant: Metal device required");
         let bf16 = crate::GatedMlp::new(
             bf16_linear(&device),
             bf16_linear(&device),
@@ -1581,22 +1578,22 @@ mod tests {
             None
         );
         let sliding = dflash_tree_refusal(true, false, [true], [None]);
-        assert!(sliding.is_some_and(|r| r.contains("glissante")));
+        assert!(sliding.is_some_and(|r| r.contains("sliding")));
         let value_norm = dflash_tree_refusal(false, true, [true], [None]);
-        assert!(value_norm.is_some_and(|r| r.contains("norme V")));
+        assert!(value_norm.is_some_and(|r| r.contains("V norm")));
         let quantized = dflash_tree_refusal(false, false, [true, false], [None]);
-        assert!(quantized.is_some_and(|r| r.contains("KV quantifié")));
+        assert!(quantized.is_some_and(|r| r.contains("quantized KV")));
         let linear = dflash_tree_refusal(
             false,
             false,
             [true],
-            [None, Some("état SSM bf16".to_string())],
+            [None, Some("SSM bf16 state".to_string())],
         );
         assert!(linear.is_some_and(|r| r.contains("SSM bf16")));
     }
 
-    /// Refus linéaires au niveau de la forme : SSM bf16, dims, lignes au-delà
-    /// du journal (message « B ≤ 15 »), journal plus grand que l'état.
+    /// Linear-level refusals at the shape level: bf16 SSM, dims, rows beyond
+    /// the journal (message "B ≤ 15"), journal larger than the state.
     #[test]
     fn linear_tree_refusals() {
         use crate::metal_backend::{linear_tree_refusal, LinearTreeShape};

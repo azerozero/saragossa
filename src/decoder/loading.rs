@@ -1,4 +1,4 @@
-//! Assemblage des poids du décodeur depuis les tensors chargés.
+//! Assembly of the decoder weights from the loaded tensors.
 
 use super::*;
 
@@ -54,7 +54,7 @@ pub(in crate::decoder) fn optional_moe_from(
 
     let expert_count = config
         .num_experts
-        .ok_or_else(|| InferError::Config("poids MoE présents sans num_experts".to_string()))?;
+        .ok_or_else(|| InferError::Config("MoE weights present without num_experts".to_string()))?;
     let post_norm_key = format!("{layer_prefix}.post_attention_layernorm.weight");
     let post_attention_norm = take_dense(tensors, &post_norm_key)?;
     let router = linear_from(tensors, &format!("{layer_prefix}.mlp.gate"))?;
@@ -120,7 +120,7 @@ pub(in crate::decoder) fn optional_gemma4_parallel_moe_from(
     }
 
     let expert_count = config.num_experts.ok_or_else(|| {
-        InferError::Config("poids MoE Gemma4 présents sans num_experts".to_string())
+        InferError::Config("Gemma4 MoE weights present without num_experts".to_string())
     })?;
     let router = linear_from(tensors, &format!("{layer_prefix}.router.proj"))?;
     let gate_weights = take_expert_linear_weights(
@@ -200,7 +200,7 @@ pub(in crate::decoder) fn split_experts_with_activation(
         || down_weights.len() != expert_count
     {
         return Err(InferError::Dimension(format!(
-            "nombre experts MoE incohérent: gate={}, up={}, down={}, attendu={expert_count}",
+            "inconsistent MoE expert count: gate={}, up={}, down={}, expected={expert_count}",
             gate_weights.len(),
             up_weights.len(),
             down_weights.len()
@@ -231,7 +231,7 @@ fn linear_weight_shape(weight: &LinearWeight) -> Result<(usize, usize)> {
     match weight.shape() {
         [rows, cols] => Ok((*rows, *cols)),
         shape => Err(InferError::Dimension(format!(
-            "poids expert Linear attendu rang 2, reçu {shape:?}"
+            "Linear expert weight expected rank 2, got {shape:?}"
         ))),
     }
 }
@@ -244,7 +244,7 @@ pub(in crate::decoder) fn split_dense_expert_weights(
         [experts, rows, cols] if *experts == expert_count => (*rows, *cols),
         shape => {
             return Err(InferError::Dimension(format!(
-                "poids expert attendu [{expert_count}, rows, cols], reçu {shape:?}"
+                "expert weight expected [{expert_count}, rows, cols], got {shape:?}"
             )))
         }
     };
@@ -260,16 +260,16 @@ pub(in crate::decoder) fn split_dense_expert_weights(
 fn expert_matrix(tensor: &Tensor, expert: usize, rows: usize, cols: usize) -> Result<Tensor> {
     let stride = rows
         .checked_mul(cols)
-        .ok_or_else(|| InferError::Shape("poids expert trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("expert weight too large".to_string()))?;
     let start = expert
         .checked_mul(stride)
-        .ok_or_else(|| InferError::Shape("index expert trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("expert index too large".to_string()))?;
     let end = start
         .checked_add(stride)
-        .ok_or_else(|| InferError::Shape("slice expert trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("expert slice too large".to_string()))?;
     let data = tensor.data().get(start..end).ok_or_else(|| {
         InferError::Shape(format!(
-            "slice expert {expert} hors bornes pour shape {:?}",
+            "expert slice {expert} out of bounds for shape {:?}",
             tensor.shape()
         ))
     })?;
@@ -286,10 +286,10 @@ pub(in crate::decoder) fn take_dense(
     {
         DecoderTensor::Dense(tensor) => Ok(tensor),
         DecoderTensor::LinearWeight(_) => Err(InferError::Config(format!(
-            "poids compact inattendu pour tenseur dense {key}"
+            "unexpected compact weight for dense tensor {key}"
         ))),
         DecoderTensor::ExpertLinearWeights { .. } => Err(InferError::Config(format!(
-            "poids experts inattendus pour tenseur dense {key}"
+            "unexpected expert weights for dense tensor {key}"
         ))),
     }
 }
@@ -311,7 +311,7 @@ pub(in crate::decoder) fn take_embedding_weight(
         }
         #[cfg(gpu_metal)]
         DecoderTensor::LinearWeight(LinearWeight::DenseShared(_)) => Err(InferError::Config(
-            format!("projection f32 partagée inattendue pour embedding {key}"),
+            format!("unexpected shared f32 projection for embedding {key}"),
         )),
         #[cfg(gpu_metal)]
         DecoderTensor::LinearWeight(LinearWeight::DenseBf16(tensor)) => {
@@ -321,7 +321,7 @@ pub(in crate::decoder) fn take_embedding_weight(
             Ok(EmbeddingWeight::AffineQuantized(tensor))
         }
         DecoderTensor::ExpertLinearWeights { .. } => Err(InferError::Config(format!(
-            "poids experts inattendus pour embedding {key}"
+            "unexpected expert weights for embedding {key}"
         ))),
     }
 }
@@ -333,10 +333,10 @@ pub(in crate::decoder) fn take_optional_dense(
     match tensors.remove(key) {
         Some(DecoderTensor::Dense(tensor)) => Ok(Some(tensor)),
         Some(DecoderTensor::LinearWeight(_)) => Err(InferError::Config(format!(
-            "poids compact inattendu pour tenseur dense optionnel {key}"
+            "unexpected compact weight for optional dense tensor {key}"
         ))),
         Some(DecoderTensor::ExpertLinearWeights { .. }) => Err(InferError::Config(format!(
-            "poids experts inattendus pour tenseur dense optionnel {key}"
+            "unexpected expert weights for optional dense tensor {key}"
         ))),
         None => Ok(None),
     }
@@ -353,7 +353,7 @@ fn take_linear_weight(
         DecoderTensor::Dense(tensor) => Ok(LinearWeight::Dense(tensor)),
         DecoderTensor::LinearWeight(weight) => Ok(weight),
         DecoderTensor::ExpertLinearWeights { .. } => Err(InferError::Config(format!(
-            "poids experts inattendus pour Linear 2D {key}"
+            "unexpected expert weights for 2D Linear {key}"
         ))),
     }
 }
@@ -370,7 +370,7 @@ fn take_expert_linear_weights(
         DecoderTensor::ExpertLinearWeights { weights, .. } => {
             if weights.len() != expert_count {
                 return Err(InferError::Dimension(format!(
-                    "poids experts {key} count={}, attendu={expert_count}",
+                    "expert weights {key} count={}, expected={expert_count}",
                     weights.len()
                 )));
             }
@@ -378,7 +378,7 @@ fn take_expert_linear_weights(
         }
         DecoderTensor::Dense(tensor) => split_dense_expert_weights(tensor, expert_count),
         DecoderTensor::LinearWeight(_) => Err(InferError::Config(format!(
-            "poids Linear 2D inattendu pour experts MoE {key}"
+            "unexpected 2D Linear weight for MoE experts {key}"
         ))),
     }
 }

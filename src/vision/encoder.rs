@@ -1,15 +1,15 @@
-//! Encodeur ViT Qwen sur CPU, f32 par opération : oracle de référence du
-//! futur chemin Metal. Contrat numérique : `docs/vision-spec.md`.
+//! Qwen ViT encoder on CPU, f32 per operation: reference oracle for the
+//! future Metal path. Numerical contract: `docs/vision-spec.md`.
 //!
-//! Toutes les réductions ont un ordre fixe et chaque valeur est calculée par
-//! un seul thread : la sortie ne dépend pas du nombre de threads rayon.
+//! All reductions have a fixed order and each value is computed by
+//! a single thread: the output does not depend on the rayon thread count.
 
 use super::preprocess::PreprocessedImage;
 use crate::{InferError, ModelAssets, ModelConfig, Result, Tensor};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
-/// Côté de la table de positions apprise (2 304 = 48 × 48).
+/// Side of the learned position table (2 304 = 48 × 48).
 const GRID: usize = 48;
 const PATCH_VALUES: usize = 3 * 2 * 16 * 16;
 const EPS: f64 = 1e-6;
@@ -52,19 +52,19 @@ fn invalid(message: impl Into<String>) -> InferError {
 }
 
 impl VisionEncoder {
-    /// Charge la tour vision d'un checkpoint local (≈ 4 octets par paramètre).
+    /// Loads the vision tower of a local checkpoint (≈ 4 bytes per parameter).
     ///
     /// # Errors
-    /// Refuse un checkpoint sans tour vision ou hors contrat.
+    /// Rejects a checkpoint without a vision tower or outside the contract.
     pub fn load(assets: &ModelAssets) -> Result<Self> {
         let weights = crate::qwen_loader::vision::load_f32_weights(&assets.config, &assets.shards)?;
         Self::from_weights(&assets.config, weights)
     }
 
-    /// Construit l'encodeur depuis des poids f32 canoniques (`blocks.0.attn.qkv.weight`…).
+    /// Builds the encoder from canonical f32 weights (`blocks.0.attn.qkv.weight`…).
     ///
     /// # Errors
-    /// Refuse une configuration absente ou un tenseur manquant ou mal dimensionné.
+    /// Rejects a missing configuration or a missing or wrongly sized tensor.
     pub(crate) fn from_weights(
         config: &ModelConfig,
         mut weights: HashMap<String, Vec<f32>>,
@@ -88,14 +88,14 @@ impl VisionEncoder {
             dim("num_heads")?,
         );
         if hidden % heads != 0 || (hidden / heads) % 4 != 0 {
-            return Err(invalid("largeur de tête incompatible avec la RoPE 2D"));
+            return Err(invalid("head width incompatible with 2D RoPE"));
         }
         let mut take = |name: &str, len: usize| -> Result<Vec<f32>> {
             let values = weights
                 .remove(name)
-                .ok_or_else(|| invalid(format!("tenseur manquant : {name}")))?;
+                .ok_or_else(|| invalid(format!("missing tensor: {name}")))?;
             if values.len() != len {
-                return Err(invalid(format!("taille de {name}")));
+                return Err(invalid(format!("size of {name}")));
             }
             Ok(values)
         };
@@ -157,19 +157,19 @@ impl VisionEncoder {
         })
     }
 
-    /// Largeur des embeddings produits (largeur du LLM).
+    /// Width of the produced embeddings (LLM width).
     #[must_use]
     pub fn output_width(&self) -> usize {
         self.merge_fc2.out
     }
 
-    /// Encode une image prétraitée en embeddings LLM après merger,
-    /// `[grid_h × grid_w / 4, output_width]`, dans l'ordre des placeholders.
+    /// Encodes a preprocessed image into LLM embeddings after the merger,
+    /// `[grid_h × grid_w / 4, output_width]`, in placeholder order.
     ///
-    /// L'attention est pleine et non causale : coût en O(patchs²) par couche.
+    /// Attention is full and non-causal: O(patches²) cost per layer.
     ///
     /// # Errors
-    /// Refuse une vidéo (T ≠ 1), une grille impaire ou des patchs mal dimensionnés.
+    /// Rejects a video (T ≠ 1), an odd grid or wrongly sized patches.
     pub fn encode(&self, image: &PreprocessedImage) -> Result<Tensor> {
         let [t, gh, gw] = image.grid_thw;
         let n = gh * gw;
@@ -177,7 +177,7 @@ impl VisionEncoder {
             return Err(invalid("grille [1, H/16, W/16] paire attendue"));
         }
         if image.pixel_values.len() != n * PATCH_VALUES {
-            return Err(invalid("pixel_values incohérent avec la grille"));
+            return Err(invalid("pixel_values inconsistent with the grid"));
         }
         let h = self.hidden;
         let mut x = linear(&image.pixel_values, n, &self.patch);
@@ -198,14 +198,14 @@ impl VisionEncoder {
             add(&mut x, &linear(&y, n, &block.fc2));
         }
         layer_norm(&mut x, h, &self.merge_norm);
-        // Quatre lignes consécutives forment un groupe 2 × 2 : simple vue 4 × hidden.
+        // Four consecutive rows form a 2 × 2 group: a plain 4 × hidden view.
         let mut y = linear(&x, n / 4, &self.merge_fc1);
         y.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
         let y = linear(&y, n / 4, &self.merge_fc2);
         Tensor::from_vec(vec![n / 4, self.merge_fc2.out], y)
     }
 
-    /// Table apprise interpolée, sommée dans l'ordre Python puis permutée 2 × 2.
+    /// Learned table interpolated, summed in Python order then permuted 2 × 2.
     fn position_embeddings(&self, gh: usize, gw: usize) -> Vec<f32> {
         let h = self.hidden;
         let (indices, weights) = interpolation_tables(gh, gw);
@@ -260,7 +260,7 @@ impl VisionEncoder {
     }
 }
 
-/// Ordre des patchs Qwen : `(bloc_h, bloc_w, intra_h, intra_w)`.
+/// Qwen patch order: `(block_h, block_w, intra_h, intra_w)`.
 fn merge_order(gh: usize, gw: usize) -> impl Iterator<Item = (usize, usize, usize, usize)> {
     (0..gh / 2).flat_map(move |bh| {
         (0..gw / 2)
@@ -268,9 +268,9 @@ fn merge_order(gh: usize, gw: usize) -> impl Iterator<Item = (usize, usize, usiz
     })
 }
 
-/// `torch.linspace(0, 47, n)` f32 de PyTorch 2.12 sur CPU arm64 : moitié basse
-/// `step × i`, moitié haute `47 − step × (n − 1 − i)` **fusionnée** (FMA, un seul
-/// arrondi). Vérifié bit à bit contre torch pour n = 2..1024 (empreinte en test).
+/// PyTorch 2.12 f32 `torch.linspace(0, 47, n)` on CPU arm64: lower half
+/// `step × i`, upper half `47 − step × (n − 1 − i)` **fused** (FMA, a single
+/// rounding). Verified bit for bit against torch for n = 2..1024 (fingerprint in test).
 pub(crate) fn torch_linspace(n: usize) -> Vec<f32> {
     let end = (GRID - 1) as f32;
     if n == 1 {
@@ -288,8 +288,8 @@ pub(crate) fn torch_linspace(n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Indices et poids de `fast_pos_embed_interpolate`, `[4, gh × gw]` en ordre
-/// ligne avant permutation 2 × 2 ; voisins (h,w), (h,w+1), (h+1,w), (h+1,w+1).
+/// Indices and weights of `fast_pos_embed_interpolate`, `[4, gh × gw]` in
+/// row order before the 2 × 2 permutation; neighbors (h,w), (h,w+1), (h+1,w), (h+1,w+1).
 pub(crate) fn interpolation_tables(gh: usize, gw: usize) -> ([Vec<usize>; 4], [Vec<f32>; 4]) {
     let axis = |n: usize| {
         torch_linspace(n)
@@ -322,7 +322,7 @@ pub(crate) fn interpolation_tables(gh: usize, gw: usize) -> ([Vec<usize>; 4], [V
     (indices, weights)
 }
 
-/// cos/sin `[patchs, head_dim]` : fréquences h puis w (θ = 10 000), dupliquées.
+/// cos/sin `[patches, head_dim]`: h then w frequencies (θ = 10 000), duplicated.
 fn rope_tables(gh: usize, gw: usize, hd: usize) -> (Vec<f32>, Vec<f32>) {
     let dim = hd / 2;
     let inv: Vec<f32> = (0..dim / 2)
@@ -359,9 +359,9 @@ fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// `y = x Wᵀ + b`, parallélisé par colonne de sortie : chaque ligne de poids
-/// est lue une fois pendant que `x` reste en cache.
-// ponytail: dot naïf par colonne (~quelques s/image), GEMM tuilée si le CPU devient un chemin servi.
+/// `y = x Wᵀ + b`, parallelized per output column: each weight row
+/// is read once while `x` stays in cache.
+// ponytail: naive per-column dot (~a few s/image), tiled GEMM if the CPU becomes a served path.
 fn linear(x: &[f32], rows: usize, l: &Linear) -> Vec<f32> {
     let mut transposed = vec![0.0f32; rows * l.out];
     transposed
@@ -382,7 +382,7 @@ fn linear(x: &[f32], rows: usize, l: &Linear) -> Vec<f32> {
     y
 }
 
-/// Produit scalaire à 8 accumulateurs, ordre de réduction fixe.
+/// Dot product with 8 accumulators, fixed reduction order.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
@@ -406,7 +406,7 @@ fn add(x: &mut [f32], y: &[f32]) {
     }
 }
 
-/// LayerNorm biaisé (ε = 1e-6), moyenne et variance accumulées en f64.
+/// Biased LayerNorm (ε = 1e-6), mean and variance accumulated in f64.
 fn layer_norm(x: &mut [f32], hidden: usize, norm: &Norm) {
     x.par_chunks_mut(hidden).for_each(|row| {
         let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / hidden as f64;
@@ -434,21 +434,21 @@ fn softmax(x: &mut [f32]) {
     }
 }
 
-/// GELU tanh (`gelu_pytorch_tanh`) des blocs.
+/// GELU tanh (`gelu_pytorch_tanh`) of the blocks.
 fn gelu_tanh(x: f32) -> f32 {
     let x = f64::from(x);
     let inner = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044_715 * x * x * x);
     (0.5 * x * (1.0 + inner.tanh())) as f32
 }
 
-/// GELU exacte du merger, `x·(1 + erf(x/√2))/2`.
+/// Merger's exact GELU, `x·(1 + erf(x/√2))/2`.
 fn gelu_erf(x: f32) -> f32 {
     let x = f64::from(x);
     (0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2))) as f32
 }
 
-/// erf via l'approximation de Chebyshev d'`erfc` de Numerical Recipes
-/// (erreur relative < 1,2e-7), sous le seuil f32 de l'encodeur.
+/// erf via the Chebyshev approximation of `erfc` from Numerical Recipes
+/// (relative error < 1.2e-7), under the encoder's f32 threshold.
 fn erf(x: f64) -> f64 {
     let z = x.abs();
     let t = 1.0 / (1.0 + 0.5 * z);

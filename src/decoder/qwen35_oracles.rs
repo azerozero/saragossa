@@ -1,4 +1,4 @@
-//! Oracles ignorés Qwen3.6-35B : précision couche 0 et CPU↔GPU réel.
+//! Ignored Qwen3.6-35B oracles: layer 0 precision and real CPU↔GPU.
 
 #[cfg(gpu_metal)]
 use super::ResidentVerifyHead;
@@ -68,7 +68,7 @@ struct TeacherCase {
 fn required_path(name: &str) -> Result<PathBuf> {
     crate::runtime_flags::env_var_exact(name)
         .map(PathBuf::from)
-        .ok_or_else(|| InferError::Config(format!("{name} absent")))
+        .ok_or_else(|| InferError::Config(format!("{name} missing")))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T> {
@@ -91,7 +91,7 @@ fn bf16_round(value: f32) -> f32 {
 fn diff_stats(actual: &[f32], expected: &[f32]) -> Result<(f32, f32)> {
     if actual.len() != expected.len() {
         return Err(InferError::Dimension(format!(
-            "capture actual={} référence={}",
+            "capture actual={} reference={}",
             actual.len(),
             expected.len()
         )));
@@ -111,11 +111,11 @@ fn report_boundary(name: &str, actual: &[f32], expected: &[f32]) -> Result<()> {
     let (strict_max, strict_mean) = diff_stats(actual, expected)?;
     let (bf16_max, bf16_mean) = diff_stats(&recast, expected)?;
     let direction = if bf16_mean < strict_mean {
-        "rapproche"
+        "closer"
     } else if bf16_mean > strict_mean {
-        "éloigne"
+        "farther"
     } else {
-        "neutre"
+        "neutral"
     };
     println!(
         "precision_boundary name={name} strict_max={strict_max:.9e} strict_mean={strict_mean:.9e} bf16_max={bf16_max:.9e} bf16_mean={bf16_mean:.9e} recast={direction}"
@@ -129,7 +129,7 @@ fn argmax(values: &[f32]) -> Result<usize> {
         .enumerate()
         .max_by(|(_, left), (_, right)| left.total_cmp(right))
         .map(|(index, _)| index)
-        .ok_or_else(|| InferError::Dimension("argmax sur logits vides".to_string()))
+        .ok_or_else(|| InferError::Dimension("argmax over empty logits".to_string()))
 }
 
 fn top_two(values: &[f32]) -> Result<[(usize, f32); 2]> {
@@ -146,7 +146,7 @@ fn top_two(values: &[f32]) -> Result<[(usize, f32); 2]> {
     match (first, second) {
         (Some(first), Some(second)) => Ok([first, second]),
         _ => Err(InferError::Dimension(
-            "top-2 sur moins de deux logits".to_string(),
+            "top-2 over fewer than two logits".to_string(),
         )),
     }
 }
@@ -155,7 +155,7 @@ fn layer0_mlp_input(model: &CausalDecoder, tokens: &[usize]) -> Result<Tensor> {
     let layer = model
         .layers
         .first()
-        .ok_or_else(|| InferError::Config("Qwen35 sans couche 0".to_string()))?;
+        .ok_or_else(|| InferError::Config("Qwen35 without layer 0".to_string()))?;
     let hidden = model.embed_scaled(tokens)?;
     let normed = rms_norm(&hidden, &layer.input_norm, model.config.rms_eps)?;
     let attention = match &layer.attention {
@@ -166,7 +166,7 @@ fn layer0_mlp_input(model: &CausalDecoder, tokens: &[usize]) -> Result<Tensor> {
         )?,
         AttentionBlock::Full(_) => {
             return Err(InferError::Config(
-                "Qwen35 couche 0 attendue linear-attn".to_string(),
+                "Qwen35 layer 0 expected linear-attn".to_string(),
             ));
         }
     };
@@ -174,7 +174,7 @@ fn layer0_mlp_input(model: &CausalDecoder, tokens: &[usize]) -> Result<Tensor> {
     let post_norm = layer
         .post_attention_norm
         .as_ref()
-        .ok_or_else(|| InferError::Config("post RMSNorm couche 0 absent".to_string()))?;
+        .ok_or_else(|| InferError::Config("layer 0 post RMSNorm missing".to_string()))?;
     rms_norm(&after_attention, post_norm, model.config.rms_eps)
 }
 
@@ -183,18 +183,18 @@ fn layer0_moe(model: &CausalDecoder) -> Result<&MoeMlp> {
         .layers
         .first()
         .and_then(|layer| layer.mlp.as_ref())
-        .ok_or_else(|| InferError::Config("MLP couche 0 absent".to_string()))?;
+        .ok_or_else(|| InferError::Config("layer 0 MLP missing".to_string()))?;
     match mlp {
         FeedForward::Moe(moe) => Ok(moe),
         FeedForward::Dense(_) => Err(InferError::Config(
-            "Qwen35 couche 0 attendue MoE".to_string(),
+            "Qwen35 layer 0 expected MoE".to_string(),
         )),
     }
 }
 
-/// Localise la première frontière couche 0 face aux captures oMLX bf16.
+/// Locates the first layer 0 boundary against the bf16 oMLX captures.
 #[test]
-#[ignore = "charge Qwen35 réel; définir QWEN35_MODEL et QWEN35_OMLX_CAPTURE"]
+#[ignore = "loads real Qwen35; set QWEN35_MODEL and QWEN35_OMLX_CAPTURE"]
 fn qwen35_layer0_precision_boundary_vs_omlx() -> Result<()> {
     let model_dir = required_path("QWEN35_MODEL")?;
     let reference_path = required_path("QWEN35_OMLX_CAPTURE")?;
@@ -207,7 +207,7 @@ fn qwen35_layer0_precision_boundary_vs_omlx() -> Result<()> {
         || reference.targets[reference.predict_index] != reference.target_token
     {
         return Err(InferError::Config(
-            "capture oMLX ciel/19 incohérente".to_string(),
+            "inconsistent oMLX capture ciel/19".to_string(),
         ));
     }
 
@@ -219,20 +219,20 @@ fn qwen35_layer0_precision_boundary_vs_omlx() -> Result<()> {
     let layer = model
         .layers
         .first()
-        .ok_or_else(|| InferError::Config("Qwen35 sans couche 0".to_string()))?;
+        .ok_or_else(|| InferError::Config("Qwen35 without layer 0".to_string()))?;
     let input_norm = rms_norm(&input, &layer.input_norm, model.config.rms_eps)?;
     let mut linear_cache = state
         .cache
         .layers
         .first()
-        .ok_or_else(|| InferError::Config("cache couche 0 absent".to_string()))?
+        .ok_or_else(|| InferError::Config("layer 0 cache missing".to_string()))?
         .linear
         .clone();
     let linear = match &layer.attention {
         AttentionBlock::Linear(linear) => linear,
         AttentionBlock::Full(_) => {
             return Err(InferError::Config(
-                "Qwen35 couche 0 attendue linear-attn".to_string(),
+                "Qwen35 layer 0 expected linear-attn".to_string(),
             ));
         }
     };
@@ -245,12 +245,12 @@ fn qwen35_layer0_precision_boundary_vs_omlx() -> Result<()> {
     let post_norm = layer
         .post_attention_norm
         .as_ref()
-        .ok_or_else(|| InferError::Config("post RMSNorm couche 0 absent".to_string()))?;
+        .ok_or_else(|| InferError::Config("layer 0 post RMSNorm missing".to_string()))?;
     let post_normed = rms_norm(&after_attention, post_norm, model.config.rms_eps)?;
     let mlp_capture = layer0_moe(&model)?.precision_capture(&post_normed)?;
     if mlp_capture.expert_indices != reference.expert_indices {
         return Err(InferError::Config(format!(
-            "experts couche 0 reti={:?} oMLX={:?}",
+            "layer 0 experts reti={:?} oMLX={:?}",
             mlp_capture.expert_indices, reference.expert_indices
         )));
     }
@@ -313,9 +313,9 @@ fn qwen35_layer0_precision_boundary_vs_omlx() -> Result<()> {
     Ok(())
 }
 
-/// Mesure l'accord teacher-forced du chemin résident face aux 153 tokens oMLX.
+/// Measures the teacher-forced agreement of the resident path against the 153 oMLX tokens.
 #[test]
-#[ignore = "charge Qwen35 Metal réel; définir QWEN35_MODEL et QWEN35_OMLX_TEACHER"]
+#[ignore = "loads real Qwen35 Metal; set QWEN35_MODEL and QWEN35_OMLX_TEACHER"]
 fn qwen35_teacher_forced_vs_omlx() -> Result<()> {
     const EXPECTED_LENGTHS: [usize; 5] = [11, 48, 42, 4, 48];
 
@@ -329,7 +329,7 @@ fn qwen35_teacher_forced_vs_omlx() -> Result<()> {
         .collect::<Vec<_>>();
     if reference.token_count != 153 || lengths != EXPECTED_LENGTHS {
         return Err(InferError::Config(format!(
-            "corpus teacher oMLX incohérent: total={} longueurs={lengths:?}",
+            "inconsistent oMLX teacher corpus: total={} lengths={lengths:?}",
             reference.token_count
         )));
     }
@@ -347,7 +347,7 @@ fn qwen35_teacher_forced_vs_omlx() -> Result<()> {
                 .any(|(position, target)| position.target != *target)
         {
             return Err(InferError::Config(format!(
-                "cas teacher oMLX {} incohérent",
+                "inconsistent oMLX teacher case {}",
                 case_index + 1
             )));
         }
@@ -426,7 +426,7 @@ fn teacher_cases(assets: &crate::ModelAssets) -> Result<Vec<TeacherCase>> {
             .collect::<Vec<_>>();
         if forced.len() < 4 {
             return Err(InferError::Config(format!(
-                "corpus {name}: continuation trop courte"
+                "corpus {name}: continuation too short"
             )));
         }
         cases.push(TeacherCase {
@@ -458,7 +458,7 @@ fn assert_predictions(path: &str, case: &TeacherCase, actual: &[usize]) -> Resul
             .position(|(gpu, cpu)| gpu != cpu)
             .unwrap_or_else(|| actual.len().min(case.cpu_predictions.len()));
         return Err(InferError::Config(format!(
-            "oracle {path}/{} rouge à {first}: gpu={:?} cpu={:?}",
+            "oracle {path}/{} red at {first}: gpu={:?} cpu={:?}",
             case.name,
             actual.get(first),
             case.cpu_predictions.get(first)
@@ -472,9 +472,9 @@ fn assert_predictions(path: &str, case: &TeacherCase, actual: &[usize]) -> Resul
     Ok(())
 }
 
-/// Compare les quatre chemins Qwen35 Metal à une référence CPU teacher-forced.
+/// Compares the four Qwen35 Metal paths to a teacher-forced CPU reference.
 #[test]
-#[ignore = "charge Qwen35 CPU+Metal réel; définir QWEN35_MODEL"]
+#[ignore = "loads real Qwen35 CPU+Metal; set QWEN35_MODEL"]
 fn qwen35_cpu_gpu_teacher_forced_oracle_matrix() -> Result<()> {
     let model_dir = required_path("QWEN35_MODEL")?;
     let assets = crate::ModelAssets::load_local(&model_dir)?;
@@ -490,7 +490,7 @@ fn qwen35_cpu_gpu_teacher_forced_oracle_matrix() -> Result<()> {
     let runtime = gpu
         .forward_runtime()
         .metal_executor()
-        .ok_or_else(|| InferError::Metal("executor Metal Qwen35 absent".to_string()))?;
+        .ok_or_else(|| InferError::Metal("Qwen35 Metal executor missing".to_string()))?;
 
     for case in &cases {
         let (mut cache, _) = gpu.prefill_cache_state_tokenwise(&case.prompt)?;
@@ -520,7 +520,7 @@ fn qwen35_cpu_gpu_teacher_forced_oracle_matrix() -> Result<()> {
         let (mut cache, _) = gpu.prefill_cache_state_tokenwise(&case.prompt)?;
         if !gpu.setup_resident_full_decode(&mut cache, case.forced.len() + 1, 0, false)? {
             return Err(InferError::Config(
-                "setup résident-full Qwen35 refusé".to_string(),
+                "resident-full Qwen35 setup refused".to_string(),
             ));
         }
         let output = gpu
@@ -532,16 +532,16 @@ fn qwen35_cpu_gpu_teacher_forced_oracle_matrix() -> Result<()> {
                 None,
                 None,
             )?
-            .ok_or_else(|| InferError::Config("verify résident-full non exercé".to_string()))?;
+            .ok_or_else(|| InferError::Config("resident-full verify not exercised".to_string()))?;
         let predictions = output
             .tokens
-            .ok_or_else(|| InferError::Config("argmax résident-full absent".to_string()))?;
+            .ok_or_else(|| InferError::Config("resident-full argmax missing".to_string()))?;
         assert_predictions("resident_full", case, &predictions)?;
     }
 
     let [first, second] = cases.as_slice() else {
         return Err(InferError::Config(
-            "oracle duo attend exactement deux cas".to_string(),
+            "duo oracle expects exactly two cases".to_string(),
         ));
     };
     let (mut cache_a, _) = gpu.prefill_cache_state_tokenwise(&first.prompt)?;
@@ -559,11 +559,11 @@ fn qwen35_cpu_gpu_teacher_forced_oracle_matrix() -> Result<()> {
         1,
         false,
     )? {
-        return Err(InferError::Config("setup duo Qwen35 refusé".to_string()));
+        return Err(InferError::Config("Qwen35 duo setup refused".to_string()));
     }
     if !gpu.supports_resident_duo(&cache_a) || !gpu.supports_resident_duo(&cache_b) {
         return Err(InferError::Config(
-            "chemin duo Qwen35 non exercé".to_string(),
+            "Qwen35 duo path not exercised".to_string(),
         ));
     }
     let count = first.forced.len().min(second.forced.len());

@@ -1,14 +1,14 @@
-//! Profil TOML optionnel : valeurs de repli pour les réglages de `serve`.
+//! Optional TOML profile: fallback values for the `serve` settings.
 //!
-//! Priorité par clé : CLI > variable d'environnement > profil > défaut. Le
-//! profil ne remplace jamais une variable d'environnement : [`lookup`] n'est
-//! consulté par `env_var` qu'après l'environnement et son alias hérité (une
-//! variable définie mais vide l'emporte donc sur le profil). Sans profil
-//! installé, rien ne change.
+//! Priority per key: CLI > environment variable > profile > default. The
+//! profile never overrides an environment variable: [`lookup`] is only
+//! consulted by `env_var` after the environment and its legacy alias (so a
+//! variable that is set but empty wins over the profile). With no profile
+//! installed, nothing changes.
 //!
-//! Couches ajoutées : `extends = "preset"` (un preset embarqué, voir
-//! [`PRESETS`]) puis `--set section.cle=valeur`, qui a la priorité de la CLI :
-//! elle l'emporte aussi sur l'environnement ([`forced`]).
+//! Added layers: `extends = "preset"` (an embedded preset, see
+//! [`PRESETS`]) then `--set section.key=value`, which has CLI priority:
+//! it also wins over the environment ([`forced`]).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,10 +17,10 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use toml::{Table, Value};
 
-/// Presets embarqués : mêmes clés que les profils, aucune valeur nouvelle.
+/// Embedded presets: same keys as profiles, no new values.
 ///
-/// NOTE: valeurs non mesurées, des points de départ dérivés des défauts
-/// (`serve` : 64 connexions, file 32, pool 2, cache de préfixe 16 Gio).
+/// NOTE: values are unmeasured starting points derived from the defaults
+/// (`serve`: 64 connections, queue 32, pool 2, prefix cache 16 GiB).
 pub const PRESETS: [(&str, &str); 2] = [
     (
         "low-mem",
@@ -37,7 +37,7 @@ pub const PRESETS: [(&str, &str); 2] = [
     ),
 ];
 
-/// Clés qu'un rechargement SIGHUP peut appliquer sans redémarrage.
+/// Keys a SIGHUP reload can apply without a restart.
 pub const HOT_KEYS: [&str; 5] = [
     "serve.read_timeout_secs",
     "serve.max_tokens_cap",
@@ -46,7 +46,7 @@ pub const HOT_KEYS: [&str; 5] = [
     "serve.idle_unload_secs",
 ];
 
-/// Erreur de lecture ou de validation d'un profil.
+/// Profile read or validation error.
 #[derive(Debug, thiserror::Error)]
 #[error("profil {context}: {message}")]
 pub struct ProfileError {
@@ -61,23 +61,23 @@ fn err(context: &str, message: impl ToString) -> ProfileError {
     }
 }
 
-/// Section `[engine]` : options aussi exposées en CLI.
+/// `[engine]` section: options also exposed on the CLI.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSection {
-    /// `cpu` ou `metal` (équivalent de `--backend`).
+    /// `cpu` or `metal` (equivalent of `--backend`).
     pub backend: Option<String>,
-    /// Charge les modèles au démarrage (équivalent de `--preload`).
+    /// Loads the models at startup (equivalent of `--preload`).
     pub preload: Option<bool>,
 }
 
-/// Entrée `[[models]]` : équivalent de `--model ID=CHEMIN`.
+/// `[[models]]` entry: equivalent of `--model ID=PATH`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
-    /// Identifiant exposé sur `/v1/models`.
+    /// Identifier exposed on `/v1/models`.
     pub id: String,
-    /// Répertoire local du modèle (ou référence HF au lancement seulement).
+    /// Local model directory (or an HF reference at launch only).
     pub path: String,
 }
 
@@ -101,41 +101,41 @@ pub struct ServeSection {
     pub read_timeout_secs: Option<u64>,
     /// Équivalent de `--max-tokens-cap`.
     pub max_tokens_cap: Option<u64>,
-    /// Équivalent de `--max-tok-s` : plafond de decode en tokens par seconde.
+    /// Equivalent of `--max-tok-s`: decode cap in tokens per second.
     pub max_tok_s: Option<f64>,
-    /// Équivalent de `--gpu-share` : part de GPU et de CPU visée, 10 à 100.
+    /// Equivalent of `--gpu-share`: target GPU and CPU share, 10 to 100.
     pub gpu_share: Option<u64>,
-    /// Équivalent de `--idle-unload-secs` : décharge les modèles après ce délai
-    /// sans requête (0 ou absent : jamais).
+    /// Equivalent of `--idle-unload-secs`: unloads the models after this delay
+    /// with no request (0 or absent: never).
     pub idle_unload_secs: Option<u64>,
-    /// Équivalent de `--auto-yield` : baisse `gpu_share` tant que l'utilisateur
-    /// se sert du Mac (clavier, souris).
+    /// Equivalent of `--auto-yield`: lowers `gpu_share` while the user
+    /// while the user is using the Mac (keyboard, mouse).
     pub auto_yield: Option<bool>,
-    /// Part de GPU pendant le cédage automatique, 10 à 100 (défaut 25) ; en
-    /// mode dynamique, part de départ et de repli si la mesure GPU échoue.
+    /// GPU share during automatic yielding, 10 to 100 (default 25); in
+    /// dynamic mode, the starting share and the fallback if the GPU measurement fails.
     pub auto_yield_share: Option<u64>,
-    /// Part de cédage ajustée entre 10 et 50 % selon l'activité GPU des autres
-    /// processus (défaut `true`) ; `false` garde la part fixe `auto_yield_share`.
+    /// Yield share adjusted between 10 and 50 % from other processes' GPU
+    /// activity (default `true`); `false` keeps the fixed `auto_yield_share`.
     pub auto_yield_dynamic: Option<bool>,
-    /// Secondes d'inactivité avant de rendre la part configurée (défaut 60).
+    /// Idle seconds before giving back the configured share (default 60).
     pub auto_yield_idle_secs: Option<u64>,
-    /// Équivalent de `--power` : `default`, `quiet`, `auto` (batterie seule) ou `guarded`.
+    /// Equivalent of `--power`: `default`, `quiet`, `auto` (battery only) or `guarded`.
     pub power: Option<String>,
-    /// Équivalent de `--power-temp-c` : seuil de température GPU du mode silencieux.
+    /// Equivalent of `--power-temp-c`: GPU temperature threshold for silent mode.
     pub power_temp_c: Option<f64>,
-    /// Équivalent de `--power-watts` : plafond de puissance système moyenne.
+    /// Equivalent of `--power-watts`: average system power cap.
     pub power_watts: Option<f64>,
-    /// Délai max de vidage de l'ancien processus après un relais SIGUSR2.
+    /// Max time to drain the old process after a SIGUSR2 relay.
     pub drain_timeout_secs: Option<u64>,
-    /// Relais SIGUSR2 : `auto` (défaut), `parallel` ou `sequential`.
+    /// SIGUSR2 relay: `auto` (default), `parallel` or `sequential`.
     pub relay_mode: Option<String>,
-    /// Équivalent de `--engines` : moteurs à poids partagés, 1 à 16.
+    /// Equivalent of `--engines`: engines sharing weights, 1 to 16.
     pub engines: Option<u64>,
-    /// Équivalent de `--background-model` : modèles de classe « fond », bridés
-    /// pendant qu'une requête temps réel tourne (défaut : aucun).
+    /// Equivalent of `--background-model`: "background" class models, throttled
+    /// while a real-time request runs (default: none).
     pub background_models: Option<Vec<String>>,
-    /// Équivalent de `--background-share` : part de GPU du fond pendant le
-    /// temps réel, 10 à 100 (défaut 10).
+    /// Equivalent of `--background-share`: background GPU share during
+    /// real-time, 10 to 100 (default 10).
     pub background_share: Option<u64>,
 }
 
@@ -159,30 +159,30 @@ pub struct MemorySection {
     pub headroom_bytes: Option<u64>,
 }
 
-/// Fichier de profil ; toute clé inconnue est refusée.
+/// Profile file; any unknown key is rejected.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// Preset embarqué dont ce profil surcharge les valeurs.
+    /// Embedded preset whose values this profile overrides.
     pub extends: Option<String>,
-    /// Backend et préchargement.
+    /// Backend and preload.
     #[serde(default)]
     pub engine: EngineSection,
-    /// Limites et caches de `serve`.
+    /// `serve` limits and caches.
     #[serde(default)]
     pub serve: ServeSection,
-    /// Limites du débruitage DFN3.
+    /// DFN3 denoising limits.
     #[serde(default)]
     pub enhance: EnhanceSection,
-    /// Garde mémoire globale.
+    /// Global memory guard.
     #[serde(default)]
     pub memory: MemorySection,
-    /// Modèles servis, rechargeables à chaud par SIGHUP.
+    /// Served models, hot-reloadable via SIGHUP.
     #[serde(default)]
     pub models: Vec<ModelEntry>,
 }
 
-/// Une clé de profil avec son origine d'environnement et son défaut lecteur.
+/// A profile key with its environment origin and its reader default.
 struct Row {
     key: &'static str,
     env: Option<&'static str>,
@@ -191,12 +191,12 @@ struct Row {
 }
 
 impl Profile {
-    /// Parse et valide un profil, `extends` résolu ; sans `--set`.
+    /// Parses and validates a profile, `extends` resolved; without `--set`.
     pub fn parse(text: &str) -> Result<Self, ProfileError> {
         Ok(Resolved::from_text(text, "TOML", &[])?.profile)
     }
 
-    /// Lit et valide le fichier `path`.
+    /// Reads and validates the file `path`.
     pub fn load(path: &Path) -> Result<Self, ProfileError> {
         Ok(Resolved::resolve(Some(&path.display().to_string()), &[])?.profile)
     }
@@ -216,11 +216,11 @@ impl Profile {
             ("memory.cap_bytes", self.memory.cap_bytes),
         ];
         if let Some((key, _)) = positive.iter().find(|(_, v)| *v == Some(0)) {
-            return Err(err(key, "doit être strictement positif"));
+            return Err(err(key, "must be strictly positive"));
         }
         for (i, model) in self.models.iter().enumerate() {
             if model.id.trim().is_empty() || model.path.trim().is_empty() {
-                return Err(err("models", "id et path requis"));
+                return Err(err("models", "id and path required"));
             }
             if self.models[..i].iter().any(|m| m.id == model.id) {
                 return Err(err("models", format!("id en double: {}", model.id)));
@@ -231,42 +231,42 @@ impl Profile {
             .max_tok_s
             .is_none_or(|v| v.is_finite() && v > 0.0)
         {
-            return Err(err("serve.max_tok_s", "doit être un flottant > 0"));
+            return Err(err("serve.max_tok_s", "must be a float > 0"));
         }
         if !self.serve.engines.is_none_or(|v| (1..=16).contains(&v)) {
-            return Err(err("serve.engines", "doit être dans 1..=16"));
+            return Err(err("serve.engines", "must be in 1..=16"));
         }
         if !self.serve.gpu_share.is_none_or(|v| (10..=100).contains(&v)) {
-            return Err(err("serve.gpu_share", "doit être dans 10..=100"));
+            return Err(err("serve.gpu_share", "must be in 10..=100"));
         }
         if !self
             .serve
             .background_share
             .is_none_or(|v| (10..=100).contains(&v))
         {
-            return Err(err("serve.background_share", "doit être dans 10..=100"));
+            return Err(err("serve.background_share", "must be in 10..=100"));
         }
         if !self
             .serve
             .auto_yield_share
             .is_none_or(|v| (10..=100).contains(&v))
         {
-            return Err(err("serve.auto_yield_share", "doit être dans 10..=100"));
+            return Err(err("serve.auto_yield_share", "must be in 10..=100"));
         }
-        // En deçà, le seuil d'activité de 5 s du cédage l'emporterait.
+        // Below this, the 5 s activity threshold of yielding would win.
         if self.serve.auto_yield_idle_secs.is_some_and(|v| v < 5) {
-            return Err(err("serve.auto_yield_idle_secs", "doit être >= 5"));
+            return Err(err("serve.auto_yield_idle_secs", "must be >= 5"));
         }
         if let Some(backend) = &self.engine.backend {
             if !matches!(backend.as_str(), "cpu" | "metal") {
-                return Err(err("engine.backend", "attendu \"cpu\" ou \"metal\""));
+                return Err(err("engine.backend", "expected \"cpu\" or \"metal\""));
             }
         }
         if let Some(power) = &self.serve.power {
             if !matches!(power.as_str(), "default" | "quiet" | "auto" | "guarded") {
                 return Err(err(
                     "serve.power",
-                    "attendu \"default\", \"quiet\", \"auto\" ou \"guarded\"",
+                    "expected \"default\", \"quiet\", \"auto\" or \"guarded\"",
                 ));
             }
         }
@@ -275,27 +275,27 @@ impl Profile {
             .power_temp_c
             .is_none_or(|v| (30.0..=105.0).contains(&v))
         {
-            return Err(err("serve.power_temp_c", "doit être dans 30..=105"));
+            return Err(err("serve.power_temp_c", "must be in 30..=105"));
         }
         if !self
             .serve
             .power_watts
             .is_none_or(|v| (5.0..=300.0).contains(&v))
         {
-            return Err(err("serve.power_watts", "doit être dans 5..=300"));
+            return Err(err("serve.power_watts", "must be in 5..=300"));
         }
         if let Some(mode) = &self.serve.relay_mode {
             if !matches!(mode.as_str(), "auto" | "parallel" | "sequential") {
                 return Err(err(
                     "serve.relay_mode",
-                    "attendu \"auto\", \"parallel\" ou \"sequential\"",
+                    "expected \"auto\", \"parallel\" or \"sequential\"",
                 ));
             }
         }
         Ok(self)
     }
 
-    /// Toutes les clés, dans l'ordre d'affichage.
+    /// All keys, in display order.
     fn rows(&self) -> Vec<Row> {
         let (s, e, m) = (&self.serve, &self.enhance, &self.memory);
         let num = |v: Option<u64>| v.map(|v| v.to_string());
@@ -364,7 +364,7 @@ impl Profile {
             r(
                 "serve.max_tok_s",
                 Some("SARAGOSSA_RUST_MAX_TOK_S"),
-                "illimité",
+                "unlimited",
                 s.max_tok_s.map(|v| v.to_string()),
             ),
             r("serve.gpu_share", None, "100", num(s.gpu_share)),
@@ -427,7 +427,7 @@ impl Profile {
             r(
                 "serve.background_models",
                 None,
-                "aucun",
+                "none",
                 s.background_models.as_ref().map(|v| v.join(",")),
             ),
             r(
@@ -451,7 +451,7 @@ impl Profile {
             r(
                 "memory.cap_bytes",
                 Some("SARAGOSSA_SERVE_MEMORY_CAP_BYTES"),
-                "détection automatique",
+                "auto-detect",
                 num(m.cap_bytes),
             ),
             r(
@@ -463,7 +463,7 @@ impl Profile {
         ]
     }
 
-    /// Réglages lus via `env_var`, sous leur nom canonique.
+    /// Settings read via `env_var`, under their canonical name.
     fn env_entries(&self) -> HashMap<&'static str, String> {
         self.rows()
             .into_iter()
@@ -471,7 +471,7 @@ impl Profile {
             .collect()
     }
 
-    /// Clés dont la valeur diffère de `other`.
+    /// Keys whose value differs from `other`.
     pub fn changed_keys(&self, other: &Self) -> Vec<&'static str> {
         self.rows()
             .into_iter()
@@ -481,18 +481,18 @@ impl Profile {
             .collect()
     }
 
-    /// Installe les réglages lus par `env_var` ; à appeler avant tout lecteur
-    /// à `OnceLock`. Renvoie faux si un profil était déjà installé.
+    /// Installs the settings read by `env_var`; call before any reader
+    /// using `OnceLock`. Returns false if a profile was already installed.
     pub fn install(&self) -> bool {
         INSTALLED.set(self.env_entries()).is_ok()
     }
 }
 
-/// Profil résolu : preset, fichier et `--set` fusionnés, avec leur provenance.
+/// Resolved profile: preset, file and `--set` merged, with their provenance.
 pub struct Resolved {
-    /// Valeurs effectives de la couche profil (preset < fichier < `--set`).
+    /// Effective values of the profile layer (preset < file < `--set`).
     pub profile: Profile,
-    /// Valeurs venues de `--set` seulement.
+    /// Values coming from `--set` only.
     forced: Profile,
     file: Table,
     set: Table,
@@ -525,11 +525,11 @@ fn from_table(table: Table, ctx: &str) -> Result<Profile, ProfileError> {
 }
 
 impl Resolved {
-    /// Résout `source` (chemin de fichier ou nom de preset ; `None` = vide)
-    /// puis applique les `--set section.cle=valeur`.
+    /// Resolves `source` (file path or preset name; `None` = empty)
+    /// then applies the `--set section.key=value` entries.
     pub fn resolve(source: Option<&str>, sets: &[String]) -> Result<Self, ProfileError> {
         match source {
-            None => Self::from_text("", "défaut", sets),
+            None => Self::from_text("", "default", sets),
             Some(name) if PRESETS.iter().any(|(n, _)| *n == name) => {
                 Self::from_text(&format!("extends = \"{name}\"\n"), name, sets)
             }
@@ -542,8 +542,8 @@ impl Resolved {
     }
 
     fn from_text(text: &str, label: &str, sets: &[String]) -> Result<Self, ProfileError> {
-        // Premier passage sur le texte brut : les erreurs de syntaxe et de
-        // schéma portent ainsi ligne et colonne.
+        // First pass on the raw text: syntax and schema errors
+        // then carry line and column.
         let typed: Profile = toml::from_str(text).map_err(|e| err("TOML", e.to_string()))?;
         let mut file: Table = text.parse().map_err(|e: toml::de::Error| err("TOML", e))?;
         file.remove("extends");
@@ -566,12 +566,12 @@ impl Resolved {
         for item in sets {
             let (key, value) = item
                 .split_once('=')
-                .ok_or_else(|| err("--set", format!("{item:?}: attendu section.cle=valeur")))?;
+                .ok_or_else(|| err("--set", format!("{item:?}: expected section.key=value")))?;
             let (section, name) = key
                 .trim()
                 .split_once('.')
-                .ok_or_else(|| err("--set", format!("{key:?}: attendu section.cle")))?;
-            // Valeur TOML (nombre, booléen, chaîne entre guillemets), sinon texte brut.
+                .ok_or_else(|| err("--set", format!("{key:?}: expected section.key")))?;
+            // TOML value (number, boolean, quoted string), otherwise raw text.
             let value = format!("v = {}", value.trim())
                 .parse::<Table>()
                 .ok()
@@ -596,20 +596,20 @@ impl Resolved {
         })
     }
 
-    /// Installe le profil et la couche `--set`.
+    /// Installs the profile and the `--set` layer.
     pub fn install(&self) -> bool {
         let _ = FORCED.set(self.forced.env_entries());
         self.profile.install()
     }
 
-    /// Configuration effective : une ligne `cle = valeur  # origine` par clé.
+    /// Effective configuration: one `key = value  # origin` line per key.
     ///
-    /// L'environnement est lu ici sous son nom canonique ; les options CLI
-    /// dédiées de `serve` (`--max-tokens-cap`...) ne sont pas connues.
+    /// The environment is read here under its canonical name; the dedicated
+    /// `serve` CLI options (`--max-tokens-cap`...) are not known.
     pub fn report(&self) -> String {
         let mut out = String::new();
         for row in self.profile.rows() {
-            // Nom canonique puis alias hérité ; vide ou invalide = ignoré ici.
+            // Canonical name then legacy alias; empty or invalid = ignored here.
             let valid = |v: &String| {
                 if row.default == "false" {
                     return super::env_flag_value(v).is_some();
@@ -632,7 +632,7 @@ impl Resolved {
             } else if let Some((name, _)) = self.preset.iter().find(|(_, t)| has(t, row.key)) {
                 (row.value.clone(), format!("preset {name}"))
             } else {
-                (None, "défaut".to_string())
+                (None, "default".to_string())
             };
             let shown = value.unwrap_or_else(|| row.default.to_string());
             out.push_str(&format!("{} = {shown}  # {origin}\n", row.key));
@@ -644,12 +644,12 @@ impl Resolved {
 static INSTALLED: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
 static FORCED: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
 
-/// Valeur imposée par `--set` : prioritaire sur l'environnement.
+/// Value forced by `--set`: takes priority over the environment.
 pub(super) fn forced(name: &str) -> Option<String> {
     FORCED.get()?.get(name).cloned()
 }
 
-/// Valeur du profil pour `name`, si un profil est installé et la définit.
+/// Value from the profile for `name`, if a profile is installed and defines it.
 pub(super) fn lookup(name: &str) -> Option<String> {
     INSTALLED.get()?.get(name).cloned()
 }
@@ -713,7 +713,7 @@ mod tests {
         }
         let p = Profile::parse("extends = \"low-mem\"\n[serve]\nqueue = 99\n").expect("extends");
         assert_eq!(p.serve.queue, Some(99));
-        assert_eq!(p.serve.model_pool, Some(1), "valeur du preset conservée");
+        assert_eq!(p.serve.model_pool, Some(1), "preset value kept");
         assert!(Profile::parse("extends = \"inconnu\"\n").is_err());
     }
 
@@ -773,11 +773,11 @@ mod tests {
             "{report}"
         );
         assert!(
-            report.contains("enhance.idle_timeout_secs = 30  # défaut"),
+            report.contains("enhance.idle_timeout_secs = 30  # default"),
             "{report}"
         );
         let e = Profile::parse("[serve]\nqueue = 1\nnope = 2\n")
-            .expect_err("schéma")
+            .expect_err("schema")
             .to_string();
         assert!(e.contains("line 3, column 1"), "{e}");
     }

@@ -1,13 +1,13 @@
-//! Lecture d'un checkpoint HF `olala` (OVH Olala-v1.0, BF16/F32, un seul fichier).
+//! Reader for an HF `olala` checkpoint (OVH Olala-v1.0, BF16/F32, single file).
 //!
-//! La config est réduite au forward actif de `modeling_olala.py` (révision
-//! `94836be2`) : Mamba-3 MIMO (`M`), attention TPA différentielle (`V`), MoE
-//! relu² à latent, mise à jour géodésique sans normes de bloc. Tout drapeau
-//! qui activerait une branche non transcrite est refusé à l'ouverture. Les
-//! drapeaux `mamba3_*` autres que `mamba3_postgate_norm` ne sont pas lus par
-//! le code amont : leur comportement est figé par le code et ils sont ignorés.
+//! The config is reduced to the active forward of `modeling_olala.py` (revision
+//! `94836be2`): Mamba-3 MIMO (`M`), differential TPA attention (`V`), MoE
+//! relu² with latent, geodesic update without block norms. Any flag
+//! that would enable an untranscribed branch is refused on open. The
+//! `mamba3_*` flags other than `mamba3_postgate_norm` are not read by
+//! the upstream code: their behavior is fixed by the code and they are ignored.
 //!
-//! Lecture bornée par `pread` : seules les plages demandées sont lues.
+//! Reads are bounded by `pread`: only the requested ranges are read.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,41 +21,41 @@ use super::{read_shard_header, ShardHeader, ShardTensorEntry};
 use crate::safetensor::{bytes_to_dense_f32, pread_exact};
 use crate::{InferError, Result, Tensor};
 
-/// Borne des dimensions de config (2^20) : les produits restent représentables.
+/// Bound on config dimensions (2^20): products stay representable.
 const MAX_DIM: usize = 1 << 20;
 const WEIGHTS: &str = "model.safetensors";
 
-/// Type d'une couche du tronc (`layers_config`).
+/// Type of a trunk layer (`layers_config`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OlalaLayerKind {
     /// `M` : Mamba-3 MIMO.
     Mamba,
-    /// `V` : attention TPA différentielle.
+    /// `V`: differential TPA attention.
     Attention,
 }
 
-/// Config `olala` lue par la référence.
+/// `olala` config as read by the reference.
 #[derive(Clone, Debug)]
 pub struct OlalaConfig {
     pub hidden: usize,
     pub layer_kinds: Vec<OlalaLayerKind>,
     pub vocab: usize,
     pub norm_eps: f32,
-    /// Mamba-3 : dimension de tête `P`, état `N`, rang MIMO `R`.
+    /// Mamba-3: head dimension `P`, state `N`, MIMO rank `R`.
     pub mamba_headdim: usize,
     pub mamba_state: usize,
     pub mimo: usize,
-    /// Attention : têtes q, têtes signal, dimension de tête, rang TPA.
+    /// Attention: q heads, signal heads, head dimension, TPA rank.
     pub heads: usize,
     pub signal_heads: usize,
     pub head_dim: usize,
     pub tpa_rank: usize,
     pub softcap: f32,
-    /// Fenêtre glissante des clés (`slw_wsize`), aussi borne de `log(pos+1)`.
+    /// Sliding window of the keys (`slw_wsize`), also the bound of `log(pos+1)`.
     pub window: usize,
-    /// `1/d` (completed-P) ou `1/√d`.
+    /// `1/d` (completed-P) or `1/√d`.
     pub softmax_scale: f32,
-    /// Biais de la gate de sortie (`zero_centered_gate` : 1,15).
+    /// Output gate bias (`zero_centered_gate`: 1.15).
     pub gate_bias: f32,
     pub experts: usize,
     pub top_k: usize,
@@ -64,37 +64,37 @@ pub struct OlalaConfig {
     pub shared_inter: usize,
     pub routed_scale: f32,
     pub eos: u64,
-    /// Contexte maximal (`max_position_embeddings`, fenêtre à défaut).
+    /// Maximum context (`max_position_embeddings`, default window).
     pub max_positions: usize,
 }
 
 impl OlalaConfig {
-    /// `d_inner` Mamba (`2·hidden`, figé par le code amont).
+    /// Mamba `d_inner` (`2·hidden`, fixed by the upstream code).
     pub fn d_inner(&self) -> usize {
         2 * self.hidden
     }
 
-    /// Têtes Mamba.
+    /// Mamba heads.
     pub fn mamba_heads(&self) -> usize {
         self.d_inner() / self.mamba_headdim
     }
 
-    /// Angles de rotation Mamba : `⌊N/2⌋` arrondi au pair, divisé par 2.
+    /// Mamba rotation angles: `⌊N/2⌋` rounded to even, divided by 2.
     pub fn mamba_angles(&self) -> usize {
         ((self.mamba_state / 2) & !1) / 2
     }
 
-    /// Têtes bruit = têtes KV.
+    /// Noise heads = KV heads.
     pub fn noise_heads(&self) -> usize {
         self.heads - self.signal_heads
     }
 
-    /// Largeur de projection `in_proj` Mamba.
+    /// Mamba `in_proj` projection width.
     pub fn in_proj_width(&self) -> usize {
         self.mamba_heads() * (2 * self.mamba_headdim + 3)
     }
 
-    /// Largeur de projection `in_proj_dyn` Mamba.
+    /// Mamba `in_proj_dyn` projection width.
     pub fn in_proj_dyn_width(&self) -> usize {
         2 * self.mimo * self.mamba_state + self.mamba_angles()
     }
@@ -109,23 +109,23 @@ fn usize_of(c: &serde_json::Value, key: &str) -> Result<usize> {
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .filter(|v| (1..=MAX_DIM).contains(v))
-        .ok_or_else(|| cfg_err(format!("{key}: entier dans 1..=2^20 attendu")))
+        .ok_or_else(|| cfg_err(format!("{key}: integer in 1..=2^20 expected")))
 }
 
 fn f64_of(c: &serde_json::Value, key: &str) -> Result<f64> {
     c.get(key)
         .and_then(serde_json::Value::as_f64)
         .filter(|v| v.is_finite())
-        .ok_or_else(|| cfg_err(format!("{key}: nombre fini attendu")))
+        .ok_or_else(|| cfg_err(format!("{key}: finite number expected")))
 }
 
-/// Booléen absent → `false` (valeur par défaut de `OlalaConfig` amont).
+/// Missing boolean → `false` (default value of upstream `OlalaConfig`).
 fn flag(c: &serde_json::Value, key: &str) -> Result<bool> {
     match c.get(key) {
         None | Some(serde_json::Value::Null) => Ok(false),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| cfg_err(format!("{key}: booléen attendu"))),
+            .ok_or_else(|| cfg_err(format!("{key}: boolean expected"))),
     }
 }
 
@@ -133,7 +133,7 @@ fn text<'a>(c: &'a serde_json::Value, key: &str) -> &'a str {
     c.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
 }
 
-/// Branches de `modeling_olala.py` non transcrites : refusées si activées.
+/// Branches of `modeling_olala.py` not transcribed: refused when enabled.
 const DEAD_IF_TRUE: &[&str] = &[
     "cosnet",
     "mixer_gn",
@@ -154,7 +154,7 @@ const DEAD_IF_TRUE: &[&str] = &[
     "token_conv1d_attn",
 ];
 
-/// Branches transcrites seulement dans leur état publié : refusées si absentes.
+/// Branches transcribed only in their published state: refused when absent.
 const REQUIRED_TRUE: &[&str] = &[
     "geodesic_update",
     "normalize_embeddings_ngpt",
@@ -167,24 +167,24 @@ const REQUIRED_TRUE: &[&str] = &[
 ];
 
 impl OlalaConfig {
-    /// Lit et valide la config HF.
+    /// Reads and validates the HF config.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un champ manque, viole un invariant ou active une
-    /// branche non transcrite.
+    /// Returns an error if a field is missing, violates an invariant or enables an
+    /// untranscribed branch.
     pub fn from_json(c: &serde_json::Value) -> Result<Self> {
         if c.get("model_type").and_then(serde_json::Value::as_str) != Some("olala") {
             return Err(cfg_err(format!("model_type={:?}", c.get("model_type"))));
         }
         for key in DEAD_IF_TRUE {
             if flag(c, key)? {
-                return Err(cfg_err(format!("{key}=true non supporté")));
+                return Err(cfg_err(format!("{key}=true not supported")));
             }
         }
         for key in REQUIRED_TRUE {
             if !flag(c, key)? {
-                return Err(cfg_err(format!("{key}=false non supporté")));
+                return Err(cfg_err(format!("{key}=false not supported")));
             }
         }
         for (key, want) in [
@@ -196,13 +196,13 @@ impl OlalaConfig {
         ] {
             if text(c, key) != want {
                 return Err(cfg_err(format!(
-                    "{key}={:?}, {want:?} attendu",
+                    "{key}={:?}, {want:?} expected",
                     text(c, key)
                 )));
             }
         }
         if f64_of(c, "rope_theta").unwrap_or(0.0) != 0.0 {
-            return Err(cfg_err("rope_theta≠0 : RoPE non supportée (NoPE)"));
+            return Err(cfg_err("rope_theta≠0: RoPE not supported (NoPE)"));
         }
         for key in ["skip_moe_layers", "skip_mixer_layers", "layer_idx_map"] {
             let empty = match c.get(key) {
@@ -211,7 +211,7 @@ impl OlalaConfig {
                 Some(_) => false,
             };
             if !empty {
-                return Err(cfg_err(format!("{key} non supporté (élagage)")));
+                return Err(cfg_err(format!("{key} not supported (pruning)")));
             }
         }
         let layers = text(c, "layers_config");
@@ -220,20 +220,20 @@ impl OlalaConfig {
             .map(|ch| match ch {
                 'M' => Ok(OlalaLayerKind::Mamba),
                 'V' => Ok(OlalaLayerKind::Attention),
-                other => Err(cfg_err(format!("type de couche {other:?}"))),
+                other => Err(cfg_err(format!("layer type {other:?}"))),
             })
             .collect::<Result<Vec<_>>>()?;
         if layer_kinds.is_empty() || layer_kinds.len() != usize_of(c, "num_hidden_layers")? {
-            return Err(cfg_err("layers_config et num_hidden_layers divergent"));
+            return Err(cfg_err("layers_config and num_hidden_layers disagree"));
         }
         let mlp = text(c, "layers_mlp_config");
         if !(mlp.is_empty() || (mlp.len() == layers.len() && mlp.chars().all(|ch| ch == 'm'))) {
             return Err(cfg_err(format!(
-                "layers_mlp_config={mlp:?} : MoE partout attendu"
+                "layers_mlp_config={mlp:?}: MoE everywhere expected"
             )));
         }
         if usize_of(c, "mamba_ngroups")? != 1 {
-            return Err(cfg_err("mamba_ngroups≠1 non supporté"));
+            return Err(cfg_err("mamba_ngroups≠1 not supported"));
         }
         let head_dim = usize_of(c, "head_dim")?;
         let window = usize_of(c, "slw_wsize")?;
@@ -285,20 +285,20 @@ impl OlalaConfig {
         let noise = self.heads.saturating_sub(self.signal_heads);
         if noise == 0 || !self.signal_heads.is_multiple_of(noise) {
             return Err(cfg_err(
-                "têtes signal multiple non nul des têtes bruit attendu",
+                "signal heads must be a nonzero multiple of the noise heads",
             ));
         }
         if !self.d_inner().is_multiple_of(self.mamba_headdim) || self.mamba_angles() == 0 {
-            return Err(cfg_err("dimensions Mamba incohérentes"));
+            return Err(cfg_err("inconsistent Mamba dimensions"));
         }
         if self.top_k > self.experts || self.softcap <= 0.0 || self.norm_eps <= 0.0 {
-            return Err(cfg_err("top_k, softcap_attn ou norm_epsilon hors domaine"));
+            return Err(cfg_err("top_k, softcap_attn or norm_epsilon out of domain"));
         }
         Ok(())
     }
 }
 
-/// Checkpoint `olala` ouvert : config validée et inventaire exact.
+/// Opened `olala` checkpoint: validated config and exact inventory.
 pub struct OlalaCheckpoint {
     pub config: OlalaConfig,
     header: ShardHeader,
@@ -464,7 +464,7 @@ fn io(path: &Path, source: std::io::Error) -> InferError {
     }
 }
 
-/// Inventaire attendu `nom → forme`.
+/// Expected inventory `name → shape`.
 fn expected_tensors(c: &OlalaConfig) -> HashMap<String, Vec<usize>> {
     let (d, nh, r, n, p) = (
         c.hidden,
@@ -552,13 +552,13 @@ fn expected_tensors(c: &OlalaConfig) -> HashMap<String, Vec<usize>> {
     map
 }
 
-/// Octets résidents estimés d'un checkpoint Olala chargé sur Metal : poids f32
-/// sauf experts, embeddings et lm_head gardés en bf16, anneau KV bf16 des
-/// couches V (`W + morceau` lignes), intermédiaires f32 d'un morceau de
-/// prefill et transitoire de conversion du plus gros tenseur en f32. Le
-/// morceau est compté à son maximum (1024 tokens). Majorant quand les poids
-/// denses restent en bf16 (kernels rapides). Ici plutôt que dans
-/// `olala_chat` : la session Metal l'appelle sans dépendre du chat.
+/// Estimated resident bytes of an Olala checkpoint loaded on Metal: f32 weights
+/// except experts, embeddings and lm_head kept in bf16, bf16 KV ring of the
+/// V layers (`W + chunk` rows), f32 intermediates of one prefill
+/// chunk and the transient conversion of the largest tensor to f32. The
+/// chunk is counted at its maximum (1024 tokens). Upper bound when the dense
+/// weights stay in bf16 (fast kernels). Lives here rather than in
+/// `olala_chat`: the Metal session calls it without depending on the chat.
 pub fn resident_bytes(ckpt: &OlalaCheckpoint) -> u64 {
     resident_bytes_with(ckpt, true)
 }
@@ -597,8 +597,8 @@ pub fn resident_bytes_with(ckpt: &OlalaCheckpoint, affine_kernels: bool) -> u64 
         .count() as u64;
     const CHUNK: u64 = 1024;
     let kv = 2 * (c.window as u64 + CHUNK) * (c.noise_heads() * c.head_dim) as u64 * 2;
-    // Par token d'un morceau : projection, q, ctx et gate V (au plus
-    // 5·heads·head_dim), projection et q/k/x Mamba, fin de bloc.
+    // Per token of a chunk: projection, q, ctx and V gate (at most
+    // 5·heads·head_dim), Mamba projection and q/k/x, block tail.
     let mamba_rows = (c.in_proj_width() + c.in_proj_dyn_width()) as u64
         + 2 * (c.mamba_heads() * c.mimo * c.mamba_state) as u64
         + 2 * (c.mamba_heads() * c.mamba_headdim) as u64;
@@ -737,13 +737,13 @@ fn check_fused_groups<T>(
 }
 
 impl OlalaCheckpoint {
-    /// Ouvre `dir/config.json` et `dir/model.safetensors`, valide la config,
-    /// l'inventaire exact (noms, formes, dtypes flottants) et les plages.
+    /// Opens `dir/config.json` and `dir/model.safetensors`, validates the config,
+    /// the exact inventory (names, shapes, float dtypes) and the ranges.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur config refusée, tenseur manquant, inattendu, mal
-    /// formé ou hors fichier.
+    /// Returns an error on a refused config, a missing, unexpected, malformed
+    /// or out-of-file tensor.
     pub fn open(dir: &Path) -> Result<Self> {
         let config_path = dir.join("config.json");
         let raw = std::fs::read(&config_path).map_err(|e| io(&config_path, e))?;
@@ -788,11 +788,11 @@ impl OlalaCheckpoint {
                 }
             } else {
                 let Some(shape) = expected.get(name) else {
-                    return Err(cfg_err(format!("{name}: tenseur inattendu")));
+                    return Err(cfg_err(format!("{name}: unexpected tensor")));
                 };
                 if &entry.shape != shape {
                     return Err(cfg_err(format!(
-                        "{name}: forme {:?} ≠ {shape:?}",
+                        "{name}: shape {:?} ≠ {shape:?}",
                         entry.shape
                     )));
                 }
@@ -802,7 +802,7 @@ impl OlalaCheckpoint {
             }
             let end = header.data_start.checked_add(entry.data_offsets[1] as u64);
             if entry.payload_len(name).is_err() || end.is_none_or(|e| e > len) {
-                return Err(cfg_err(format!("{name}: plage incohérente")));
+                return Err(cfg_err(format!("{name}: inconsistent range")));
             }
         }
         if let Some(name) = expected.keys().find(|n| !header.tensors.contains_key(*n)) {
@@ -945,7 +945,7 @@ impl OlalaCheckpoint {
         Ok(Some(affine))
     }
 
-    /// Noms et formes logiques de tous les tenseurs du checkpoint (affine
+    /// Names and logical shapes of all checkpoint tensors (affine
     /// `.scales`/`.biases` omitted, `.weight` at its unpacked shape).
     pub fn tensor_shapes(&self) -> impl Iterator<Item = (&str, &[usize])> {
         self.header.tensors.iter().filter_map(|(name, entry)| {
@@ -1007,13 +1007,13 @@ impl OlalaCheckpoint {
             .ok_or_else(|| InferError::MissingWeight(name.to_string()))
     }
 
-    /// Éléments `elems` (plage en éléments, tenseur aplati) convertis en f32,
+    /// Elements `elems` (element range, flattened tensor) converted to f32,
     /// dequantized when the tensor is quantized.
     fn read_elems(&self, name: &str, elems: Range<usize>) -> Result<Vec<f32>> {
         if let Some(affine) = self.affine(name)? {
             let cols = affine.cols;
             if elems.start > elems.end || elems.end > affine.rows * cols {
-                return Err(InferError::Shape(format!("{name}: lecture hors tenseur")));
+                return Err(InferError::Shape(format!("{name}: read outside tensor")));
             }
             let first = elems.start / cols;
             let values = affine.dequantize(first..elems.end.div_ceil(cols));
@@ -1030,7 +1030,7 @@ impl OlalaCheckpoint {
         let total = entry.data_offsets[1] - entry.data_offsets[0];
         let (start, end) = (elems.start * size, elems.end * size);
         if start > end || end > total {
-            return Err(InferError::Shape(format!("{name}: lecture hors tenseur")));
+            return Err(InferError::Shape(format!("{name}: read outside tensor")));
         }
         let mut buf = vec![0_u8; end - start];
         let offset = self.header.data_start + (entry.data_offsets[0] + start) as u64;
@@ -1038,11 +1038,11 @@ impl OlalaCheckpoint {
         bytes_to_dense_f32(&buf, entry.dtype, name)
     }
 
-    /// Tenseur complet aplati en f32.
+    /// Full tensor flattened to f32.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tenseur manque ou sur lecture.
+    /// Returns an error if the tensor is missing or on read failure.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
         let count = self.shape(name)?.iter().product();
         self.read_elems(name, 0..count)
@@ -1052,40 +1052,40 @@ impl OlalaCheckpoint {
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tenseur manque ou sur lecture.
+    /// Returns an error if the tensor is missing or on read failure.
     pub fn scalar(&self, name: &str) -> Result<f32> {
         self.floats(name)?
             .first()
             .copied()
-            .ok_or_else(|| InferError::Shape(format!("{name}: scalaire vide")))
+            .ok_or_else(|| InferError::Shape(format!("{name}: empty scalar")))
     }
 
     /// Matrice 2-D `[rows, cols]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tenseur manque, n'est pas 2-D ou sur lecture.
+    /// Returns an error if the tensor is missing, is not 2-D, or on read failure.
     pub fn matrix(&self, name: &str) -> Result<Tensor> {
         let shape = self.shape(name)?.to_vec();
         if shape.len() != 2 {
-            return Err(InferError::Shape(format!("{name}: 2-D attendu")));
+            return Err(InferError::Shape(format!("{name}: 2-D expected")));
         }
         Tensor::from_vec(shape, self.floats(name)?)
     }
 
-    /// Lignes `rows` d'une matrice 2-D, `[rows.len(), cols]`.
+    /// Rows `rows` of a 2-D matrix, `[rows.len(), cols]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la plage sort du tenseur ou sur lecture.
+    /// Returns an error if the range leaves the tensor or on read failure.
     pub fn rows(&self, name: &str, rows: Range<usize>) -> Result<Tensor> {
         let shape = self.shape(name)?;
         let [total, cols] = shape[..] else {
-            return Err(InferError::Shape(format!("{name}: 2-D attendu")));
+            return Err(InferError::Shape(format!("{name}: 2-D expected")));
         };
         if rows.end > total || rows.is_empty() {
             return Err(InferError::Shape(format!(
-                "{name}: lignes {rows:?} hors [0,{total})"
+                "{name}: rows {rows:?} outside [0,{total})"
             )));
         }
         let n = rows.len();
@@ -1095,15 +1095,15 @@ impl OlalaCheckpoint {
         )
     }
 
-    /// Matrice `stack` d'une pile 3-D `[E, rows, cols]`.
+    /// Matrix `stack` of a 3-D stack `[E, rows, cols]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'indice sort de la pile ou sur lecture.
+    /// Returns an error if the index leaves the stack or on read failure.
     pub fn stacked(&self, name: &str, stack: usize) -> Result<Tensor> {
         let shape = self.shape(name)?;
         let [count, rows, cols] = shape[..] else {
-            return Err(InferError::Shape(format!("{name}: 3-D attendu")));
+            return Err(InferError::Shape(format!("{name}: 3-D expected")));
         };
         if stack >= count {
             return Err(InferError::Shape(format!(

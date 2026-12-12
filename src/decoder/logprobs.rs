@@ -1,57 +1,57 @@
-//! Log-probabilités du modèle : génération instrumentée et score d'un texte.
+//! Model log-probabilities: instrumented generation and scoring of a text.
 //!
-//! Comme l'API OpenAI, les valeurs rendues sont celles du modèle,
-//! `log_softmax` des logits bruts (softcapping final compris), avant
-//! température, top-k, top-p ou contrainte de grammaire. Le token choisi
-//! suit, lui, la distribution de sampling demandée.
+//! Like the OpenAI API, the returned values are the model's own:
+//! `log_softmax` of the raw logits (final softcapping included), before
+//! temperature, top-k, top-p or grammar constraint. The chosen token
+//! follows the requested sampling distribution.
 
 use super::generation::generated_matches_stop_sequence;
 use super::*;
 
-/// Lignes projetées par le lm_head à la fois lors du score d'un texte : borne
-/// le pic mémoire à `ROWS × vocab × 4` octets au lieu de `seq × vocab × 4`.
+/// Rows projected by the lm_head at a time when scoring a text: bounds
+/// the memory peak to `ROWS × vocab × 4` bytes instead of `seq × vocab × 4`.
 const SCORE_ROWS: usize = 64;
 
-/// Plafond de tokens d'un texte noté. Le score passe par le prefill per-op
-/// non découpé, dont l'attention matérialise des scores `têtes × seq²` :
-/// au-delà, le coût mémoire croît quadratiquement sans garde utile.
+/// Token cap of a scored text. Scoring goes through the unchunked per-op
+/// prefill, whose attention materializes `heads × seq²` scores:
+/// beyond that, memory cost grows quadratically with no useful guard.
 pub const SCORE_MAX_TOKENS: usize = 8192;
 
-/// Log-probabilité d'un token et alternatives les plus probables.
+/// Log-probability of a token and the most probable alternatives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TokenLogprob {
-    /// Token observé (généré ou lu dans le texte noté).
+    /// Observed token (generated or read from the scored text).
     pub token: usize,
-    /// `log p(token)` sous la distribution du modèle.
+    /// `log p(token)` under the model distribution.
     pub logprob: f32,
-    /// `top_n` tokens les plus probables, triés par logprob décroissant
-    /// (à égalité, id croissant).
+    /// The `top_n` most probable tokens, sorted by decreasing logprob
+    /// (ties by increasing id).
     pub top: Vec<(usize, f32)>,
 }
 
-/// Calcule la log-probabilité de `token` et le top-`top_n` d'une ligne de
-/// logits. La normalisation est cumulée en f64 sur tout le vocabulaire.
+/// Computes the log-probability of `token` and the top-`top_n` of a row of
+/// logits. The normalization is accumulated in f64 over the whole vocabulary.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la ligne est vide, non finie ou si `token` en sort.
+/// Returns an error if the row is empty, not finite, or if `token` is outside it.
 pub fn token_logprob(logits: &[f32], token: usize, top_n: usize) -> Result<TokenLogprob> {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max.is_finite() {
         return Err(InferError::Dimension(
-            "logprobs: logits vides ou non finis".to_string(),
+            "logprobs: empty or non-finite logits".to_string(),
         ));
     }
     let chosen = *logits.get(token).ok_or_else(|| {
         InferError::Dimension(format!(
-            "logprobs: token {token} hors vocabulaire {}",
+            "logprobs: token {token} outside vocabulary {}",
             logits.len()
         ))
     })?;
     let sum: f64 = logits.iter().map(|&v| f64::from((v - max).exp())).sum();
     let log_z = f64::from(max) + sum.ln();
     let logprob = |value: f32| (f64::from(value) - log_z) as f32;
-    // Insertion dans un top trié : top_n ≤ 20, un tas n'apporterait rien.
+    // Insertion into a sorted top: top_n ≤ 20, a heap would bring nothing.
     let mut top: Vec<(usize, f32)> = Vec::with_capacity(top_n + 1);
     if top_n > 0 {
         for (id, &value) in logits.iter().enumerate() {
@@ -71,18 +71,18 @@ pub fn token_logprob(logits: &[f32], token: usize, top_n: usize) -> Result<Token
 }
 
 impl CausalDecoder {
-    /// Génère depuis un état de prompt en rendant la log-probabilité de chaque
-    /// token émis. `on_token` reçoit chaque entrée et arrête la génération en
-    /// rendant `false`.
+    /// Generates from a prompt state and returns the log-probability of each
+    /// emitted token. `on_token` receives each entry and stops generation by
+    /// returning `false`.
     ///
-    /// NOTE: chemin dédié, non pipeliné et sans spéculation : chaque pas relit
-    /// la ligne de logits complète (mémoire unifiée, aucune copie GPU→CPU) et
-    /// choisit le token sur CPU. Le decode par défaut, qui ne demande pas de
-    /// logprobs, n'emprunte jamais ce chemin.
+    /// NOTE: dedicated path, not pipelined and without speculation: each step rereads
+    /// the full logits row (unified memory, no GPU→CPU copy) and
+    /// picks the token on the CPU. The default decode, which does not ask for
+    /// logprobs, never takes this path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'état est vide ou si un pas de decode échoue.
+    /// Returns an error if the state is empty or if a decode step fails.
     pub fn generate_with_logprobs_from_prompt_state(
         &self,
         state: CausalDecoderPromptState,
@@ -98,7 +98,7 @@ impl CausalDecoder {
         let mut decode_tokens = 0;
         if max_new_tokens > 0 {
             if state.position() == 0 {
-                return Err(InferError::Dimension("état de prompt vide".to_string()));
+                return Err(InferError::Dimension("empty prompt state".to_string()));
             }
             let (mut cache, final_state) = state.into_parts();
             let resident = self.setup_logprobs_resident(&mut cache, max_new_tokens, options)?;
@@ -134,15 +134,15 @@ impl CausalDecoder {
         Ok((output, entries))
     }
 
-    /// Log-probabilité de chaque token de `prompt` sachant ceux qui le
-    /// précèdent (`prompt.len() - 1` entrées, le premier token n'a pas de
-    /// contexte). Même prefill batché que [`Self::teacher_forced_logits`]
-    /// (outil `kl-eval`), mais lm_head projeté par blocs de lignes.
+    /// Log-probability of each token of `prompt` given those that precede
+    /// it (`prompt.len() - 1` entries, the first token has no
+    /// context). Same batched prefill as [`Self::teacher_forced_logits`]
+    /// (`kl-eval` tool), but with the lm_head projected in row blocks.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prefill batché est indisponible ou découpé
-    /// (`SARAGOSSA_RUST_PREFILL_CHUNK`), ou si une projection échoue.
+    /// Returns an error if the batched prefill is unavailable or chunked
+    /// (`SARAGOSSA_RUST_PREFILL_CHUNK`), or if a projection fails.
     pub fn prompt_logprobs(&self, prompt: &[usize], top_n: usize) -> Result<Vec<TokenLogprob>> {
         if prompt.len() < 2 {
             return Ok(Vec::new());
@@ -150,31 +150,31 @@ impl CausalDecoder {
         let cap = self.score_max_tokens();
         if prompt.len() > cap {
             return Err(InferError::Config(format!(
-                "score: {} tokens au-delà du plafond de {cap}",
+                "score: {} tokens above the cap of {cap}",
                 prompt.len()
             )));
         }
         if !self.can_prefill_batched() {
             return Err(InferError::Config(
-                "score: prefill batché indisponible pour ce modèle".into(),
+                "score: batched prefill unavailable for this model".into(),
             ));
         }
         let chunk_size = prefill_chunk_size();
         if chunk_size > 0 && chunk_size < prompt.len() {
             return Err(InferError::Config(
-                "score: prefill en morceaux, désactiver SARAGOSSA_RUST_PREFILL_CHUNK".into(),
+                "score: chunked prefill, disable SARAGOSSA_RUST_PREFILL_CHUNK".into(),
             ));
         }
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
         self.ensure_score_fits(prompt.len())?;
-        // Prompt entier, comme `teacher_forced_logits` : les lignes notées
-        // sortent des mêmes kernels batchés, la dernière ligne est ignorée.
+        // Whole prompt, like `teacher_forced_logits`: the scored rows
+        // come out of the same batched kernels, the last row is ignored.
         let (_, hidden, _) = self.prefill_cache_state_batched_per_op(prompt)?;
         let states = rms_norm(&hidden, &self.final_norm, self.config.rms_eps)?;
         let (rows, width) = states.as_matrix()?;
         if rows != prompt.len() {
             return Err(InferError::Dimension(
-                "score: une ligne d'état par position attendue".into(),
+                "score: one state row per expected position".into(),
             ));
         }
         let data = states.data();
@@ -204,8 +204,8 @@ impl CausalDecoder {
         Ok(entries)
     }
 
-    /// Plafond de tokens d'un score : `SCORE_MAX_TOKENS` (8192) borné par le
-    /// contexte du modèle.
+    /// Token cap of a score: `SCORE_MAX_TOKENS` (8192) bounded by the
+    /// model context.
     #[must_use]
     pub fn score_max_tokens(&self) -> usize {
         self.config
@@ -213,10 +213,10 @@ impl CausalDecoder {
             .map_or(SCORE_MAX_TOKENS, |context| context.min(SCORE_MAX_TOKENS))
     }
 
-    /// Sous garde mémoire, refuse un score dont le K/V, les scores
-    /// d'attention per-op (`têtes × seq² × f32`, une couche à la fois) et les
-    /// états `seq × hidden` dépassent le budget restant. Le bloc de logits
-    /// (`SCORE_ROWS × vocab`, quelques dizaines de Mo) ne dépend pas de `seq`.
+    /// Under the memory guard, refuses a score whose K/V, per-op attention
+    /// scores (`heads × seq² × f32`, one layer at a time) and
+    /// `seq × hidden` states exceed the remaining budget. The logits block
+    /// (`SCORE_ROWS × vocab`, a few tens of MB) does not depend on `seq`.
     fn ensure_score_fits(&self, tokens: usize) -> Result<()> {
         let Some(guard) = self.memory_guard.as_ref() else {
             return Ok(());
@@ -229,7 +229,7 @@ impl CausalDecoder {
                 .saturating_mul(tokens)
                 .saturating_mul(tokens),
         );
-        // Résiduel, état normé et sortie de couche coexistent.
+        // Residual, normed state and layer output coexist.
         let states =
             f32_bytes(tokens.saturating_mul(self.final_norm.data().len())).saturating_mul(3);
         let total = self
@@ -241,9 +241,9 @@ impl CausalDecoder {
             .map_err(InferError::MemoryGuard)
     }
 
-    /// Arène du decode résident complet si le modèle la porte, avec la même
-    /// règle de KV bf16 que le greedy : les logits relus sont ceux du decode
-    /// par défaut, à la fusion de l'argmax près.
+    /// Arena of the full resident decode if the model has one, with the same
+    /// bf16 KV rule as greedy: the logits read back are those of the default
+    /// decode, up to the argmax fusion.
     fn setup_logprobs_resident(
         &self,
         cache: &mut CausalDecoderCache,
@@ -284,7 +284,7 @@ impl CausalDecoder {
     }
 }
 
-/// Choix du token sur la ligne relue, contrainte de grammaire comprise.
+/// Token choice on the row read back, grammar constraint included.
 fn choose_token(
     logits: &[f32],
     options: &GenerationOptions,
@@ -322,7 +322,7 @@ mod tests {
         let z: f64 = logits.iter().map(|v| f64::from(*v).exp()).sum();
         let entry = token_logprob(&logits, 2, 3).expect("logprob");
         assert!((f64::from(entry.logprob) - (2.0 - z.ln())).abs() < 1e-6);
-        // Égalité 3.0 : id croissant d'abord.
+        // Tie at 3.0: increasing id first.
         assert_eq!(
             entry.top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [1, 3, 2]
@@ -358,7 +358,7 @@ mod tests {
             .expect("logprobs");
         assert_eq!(output.tokens, reference);
         assert_eq!(entries.len(), reference.len());
-        // Le texte prompt + sortie noté en teacher forcing rend les mêmes valeurs.
+        // The prompt + output text scored with teacher forcing gives the same values.
         let mut text = prompt.to_vec();
         text.extend(&reference);
         let scored = model.prompt_logprobs(&text, 2).expect("score");
@@ -375,12 +375,12 @@ mod tests {
         let mut model = tiny_model();
         assert_eq!(model.score_max_tokens(), SCORE_MAX_TOKENS);
         let long = vec![0_usize; SCORE_MAX_TOKENS + 1];
-        let error = model.prompt_logprobs(&long, 0).expect_err("plafond");
-        assert!(error.to_string().contains("plafond"), "{error}");
+        let error = model.prompt_logprobs(&long, 0).expect_err("cap");
+        assert!(error.to_string().contains("cap"), "{error}");
         model.config.max_position_embeddings = Some(16);
         assert_eq!(model.score_max_tokens(), 16);
         assert!(model.prompt_logprobs(&[0; 17], 0).is_err());
-        // Garde mémoire saturée : refus typé avant le prefill.
+        // Memory guard saturated: typed refusal before the prefill.
         let guard = MemoryGuard::from_limits(
             true,
             crate::memory_guard::MemoryLimits {
@@ -404,7 +404,7 @@ mod tests {
         let mut set = |name: &str, shape: Vec<usize>, values: Vec<f32>| {
             tensors.insert(
                 name.to_string(),
-                Tensor::from_vec(shape, values).expect("invariant: tenseur test"),
+                Tensor::from_vec(shape, values).expect("invariant: test tensor"),
             );
         };
         set(
@@ -440,6 +440,6 @@ mod tests {
             vec![1.0, -1.0, -1.0, 1.1, 0.4, 0.3],
         );
         CausalDecoder::from_tensors(tensors, CausalDecoderConfig::default())
-            .expect("invariant: modèle tiny valide")
+            .expect("invariant: valid tiny model")
     }
 }

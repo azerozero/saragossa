@@ -1,4 +1,4 @@
-//! Publication du manifeste en dernier : un lecteur ne voit jamais un état partiel.
+//! The manifest is published last: a reader never sees a partial state.
 use super::BlobDtype;
 use crate::{InferError, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ pub(super) fn io<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
     })
 }
 pub(super) fn invalid(message: impl Into<String>) -> InferError {
-    InferError::Config(format!("instantané post-prefill : {}", message.into()))
+    InferError::Config(format!("post-prefill snapshot: {}", message.into()))
 }
 pub(super) fn digest(data: &[u8]) -> String {
     crate::hex(Sha256::digest(data))
@@ -23,7 +23,7 @@ pub(super) fn digest(data: &[u8]) -> String {
 pub(super) fn hash_file(path: &Path) -> Result<String> {
     let mut file = io(path, File::open(path))?;
     let mut hash = Sha256::new();
-    // NOTE: sha2 0.11 n'implémente plus `std::io::Write`, d'où la lecture par blocs.
+    // NOTE: sha2 0.11 no longer implements `std::io::Write`, hence the block-wise read.
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         let count = match file.read(&mut buffer) {
@@ -63,65 +63,65 @@ impl Blob {
     pub(super) fn validate(&self, dtype: BlobDtype, elements: usize) -> Result<()> {
         if self.dtype != dtype || elements.checked_mul(dtype.width()) != Some(self.bytes) {
             return Err(invalid(
-                "taille ou dtype de blob différent des dimensions attendues",
+                "blob size or dtype differs from the expected dimensions",
             ));
         }
         Ok(())
     }
 
     pub(super) fn read(&self, root: &Path) -> Result<Vec<u8>> {
-        // Le manifeste reste un fichier externe : ne jamais suivre ses chemins arbitraires.
+        // The manifest stays an external file: never follow its arbitrary paths.
         if self.file.components().count() != 2
             || !self
                 .file
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
         {
-            return Err(invalid("chemin de blob invalide"));
+            return Err(invalid("invalid blob path"));
         }
         let path = root.join(&self.file);
         let canonical = io(&path, fs::canonicalize(&path))?;
         let canonical_root = io(root, fs::canonicalize(root))?;
         if !canonical.starts_with(canonical_root) {
-            return Err(invalid("blob hors du répertoire"));
+            return Err(invalid("blob outside the directory"));
         }
         let mut file = io(&path, File::open(&path))?;
         if io(&path, file.metadata())?.len() != self.bytes as u64 {
-            return Err(invalid("taille de blob incorrecte"));
+            return Err(invalid("incorrect blob size"));
         }
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(self.bytes)
-            .map_err(|_| invalid("blob trop grand"))?;
-        // La géométrie de tous les blobs est validée avant cet appel. Une
-        // croissance concurrente du fichier ne peut pas agrandir cette lecture.
+            .map_err(|_| invalid("blob too large"))?;
+        // The geometry of all blobs is validated before this call. A concurrent
+        // growth of the file cannot enlarge this read.
         bytes.resize(self.bytes, 0);
         io(&path, file.read_exact(&mut bytes))?;
         let mut extra = [0];
         if io(&path, file.read(&mut extra))? != 0 {
-            return Err(invalid("blob agrandi pendant la lecture"));
+            return Err(invalid("blob grew during the read"));
         }
         if bytes.len() != self.bytes || digest(&bytes) != self.sha256 {
-            return Err(invalid("checksum de blob incorrect"));
+            return Err(invalid("incorrect blob checksum"));
         }
         Ok(bytes)
     }
     pub(super) fn f32(&self, root: &Path) -> Result<Vec<f32>> {
         if self.dtype != BlobDtype::F32 {
-            return Err(invalid("tenseur f32 attendu"));
+            return Err(invalid("f32 tensor expected"));
         }
         f32_values(&self.read(root)?)
     }
 }
 pub(super) fn f32_values(bytes: &[u8]) -> Result<Vec<f32>> {
     if !bytes.len().is_multiple_of(BlobDtype::F32.width()) {
-        return Err(invalid("taille f32 invalide"));
+        return Err(invalid("invalid f32 size"));
     }
     Ok(bytemuck::pod_collect_to_vec(bytes))
 }
 pub(super) fn bf16_values(bytes: &[u8]) -> Result<Vec<u16>> {
     if !bytes.len().is_multiple_of(BlobDtype::Bf16.width()) {
-        return Err(invalid("taille bf16 invalide"));
+        return Err(invalid("invalid bf16 size"));
     }
     Ok(bytemuck::pod_collect_to_vec(bytes))
 }
@@ -145,7 +145,7 @@ impl Writer {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| invalid("horloge invalide"))?
+            .map_err(|_| invalid("invalid clock"))?
             .as_nanos();
         let generation = format!(
             "state-{}-{nanos}-{}",
@@ -163,7 +163,7 @@ impl Writer {
             remaining: u64::MAX,
         })
     }
-    /// Prépare les octets sur le thread moteur sans aucune E/S disque.
+    /// Prepares the bytes on the engine thread with no disk I/O.
     pub(super) fn buffered(root: &Path, budget: u64) -> Self {
         Self {
             root: root.to_owned(),
@@ -180,12 +180,12 @@ impl Writer {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len() as u64)
-            .ok_or_else(|| invalid("budget d'écriture dépassé"))?;
+            .ok_or_else(|| invalid("write budget exceeded"))?;
         if let Some(buffered) = &mut self.buffered {
             let mut owned = Vec::new();
             owned
                 .try_reserve_exact(bytes.len())
-                .map_err(|_| invalid("mémoire de staging SSD insuffisante"))?;
+                .map_err(|_| invalid("insufficient SSD staging memory"))?;
             owned.extend_from_slice(bytes);
             #[cfg(test)]
             BUFFERED_BYTES.set(BUFFERED_BYTES.get().saturating_add(bytes.len()));
@@ -194,7 +194,7 @@ impl Writer {
                 file: relative,
                 dtype,
                 bytes: bytes.len(),
-                // Taille réservée ; le worker calcule le SHA-256 hors moteur.
+                // Size reserved; the worker computes the SHA-256 off the engine.
                 sha256: "0".repeat(64),
             });
         }
@@ -243,22 +243,22 @@ impl Writer {
         if manifest.len() as u64 > super::MAX_MANIFEST_BYTES
             || manifest.len() as u64 + 64 > self.remaining
         {
-            return Err(invalid("manifeste hors budget"));
+            return Err(invalid("manifest over budget"));
         }
         self.published = true;
         Ok(super::persistent::Payload {
             blobs: self
                 .buffered
                 .take()
-                .ok_or_else(|| invalid("writer non bufferisé"))?,
+                .ok_or_else(|| invalid("unbuffered writer"))?,
             manifest,
         })
     }
 }
 
-/// Windows ne fournit pas de `fsync` de dossier via la bibliothèque standard :
-/// les fichiers sont synchronisés avant renommage, mais la persistance du
-/// renommage après une coupure de courant n'y est pas garantie.
+/// Windows provides no directory `fsync` through the standard library:
+/// files are synchronized before the rename, but persistence of the
+/// rename after a power cut is not guaranteed there.
 #[cfg(not(windows))]
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir).and_then(|f| f.sync_all())

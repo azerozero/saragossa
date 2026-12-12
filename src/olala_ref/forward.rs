@@ -1,10 +1,10 @@
-//! Forward de référence CPU f32 `olala`, couche par couche, avec ou sans cache.
+//! `olala` f32 CPU reference forward, layer by layer, with or without cache.
 //!
-//! Chaque couche est lue, exécutée puis libérée ; les experts routés sont lus
-//! un par un et lm_head par blocs de lignes. Le chemin avec cache
-//! ([`OlalaCache`]) enchaîne les mêmes calculs ligne par ligne : seuls les
-//! arrondis du cache amont (états Mamba `k`/`x` bf16, angle réduit après un
-//! prefill) le distinguent du forward complet.
+//! Each layer is read, run, then freed; the routed experts are read one by
+//! one and lm_head in blocks of rows. The cached path ([`OlalaCache`]) chains
+//! the same computations row by row: only the upstream cache roundings (Mamba
+//! `k`/`x` states in bf16, angle reduced after a prefill) set it apart from
+//! the full forward.
 
 use super::attention::{attention_cached, AttnState, AttnWeights};
 #[cfg(test)]
@@ -15,25 +15,25 @@ use crate::qwen4_exp::math::{linear, silu};
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
 use crate::{InferError, Result, Tensor};
 
-/// Lignes de lm_head converties par bloc (≈ 150 Mo f32 à hidden 1536).
+/// lm_head rows converted per block (≈ 150 MB f32 at hidden 1536).
 const LM_HEAD_BLOCK_ROWS: usize = 25_600;
 
-/// Crochet de mélangeur : `(couche, entrée [T, hidden], mélangeur CPU)` → sortie
-/// du mélangeur `[T, hidden]` (après `mixer_proj`).
+/// Mixer hook: `(layer, input [T, hidden], CPU mixer)` → mixer output
+/// `[T, hidden]` (after `mixer_proj`).
 pub(crate) type MixerHook<'a> =
     dyn FnMut(usize, &Tensor, &mut dyn FnMut() -> Result<Tensor>) -> Result<Tensor> + 'a;
 
-/// Sortie d'une couche.
+/// Output of a layer.
 pub struct OlalaLayerOutput {
-    /// Résiduel `[T, hidden]` après la couche.
+    /// Residual `[T, hidden]` after the layer.
     pub hidden: Tensor,
-    /// Écart minimal au seuil du top-k du routeur (score biaisé) sur les tokens.
+    /// Minimal gap to the router's top-k threshold (biased score) over the tokens.
     pub route_margin: f32,
-    /// Experts choisis par token (indices croissants).
+    /// Experts chosen per token (ascending indices).
     pub routes: Vec<Vec<usize>>,
 }
 
-/// État d'une couche.
+/// State of a layer.
 enum LayerCache {
     Mamba(MambaState),
     Attention(AttnState),
@@ -48,15 +48,15 @@ impl LayerCache {
     }
 }
 
-/// Cache de decode : états Mamba et KV à fenêtre glissante de chaque couche.
+/// Decode cache: Mamba states and sliding-window KV of each layer.
 pub struct OlalaCache {
     layers: Vec<LayerCache>,
-    /// Arrondis du cache amont (bf16, angle réduit) ; faux = états f32 exacts.
+    /// Upstream cache roundings (bf16, reduced angle); false = exact f32 states.
     round: bool,
 }
 
 impl OlalaCache {
-    /// Cache vide, arrondis amont actifs.
+    /// Empty cache, upstream roundings on.
     pub fn new(c: &OlalaConfig) -> Self {
         Self {
             layers: c
@@ -68,7 +68,7 @@ impl OlalaCache {
         }
     }
 
-    /// Cache vide sans arrondi : le decode reproduit le forward complet au bit près.
+    /// Empty cache without rounding: decode reproduces the full forward bit for bit.
     #[cfg(test)]
     pub(crate) fn exact(c: &OlalaConfig) -> Self {
         Self {
@@ -84,17 +84,17 @@ fn argmax(logits: &[f32]) -> Result<usize> {
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
         .map(|(i, _)| i)
-        .ok_or_else(|| InferError::Shape("vocabulaire vide".into()))
+        .ok_or_else(|| InferError::Shape("empty vocabulary".into()))
 }
 
-/// Référence CPU f32 sur un checkpoint HF `olala`.
+/// f32 CPU reference on an HF `olala` checkpoint.
 pub struct OlalaReference {
     ckpt: OlalaCheckpoint,
 }
 
-/// Mise à jour géodésique (`OlalaGeodesicNorm.forward`, modeling l. 1596-1617) :
-/// rotation de `x` vers la composante tangente de `g`, angle
-/// `min((min(|g_⊥|/|x|, π/4)·scale + bias)/(couche+1), π/4)`.
+/// Geodesic update (`OlalaGeodesicNorm.forward`, modeling l. 1596-1617):
+/// rotation of `x` toward the tangent component of `g`, angle
+/// `min((min(|g_⊥|/|x|, π/4)·scale + bias)/(layer+1), π/4)`.
 pub(crate) fn geodesic(
     x: &Tensor,
     g: &Tensor,
@@ -104,7 +104,7 @@ pub(crate) fn geodesic(
 ) -> Result<Tensor> {
     let (tokens, width) = x.as_matrix()?;
     if g.shape() != x.shape() {
-        return Err(InferError::Shape("géodésique : formes divergentes".into()));
+        return Err(InferError::Shape("geodesic: mismatched shapes".into()));
     }
     let clamp = std::f32::consts::FRAC_PI_4;
     let mut out = Vec::with_capacity(tokens * width);
@@ -131,27 +131,29 @@ pub(crate) fn geodesic(
 }
 
 impl OlalaReference {
-    /// Enveloppe un checkpoint ouvert.
+    /// Wraps an open checkpoint.
     pub fn new(ckpt: OlalaCheckpoint) -> Self {
         Self { ckpt }
     }
 
-    /// Checkpoint sous-jacent.
+    /// Underlying checkpoint.
     pub fn checkpoint(&self) -> &OlalaCheckpoint {
         &self.ckpt
     }
 
-    /// Embeddings normalisés L2 (`normalize_embeddings_ngpt`) : `[T, hidden]`.
+    /// L2-normalized embeddings (`normalize_embeddings_ngpt`): `[T, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un token sort du vocabulaire ou sur lecture.
+    /// Returns an error if a token is outside the vocabulary or on a read failure.
     pub fn embed(&self, ids: &[usize]) -> Result<Tensor> {
         let c = &self.ckpt.config;
         let mut out = Vec::with_capacity(ids.len() * c.hidden);
         for &id in ids {
             if id >= c.vocab {
-                return Err(InferError::Shape(format!("token {id} hors vocabulaire")));
+                return Err(InferError::Shape(format!(
+                    "token {id} outside the vocabulary"
+                )));
             }
             let row = self.ckpt.rows("model.embedding.weight", id..id + 1)?;
             let norm = row
@@ -200,17 +202,17 @@ impl OlalaReference {
         })
     }
 
-    /// Bloc `layer` sur le résiduel `x` `[T, hidden]`.
+    /// Block `layer` on the residual `x` `[T, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la couche n'existe pas ou sur lecture.
+    /// Returns an error if the layer does not exist or on a read failure.
     pub fn layer(&self, layer: usize, x: &Tensor) -> Result<OlalaLayerOutput> {
         let c = &self.ckpt.config;
         let kind = *c
             .layer_kinds
             .get(layer)
-            .ok_or_else(|| InferError::Shape(format!("couche {layer} absente")))?;
+            .ok_or_else(|| InferError::Shape(format!("layer {layer} missing")))?;
         let mut cache = LayerCache::new(c, kind);
         self.layer_with(
             layer,
@@ -222,7 +224,7 @@ impl OlalaReference {
         )
     }
 
-    /// [`Self::layer`] avec `q/k/v` bf16 imposés et bascules d'arrondi comptées.
+    /// [`Self::layer`] with forced bf16 `q/k/v` and rounding flips counted.
     #[cfg(test)]
     pub(super) fn layer_forced(
         &self,
@@ -278,12 +280,12 @@ impl OlalaReference {
         self.finish_layer(layer, x, &y)
     }
 
-    /// Fin du bloc `layer` après le mélangeur : géodésique, MoE, géodésique,
-    /// à partir de l'entrée `x` et de la sortie `y` du mélangeur (`[T, hidden]`).
+    /// End of block `layer` after the mixer: geodesic, MoE, geodesic,
+    /// starting from the input `x` and the mixer output `y` (`[T, hidden]`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur forme ou lecture.
+    /// Returns an error on a shape mismatch or read failure.
     pub(crate) fn finish_layer(
         &self,
         layer: usize,
@@ -314,7 +316,7 @@ impl OlalaReference {
         })
     }
 
-    /// MoE de la couche `layer` sur `x` `[T, hidden]`.
+    /// MoE of layer `layer` on `x` `[T, hidden]`.
     pub(super) fn mlp(&self, layer: usize, x: &Tensor) -> Result<MoeOutput> {
         let c = &self.ckpt.config;
         let m = format!("model.layers.{layer}.mlp.");
@@ -339,12 +341,12 @@ impl OlalaReference {
         })
     }
 
-    /// États cachés `[embeddings, sortie couche 0, …, sortie finale]`, comme
-    /// `output_hidden_states` (sans `final_norm`).
+    /// Hidden states `[embeddings, layer 0 output, …, final output]`, like
+    /// `output_hidden_states` (without `final_norm`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur token invalide ou lecture.
+    /// Returns an error on an invalid token or read failure.
     pub fn hidden_states(&self, ids: &[usize]) -> Result<Vec<Tensor>> {
         let mut states = vec![self.embed(ids)?];
         for layer in 0..self.ckpt.config.layer_kinds.len() {
@@ -354,11 +356,11 @@ impl OlalaReference {
         Ok(states)
     }
 
-    /// Logits `[n, vocab]` des lignes de `hidden` `[n, hidden]`.
+    /// Logits `[n, vocab]` of the rows of `hidden` `[n, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur forme ou lecture.
+    /// Returns an error on a shape mismatch or read failure.
     pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
         let (rows, _) = hidden.as_matrix()?;
         let vocab = self.ckpt.config.vocab;
@@ -373,26 +375,26 @@ impl OlalaReference {
         Tensor::from_vec(vec![rows, vocab], out)
     }
 
-    /// Ajoute `ids` au cache (prefill si plusieurs, decode si un seul) et
-    /// renvoie le résiduel final `[T, hidden]` de ces tokens.
+    /// Appends `ids` to the cache (prefill if several, decode if one) and
+    /// returns the final residual `[T, hidden]` of these tokens.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur séquence vide, token invalide, cache d'une autre
-    /// config ou lecture.
+    /// Returns an error on an empty sequence, an invalid token, a cache from another
+    /// config or a read failure.
     pub fn forward_cached(&self, cache: &mut OlalaCache, ids: &[usize]) -> Result<Tensor> {
         self.forward_cached_with(cache, ids, &mut |_, _, cpu| cpu())
     }
 
-    /// [`Self::forward_cached`] dont le mélangeur de chaque couche passe par
-    /// `hook(couche, entrée, mélangeur CPU)`, qui renvoie la sortie du
-    /// mélangeur (après `mixer_proj`) : chemin GPU hybride ou observation.
-    /// Une couche dont le crochet n'appelle pas le mélangeur CPU laisse son
-    /// cache CPU intact.
+    /// [`Self::forward_cached`] whose per-layer mixer goes through
+    /// `hook(layer, input, CPU mixer)`, which returns the mixer output
+    /// (after `mixer_proj`): hybrid GPU path or observation.
+    /// A layer whose hook does not call the CPU mixer leaves its
+    /// CPU cache untouched.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::forward_cached`], plus celles du crochet.
+    /// Same errors as [`Self::forward_cached`], plus those of the hook.
     pub(crate) fn forward_cached_with(
         &self,
         cache: &mut OlalaCache,
@@ -401,10 +403,10 @@ impl OlalaReference {
     ) -> Result<Tensor> {
         let c = &self.ckpt.config;
         if ids.is_empty() {
-            return Err(InferError::Shape("séquence vide".into()));
+            return Err(InferError::Shape("empty sequence".into()));
         }
         if cache.layers.len() != c.layer_kinds.len() {
-            return Err(InferError::Shape("cache d'une autre config".into()));
+            return Err(InferError::Shape("cache from another config".into()));
         }
         let mut x = self.embed(ids)?;
         for (layer, state) in cache.layers.iter_mut().enumerate() {
@@ -423,12 +425,12 @@ impl OlalaReference {
         Ok(x)
     }
 
-    /// Génération gloutonne de `steps` tokens avec cache : prefill de `ids`
-    /// puis un pas de decode par token.
+    /// Greedy generation of `steps` tokens with cache: prefill of `ids`
+    /// then one decode step per token.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur séquence vide, token invalide ou lecture.
+    /// Returns an error on an empty sequence, an invalid token or a read failure.
     pub fn greedy_cached(&self, ids: &[usize], steps: usize) -> Result<Vec<usize>> {
         let mut cache = OlalaCache::new(&self.ckpt.config);
         let mut out = Vec::with_capacity(steps);
@@ -446,27 +448,27 @@ impl OlalaReference {
         Ok(out)
     }
 
-    /// Logits du dernier token.
+    /// Logits of the last token.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur token invalide ou lecture.
+    /// Returns an error on an invalid token or read failure.
     pub fn last_logits(&self, ids: &[usize]) -> Result<Vec<f32>> {
         let states = self.hidden_states(ids)?;
         let last = states
             .last()
             .and_then(|h| h.last_row().ok())
-            .ok_or_else(|| InferError::Shape("séquence vide".into()))?;
+            .ok_or_else(|| InferError::Shape("empty sequence".into()))?;
         Ok(self
             .logits(&Tensor::from_vec(vec![1, last.len()], last.to_vec())?)?
             .into_data())
     }
 
-    /// Génération gloutonne de `steps` tokens, forward complet à chaque pas.
+    /// Greedy generation of `steps` tokens, full forward at each step.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur token invalide ou lecture.
+    /// Returns an error on an invalid token or read failure.
     pub fn greedy(&self, ids: &[usize], steps: usize) -> Result<Vec<usize>> {
         let mut seq = ids.to_vec();
         for _ in 0..steps {

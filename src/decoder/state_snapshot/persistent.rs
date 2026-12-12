@@ -1,4 +1,4 @@
-//! Second niveau disque : une écriture en vol, publication atomique et LRU prioritaire.
+//! Second disk level: one write in flight, atomic publication and priority LRU.
 use super::*;
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
@@ -14,13 +14,13 @@ thread_local! {
     static SESSION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Isole les instantanés persistants d'une requête par hash de session.
+/// Isolates a request's persistent snapshots by session hash.
 pub struct PrefixDiskSession {
     previous: String,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl PrefixDiskSession {
-    /// Entre dans la session ; aucune valeur réseau n'est utilisée comme chemin.
+    /// Enters the session; no network value is used as a path.
     pub fn enter(session: Option<&str>) -> Self {
         let hash = storage::digest(session.unwrap_or_default().as_bytes());
         Self {
@@ -35,30 +35,30 @@ impl Drop for PrefixDiskSession {
     }
 }
 
-/// Active le cache persistant avant le chargement des modèles. Le répertoire
-/// dédié doit être privé ; un verrou OS exclut les autres processus.
+/// Enables the persistent cache before the models load. The dedicated
+/// directory must be private; an OS lock excludes other processes.
 ///
 /// # Errors
-/// Refuse un budget nul, un répertoire partagé ou une seconde initialisation.
+/// Rejects a zero budget, a shared directory or a second initialization.
 pub fn configure_prefix_disk_cache(root: &Path, budget: u64, priority_tokens: usize) -> Result<()> {
     let store = Store::open(root, budget, priority_tokens)?;
     STORE
         .set(store)
-        .map_err(|_| invalid("cache SSD déjà initialisé"))
+        .map_err(|_| invalid("SSD cache already initialized"))
 }
 
-/// Attend explicitement la publication en cours, pour arrêt contrôlé ou mesure.
-/// La génération normale n'appelle jamais cette barrière.
+/// Explicitly waits for the publication in progress, for a controlled shutdown or a measurement.
+/// Normal generation never calls this barrier.
 ///
 /// # Errors
-/// Renvoie une erreur si le délai est dépassé. Les erreurs d'écriture sont
-/// journalisées ; seule une relecture confirme la présence d'une entrée.
+/// Returns an error if the deadline is exceeded. Write errors are
+/// logged; only a read-back confirms that an entry is present.
 pub fn flush_prefix_disk_cache(timeout: std::time::Duration) -> Result<()> {
     let started = Instant::now();
     if let Some(store) = STORE.get() {
         while store.busy.load(Ordering::Acquire) {
             if started.elapsed() >= timeout {
-                return Err(invalid("attente de publication SSD expirée"));
+                return Err(invalid("SSD publication wait timed out"));
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -180,7 +180,7 @@ impl Store {
     fn open(root: &Path, budget: u64, priority_tokens: usize) -> Result<Self> {
         let staging_limit = crate::runtime_flags::serve_prefix_ssd_staging_bytes()?;
         if budget == 0 {
-            return Err(invalid("budget SSD nul"));
+            return Err(invalid("zero SSD budget"));
         }
         #[cfg(unix)]
         {
@@ -194,7 +194,7 @@ impl Store {
                 || io(root, fs::metadata(root))?.permissions().mode() & 0o077 != 0
             {
                 return Err(invalid(
-                    "répertoire SSD requis privé (chmod 700), sans lien symbolique",
+                    "SSD directory must be private (chmod 700), with no symlink",
                 ));
             }
         }
@@ -203,7 +203,7 @@ impl Store {
         let root = io(root, fs::canonicalize(root))?;
         let lock_path = root.join("cache.lock");
         if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
-            return Err(invalid("verrou SSD non régulier"));
+            return Err(invalid("SSD lock is not a regular file"));
         }
         let lock = io(
             &lock_path,
@@ -302,7 +302,7 @@ impl Store {
                             .and_then(|()| {
                                 worker_disk
                                     .lock()
-                                    .map_err(|_| invalid("verrou SSD empoisonné"))
+                                    .map_err(|_| invalid("SSD lock poisoned"))
                                     .and_then(|mut disk| disk.write(&worker_root, budget, &job))
                             });
                         match result {
@@ -328,7 +328,7 @@ impl Store {
             disk,
         })
     }
-    /// Vérifie disque et RAM avant le premier blit ou clone de données.
+    /// Checks disk and RAM before the first blit or data clone.
     pub(super) fn admit_staging(
         &self,
         request: &Request,
@@ -353,14 +353,14 @@ impl Store {
             let disk = self
                 .disk
                 .try_lock()
-                .map_err(|_| invalid("index SSD occupé"))?;
+                .map_err(|_| invalid("SSD index busy"))?;
             let protected = disk
                 .entries
                 .iter()
                 .filter(|entry| entry.priority)
                 .fold(0u64, |sum, entry| sum.saturating_add(entry.bytes));
-            // Le worker évince avant de publier : ces octets seront disponibles
-            // sans staging supplémentaire. Respecter sa protection des priorités.
+            // The worker evicts before publishing: these bytes will be available
+            // without extra staging. Respect its priority protection.
             let priority = request.key.tokens <= self.priority_tokens;
             let reclaimable = disk
                 .entries
@@ -377,7 +377,7 @@ impl Store {
             if request.key.tokens > self.priority_tokens
                 && protected.saturating_add(disk_bytes) > self.budget
             {
-                return Err(invalid("budget réservé aux préfixes prioritaires"));
+                return Err(invalid("budget reserved for priority prefixes"));
             }
         }
         self.memory_guard
@@ -398,7 +398,7 @@ impl Store {
         lengths.dedup();
         lengths
     }
-    /// Consulté avant l'estimation et avant toute copie de données.
+    /// Consulted before the estimate and before any data copy.
     pub(super) fn skip_save(&self, request: &Request) -> bool {
         let Ok(mut disk) = self.disk.try_lock() else {
             return true;
@@ -438,11 +438,11 @@ impl Store {
             .root
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| invalid("clé SSD invalide"))?
+            .ok_or_else(|| invalid("invalid SSD key"))?
             .to_owned();
         self.tx
             .as_ref()
-            .ok_or_else(|| invalid("worker arrêté"))?
+            .ok_or_else(|| invalid("worker stopped"))?
             .try_send(Job {
                 name,
                 tokens: request.key.tokens,
@@ -451,10 +451,10 @@ impl Store {
                 _permit: permit,
                 _memory: memory,
             })
-            .map_err(|_| invalid("file SSD occupée"))
+            .map_err(|_| invalid("SSD queue busy"))
     }
     pub(super) fn read(&self, model: &CausalDecoder, request: &Request) -> Option<State> {
-        // Une écriture ne fait jamais attendre le moteur ; ce passage repart à froid.
+        // A write never makes the engine wait; this pass restarts cold.
         let mut disk = self.disk.try_lock().ok()?;
         let index = disk
             .entries
@@ -463,7 +463,7 @@ impl Store {
         let start = Instant::now();
         let result = tree_bytes(&request.root).and_then(|bytes| {
             if bytes > self.budget {
-                return Err(invalid("entrée SSD agrandie au-delà du budget"));
+                return Err(invalid("SSD entry grew beyond the budget"));
             }
             verify_manifest(&request.root).and_then(|_| model.snapshot_read(request))
         });
@@ -482,15 +482,15 @@ impl Store {
                 Some(state)
             }
             Err(error) => {
-                // Une E/S transitoire ou un manque de ressources ne prouve pas
-                // une corruption ; un fichier absent rend l'entrée inutilisable.
-                // Garder l'entrée comptée permet une reprise après rétablissement.
+                // A transient I/O error or a lack of resources does not prove
+                // a corruption; a missing file makes the entry unusable.
+                // Keeping the entry counted allows a resume after recovery.
                 if !invalidates_entry(&error) {
                     eprintln!("prefix_ssd read_deferred: {error}");
                     return None;
                 }
                 if let Err(cleanup) = remove(&disk.entries[index].path) {
-                    // Les octets restent comptés si le disque refuse la suppression.
+                    // The bytes stay counted if the disk refuses the removal.
                     eprintln!("prefix_ssd cleanup_refused: {cleanup}");
                 } else {
                     disk.entries.remove(index);
@@ -511,7 +511,7 @@ impl Drop for Store {
 }
 impl Drop for Disk {
     fn drop(&mut self) {
-        // Libère aussi le verrou si un fork concurrent a brièvement hérité du fd.
+        // Also releases the lock if a concurrent fork briefly inherited the fd.
         let _ = FileExt::unlock(&self._lock);
     }
 }
@@ -555,7 +555,7 @@ impl Disk {
                 .first()
                 .is_none_or(|entry| incoming > 0 && entry.priority && !priority)
             {
-                return Err(invalid("budget réservé aux préfixes prioritaires"));
+                return Err(invalid("budget reserved for priority prefixes"));
             }
             remove(&self.entries[0].path)?;
             self.entries.remove(0);
@@ -571,7 +571,7 @@ impl Disk {
     }
     fn write_inner(&mut self, root: &Path, budget: u64, job: &Job) -> Result<()> {
         if self.write_failed {
-            return Err(invalid("écrivain SSD arrêté après erreur de publication"));
+            return Err(invalid("SSD writer stopped after a publication error"));
         }
         let path = root.join(&job.name);
         if self.entries.iter().any(|entry| entry.path == path) {
@@ -579,7 +579,7 @@ impl Disk {
         }
         let bytes = job.payload.bytes();
         if bytes > budget {
-            return Err(invalid("entrée plus grande que le budget SSD"));
+            return Err(invalid("entry larger than the SSD budget"));
         }
         self.evict(budget, bytes, job.priority)?;
         let pending = root.join("pending");
@@ -607,8 +607,8 @@ impl Disk {
             Ok(())
         })();
         if result.is_err() {
-            // Un fsync du parent peut échouer après rename. Ne pas oublier ces
-            // octets puis dépasser le budget lors d'une publication suivante.
+            // A parent fsync can fail after the rename. Do not forget these
+            // bytes and then exceed the budget on a later publication.
             self.write_failed = true;
             if pending.exists() {
                 let _ = remove(&pending);
@@ -628,8 +628,8 @@ impl Disk {
         Ok(())
     }
 }
-/// Seules les erreurs structurelles/incompatibilités invalident les octets.
-/// Une erreur JSON de lecture peut elle-même encapsuler une E/S transitoire.
+/// Only structural errors and incompatibilities invalidate the bytes.
+/// A JSON read error can itself wrap a transient I/O error.
 fn invalidates_entry(error: &InferError) -> bool {
     match error {
         InferError::Config(_) | InferError::Shape(_) | InferError::Dimension(_) => true,
@@ -641,13 +641,13 @@ fn invalidates_entry(error: &InferError) -> bool {
 
 fn check_staging_limits(disk: u64, ram: u64, budget: u64, staging: u64, free: u64) -> Result<()> {
     if disk > budget {
-        return Err(invalid("entrée plus grande que le budget SSD"));
+        return Err(invalid("entry larger than the SSD budget"));
     }
     if disk > free {
-        return Err(invalid("espace libre SSD insuffisant"));
+        return Err(invalid("insufficient SSD free space"));
     }
     if ram > staging {
-        return Err(invalid("plafond RAM de staging SSD dépassé"));
+        return Err(invalid("SSD staging RAM cap exceeded"));
     }
     Ok(())
 }
@@ -672,8 +672,8 @@ fn sync_dir(path: &Path) -> Result<()> {
     }
 }
 fn discard_startup_entry(path: &Path) {
-    // Un résidu inutilisable ne doit pas empêcher le démarrage du serveur.
-    // L'appelant l'exclut de l'index même si son nettoyage est refusé.
+    // An unusable leftover must not prevent the server from starting.
+    // The caller excludes it from the index even if its cleanup is refused.
     if let Err(error) = remove(path) {
         eprintln!("prefix_ssd cleanup_refused: {error}");
     }
@@ -686,20 +686,20 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 fn tree_bytes(path: &Path) -> Result<u64> {
-    // Profondeur fixe : entrée / génération / blobs. Aucun lien n'est suivi.
+    // Fixed depth: entry / generation / blobs. No link is followed.
     fn walk(path: &Path, depth: usize) -> Result<u64> {
         let metadata = io(path, fs::symlink_metadata(path))?;
         if metadata.is_file() {
             return Ok(metadata.len());
         }
         if !metadata.is_dir() || depth == 0 {
-            return Err(invalid("arbre SSD invalide"));
+            return Err(invalid("invalid SSD tree"));
         }
         io(path, fs::read_dir(path))?.try_fold(0u64, |total, item| {
             let item = io(path, item)?;
             total
                 .checked_add(walk(&item.path(), depth - 1)?)
-                .ok_or_else(|| invalid("budget SSD débordé"))
+                .ok_or_else(|| invalid("SSD budget overflowed"))
         })
     }
     walk(path, 2)
@@ -710,7 +710,7 @@ fn verify_manifest(root: &Path) -> Result<Manifest> {
         let path = root.join(name);
         let meta = io(&path, fs::symlink_metadata(&path))?;
         if !meta.is_file() || meta.len() > cap {
-            return Err(invalid("en-tête SSD invalide"));
+            return Err(invalid("invalid SSD header"));
         }
         let mut bytes = Vec::new();
         io(&path, File::open(&path))?
@@ -718,13 +718,13 @@ fn verify_manifest(root: &Path) -> Result<Manifest> {
             .read_to_end(&mut bytes)
             .map_err(|e| invalid(e.to_string()))?;
         if bytes.len() as u64 > cap {
-            return Err(invalid("en-tête SSD agrandi"));
+            return Err(invalid("SSD header grew"));
         }
         Ok(bytes)
     };
     let bytes = read("manifest.json", MAX_MANIFEST_BYTES)?;
     if storage::digest(&bytes).as_bytes() != read("manifest.sha256", 64)? {
-        return Err(invalid("checksum du manifeste SSD incorrect"));
+        return Err(invalid("incorrect SSD manifest checksum"));
     }
     serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))
 }

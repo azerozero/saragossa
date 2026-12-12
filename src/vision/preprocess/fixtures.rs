@@ -1,4 +1,4 @@
-//! Portes CPU exécutées sur les sorties indépendantes Python/PIL versionnées.
+//! CPU gates run on the versioned independent Python/PIL outputs.
 
 use super::*;
 use serde::Deserialize;
@@ -98,9 +98,7 @@ fn normalized_levels() -> Vec<f32> {
     assert_eq!(data.len(), 256 * 4);
     assert_eq!(sha256(&data), manifest().normalized_sha256);
     data.chunks_exact(4)
-        .map(|bytes| {
-            f32::from_le_bytes(bytes.try_into().expect("invariant: chunk de quatre octets"))
-        })
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("invariant: four-byte chunk")))
         .collect()
 }
 
@@ -153,7 +151,7 @@ fn vision_normalized_no_resize_fixtures_pass_f32_gate() -> Result<()> {
                 }
             }
         }
-        eprintln!("{} normalisé: max_abs={max_error:e}", fixture.name);
+        eprintln!("{} normalized: max_abs={max_error:e}", fixture.name);
         assert!(max_error <= 1e-6, "{}", fixture.name);
     }
     assert_eq!(count, 5);
@@ -193,9 +191,9 @@ fn vision_bicubic_passes_uint8_gate_on_twelve_python_fixtures() -> Result<()> {
             assert_eq!(actual.pixels(), input.pixels());
             assert_eq!(error, 0, "{}", fixture.name);
         } else {
-            // Information seulement : PIL (22 bits) diffère de torchvision
-            // (poids int16), qui fait foi ; voir le test torchvision.
-            eprintln!("{} PIL informatif: {error}", fixture.name);
+            // Information only: PIL (22 bits) differs from torchvision
+            // (int16 weights), which is authoritative; see the torchvision test.
+            eprintln!("{} PIL informative: {error}", fixture.name);
         }
     }
     Ok(())
@@ -216,7 +214,7 @@ fn vision_bicubic_antialiases_strong_reduction_and_handles_single_pixel_axes() -
             .map(|(&a, &b)| a.abs_diff(b))
             .max()
             .unwrap();
-        // Information seulement : torchvision fait foi pour ces sondes.
+        // Information only: torchvision is authoritative for these probes.
         eprintln!("{} PIL informatif: max_abs_uint8={error}", fixture.name);
     }
     Ok(())
@@ -246,18 +244,18 @@ fn vision_bicubic_matches_torchvision_with_documented_uint8_tolerance() -> Resul
         eprintln!("{} torchvision: max_abs_uint8={error}", fixture.name);
         maximum = maximum.max(error);
         if fixture.resized == [fixture.height, fixture.width] {
-            assert_eq!(error, 0, "{} sans resize", fixture.name);
+            assert_eq!(error, 0, "{} without resize", fixture.name);
         }
     }
     eprintln!(
         "torchvision global: max_abs_uint8={maximum}, max_abs_01={}",
         f64::from(maximum) / 255.0
     );
-    // La porte de vision-spec.md est d'un niveau uint8 ; l'égalité exacte est
-    // atteinte avec les poids int16 de torchvision et reste exigée.
+    // The vision-spec.md gate is one uint8 level; exact equality is
+    // reached with torchvision's int16 weights and is still required.
     assert!(
         maximum == 0,
-        "écart torchvision: {maximum} niveaux uint8, maximum autorisé: 0"
+        "torchvision gap: {maximum} uint8 levels, maximum allowed: 0"
     );
     Ok(())
 }
@@ -289,8 +287,8 @@ fn vision_preprocess_matches_python_patch_order_and_numeric_gates() -> Result<()
         let mut expected_hash = Sha256::new();
         let mut max_f32_error = 0_f32;
         let mut max_uint8_error = 0_u8;
-        // Parcours inverse de la matrice aplatie ; le SHA final valide ce
-        // décodage des indices contre la permutation indépendante PyTorch.
+        // Reverse walk of the flattened matrix; the final SHA validates this
+        // index decoding against the independent PyTorch permutation.
         for (index, &value) in actual.pixel_values.iter().enumerate() {
             assert!(value.is_finite());
             let patch = index / 1536;
@@ -313,7 +311,7 @@ fn vision_preprocess_matches_python_patch_order_and_numeric_gates() -> Result<()
             .collect();
         assert_eq!(
             hash, fixture.patches_sha256,
-            "{}: ordre des patchs",
+            "{}: patch order",
             fixture.name
         );
         if fixture.resized == [fixture.height, fixture.width] {
@@ -321,7 +319,7 @@ fn vision_preprocess_matches_python_patch_order_and_numeric_gates() -> Result<()
             assert!(max_f32_error <= 1e-6, "{}", fixture.name);
         } else {
             eprintln!("{} patchs: max_abs_uint8={max_uint8_error}", fixture.name);
-            // Les captures PIL sont informatives, seule torchvision est une porte.
+            // PIL captures are informative, only torchvision is a gate.
             if gated {
                 assert!(max_uint8_error <= 1, "{}", fixture.name);
             }

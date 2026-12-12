@@ -1,4 +1,4 @@
-//! Contrôle intégral des tailles avant la première lecture/allocation de blob.
+//! Full size check before the first blob read or allocation.
 use super::*;
 
 fn product(values: &[usize]) -> Result<usize> {
@@ -18,7 +18,7 @@ impl Budget {
         self.maximum = self
             .maximum
             .checked_add(product(&[elements, 4])?)
-            .ok_or_else(|| invalid("budget cumulé trop grand"))?;
+            .ok_or_else(|| invalid("cumulative budget too large"))?;
         Ok(())
     }
     fn blob(&mut self, blob: &Blob, dtype: BlobDtype, elements: usize) -> Result<()> {
@@ -26,9 +26,9 @@ impl Budget {
         self.used = self
             .used
             .checked_add(blob.bytes)
-            .ok_or_else(|| invalid("taille cumulée trop grande"))?;
+            .ok_or_else(|| invalid("cumulative size too large"))?;
         if self.used > self.maximum {
-            return Err(invalid("budget cumulé dépassé"));
+            return Err(invalid("cumulative budget exceeded"));
         }
         Ok(())
     }
@@ -42,7 +42,7 @@ impl Rows {
             || self.base > expected
             || !self.base.is_multiple_of(dim)
         {
-            return Err(invalid("géométrie KV différente du modèle/prompt"));
+            return Err(invalid("KV geometry differs from the model/prompt"));
         }
         budget.allow(expected)?;
         let mut remaining = expected - self.base;
@@ -50,12 +50,12 @@ impl Rows {
             let width = blob.dtype.width();
             let row_bytes = product(&[dim, width])?;
             if blob.bytes == 0 || blob.bytes % row_bytes != 0 {
-                return Err(invalid("segment KV sans lignes entières"));
+                return Err(invalid("KV segment without whole rows"));
             }
             let elements = blob.bytes / width;
             remaining = remaining
                 .checked_sub(elements)
-                .ok_or_else(|| invalid("segment KV dépasse les dimensions attendues"))?;
+                .ok_or_else(|| invalid("KV segment exceeds the expected dimensions"))?;
             budget.blob(blob, blob.dtype, elements)?;
         }
         if remaining != 0 {
@@ -68,7 +68,7 @@ impl Rows {
 impl Dense {
     fn validate(&self, shape: &[usize], budget: &mut Budget) -> Result<()> {
         if self.shape != shape {
-            return Err(invalid("forme du tenseur différente du modèle/prompt"));
+            return Err(invalid("tensor shape differs from the model/prompt"));
         }
         let elements = product(shape)?;
         budget.allow(elements)?;
@@ -79,19 +79,19 @@ impl Dense {
 impl Layer {
     fn validate_full(&self, tokens: usize, dim: usize, budget: &mut Budget) -> Result<()> {
         if self.kv_dim != Some(dim) && !(tokens == 0 && self.kv_dim.is_none()) {
-            return Err(invalid("largeur KV différente du modèle"));
+            return Err(invalid("KV width differs from the model"));
         }
         self.keys.validate(tokens, dim, budget)?;
         self.values.validate(tokens, dim, budget)?;
         if self.keys.base != self.values.base || self.conv_dim.is_some() || self.ssm_shape.is_some()
         {
-            return Err(invalid("état full-attention incohérent"));
+            return Err(invalid("inconsistent full-attention state"));
         }
         budget.blob(&self.conv, BlobDtype::F32, 0)?;
         budget.blob(&self.ssm, BlobDtype::F32, 0)?;
         #[cfg(gpu_metal)]
         if self.metal.is_some() {
-            return Err(invalid("état linéaire sur full-attention"));
+            return Err(invalid("linear state on a full-attention layer"));
         }
         Ok(())
     }
@@ -100,7 +100,7 @@ impl Layer {
         self.keys.validate(0, 1, budget)?;
         self.values.validate(0, 1, budget)?;
         if self.kv_dim.is_some() {
-            return Err(invalid("KV sur couche linéaire"));
+            return Err(invalid("KV on a linear layer"));
         }
         let conv_dim = config.conv_dim()?;
         let ssm_shape = (
@@ -118,7 +118,7 @@ impl Layer {
             if !gpu.layout.matches_config(config)
                 || (gpu.layout.conv_len != short && gpu.layout.conv_len != _full)
             {
-                return Err(invalid("géométrie linéaire Metal différente du modèle"));
+                return Err(invalid("Metal linear geometry differs from the model"));
             }
             budget.allow(_full)?;
             budget.allow(ssm)?;
@@ -145,7 +145,7 @@ impl Layer {
             budget.blob(&self.ssm, BlobDtype::F32, 0)?;
         } else {
             if self.conv_dim != Some(conv_dim) || self.ssm_shape != Some(ssm_shape) {
-                return Err(invalid("géométrie récurrente CPU incohérente"));
+                return Err(invalid("inconsistent CPU recurrent geometry"));
             }
             budget.blob(&self.conv, BlobDtype::F32, short)?;
             budget.blob(&self.ssm, BlobDtype::F32, ssm)?;
@@ -164,7 +164,7 @@ impl Manifest {
             None if self.rope_delta == 0 => {}
             _ => {
                 return Err(invalid(
-                    "delta RoPE incompatible avec le contexte positionnel",
+                    "RoPE delta incompatible with the positional context",
                 ))
             }
         }
@@ -178,7 +178,7 @@ impl Manifest {
                         .shape()
                         .first()
                         .copied()
-                        .ok_or_else(|| invalid("projection K sans dimension"))?;
+                        .ok_or_else(|| invalid("K projection without dimension"))?;
                     layer.validate_full(tokens, dim, &mut budget)?;
                 }
                 AttentionBlock::Linear(_) => {
@@ -192,7 +192,7 @@ impl Manifest {
             let head = model
                 .mtp
                 .as_ref()
-                .ok_or_else(|| invalid("historique sans tête MTP"))?;
+                .ok_or_else(|| invalid("history without an MTP head"))?;
             let dim = head
                 .layer
                 .attention
@@ -201,20 +201,20 @@ impl Manifest {
                 .shape()
                 .first()
                 .copied()
-                .ok_or_else(|| invalid("projection MTP sans dimension"))?;
+                .ok_or_else(|| invalid("MTP projection without dimension"))?;
             history.validate_full(tokens.saturating_sub(1), dim, &mut budget)?;
         }
         if let Some(capture) = &self.captures {
             let rows = tokens
                 .checked_sub(capture.from)
-                .ok_or_else(|| invalid("base des captures hors prompt"))?;
+                .ok_or_else(|| invalid("capture base outside the prompt"))?;
             if capture.layer_ids.is_empty()
                 || capture.layer_ids.len() > model.layers.len()
                 || capture.layer_ids.iter().enumerate().any(|(i, &id)| {
                     id >= model.layers.len() || capture.layer_ids[..i].contains(&id)
                 })
             {
-                return Err(invalid("couches des captures invalides"));
+                return Err(invalid("invalid capture layers"));
             }
             let cols = product(&[capture.layer_ids.len(), hidden])?;
             capture.hidden.validate(&[rows, cols], &mut budget)?;
