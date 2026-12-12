@@ -408,7 +408,7 @@ impl Profile {
             r(
                 "serve.power_watts",
                 None,
-                "30",
+                "30 (quiet/auto), none (guarded)",
                 s.power_watts.map(|v| v.to_string()),
             ),
             r(
