@@ -1,2 +1,2 @@
-//! Parseur partagé avec les consommateurs et les cibles fuzz.
+//! Parser shared with consumers and fuzz targets.
 pub(super) use saragossa::sse::SseParser;

@@ -1,4 +1,4 @@
-//! Tenseur CPU dense en f32 et opérations de base.
+//! Dense f32 CPU tensor and basic operations.
 
 use crate::error::{InferError, Result};
 use rayon::prelude::*;
@@ -8,44 +8,44 @@ const PARALLEL_MATMUL_INNER_THRESHOLD: usize = 128;
 const PARALLEL_MAP_THRESHOLD: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq)]
-/// Stocke un tenseur dense CPU avec forme explicite.
+/// Dense CPU tensor with an explicit shape.
 pub struct Tensor {
     shape: Vec<usize>,
     data: Vec<f32>,
 }
 
 impl Tensor {
-    /// Construit un tenseur depuis sa forme et ses données.
+    /// Builds a tensor from its shape and data.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme ne correspond pas aux données.
+    /// Returns an error if the shape does not match the data.
     pub fn from_vec(shape: impl Into<Vec<usize>>, data: Vec<f32>) -> Result<Self> {
         let shape = shape.into();
         let expected = element_count(&shape)?;
         if expected != data.len() {
             return Err(InferError::Shape(format!(
-                "shape={shape:?} attend {expected} éléments, reçu {}",
+                "shape={shape:?} expects {expected} elements, got {}",
                 data.len()
             )));
         }
         Ok(Self { shape, data })
     }
 
-    /// Construit une ligne `[1, n]` depuis des données contiguës.
+    /// Builds a `[1, n]` row from contiguous data.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le calcul de forme déborde.
+    /// Returns an error if the shape computation overflows.
     pub fn row(data: Vec<f32>) -> Result<Self> {
         Self::from_vec(vec![1, data.len()], data)
     }
 
-    /// Construit un tenseur rempli de zéros.
+    /// Builds a zero-filled tensor.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le nombre d'éléments déborde.
+    /// Returns an error if the element count overflows.
     pub fn zeros(shape: impl Into<Vec<usize>>) -> Result<Self> {
         let shape = shape.into();
         let len = element_count(&shape)?;
@@ -56,109 +56,109 @@ impl Tensor {
     }
 
     #[must_use]
-    /// Renvoie la forme du tenseur.
+    /// Returns the tensor shape.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
     #[must_use]
-    /// Renvoie les données contiguës du tenseur.
+    /// Returns the contiguous tensor data.
     pub fn data(&self) -> &[f32] {
         &self.data
     }
 
-    /// Libère les données CPU tout en conservant la forme du tenseur.
+    /// Frees the CPU data while keeping the tensor shape.
     ///
-    /// Réservé aux poids déjà copiés dans des buffers Metal résidents.
+    /// Reserved for weights already copied into resident Metal buffers.
     pub(crate) fn release_data(&mut self) -> usize {
         std::mem::take(&mut self.data).len()
     }
 
     #[must_use]
-    /// Renvoie le nombre d'éléments.
+    /// Returns the element count.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
-    /// Octets retenus par les données, y compris la capacité inutilisée.
+    /// Bytes retained by the data, including unused capacity.
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.data.capacity() * size_of::<f32>()
     }
 
     #[must_use]
-    /// Indique si le tenseur ne contient aucun élément.
+    /// Tells whether the tensor has no elements.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
     #[must_use]
-    /// Renvoie le rang du tenseur.
+    /// Returns the tensor rank.
     pub fn rank(&self) -> usize {
         self.shape.len()
     }
 
-    /// Interprète la forme comme une matrice.
+    /// Interprets the shape as a matrix.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tenseur n'est pas de rang 2.
+    /// Returns an error if the tensor is not rank 2.
     pub fn as_matrix(&self) -> Result<(usize, usize)> {
         match self.shape.as_slice() {
             [rows, cols] => Ok((*rows, *cols)),
             _ => Err(InferError::Dimension(format!(
-                "tensor attendu rang 2, reçu {:?}",
+                "tensor expected rank 2, got {:?}",
                 self.shape
             ))),
         }
     }
 
-    /// Interprète le tenseur comme une ligne unique.
+    /// Interprets the tensor as a single row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme n'est pas `[1, n]`.
+    /// Returns an error if the shape is not `[1, n]`.
     pub fn as_row(&self) -> Result<&[f32]> {
         match self.shape.as_slice() {
             [1, _] => Ok(&self.data),
             _ => Err(InferError::Dimension(format!(
-                "ligne attendue [1, n], reçu {:?}",
+                "row expected [1, n], got {:?}",
                 self.shape
             ))),
         }
     }
 
-    /// Renvoie une tranche sur une ligne de matrice.
+    /// Returns a slice of one matrix row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le rang ou l'indice de ligne est invalide.
+    /// Returns an error if the rank or the row index is invalid.
     pub fn row_slice(&self, row: usize) -> Result<&[f32]> {
         let (rows, cols) = self.as_matrix()?;
         if row >= rows {
             return Err(InferError::Dimension(format!(
-                "row {row} hors bornes pour {rows} lignes"
+                "row {row} out of bounds for {rows} rows"
             )));
         }
         let start = row * cols;
         Ok(&self.data[start..start + cols])
     }
 
-    /// Renvoie la dernière ligne d'une matrice.
+    /// Returns the last row of a matrix.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tenseur n'est pas une matrice non vide.
+    /// Returns an error if the tensor is not a non-empty matrix.
     pub fn last_row(&self) -> Result<&[f32]> {
         let (rows, _) = self.as_matrix()?;
         if rows == 0 {
             return Err(InferError::Dimension(
-                "last_row sur matrice sans ligne".to_string(),
+                "last_row on a matrix without rows".to_string(),
             ));
         }
         self.row_slice(rows - 1)
     }
 
-    /// Applique une transformation élément par élément.
+    /// Applies a transformation elementwise.
     pub fn map(&self, mut f: impl FnMut(f32) -> f32) -> Self {
         Self {
             shape: self.shape.clone(),
@@ -166,9 +166,9 @@ impl Tensor {
         }
     }
 
-    /// Applique une transformation élément par élément, parallélisée au-delà d'un
-    /// seuil (l'ordre élément par élément est indifférent ⇒ byte-identique au
-    /// séquentiel). Pour les grands tenseurs (GELU encodeur `[1500,5120]`).
+    /// Applies a transformation elementwise, parallelized above a
+    /// threshold (element order does not matter, so the result is byte-identical
+    /// to the sequential one). For large tensors (GELU encoder `[1500,5120]`).
     pub fn par_map(&self, f: impl Fn(f32) -> f32 + Send + Sync) -> Self {
         let data = if self.data.len() >= PARALLEL_MAP_THRESHOLD {
             self.data.par_iter().copied().map(f).collect()
@@ -181,11 +181,11 @@ impl Tensor {
         }
     }
 
-    /// Additionne deux tenseurs de même forme.
+    /// Adds two tensors of the same shape.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes diffèrent.
+    /// Returns an error if the shapes differ.
     pub fn add(&self, rhs: &Self) -> Result<Self> {
         if self.shape != rhs.shape {
             return Err(InferError::Dimension(format!(
@@ -212,11 +212,11 @@ impl Tensor {
         })
     }
 
-    /// Multiplie deux tenseurs élément par élément.
+    /// Multiplies two tensors elementwise.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes diffèrent.
+    /// Returns an error if the shapes differ.
     pub fn mul_elementwise(&self, rhs: &Self) -> Result<Self> {
         if self.shape != rhs.shape {
             return Err(InferError::Dimension(format!(
@@ -236,11 +236,11 @@ impl Tensor {
         })
     }
 
-    /// Ajoute un biais ligne par ligne.
+    /// Adds a bias row by row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes ne sont pas compatibles.
+    /// Returns an error if the shapes are not compatible.
     pub fn add_row_bias(&self, bias: &Self) -> Result<Self> {
         let (rows, cols) = self.as_matrix()?;
         let bias_data = match bias.shape.as_slice() {
@@ -248,7 +248,7 @@ impl Tensor {
             [1, n] if *n == cols => bias.data.as_slice(),
             _ => {
                 return Err(InferError::Dimension(format!(
-                    "bias attendu [{cols}] ou [1,{cols}], reçu {:?}",
+                    "bias expected [{cols}] or [1,{cols}], got {:?}",
                     bias.shape
                 )))
             }
@@ -274,11 +274,11 @@ impl Tensor {
         })
     }
 
-    /// Multiplie par la transposée logique du tenseur de droite.
+    /// Multiplies by the logical transpose of the right-hand tensor.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions matricielles sont incompatibles.
+    /// Returns an error if the matrix dimensions are incompatible.
     pub fn matmul_rhs_t(&self, rhs_out_in: &Self) -> Result<Self> {
         let (out_dim, rhs_in_dim) = rhs_out_in.as_matrix()?;
         self.matmul_rhs_t_data(rhs_out_in.data(), out_dim, rhs_in_dim)
@@ -318,7 +318,7 @@ impl Tensor {
         Self::from_vec(vec![batch, out_dim], out)
     }
 
-    /// Consomme le tenseur et renvoie ses données.
+    /// Consumes the tensor and returns its data.
     pub fn into_data(self) -> Vec<f32> {
         self.data
     }
@@ -337,11 +337,11 @@ fn dot(left: &[f32], right: &[f32]) -> f32 {
 
 fn element_count(shape: &[usize]) -> Result<usize> {
     if shape.is_empty() {
-        return Err(InferError::Shape("shape vide".to_string()));
+        return Err(InferError::Shape("empty shape".to_string()));
     }
     shape.iter().try_fold(1_usize, |acc, dim| {
         acc.checked_mul(*dim)
-            .ok_or_else(|| InferError::Shape(format!("shape trop grande: {shape:?}")))
+            .ok_or_else(|| InferError::Shape(format!("shape too large: {shape:?}")))
     })
 }
 
@@ -352,27 +352,27 @@ mod tests {
     #[test]
     fn rejects_bad_shape() {
         let err = Tensor::from_vec(vec![2, 3], vec![1.0, 2.0])
-            .expect_err("invariant: shape incohérente rejetée");
+            .expect_err("invariant: inconsistent shape rejected");
         assert!(matches!(err, InferError::Shape(_)));
     }
 
     #[test]
     fn computes_matmul_rhs_t() {
         let x = Tensor::from_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-            .expect("invariant: shape valide");
+            .expect("invariant: valid shape");
         let w = Tensor::from_vec(vec![2, 3], vec![1.0, 0.0, 1.0, 0.0, 1.0, 1.0])
-            .expect("invariant: shape valide");
+            .expect("invariant: valid shape");
         let y = x
             .matmul_rhs_t(&w)
-            .expect("invariant: dimensions compatibles");
+            .expect("invariant: compatible dimensions");
         assert_eq!(y.shape(), &[2, 2]);
         assert_eq!(y.data(), &[4.0, 5.0, 10.0, 11.0]);
     }
 
     #[test]
     fn multiplies_elementwise() {
-        let a = Tensor::from_vec(vec![1, 3], vec![1.0, 2.0, 3.0]).expect("invariant: shape valide");
-        let b = Tensor::from_vec(vec![1, 3], vec![4.0, 5.0, 6.0]).expect("invariant: shape valide");
+        let a = Tensor::from_vec(vec![1, 3], vec![1.0, 2.0, 3.0]).expect("invariant: valid shape");
+        let b = Tensor::from_vec(vec![1, 3], vec![4.0, 5.0, 6.0]).expect("invariant: valid shape");
         let out = a
             .mul_elementwise(&b)
             .expect("invariant: shapes compatibles");

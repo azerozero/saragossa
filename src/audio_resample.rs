@@ -1,12 +1,12 @@
-//! Rééchantillonnage polyphase commun aux voix TTS et aux fixtures STT.
+//! Polyphase resampling shared by the TTS voices and the STT fixtures.
 
 use crate::{InferError, Result};
 
-/// Rééchantillonne le PCM avec un filtre passe-bas polyphase.
+/// Resamples PCM with a polyphase low-pass filter.
 ///
 /// # Errors
 ///
-/// Refuse une fréquence hors de la plage WAV ou une taille de sortie qui déborde.
+/// Rejects a rate outside the WAV range or an output size that overflows.
 pub fn resample(samples: &[f32], from_hz: u32, to_hz: u32) -> Result<Vec<f32>> {
     crate::wire_audio::validate_wav_limits(from_hz, 1, 0).map_err(InferError::Audio)?;
     crate::wire_audio::validate_wav_limits(to_hz, 1, 0).map_err(InferError::Audio)?;
@@ -21,7 +21,7 @@ pub fn resample(samples: &[f32], from_hz: u32, to_hz: u32) -> Result<Vec<f32>> {
         .checked_mul(up)
         .map(|n| n.div_ceil(down))
         .filter(|&n| n <= isize::MAX as usize / std::mem::size_of::<f32>())
-        .ok_or_else(|| InferError::Dimension("taille audio rééchantillonnée trop grande".into()))?;
+        .ok_or_else(|| InferError::Dimension("resampled audio size too large".into()))?;
     let max_rate = up.max(down);
     let half_len = 10 * max_rate;
     let numtaps = 2 * half_len + 1;

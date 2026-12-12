@@ -68,7 +68,7 @@ fn tools_keep_main_sorted_bytes_and_argument_strings_keep_source_order() {
         r#"{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}"#,
         r#"{"properties":{"a":{"type":"string"},"z":{"type":"integer"}},"type":"object"}"#,
     ] {
-        let parameters: Value = serde_json::from_str(parameters).expect("invariant: JSON valide");
+        let parameters: Value = serde_json::from_str(parameters).expect("invariant: valid JSON");
         let req = request(json!({
             "tools":[{"type":"function","name":"f","description":"D","parameters":parameters}],
             "input":[

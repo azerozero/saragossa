@@ -50,7 +50,7 @@ fn json_content_fallbacks_keep_main_sorted_bytes() {
         r#"{"z":[{"z":2,"a":1}],"a":0}"#,
         r#"{"a":0,"z":[{"a":1,"z":2}]}"#,
     ] {
-        let value: Value = serde_json::from_str(raw).expect("invariant: JSON valide");
+        let value: Value = serde_json::from_str(raw).expect("invariant: valid JSON");
         let expected = r#"{"a":0,"z":[{"a":1,"z":2}]}"#;
         assert_eq!(block_to_text(&value), expected);
         assert_eq!(content_value_to_text(&value), expected);
@@ -100,7 +100,7 @@ fn request_translates_blocks_system_and_stop_sequences() {
             ]
         }"#,
     )
-    .expect("invariant: JSON Anthropic valide");
+    .expect("invariant: valid JSON Anthropic");
 
     let chat = request
         .to_chat_request()
@@ -144,7 +144,7 @@ fn request_preserves_tools_without_injecting_a_generic_prompt_or_stop() {
             }]
         }"#,
     )
-    .expect("invariant: JSON Anthropic valide");
+    .expect("invariant: valid JSON Anthropic");
 
     let chat = request
         .to_chat_request()
@@ -178,7 +178,7 @@ fn request_uses_metadata_user_id_as_session_fallback() {
             "messages":[{"role":"user","content":"salut"}]
         }"#,
     )
-    .expect("invariant: JSON Anthropic valide");
+    .expect("invariant: valid JSON Anthropic");
 
     assert_eq!(request.session_key(None).as_deref(), Some("agent-a"));
     assert_eq!(request.session_key(Some("   ")).as_deref(), Some("agent-a"));
@@ -194,7 +194,7 @@ fn request_session_header_overrides_metadata_user_id() {
             "messages":[{"role":"user","content":"salut"}]
         }"#,
     )
-    .expect("invariant: JSON Anthropic valide");
+    .expect("invariant: valid JSON Anthropic");
 
     assert_eq!(
         request.session_key(Some(" agent-b ")).as_deref(),

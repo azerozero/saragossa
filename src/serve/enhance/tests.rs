@@ -143,7 +143,7 @@ fn invalid_rate_is_400_before_model_loading_and_large_lengths_are_admitted() {
             .unwrap()
             .unwrap();
         let error = service.handle(&mut server, &mut request, n).unwrap_err();
-        assert!(error.to_string().contains("taux WAV"));
+        assert!(error.to_string().contains("WAV sample rate"));
         assert!(service.model.lock().unwrap().is_none());
         assert_eq!(service.active.load(Ordering::Acquire), 0);
         assert!(headers(&mut BufReader::new(client)).starts_with("HTTP/1.1 400"));

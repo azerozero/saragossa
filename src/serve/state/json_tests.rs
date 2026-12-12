@@ -111,7 +111,7 @@ fn missing_qwen_profile_fails_before_prompt_encoding() {
         .prompt_encoding(&request)
         .err()
         .expect("missing profile");
-    assert!(error.to_string().contains("profil Qwen inconnu"));
+    assert!(error.to_string().contains("unknown Qwen profile"));
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn json_object_completion_is_parseable_with_tiny_model() {
         .expect("invariant: valid guided completion");
 
     serde_json::from_str::<serde_json::Value>(&completion.content)
-        .expect("invariant: sortie JSON parseable");
+        .expect("invariant: output JSON parseable");
     assert_eq!(completion.content, "{}");
     assert_eq!(completion.finish_reason, "stop");
 }
@@ -367,7 +367,7 @@ fn json_lines_streaming_multiple_objects_finishes_normally() {
     assert_eq!(completion.finish_reason, "length");
     for line in completion.content.split('\n') {
         let value: serde_json::Value =
-            serde_json::from_str(line).expect("invariant: ligne NDJSON parseable");
+            serde_json::from_str(line).expect("invariant: line NDJSON parseable");
         assert!(value.is_object());
     }
 }
@@ -391,7 +391,7 @@ fn json_lines_completion_returns_full_ndjson_content() {
     assert_eq!(completion.finish_reason, "length");
     for line in completion.content.split('\n') {
         let value: serde_json::Value =
-            serde_json::from_str(line).expect("invariant: ligne NDJSON parseable");
+            serde_json::from_str(line).expect("invariant: line NDJSON parseable");
         assert!(value.is_object());
     }
 }
@@ -515,7 +515,7 @@ fn save_json_tokenizer(path: &Path, vocab_json: &str, unk_token: &str) {
     fs::write(&vocab_path, vocab_json).expect("invariant: test vocab written");
     let vocab = vocab_path
         .to_str()
-        .expect("invariant: chemin vocab UTF-8")
+        .expect("invariant: path vocab UTF-8")
         .to_string();
     let model = WordLevel::from_file(&vocab, unk_token.to_string())
         .expect("invariant: test WordLevel model");

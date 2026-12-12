@@ -12,7 +12,7 @@ fn accepts_valid_root_objects() {
         let mut automaton = JsonAutomaton::new(false);
         assert!(automaton.advance_bytes(json), "{json:?}");
         assert!(automaton.is_final(), "{json:?}");
-        serde_json::from_slice::<serde_json::Value>(json).expect("invariant: cas JSON valide");
+        serde_json::from_slice::<serde_json::Value>(json).expect("invariant: valid case JSON");
     }
 }
 

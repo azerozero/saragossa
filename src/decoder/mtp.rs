@@ -1826,7 +1826,7 @@ mod tests {
                     TensorView::new(*dtype, shape.clone(), bytes).map(|view| (name.clone(), view))
                 })
                 .collect::<Result<Vec<_>, _>>()
-                .expect("invariant: vues safetensors valides");
+                .expect("invariant: valid views safetensors");
             let buffer = safetensors::serialize(views, None).expect("invariant: serialization");
             let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
             std::fs::write(tmp.path(), buffer).expect("invariant: sidecar write");

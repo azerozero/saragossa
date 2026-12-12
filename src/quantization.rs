@@ -1,4 +1,4 @@
-//! Représentation et multiplication des poids quantifiés affine.
+//! Representation and multiplication of affine quantized weights.
 
 use crate::{InferError, Result, Tensor};
 use rayon::prelude::*;
@@ -12,7 +12,7 @@ const PARALLEL_QUANT_MATMUL_OUTPUT_THRESHOLD: usize = 1024;
 const PARALLEL_QUANT_MATMUL_INNER_THRESHOLD: usize = 128;
 static NEXT_WEIGHT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Stockage des codes quantifiés, possédé ou adossé à la mémoire unifiée.
+/// Storage of the quantized codes, owned or backed by unified memory.
 #[derive(Clone, Debug)]
 enum PackedStorage {
     Owned(Vec<u32>),
@@ -62,18 +62,18 @@ impl PackedStorage {
     fn from_metal_shared(buffer: metal::Buffer, offset_u32: usize, len_u32: usize) -> Result<Self> {
         let end_u32 = offset_u32
             .checked_add(len_u32)
-            .ok_or_else(|| InferError::Shape("vue packed Metal trop large".to_string()))?;
+            .ok_or_else(|| InferError::Shape("Metal packed view too large".to_string()))?;
         let available_u32 = usize::try_from(buffer.length())
-            .map_err(|_| InferError::Shape("buffer packed Metal trop grand".to_string()))?
+            .map_err(|_| InferError::Shape("Metal packed buffer too large".to_string()))?
             / std::mem::size_of::<u32>();
         if len_u32 == 0 || end_u32 > available_u32 {
             return Err(InferError::Shape(format!(
-                "vue packed Metal [{offset_u32}..{end_u32}] hors buffer de {available_u32} u32"
+                "Metal packed view [{offset_u32}..{end_u32}] outside buffer of {available_u32} u32"
             )));
         }
         if buffer.contents().is_null() {
             return Err(InferError::Metal(
-                "MTLBuffer de poids StorageModeShared sans pointeur CPU".to_string(),
+                "StorageModeShared weight MTLBuffer without CPU pointer".to_string(),
             ));
         }
         Ok(Self::MetalShared {
@@ -87,18 +87,18 @@ impl PackedStorage {
 #[cfg(gpu_metal)]
 #[expect(
     unsafe_code,
-    reason = "vue CPU en lecture seule d'un MTLBuffer de poids partagé"
+    reason = "read-only CPU view of a shared weight MTLBuffer"
 )]
 fn metal_shared_u32_slice(buffer: &metal::Buffer, offset_u32: usize, len_u32: usize) -> &[u32] {
     let base = buffer.contents().cast::<u32>();
-    // SAFETY: le constructeur vérifie `offset_u32 + len_u32 <= buffer.length() / 4`.
-    // StorageModeShared rend `contents` visible et aligné côté hôte ; `buffer` est
-    // retenu par le stockage pendant toute la durée de la vue. Les MTLBuffer de
-    // poids sont immuables après chargement et ne sont jamais écrits par le GPU.
+    // SAFETY: the constructor checks `offset_u32 + len_u32 <= buffer.length() / 4`.
+    // StorageModeShared makes `contents` visible and aligned on the host side; `buffer` is
+    // retained by the storage for the whole lifetime of the view. Weight
+    // MTLBuffers are immutable after loading and never written by the GPU.
     unsafe { std::slice::from_raw_parts(base.add(offset_u32), len_u32) }
 }
 
-/// Stockage des paramètres affines, f32 CPU ou bf16 en mémoire unifiée.
+/// Storage of the affine parameters, CPU f32 or bf16 in unified memory.
 #[derive(Clone, Debug)]
 enum AffineStorage {
     F32(Tensor),
@@ -186,26 +186,26 @@ impl AffineStorage {
         offset_bf16: usize,
         len_bf16: usize,
     ) -> Result<Self> {
-        let expected = checked_element_count(shape, "paramètres affines bf16")?;
+        let expected = checked_element_count(shape, "bf16 affine parameters")?;
         if len_bf16 != expected {
             return Err(InferError::Shape(format!(
-                "paramètres affines bf16 shape={shape:?}, éléments={len_bf16}"
+                "bf16 affine parameters shape={shape:?}, elements={len_bf16}"
             )));
         }
         let end_bf16 = offset_bf16
             .checked_add(len_bf16)
-            .ok_or_else(|| InferError::Shape("vue affine Metal trop large".to_string()))?;
+            .ok_or_else(|| InferError::Shape("Metal affine view too large".to_string()))?;
         let available_bf16 = usize::try_from(buffer.length())
-            .map_err(|_| InferError::Shape("buffer affine Metal trop grand".to_string()))?
+            .map_err(|_| InferError::Shape("Metal affine buffer too large".to_string()))?
             / std::mem::size_of::<u16>();
         if len_bf16 == 0 || end_bf16 > available_bf16 {
             return Err(InferError::Shape(format!(
-                "vue affine Metal [{offset_bf16}..{end_bf16}] hors buffer de {available_bf16} bf16"
+                "Metal affine view [{offset_bf16}..{end_bf16}] outside buffer of {available_bf16} bf16"
             )));
         }
         if buffer.contents().is_null() {
             return Err(InferError::Metal(
-                "MTLBuffer affine StorageModeShared sans pointeur CPU".to_string(),
+                "StorageModeShared affine MTLBuffer without CPU pointer".to_string(),
             ));
         }
         Ok(Self::MetalSharedBf16 {
@@ -249,7 +249,7 @@ impl AffineStorage {
     #[cfg(gpu_metal)]
     fn cpu_data_available(&self) -> bool {
         matches!(
-            checked_element_count(self.shape(), "paramètres affines"),
+            checked_element_count(self.shape(), "affine parameters"),
             Ok(expected) if self.len() == expected
         )
     }
@@ -273,16 +273,13 @@ impl PartialEq for AffineStorage {
 }
 
 #[cfg(gpu_metal)]
-#[expect(
-    unsafe_code,
-    reason = "vue CPU en lecture seule d'un MTLBuffer bf16 partagé"
-)]
+#[expect(unsafe_code, reason = "read-only CPU view of a shared bf16 MTLBuffer")]
 fn metal_shared_u16_slice(buffer: &metal::Buffer, offset_u16: usize, len_u16: usize) -> &[u16] {
     let base = buffer.contents().cast::<u16>();
-    // SAFETY: le constructeur vérifie `offset_u16 + len_u16 <= buffer.length() / 2`.
-    // StorageModeShared rend `contents` visible et aligné côté hôte ; `buffer` est
-    // retenu par le stockage pendant toute la durée de la vue. Les paramètres de
-    // poids sont immuables après chargement et ne sont jamais écrits par le GPU.
+    // SAFETY: the constructor checks `offset_u16 + len_u16 <= buffer.length() / 2`.
+    // StorageModeShared makes `contents` visible and aligned on the host side; `buffer` is
+    // retained by the storage for the whole lifetime of the view. Weight
+    // parameters are immutable after loading and never written by the GPU.
     unsafe { std::slice::from_raw_parts(base.add(offset_u16), len_u16) }
 }
 
@@ -291,7 +288,7 @@ fn bf16_to_f32(value: u16) -> f32 {
     f32::from_bits(u32::from(value) << 16)
 }
 
-/// Matrice dense bf16 immuable, sans miroir f32, en mémoire Metal partagée.
+/// Immutable dense bf16 matrix, without f32 mirror, in shared Metal memory.
 #[cfg(gpu_metal)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DenseBf16Tensor(AffineStorage);
@@ -300,14 +297,12 @@ pub struct DenseBf16Tensor(AffineStorage);
 impl DenseBf16Tensor {
     pub(crate) fn new(shape: &[usize], buffer: metal::Buffer) -> Result<Self> {
         if !matches!(shape, [rows, cols] if *rows > 0 && *cols > 0) {
-            return Err(InferError::Shape(format!(
-                "matrice bf16 invalide: {shape:?}"
-            )));
+            return Err(InferError::Shape(format!("invalid bf16 matrix: {shape:?}")));
         }
         if buffer.storage_mode() != metal::MTLStorageMode::Shared {
-            return Err(InferError::Metal("poids bf16 non partagé".to_string()));
+            return Err(InferError::Metal("bf16 weight not shared".to_string()));
         }
-        let len = checked_element_count(shape, "poids dense bf16")?;
+        let len = checked_element_count(shape, "dense bf16 weight")?;
         Ok(Self(AffineStorage::from_metal_shared_bf16(
             shape, buffer, 0, len,
         )?))
@@ -320,7 +315,7 @@ impl DenseBf16Tensor {
     pub(crate) fn buffer(&self) -> &metal::Buffer {
         self.0
             .metal_view()
-            .expect("invariant: poids dense bf16 toujours partagé")
+            .expect("invariant: dense bf16 weight always shared")
             .0
     }
 
@@ -337,7 +332,7 @@ impl DenseBf16Tensor {
         let cols = self.shape()[1];
         if row >= self.shape()[0] {
             return Err(InferError::Dimension(format!(
-                "ligne bf16 hors matrice: {row}"
+                "bf16 row outside matrix: {row}"
             )));
         }
         Ok(self.data()[row * cols..(row + 1) * cols]
@@ -352,16 +347,16 @@ impl DenseBf16Tensor {
         let out_dim = self.shape()[0];
         if in_dim != self.shape()[1] {
             return Err(InferError::Dimension(format!(
-                "matmul bf16 entrée {in_dim}, poids {:?}",
+                "bf16 matmul input {in_dim}, weight {:?}",
                 self.shape()
             )));
         }
         let len = batch
             .checked_mul(out_dim)
-            .ok_or_else(|| InferError::Shape("sortie bf16 trop grande".to_string()))?;
+            .ok_or_else(|| InferError::Shape("bf16 output too large".to_string()))?;
         let mut out = vec![0.0; len];
-        // Le repli lit la mémoire unifiée et convertit chaque scalaire à la volée,
-        // pour ne pas matérialiser une seconde matrice de poids en f32.
+        // The fallback reads unified memory and converts each scalar on the fly,
+        // to avoid materializing a second f32 weight matrix.
         out.par_chunks_mut(out_dim)
             .enumerate()
             .for_each(|(b, row)| {
@@ -374,7 +369,7 @@ impl DenseBf16Tensor {
     }
 }
 
-/// Poids affine packé en `u32`, conservé compact en mémoire.
+/// Affine weight packed in `u32`, kept compact in memory.
 #[derive(Clone, Debug)]
 pub struct AffineQuantizedTensor {
     weight_id: u64,
@@ -388,11 +383,11 @@ pub struct AffineQuantizedTensor {
 }
 
 impl AffineQuantizedTensor {
-    /// Construit un poids affine compact.
+    /// Builds a compact affine weight.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes ne correspondent pas au packing affine.
+    /// Returns an error if the shapes do not match the affine packing.
     pub fn new(
         packed_shape: &[usize],
         packed: Vec<u32>,
@@ -421,16 +416,16 @@ impl AffineQuantizedTensor {
         })
     }
 
-    /// Quantifie un poids dense `[rows, cols]` en affine `bits` par groupes de
-    /// `group_size` colonnes, au layout MLX consommé par les kernels : `q =
-    /// round((w − min) / scale)`, `w ≈ q·scale + min`, codes packés poids faible en
-    /// premier dans chaque `u32`.
+    /// Quantizes a dense `[rows, cols]` weight to affine `bits` in groups of
+    /// `group_size` columns, in the MLX layout consumed by the kernels: `q =
+    /// round((w − min) / scale)`, `w ≈ q·scale + min`, codes packed low bits
+    /// first in each `u32`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le poids n'est pas une matrice, si `cols` n'est pas un
-    /// multiple de `group_size`, si `bits` ne divise pas 32 ou si une valeur n'est
-    /// pas finie.
+    /// Returns an error if the weight is not a matrix, if `cols` is not a
+    /// multiple of `group_size`, if `bits` does not divide 32 or if a value is
+    /// not finite.
     pub fn quantize(weight: &Tensor, group_size: usize, bits: usize) -> Result<Self> {
         let (rows, cols) = weight.as_matrix()?;
         let (packed_cols, groups) = affine_layout(rows, cols, group_size, bits)?;
@@ -459,7 +454,7 @@ impl AffineQuantizedTensor {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "constructeur interne: vue Metal et paramètres affine restent explicites"
+        reason = "internal constructor: Metal view and affine parameters stay explicit"
     )]
     pub(crate) fn new_metal_shared(
         packed_shape: &[usize],
@@ -494,7 +489,7 @@ impl AffineQuantizedTensor {
     #[cfg(gpu_metal)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "constructeur interne: trois vues Metal et paramètres affine restent explicites"
+        reason = "internal constructor: three Metal views and affine parameters stay explicit"
     )]
     pub(crate) fn new_metal_shared_bf16(
         packed_shape: &[usize],
@@ -546,13 +541,13 @@ impl AffineQuantizedTensor {
         })
     }
 
-    /// Renvoie l'identité stable du poids pour les caches Metal.
+    /// Returns the stable weight identity for the Metal caches.
     #[cfg(gpu_metal)]
     pub(crate) fn weight_id(&self) -> u64 {
         self.weight_id
     }
 
-    /// Renvoie la forme dense logique `[rows, cols]`.
+    /// Returns the logical dense shape `[rows, cols]`.
     #[must_use]
     pub fn shape(&self) -> &[usize] {
         &self.shape
@@ -656,11 +651,11 @@ impl AffineQuantizedTensor {
         self.bits
     }
 
-    /// Libère les payloads CPU après leur copie dans les buffers Metal résidents.
+    /// Frees the CPU payloads after their copy into the resident Metal buffers.
     #[cfg(gpu_metal)]
     pub(crate) fn release_cpu_data(&mut self) -> usize {
-        // MetalShared vit dans le buffer unifié : rien à libérer côté CPU.
-        // Le chemin historique Owned conserve la sémantique de drop antérieure.
+        // MetalShared lives in the unified buffer: nothing to free on the CPU side.
+        // The historical Owned path keeps the previous drop semantics.
         let packed = if matches!(self.packed, PackedStorage::MetalShared { .. }) {
             0
         } else {
@@ -704,23 +699,23 @@ impl AffineQuantizedTensor {
         self.biases.shape().iter().product()
     }
 
-    /// Multiplie `input` par la transposée du poids logique dense.
+    /// Multiplies `input` by the transpose of the dense logical weight.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions de `input` sont incompatibles.
+    /// Returns an error if the dimensions of `input` are incompatible.
     pub fn matmul_rhs_t(&self, input: &Tensor) -> Result<Tensor> {
         self.ensure_cpu_data()?;
         let (batch, in_dim) = input.as_matrix()?;
         let [out_dim, weight_in_dim] = self.shape.as_slice() else {
             return Err(InferError::Dimension(format!(
-                "poids quantifié attendu rang 2, reçu {:?}",
+                "quantized weight expected rank 2, got {:?}",
                 self.shape
             )));
         };
         if in_dim != *weight_in_dim {
             return Err(InferError::Dimension(format!(
-                "matmul quantifié x=[{batch},{in_dim}] rhs_t_source=[{out_dim},{weight_in_dim}]"
+                "quantized matmul x=[{batch},{in_dim}] rhs_t_source=[{out_dim},{weight_in_dim}]"
             )));
         }
 
@@ -743,16 +738,16 @@ impl AffineQuantizedTensor {
         Tensor::from_vec(vec![batch, *out_dim], out)
     }
 
-    /// Déquantifie le poids compact en tenseur dense.
+    /// Dequantizes the compact weight into a dense tensor.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la représentation compacte est incohérente.
+    /// Returns an error if the compact representation is inconsistent.
     pub fn dequantize(&self) -> Result<Tensor> {
         self.ensure_cpu_data()?;
         let [rows, cols] = self.shape.as_slice() else {
             return Err(InferError::Dimension(format!(
-                "poids quantifié attendu rang 2, reçu {:?}",
+                "quantized weight expected rank 2, got {:?}",
                 self.shape
             )));
         };
@@ -765,22 +760,22 @@ impl AffineQuantizedTensor {
         Tensor::from_vec(self.shape.clone(), out)
     }
 
-    /// Déquantifie une seule ligne logique.
+    /// Dequantizes a single logical row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `row` est hors bornes.
+    /// Returns an error if `row` is out of bounds.
     pub fn row(&self, row: usize) -> Result<Vec<f32>> {
         self.ensure_cpu_data()?;
         let [rows, cols] = self.shape.as_slice() else {
             return Err(InferError::Dimension(format!(
-                "poids quantifié attendu rang 2, reçu {:?}",
+                "quantized weight expected rank 2, got {:?}",
                 self.shape
             )));
         };
         if row >= *rows {
             return Err(InferError::Dimension(format!(
-                "row quantifiée {row} hors bornes pour {rows} lignes"
+                "quantized row {row} out of bounds for {rows} rows"
             )));
         }
         let mut out = Vec::with_capacity(*cols);
@@ -794,7 +789,7 @@ impl AffineQuantizedTensor {
         #[cfg(gpu_metal)]
         if !self.cpu_data_available() {
             return Err(InferError::Config(format!(
-                "payload CPU du poids quantifié {} déjà libéré",
+                "CPU payload of quantized weight {} already freed",
                 self.weight_id
             )));
         }
@@ -804,7 +799,7 @@ impl AffineQuantizedTensor {
             || self.biases.len() != self.biases.shape().iter().product::<usize>()
         {
             return Err(InferError::Config(
-                "payload CPU du poids quantifié incomplet".to_string(),
+                "incomplete CPU payload of quantized weight".to_string(),
             ));
         }
         Ok(())
@@ -928,13 +923,13 @@ impl PartialEq for AffineQuantizedTensor {
 }
 
 fn next_weight_id() -> Result<u64> {
-    // NOTE: boucle compare-exchange plutôt que `fetch_update`, déprécié au
-    // profit de `try_update` absent de la MSRV 1.85.
+    // NOTE: compare-exchange loop rather than `fetch_update`, deprecated in
+    // favor of `try_update` absent from MSRV 1.85.
     let mut id = NEXT_WEIGHT_ID.load(Ordering::Relaxed);
     loop {
-        let next = id.checked_add(1).ok_or_else(|| {
-            InferError::Config("espace des identités de poids épuisé".to_string())
-        })?;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| InferError::Config("weight identity space exhausted".to_string()))?;
         match NEXT_WEIGHT_ID.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(previous) => return Ok(previous),
             Err(current) => id = current,
@@ -942,7 +937,7 @@ fn next_weight_id() -> Result<u64> {
     }
 }
 
-/// Valide un layout affine `[rows, cols]` et renvoie `(packed_cols, groups)`.
+/// Validates an affine `[rows, cols]` layout and returns `(packed_cols, groups)`.
 pub(crate) fn affine_layout(
     rows: usize,
     cols: usize,
@@ -962,15 +957,15 @@ pub(crate) fn affine_layout(
     let lanes = 32 / bits;
     if !group_size.is_multiple_of(lanes) {
         return Err(InferError::Config(format!(
-            "quantification affine: group_size={group_size} non multiple de {lanes} codes par u32"
+            "affine quantization: group_size={group_size} not a multiple of {lanes} codes per u32"
         )));
     }
     Ok((cols / lanes, cols / group_size))
 }
 
-/// Cœur de [`AffineQuantizedTensor::quantize`] : écrit les codes, scales et
-/// minimums de `data` (`[rows, cols]` ligne à ligne) dans des tranches fournies,
-/// pour quantifier sans tampon intermédiaire.
+/// Core of [`AffineQuantizedTensor::quantize`]: writes the codes, scales and
+/// minimums of `data` (`[rows, cols]` row by row) into provided slices,
+/// to quantize without an intermediate buffer.
 pub(crate) fn quantize_affine_into(
     data: &[f32],
     cols: usize,
@@ -988,14 +983,14 @@ pub(crate) fn quantize_affine_into(
         || biases.len() != rows * groups
     {
         return Err(InferError::Dimension(format!(
-            "quantification affine: {} valeurs, {cols} colonnes, sorties {}/{}/{}",
+            "affine quantization: {} values, {cols} columns, outputs {}/{}/{}",
             data.len(),
             packed.len(),
             scales.len(),
             biases.len()
         )));
     }
-    // Les codes sont combinés par `|=` : un `packed` non nul les corromprait.
+    // Codes are combined with `|=`: a nonzero `packed` would corrupt them.
     packed.fill(0);
     let lanes = 32 / bits;
     let levels = ((1_u32 << bits) - 1) as f32;
@@ -1003,10 +998,10 @@ pub(crate) fn quantize_affine_into(
         for group in 0..groups {
             let start = row * cols + group * group_size;
             let slice = &data[start..start + group_size];
-            // `min`/`max` ignorent NaN : chaque valeur est contrôlée.
+            // `min`/`max` ignore NaN: each value is checked.
             if slice.iter().any(|value| !value.is_finite()) {
                 return Err(InferError::Config(format!(
-                    "quantification affine: valeur non finie (ligne {row}, groupe {group})"
+                    "affine quantization: non-finite value (row {row}, group {group})"
                 )));
             }
             let (min, max) = slice
@@ -1019,7 +1014,7 @@ pub(crate) fn quantize_affine_into(
             scales[row * groups + group] = scale;
             biases[row * groups + group] = min;
             for (lane, &value) in slice.iter().enumerate() {
-                // Code borné dans [0, levels] : la conversion ne tronque rien.
+                // Code bounded in [0, levels]: the conversion truncates nothing.
                 let code = ((value - min) * inv).round().clamp(0.0, levels) as u32;
                 let col = group * group_size + lane;
                 packed[row * packed_cols + col / lanes] |= code << ((col % lanes) * bits);
@@ -1029,14 +1024,14 @@ pub(crate) fn quantize_affine_into(
     Ok(())
 }
 
-/// Bits bf16 de `value`, arrondi au plus proche pair comme les uploads Metal
+/// bf16 bits of `value`, rounded to nearest even like the Metal uploads
 /// (`f32_slice_to_bf16`).
 #[cfg(any(gpu_metal, feature = "devtools"))]
 pub(crate) fn bf16_bits(value: f32) -> u16 {
     (bf16_round(value).to_bits() >> 16) as u16
 }
 
-/// Erreur cumulée d'une quantification : `Σ(w − dq)²` et `Σw²`, en f64.
+/// Accumulated error of a quantization: `Σ(w − dq)²` and `Σw²`, in f64.
 #[cfg(any(gpu_metal, feature = "devtools"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct QuantError {
@@ -1051,8 +1046,8 @@ impl QuantError {
         self.sum_sq += other.sum_sq;
     }
 
-    /// `‖W − dq(q(W))‖ / ‖W‖`, et 0 pour un poids identiquement nul (restitué
-    /// exactement : scale minimale, biais nul).
+    /// `‖W − dq(q(W))‖ / ‖W‖`, and 0 for an identically zero weight (restored
+    /// exactly: minimal scale, zero bias).
     pub(crate) fn relative(&self) -> f64 {
         if self.sum_sq == 0.0 {
             return self.sum_sq_err.sqrt();
@@ -1061,23 +1056,23 @@ impl QuantError {
     }
 }
 
-/// Quantifie `data` (`[rows, cols]`) en affine MLX avec scales et biais
-/// **arrondis en bf16 avant le calcul des codes**, codes packés en flux de bits
-/// LSB-first par ligne.
+/// Quantizes `data` (`[rows, cols]`) to MLX affine with scales and biases
+/// **rounded to bf16 before the codes are computed**, codes packed in a bit stream
+/// LSB-first per row.
 ///
-/// Le flux de bits est le format MLX : un code peut chevaucher deux `u32`
-/// (6 bits) et, quand `bits` divise 32, il coïncide avec le packing par lanes de
-/// [`quantize_affine_into`]. Les codes sont calculés contre les paramètres bf16
-/// effectivement sérialisés, et l'erreur renvoyée est celle de la restitution
-/// `q·scale + bias` lue par le loader.
+/// The bit stream is the MLX format: a code can straddle two `u32`
+/// (6 bits) and, when `bits` divides 32, it matches the per-lane packing of
+/// [`quantize_affine_into`]. Codes are computed against the bf16 parameters
+/// actually serialized, and the returned error is that of the restoration
+/// `q·scale + bias` read by the loader.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `bits ∉ {2,3,4,5,6,8}`, si `cols` n'est pas un
-/// multiple de `group_size`, si une ligne ne tombe pas sur une frontière de
-/// `u32`, si les tranches ont une mauvaise taille ou si une valeur n'est pas
-/// finie.
-// NOTE: aussi hors `devtools` : la tête de draft MTP u4 la quantifie au chargement.
+/// Returns an error if `bits ∉ {2,3,4,5,6,8}`, if `cols` is not a
+/// multiple of `group_size`, if a row does not land on a
+/// `u32` boundary, if the slices have the wrong size or if a value is not
+/// finite.
+// NOTE: also outside `devtools`: the u4 MTP draft head quantizes with it at load time.
 #[cfg(any(gpu_metal, feature = "devtools"))]
 pub(crate) fn quantize_affine_bitstream_bf16(
     data: &[f32],
@@ -1107,14 +1102,14 @@ pub(crate) fn quantize_affine_bitstream_bf16(
         || biases.len() != rows * groups
     {
         return Err(InferError::Dimension(format!(
-            "quantification bitstream: {} valeurs, {cols} colonnes, sorties {}/{}/{}",
+            "bitstream quantization: {} values, {cols} columns, outputs {}/{}/{}",
             data.len(),
             packed.len(),
             scales.len(),
             biases.len()
         )));
     }
-    // Les codes sont combinés par `|=` : un `packed` non nul les corromprait.
+    // Codes are combined with `|=`: a nonzero `packed` would corrupt them.
     packed.fill(0);
     let levels = ((1_u32 << bits) - 1) as f32;
     let mut error = QuantError::default();
@@ -1123,10 +1118,10 @@ pub(crate) fn quantize_affine_bitstream_bf16(
         for group in 0..groups {
             let start = row * cols + group * group_size;
             let slice = &data[start..start + group_size];
-            // `min`/`max` ignorent NaN : chaque valeur est contrôlée.
+            // `min`/`max` ignore NaN: each value is checked.
             if slice.iter().any(|value| !value.is_finite()) {
                 return Err(InferError::Config(format!(
-                    "quantification affine: valeur non finie (ligne {row}, groupe {group})"
+                    "affine quantization: non-finite value (row {row}, group {group})"
                 )));
             }
             let (min, max) = slice
@@ -1140,8 +1135,8 @@ pub(crate) fn quantize_affine_bitstream_bf16(
             scales[row * groups + group] = scale_bits;
             biases[row * groups + group] = bias_bits;
             for (lane, &value) in slice.iter().enumerate() {
-                // Division (et non produit par l'inverse) : un ulp d'écart sur le
-                // quotient peut basculer l'arrondi. Code borné dans [0, levels].
+                // Division (not a product by the inverse): a one-ulp difference in the
+                // quotient can flip the rounding. Code bounded in [0, levels].
                 let code = ((f64::from(value) - f64::from(bias)) / f64::from(scale))
                     .round()
                     .clamp(0.0, f64::from(levels)) as u32;
@@ -1160,11 +1155,11 @@ pub(crate) fn quantize_affine_bitstream_bf16(
     Ok(error)
 }
 
-/// Paramètres affines bf16 `(scale, bias)` d'un groupe `[min, max]`.
+/// bf16 affine parameters `(scale, bias)` of a `[min, max]` group.
 ///
-/// Le biais est arrondi **vers −∞** (`bias ≤ min`) et la scale **vers +∞**
-/// jusqu'à couvrir `max` (`bias + levels·scale ≥ max`) : aucun code n'est alors
-/// écrêté et l'erreur reste bornée par un demi-pas de la scale sérialisée.
+/// The bias is rounded **toward −∞** (`bias ≤ min`) and the scale **toward +∞**
+/// until it covers `max` (`bias + levels·scale ≥ max`): no code is then
+/// clipped and the error stays bounded by half a step of the serialized scale.
 #[cfg(any(gpu_metal, feature = "devtools"))]
 pub(crate) fn affine_params_bf16(min: f32, max: f32, levels: f32) -> Result<(u16, u16)> {
     let mut bias_bits = bf16_bits(min);
@@ -1172,18 +1167,18 @@ pub(crate) fn affine_params_bf16(min: f32, max: f32, levels: f32) -> Result<(u16
         bias_bits = bf16_step_down(bias_bits);
     }
     let bias = bf16_value(bias_bits);
-    // Étendue en f64 : `max − bias` déborde en f32 près des extrêmes bf16 finis.
+    // Extent in f64: `max − bias` overflows in f32 near the finite bf16 extremes.
     let span = f64::from(max) - f64::from(bias);
     let mut scale_bits = bf16_bits(((span / f64::from(levels)) as f32).max(1.0e-7));
-    // Deux pas au plus : l'arrondi au plus proche perd moins d'un ulp bf16.
+    // Two steps at most: round-to-nearest loses less than one bf16 ulp.
     while f64::from(bias) + f64::from(levels) * f64::from(bf16_value(scale_bits)) < f64::from(max) {
         scale_bits = bf16_step_up_positive(scale_bits);
     }
     let scale = bf16_value(scale_bits);
-    // La restitution maximale doit rester finie en f32, comme le calcul du loader.
+    // The maximal restoration must stay finite in f32, like the loader's computation.
     if !bias.is_finite() || !scale.is_finite() || !(levels * scale + bias).is_finite() {
         return Err(InferError::Config(format!(
-            "groupe affine hors plage f32: min={min}, max={max}, {} niveaux",
+            "affine group out of f32 range: min={min}, max={max}, {} levels",
             levels + 1.0
         )));
     }
@@ -1195,18 +1190,18 @@ pub(crate) fn bf16_value(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
-/// bf16 immédiatement inférieur (vers −∞) à une valeur finie.
+/// Next bf16 below (toward −∞) a finite value.
 #[cfg(any(gpu_metal, feature = "devtools"))]
 fn bf16_step_down(bits: u16) -> u16 {
     match bits {
-        // +0 → plus petit sous-normal négatif.
+        // +0 → smallest negative subnormal.
         0x0000 => 0x8001,
         b if b & 0x8000 == 0 => b - 1,
         b => b + 1,
     }
 }
 
-/// bf16 immédiatement supérieur d'une scale strictement positive et finie.
+/// Next bf16 above a strictly positive finite scale.
 #[cfg(any(gpu_metal, feature = "devtools"))]
 fn bf16_step_up_positive(bits: u16) -> u16 {
     bits + 1
@@ -1223,11 +1218,11 @@ struct AffineParams {
     cols: usize,
 }
 
-/// Déquantifie un poids affine MLX packé en `u32`.
+/// Dequantizes an MLX affine weight packed in `u32`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les formes ne correspondent pas au packing affine.
+/// Returns an error if the shapes do not match the affine packing.
 pub fn dequantize_affine_u32(
     packed_shape: &[usize],
     packed: &[u32],
@@ -1257,38 +1252,38 @@ fn affine_params(
 ) -> Result<AffineParams> {
     let [rows, packed_cols] = packed_shape else {
         return Err(InferError::Dimension(format!(
-            "poids quantifié attendu rang 2, reçu {packed_shape:?}"
+            "quantized weight expected rank 2, got {packed_shape:?}"
         )));
     };
     if *rows == 0 || *packed_cols == 0 || packed_len != rows * packed_cols {
         return Err(InferError::Shape(format!(
-            "poids quantifié shape={packed_shape:?}, éléments={}",
+            "quantized weight shape={packed_shape:?}, elements={}",
             packed_len
         )));
     }
     if group_size == 0 || bits == 0 || bits > 16 {
         return Err(InferError::Config(format!(
-            "quantification affine invalide: group_size={group_size}, bits={bits}"
+            "invalid affine quantization: group_size={group_size}, bits={bits}"
         )));
     }
     let cols_times_bits = packed_cols
         .checked_mul(32)
-        .ok_or_else(|| InferError::Shape("poids quantifié trop large".to_string()))?;
+        .ok_or_else(|| InferError::Shape("quantized weight too large".to_string()))?;
     if cols_times_bits % bits != 0 {
         return Err(InferError::Shape(format!(
-            "packed_cols={packed_cols} incompatible avec bits={bits}"
+            "packed_cols={packed_cols} incompatible with bits={bits}"
         )));
     }
     let cols = cols_times_bits / bits;
     if !cols.is_multiple_of(group_size) {
         return Err(InferError::Shape(format!(
-            "cols={cols} non divisible par group_size={group_size}"
+            "cols={cols} not divisible by group_size={group_size}"
         )));
     }
     let groups = cols / group_size;
     if scales_shape != [*rows, groups] || biases_shape != [*rows, groups] {
         return Err(InferError::Dimension(format!(
-            "scales/biases attendus [{rows},{groups}], reçu scales={:?}, biases={:?}",
+            "scales/biases expected [{rows},{groups}], got scales={:?}, biases={:?}",
             scales_shape, biases_shape
         )));
     }
@@ -1299,7 +1294,7 @@ fn affine_params(
 fn checked_element_count(shape: &[usize], label: &str) -> Result<usize> {
     shape.iter().try_fold(1_usize, |acc, dim| {
         acc.checked_mul(*dim)
-            .ok_or_else(|| InferError::Shape(format!("shape trop grande pour {label}")))
+            .ok_or_else(|| InferError::Shape(format!("shape too large for {label}")))
     })
 }
 
@@ -1313,14 +1308,14 @@ pub(crate) fn bytes_to_u32(bytes: &[u8], name: &str) -> Result<Vec<u32>> {
     let chunks = bytes.chunks_exact(4);
     if !chunks.remainder().is_empty() {
         return Err(InferError::Shape(format!(
-            "tensor {name} U32 avec {} octets non multiple de 4",
+            "tensor {name} U32 with {} bytes not a multiple of 4",
             bytes.len()
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
     for chunk in chunks {
         let arr = <[u8; 4]>::try_from(chunk)
-            .map_err(|_| InferError::Shape(format!("chunk U32 invalide pour {name}")))?;
+            .map_err(|_| InferError::Shape(format!("invalid U32 chunk for {name}")))?;
         out.push(u32::from_le_bytes(arr));
     }
     Ok(out)
@@ -1333,9 +1328,9 @@ mod tests {
 
     #[test]
     fn affine_u5_matches_mlx_quantize_dequantize_golden() -> Result<()> {
-        // MLX 0.31.2 : quantize(arange(64) % 32 en bf16, group_size=64,
-        // bits=5) choisit scale=-1 et bias=31. Ce golden indépendant évite
-        // qu'un même défaut du packer et du dépaqueteur passe inaperçu.
+        // MLX 0.31.2: quantize(arange(64) % 32 in bf16, group_size=64,
+        // bits=5) picks scale=-1 and bias=31. This independent golden prevents
+        // a defect shared by the packer and the unpacker from going unnoticed.
         let words = [
             1_975_416_799,
             978_769_862,
@@ -1364,11 +1359,11 @@ mod tests {
     #[cfg(gpu_metal)]
     #[test]
     fn stable_id_survives_clone_and_cpu_payload_release() {
-        let scales = Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: biases valides");
+        let scales = Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: valid biases");
         let mut weight =
             AffineQuantizedTensor::new(&[1, 1], vec![0x7654_3210], scales, biases, 8, 4)
-                .expect("invariant: poids affine valide");
+                .expect("invariant: valid affine weight");
         let clone = weight.clone();
 
         assert_eq!(weight.weight_id(), clone.weight_id());
@@ -1386,11 +1381,11 @@ mod tests {
             pack_lanes(&[0, 255, 0, 0], 8),
         ];
         let scales =
-            Tensor::from_vec(vec![2, 2], vec![1.0 / 255.0; 4]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![2, 2], vec![0.0; 4]).expect("invariant: biases valides");
+            Tensor::from_vec(vec![2, 2], vec![1.0 / 255.0; 4]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![2, 2], vec![0.0; 4]).expect("invariant: valid biases");
 
         let dense = dequantize_affine_u32(&[2, 1], &packed, &scales, &biases, 2, 8)
-            .expect("invariant: déquantification affine valide");
+            .expect("invariant: valid affine dequantization");
 
         assert_close(dense.data(), &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     }
@@ -1399,12 +1394,12 @@ mod tests {
     fn dequantizes_affine_u4_packed_row() {
         let packed = [pack_lanes(&[15, 0, 7, 8, 1, 2, 3, 4], 4)];
         let scales =
-            Tensor::from_vec(vec![1, 2], vec![1.0 / 15.0, 2.0]).expect("invariant: scales valides");
+            Tensor::from_vec(vec![1, 2], vec![1.0 / 15.0, 2.0]).expect("invariant: valid scales");
         let biases =
-            Tensor::from_vec(vec![1, 2], vec![0.0, -1.0]).expect("invariant: biases valides");
+            Tensor::from_vec(vec![1, 2], vec![0.0, -1.0]).expect("invariant: valid biases");
 
         let dense = dequantize_affine_u32(&[1, 1], &packed, &scales, &biases, 4, 4)
-            .expect("invariant: déquantification affine valide");
+            .expect("invariant: valid affine dequantization");
 
         assert_close(
             dense.data(),
@@ -1414,16 +1409,16 @@ mod tests {
 
     #[test]
     fn dequantizes_mlx_affine_u2_byte_exact_row() {
-        // MLX écrit seize codes u2 LSB-first dans un u32 :
-        // [0,1,2,3] répété quatre fois devient 0xe4e4_e4e4.
+        // MLX writes sixteen u2 codes LSB-first in a u32:
+        // [0,1,2,3] repeated four times becomes 0xe4e4_e4e4.
         let packed = [0xe4e4_e4e4; 4];
         let scales =
-            Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: scale u2 MLX valide");
+            Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: valid MLX u2 scale");
         let biases =
-            Tensor::from_vec(vec![1, 1], vec![-1.0]).expect("invariant: bias u2 MLX valide");
+            Tensor::from_vec(vec![1, 1], vec![-1.0]).expect("invariant: valid MLX u2 bias");
 
         let dense = dequantize_affine_u32(&[1, 4], &packed, &scales, &biases, 64, 2)
-            .expect("invariant: déquantification affine u2 MLX valide");
+            .expect("invariant: valid MLX u2 affine dequantization");
         let expected = (0..64)
             .map(|index| ((index % 4) as f32) * 0.5 - 1.0)
             .collect::<Vec<_>>();
@@ -1435,13 +1430,11 @@ mod tests {
     fn dequantizes_affine_u6_bitstream_row() {
         let values = [1, 2, 3, 4, 5, 6, 7, 63, 8, 9, 10, 11, 12, 13, 14, 15];
         let packed = pack_bitstream(&values, 6);
-        let scales =
-            Tensor::from_vec(vec![1, 2], vec![1.0, 1.0]).expect("invariant: scales valides");
-        let biases =
-            Tensor::from_vec(vec![1, 2], vec![0.0, 0.0]).expect("invariant: biases valides");
+        let scales = Tensor::from_vec(vec![1, 2], vec![1.0, 1.0]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![1, 2], vec![0.0, 0.0]).expect("invariant: valid biases");
 
         let dense = dequantize_affine_u32(&[1, packed.len()], &packed, &scales, &biases, 8, 6)
-            .expect("invariant: déquantification affine 6-bit valide");
+            .expect("invariant: valid 6-bit affine dequantization");
 
         assert_close(
             &dense.data()[..values.len()],
@@ -1451,8 +1444,8 @@ mod tests {
 
     #[test]
     fn dequantizes_mlx_affine_u3_byte_exact_row() {
-        // MLX écrit huit codes u3 LSB-first dans trois octets consécutifs :
-        // [0,1,2,3,4,5,6,7] devient [0x88, 0xc6, 0xfa].
+        // MLX writes eight u3 codes LSB-first in three consecutive bytes:
+        // [0,1,2,3,4,5,6,7] becomes [0x88, 0xc6, 0xfa].
         let packed = [
             0x88fa_c688,
             0xc688_fac6,
@@ -1462,12 +1455,12 @@ mod tests {
             0xfac6_88fa,
         ];
         let scales =
-            Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: scale u3 MLX valide");
+            Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: valid MLX u3 scale");
         let biases =
-            Tensor::from_vec(vec![1, 1], vec![-1.0]).expect("invariant: bias u3 MLX valide");
+            Tensor::from_vec(vec![1, 1], vec![-1.0]).expect("invariant: valid MLX u3 bias");
 
         let dense = dequantize_affine_u32(&[1, 6], &packed, &scales, &biases, 64, 3)
-            .expect("invariant: déquantification affine u3 MLX valide");
+            .expect("invariant: valid MLX u3 affine dequantization");
         let expected = (0..64)
             .map(|index| ((index % 8) as f32) * 0.5 - 1.0)
             .collect::<Vec<_>>();
@@ -1477,11 +1470,11 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_scale_shape() {
-        let scales = Tensor::from_vec(vec![1, 1], vec![1.0]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: biases valides");
+        let scales = Tensor::from_vec(vec![1, 1], vec![1.0]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: valid biases");
 
         let err = dequantize_affine_u32(&[2, 1], &[0, 0], &scales, &biases, 2, 8)
-            .expect_err("invariant: forme scales rejetée");
+            .expect_err("invariant: scales shape rejected");
 
         assert!(matches!(err, InferError::Dimension(_)));
     }
@@ -1493,22 +1486,22 @@ mod tests {
             pack_lanes(&[0, 255, 0, 0], 8),
         ];
         let scales =
-            Tensor::from_vec(vec![2, 2], vec![1.0 / 255.0; 4]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![2, 2], vec![0.0; 4]).expect("invariant: biases valides");
+            Tensor::from_vec(vec![2, 2], vec![1.0 / 255.0; 4]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![2, 2], vec![0.0; 4]).expect("invariant: valid biases");
         let compact = AffineQuantizedTensor::new(&[2, 1], packed, scales, biases, 2, 8)
-            .expect("invariant: poids quantifié compact valide");
+            .expect("invariant: valid compact quantized weight");
         let input =
             Tensor::from_vec(vec![1, 4], vec![2.0, 3.0, 5.0, 7.0]).expect("invariant: input");
 
         let dense = compact
             .dequantize()
-            .expect("invariant: déquantification valide");
+            .expect("invariant: valid dequantization");
         let dense_out = input
             .matmul_rhs_t(&dense)
-            .expect("invariant: matmul dense valide");
+            .expect("invariant: valid dense matmul");
         let compact_out = compact
             .matmul_rhs_t(&input)
-            .expect("invariant: matmul compact valide");
+            .expect("invariant: valid compact matmul");
 
         assert_close(compact_out.data(), dense_out.data());
     }
@@ -1545,9 +1538,9 @@ mod tests {
                 .map(|idx| biases_raw[idx % biases_raw.len()])
                 .collect::<Vec<_>>();
             let scales = Tensor::from_vec(vec![rows, groups], scales)
-                .expect("invariant: scales générées valides");
+                .expect("invariant: valid generated scales");
             let biases = Tensor::from_vec(vec![rows, groups], biases)
-                .expect("invariant: biases générées valides");
+                .expect("invariant: valid generated biases");
             let compact = AffineQuantizedTensor::new(
                 &[rows, packed_cols],
                 packed,
@@ -1556,10 +1549,10 @@ mod tests {
                 group_size,
                 bits,
             )
-            .expect("invariant: poids quantifié généré valide");
+            .expect("invariant: valid generated quantized weight");
 
             for row in 0..rows {
-                let unpacked = compact.row(row).expect("invariant: ligne dans les bornes");
+                let unpacked = compact.row(row).expect("invariant: row within bounds");
                 let expected = (0..cols)
                     .map(|col| {
                         let word = row * packed_cols + col / 8;
@@ -1588,7 +1581,7 @@ mod tests {
             let compact = AffineQuantizedTensor::quantize(&dense, 64, bits)
                 .expect("invariant: quantification");
             assert_eq!(compact.shape(), &[rows, cols]);
-            // Ce test CPU reste compilable sans les accesseurs réservés à Metal.
+            // This CPU test stays compilable without the Metal-only accessors.
             assert_eq!(compact.packed_shape, [rows, cols * bits / 32]);
             let scales = compact.scales.f32_data();
             let biases = compact.biases.f32_data();
@@ -1667,9 +1660,9 @@ mod tests {
 mod bitstream_tests {
     use super::*;
 
-    /// Référence scalaire indépendante : paramètres bf16 par troncature
-    /// arrondie au pair, codes écrits bit à bit (aucun chemin partagé avec
-    /// l'encodeur testé hors `bf16_bits`).
+    /// Independent scalar reference: bf16 parameters by truncation
+    /// rounded to even, codes written bit by bit (no path shared with
+    /// the encoder under test except `bf16_bits`).
     fn reference(
         data: &[f32],
         cols: usize,
@@ -1687,7 +1680,7 @@ mod bitstream_tests {
                 let slice = &data[row * cols + group * gs..row * cols + (group + 1) * gs];
                 let min = slice.iter().copied().fold(f32::INFINITY, f32::min);
                 let max = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                // Biais : plus grand bf16 ≤ min ; scale : plus petit bf16 couvrant max.
+                // Bias: largest bf16 ≤ min; scale: smallest bf16 covering max.
                 let mut b = bf16_bits(min);
                 while f32::from_bits(u32::from(b) << 16) > min {
                     b = match b {
@@ -1712,7 +1705,7 @@ mod bitstream_tests {
                     f32::from_bits(u32::from(b) << 16),
                 );
                 for (lane, &value) in slice.iter().enumerate() {
-                    // Quotient exact à l'arrondi f64 près, par division.
+                    // Quotient exact up to f64 rounding, by division.
                     let q = (f64::from(value) - f64::from(bf)) / f64::from(sf);
                     let code = q.round().clamp(0.0, f64::from(levels)) as u32;
                     for bit in 0..bits {
@@ -1732,11 +1725,11 @@ mod bitstream_tests {
             .iter()
             .map(|b| f32::from_bits(u32::from(*b) << 16))
             .collect();
-        Tensor::from_vec(shape.to_vec(), values).expect("invariant: forme test")
+        Tensor::from_vec(shape.to_vec(), values).expect("invariant: test shape")
     }
 
     fn sample(rows: usize, cols: usize) -> Vec<f32> {
-        // Valeurs déterministes variées : rampe, signe alterné, amplitudes mêlées.
+        // Varied deterministic values: ramp, alternating sign, mixed amplitudes.
         (0..rows * cols)
             .map(|i| {
                 let x = i as f32;
@@ -1764,7 +1757,7 @@ mod bitstream_tests {
             &mut scales,
             &mut biases,
         )
-        .expect("invariant: entrée valide");
+        .expect("invariant: valid input");
         (packed, scales, biases, error)
     }
 
@@ -1797,12 +1790,12 @@ mod bitstream_tests {
                 gs,
                 bits,
             )
-            .expect("invariant: layout cohérent");
+            .expect("invariant: consistent layout");
             let mut sum_sq_err = 0.0_f64;
             for (idx, (&w, &r)) in data.iter().zip(restored.data()).enumerate() {
                 let g = idx / gs;
                 let scale = f32::from_bits(u32::from(scales[g]) << 16);
-                // Sans écrêtage : demi-pas de la scale bf16 effective + arrondi f32.
+                // Without clipping: half a step of the effective bf16 scale + f32 rounding.
                 assert!(
                     (w - r).abs() <= scale * 0.5 + scale * 1.0e-2 + 1.0e-6,
                     "bits={bits} idx={idx} w={w} r={r}"
@@ -1812,20 +1805,20 @@ mod bitstream_tests {
             let rel = (sum_sq_err / data.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>()).sqrt();
             assert!(
                 (rel - error.relative()).abs() < 1.0e-6,
-                "erreur rapportée bits={bits}"
+                "reported error bits={bits}"
             );
         }
     }
 
     #[test]
     fn u6_codes_straddle_word_boundaries() {
-        // 16 codes de 6 bits = 96 bits : les codes 5 et 10 chevauchent deux u32.
+        // 16 codes of 6 bits = 96 bits: codes 5 and 10 straddle two u32.
         let cols = 64;
         let data: Vec<f32> = (0..cols).map(|i| (i % 64) as f32).collect();
         let (packed, scales, biases, error) = encode(&data, cols, 64, 6);
         assert_eq!(packed.len(), 12);
         assert_eq!(scales.len(), 1);
-        assert!(error.relative() < 1.0e-6, "rampe 0..63 exacte en u6");
+        assert!(error.relative() < 1.0e-6, "exact 0..63 ramp in u6");
         let restored = dequantize_affine_u32(
             &[1, 12],
             &packed,
@@ -1850,7 +1843,7 @@ mod bitstream_tests {
     #[test]
     fn edge_groups_are_exact_or_bounded() {
         let cols = 64;
-        // Groupe constant, groupe nul, très faible amplitude, égalités d'arrondi.
+        // Constant group, zero group, very low amplitude, rounding ties.
         let mut data = vec![0.75_f32; cols];
         data.extend(std::iter::repeat_n(0.0, cols));
         data.extend((0..cols).map(|i| 1.0e-6 * i as f32));
@@ -1866,14 +1859,14 @@ mod bitstream_tests {
         )
         .expect("invariant: layout u4");
         let r = restored.data();
-        assert!(r[..cols].iter().all(|v| *v == 0.75), "groupe constant");
-        assert!(r[cols..2 * cols].iter().all(|v| *v == 0.0), "groupe nul");
+        assert!(r[..cols].iter().all(|v| *v == 0.75), "constant group");
+        assert!(r[cols..2 * cols].iter().all(|v| *v == 0.0), "zero group");
         let step = bf16_value(scales[3]);
         assert!(
             r[3 * cols..]
                 .iter()
                 .all(|v| (v.abs() - 448.0).abs() <= step * 0.5),
-            "extrêmes ±448 à un demi-pas"
+            "±448 extremes within half a step"
         );
         let small = bf16_value(scales[2]);
         assert!(
@@ -1881,13 +1874,13 @@ mod bitstream_tests {
                 .iter()
                 .zip(&data[2 * cols..3 * cols])
                 .all(|(r, w)| (r - w).abs() <= small * 0.5 + 1.0e-12),
-            "faible amplitude à un demi-pas"
+            "low amplitude within half a step"
         );
     }
 
     #[test]
     fn bf16_extremes_never_yield_non_finite_restoration() {
-        let max = f32::from_bits(0x7f7f_0000); // plus grand bf16 fini ≈ 3,3895e38
+        let max = f32::from_bits(0x7f7f_0000); // largest finite bf16 ≈ 3.3895e38
         for (bits, data) in [
             (4, vec![-max, max]),
             (8, vec![-max, max]),
@@ -1900,7 +1893,7 @@ mod bitstream_tests {
             let (mut s, mut b) = (vec![0_u16; 1], vec![0_u16; 1]);
             match quantize_affine_bitstream_bf16(&group, 64, 64, bits, &mut packed, &mut s, &mut b)
             {
-                Err(error) => assert!(error.to_string().contains("hors plage"), "{error}"),
+                Err(error) => assert!(error.to_string().contains("out of f32 range"), "{error}"),
                 Ok(error) => {
                     let restored = dequantize_affine_u32(
                         &[1, 64 * bits / 32],

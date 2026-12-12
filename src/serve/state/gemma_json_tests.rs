@@ -185,7 +185,7 @@ fn gemma3_local_first_json_mask_matches_tokenizer_and_json_parser() {
 /// reaches the complete object. No replacement of the sampler/mask.
 fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
     let tokenizer =
-        RustTokenizer::from_file(path).expect("invariant: tokenizer Gemma local lisible");
+        RustTokenizer::from_file(path).expect("invariant: readable tokenizer Gemma local");
     let ids: Vec<usize> = pieces
         .iter()
         .map(|piece| {
@@ -198,7 +198,7 @@ fn scripted_gemma(path: &Path, pieces: &[&str]) -> (LoadedModel, usize) {
     let vocab = tokenizer.vocab_size();
     let hidden = (ids.len() + 1).next_multiple_of(2);
     let mut config = ModelConfig::from_file(path.with_file_name("config.json"))
-        .expect("invariant: config Gemma locale lisible");
+        .expect("invariant: readable config Gemma local");
     assert!(matches!(
         config.model_type.as_str(),
         "gemma3" | "gemma3_text"
@@ -352,7 +352,7 @@ fn gemma3_local_json_object_generation_and_streaming() {
                 } else {
                     let completion = result.expect("invariant: object closed before EOT");
                     let value: serde_json::Value = serde_json::from_str(&completion.content)
-                        .expect("invariant: contenu JSON valide");
+                        .expect("invariant: valid content JSON");
                     assert_eq!(value, expected);
                     assert_eq!(completion.finish_reason, "stop");
                     assert_eq!(completion.content, completion.content.trim_end());

@@ -1,24 +1,24 @@
-//! Tests de l attention lineaire CPU et Metal, dont l'oracle GDN naïf de
-//! référence (`naive_gdn_reference`) partagé avec `metal_backend/tests.rs`.
+//! Tests of the CPU and Metal linear attention, including the naive reference GDN oracle
+//! (`naive_gdn_reference`) shared with `metal_backend/tests.rs`.
 
 use super::*;
 use crate::LinearWeight;
 use proptest::prelude::*;
 
-/// Oracle CPU NAÏF de la récurrence Gated DeltaNet (équations de la doc de module).
+/// NAIVE CPU oracle of the Gated DeltaNet recurrence (equations of the module doc).
 ///
-/// Boucle séquentielle token par token, f32, ZÉRO chunking, ZÉRO rayon —
-/// formulation indépendante du chemin prod (`gated_delta`) : l'état décayé
-/// `g_t·S_{t−1}` est matérialisé avant lecture, puis `S_t = g_t·S_{t−1} + Δ·k_tᵀ`
-/// et `y_t = S_t·q_t` sont recalculés terme à terme. Sert de référence directe
-/// au scan Metal et au chemin CPU, y compris les anciennes frontières de chunks.
+/// Sequential token-by-token loop, f32, ZERO chunking, ZERO rayon,
+/// formulation independent of the prod path (`gated_delta`): the decayed state
+/// `g_t·S_{t−1}` is materialized before reading, then `S_t = g_t·S_{t−1} + Δ·k_tᵀ`
+/// and `y_t = S_t·q_t` are recomputed term by term. Serves as a direct reference
+/// for the Metal scan and the CPU path, including the old chunk boundaries.
 ///
-/// Layouts plats : `q`/`k` `[seq, H_k·d_k]`, `v` `[seq, H_v·d_v]`, `g`/`beta`
-/// `[seq, H_v]` ; `state` `[H_v·d_v·d_k]` (identique à `cache.ssm`), mis à jour
-/// in place. Renvoie `y` `[seq, H_v·d_v]`.
+/// Flat layouts: `q`/`k` `[seq, H_k·d_k]`, `v` `[seq, H_v·d_v]`, `g`/`beta`
+/// `[seq, H_v]`; `state` `[H_v·d_v·d_k]` (identical to `cache.ssm`), updated
+/// in place. Returns `y` `[seq, H_v·d_v]`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "oracle de référence : les cinq flux q/k/v/g/β restent explicites"
+    reason = "reference oracle: the five q/k/v/g/β streams stay explicit"
 )]
 pub(crate) fn naive_gdn_reference(
     q: &[f32],
@@ -46,7 +46,7 @@ pub(crate) fn naive_gdn_reference(
     let mut out = vec![0.0_f32; seq * value_dim];
     for t in 0..seq {
         for value_head in 0..heads_v {
-            // GQA : q/k de la tête clé κ = ⌊h/repeat⌋, v/gates propres à h.
+            // GQA: q/k from key head κ = ⌊h/repeat⌋, v/gates specific to h.
             let key_head = value_head / repeat;
             let q_t = &q[t * key_dim + key_head * dk..t * key_dim + (key_head + 1) * dk];
             let k_t = &k[t * key_dim + key_head * dk..t * key_dim + (key_head + 1) * dk];
@@ -55,13 +55,13 @@ pub(crate) fn naive_gdn_reference(
             for value_col in 0..dv {
                 let row = (value_head * dv + value_col) * dk;
                 let state_row = &mut state[row..row + dk];
-                // g_t·S_{t−1} matérialisé, puis kv = (g_t·S_{t−1})·k_t.
+                // g_t·S_{t−1} materialized, then kv = (g_t·S_{t−1})·k_t.
                 let mut kv = 0.0_f32;
                 for (state_value, key_value) in state_row.iter_mut().zip(k_t.iter()) {
                     *state_value *= g_t;
                     kv += *state_value * *key_value;
                 }
-                // Δ = β_t·(v_t − kv), puis S_t = g_t·S_{t−1} + Δ·k_tᵀ et y_t = S_t·q_t.
+                // Δ = β_t·(v_t − kv), then S_t = g_t·S_{t−1} + Δ·k_tᵀ and y_t = S_t·q_t.
                 let delta = beta_t * (v[t * value_dim + value_head * dv + value_col] - kv);
                 let mut y = 0.0_f32;
                 for ((state_value, key_value), query_value) in
@@ -77,9 +77,9 @@ pub(crate) fn naive_gdn_reference(
     out
 }
 
-/// Générateur déterministe (LCG Knuth 64 bits, seed fixe) → f32 dans `[lo, hi)`.
-/// Aucune source d'entropie ambiante : les entrées synthétiques des oracles sont
-/// reproductibles à l'octet près d'un run à l'autre.
+/// Deterministic generator (64-bit Knuth LCG, fixed seed) → f32 in `[lo, hi)`.
+/// No ambient entropy source: the synthetic inputs of the oracles are
+/// reproducible to the byte from one run to the next.
 pub(crate) struct DeterministicF32 {
     state: u64,
 }
@@ -94,7 +94,7 @@ impl DeterministicF32 {
             .state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        // 24 bits de poids fort → une fraction exactement représentable en f32.
+        // Top 24 bits → a fraction exactly representable in f32.
         let unit = ((self.state >> 40) & 0x00ff_ffff) as f32 / 16_777_216.0;
         lo + (hi - lo) * unit
     }
@@ -104,10 +104,10 @@ impl DeterministicF32 {
     }
 }
 
-/// Entrées synthétiques GDN d'échelle réaliste (post-norm) pour un couple
-/// `(config, seq)` : q ~ RMSNormUnit·d_k⁻¹, k ~ RMSNormUnit·d_k^(−1/2), v O(1),
-/// decay ∈ [0,9, 0,999) (γ intra-chunk borné → ratios γ_i/γ_j ≤ 0,9⁻¹⁶ ≈ 5,4),
-/// β ∈ [0,1, 0,9).
+/// Synthetic GDN inputs of realistic scale (post-norm) for a pair
+/// `(config, seq)`: q ~ RMSNormUnit·d_k⁻¹, k ~ RMSNormUnit·d_k^(−1/2), v O(1),
+/// decay ∈ [0.9, 0.999) (bounded intra-chunk γ → ratios γ_i/γ_j ≤ 0.9⁻¹⁶ ≈ 5.4),
+/// β ∈ [0.1, 0.9).
 pub(crate) struct GdnInputs {
     pub q: Vec<f32>,
     pub k: Vec<f32>,
@@ -135,8 +135,8 @@ pub(crate) fn synthetic_gdn_inputs(
     }
 }
 
-/// Longueurs ciblées sur les frontières du chunk Metal C=16 :
-/// 1, C−1, C, C+1 et 3×C+7 (trois chunks pleins + un partiel).
+/// Lengths targeting the boundaries of the Metal chunk C=16:
+/// 1, C−1, C, C+1 and 3×C+7 (three full chunks + one partial).
 pub(crate) const CHUNK_BOUNDARY_LENGTHS: [usize; 5] = [1, 15, 16, 17, 55];
 
 #[test]
@@ -148,13 +148,13 @@ fn linear_attention_cached_matches_full_prefix_for_multiple_layer_counts() {
             .collect::<Vec<_>>();
         let mut caches = vec![LinearAttentionCache::default(); layer_count];
         let input = Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.25, 0.75, -0.5, 0.5])
-            .expect("invariant: entrée valide");
+            .expect("invariant: valid input");
 
         let mut full = input.clone();
         for layer in &layers {
             full = layer
                 .forward(config, &full)
-                .expect("invariant: forward complet valide");
+                .expect("invariant: valid forward complet");
         }
 
         let mut cached_rows = Vec::new();
@@ -163,18 +163,18 @@ fn linear_attention_cached_matches_full_prefix_for_multiple_layer_counts() {
                 vec![1, 2],
                 input
                     .row_slice(token)
-                    .expect("invariant: row valide")
+                    .expect("invariant: valid row")
                     .to_vec(),
             )
-            .expect("invariant: token valide");
+            .expect("invariant: valid token");
             for (layer, cache) in layers.iter().zip(caches.iter_mut()) {
                 hidden = layer
                     .forward_cached(config, &hidden, cache)
-                    .expect("invariant: forward cache valide");
+                    .expect("invariant: valid forward cache");
             }
-            cached_rows.extend_from_slice(hidden.as_row().expect("invariant: row sortie"));
+            cached_rows.extend_from_slice(hidden.as_row().expect("invariant: row output"));
         }
-        let cached = Tensor::from_vec(vec![3, 2], cached_rows).expect("invariant: sortie cached");
+        let cached = Tensor::from_vec(vec![3, 2], cached_rows).expect("invariant: output cached");
 
         assert_close(cached.data(), full.data(), 1.0e-5);
     }
@@ -192,7 +192,7 @@ fn linear_attention_rejects_incompatible_heads() {
             config,
             &Tensor::row(vec![1.0, 0.0]).expect("invariant: row"),
         )
-        .expect_err("invariant: heads incompatibles rejetées");
+        .expect_err("invariant: incompatible heads rejected");
     assert!(matches!(err, InferError::Dimension(_)));
 }
 
@@ -220,8 +220,8 @@ fn linear_attention_resident_metal_matches_cpu_cached_sequence() -> Result<()> {
     ];
 
     for row in input {
-        let mut cpu = Tensor::row(row.clone()).expect("invariant: token CPU valide");
-        let mut metal = Tensor::row(row).expect("invariant: token Metal valide");
+        let mut cpu = Tensor::row(row.clone()).expect("invariant: valid token CPU");
+        let mut metal = Tensor::row(row).expect("invariant: valid token Metal");
         for ((layer, cpu_cache), resident_cache) in layers
             .iter()
             .zip(cpu_caches.iter_mut())
@@ -229,10 +229,10 @@ fn linear_attention_resident_metal_matches_cpu_cached_sequence() -> Result<()> {
         {
             cpu = layer
                 .forward_cached(config, &cpu, cpu_cache)
-                .expect("invariant: CPU cached valide");
+                .expect("invariant: valid CPU cached");
             metal = layer
                 .forward_resident_metal_step(config, &metal, resident_cache, &executor)
-                .expect("invariant: Metal résident cached valide");
+                .expect("invariant: valid resident Metal cached");
         }
         assert_close(cpu.data(), metal.data(), 2.0e-5);
     }
@@ -265,7 +265,7 @@ fn linear_attention_batch_resident_dk128_matches_cpu_cached_sequence() -> Result
     let conv_dim = key_dim
         .checked_mul(2)
         .and_then(|twice| twice.checked_add(value_dim))
-        .ok_or_else(|| InferError::Shape("test linear-attn conv_dim déborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("test linear-attn conv_dim overflows".to_string()))?;
     let conv_state = vec![0.0; (config.conv_kernel_dim - 1) * conv_dim];
     let ssm_state = vec![0.0; config.num_value_heads * config.value_head_dim * config.key_head_dim];
     let mut metal_state = None;
@@ -297,14 +297,14 @@ fn linear_attention_batch_resident_dk128_matches_cpu_cached_sequence() -> Result
     Ok(())
 }
 
-/// Le chemin CPU prod (`gated_delta`, rayon+GQA) reproduit EXACTEMENT l'oracle
-/// naïf : même ordre séquentiel des opérations f32 par tête (rayon ne
-/// parallélise que des états disjoints), donc égalité bit à bit attendue —
-/// tolérance 0,0 assumée (tout écart = divergence d'algorithme, pas du bruit).
+/// The prod CPU path (`gated_delta`, rayon+GQA) reproduces EXACTLY the
+/// naive oracle: same sequential order of f32 operations per head (rayon only
+/// parallelizes disjoint states), so bit-for-bit equality is expected,
+/// tolerance 0.0 by design (any gap = algorithm divergence, not noise).
 #[test]
 fn gated_delta_matches_naive_oracle_across_lengths_and_gqa_heads() -> Result<()> {
     let configs = [
-        // GQA repeat=2, dims quelconques (chemin générique).
+        // GQA repeat=2, arbitrary dims (generic path).
         LinearAttentionConfig {
             num_key_heads: 2,
             num_value_heads: 4,
@@ -313,7 +313,7 @@ fn gated_delta_matches_naive_oracle_across_lengths_and_gqa_heads() -> Result<()>
             conv_kernel_dim: 4,
             rms_eps: 1.0e-6,
         },
-        // GQA repeat=4 mono-tête clé, dk128 = la forme du 35B-A3B (kernel chunké).
+        // GQA repeat=4 single key head, dk128 = the 35B-A3B shape (chunked kernel).
         LinearAttentionConfig {
             num_key_heads: 1,
             num_value_heads: 4,
@@ -361,7 +361,7 @@ fn gated_delta_matches_naive_oracle_across_lengths_and_gqa_heads() -> Result<()>
             );
             assert_eq!(
                 cache.ssm, oracle_state,
-                "état SSM final: config {config_index}, seq {seq}"
+                "final SSM state: config {config_index}, seq {seq}"
             );
         }
     }
@@ -371,11 +371,11 @@ fn gated_delta_matches_naive_oracle_across_lengths_and_gqa_heads() -> Result<()>
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Propriété structurelle : la récurrence GDN commute avec le découpage en
-    /// chunks ARBITRAIRES — traiter la séquence en un bloc ou en sous-blocs
-    /// quelconques (état porté par le cache) donne une sortie bit-identique,
-    /// car `gated_delta` reste séquentiel par position quel que soit le batch.
-    /// C'est l'invariant qui fonde la forme chunkée C=16 du kernel Metal.
+    /// Structural property: the GDN recurrence commutes with splitting into
+    /// ARBITRARY chunks: processing the sequence in one block or in any
+    /// sub-blocks (state carried by the cache) gives a bit-identical output,
+    /// since `gated_delta` stays sequential per position whatever the batch.
+    /// This is the invariant behind the chunked C=16 form of the Metal kernel.
     #[test]
     fn gated_delta_invariant_par_decoupage_en_chunks(
         seq in 1_usize..40,
@@ -399,7 +399,7 @@ proptest! {
                 .expect("invariant: tensor chunk")
         };
 
-        // Référence : toute la séquence en un seul appel.
+        // Reference: the whole sequence in a single call.
         let mut full_cache = LinearAttentionCache::default();
         let full = gated_delta(
             &rows(&inputs.q, key_dim, 0, seq),
@@ -411,7 +411,7 @@ proptest! {
             &mut full_cache,
         ).expect("invariant: gated_delta plein");
 
-        // Même séquence découpée aux points arbitraires proposés par proptest.
+        // Same sequence split at arbitrary points proposed by proptest.
         let mut chunked_cache = LinearAttentionCache::default();
         let mut chunked = Vec::with_capacity(seq * value_dim);
         let mut start = 0_usize;
@@ -434,7 +434,7 @@ proptest! {
         prop_assert_eq!(full.data(), chunked.as_slice());
         prop_assert_eq!(&full_cache.ssm, &chunked_cache.ssm);
 
-        // Et les deux coïncident bit à bit avec l'oracle naïf (même ordre f32).
+        // And both match the naive oracle bit for bit (same f32 order).
         let mut oracle_state = vec![0.0_f32; heads * config.value_head_dim * config.key_head_dim];
         let oracle_y = naive_gdn_reference(
             &inputs.q, &inputs.k, &inputs.v, &inputs.g, &inputs.beta,
@@ -483,10 +483,10 @@ fn test_linear_attention() -> LinearAttention {
                 0.25, 1.0, 0.25, 1.0, 0.25, 1.0, 0.25, 1.0, 0.25, 1.0, 0.25, 1.0,
             ],
         )
-        .expect("invariant: conv valide"),
-        a_log: Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: A_log valide"),
-        dt_bias: Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: dt_bias valide"),
-        norm_weight: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: norm valide"),
+        .expect("invariant: valid conv"),
+        a_log: Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: valid A_log"),
+        dt_bias: Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: valid dt_bias"),
+        norm_weight: Tensor::from_vec(vec![2], vec![1.0, 1.0]).expect("invariant: valid norm"),
     })
 }
 
@@ -497,7 +497,7 @@ fn test_linear_attention_dk128() -> Result<LinearAttention> {
     let conv_dim = key_dim
         .checked_mul(2)
         .and_then(|twice| twice.checked_add(value_dim))
-        .ok_or_else(|| InferError::Shape("test linear-attn conv_dim déborde".to_string()))?;
+        .ok_or_else(|| InferError::Shape("test linear-attn conv_dim overflows".to_string()))?;
     Ok(LinearAttention::new(LinearAttentionWeights {
         in_proj_qkv: linear(patterned_tensor(
             vec![conv_dim, 2],
@@ -540,10 +540,10 @@ fn patterned_tensor(shape: Vec<usize>, len: usize, scale: f32, phase: f32) -> Re
 
 fn linear(weight: Result<Tensor>) -> Linear {
     Linear::from_weight(
-        LinearWeight::Dense(weight.expect("invariant: poids valide")),
+        LinearWeight::Dense(weight.expect("invariant: valid weights")),
         None,
     )
-    .expect("invariant: linear valide")
+    .expect("invariant: valid linear")
 }
 
 fn identity2() -> Result<Tensor> {
@@ -587,10 +587,10 @@ fn assert_close(left: &[f32], right: &[f32], tolerance: f32) {
 
 #[test]
 fn flash_next_l2_norm_keeps_epsilon_unscaled_on_low_norm_heads() {
-    // Tête de très faible norme : l'ε de transformers (1e-6) n'est pas multiplié
-    // par d (≠ unité RMS des autres familles, ×128 à d=128).
+    // Head of very small norm: the transformers ε (1e-6) is not multiplied
+    // by d (≠ the RMS unit of the other families, x128 at d=128).
     let d = 128;
-    let x = Tensor::from_vec(vec![1, d], vec![1.0e-4; d]).expect("invariant: forme");
+    let x = Tensor::from_vec(vec![1, d], vec![1.0e-4; d]).expect("invariant: shape");
     let l2 = super::l2_norm_heads(&x, 1, d, 1.0e-6).expect("invariant: norme");
     let sum: f32 = 1.0e-8 * d as f32;
     let expected = 1.0e-4 / (sum + 1.0e-6).sqrt();
@@ -599,18 +599,18 @@ fn flash_next_l2_norm_keeps_epsilon_unscaled_on_low_norm_heads() {
     let rms_as_l2 = rms.data()[0] / (d as f32).sqrt();
     assert!(
         (rms_as_l2 - expected).abs() > expected * 0.1,
-        "les deux ε doivent différer"
+        "the two ε must differ"
     );
 }
 
-/// Référence naïve du forward Flash-Next (`forward_flash_next_cpu`), écrite
-/// indépendamment : projections denses, conv causale à remplissage nul, SiLU,
-/// norme l2 `x/√(Σx²+ε)` par tête (q·d_k^(−1/2)), β = σ(b),
-/// g = exp(−exp(A_log)·softplus(a + dt_bias)), récurrence naïve, RMSNorm par tête
-/// à gain w, gate `σ(z)` ou `SiLU(z)`, projection de sortie.
+/// Naive reference of the Flash-Next forward (`forward_flash_next_cpu`), written
+/// independently: dense projections, zero-padded causal conv, SiLU,
+/// l2 norm `x/√(Σx²+ε)` per head (q·d_k^(−1/2)), β = σ(b),
+/// g = exp(−exp(A_log)·softplus(a + dt_bias)), naive recurrence, per-head RMSNorm
+/// with gain w, `σ(z)` or `SiLU(z)` gate, output projection.
 #[expect(
     clippy::too_many_arguments,
-    reason = "oracle de référence : poids et dimensions restent explicites"
+    reason = "reference oracle: weights and dimensions stay explicit"
 )]
 pub(crate) fn naive_flash_next(
     x: &[f32],
@@ -654,7 +654,7 @@ pub(crate) fn naive_flash_next(
         for c in 0..conv_dim {
             let mut acc = 0.0_f32;
             for j in 0..kk {
-                // Entrée à t − (K−1) + j, nulle avant le début.
+                // Input at t − (K−1) + j, zero before the start.
                 if let Some(src) = (t + j).checked_sub(kk - 1) {
                     acc += conv[c * kk + j] * qkv[src * conv_dim + c];
                 }
@@ -728,8 +728,8 @@ fn flash_next_forward_matches_naive_reference_for_both_gates() {
     let (key_dim, value_dim) = (4, 8);
     let conv_dim = 2 * key_dim + value_dim;
     let mut rng = DeterministicF32::new(0x5157_454e);
-    // Projections q/k de faible amplitude : Σx² ~ 1e-7, comparable à ε, ce qui
-    // distingue x/√(Σx²+ε) de l'unité RMS x/√(Σx²+d·ε).
+    // Low-amplitude q/k projections: Σx² ~ 1e-7, comparable to ε, which
+    // distinguishes x/√(Σx²+ε) from the RMS unit x/√(Σx²+d·ε).
     let mut w_qkv = rng.fill(conv_dim * hidden, -0.5, 0.5);
     for value in &mut w_qkv[..2 * key_dim * hidden] {
         *value *= 2.0e-3;
@@ -761,7 +761,7 @@ fn flash_next_forward_matches_naive_reference_for_both_gates() {
         dt_bias: Tensor::from_vec(vec![2], dt_bias.clone()).expect("invariant: dt_bias"),
         norm_weight: Tensor::from_vec(vec![4], norm.clone()).expect("invariant: norm"),
     });
-    let input = Tensor::from_vec(vec![seq, hidden], x.clone()).expect("invariant: entrée");
+    let input = Tensor::from_vec(vec![seq, hidden], x.clone()).expect("invariant: input");
     let mut outputs = Vec::new();
     for sigmoid_gate in [true, false] {
         let got = layer
@@ -782,14 +782,14 @@ fn flash_next_forward_matches_naive_reference_for_both_gates() {
         assert_close(got.data(), &expected, 1.0e-5);
         outputs.push(got.data().to_vec());
     }
-    // La gate n'est pas ignorée : σ(z) et SiLU(z) donnent des sorties distinctes.
+    // The gate is not ignored: σ(z) and SiLU(z) give distinct outputs.
     let diff: f32 = outputs[0]
         .iter()
         .zip(&outputs[1])
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
-    assert!(diff > 1.0e-2, "gates σ et SiLU indiscernables ({diff})");
-    // La norme l2 Flash-Next diffère de l'unité RMS des autres familles ici.
+    assert!(diff > 1.0e-2, "σ and SiLU gates indistinguishable ({diff})");
+    // The Flash-Next l2 norm differs from the RMS unit of the other families here.
     let legacy = layer
         .forward(config, &input)
         .expect("invariant: forward legacy");
@@ -801,6 +801,6 @@ fn flash_next_forward_matches_naive_reference_for_both_gates() {
         .fold(0.0, f32::max);
     assert!(
         legacy_diff > 1.0e-3,
-        "norme l2 indiscernable de l'unité RMS ({legacy_diff})"
+        "l2 norm indistinguishable from the RMS unit ({legacy_diff})"
     );
 }

@@ -1,6 +1,6 @@
-//! Encodage et décodage des tokens via tokenizers.
+//! Token encoding and decoding through tokenizers.
 
-/// Expression Qwen2 partagée par les classifieurs et les tests du tokenizer.
+/// Qwen2 expression shared by the tokenizer classifiers and tests.
 #[cfg(any(feature = "decision", test))]
 pub(crate) const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -59,12 +59,12 @@ impl RustTokenizer {
         })
     }
 
-    /// Tokenizer depuis un `tokenizer.json` déjà lu et ajusté, sans profil de
-    /// template ; `path` ne sert qu'aux messages d'erreur.
+    /// Tokenizer from an already read and adjusted `tokenizer.json`, without a
+    /// template profile; `path` is only used in error messages.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le JSON n'est pas un tokenizer valide.
+    /// Returns an error if the JSON is not a valid tokenizer.
     pub fn from_json(path: impl AsRef<Path>, json: &str) -> Result<Self> {
         let path = path.as_ref();
         let inner: Tokenizer =
@@ -80,15 +80,15 @@ impl RustTokenizer {
         })
     }
 
-    /// Profil de rendu associé au template local, lu une seule fois au chargement.
+    /// Rendering profile tied to the local template, read once at load time.
     ///
     /// # Errors
     ///
-    /// Refuse un profil absent, illisible ou non reconnu, sans repli Qwen 3.6.
+    /// Rejects a missing, unreadable or unrecognized profile, with no Qwen 3.6 fallback.
     pub fn qwen_profile(&self) -> Result<crate::chat_template::QwenProfile> {
         self.qwen_profile.ok_or_else(|| InferError::Tokenizer {
             path: self.path.clone(),
-            message: "profil Qwen inconnu : fournir chat_template.jinja ou tokenizer_config.json avec un chat_template reconnu".into(),
+            message: "unknown Qwen profile: provide chat_template.jinja or tokenizer_config.json with a recognized chat_template".into(),
         })
     }
 
@@ -96,15 +96,15 @@ impl RustTokenizer {
         self.encode_inner(text, false)
     }
 
-    /// Encode un texte en activant les tokens spéciaux du tokenizer.
+    /// Encodes a text with the tokenizer's special tokens enabled.
     ///
-    /// Pour la complétion brute des modèles type Llama qui exigent leur BOS
-    /// (`<|begin_of_text|>`) via le post-processor. Le chemin templaté (ChatML
-    /// Qwen) garde [`Self::encode`] : ses tokens spéciaux sont déjà littéraux.
+    /// For raw completion of Llama-type models that require their BOS
+    /// (`<|begin_of_text|>`) through the post-processor. The templated path (Qwen
+    /// ChatML) keeps [`Self::encode`]: its special tokens are already literal.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tokenizer rejette le texte.
+    /// Returns an error if the tokenizer rejects the text.
     pub fn encode_with_special_tokens(&self, text: &str) -> Result<Vec<u32>> {
         self.encode_inner(text, true)
     }
@@ -129,8 +129,8 @@ impl RustTokenizer {
             })
     }
 
-    /// Ouvre un flux uniquement pour le décodeur ByteLevel pur, sans cleanup.
-    /// Les autres décodeurs doivent conserver le décodage complet.
+    /// Opens a stream only for the pure ByteLevel decoder, without cleanup.
+    /// Other decoders must keep the full decoding.
     pub fn byte_level_decode_stream(
         &self,
         skip_special_tokens: bool,
@@ -138,11 +138,11 @@ impl RustTokenizer {
         incremental::new(self, skip_special_tokens)
     }
 
-    /// Décode les bytes visibles d'un token isolé.
+    /// Decodes the visible bytes of an isolated token.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tokenizer rejette le token.
+    /// Returns an error if the tokenizer rejects the token.
     pub fn decode_token_bytes(&self, id: u32) -> Result<Vec<u8>> {
         if let Some(byte) = self
             .inner
@@ -155,14 +155,14 @@ impl RustTokenizer {
         self.decode(&[id], true).map(String::into_bytes)
     }
 
-    /// Octets bruts d'un token, comme le champ `bytes` des logprobs OpenAI :
-    /// un token ByteLevel qui coupe un caractère UTF-8 rend ses octets
-    /// partiels, un token spécial son texte. Les autres décodeurs rendent les
-    /// octets visibles de [`Self::decode_token_bytes`].
+    /// Raw bytes of a token, like the `bytes` field of OpenAI logprobs:
+    /// a ByteLevel token that splits a UTF-8 character returns its partial
+    /// bytes, a special token its text. Other decoders return the
+    /// visible bytes of [`Self::decode_token_bytes`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tokenizer rejette le token.
+    /// Returns an error if the tokenizer rejects the token.
     pub fn raw_token_bytes(&self, id: u32) -> Result<Vec<u8>> {
         if matches!(
             self.inner.get_decoder(),
@@ -172,8 +172,8 @@ impl RustTokenizer {
                 if self.inner.get_added_vocabulary().is_special_token(&token) {
                     return Ok(token.into_bytes());
                 }
-                // Hors alphabet ByteLevel, le token contribue son UTF-8 brut
-                // (même règle que le flux incrémental).
+                // Outside the ByteLevel alphabet, the token contributes its raw UTF-8
+                // (same rule as the incremental stream).
                 let bytes: Option<Vec<u8>> = token.chars().map(byte_level_byte).collect();
                 return Ok(bytes.unwrap_or_else(|| token.into_bytes()));
             }
@@ -181,7 +181,7 @@ impl RustTokenizer {
         self.decode_token_bytes(id)
     }
 
-    /// Le token `id` est-il un token spécial du vocabulaire ajouté ?
+    /// Is the token `id` a special token of the added vocabulary?
     #[must_use]
     pub fn is_special_token(&self, id: u32) -> bool {
         self.inner
@@ -202,7 +202,7 @@ impl RustTokenizer {
             return (0..self.vocab_size())
                 .map(|id| {
                     let id = u32::try_from(id)
-                        .map_err(|_| InferError::Config("token id hors u32".into()))?;
+                        .map_err(|_| InferError::Config("token id out of u32 range".into()))?;
                     self.decode_token_bytes(id)
                 })
                 .collect();
@@ -222,9 +222,9 @@ impl RustTokenizer {
     }
 }
 
-/// Regex du pré-tokenizer de `tokenizer.json` des Qwen3.5, 3.6 et 3.8.
+/// Pre-tokenizer regex of the `tokenizer.json` of Qwen3.5, 3.6 and 3.8.
 pub(crate) const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-/// `model_type` des familles livrées avec [`QWEN35_REGEX`].
+/// `model_type` of the families shipped with [`QWEN35_REGEX`].
 const QWEN35_MODEL_TYPES: &[&str] = &[
     "qwen3_5",
     "qwen3_5_text",
@@ -234,12 +234,12 @@ const QWEN35_MODEL_TYPES: &[&str] = &[
     "qwen4_exp_text",
 ];
 
-/// Avertissement si un Qwen3.5/3.6/3.8 porte une autre regex, typiquement
-/// celle de `Qwen2Tokenizer` réécrite par un `save_pretrained` de
-/// transformers 5.x : les marques combinantes (dévanagari, arabe vocalisé,
-/// thaï) sont alors découpées autrement qu'à l'entraînement. Les modèles de
-/// décision qui veulent la regex Qwen2 passent par
-/// [`RustTokenizer::from_json`] et ne sont pas concernés.
+/// Warns if a Qwen3.5/3.6/3.8 carries another regex, typically
+/// the `Qwen2Tokenizer` one rewritten by a `save_pretrained` of
+/// transformers 5.x: combining marks (Devanagari, vocalized Arabic,
+/// Thai) are then split differently from training. Decision models
+/// that want the Qwen2 regex go through
+/// [`RustTokenizer::from_json`] and are not affected.
 fn foreign_regex_warning(path: &Path, inner: &Tokenizer) -> Option<String> {
     let config = std::fs::read_to_string(path.with_file_name("config.json")).ok()?;
     let config: serde_json::Value = serde_json::from_str(&config).ok()?;
@@ -250,10 +250,10 @@ fn foreign_regex_warning(path: &Path, inner: &Tokenizer) -> Option<String> {
     let found = first_regex(&pre);
     (found != Some(QWEN35_REGEX)).then(|| {
         format!(
-            "avertissement : {} porte la regex de pré-tokenizer {}, pas celle de Qwen3.5 \
-             attendue pour ce modèle : {QWEN35_REGEX} ; recopier le tokenizer.json d'origine",
+            "warning: {} carries the pre-tokenizer regex {}, not the Qwen3.5 one \
+             expected for this model: {QWEN35_REGEX}; copy the original tokenizer.json back",
             path.display(),
-            found.unwrap_or("(aucune)")
+            found.unwrap_or("(none)")
         )
     })
 }
@@ -273,32 +273,32 @@ fn warn_once(path: &Path, message: &str) {
     warn_once_to(path, message, &mut std::io::stderr());
 }
 
-/// Écrit `message` dans `out` à la première alerte pour ce fichier ; renvoie
-/// `true` si l'alerte est émise (même si l'écriture échoue).
+/// Writes `message` to `out` on the first alert for this file; returns
+/// `true` if the alert is emitted (even if the write fails).
 fn warn_once_to(path: &Path, message: &str, out: &mut impl Write) -> bool {
     static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut warned = WARNED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Un même fichier atteint par deux chemins (lien, `..`) n'alerte qu'une fois.
+    // One file reached through two paths (link, `..`) alerts only once.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if warned.contains(&path) {
         return false;
     }
     warned.push(path);
-    // NOTE: Un stderr fermé ou plein ne doit pas faire échouer le chargement.
+    // NOTE: A closed or full stderr must not make loading fail.
     let _ = writeln!(out, "{message}");
     true
 }
 
-/// Octet GPT-2 visible tel quel dans l'alphabet ByteLevel.
+/// GPT-2 byte visible as is in the ByteLevel alphabet.
 fn byte_level_direct(byte: u32) -> bool {
     matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF)
 }
 
-/// Inverse de `bytes_to_unicode` (GPT-2) : les octets visibles se
-/// représentent eux-mêmes, les autres sont numérotés à partir de U+0100 dans
-/// l'ordre croissant.
+/// Inverse of `bytes_to_unicode` (GPT-2): visible bytes
+/// represent themselves, the others are numbered from U+0100 on, in
+/// increasing order.
 fn byte_level_byte(c: char) -> Option<u8> {
     let code = u32::from(c);
     if code < 256 {
@@ -328,13 +328,13 @@ pub(crate) fn save_test_tokenizer(path: &Path) {
 
     let vocab_path = path.with_file_name("test-vocab.json");
     std::fs::write(&vocab_path, r#"{"<unk>":0,"bonjour":1,"reti":2}"#)
-        .expect("invariant: écriture vocab tokenizer");
+        .expect("invariant: tokenizer vocab write");
     let vocab_path = vocab_path
         .to_str()
-        .expect("invariant: chemin vocab UTF-8")
+        .expect("invariant: UTF-8 vocab path")
         .to_string();
     let model = WordLevel::from_file(&vocab_path, "<unk>".to_string())
-        .expect("invariant: modèle WordLevel valide");
+        .expect("invariant: valid WordLevel model");
     let mut tokenizer = Tokenizer::new(model);
     tokenizer.with_pre_tokenizer(Some(Whitespace));
     tokenizer
@@ -356,7 +356,7 @@ mod tests {
                 next += 1;
                 next - 1
             };
-            let c = char::from_u32(code).expect("invariant: point de code valide");
+            let c = char::from_u32(code).expect("invariant: valid code point");
             assert_eq!(super::byte_level_byte(c), u8::try_from(byte).ok());
             assert!(seen.insert(c));
         }
@@ -380,7 +380,7 @@ mod tests {
         assert!(load_profile()
             .expect_err("missing profile")
             .to_string()
-            .contains("profil Qwen inconnu"));
+            .contains("unknown Qwen profile"));
         let template = tmp.path().join("chat_template.jinja");
         std::fs::create_dir(&template).expect("unreadable template file");
         assert!(load_profile().is_err());
@@ -416,12 +416,12 @@ mod tests {
         let tokenizer = RustTokenizer::from_file(&path).expect("invariant: tokenizer chargeable");
         let ids = tokenizer
             .encode("bonjour reti")
-            .expect("invariant: encode valide");
+            .expect("invariant: valid encode");
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(
             tokenizer
                 .decode(&ids, false)
-                .expect("invariant: decode valide"),
+                .expect("invariant: valid decode"),
             "bonjour reti"
         );
         assert_eq!(tokenizer.token_to_id("bonjour"), Some(1));
@@ -443,7 +443,7 @@ mod tests {
             .expect("config");
             foreign_regex_warning(&path, inner)
         };
-        // Sans regex (Whitespace) ou avec celle de Qwen2 : avertissement.
+        // Without a regex (Whitespace) or with the Qwen2 one: warning.
         assert!(warning(&inner, "qwen3_5").is_some());
         let qwen2 = super::QWEN2_REGEX;
         for (regex, warns) in [(qwen2, true), (QWEN35_REGEX, false)] {
@@ -459,7 +459,7 @@ mod tests {
             if let Some(message) = message {
                 assert!(message.contains("tokenizer.json") && message.contains(QWEN35_REGEX));
             }
-            // Autre famille : jamais d'avertissement.
+            // Other family: never a warning.
             assert!(warning(&inner, "qwen3").is_none());
         }
         std::fs::remove_file(tmp.path().join("config.json")).expect("remove");
@@ -473,26 +473,26 @@ mod tests {
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("stderr fermé"))
+                Err(std::io::Error::other("stderr closed"))
             }
             fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("stderr fermé"))
+                Err(std::io::Error::other("stderr closed"))
             }
         }
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(tmp.path().join("sub")).expect("sub");
         let path = tmp.path().join("tokenizer.json");
-        // Émission unique, y compris par un autre chemin vers le même fichier.
-        std::fs::write(&path, "").expect("fichier");
+        // Single emission, including through another path to the same file.
+        std::fs::write(&path, "").expect("file");
         let mut out = Vec::new();
         assert!(warn_once_to(&path, "alerte", &mut out));
         let alias = tmp.path().join("sub/../tokenizer.json");
         assert!(!warn_once_to(&alias, "alerte", &mut out));
         assert_eq!(out, b"alerte\n");
-        // Écrivain défaillant : ni panique ni erreur.
+        // Failing writer: neither panic nor error.
         let other = tmp.path().join("sub/tokenizer.json");
         assert!(warn_once_to(&other, "alerte", &mut Broken));
-        // Regex Qwen2 sur un qwen3_5 : alerte, mais le chargement aboutit.
+        // Qwen2 regex on a qwen3_5: alert, but loading succeeds.
         save_test_tokenizer(&path);
         let mut inner = Tokenizer::from_file(&path).expect("tokenizer");
         let split = Split::new(

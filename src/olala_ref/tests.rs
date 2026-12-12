@@ -120,7 +120,7 @@ impl Golden {
         (0..count)
             .map(|i| {
                 let slice = data[i * tokens * width..(i + 1) * tokens * width].to_vec();
-                Tensor::from_vec(vec![tokens, width], slice).expect("invariant: forme")
+                Tensor::from_vec(vec![tokens, width], slice).expect("invariant: shape")
             })
             .collect()
     }
@@ -267,8 +267,8 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
     .expect("invariant: JSON manifest");
     assert_eq!(manifest["revision"], REVISION);
     assert_eq!(manifest["dtype"], "f32");
-    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: poids"));
-    let cases = manifest["cases"].as_object().expect("invariant: cas");
+    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: weights"));
+    let cases = manifest["cases"].as_object().expect("invariant: case");
     let only = std::env::var("SARAGOSSA_OLALA_CASES").ok();
     // All measurements are printed before any failure.
     let mut failures = Vec::new();
@@ -306,9 +306,9 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
             .map(|(a, b)| relative_error(a.data(), b.data()).0)
             .fold(0.0_f64, f64::max);
         let last = states.last().expect("invariant: states");
-        let row = last.last_row().expect("invariant: ligne").to_vec();
+        let row = last.last_row().expect("invariant: line").to_vec();
         let logits = reference
-            .logits(&Tensor::from_vec(vec![1, row.len()], row).expect("invariant: forme"))
+            .logits(&Tensor::from_vec(vec![1, row.len()], row).expect("invariant: shape"))
             .expect("invariant: logits");
         let (_, expected) = golden.f32("logits_last");
         let divergence = kl(&expected, logits.data());
@@ -350,7 +350,7 @@ fn real_attention_error_is_explained_by_bf16_flips() {
     use super::attention::ForcedQkv;
     let dir = env_dir("SARAGOSSA_OLALA_DIR");
     let golden_dir = env_dir("SARAGOSSA_OLALA_GOLDEN");
-    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: poids"));
+    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: weights"));
     let kinds = reference.checkpoint().config.layer_kinds.clone();
     let mut worst = 0.0_f64;
     for name in [
@@ -403,13 +403,13 @@ fn real_attention_stages_match_modeling() {
     use crate::qwen4_exp::math::{linear, silu};
     let dir = env_dir("SARAGOSSA_OLALA_DIR");
     let golden_dir = env_dir("SARAGOSSA_OLALA_GOLDEN");
-    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: poids"));
+    let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: weights"));
     let ckpt = reference.checkpoint();
     let c = &ckpt.config;
     let tensor = |(shape, data): (Vec<usize>, Vec<f32>)| {
         let rows = shape[0];
         let cols = data.len() / rows;
-        Tensor::from_vec(vec![rows, cols], data).expect("invariant: forme")
+        Tensor::from_vec(vec![rows, cols], data).expect("invariant: shape")
     };
     let mut worst = 0.0_f64;
     let mut failures = Vec::new();

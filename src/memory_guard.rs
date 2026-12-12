@@ -1,4 +1,4 @@
-//! Garde mémoire prédictive partagée par les chemins Saragossa.
+//! Predictive memory guard shared by the Saragossa paths.
 
 use std::fmt;
 use std::fs;
@@ -15,18 +15,18 @@ use thiserror::Error;
 
 type FootprintProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
-/// Niveau de pression mémoire macOS observé par le watcher.
+/// macOS memory pressure level observed by the watcher.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryPressureLevel {
     /// Pression normale.
     Normal,
-    /// Pression élevée : purger les caches opportunistes.
+    /// High pressure: purge the opportunistic caches.
     Warn,
-    /// Pression critique : purger tous les caches enregistrés.
+    /// Critical pressure: purge all registered caches.
     Critical,
 }
 
-/// Niveau transmis aux callbacks de purge.
+/// Level passed to the purge callbacks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PurgePressure {
     /// Purge opportuniste.
@@ -35,28 +35,28 @@ pub enum PurgePressure {
     Critical,
 }
 
-/// Résultat d'un callback de purge.
+/// Result of a purge callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PurgeOutcome {
-    /// Rien n'était purgeable.
+    /// Nothing was purgeable.
     Empty,
-    /// Une entrée a été purgée.
+    /// An entry was purged.
     Purged {
-        /// Taille estimée libérée, si connue.
+        /// Estimated freed size, if known.
         bytes: u64,
     },
 }
 
-/// Résumé d'une purge effectuée.
+/// Summary of a completed purge.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PurgeReport {
-    /// Nom stable du purgeable.
+    /// Stable name of the purgeable.
     pub name: String,
-    /// Taille estimée libérée, si connue.
+    /// Estimated freed size, if known.
     pub bytes: u64,
 }
 
-/// Registre ordonné de callbacks de purge.
+/// Ordered registry of purge callbacks.
 pub struct PurgeRegistry<'a, Ctx = ()> {
     next_id: u64,
     entries: Vec<PurgeableEntry<'a, Ctx>>,
@@ -78,7 +78,7 @@ impl<'a, Ctx> Default for PurgeRegistry<'a, Ctx> {
 }
 
 impl<'a, Ctx> PurgeRegistry<'a, Ctx> {
-    /// Construit un registre vide.
+    /// Builds an empty registry.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -87,7 +87,7 @@ impl<'a, Ctx> PurgeRegistry<'a, Ctx> {
         }
     }
 
-    /// Enregistre ou remplace un purgeable nommé.
+    /// Registers or replaces a named purgeable.
     pub fn register(
         &mut self,
         order: i32,
@@ -111,7 +111,7 @@ impl<'a, Ctx> PurgeRegistry<'a, Ctx> {
         id
     }
 
-    /// Supprime un purgeable par identifiant.
+    /// Removes a purgeable by identifier.
     pub fn unregister(&mut self, id: u64) -> bool {
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return false;
@@ -120,7 +120,7 @@ impl<'a, Ctx> PurgeRegistry<'a, Ctx> {
         true
     }
 
-    /// Déclenche le premier purgeable qui libère quelque chose.
+    /// Triggers the first purgeable that frees something.
     pub fn purge_one(&mut self, ctx: &mut Ctx, pressure: PurgePressure) -> Option<PurgeReport> {
         self.entries.sort_by_key(|entry| (entry.order, entry.id));
         for entry in &mut self.entries {
@@ -135,7 +135,7 @@ impl<'a, Ctx> PurgeRegistry<'a, Ctx> {
         None
     }
 
-    /// Déclenche chaque purgeable une fois, dans l'ordre.
+    /// Triggers each purgeable once, in order.
     pub fn purge_all_once(&mut self, ctx: &mut Ctx, pressure: PurgePressure) -> Vec<PurgeReport> {
         self.entries.sort_by_key(|entry| (entry.order, entry.id));
         self.entries
@@ -151,24 +151,24 @@ impl<'a, Ctx> PurgeRegistry<'a, Ctx> {
     }
 }
 
-/// Registre de purgeables utilisable par un thread watcher.
+/// Purgeable registry usable by a watcher thread.
 pub type SharedPurgeRegistry = Arc<Mutex<PurgeRegistry<'static, ()>>>;
 
-/// Plafonds candidats de la garde mémoire.
+/// Candidate ceilings of the memory guard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimits {
-    /// Plafond statique explicite ou repli host 90 %.
+    /// Explicit static ceiling or host fallback at 90 %.
     pub static_cap: Option<u64>,
-    /// RAM hôte totale.
+    /// Total host RAM.
     pub host_memory: Option<u64>,
-    /// Marge à conserver hors du process.
+    /// Margin to keep outside the process.
     pub headroom_bytes: u64,
-    /// Working-set Metal recommandé.
+    /// Recommended Metal working set.
     pub metal_cap: Option<u64>,
 }
 
 impl MemoryLimits {
-    /// Calcule le plafond effectif.
+    /// Computes the effective ceiling.
     #[must_use]
     pub fn effective_limit(&self) -> Option<u64> {
         [self.static_cap, self.dynamic_cap(), self.metal_cap]
@@ -178,7 +178,7 @@ impl MemoryLimits {
             .min()
     }
 
-    /// Calcule le plafond dynamique host moins marge.
+    /// Computes the dynamic host ceiling minus the margin.
     #[must_use]
     pub fn dynamic_cap(&self) -> Option<u64> {
         self.host_memory
@@ -186,27 +186,27 @@ impl MemoryLimits {
     }
 }
 
-/// Projection mémoire courante.
+/// Current memory projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryProjection {
     /// Empreinte process actuelle.
     pub current: u64,
-    /// Réservations de chargement en cours.
+    /// Load reservations in progress.
     pub reserved: u64,
-    /// Demande à projeter.
+    /// Requested amount to project.
     pub requested: u64,
-    /// Empreinte projetée.
+    /// Projected footprint.
     pub projected: u64,
     /// Plafond retenu.
     pub limit: u64,
-    /// Budget disponible avant la demande.
+    /// Budget available before the request.
     pub available: u64,
 }
 
-/// Erreur de refus mémoire.
+/// Memory refusal error.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 #[error(
-    "mémoire insuffisante : il faut {} de plus, il reste {} sous le plafond de {} (empreinte actuelle {}, manque {}) — fermez des applications, choisissez une quantification plus forte ou un modèle plus petit, ou raccourcissez le contexte (prompt, max_tokens) ; SARAGOSSA_MEMORY_GUARD=0 force le chargement au risque de swap ou d'un arrêt par macOS",
+    "insufficient memory: needs {} more, {} left under the limit of {} (current footprint {}, short by {}); close applications, pick a stronger quantization or a smaller model, or shorten the context (prompt, max_tokens); SARAGOSSA_MEMORY_GUARD=0 forces loading at the risk of swapping or a macOS kill",
     human_bytes(*.requested),
     human_bytes(*.available),
     human_bytes(*.limit),
@@ -216,15 +216,15 @@ pub struct MemoryProjection {
 pub struct MemoryGuardError {
     /// Empreinte process actuelle.
     pub current: u64,
-    /// Réservations de chargement en cours.
+    /// Load reservations in progress.
     pub reserved: u64,
-    /// Demande refusée.
+    /// Refused request.
     pub requested: u64,
-    /// Empreinte projetée.
+    /// Projected footprint.
     pub projected: u64,
     /// Plafond effectif.
     pub limit: u64,
-    /// Budget disponible avant la demande.
+    /// Budget available before the request.
     pub available: u64,
 }
 
@@ -241,7 +241,7 @@ impl From<MemoryProjection> for MemoryGuardError {
     }
 }
 
-/// Garde mémoire prédictive.
+/// Predictive memory guard.
 #[derive(Clone)]
 pub struct MemoryGuard {
     inner: Arc<MemoryGuardInner>,
@@ -265,7 +265,7 @@ impl fmt::Debug for MemoryGuard {
 }
 
 impl MemoryGuard {
-    /// Construit la garde globale du process.
+    /// Builds the process-wide guard.
     #[must_use]
     pub fn process() -> Self {
         Self::from_runtime_flags(
@@ -275,7 +275,7 @@ impl MemoryGuard {
         )
     }
 
-    /// Construit la garde utilisée par `saragossa serve`.
+    /// Builds the guard used by `saragossa serve`.
     #[must_use]
     pub fn serve() -> Self {
         Self::from_runtime_flags(
@@ -285,14 +285,14 @@ impl MemoryGuard {
         )
     }
 
-    /// Construit une garde depuis les plafonds réels du système.
+    /// Builds a guard from the real system ceilings.
     #[must_use]
     pub fn from_runtime_flags(enabled: bool, static_cap: Option<u64>, headroom_bytes: u64) -> Self {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let enabled = {
             if enabled {
                 log_warn(format_args!(
-                    "garde mémoire désactivée: mesure de mémoire du processus indisponible sur cette plateforme"
+                    "memory guard disabled: process memory measurement unavailable on this platform"
                 ));
             }
             false
@@ -309,7 +309,7 @@ impl MemoryGuard {
         )
     }
 
-    /// Construit une garde testable depuis des plafonds explicites.
+    /// Builds a testable guard from explicit ceilings.
     #[must_use]
     pub fn from_limits(enabled: bool, limits: MemoryLimits, footprint: FootprintProbe) -> Self {
         Self {
@@ -322,7 +322,7 @@ impl MemoryGuard {
         }
     }
 
-    /// Renvoie une garde désactivée.
+    /// Returns a disabled guard.
     #[must_use]
     pub fn disabled() -> Self {
         Self::from_limits(
@@ -337,13 +337,13 @@ impl MemoryGuard {
         )
     }
 
-    /// Calcule le plafond effectif courant.
+    /// Computes the current effective ceiling.
     #[must_use]
     pub fn limit_bytes(&self) -> Option<u64> {
         self.inner.limits.effective_limit()
     }
 
-    /// Renvoie la projection courante.
+    /// Returns the current projection.
     pub fn projection(&self, requested: u64) -> Option<MemoryProjection> {
         let reserved = self.inner.reserved.load(Ordering::Relaxed);
         self.projection_with_reserved(requested, reserved)
@@ -367,17 +367,17 @@ impl MemoryGuard {
         })
     }
 
-    /// Renvoie `true` si la projection dépasse le plafond.
+    /// Returns `true` if the projection exceeds the ceiling.
     pub fn projection_over_limit(&self, requested: u64) -> Option<MemoryProjection> {
         let projection = self.projection(requested)?;
         (projection.projected > projection.limit).then_some(projection)
     }
 
-    /// Refuse la demande si elle dépasserait le plafond effectif.
+    /// Refuses the request if it would exceed the effective ceiling.
     ///
     /// # Errors
     ///
-    /// Renvoie [`MemoryGuardError`] si la demande dépasse le plafond.
+    /// Returns [`MemoryGuardError`] if the request exceeds the ceiling.
     pub fn check_allocation(&self, requested: u64) -> Result<(), MemoryGuardError> {
         match self.projection_over_limit(requested) {
             Some(projection) => Err(projection.into()),
@@ -385,11 +385,11 @@ impl MemoryGuard {
         }
     }
 
-    /// Réserve temporairement une allocation projetée.
+    /// Temporarily reserves a projected allocation.
     ///
     /// # Errors
     ///
-    /// Renvoie [`MemoryGuardError`] si la réservation dépasserait le plafond.
+    /// Returns [`MemoryGuardError`] if the reservation would exceed the ceiling.
     pub fn reserve_allocation(
         &self,
         requested: u64,
@@ -398,11 +398,11 @@ impl MemoryGuard {
             return Ok(MemoryReservation::noop());
         }
         loop {
-            // NOTE: la projection DOIT être validée avec la valeur exacte de
-            // `reserved` que le compare_exchange va engager — sinon deux
-            // réservations concurrentes (STT/TTS/LLM chargés en parallèle au
-            // boot) valident chacune contre l'état d'avant l'autre et
-            // sur-réservent le budget de manière transitoire.
+            // NOTE: the projection MUST be validated with the exact value of
+            // `reserved` that the compare_exchange will commit; otherwise two
+            // concurrent reservations (STT/TTS/LLM loaded in parallel at
+            // boot) each validate against the state before the other and
+            // transiently over-reserve the budget.
             let current = self.inner.reserved.load(Ordering::Relaxed);
             if let Some(projection) = self.projection_with_reserved(requested, current) {
                 if projection.projected > projection.limit {
@@ -441,7 +441,7 @@ impl MemoryGuard {
     }
 }
 
-/// Réservation RAII d'un chargement projeté.
+/// RAII reservation of a projected load.
 #[derive(Debug)]
 pub struct MemoryReservation {
     guard: Option<MemoryGuard>,
@@ -465,25 +465,25 @@ impl Drop for MemoryReservation {
     }
 }
 
-/// Renvoie la garde mémoire globale du process.
+/// Returns the process-wide memory guard.
 pub fn process_memory_guard() -> &'static MemoryGuard {
     static GUARD: OnceLock<MemoryGuard> = OnceLock::new();
     GUARD.get_or_init(MemoryGuard::process)
 }
 
-/// Renvoie le registre global de purgeables du process.
+/// Returns the process-wide purgeable registry.
 pub fn process_purge_registry() -> SharedPurgeRegistry {
     static REGISTRY: OnceLock<SharedPurgeRegistry> = OnceLock::new();
     Arc::clone(REGISTRY.get_or_init(|| Arc::new(Mutex::new(PurgeRegistry::new()))))
 }
 
-/// Démarre le watcher global de pression mémoire si possible.
+/// Starts the global memory pressure watcher if possible.
 pub fn ensure_process_memory_pressure_watcher() {
     static WATCHER: OnceLock<Option<MemoryPressureWatcher>> = OnceLock::new();
     let _ = WATCHER.get_or_init(|| start_memory_pressure_watcher(process_purge_registry()));
 }
 
-/// Thread de surveillance de pression mémoire.
+/// Memory pressure watch thread.
 #[derive(Debug)]
 pub struct MemoryPressureWatcher {
     stop: Arc<AtomicBool>,
@@ -499,7 +499,7 @@ impl Drop for MemoryPressureWatcher {
     }
 }
 
-/// Démarre un watcher macOS de pression mémoire.
+/// Starts a macOS memory pressure watcher.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn start_memory_pressure_watcher(
@@ -512,7 +512,7 @@ pub fn start_memory_pressure_watcher(
         Ok(_) => {}
         Err(_) => {
             log_info(format_args!(
-                "watcher pression mémoire désactivé: sysctl indisponible"
+                "memory pressure watcher disabled: sysctl unavailable"
             ));
             return None;
         }
@@ -534,9 +534,9 @@ pub fn start_memory_pressure_watcher(
                                     "pression WARN: purgeable={} bytes={}",
                                     report.name, report.bytes
                                 )),
-                                None => log_info(format_args!(
-                                    "pression WARN: aucun purgeable disponible"
-                                )),
+                                None => {
+                                    log_info(format_args!("WARN pressure: no purgeable available"))
+                                }
                             }
                         }
                     }
@@ -553,7 +553,7 @@ pub fn start_memory_pressure_watcher(
                     }
                     Err(_) => {
                         log_info(format_args!(
-                            "watcher pression mémoire arrêté: sysctl indisponible"
+                            "memory pressure watcher stopped: sysctl unavailable"
                         ));
                         break;
                     }
@@ -567,7 +567,7 @@ pub fn start_memory_pressure_watcher(
     })
 }
 
-/// Le watcher de pression reste propre à macOS ; la garde Linux est prédictive.
+/// The pressure watcher stays macOS-only; the Linux guard is predictive.
 #[cfg(not(target_os = "macos"))]
 #[must_use]
 pub fn start_memory_pressure_watcher(
@@ -576,29 +576,29 @@ pub fn start_memory_pressure_watcher(
     None
 }
 
-/// Formate une taille en octets en Gio (ou Mio sous 1 Gio), lisible par un humain.
+/// Formats a size in bytes as GiB (or MiB below 1 GiB), human-readable.
 #[must_use]
 pub fn human_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = MIB * 1024.0;
-    // NOTE: la perte de précision f64 au-delà de 2^53 octets est sans effet
-    // sur un affichage à une décimale.
+    // NOTE: the f64 precision loss beyond 2^53 bytes has no effect
+    // on a one-decimal display.
     #[allow(clippy::cast_precision_loss)]
     let value = bytes as f64;
     if value >= GIB {
-        format!("{:.1} Gio", value / GIB)
+        format!("{:.1} GiB", value / GIB)
     } else {
-        format!("{:.1} Mio", value / MIB)
+        format!("{:.1} MiB", value / MIB)
     }
 }
 
-/// Borne basse du K/V d'un prompt de `tokens` tokens, en octets.
+/// Lower bound of the K/V of a prompt of `tokens` tokens, in bytes.
 ///
-/// `layers` donne, par couche d'attention, sa largeur K/V (`kv_heads ×
-/// head_dim`) et sa fenêtre glissante éventuelle. Chaque valeur compte
-/// `element_bytes` (2 pour le K/V bf16 du prefill par défaut). Borne basse
-/// assumée : scratch, activations et miroirs ne sont pas comptés, pour ne
-/// jamais refuser un prompt qui tiendrait.
+/// `layers` gives, per attention layer, its K/V width (`kv_heads ×
+/// head_dim`) and its optional sliding window. Each value counts
+/// `element_bytes` (2 for the default prefill bf16 K/V). Deliberate lower
+/// bound: scratch, activations and mirrors are not counted, so as to
+/// never refuse a prompt that would fit.
 #[must_use]
 pub fn prompt_kv_bytes(
     tokens: usize,
@@ -618,13 +618,13 @@ pub fn prompt_kv_bytes(
         .fold(0_u64, u64::saturating_add)
 }
 
-/// Estime la taille des safetensors top-level d'un modèle.
+/// Estimates the size of a model's top-level safetensors.
 #[must_use]
 pub fn estimate_model_bytes(path: &Path) -> u64 {
     model_safetensor_bytes(path).unwrap_or(0)
 }
 
-/// Estime récursivement la taille des safetensors sous un chemin.
+/// Recursively estimates the size of the safetensors under a path.
 #[must_use]
 pub fn estimate_safetensor_tree_bytes(path: &Path) -> u64 {
     if path.is_file() {
@@ -640,7 +640,7 @@ pub fn estimate_safetensor_tree_bytes(path: &Path) -> u64 {
     total
 }
 
-/// Estime la taille cumulée d'une liste de fichiers.
+/// Estimates the cumulative size of a list of files.
 #[must_use]
 pub fn estimate_paths_bytes(paths: &[PathBuf]) -> u64 {
     paths
@@ -691,7 +691,7 @@ pub(crate) fn host_memory_bytes() -> Option<u64> {
     None
 }
 
-/// Les compteurs procfs portent l'unité kB mais comptent des kibioctets.
+/// The procfs counters carry the kB unit but count kibibytes.
 #[cfg(any(target_os = "linux", test))]
 fn proc_kib_field(text: &str, name: &str) -> Option<u64> {
     let value = text.lines().find_map(|line| {
@@ -728,10 +728,10 @@ fn recommended_metal_working_set_bytes() -> Option<u64> {
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
-    reason = "FFI Mach task_info : lit phys_footprint du process pour la garde mémoire"
+    reason = "FFI Mach task_info: reads the process phys_footprint for the memory guard"
 )]
-/// Lit le `phys_footprint` du process (ce que macOS compte pour la pression
-/// mémoire, buffers Metal compris) ; `None` hors macOS ou si Mach échoue.
+/// Reads the process `phys_footprint` (what macOS counts for memory
+/// pressure, Metal buffers included); `None` outside macOS or if Mach fails.
 pub fn process_footprint_bytes() -> Option<u64> {
     use mach_sys::kern_return::KERN_SUCCESS;
     use mach_sys::message::mach_msg_type_number_t;
@@ -742,8 +742,8 @@ pub fn process_footprint_bytes() -> Option<u64> {
     let mut info = task_vm_info::default();
     let mut count: mach_msg_type_number_t = TASK_VM_INFO_COUNT;
     // SAFETY: `info` pointe vers un buffer `task_vm_info` valide, `count` vaut
-    // le nombre de mots attendu par Mach, et `mach_task_self` désigne le process
-    // courant sans transférer de propriété.
+    // the word count Mach expects, and `mach_task_self` designates the current
+    // process without transferring ownership.
     let result = unsafe {
         task_info(
             mach_task_self(),
@@ -756,13 +756,13 @@ pub fn process_footprint_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-/// Lit la mémoire résidente du processus depuis procfs (hors pages échangées).
+/// Reads the process resident memory from procfs (swapped-out pages excluded).
 pub fn process_footprint_bytes() -> Option<u64> {
     proc_kib_field(&fs::read_to_string("/proc/self/status").ok()?, "VmRSS")
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-/// Aucune mesure de mémoire du processus disponible sur cette plateforme.
+/// No process memory measurement available on this platform.
 pub fn process_footprint_bytes() -> Option<u64> {
     None
 }
@@ -770,7 +770,7 @@ pub fn process_footprint_bytes() -> Option<u64> {
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
-    reason = "FFI sysctlbyname : lit le niveau de pression mémoire macOS"
+    reason = "FFI sysctlbyname: reads the macOS memory pressure level"
 )]
 fn read_memory_pressure_level() -> Result<MemoryPressureLevel, ()> {
     use std::os::raw::{c_char, c_int, c_void};
@@ -787,9 +787,9 @@ fn read_memory_pressure_level() -> Result<MemoryPressureLevel, ()> {
 
     let mut level: c_int = 0;
     let mut len = std::mem::size_of::<c_int>();
-    // SAFETY: le nom est une chaîne C statique NUL-terminée, `level` et `len`
-    // pointent vers des buffers valides pour l'écriture du sysctl, et aucun
-    // nouveau buffer n'est fourni (`newp` nul, `newlen` zéro).
+    // SAFETY: the name is a static NUL-terminated C string, `level` and `len`
+    // point to buffers valid for the sysctl write, and no
+    // new buffer is supplied (`newp` null, `newlen` zero).
     let result = unsafe {
         sysctlbyname(
             c"kern.memorystatus_vm_pressure_level".as_ptr(),
@@ -874,7 +874,7 @@ mod tests {
     #[test]
     fn insufficient_memory_message_names_need_budget_and_remedies() {
         const GIB: u64 = 1 << 30;
-        // Un 27B 4 bits (~15 Gio) sur un Mac 16 Go : plafond Metal ~10,7 Gio.
+        // A 27B 4-bit (~15 GiB) on a 16 GB Mac: Metal ceiling ~10.7 GiB.
         let guard = guard(
             Arc::new(AtomicU64::new(GIB / 2)),
             MemoryLimits {
@@ -886,33 +886,33 @@ mod tests {
         );
         let message = guard
             .check_allocation(15 * GIB)
-            .expect_err("invariant: 15 Gio ne tiennent pas sous 10,7 Gio")
+            .expect_err("invariant: 15 GiB do not fit under 10.7 GiB")
             .to_string();
         for expected in [
-            "il faut 15.0 Gio de plus",
-            "il reste 10.2 Gio",
-            "plafond de 10.7 Gio",
-            "manque 4.8 Gio",
-            "quantification plus forte",
-            "raccourcissez le contexte",
+            "needs 15.0 GiB more",
+            "10.2 GiB left",
+            "limit of 10.7 GiB",
+            "short by 4.8 GiB",
+            "stronger quantization",
+            "shorten the context",
             "SARAGOSSA_MEMORY_GUARD=0",
         ] {
             assert!(
                 message.contains(expected),
-                "{expected:?} absent de {message:?}"
+                "{expected:?} missing from {message:?}"
             );
         }
     }
 
-    /// Cas qui tournent sur M5 Max 128 Go (mesurés : 256k à 38 Go de pic) :
-    /// poids + K/V de prefill bf16 + arène bf16 non adoptée restent loin du
-    /// plus bas plafond plausible (working set Metal ~96 Gio).
+    /// Cases that run on M5 Max 128 GB (measured: 256k at a 38 GB peak):
+    /// weights + bf16 prefill K/V + unadopted bf16 arena stay far from the
+    /// lowest plausible ceiling (Metal working set ~96 GiB).
     #[test]
     fn m5_max_long_context_budgets_stay_under_the_cap() {
         const GIB: u64 = 1 << 30;
         const CAP: u64 = 96 * GIB;
         let tokens = 262_144;
-        // (nom, poids Gio, couches globales, kv_dim, couches glissantes, fenêtre)
+        // (name, weights GiB, global layers, kv_dim, sliding layers, window)
         let cases = [
             ("Qwen3.8-27B 4 bits", 15.2, 16, 4 * 256, 0, 0),
             ("Qwen3.6-35B-A3B 4 bits", 19.0, 10, 2 * 256, 0, 0),
@@ -924,7 +924,7 @@ mod tests {
             let kv = prompt_kv_bytes(tokens, layers, 2);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let weights = (weights_gib * GIB as f64) as u64;
-            // Prefill puis arène de decode bf16 sans adoption : deux exemplaires.
+            // Prefill then bf16 decode arena without adoption: two copies.
             let peak = weights + 2 * kv;
             assert!(
                 peak < CAP,
@@ -933,7 +933,7 @@ mod tests {
                 human_bytes(CAP)
             );
         }
-        // 27B à 256k : 16 Gio de K/V bf16 par exemplaire.
+        // 27B at 256k: 16 GiB of bf16 K/V per copy.
         assert_eq!(
             prompt_kv_bytes(tokens, std::iter::repeat_n((1024, None), 16), 2),
             16 * GIB
@@ -942,14 +942,14 @@ mod tests {
 
     #[test]
     fn human_bytes_switches_unit_at_one_gib() {
-        assert_eq!(human_bytes(0), "0.0 Mio");
-        assert_eq!(human_bytes(512 << 20), "512.0 Mio");
-        assert_eq!(human_bytes(3 << 29), "1.5 Gio");
+        assert_eq!(human_bytes(0), "0.0 MiB");
+        assert_eq!(human_bytes(512 << 20), "512.0 MiB");
+        assert_eq!(human_bytes(3 << 29), "1.5 GiB");
     }
 
     #[test]
     fn prompt_kv_bytes_counts_full_layers_and_caps_windows() {
-        // Deux couches globales kv_dim 1024 et une glissante fenêtre 512, bf16.
+        // Two global layers kv_dim 1024 and one sliding layer window 512, bf16.
         let layers = [(1024, None), (1024, None), (1024, Some(512))];
         assert_eq!(prompt_kv_bytes(100, layers, 2), 3 * 100 * 1024 * 2 * 2);
         assert_eq!(
@@ -989,7 +989,7 @@ mod tests {
         assert!(guard.check_allocation(50).is_ok());
         let err = guard
             .check_allocation(51)
-            .expect_err("invariant: dépassement refusé");
+            .expect_err("invariant: overrun refused");
         assert_eq!(err.available, 50);
         assert_eq!(err.projected, 151);
     }
@@ -1009,7 +1009,7 @@ mod tests {
 
         let reservation = guard
             .reserve_allocation(60)
-            .expect("invariant: réservation sous plafond");
+            .expect("invariant: reservation under the ceiling");
         assert!(guard.check_allocation(20).is_ok());
         assert!(guard.check_allocation(21).is_err());
         drop(reservation);
@@ -1031,7 +1031,7 @@ mod tests {
 
         let report = registry
             .purge_one(&mut events, PurgePressure::Warn)
-            .expect("invariant: purge effectuée");
+            .expect("invariant: purge done");
 
         assert_eq!(report.name, "early");
         assert_eq!(events, vec!["early"]);
@@ -1052,7 +1052,7 @@ mod tests {
 
         let report = registry
             .purge_one(&mut count, PurgePressure::Critical)
-            .expect("invariant: purge effectuée");
+            .expect("invariant: purge done");
 
         assert_eq!(first, second);
         assert_eq!(count, 10);

@@ -3,7 +3,7 @@ use super::*;
 use serde_json::{json, Value};
 
 fn fixture(family: &str) -> (tempfile::TempDir, ServeState) {
-    let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     std::fs::write(dir.path().join("config.json"), json!({
         "model_type":family,"hidden_size":2,"num_hidden_layers":1,"num_attention_heads":1,
         "num_key_value_heads":1,"rms_norm_eps":1e-6,"rope_theta":10000.0,"vocab_size":3,"eos_token_id":2
@@ -54,7 +54,7 @@ fn post(state: &mut ServeState, route: &str, body: &Value) -> (String, Value) {
         &mut std::io::Cursor::new(wire),
         Instant::now() + Duration::from_secs(5),
     )
-    .expect("invariant: lecture HTTP")
+    .expect("invariant: HTTP read")
     .expect("invariant: HTTP request");
     let mut response = Vec::new();
     if let Err(error) = crate::serve::http::handle_job(&mut response, state, &request) {

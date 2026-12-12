@@ -19,7 +19,7 @@ proptest! {
         k in 1_usize..65,
     ) {
         let distribution = token_distribution_top_k_top_p(&logits, 0.7, 0.9, k)
-            .expect("invariant: logits finis non vides");
+            .expect("invariant: logits finite non-empty");
         prop_assert!(!distribution.is_empty());
         prop_assert!(distribution.len() <= k.min(logits.len()));
         prop_assert!(distribution.iter().all(|(id, p)| *id < logits.len() && p.is_finite() && *p > 0.0));
@@ -29,9 +29,9 @@ proptest! {
         let mut right = DeterministicSampler::new(seed);
         for _ in 0..16 {
             let a = sample_from_token_distribution(&distribution, &mut left)
-                .expect("invariant: distribution valide");
+                .expect("invariant: valid distribution");
             let b = sample_from_token_distribution(&distribution, &mut right)
-                .expect("invariant: distribution valide");
+                .expect("invariant: valid distribution");
             prop_assert_eq!(a, b);
             prop_assert!(distribution.iter().any(|(id, _)| *id == a));
         }

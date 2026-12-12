@@ -8,12 +8,12 @@ fn golden_headers_match_payload_sizes() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let mut checked = 0;
     let mut orphans = Vec::new();
-    for entry in std::fs::read_dir(&dir).expect("invariant: tests/golden lisible") {
+    for entry in std::fs::read_dir(&dir).expect("invariant: readable tests/golden") {
         let path = entry.expect("invariant: readable entry").path();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext == "json" {
             let header: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).expect("invariant: json lisible"))
+                serde_json::from_slice(&std::fs::read(&path).expect("invariant: readable json"))
                     .unwrap_or_else(|e| panic!("{}: json invalide: {e}", path.display()));
             let elements: u64 = header["shape"]
                 .as_array()

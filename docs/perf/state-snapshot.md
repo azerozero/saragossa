@@ -10,7 +10,7 @@ export SARAGOSSA_RUST_STATE_SNAPSHOT=/tmp/saragossa-state
 
 The first pass creates an `entry-*` per prompt fingerprint and mode, with
 `manifest.json` and a `state-*` directory of raw blobs. The next one logs
-`state_snapshot hit ... (prefill sauté)` and restores the state before
+`state_snapshot hit ... (prefill skipped)` and restores the state before
 seeding the resident decode. The flag is frozen at first access (OnceLock):
 set it before loading, then restart the process to change it. Without the
 flag at startup, the snapshot path reads no weight; only the environment
@@ -75,7 +75,7 @@ segment contains whole rows. Reads have a fixed length: a file that grows
 cannot increase the allocation. Another build is explicitly refused. An
 incompatible key, an incomplete manifest or a corrupted blob triggers a
 normal prefill with a diagnostic. Any write error logs
-`state_snapshot refusé : …; sans écriture` and lets generation continue.
+`state_snapshot refused: …; normal prefill, no write` and lets generation continue.
 
 The KVs keep their f32/bf16 bits, their segments and their absolute base
 for sliding windows. Only live rows are written, never the decode reserve.

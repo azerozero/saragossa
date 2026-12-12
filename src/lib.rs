@@ -1,10 +1,10 @@
-//! Moteur d'inférence Rust pur pour Apple Silicon : LLM, STT Whisper et TTS Qwen3.
-//! Kernels Metal via metal-rs, avec chemins de référence et de repli CPU.
+//! Pure Rust inference engine for Apple Silicon: LLM, Whisper STT and Qwen3 TTS.
+//! Metal kernels through metal-rs, with CPU reference and fallback paths.
 
 #![deny(unsafe_code)]
-// Un panic dans le moteur interrompt son appelant : le compilateur interdit
-// donc `unwrap()` en production pour imposer la propagation des erreurs.
-// Les tests conservent `unwrap()`, exemptés par `cfg_attr(test, …)`.
+// A panic in the engine aborts its caller, so the compiler forbids
+// `unwrap()` in production code to force error propagation.
+// Tests keep `unwrap()`, exempted by `cfg_attr(test, …)`.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod activation;
@@ -179,10 +179,10 @@ pub use whisper::{
 #[cfg(feature = "decision")]
 pub mod decision;
 
-/// Encode une empreinte en hexadécimal minuscule.
+/// Encodes a digest as lowercase hexadecimal.
 ///
-/// `sha2` 0.11 renvoie un `hybrid_array::Array` sans `LowerHex` : ce format
-/// explicite conserve l'encodage historique de `{:x}` octet par octet.
+/// `sha2` 0.11 returns a `hybrid_array::Array` without `LowerHex`: this explicit
+/// format keeps the historical byte-by-byte `{:x}` encoding.
 pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
     digest
         .as_ref()

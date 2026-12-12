@@ -106,7 +106,7 @@ mod tests {
         fn matches_main_btree_bytes(value in value_strategy()) {
             let original = value.to_string();
             let main = MainValue::from(&value);
-            let expected = serde_json::to_string(&main).expect("invariant: JSON valide");
+            let expected = serde_json::to_string(&main).expect("invariant: valid JSON");
             let actual = to_string(&value);
             prop_assert_eq!(actual.as_bytes(), expected.as_bytes());
             prop_assert_eq!(value.to_string(), original);
@@ -117,7 +117,7 @@ mod tests {
     fn sorts_objects_inside_arrays_without_changing_scalars_or_array_order() {
         let value: Value =
             serde_json::from_str(r#"{"z":[{"é":-0.0,"a":"\n\"\\"},{"z":null,"a":true}],"a":1e20}"#)
-                .expect("invariant: JSON valide");
+                .expect("invariant: valid JSON");
         assert_eq!(
             to_string(&value),
             r#"{"a":1e+20,"z":[{"a":"\n\"\\","é":-0.0},{"a":true,"z":null}]}"#,

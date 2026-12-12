@@ -21,14 +21,10 @@ fn invalid_speculative_distributions_fail_before_consuming_rng() {
             let mut sampler = DeterministicSampler::new(73);
             let before = sampler.state();
             assert!(lossless_speculative_sample(target, draft, 7, &mut sampler).is_err());
-            assert_eq!(
-                sampler.state(),
-                before,
-                "une entrée refusée ne doit pas tirer"
-            );
+            assert_eq!(sampler.state(), before, "a rejected input must not draw");
         }
     }
-    // Le zéro est permis dans le support ; seule la masse totale est bornée.
+    // Zero is allowed in the support; only the total mass is bounded.
     assert!(validate_distribution(&[(0, -0.0), (7, 2.0 * f32::EPSILON)], "probe").is_ok());
 }
 
@@ -50,12 +46,12 @@ fn degenerate_sampling_rejects_before_consuming_rng() {
     let mut sampler = DeterministicSampler::new(73);
     assert_eq!(
         sample_from_dense_distribution(&[0.0, 2.0 * f32::EPSILON], &mut sampler)
-            .expect("invariant: masse valide"),
+            .expect("invariant: valid mass"),
         1
     );
     assert_eq!(
         sample_from_token_distribution(&[(7, 2.0 * f32::EPSILON)], &mut sampler)
-            .expect("invariant: masse valide"),
+            .expect("invariant: valid mass"),
         7
     );
 }
@@ -66,20 +62,20 @@ fn sampling_is_invariant_to_positive_mass_scaling() {
         let mut normalized = DeterministicSampler::new(seed);
         let mut scaled = DeterministicSampler::new(seed);
         let dense = sample_from_dense_distribution(&[0.0, 0.25, 0.75], &mut normalized)
-            .expect("invariant: masse normalisée");
+            .expect("invariant: normalized mass");
         assert_eq!(
             dense,
             sample_from_dense_distribution(&[0.0, 1.0, 3.0], &mut scaled)
-                .expect("invariant: masse positive")
+                .expect("invariant: mass positive")
         );
         let mut normalized = DeterministicSampler::new(seed);
         let mut scaled = DeterministicSampler::new(seed);
         let sparse = sample_from_token_distribution(&[(7, 0.25), (11, 0.75)], &mut normalized)
-            .expect("invariant: masse normalisée");
+            .expect("invariant: normalized mass");
         assert_eq!(
             sparse,
             sample_from_token_distribution(&[(7, 1.0), (11, 3.0)], &mut scaled)
-                .expect("invariant: masse positive")
+                .expect("invariant: mass positive")
         );
         assert_eq!(sparse, if dense == 1 { 7 } else { 11 });
     }

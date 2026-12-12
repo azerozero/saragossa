@@ -1,4 +1,4 @@
-//! Résolution locale et cache Hugging Face pour les commandes Saragossa.
+//! Local resolution and Hugging Face cache for Saragossa commands.
 
 use std::collections::HashSet;
 use std::env;
@@ -20,18 +20,18 @@ const OPTIONAL_FILES: &[&str] = &[
     "model.safetensors.index.json",
 ];
 
-/// Décrit un modèle déjà présent dans le cache HF.
+/// A model already present in the HF cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CachedModel {
     /// Identifiant Hugging Face reconstruit.
     pub(super) id: String,
-    /// Snapshot local utilisable par `ModelAssets::load_local`.
+    /// Local snapshot usable by `ModelAssets::load_local`.
     pub(super) snapshot: PathBuf,
-    /// Taille totale des fichiers pointés par le snapshot.
+    /// Total size of the files the snapshot points to.
     pub(super) size_bytes: u64,
 }
 
-/// Erreurs de résolution ou de téléchargement d'un modèle Hugging Face.
+/// Errors from resolving or downloading a Hugging Face model.
 #[derive(Debug)]
 pub(super) enum HfResolveError {
     InvalidModelRef(String),
@@ -48,20 +48,20 @@ impl Display for HfResolveError {
         match self {
             Self::InvalidModelRef(value) => write!(
                 f,
-                "modèle invalide: {value} — attendu un chemin local existant ou un id HF org/repo"
+                "invalid model: {value}; expected an existing local path or an HF org/repo id"
             ),
             Self::MissingHome => f.write_str(
-                "cache Hugging Face introuvable: HF_HUB_CACHE/HF_HOME absents et HOME indisponible",
+                "Hugging Face cache not found: HF_HUB_CACHE/HF_HOME unset and HOME unavailable",
             ),
             Self::MissingRepoFile { repo, file } => {
-                write!(f, "repo HF {repo}: fichier requis absent: {file}")
+                write!(f, "HF repo {repo}: required file missing: {file}")
             }
             Self::MissingWeights(repo) => {
-                write!(f, "repo HF {repo}: aucun shard racine *.safetensors trouvé")
+                write!(f, "HF repo {repo}: no root *.safetensors shard found")
             }
             Self::GatedModel { repo } => write!(
                 f,
-                "modèle gated ou privé: accepte la licence sur https://huggingface.co/{repo} puis exporte HF_TOKEN"
+                "gated or private model: accept the license at https://huggingface.co/{repo} then export HF_TOKEN"
             ),
             Self::Api { context, source } => write!(f, "{context}: {source}"),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
@@ -79,7 +79,7 @@ impl Error for HfResolveError {
     }
 }
 
-/// Résout un modèle local ou télécharge un repo HF absent.
+/// Resolves a local model or downloads a missing HF repo.
 pub(super) fn resolve_model(value: &str) -> Result<PathBuf, HfResolveError> {
     let path = PathBuf::from(value);
     if path.exists() {
@@ -104,7 +104,7 @@ pub(super) fn run_list(args: impl IntoIterator<Item = String>) -> CliResult<()> 
             }
             "--cache-dir" => cache_dir = Some(PathBuf::from(next_value(&mut iter, "--cache-dir")?)),
             "--models-dir" => models_dir = PathBuf::from(next_value(&mut iter, "--models-dir")?),
-            other => return Err(cli_error(format!("argument list inconnu: {other}"))),
+            other => return Err(cli_error(format!("unknown list argument: {other}"))),
         }
     }
     let cache_dir = match cache_dir {
@@ -114,7 +114,7 @@ pub(super) fn run_list(args: impl IntoIterator<Item = String>) -> CliResult<()> 
     let models = discover_local_models(&cache_dir, &models_dir)?;
     if models.is_empty() {
         println!(
-            "aucun modèle prêt dans {} ni {}",
+            "no model ready in {} or {}",
             cache_dir.display(),
             models_dir.display()
         );
@@ -135,7 +135,7 @@ pub(super) fn run_list(args: impl IntoIterator<Item = String>) -> CliResult<()> 
 fn print_list_help() {
     println!(
         "Usage: saragossa list [--cache-dir DIR] [--models-dir DIR]\n\n\
-         Liste les snapshots du cache Hugging Face et les modèles locaux contenant config.json."
+         Lists Hugging Face cache snapshots and local models containing config.json."
     );
 }
 
@@ -158,7 +158,7 @@ fn pull_hf_model(repo_id: &str) -> Result<PathBuf, HfResolveError> {
     let repo = api.model(repo_id.to_string());
     let info = repo
         .info()
-        .map_err(|source| map_hf_error(repo_id, "lecture metadata repo HF", source))?;
+        .map_err(|source| map_hf_error(repo_id, "reading HF repo metadata", source))?;
     let sibling_names = info
         .siblings
         .iter()
@@ -170,7 +170,7 @@ fn pull_hf_model(repo_id: &str) -> Result<PathBuf, HfResolveError> {
         eprintln!("saragossa pull {repo_id}/{file}");
         let path = repo
             .get(&file)
-            .map_err(|source| map_hf_error(repo_id, format!("téléchargement {file}"), source))?;
+            .map_err(|source| map_hf_error(repo_id, format!("downloading {file}"), source))?;
         if snapshot.is_none() {
             snapshot = path.parent().map(Path::to_path_buf);
         }
@@ -207,7 +207,7 @@ fn env_token(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Indique si la référence ressemble à un id Hugging Face `org/repo`.
+/// Tells whether the reference looks like a Hugging Face `org/repo` id.
 pub(super) fn is_hf_model_id(value: &str) -> bool {
     if value.contains("://") || value.contains('\\') || value.starts_with('/') {
         return false;
@@ -261,28 +261,28 @@ fn is_root_safetensor(name: &str) -> bool {
     !name.contains('/') && name.ends_with(".safetensors")
 }
 
-/// Renvoie le répertoire du cache HF configuré par l'environnement.
+/// Returns the HF cache directory configured by the environment.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si aucun répertoire personnel n'est résolu.
+/// Returns an error if no home directory can be resolved.
 pub(super) fn hf_cache_dir_from_env() -> Result<PathBuf, HfResolveError> {
     crate::hf_cache::hf_cache_dir_from_env().ok_or(HfResolveError::MissingHome)
 }
 
-/// Liste les snapshots HF locaux porteurs d'un `config.json`, avec leur taille.
+/// Lists local HF snapshots that carry a `config.json`, with their size.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le cache est illisible.
+/// Returns an error if the cache is unreadable.
 pub(super) fn list_cached_models(cache_dir: &Path) -> Result<Vec<CachedModel>, HfResolveError> {
     if !cache_dir.exists() {
         return Ok(Vec::new());
     }
     let mut models = Vec::new();
-    for repo_entry in read_dir(cache_dir, "lecture cache Hugging Face")? {
+    for repo_entry in read_dir(cache_dir, "reading Hugging Face cache")? {
         let repo_entry = repo_entry.map_err(|source| HfResolveError::Io {
-            context: format!("lecture entrée {}", cache_dir.display()),
+            context: format!("reading entry {}", cache_dir.display()),
             source,
         })?;
         let repo_name = repo_entry.file_name();
@@ -296,9 +296,9 @@ pub(super) fn list_cached_models(cache_dir: &Path) -> Result<Vec<CachedModel>, H
         if !snapshots_dir.is_dir() {
             continue;
         }
-        for snapshot_entry in read_dir(&snapshots_dir, "lecture snapshots Hugging Face")? {
+        for snapshot_entry in read_dir(&snapshots_dir, "reading Hugging Face snapshots")? {
             let snapshot_entry = snapshot_entry.map_err(|source| HfResolveError::Io {
-                context: format!("lecture entrée {}", snapshots_dir.display()),
+                context: format!("reading entry {}", snapshots_dir.display()),
                 source,
             })?;
             let snapshot = snapshot_entry.path();
@@ -321,11 +321,11 @@ pub(super) fn list_cached_models(cache_dir: &Path) -> Result<Vec<CachedModel>, H
     Ok(models)
 }
 
-/// Liste les modèles prêts du cache HF et d'un répertoire local.
+/// Lists the ready models of the HF cache and of a local directory.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un des répertoires présents est illisible.
+/// Returns an error if any existing directory is unreadable.
 pub(super) fn discover_local_models(
     cache_dir: &Path,
     models_dir: &Path,
@@ -346,9 +346,9 @@ fn list_models_directory(models_dir: &Path) -> Result<Vec<CachedModel>, HfResolv
         return Ok(Vec::new());
     }
     let mut models = Vec::new();
-    for entry in read_dir(models_dir, "lecture répertoire models")? {
+    for entry in read_dir(models_dir, "reading models directory")? {
         let entry = entry.map_err(|source| HfResolveError::Io {
-            context: format!("lecture entrée {}", models_dir.display()),
+            context: format!("reading entry {}", models_dir.display()),
             source,
         })?;
         let path = entry.path();
@@ -378,7 +378,7 @@ fn read_dir(path: &Path, context: &'static str) -> Result<fs::ReadDir, HfResolve
     })
 }
 
-/// Reconstruit l'id `org/repo` depuis un dossier de cache `models--org--repo`.
+/// Rebuilds the `org/repo` id from a `models--org--repo` cache directory.
 pub(super) fn repo_id_from_cache_folder(name: &str) -> Option<String> {
     let encoded = name.strip_prefix("models--")?;
     if encoded.is_empty() {
@@ -400,9 +400,9 @@ fn dir_size_following_links(root: &Path) -> Result<u64, HfResolveError> {
     let mut total = 0_u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
-        for entry in read_dir(&path, "calcul taille snapshot HF")? {
+        for entry in read_dir(&path, "computing HF snapshot size")? {
             let entry = entry.map_err(|source| HfResolveError::Io {
-                context: format!("lecture entrée {}", path.display()),
+                context: format!("reading entry {}", path.display()),
                 source,
             })?;
             let entry_path = entry.path();
@@ -454,9 +454,9 @@ mod tests {
         let resolved = resolve_model(
             temp.path()
                 .to_str()
-                .expect("invariant: chemin temporaire UTF-8"),
+                .expect("invariant: temporary path is UTF-8"),
         )
-        .expect("invariant: chemin local existant accepté");
+        .expect("invariant: existing local path accepted");
 
         assert_eq!(resolved, temp.path());
     }
@@ -482,14 +482,14 @@ mod tests {
             .join("models--org--repo")
             .join("snapshots")
             .join("abc123");
-        fs::create_dir_all(&snapshot).expect("invariant: dossier snapshot créé");
-        fs::write(snapshot.join("config.json"), b"{}").expect("invariant: config test écrite");
+        fs::create_dir_all(&snapshot).expect("invariant: snapshot directory created");
+        fs::write(snapshot.join("config.json"), b"{}").expect("invariant: test config written");
         fs::write(snapshot.join("tokenizer.json"), b"tok")
-            .expect("invariant: tokenizer test écrit");
+            .expect("invariant: test tokenizer written");
         fs::write(snapshot.join("model.safetensors"), vec![0_u8; 7])
-            .expect("invariant: shard test écrit");
+            .expect("invariant: test shard written");
 
-        let models = list_cached_models(temp.path()).expect("invariant: cache test lisible");
+        let models = list_cached_models(temp.path()).expect("invariant: readable test cache");
 
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "org/repo");
@@ -504,16 +504,16 @@ mod tests {
             .join("models--org--cached")
             .join("snapshots")
             .join("abc123");
-        fs::create_dir_all(&snapshot).expect("invariant: snapshot créé");
-        fs::write(snapshot.join("config.json"), b"{}").expect("invariant: config cache écrite");
+        fs::create_dir_all(&snapshot).expect("invariant: snapshot created");
+        fs::write(snapshot.join("config.json"), b"{}").expect("invariant: cache config written");
 
         let models_dir = temp.path().join("models");
         let local = models_dir.join("local-model");
-        fs::create_dir_all(&local).expect("invariant: modèle local créé");
-        fs::write(local.join("config.json"), b"{}").expect("invariant: config locale écrite");
+        fs::create_dir_all(&local).expect("invariant: local model created");
+        fs::write(local.join("config.json"), b"{}").expect("invariant: local config written");
 
         let models =
-            discover_local_models(&cache, &models_dir).expect("invariant: sources lisibles");
+            discover_local_models(&cache, &models_dir).expect("invariant: readable sources");
 
         assert_eq!(
             models
@@ -538,8 +538,8 @@ mod tests {
             "onnx/model.safetensors".to_string(),
         ];
 
-        let files = files_to_download("org/repo", &siblings)
-            .expect("invariant: fichiers minimaux présents");
+        let files =
+            files_to_download("org/repo", &siblings).expect("invariant: minimal files present");
 
         assert!(files.contains(&"config.json".to_string()));
         assert!(files.contains(&"tokenizer.json".to_string()));

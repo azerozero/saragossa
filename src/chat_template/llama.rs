@@ -199,7 +199,7 @@ mod tests {
             msg("assistant", " B "),
             msg("user", "C"),
         ])
-        .expect("invariant: alternance valide");
+        .expect("invariant: valid alternation");
         assert_eq!(rendered, "<s>[INST] A[/INST] B</s>[INST] Sys\n\nC[/INST]");
         // `loop.last`: without a final user turn, the system message disappears from the output.
         assert_eq!(

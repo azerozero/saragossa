@@ -1,21 +1,21 @@
-//! Routage spéculatif par classe de prompt : le code vers DFlash, la prose vers MTP.
+//! Speculative routing by prompt class: code goes to DFlash, prose to MTP.
 //!
-//! Campagne du 15 novembre (27B u4ls, 256 tokens) : le tour DFlash coûte
-//! 87-126 ms quelle que soit l'acceptance. Le code en accepte 5,1-7,8 tokens
-//! par tour (DFlash +18 à +36 % sur MTP), la prose 2,7-3,9, sous le point
-//! mort d'environ 4 tokens (MTP +4 à +28 % sur DFlash). La bascule par
-//! acceptance observée paie le départ DFlash lent (verdict A du 19 octobre) :
-//! la décision se prend donc avant le prefill, sur la conversation.
+//! November 15 campaign (27B u4ls, 256 tokens): a DFlash turn costs
+//! 87-126 ms whatever the acceptance. Code accepts 5.1-7.8 tokens
+//! per turn (DFlash +18 to +36 % over MTP), prose 2.7-3.9, below the
+//! break-even of about 4 tokens (MTP +4 to +28 % over DFlash). Switching on
+//! observed acceptance pays for the slow DFlash start (verdict A of October 19):
+//! so the decision is made before prefill, from the conversation.
 //!
-//! Règle prudente : DFlash reste le choix par défaut, perdre un peu sur une
-//! prose mal classée coûte moins que perdre le gain du code. MTP n'est pris que
-//! si rien dans la requête ne ressemble à du code (docs/perf/spec-route.md).
+//! Conservative rule: DFlash stays the default choice, losing a little on
+//! misclassified prose costs less than losing the code gain. MTP is picked only
+//! if nothing in the request looks like code (docs/perf/spec-route.md).
 
 #[cfg(all(feature = "embed", feature = "decision"))]
 pub mod embed;
 
-/// Radicaux d'un mot de code, comparés en préfixe (`cod` couvre code, coder,
-/// codage ; `compil` couvre « erreur de compilation »).
+/// Stems of code words, compared as prefixes (`cod` covers code, coder,
+/// codage; `compil` covers "erreur de compilation").
 const CODE_STEMS: &[&str] = &[
     "cod",
     "fonction",
@@ -33,7 +33,7 @@ const CODE_STEMS: &[&str] = &[
     "débog",
 ];
 
-/// Langages, formats et frameworks, comparés en mots entiers.
+/// Languages, formats and frameworks, compared as whole words.
 const CODE_WORDS: &[&str] = &[
     "python",
     "rust",
@@ -103,7 +103,7 @@ const CODE_WORDS: &[&str] = &[
     "git",
 ];
 
-/// Fragments de syntaxe qui trahissent un code collé sans clôture.
+/// Syntax fragments that betray pasted code without a fence.
 const CODE_SYNTAX: &[&str] = &[
     "`",
     "{",
@@ -128,18 +128,18 @@ const CODE_SYNTAX: &[&str] = &[
     "function(",
 ];
 
-/// Mots qui, dans les deux mots précédents, annulent le radical `cod` (« sans code »).
+/// Words that, within the two preceding words, cancel the `cod` stem ("sans code").
 const NEGATIONS: &[&str] = &["sans", "no", "without", "pas", "aucun"];
 
-/// Formules qui excluent les mots de code (pas la syntaxe d'un code collé).
+/// Phrases that exclude code words (not the syntax of pasted code).
 const PROSE_ONLY: &[&str] = &["uniquement de la prose", "only prose", "prose only"];
 
-/// Vrai si la requête doit passer par DFlash.
+/// True if the request must go through DFlash.
 ///
-/// `messages` donne `(rôle, texte)` pour toute la conversation, dans l'ordre.
-/// MTP n'est choisi que si : pas d'outils, aucune clôture ```` ``` ```` dans la
-/// conversation (assistant compris), un dernier message utilisateur en écriture
-/// latine et sans indice de code, lu en entier.
+/// `messages` gives `(role, text)` for the whole conversation, in order.
+/// MTP is chosen only if: no tools, no ```` ``` ```` fence in the
+/// conversation (assistant included), and a last user message in a
+/// Latin script with no code hint, read in full.
 pub fn prefers_dflash<R: AsRef<str>, S: AsRef<str>>(
     messages: impl IntoIterator<Item = (R, S)>,
     has_tools: bool,
@@ -168,8 +168,8 @@ pub fn prefers_dflash<R: AsRef<str>, S: AsRef<str>>(
     {
         return true;
     }
-    // Classifieur opt-in : il remplace la règle « écriture latine » et peut
-    // donc envoyer aussi la prose non latine vers MTP.
+    // Opt-in classifier: it replaces the "Latin script" rule and can
+    // therefore also send non-Latin prose to MTP.
     #[cfg(all(feature = "embed", feature = "decision"))]
     if let Some(router) = embed::router() {
         return !router.is_prose(text);
@@ -177,8 +177,8 @@ pub fn prefers_dflash<R: AsRef<str>, S: AsRef<str>>(
     !is_latin(text)
 }
 
-/// Le greedy peut-il prendre DFlash ? Toujours si le routage est coupé
-/// (`SARAGOSSA_RUST_SPEC_ROUTE=0`), sans lire la conversation.
+/// May greedy take DFlash? Always if routing is off
+/// (`SARAGOSSA_RUST_SPEC_ROUTE=0`), without reading the conversation.
 pub fn allows_dflash<R: AsRef<str>, S: AsRef<str>>(
     messages: impl IntoIterator<Item = (R, S)>,
     has_tools: bool,
@@ -186,21 +186,21 @@ pub fn allows_dflash<R: AsRef<str>, S: AsRef<str>>(
     !crate::runtime_flags::spec_route_enabled() || prefers_dflash(messages, has_tools)
 }
 
-/// Toutes les lettres sont latines (ASCII, Latin-1, Latin étendu A/B et
-/// additionnel) ; chiffres, ponctuation et emoji ne comptent pas.
+/// All letters are Latin (ASCII, Latin-1, Latin Extended A/B and
+/// Additional); digits, punctuation and emoji do not count.
 fn is_latin(text: &str) -> bool {
     text.chars()
         .filter(|c| c.is_alphabetic())
         .all(is_latin_letter)
 }
 
-/// Chiffre ASCII ou lettre latine ; vrai aussi pour un non-alphabétique ASCII.
+/// ASCII digit or Latin letter; also true for a non-alphabetic ASCII.
 fn is_latin_letter(c: char) -> bool {
     c.is_ascii() || matches!(c, 'ª' | 'º' | '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}')
 }
 
-/// Syntaxe de code cherchée en sous-chaînes, quelle que soit la langue : le
-/// CJK et le coréen n'ont pas d'espaces entre les mots.
+/// Code syntax searched as substrings, whatever the language: CJK
+/// and Korean have no spaces between words.
 fn has_syntax_hint(lower: &str) -> bool {
     CODE_SYNTAX.iter().any(|fragment| lower.contains(fragment))
         || lower
@@ -215,12 +215,12 @@ fn has_syntax_hint(lower: &str) -> bool {
             .is_some_and(|at| lower[at..].contains(" from "))
 }
 
-/// Nom de langage ou de format en ASCII, borné par des caractères qui ne sont
-/// ni alphanumériques ASCII ni `#`/`+`, ni suivi d'une apostrophe d'élision
-/// (« c'est » n'est pas du C). « 用python写 » et « Pythonで » comptent.
+/// ASCII language or format name, bounded by characters that are neither
+/// ASCII alphanumeric nor `#`/`+`, and not followed by an elision apostrophe
+/// ("c'est" is not C). "用python写" and "Pythonで" count.
 fn has_language_name(lower: &str) -> bool {
-    // Une lettre latine (accentuée comprise) prolonge le mot : « rédige » ne
-    // contient pas le langage R. Le CJK, le cyrillique, etc. le bornent.
+    // A Latin letter (accented included) extends the word: "rédige" does not
+    // contain the language R. CJK, Cyrillic, etc. bound it.
     let joins = |c: char| (c.is_alphanumeric() && is_latin_letter(c)) || c == '#' || c == '+';
     CODE_WORDS.iter().any(|name| {
         lower.match_indices(name).any(|(at, _)| {
@@ -232,8 +232,8 @@ fn has_language_name(lower: &str) -> bool {
     })
 }
 
-/// Radicaux de mots de code (écriture latine), annulables par une négation
-/// proche ou une formule « uniquement de la prose ».
+/// Code word stems (Latin script), cancelable by a nearby negation
+/// or a "uniquement de la prose" phrase.
 fn has_word_hint(lower: &str) -> bool {
     if PROSE_ONLY.iter().any(|phrase| lower.contains(phrase)) {
         return false;
@@ -243,8 +243,8 @@ fn has_word_hint(lower: &str) -> bool {
         .filter(|word| !word.is_empty())
         .collect();
     words.iter().enumerate().any(|(index, word)| {
-        // Seul « code » se nie (« sans code ») : « il n'y a pas de fonction
-        // main » parle toujours de code.
+        // Only "code" can be negated ("sans code"): "il n'y a pas de fonction
+        // main" still talks about code.
         let negated = word.starts_with("cod")
             && words[index.saturating_sub(2)..index]
                 .iter()
@@ -261,7 +261,7 @@ mod tests {
         prefers_dflash([("user", text)], false)
     }
 
-    /// Corpus des campagnes : la prose part en MTP, le code et l'ambigu en DFlash.
+    /// Campaign corpus: prose goes to MTP, code and the ambiguous to DFlash.
     #[test]
     fn corpus_classes() {
         let code = [
@@ -283,15 +283,15 @@ mod tests {
             "C'est l'hiver : raconte l'arrivée d'un bateau au port, depuis le quai.",
         ];
         for text in code {
-            assert!(user(text), "DFlash attendu : {text}");
+            assert!(user(text), "DFlash expected: {text}");
         }
         for text in prose {
-            assert!(!user(text), "MTP attendu : {text}");
+            assert!(!user(text), "MTP expected: {text}");
         }
     }
 
-    /// Indices de code hors écriture latine, cherchés en sous-chaînes : le
-    /// classifieur doit les voir même si la règle « écriture latine » tombe.
+    /// Code hints outside Latin script, searched as substrings: the
+    /// classifier must see them even if the "Latin script" rule fails.
     #[test]
     fn multilingual_code_hints() {
         use super::{has_language_name, has_syntax_hint};
@@ -310,11 +310,11 @@ mod tests {
             let lower = text.to_lowercase();
             assert!(
                 has_language_name(&lower) || has_syntax_hint(&lower),
-                "indice attendu : {text}"
+                "hint expected: {text}"
             );
-            assert!(user(text), "DFlash attendu : {text}");
+            assert!(user(text), "DFlash expected: {text}");
         }
-        // Prose non latine : DFlash tant que la règle « écriture latine » tient.
+        // Non-Latin prose: DFlash as long as the "Latin script" rule holds.
         for text in [
             "写一个关于灯塔的短篇故事",
             "灯台守の物語を書いて",
@@ -327,18 +327,18 @@ mod tests {
                 !has_language_name(&lower) && !has_syntax_hint(&lower),
                 "{text}"
             );
-            assert!(user(text), "DFlash attendu (écriture non latine) : {text}");
+            assert!(user(text), "DFlash expected (non-Latin script): {text}");
         }
-        // Prose latine (es, de) sans indice : MTP.
+        // Latin-script prose (es, de) without hint: MTP.
         for text in [
             "Escribe un cuento corto sobre un faro en invierno.",
             "Schreibe eine kurze Geschichte über einen Leuchtturm im Winter.",
         ] {
-            assert!(!user(text), "MTP attendu : {text}");
+            assert!(!user(text), "MTP expected: {text}");
         }
     }
 
-    /// Cas hors corpus de la relecture : chacun doit rester en DFlash.
+    /// Cases outside the review corpus: each must stay on DFlash.
     #[test]
     fn ambiguous_requests_keep_dflash() {
         assert!(user("Écris une fonction de tri fusion.\n\nMerci !"));
@@ -359,13 +359,13 @@ mod tests {
             false,
         ));
         assert!(prefers_dflash::<&str, &str>([], false));
-        // La négation ne vaut que pour « code » : les autres radicaux restent.
+        // Negation applies only to "code": the other stems remain.
         assert!(user("Il n'y a pas de fonction main dans mon fichier."));
         assert!(user("Pourquoi pas un script de sauvegarde ?"));
         assert!(user("No refactoring today, just explain the algorithm."));
         assert!(!user("Explique les marées, sans code."));
         assert!(!user("Raconte une légende, pas de code."));
-        // Prix de la prudence : « vue » (Vue.js) envoie aussi cette prose en DFlash.
+        // Price of caution: "vue" (Vue.js) also sends this prose to DFlash.
         assert!(user("Décris la vue depuis le phare."));
     }
 }

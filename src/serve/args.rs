@@ -898,7 +898,7 @@ mod tests {
 
     #[test]
     fn parse_defaults_to_unix_socket_without_implicit_models() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: defaults valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid defaults");
 
         assert_eq!(args.host, "127.0.0.1");
         assert_eq!(args.port, None);
@@ -933,7 +933,7 @@ mod tests {
             "--max-tokens-cap".to_string(),
             "2048".to_string(),
         ])
-        .expect("invariant: args valides");
+        .expect("invariant: valid args");
 
         assert_eq!(args.port, Some(8090));
         assert_eq!(args.socket, PathBuf::from("/tmp/saragossa.sock"));
@@ -970,7 +970,7 @@ mod tests {
             "--model-35b".to_string(),
             "/m/35".to_string(),
         ])
-        .expect("invariant: aliases valides");
+        .expect("invariant: valid aliases");
 
         assert_eq!(
             args.models,
@@ -997,7 +997,7 @@ mod tests {
             "--model-35b".to_string(),
             "/new".to_string(),
         ])
-        .expect("invariant: override valide");
+        .expect("invariant: valid override");
 
         assert_eq!(args.models.len(), 1);
         assert_eq!(args.models[0].id, "reti-35b");

@@ -1,24 +1,24 @@
-//! Formats à micro-échelles MLX : codes E2M1/E4M3 et échelles sur un octet.
+//! MLX micro-scale formats: E2M1/E4M3 codes and one-byte scales.
 
 use crate::{InferError, Result, Tensor};
 use rayon::prelude::*;
 
-/// Format des poids et de leurs micro-échelles, sans biais affine.
+/// Format of the weights and their micro-scales, without affine bias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MicroMode {
-    /// E2M1, échelle E8M0 par groupe de 32.
+    /// E2M1, E8M0 scale per group of 32.
     Mxfp4,
-    /// E2M1, échelle E4M3 par groupe de 16.
+    /// E2M1, E4M3 scale per group of 16.
     Nvfp4,
-    /// E4M3, échelle E8M0 par groupe de 32.
+    /// E4M3, E8M0 scale per group of 32.
     Mxfp8,
 }
 
 impl MicroMode {
-    /// Reconnaît un mode MLX ; `affine` reste sur le chemin historique.
+    /// Recognizes an MLX mode; `affine` stays on the historical path.
     ///
     /// # Errors
-    /// Renvoie une erreur typée pour tout mode inconnu.
+    /// Returns a typed error for any unknown mode.
     pub fn parse(mode: &str) -> Result<Option<Self>> {
         match mode {
             "affine" => Ok(None),
@@ -29,7 +29,7 @@ impl MicroMode {
         }
     }
 
-    /// Nombre de poids partageant une échelle.
+    /// Number of weights sharing a scale.
     #[must_use]
     pub const fn group_size(self) -> usize {
         match self {
@@ -38,7 +38,7 @@ impl MicroMode {
         }
     }
 
-    /// Nombre de bits par code de poids.
+    /// Number of bits per weight code.
     #[must_use]
     pub const fn bits(self) -> usize {
         match self {
@@ -47,7 +47,7 @@ impl MicroMode {
         }
     }
 
-    /// Nom sérialisé par MLX.
+    /// Name serialized by MLX.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -66,7 +66,7 @@ impl MicroMode {
     }
 }
 
-/// Décode E2M1, y compris le zéro signé (MLX `fp4.h`).
+/// Decodes E2M1, including the signed zero (MLX `fp4.h`).
 #[must_use]
 pub fn decode_e2m1(code: u8) -> f32 {
     let magnitude = [0.0_f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
@@ -77,7 +77,7 @@ pub fn decode_e2m1(code: u8) -> f32 {
     }
 }
 
-/// Décode le E4M3 de MLX `fp8.h`, où 0x7f représente 480.
+/// Decodes the E4M3 of MLX `fp8.h`, where 0x7f represents 480.
 #[must_use]
 pub fn decode_e4m3(code: u8) -> f32 {
     let exponent = (code >> 3) & 15;
@@ -94,7 +94,7 @@ pub fn decode_e4m3(code: u8) -> f32 {
     }
 }
 
-/// Décode E8M0 selon MLX : 0 = 2^-127, 255 = +inf.
+/// Decodes E8M0 as MLX does: 0 = 2^-127, 255 = +inf.
 #[must_use]
 pub fn decode_e8m0(code: u8) -> f32 {
     f32::from_bits(if code == 0 {
@@ -104,7 +104,7 @@ pub fn decode_e8m0(code: u8) -> f32 {
     })
 }
 
-/// Matrice MLX compacte `[N,K]`, codes U32 little-endian et échelles U8.
+/// Compact MLX matrix `[N,K]`, little-endian U32 codes and U8 scales.
 #[derive(Clone, Debug)]
 pub struct MicroQuantizedTensor {
     #[cfg_attr(not(gpu_metal), allow(dead_code))]
@@ -114,8 +114,8 @@ pub struct MicroQuantizedTensor {
     mode: MicroMode,
 }
 
-/// Codes et échelles possédés, ou adossés aux MTLBuffer partagés que lisent
-/// les kernels : la mémoire unifiée évite alors toute seconde copie.
+/// Owned codes and scales, or backed by the shared MTLBuffers that
+/// the kernels read: unified memory then avoids any second copy.
 #[derive(Clone, Debug)]
 enum MicroStorage {
     Owned {
@@ -129,12 +129,12 @@ enum MicroStorage {
     },
 }
 
-/// Nombre de mots U32 et d'échelles d'une matrice micro valide.
+/// Number of U32 words and scales of a valid micro matrix.
 fn micro_lengths(shape: [usize; 2], mode: MicroMode) -> Result<(usize, usize)> {
     let [rows, cols] = shape;
     let count = rows
         .checked_mul(cols)
-        .ok_or_else(|| InferError::Shape("poids micro trop grand".into()))?;
+        .ok_or_else(|| InferError::Shape("micro weight too large".into()))?;
     if rows == 0 || cols == 0 || cols % mode.group_size() != 0 {
         return Err(InferError::Shape(format!(
             "poids {} de forme {shape:?} invalide",
@@ -147,15 +147,15 @@ fn micro_lengths(shape: [usize; 2], mode: MicroMode) -> Result<(usize, usize)> {
 #[cfg(gpu_metal)]
 #[expect(
     unsafe_code,
-    reason = "vue CPU en lecture seule des échelles d'un MTLBuffer de poids partagé"
+    reason = "read-only CPU view of the scales of a shared weight MTLBuffer"
 )]
 fn metal_shared_u8_slice(buffer: &metal::Buffer, len: usize) -> &[u8] {
-    // SAFETY: StorageModeShared rend `contents` visible et initialisé côté
-    // hôte ; `buffer` est retenu par le stockage pendant la vue, et les
-    // MTLBuffer de poids ne sont jamais écrits après chargement. `borrow`
-    // vérifie bornes, pointeur et alignement.
+    // SAFETY: StorageModeShared makes `contents` visible and initialized on the
+    // host side; `buffer` is retained by the storage during the view, and weight
+    // MTLBuffers are never written after loading. `borrow`
+    // checks bounds, pointer and alignment.
     unsafe { crate::metal_backend::SharedRows::<u8>::borrow(buffer, 0, len) }
-        .expect("invariant: `new_metal_shared` a vérifié longueur et pointeur")
+        .expect("invariant: `new_metal_shared` checked length and pointer")
 }
 
 impl PartialEq for MicroQuantizedTensor {
@@ -173,10 +173,10 @@ impl MicroQuantizedTensor {
         self.weight_id
     }
 
-    /// Valide les formes compactes avant tout accès aux codes.
+    /// Validates the compact shapes before any access to the codes.
     ///
     /// # Errors
-    /// Refuse les dimensions nulles, les débordements et les payloads incohérents.
+    /// Rejects zero dimensions, overflows and inconsistent payloads.
     pub fn new(
         shape: [usize; 2],
         packed: Vec<u32>,
@@ -186,7 +186,7 @@ impl MicroQuantizedTensor {
         let (words, groups) = micro_lengths(shape, mode)?;
         if packed.len() != words || scales.len() != groups {
             return Err(InferError::Shape(format!(
-                "poids {} {shape:?}: {} mots, {} échelles",
+                "weight {} {shape:?}: {} words, {} scales",
                 mode.name(),
                 packed.len(),
                 scales.len()
@@ -200,7 +200,7 @@ impl MicroQuantizedTensor {
         })
     }
 
-    /// Adosse le poids aux MTLBuffer partagés lus par Metal, sans copie CPU.
+    /// Backs the weight with the shared MTLBuffers read by Metal, with no CPU copy.
     #[cfg(gpu_metal)]
     pub(crate) fn new_metal_shared(
         shape: [usize; 2],
@@ -215,10 +215,10 @@ impl MicroQuantizedTensor {
         };
         let packed_bytes = words
             .checked_mul(std::mem::size_of::<u32>())
-            .ok_or_else(|| InferError::Shape("poids micro trop grand".into()))?;
+            .ok_or_else(|| InferError::Shape("micro weight too large".into()))?;
         if !fits(&packed, packed_bytes) || !fits(&scales, groups) {
             return Err(InferError::Shape(format!(
-                "buffers {} trop courts pour {shape:?}",
+                "buffers {} too short for {shape:?}",
                 mode.name()
             )));
         }
@@ -230,8 +230,8 @@ impl MicroQuantizedTensor {
         })
     }
 
-    /// Déplace codes et échelles dans des MTLBuffer partagés, puis libère
-    /// les vecteurs CPU : la vue CPU et les kernels lisent la même mémoire.
+    /// Moves codes and scales into shared MTLBuffers, then frees
+    /// the CPU vectors: the CPU view and the kernels read the same memory.
     #[cfg(gpu_metal)]
     pub(crate) fn move_to_metal_shared(&mut self, metal: &crate::MetalExecutor) -> Result<()> {
         if let MicroStorage::Owned { packed, scales } = &self.storage {
@@ -242,7 +242,7 @@ impl MicroQuantizedTensor {
         Ok(())
     }
 
-    /// Buffers partagés `(codes, échelles)` quand le poids y est adossé.
+    /// Shared `(codes, scales)` buffers when the weight is backed by them.
     #[cfg(gpu_metal)]
     pub(crate) fn metal_views(&self) -> Option<(&metal::Buffer, &metal::Buffer)> {
         match &self.storage {
@@ -261,7 +261,7 @@ impl MicroQuantizedTensor {
     pub fn mode(&self) -> MicroMode {
         self.mode
     }
-    /// Codes empaquetés, colonnes de poids faible en premier.
+    /// Packed codes, low-order weight columns first.
     #[must_use]
     pub fn packed(&self) -> &[u32] {
         match &self.storage {
@@ -273,7 +273,7 @@ impl MicroQuantizedTensor {
             }
         }
     }
-    /// Octets d'échelle sans conversion ni biais.
+    /// Scale bytes without conversion or bias.
     #[must_use]
     pub fn scales(&self) -> &[u8] {
         match &self.storage {
@@ -302,14 +302,14 @@ impl MicroQuantizedTensor {
                 .scale(self.scales()[index / self.mode.group_size()])
     }
 
-    /// Déquantifie une ligne sans matérialiser la matrice entière.
+    /// Dequantizes one row without materializing the whole matrix.
     ///
     /// # Errors
-    /// Refuse une ligne hors matrice.
+    /// Rejects a row outside the matrix.
     pub fn row(&self, row: usize) -> Result<Vec<f32>> {
         if row >= self.shape[0] {
             return Err(InferError::Dimension(format!(
-                "ligne micro {row} hors matrice"
+                "micro row {row} outside the matrix"
             )));
         }
         Ok((row * self.shape[1]..(row + 1) * self.shape[1])
@@ -317,10 +317,10 @@ impl MicroQuantizedTensor {
             .collect())
     }
 
-    /// Oracle f32 de déquantification.
+    /// f32 dequantization oracle.
     ///
     /// # Errors
-    /// Propage une erreur de construction du tenseur.
+    /// Propagates a tensor construction error.
     pub fn dequantize(&self) -> Result<Tensor> {
         Tensor::from_vec(
             self.shape.to_vec(),
@@ -330,10 +330,10 @@ impl MicroQuantizedTensor {
         )
     }
 
-    /// Produit CPU de référence avec accumulation f32 séquentielle par ligne.
+    /// Reference CPU product with sequential f32 accumulation per row.
     ///
     /// # Errors
-    /// Refuse des dimensions incompatibles ou une taille de sortie débordante.
+    /// Rejects incompatible dimensions or an overflowing output size.
     pub fn matmul_rhs_t(&self, input: &Tensor) -> Result<Tensor> {
         let (batch, cols) = input.as_matrix()?;
         let rows = self.shape[0];
@@ -344,7 +344,7 @@ impl MicroQuantizedTensor {
         }
         let len = batch
             .checked_mul(rows)
-            .ok_or_else(|| InferError::Shape("sortie micro trop grande".into()))?;
+            .ok_or_else(|| InferError::Shape("micro output too large".into()))?;
         let mut output = vec![0.0; len];
         output.par_iter_mut().enumerate().for_each(|(i, value)| {
             let x = &input.data()[(i / rows) * cols..(i / rows + 1) * cols];

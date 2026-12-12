@@ -1,24 +1,24 @@
-//! Diarisation hors ligne `nvidia/Nemotron-3-Diarization` (Streaming Sortformer).
+//! Offline diarization with `nvidia/Nemotron-3-Diarization` (Streaming Sortformer).
 //!
-//! Poids publiés par NVIDIA sous licence OpenMDW-1.1 : usage, modification et
-//! redistribution autorisés, à condition de conserver la licence et ses
-//! notices avec les poids. Ce module n'embarque aucun poids.
+//! Weights published by NVIDIA under the OpenMDW-1.1 license: use, modification and
+//! redistribution are allowed, provided the license and its
+//! notices are kept with the weights. This module embeds no weights.
 //!
-//! Chaîne, d'après transformers 5.22 (`modeling_nemotron3_diarization.py`) :
+//! Pipeline, after transformers 5.22 (`modeling_nemotron3_diarization.py`):
 //!
-//! 1. log-mel NeMo 128 bandes, trames de 10 ms (`frontend`) ;
-//! 2. empilement de 8 trames (pas de conv2D) puis projection `1024 → 512` ;
-//! 3. découpage en morceaux de 340 trames de 80 ms (+40 d'anticipation),
-//!    précédés du cache des locuteurs et de la FIFO (`cache`) ;
-//! 4. LayerNorm d'entrée, 31 couches Transformer pré-norme (d = 512, 8 têtes,
-//!    RoPE rotate-half θ = 10⁴, positions remises à zéro à chaque morceau,
-//!    FFN GELU 2048), LayerNorm finale ;
-//! 5. projection `512 → 192`, conv1d sous-pixel (k = 3) qui remonte à 10 ms,
-//!    tête `ReLU → dense → ReLU → 8 logits`, sigmoïde ;
-//! 6. segments : probabilité > 0,5 par locuteur, sans fusion ni durée minimale.
+//! 1. NeMo log-mel, 128 bands, 10 ms frames (`frontend`);
+//! 2. stacking of 8 frames (no conv2D) then a `1024 → 512` projection;
+//! 3. split into chunks of 340 frames of 80 ms (+40 lookahead),
+//!    preceded by the speaker cache and the FIFO (`cache`);
+//! 4. input LayerNorm, 31 pre-norm Transformer layers (d = 512, 8 heads,
+//!    RoPE rotate-half θ = 10⁴, positions reset to zero at each chunk,
+//!    GELU FFN 2048), final LayerNorm;
+//! 5. `512 → 192` projection, sub-pixel conv1d (k = 3) that goes back up to 10 ms,
+//!    head `ReLU → dense → ReLU → 8 logits`, sigmoid;
+//! 6. segments: probability > 0.5 per speaker, no merging and no minimum duration.
 //!
-//! Sur Metal, les 31 couches passent par l'encodeur résident de Whisper (un
-//! command buffer par morceau) avec la RoPE en place sur q et k.
+//! On Metal, the 31 layers go through Whisper's resident encoder (one
+//! command buffer per chunk) with in-place RoPE on q and k.
 
 mod cache;
 mod frontend;
@@ -40,7 +40,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 const LAYER_NORM_EPS: f32 = 1.0e-5;
-/// Seuil d'activité de `Nemotron3DiarizationProcessor.extract_speaker_dict`.
+/// Activity threshold of `Nemotron3DiarizationProcessor.extract_speaker_dict`.
 pub const DEFAULT_THRESHOLD: f32 = 0.5;
 
 #[derive(Deserialize)]
@@ -97,7 +97,7 @@ struct RawStreamingConfig {
     min_positive_scores_rate: f32,
 }
 
-/// Configuration utile de `config.json`.
+/// Relevant configuration of `config.json`.
 #[derive(Clone, Debug)]
 pub struct DiarizationConfig {
     pub hidden_size: usize,
@@ -115,12 +115,12 @@ pub struct DiarizationConfig {
 }
 
 impl DiarizationConfig {
-    /// Lit et valide `config.json`.
+    /// Reads and validates `config.json`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le fichier manque, est invalide ou décrit une
-    /// variante non prise en charge (activation, GQA, RoPE partielle).
+    /// Returns an error if the file is missing, invalid or describes an
+    /// unsupported variant (activation, GQA, partial RoPE).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(|source| InferError::Io {
@@ -132,24 +132,23 @@ impl DiarizationConfig {
         let a = &raw.audio_config;
         let unsupported = |what: String| Err(InferError::Config(format!("diarisation: {what}")));
         if a.hidden_act != "gelu" {
-            return unsupported(format!("hidden_act={} (gelu attendu)", a.hidden_act));
+            return unsupported(format!("hidden_act={} (gelu expected)", a.hidden_act));
         }
         if a.num_key_value_heads != a.num_attention_heads {
-            return unsupported("GQA non prise en charge".into());
+            return unsupported("GQA not supported".into());
         }
         if a.rope_parameters.partial_rotary_factor != 1.0 {
-            return unsupported("RoPE partielle non prise en charge".into());
+            return unsupported("partial RoPE not supported".into());
         }
         if a.intermediate_size == 0 || raw.head_config.num_speakers == 0 {
-            return unsupported("dimensions incohérentes".into());
+            return unsupported("inconsistent dimensions".into());
         }
         let s = &raw.streaming_config;
         let speakers = raw.head_config.num_speakers;
         let budget = (s.speaker_cache_length / speakers)
             .checked_sub(s.speaker_cache_silence_frames_per_speaker)
-            .ok_or_else(|| {
-                InferError::Config("diarisation: cache des locuteurs trop court".into())
-            })? as f32;
+            .ok_or_else(|| InferError::Config("diarization: speaker cache too short".into()))?
+            as f32;
         let config = Self {
             hidden_size: a.hidden_size,
             heads: a.num_attention_heads,
@@ -179,7 +178,7 @@ impl DiarizationConfig {
         Ok(config)
     }
 
-    // Les champs publics peuvent être modifiés après la lecture du fichier.
+    // Public fields can be modified after the file is read.
     fn validate(&self) -> Result<()> {
         if self.hidden_size == 0
             || self.heads == 0
@@ -192,14 +191,14 @@ impl DiarizationConfig {
             || self.num_speakers == 0
         {
             return Err(InferError::Config(
-                "diarisation: dimensions incohérentes".into(),
+                "diarization: inconsistent dimensions".into(),
             ));
         }
         if self.cache.num_speakers != self.num_speakers
             || self.cache.cache_length / self.num_speakers < self.cache.silence_frames
         {
             return Err(InferError::Config(
-                "diarisation: cache des locuteurs incohérent".into(),
+                "diarization: inconsistent speaker cache".into(),
             ));
         }
         Ok(())
@@ -222,7 +221,7 @@ struct Layer {
     q: Linear,
     k: Linear,
     v: Linear,
-    /// `[q; k; v]` empilés en un seul GEMM (opt-in, voir `with_fused_qkv`).
+    /// `[q; k; v]` stacked into a single GEMM (opt-in, see `with_fused_qkv`).
     qkv: Option<Linear>,
     o: Linear,
     ln2: Norm,
@@ -230,7 +229,7 @@ struct Layer {
     fc2: Linear,
 }
 
-/// Modèle de diarisation chargé en f32.
+/// Diarization model loaded in f32.
 pub struct DiarizationModel {
     config: DiarizationConfig,
     embed: Linear,
@@ -238,14 +237,14 @@ pub struct DiarizationModel {
     layers: Vec<Layer>,
     final_ln: Norm,
     proj: Linear,
-    /// Conv1d `[out, in, 3]` relue comme `[out, in * 3]` pour un GEMM im2col.
+    /// Conv1d `[out, in, 3]` reread as `[out, in * 3]` for an im2col GEMM.
     upsampler: Linear,
     dense: Linear,
     out_proj: Linear,
     silence: Vec<f32>,
 }
 
-/// Intervalle de parole d'un locuteur, en trames de 10 ms (`end` exclus).
+/// Speech interval of a speaker, in 10 ms frames (`end` exclusive).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SpeakerSegment {
     pub speaker: usize,
@@ -254,13 +253,13 @@ pub struct SpeakerSegment {
 }
 
 impl SpeakerSegment {
-    /// Début en secondes.
+    /// Start in seconds.
     #[must_use]
     pub fn start_seconds(&self) -> f64 {
         self.start_frame as f64 * FRAME_SECONDS
     }
 
-    /// Fin en secondes.
+    /// End in seconds.
     #[must_use]
     pub fn end_seconds(&self) -> f64 {
         self.end_frame as f64 * FRAME_SECONDS
@@ -269,10 +268,10 @@ impl SpeakerSegment {
 
 const FRAME_SECONDS: f64 = frontend::HOP as f64 / frontend::SAMPLE_RATE as f64;
 
-/// Probabilités par trame de 10 ms et segments seuillés.
+/// Per-frame probabilities at 10 ms and thresholded segments.
 #[derive(Clone, Debug)]
 pub struct Diarization {
-    /// `[frames, num_speakers]`, locuteurs dans l'ordre d'arrivée.
+    /// `[frames, num_speakers]`, speakers in order of arrival.
     pub probabilities: Tensor,
     pub segments: Vec<SpeakerSegment>,
 }
@@ -301,18 +300,18 @@ fn expect_shape(tensor: &Tensor, shape: &[usize], key: &str) -> Result<()> {
         Ok(())
     } else {
         Err(InferError::Shape(format!(
-            "{key}: attendu {shape:?}, reçu {:?}",
+            "{key}: expected {shape:?}, got {:?}",
             tensor.shape()
         )))
     }
 }
 
 impl DiarizationModel {
-    /// Charge `config.json` et `model.safetensors` depuis un dossier local.
+    /// Loads `config.json` and `model.safetensors` from a local directory.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un fichier, un poids ou une forme manque.
+    /// Returns an error if a file, a weight or a shape is missing.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = model_dir.as_ref();
         let config = DiarizationConfig::from_file(dir.join("config.json"))?;
@@ -326,12 +325,12 @@ impl DiarizationModel {
         Self::from_tensors(config, load_float_tensors(weights)?)
     }
 
-    /// Construit le modèle depuis des tenseurs déjà chargés (clés 🤗).
+    /// Builds the model from already loaded tensors (🤗 keys).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la configuration est invalide, si un poids manque
-    /// ou n'a pas la forme attendue.
+    /// Returns an error if the configuration is invalid, if a weight is missing
+    /// or does not have the expected shape.
     pub fn from_tensors(config: DiarizationConfig, mut t: HashMap<String, Tensor>) -> Result<Self> {
         config.validate()?;
         let (d, sub, mels) = (config.hidden_size, config.subsampling, config.num_mel_bins);
@@ -387,14 +386,14 @@ impl DiarizationModel {
         }
     }
 
-    /// Regroupe (ou dégroupe) les projections q, k, v de chaque couche en un
-    /// seul matmul `[3d, d]`. Opt-in : `SARAGOSSA_DIAR_FUSED_QKV=1` à la
-    /// construction. Vaut aussi pour l'encodeur Metal résident, construit après
-    /// l'appel (un GEMM `[3d, d]` puis une séparation exacte).
+    /// Groups (or ungroups) the q, k, v projections of each layer into a
+    /// single `[3d, d]` matmul. Opt-in: `SARAGOSSA_DIAR_FUSED_QKV=1` at
+    /// construction. Also applies to the resident Metal encoder, built after
+    /// the call (one `[3d, d]` GEMM then an exact split).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes des projections diffèrent.
+    /// Returns an error if the projection shapes differ.
     pub fn with_fused_qkv(mut self, on: bool) -> Result<Self> {
         for l in &mut self.layers {
             l.qkv = if on {
@@ -406,17 +405,17 @@ impl DiarizationModel {
         Ok(self)
     }
 
-    /// Configuration du modèle.
+    /// Model configuration.
     #[must_use]
     pub fn config(&self) -> &DiarizationConfig {
         &self.config
     }
 
-    /// Diarise un signal mono 16 kHz : probabilités puis segments au seuil 0,5.
+    /// Diarizes a 16 kHz mono signal: probabilities then segments at threshold 0.5.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'audio est vide ou si un calcul échoue.
+    /// Returns an error if the audio is empty or if a computation fails.
     pub fn diarize(&self, samples: &[f32], runtime: ForwardRuntime<'_>) -> Result<Diarization> {
         let probabilities = self.speaker_probabilities(samples, runtime)?;
         let segments = speaker_segments(&probabilities, DEFAULT_THRESHOLD)?;
@@ -426,12 +425,12 @@ impl DiarizationModel {
         })
     }
 
-    /// Probabilités d'activité `[frames, num_speakers]`, une trame par 10 ms
-    /// (`floor(len / 160)` trames, la trame de centrage masquée exclue).
+    /// Activity probabilities `[frames, num_speakers]`, one frame per 10 ms
+    /// (`floor(len / 160)` frames, the masked centering frame excluded).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'audio est vide ou si un calcul échoue.
+    /// Returns an error if the audio is empty or if a computation fails.
     pub fn speaker_probabilities(
         &self,
         samples: &[f32],
@@ -444,16 +443,16 @@ impl DiarizationModel {
         let groups = mel.frames_total.div_ceil(sub);
         let stacked = Tensor::from_vec(vec![groups, sub * c.num_mel_bins], stacked)?;
         let embeds = self.embed.forward_batched(&stacked, runtime)?;
-        // Une trame encodeur est valide si sa première trame mel l'est. Seule la
-        // dernière peut ne pas l'être : elle reste une requête (la conv1d de la
-        // tête lit sa voisine) mais sort des clés de l'attention.
+        // An encoder frame is valid if its first mel frame is. Only the
+        // last one may not be: it stays a query (the head's conv1d
+        // reads its neighbor) but drops out of the attention keys.
         let frames_enc = groups;
         let valid_enc = (0..groups)
             .take_while(|g| g * sub < mel.frames_valid)
             .count();
         if valid_enc == 0 {
             return Err(InferError::Dimension(
-                "diarisation: audio plus court qu'une trame".into(),
+                "diarization: audio shorter than one frame".into(),
             ));
         }
         let embeds = embeds.data();
@@ -480,7 +479,7 @@ impl DiarizationModel {
         Tensor::from_vec(vec![mel.frames_valid, s], probs)
     }
 
-    /// Encodeur Metal résident, ou rien sur CPU.
+    /// Resident Metal encoder, or nothing on CPU.
     fn resident_for(&self, runtime: ForwardRuntime<'_>) -> Result<Resident> {
         #[cfg(gpu_metal)]
         {
@@ -496,9 +495,9 @@ impl DiarizationModel {
         }
     }
 
-    /// Un morceau : `window` = embeddings `[contexte gauche, morceau, anticipation]`
-    /// (`lookback`, `new` en trames encodeur), `masked_tail` trames masquées en
-    /// fin. Met à jour le cache et renvoie les probabilités des `new` trames.
+    /// One chunk: `window` = embeddings `[left context, chunk, lookahead]`
+    /// (`lookback`, `new` in encoder frames), `masked_tail` frames masked at
+    /// the end. Updates the cache and returns the probabilities of the `new` frames.
     fn encode_chunk(
         &self,
         cache: &mut SpeakerCache,
@@ -514,7 +513,7 @@ impl DiarizationModel {
         let cached = input.len() / d;
         input.extend_from_slice(window);
         let rows = input.len() / d;
-        // La trame masquée, si présente, est toujours la dernière de l'entrée.
+        // The masked frame, if present, is always the last of the input.
         let key_rows = rows - masked_tail;
         let input = Tensor::from_vec(vec![rows, d], input)?;
         let normed = self.input_ln.forward(&input)?;
@@ -531,22 +530,22 @@ impl DiarizationModel {
             self.encode_cpu(normed, key_rows, runtime)?
         };
         let step_probs = self.head(&hidden, runtime)?;
-        // Moyenne des 8 sous-trames : probabilités par trame encodeur du cache.
+        // Mean of the 8 sub-frames: per-encoder-frame probabilities of the cache.
         let mut pooled: Vec<f32> = step_probs
             .chunks_exact(sub * s)
             .flat_map(|group| {
                 (0..s).map(move |k| (0..sub).map(|j| group[j * s + k]).sum::<f32>() / sub as f32)
             })
             .collect();
-        // Probabilités nulles sur la trame masquée, comme `probs * mask`.
+        // Zero probabilities on the masked frame, like `probs * mask`.
         pooled[key_rows * s..].fill(0.0);
         cache.update(input.data(), &pooled, &self.silence, new, lookback);
         let first = (cached + lookback) * sub * s;
         Ok(step_probs[first..first + new * sub * s].to_vec())
     }
 
-    /// Oracle CPU des 31 couches (ou per-op Metal pour les GEMM) ; seules les
-    /// `key_rows` premières trames servent de clés.
+    /// CPU oracle of the 31 layers (or per-op Metal for the GEMMs); only the first
+    /// `key_rows` frames serve as keys.
     fn encode_cpu(
         &self,
         mut h: Tensor,
@@ -589,7 +588,7 @@ impl DiarizationModel {
         self.final_ln.forward(&h)
     }
 
-    /// `[rows, d]` → sigmoïdes `[rows * 8, S]` : proj, conv1d sous-pixel, tête.
+    /// `[rows, d]` → sigmoids `[rows * 8, S]`: proj, sub-pixel conv1d, head.
     fn head(&self, hidden: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Vec<f32>> {
         let (rows, _) = hidden.as_matrix()?;
         let hh = self.config.head_hidden;
@@ -599,7 +598,7 @@ impl DiarizationModel {
         let up = self
             .upsampler
             .forward_batched(&Tensor::from_vec(vec![rows, hh * 3], cols)?, runtime)?;
-        // `[rows, sub * hh]` relu comme `[rows * sub, hh]` (reshape de la référence).
+        // `[rows, sub * hh]` reread as `[rows * sub, hh]` (reference reshape).
         let up = Tensor::from_vec(
             vec![rows * sub, hh],
             up.data().iter().map(|v| v.max(0.0)).collect(),
@@ -627,7 +626,7 @@ impl DiarizationModel {
         let proj = |linear: &Linear| -> Result<WhisperResidentProj> {
             let crate::LinearWeight::Dense(tensor) = linear.weight() else {
                 return Err(InferError::Config(
-                    "diarisation résidente: projection non dense".into(),
+                    "resident diarization: non-dense projection".into(),
                 ));
             };
             Ok(WhisperResidentProj {
@@ -636,12 +635,12 @@ impl DiarizationModel {
                     Some(b) => Some(metal.cached_buffer_from_f32(b.data(), "diar_proj_b")?),
                     None => None,
                 },
-                // NOTE: GEMM f32 ; le chemin bf16 de Whisper n'est pas activé ici.
+                // NOTE: f32 GEMM; Whisper's bf16 path is not enabled here.
                 weight_na: None,
                 weight_bf16: None,
             })
         };
-        // NOTE: emplacement inerte d'un q/k/v remplacé par `qkv`.
+        // NOTE: inert slot of a q/k/v replaced by `qkv`.
         let separate = |linear: &Linear, fused: bool| -> Result<WhisperResidentProj> {
             if !fused {
                 return proj(linear);
@@ -665,8 +664,8 @@ impl DiarizationModel {
             .map(|l| {
                 Ok(WhisperResidentLayer {
                     self_ln: norm(&l.ln1)?,
-                    // Fusionné : q/k/v séparés ne sont jamais lus, on évite de
-                    // dupliquer ~3d² poids par couche sur le GPU.
+                    // Fused: the separate q/k/v are never read, so avoid
+                    // duplicating ~3d² weights per layer on the GPU.
                     q: separate(&l.q, l.qkv.is_some())?,
                     k: separate(&l.k, l.qkv.is_some())?,
                     v: separate(&l.v, l.qkv.is_some())?,
@@ -690,8 +689,8 @@ impl DiarizationModel {
     }
 }
 
-/// Empile les poids denses de q, k, v (biais nuls si un seul en a un) ;
-/// `None` si une projection n'est pas dense.
+/// Stacks the dense q, k, v weights (zero biases if only one has one);
+/// `None` if a projection is not dense.
 fn fuse_qkv(q: &Linear, k: &Linear, v: &Linear) -> Result<Option<Linear>> {
     let parts = [q, k, v];
     let mut weights = Vec::new();
@@ -704,7 +703,7 @@ fn fuse_qkv(q: &Linear, k: &Linear, v: &Linear) -> Result<Option<Linear>> {
     let (rows, cols) = weights[0].as_matrix()?;
     if weights.iter().any(|w| w.shape() != [rows, cols]) {
         return Err(InferError::Shape(
-            "diarisation: q/k/v de formes différentes".into(),
+            "diarization: q/k/v of different shapes".into(),
         ));
     }
     let data: Vec<f32> = weights
@@ -723,7 +722,7 @@ fn fuse_qkv(q: &Linear, k: &Linear, v: &Linear) -> Result<Option<Linear>> {
     Linear::new(Tensor::from_vec(vec![3 * rows, cols], data)?, bias).map(Some)
 }
 
-/// `[rows, 3d]` → trois matrices `[rows, d]`.
+/// `[rows, 3d]` → three `[rows, d]` matrices.
 fn split_qkv(x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
     let (rows, width) = x.as_matrix()?;
     let d = width / 3;
@@ -759,8 +758,8 @@ fn rope_in_place(x: &mut Tensor, heads: usize, inv_freq: &[f32]) -> Result<()> {
     Ok(())
 }
 
-/// im2col d'une conv1d k = 3, padding 1 : ligne `t` = `[x[t-1+k][c]]` rangée
-/// `c * 3 + k`, l'ordre mémoire du poids `[out, in, k]`.
+/// im2col of a k = 3 conv1d, padding 1: row `t` = `[x[t-1+k][c]]` stored at
+/// `c * 3 + k`, the memory order of the `[out, in, k]` weight.
 fn conv3_im2col(x: &[f32], rows: usize, channels: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; rows * channels * 3];
     for t in 0..rows {
@@ -776,12 +775,12 @@ fn conv3_im2col(x: &[f32], rows: usize, channels: usize) -> Vec<f32> {
     out
 }
 
-/// Segments `probabilité > threshold` par locuteur, triés par début puis
-/// locuteur (`extract_speaker_dict` de la référence).
+/// Segments `probability > threshold` per speaker, sorted by start then
+/// speaker (`extract_speaker_dict` of the reference).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si `probabilities` n'est pas une matrice.
+/// Returns an error if `probabilities` is not a matrix.
 pub fn speaker_segments(probabilities: &Tensor, threshold: f32) -> Result<Vec<SpeakerSegment>> {
     let (frames, speakers) = probabilities.as_matrix()?;
     let p = probabilities.data();
@@ -808,7 +807,7 @@ pub fn speaker_segments(probabilities: &Tensor, threshold: f32) -> Result<Vec<Sp
     Ok(segments)
 }
 
-/// Segments au format RTTM (`SPEAKER uri 1 début durée <NA> <NA> speaker_k <NA> <NA>`).
+/// Segments in RTTM format (`SPEAKER uri 1 start duration <NA> <NA> speaker_k <NA> <NA>`).
 #[must_use]
 pub fn to_rttm(segments: &[SpeakerSegment], uri: &str) -> String {
     let mut out = String::new();
@@ -824,7 +823,7 @@ pub fn to_rttm(segments: &[SpeakerSegment], uri: &str) -> String {
     out
 }
 
-/// Segments en JSON : `[{"speaker", "start", "end"}]`, secondes.
+/// Segments as JSON: `[{"speaker", "start", "end"}]`, seconds.
 #[must_use]
 pub fn to_json(segments: &[SpeakerSegment]) -> serde_json::Value {
     serde_json::Value::Array(

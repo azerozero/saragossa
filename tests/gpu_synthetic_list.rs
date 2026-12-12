@@ -54,7 +54,7 @@ const EXEMPT: &[(&str, &str)] = &[
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("invariant: src lisible") {
+    for entry in std::fs::read_dir(dir).expect("invariant: readable src") {
         let path = entry.expect("invariant: readable entry").path();
         if path.is_dir() {
             rust_files(&path, out);

@@ -12,7 +12,7 @@ fn socket_args() -> BenchServeArgs {
         "--model".to_string(),
         "m".to_string(),
     ])
-    .expect("invariant: args bench valides")
+    .expect("invariant: valid args bench")
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn build_chat_request_sets_stream_body_and_bearer() {
     let mut args = socket_args();
     args.api_key = Some("secret".to_string());
 
-    let request = build_chat_request(&args, 3).expect("invariant: requete construite");
+    let request = build_chat_request(&args, 3).expect("invariant: request built");
     let text = String::from_utf8(request).expect("invariant: HTTP UTF-8");
     let (head, body) = text
         .split_once("\r\n\r\n")

@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-/// Renvoie le répertoire du hub HF configuré par l'environnement.
+/// Returns the HF hub directory configured by the environment.
 pub(crate) fn hf_cache_dir_from_env() -> Option<PathBuf> {
     hf_cache_dir(
         std::env::var_os("HF_HUB_CACHE"),

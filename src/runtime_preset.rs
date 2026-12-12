@@ -1,20 +1,20 @@
-//! Presets runtime derives depuis le modele charge.
+//! Runtime presets derived from the loaded model.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 pub use crate::runtime_flags::kernel_profile::{initialize_kernel_environment, KernelProfile};
 
-/// Preset runtime connu pour un checkpoint local.
+/// Known runtime preset for a local checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RuntimePreset {
-    /// Nom stable du preset.
+    /// Stable preset name.
     pub name: &'static str,
-    /// Valeur recommandee de `SARAGOSSA_RUST_OPT_PROFILE`.
+    /// Recommended value of `SARAGOSSA_RUST_OPT_PROFILE`.
     pub opt_profile: &'static str,
-    /// Top-p de sampling recommande pour les chemins chat.
+    /// Recommended sampling top-p for chat paths.
     pub sampling_top_p: f32,
-    /// Top-k de sampling recommande pour les chemins chat.
+    /// Recommended sampling top-k for chat paths.
     pub sampling_top_k: usize,
 }
 
@@ -25,11 +25,11 @@ const QWEN36_OQ8: RuntimePreset = RuntimePreset {
     sampling_top_k: 20,
 };
 
-// Le premier preset reconnu reste le défaut des anciens consommateurs.
-// Les profils résolus par modèle ne consultent jamais cet état.
+// The first recognized preset stays the default of legacy consumers.
+// Per-model resolved profiles never read this state.
 pub(crate) static LEGACY_PRESET: OnceLock<RuntimePreset> = OnceLock::new();
 
-/// Detecte le preset runtime depuis le chemin du modele.
+/// Detects the runtime preset from the model path.
 #[must_use]
 pub fn runtime_preset_for_model_dir(model_dir: &Path) -> Option<RuntimePreset> {
     let key = model_dir.to_string_lossy().to_ascii_lowercase();
@@ -39,14 +39,14 @@ pub fn runtime_preset_for_model_dir(model_dir: &Path) -> Option<RuntimePreset> {
     None
 }
 
-/// Applique le premier preset reconnu aux futurs appels à `MetalExecutor::new`.
+/// Applies the first recognized preset to future `MetalExecutor::new` calls.
 ///
-/// L'état de compatibilité est partagé entre threads, sans modifier l'environnement
-/// ni les executors existants. Les surcharges explicites restent prioritaires.
-/// Les profils issus de [`KernelProfile::for_model_dir`] restent indépendants de
-/// cet état : les préférer pour charger plusieurs modèles dans le même processus.
+/// The compatibility state is shared across threads, without changing the environment
+/// or existing executors. Explicit overrides keep priority.
+/// Profiles from [`KernelProfile::for_model_dir`] stay independent of
+/// this state: prefer them to load several models in the same process.
 #[deprecated(
-    note = "utiliser KernelProfile::for_model_dir avec MetalExecutor::new_with_kernel_profile pour isoler les modèles"
+    note = "use KernelProfile::for_model_dir with MetalExecutor::new_with_kernel_profile to isolate models"
 )]
 #[must_use]
 pub fn apply_runtime_preset_for_model_dir(model_dir: &Path) -> Option<RuntimePreset> {

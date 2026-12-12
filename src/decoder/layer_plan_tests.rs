@@ -204,7 +204,7 @@ fn historical_attention_errors_and_inferred_dimension() {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "config modèle invalide: partial q_norm/k_norm for layers.0.self_attn"
+            "invalid model config: partial q_norm/k_norm for layers.0.self_attn"
         );
     }
     // Even with a configured dimension, the inference from Q is still evaluated
@@ -223,7 +223,7 @@ fn historical_attention_errors_and_inferred_dimension() {
     .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "dimension incompatible: num_attention_heads is zero, cannot infer head_dim"
+        "incompatible dimension: num_attention_heads is zero, cannot infer head_dim"
     );
     let AttentionBlock::Full(attention) = full_attention_from_tensors(
         &config,

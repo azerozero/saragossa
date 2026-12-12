@@ -1,4 +1,4 @@
-//! Types d'erreur partagés par le moteur d'inférence.
+//! Error types shared by the inference engine.
 
 use safetensors::{Dtype, SafeTensorError};
 use std::path::PathBuf;
@@ -6,80 +6,80 @@ use thiserror::Error;
 
 use crate::memory_guard::MemoryGuardError;
 
-/// Représente le résultat standard du moteur d'inférence.
+/// Standard result type of the inference engine.
 pub type Result<T> = std::result::Result<T, InferError>;
 
 #[derive(Debug, Error)]
-/// Décrit les erreurs produites par le moteur d'inférence.
+/// Errors produced by the inference engine.
 pub enum InferError {
-    /// Signale un mode de quantification inconnu, sans repli affine implicite.
-    #[error("mode de quantification non supporté: {0}")]
+    /// Unknown quantization mode, with no implicit affine fallback.
+    #[error("unsupported quantization mode: {0}")]
     UnsupportedQuantization(String),
-    /// Signale une entrée audio invalide avant traitement.
+    /// Invalid audio input, rejected before processing.
     #[cfg(any(feature = "stt", feature = "tts", feature = "denoise"))]
     #[error(transparent)]
     Audio(crate::wire_audio::AudioParseError),
 
-    /// Signale une forme de tenseur invalide.
-    #[error("forme tensor invalide: {0}")]
+    /// Invalid tensor shape.
+    #[error("invalid tensor shape: {0}")]
     Shape(String),
 
-    /// Signale des dimensions incompatibles.
-    #[error("dimension incompatible: {0}")]
+    /// Incompatible dimensions.
+    #[error("incompatible dimension: {0}")]
     Dimension(String),
 
-    /// Refuse un tampon vision avant allocation lorsque le profil est dépassé.
+    /// A vision buffer is refused before allocation when the profile is exceeded.
     #[cfg(feature = "vision")]
-    #[error("budget vision dépassé: {pixels} pixels, maximum {max_pixels}")]
+    #[error("vision budget exceeded: {pixels} pixels, maximum {max_pixels}")]
     VisionPixelBudget { pixels: u64, max_pixels: u64 },
 
-    /// Signale un poids absent du modèle.
-    #[error("poids manquant: {0}")]
+    /// Weight missing from the model.
+    #[error("missing weight: {0}")]
     MissingWeight(String),
 
-    /// Signale une configuration modèle invalide.
-    #[error("config modèle invalide: {0}")]
+    /// Invalid model configuration.
+    #[error("invalid model config: {0}")]
     Config(String),
 
-    /// Signale un artefact modèle manquant.
-    #[error("artefact modèle manquant {what}: {path}")]
+    /// Missing model artifact.
+    #[error("missing model artifact {what}: {path}")]
     MissingArtifact { path: PathBuf, what: &'static str },
 
-    /// Signale un dtype non supporté.
-    #[error("dtype non supporté pour {name}: {dtype:?}")]
+    /// Unsupported dtype.
+    #[error("unsupported dtype for {name}: {dtype:?}")]
     UnsupportedDtype { name: String, dtype: Dtype },
 
-    /// Signale une erreur de tokenizer.
+    /// Tokenizer error.
     #[error("tokenizer {path}: {message}")]
     Tokenizer { path: PathBuf, message: String },
 
-    /// Signale une erreur JSON.
+    /// JSON error.
     #[error("JSON {path}: {source}")]
     Json {
         path: PathBuf,
         source: serde_json::Error,
     },
 
-    /// Signale une erreur safetensors.
+    /// Safetensors error.
     #[error("safetensors {path}: {source}")]
     Safetensors {
         path: PathBuf,
         source: SafeTensorError,
     },
 
-    /// Signale une erreur d'en-tête safetensors.
+    /// Safetensors header error.
     #[error("safetensors header {path}: {message}")]
     SafetensorsHeader { path: PathBuf, message: String },
 
-    /// Signale une erreur Metal.
+    /// Metal error.
     #[error("metal: {0}")]
     Metal(String),
 
-    /// Signale un refus de la garde mémoire.
+    /// Refusal by the memory guard.
     #[error(transparent)]
     MemoryGuard(MemoryGuardError),
 
-    /// Signale une erreur d'entrée-sortie.
+    /// I/O error.
     #[error("I/O {path}: {source}")]
     Io {
         path: PathBuf,

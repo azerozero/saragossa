@@ -4,10 +4,10 @@ mod mini_embedder;
 
 #[test]
 fn golden_synthetic_embedder_cpu() {
-    let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     mini_embedder::write_model(dir.path());
     let model =
-        saragossa::TextEmbedder::load_local(dir.path()).expect("invariant: mini BERT valide");
+        saragossa::TextEmbedder::load_local(dir.path()).expect("invariant: valid mini BERT");
     for (text, passage, mixed) in [
         ("rouge", false, false),
         ("bleu", true, false),
@@ -43,7 +43,7 @@ fn embeddings_http_cpu_matches_synthetic_golden() {
         }
     }
     // A private socket avoids the race between reserving and binding a TCP port.
-    let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     mini_embedder::write_model(dir.path());
     let socket = dir.path().join("http.sock");
     let mut server = Server(

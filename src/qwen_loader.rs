@@ -1,4 +1,4 @@
-//! Chargement des poids Qwen depuis safetensors et configuration.
+//! Loading of Qwen weights from safetensors and configuration.
 
 use crate::decoder::layer_plan::LoaderLayerPlan;
 use crate::{
@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 
 const REQUIRED_DECODER_WEIGHTS: &[&str] = &["embed_tokens.weight", "norm.weight"];
 
-/// Clé cible de la tête LM, partagée entre chargement et vérification de contrat.
+/// Target key of the LM head, shared between loading and contract checking.
 const LM_HEAD_WEIGHT: &str = "lm_head.weight";
 
-/// Clé cible des embeddings d'entrée, source du tying de la tête LM.
+/// Target key of the input embeddings, source of the LM head tying.
 const EMBED_TOKENS_WEIGHT: &str = "embed_tokens.weight";
 
 const FULL_ATTENTION_LAYER_WEIGHTS: &[&str] = &[
@@ -62,8 +62,8 @@ const MLP_LAYER_WEIGHTS: &[&str] = &[
     "mlp.down_proj.weight",
 ];
 
-// Double norme feed-forward propre à Gemma (encadre le MLP, en plus de la
-// post_attention_layernorm partagée).
+// Gemma's double feed-forward norm (wraps the MLP, in addition to the shared
+// post_attention_layernorm).
 const GEMMA_FFN_NORM_WEIGHTS: &[&str] = &[
     "pre_feedforward_layernorm.weight",
     "post_feedforward_layernorm.weight",
@@ -98,7 +98,7 @@ const SHARED_EXPERT_LAYER_WEIGHTS: &[&str] = &[
     "mlp.shared_expert.down_proj.weight",
 ];
 
-// Tenseurs d'attention obligatoires des modèles à sinks (flint).
+// Mandatory attention tensors of models with sinks (flint).
 const FLINT_ATTENTION_LAYER_WEIGHTS: &[&str] = &[
     "self_attn.softmax_offset",
     "self_attn.q_norm.weight",
@@ -110,7 +110,7 @@ use crate::safetensor::FP8_SCALE_BLOCK;
 struct DecoderLoadContext<'a> {
     #[cfg(gpu_metal)]
     metal: Option<&'a crate::MetalExecutor>,
-    /// Adaptateur LoRA à fusionner dans les poids ciblés, cf. [`lora`].
+    /// LoRA adapter to merge into the targeted weights, see [`lora`].
     lora: Option<&'a LoraAdapter>,
     marker: std::marker::PhantomData<&'a ()>,
 }
@@ -160,51 +160,51 @@ use self::quantized::{
 };
 use self::shape_validation::{validate_decoder_meta_shapes, validate_decoder_shapes};
 
-/// Alias rétro-compatible de [`DecoderContract`].
+/// Backward-compatible alias of [`DecoderContract`].
 pub type QwenDecoderContract = DecoderContract;
 
-/// Résumé de validation header-only d'un décodeur causal.
+/// Header-only validation summary of a causal decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoderContract {
-    /// Tenseurs vision reconnus et validés, exclus du chargement texte.
+    /// Recognized and validated vision tensors, excluded from text loading.
     pub vision_tensor_count: usize,
-    /// Nombre de shards safetensors inspectés.
+    /// Number of safetensors shards inspected.
     pub shard_count: usize,
-    /// Nombre de tenseurs catalogués dans les headers safetensors.
+    /// Number of tensors cataloged in the safetensors headers.
     pub catalog_tensors: usize,
-    /// Nombre de specs obligatoires attendues par la config.
+    /// Number of mandatory specs expected by the config.
     pub required_specs: usize,
-    /// Nombre de specs optionnelles connues par le chargeur.
+    /// Number of optional specs known to the loader.
     pub optional_specs: usize,
-    /// Nombre de specs présentes dans les headers.
+    /// Number of specs present in the headers.
     pub present_specs: usize,
-    /// La config annonce au moins une couche MTP.
+    /// The config announces at least one MTP layer.
     pub mtp_declared: bool,
-    /// Un sidecar MTP exploitable est présent (`mtp.fc.weight` + tenseurs `mtp.*`).
+    /// A usable MTP sidecar is present (`mtp.fc.weight` + `mtp.*` tensors).
     pub mtp_weights_present: bool,
-    /// Nombre de tenseurs MTP détectés dans le sidecar.
+    /// Number of MTP tensors detected in the sidecar.
     pub mtp_tensor_count: usize,
 }
 
-/// Charge un décodeur causal depuis les assets locaux.
+/// Loads a causal decoder from local assets.
 ///
-/// Générique pour la famille SwiGLU + RMSNorm + RoPE + GQA (Qwen, Llama,
-/// Mistral, Mixtral) : les features (MoE, attention linéaire hybride, q/k-norm,
-/// biais, tying des embeddings) sont détectées depuis la config et la présence
-/// des poids, sans hypothèse `model_type`.
+/// Generic for the SwiGLU + RMSNorm + RoPE + GQA family (Qwen, Llama,
+/// Mistral, Mixtral): the features (MoE, hybrid linear attention, q/k-norm,
+/// biases, embedding tying) are detected from the config and the presence
+/// of the weights, with no `model_type` assumption.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le modèle sort du périmètre minimal supporté.
+/// Returns an error if the model falls outside the minimal supported scope.
 pub fn load_causal_decoder(assets: &ModelAssets) -> Result<CausalDecoder> {
     load_causal_decoder_from_shards(&assets.config, &assets.shards, &assets.catalog)
 }
 
-/// Charge un décodeur en créant directement les payloads quantifiés partagés.
+/// Loads a decoder, directly creating the shared quantized payloads.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les poids sont invalides ou si l'allocation Metal échoue.
+/// Returns an error if the weights are invalid or if the Metal allocation fails.
 #[cfg(gpu_metal)]
 pub fn load_causal_decoder_for_metal(
     assets: &ModelAssets,
@@ -218,12 +218,12 @@ pub fn load_causal_decoder_for_metal(
     )
 }
 
-/// Charge un décodeur CPU en fusionnant `lora` dans les poids qu'il cible.
+/// Loads a CPU decoder, merging `lora` into the weights it targets.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un module de l'adaptateur ne correspond à aucun poids
-/// de base non quantifié de même forme, ou si le chargement échoue.
+/// Returns an error if an adapter module matches no unquantized base weight
+/// of the same shape, or if loading fails.
 pub fn load_causal_decoder_with_lora(
     assets: &ModelAssets,
     lora: &LoraAdapter,
@@ -236,13 +236,13 @@ pub fn load_causal_decoder_with_lora(
     )
 }
 
-/// Charge un décodeur Metal en fusionnant `lora` dans les poids qu'il cible.
-/// La base doit être non quantifiée (BF16, F16 ou F32). Une base BF16 garde
-/// son stockage single-copy bf16 après fusion ; F16 et F32 restent en f32.
+/// Loads a Metal decoder, merging `lora` into the weights it targets.
+/// The base must be unquantized (BF16, F16 or F32). A BF16 base keeps
+/// its single-copy bf16 storage after the merge; F16 and F32 stay in f32.
 ///
 /// # Errors
 ///
-/// Mêmes erreurs que [`load_causal_decoder_with_lora`], plus l'allocation Metal.
+/// Same errors as [`load_causal_decoder_with_lora`], plus the Metal allocation.
 #[cfg(gpu_metal)]
 pub fn load_causal_decoder_for_metal_with_lora(
     assets: &ModelAssets,
@@ -257,11 +257,11 @@ pub fn load_causal_decoder_for_metal_with_lora(
     )
 }
 
-/// Charge un décodeur causal sous garde mémoire.
+/// Loads a causal decoder under the memory guard.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le modèle sort du périmètre ou si la garde refuse.
+/// Returns an error if the model falls outside the scope or if the guard refuses.
 pub fn load_causal_decoder_with_memory_guard(
     assets: &ModelAssets,
     guard: &MemoryGuard,
@@ -274,11 +274,11 @@ pub fn load_causal_decoder_with_memory_guard(
     )
 }
 
-/// Charge un décodeur Metal single-copy sous garde mémoire.
+/// Loads a single-copy Metal decoder under the memory guard.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les poids sont invalides ou si la garde refuse.
+/// Returns an error if the weights are invalid or if the guard refuses.
 #[cfg(gpu_metal)]
 pub fn load_causal_decoder_for_metal_with_memory_guard(
     assets: &ModelAssets,
@@ -291,20 +291,20 @@ pub fn load_causal_decoder_for_metal_with_memory_guard(
     Ok(load_causal_decoder_for_metal(assets, executor)?.with_memory_guard(guard.clone()))
 }
 
-/// Alias rétro-compatible de [`load_causal_decoder`] (ancien nom Qwen-spécifique).
+/// Backward-compatible alias of [`load_causal_decoder`] (old Qwen-specific name).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le modèle sort du périmètre minimal supporté.
+/// Returns an error if the model falls outside the minimal supported scope.
 pub fn load_qwen_causal_decoder(assets: &ModelAssets) -> Result<CausalDecoder> {
     load_causal_decoder(assets)
 }
 
-/// Alias rétro-compatible de [`load_causal_decoder_with_memory_guard`].
+/// Backward-compatible alias of [`load_causal_decoder_with_memory_guard`].
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le modèle sort du périmètre ou si la garde refuse.
+/// Returns an error if the model falls outside the scope or if the guard refuses.
 pub fn load_qwen_causal_decoder_with_memory_guard(
     assets: &ModelAssets,
     guard: &MemoryGuard,
@@ -312,11 +312,11 @@ pub fn load_qwen_causal_decoder_with_memory_guard(
     load_causal_decoder_with_memory_guard(assets, guard)
 }
 
-/// Vérifie le contrat du décodeur sans charger les payloads de poids.
+/// Checks the decoder contract without loading the weight payloads.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un poids requis, une forme ou un dtype est incompatible.
+/// Returns an error if a required weight, a shape or a dtype is incompatible.
 pub fn verify_decoder_contract(assets: &ModelAssets) -> Result<DecoderContract> {
     let mut contract =
         verify_decoder_contract_from_shards(&assets.config, &assets.shards, &assets.catalog)?;
@@ -326,20 +326,20 @@ pub fn verify_decoder_contract(assets: &ModelAssets) -> Result<DecoderContract> 
     Ok(contract)
 }
 
-/// Alias rétro-compatible de [`verify_decoder_contract`].
+/// Backward-compatible alias of [`verify_decoder_contract`].
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un poids requis, une forme ou un dtype est incompatible.
+/// Returns an error if a required weight, a shape or a dtype is incompatible.
 pub fn verify_qwen_decoder_contract(assets: &ModelAssets) -> Result<DecoderContract> {
     verify_decoder_contract(assets)
 }
 
-/// Vérifie un contrat de décodeur depuis des shards safetensors.
+/// Checks a decoder contract from safetensors shards.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les headers ne satisfont pas le contrat du décodeur.
+/// Returns an error if the headers do not satisfy the decoder contract.
 pub fn verify_decoder_contract_from_shards(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -370,11 +370,11 @@ pub fn verify_decoder_contract_from_shards(
     })
 }
 
-/// Alias rétro-compatible de [`verify_decoder_contract_from_shards`].
+/// Backward-compatible alias of [`verify_decoder_contract_from_shards`].
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les headers ne satisfont pas le contrat du décodeur.
+/// Returns an error if the headers do not satisfy the decoder contract.
 pub fn verify_qwen_decoder_contract_from_shards(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -383,11 +383,11 @@ pub fn verify_qwen_decoder_contract_from_shards(
     verify_decoder_contract_from_shards(config, shards, catalog)
 }
 
-/// Charge un décodeur causal depuis des shards safetensors.
+/// Loads a causal decoder from safetensors shards.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les poids attendus manquent ou ne sont pas F32/BF16/F16.
+/// Returns an error if the expected weights are missing or are not F32/BF16/F16.
 pub fn load_causal_decoder_from_shards(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -402,9 +402,9 @@ fn load_from_shards_with_context(
     catalog: &WeightCatalog,
     context: &DecoderLoadContext<'_>,
 ) -> Result<CausalDecoder> {
-    // NOTE: l'adaptateur entre dans l'identité des instantanés, un état de la
-    // base ne servant pas au modèle fusionné. Son empreinte porte sur les octets
-    // lus et fusionnés par `LoraAdapter::load`, jamais sur une relecture.
+    // NOTE: the adapter enters the identity of the snapshots, since a state of the
+    // base does not serve the merged model. Its fingerprint covers the bytes
+    // read and merged by `LoraAdapter::load`, never a re-read.
     let lora_sources = context.lora.map_or(&[][..], LoraAdapter::sources);
     let sources = crate::decoder::SnapshotSources::capture_with_read(
         shards.iter().map(PathBuf::as_path),
@@ -427,9 +427,9 @@ fn load_causal_decoder_from_shards_for_metal(
     catalog: &WeightCatalog,
     executor: &crate::MetalExecutor,
 ) -> Result<CausalDecoder> {
-    // NOTE: Un modèle hors chemins per-op (flint, cf.
-    // `CausalDecoderConfig::metal_unsupported_reason`) se charge quand même :
-    // son prefill reste CPU et seul le decode résident complet emploie Metal.
+    // NOTE: A model outside the per-op paths (flint, see
+    // `CausalDecoderConfig::metal_unsupported_reason`) still loads:
+    // its prefill stays on CPU and only the full resident decode uses Metal.
     load_from_shards_with_context(
         config,
         shards,
@@ -438,11 +438,11 @@ fn load_causal_decoder_from_shards_for_metal(
     )
 }
 
-/// Charge un décodeur causal depuis des shards sous garde mémoire.
+/// Loads a causal decoder from shards under the memory guard.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les poids sont invalides ou si la garde refuse.
+/// Returns an error if the weights are invalid or if the guard refuses.
 pub fn load_causal_decoder_from_shards_with_memory_guard(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -455,11 +455,11 @@ pub fn load_causal_decoder_from_shards_with_memory_guard(
     Ok(load_causal_decoder_from_shards(config, shards, catalog)?.with_memory_guard(guard.clone()))
 }
 
-/// Alias rétro-compatible de [`load_causal_decoder_from_shards`].
+/// Backward-compatible alias of [`load_causal_decoder_from_shards`].
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les poids attendus manquent ou ne sont pas F32/BF16/F16.
+/// Returns an error if the expected weights are missing or are not F32/BF16/F16.
 pub fn load_qwen_causal_decoder_from_shards(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -468,11 +468,11 @@ pub fn load_qwen_causal_decoder_from_shards(
     load_causal_decoder_from_shards(config, shards, catalog)
 }
 
-/// Alias rétro-compatible de [`load_causal_decoder_from_shards_with_memory_guard`].
+/// Backward-compatible alias of [`load_causal_decoder_from_shards_with_memory_guard`].
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les poids sont invalides ou si la garde refuse.
+/// Returns an error if the weights are invalid or if the guard refuses.
 pub fn load_qwen_causal_decoder_from_shards_with_memory_guard(
     config: &ModelConfig,
     shards: &[PathBuf],
@@ -482,12 +482,12 @@ pub fn load_qwen_causal_decoder_from_shards_with_memory_guard(
     load_causal_decoder_from_shards_with_memory_guard(config, shards, catalog, guard)
 }
 
-/// Exige des biais attention (q/k/v/o) et MLP (gate/up/down) présents sur toutes
-/// les couches ou absents partout, en accord avec `attention_bias`/`mlp_bias`.
+/// Requires attention (q/k/v/o) and MLP (gate/up/down) biases to be present on all
+/// layers or absent everywhere, in line with `attention_bias`/`mlp_bias`.
 ///
-/// Le chargeur détecte les biais par présence : un biais partiel ou annoncé mais
-/// absent serait ignoré sans erreur. Contrôle limité à Llama/Mistral et aux
-/// familles qui déclarent un biais.
+/// The loader detects biases by presence: a partial bias, or one announced but
+/// absent, would be ignored without an error. Check limited to Llama/Mistral and to
+/// the families that declare a bias.
 fn validate_bias_tensors(config: &ModelConfig, catalog: &WeightCatalog) -> Result<()> {
     let keys = catalog.keys();
     for (declared, field, suffixes) in [
@@ -529,7 +529,7 @@ fn validate_bias_tensors(config: &ModelConfig, catalog: &WeightCatalog) -> Resul
         };
         if !coherent {
             return Err(InferError::Config(format!(
-                "{field}={declared} incohérent avec les tenseurs de biais ({present}/{expected} présents)"
+                "{field}={declared} inconsistent with the bias tensors ({present}/{expected} present)"
             )));
         }
     }
@@ -540,32 +540,32 @@ fn validate_supported_config(config: &ModelConfig, catalog: &WeightCatalog) -> R
     if crate::runtime_flags::vision_enabled()? {
         vision::require_implementation(catalog)?;
     }
-    // Gemma 2 déclare un softcapping (tanh) des scores d'attention et des logits
-    // finaux que le forward n'implémente pas : refuser net plutôt que générer du
-    // charabia. Gemma 3 sérialise ces clés à `null` (qk-norm a remplacé le cap).
+    // Gemma 2 declares a softcapping (tanh) of the attention scores and final
+    // logits that the forward does not implement: refuse outright rather than generate
+    // gibberish. Gemma 3 serializes these keys as `null` (qk-norm replaced the cap).
     if config.attn_logit_softcapping.is_some_and(|cap| cap != 0.0)
         || (!config.is_gemma4() && config.final_logit_softcapping.is_some_and(|cap| cap != 0.0))
     {
         return Err(InferError::Config(format!(
-            "logit softcapping non supporté (Gemma 2): attn={:?}, final={:?}",
+            "logit softcapping not supported (Gemma 2): attn={:?}, final={:?}",
             config.attn_logit_softcapping, config.final_logit_softcapping
         )));
     }
     validate_rope_scaling(config)?;
-    // NOTE: la fenêtre glissante n'est pas implémentée pour Llama/Mistral et la
-    // génération peut dépasser `max_position_embeddings` : tout `sliding_window`
-    // non nul est refusé (Mistral v0.3 le déclare null).
+    // NOTE: the sliding window is not implemented for Llama/Mistral and
+    // generation can exceed `max_position_embeddings`: any nonzero
+    // `sliding_window` is refused (Mistral v0.3 declares it null).
     if let Some(window) = config
         .sliding_window
         .filter(|window| *window > 0 && (config.is_llama() || config.is_mistral()))
     {
         return Err(InferError::Config(format!(
-            "sliding_window {window} non supporté pour Llama/Mistral"
+            "sliding_window {window} not supported for Llama/Mistral"
         )));
     }
-    // NOTE: Les chemins Metal fusionnés (QK-norm + RoPE) lisent une table de
-    // fréquences sans scaling llama3. Sans QK-norm (Llama, Mistral), la RoPE
-    // reste sur la table CPU scalée ; aucun modèle publié ne combine les deux.
+    // NOTE: The fused Metal paths (QK-norm + RoPE) read a frequency table
+    // without llama3 scaling. Without QK-norm (Llama, Mistral), RoPE
+    // stays on the scaled CPU table; no published model combines the two.
     if config.rope_llama3_scaling().is_some()
         && catalog
             .keys()
@@ -573,14 +573,14 @@ fn validate_supported_config(config: &ModelConfig, catalog: &WeightCatalog) -> R
             .any(|key| key.ends_with("q_norm.weight"))
     {
         return Err(InferError::Config(
-            "rope_scaling llama3 avec QK-norm : chemins Metal fusionnés non câblés".to_string(),
+            "rope_scaling llama3 with QK-norm: fused Metal paths not wired".to_string(),
         ));
     }
     validate_bias_tensors(config, catalog)?;
     config.router_score()?;
     if config.router_expert_bias == Some(true) {
         return Err(InferError::Config(
-            "router_expert_bias non supporté (biais de sélection des experts)".to_string(),
+            "router_expert_bias not supported (expert selection bias)".to_string(),
         ));
     }
     if config.is_flint() {
@@ -594,20 +594,20 @@ fn validate_supported_config(config: &ModelConfig, catalog: &WeightCatalog) -> R
     }
     if let Some(layer) = first_layer_outside_config(catalog.keys(), config.num_hidden_layers) {
         return Err(InferError::Config(format!(
-            "poids de couche hors config: layer {layer}, num_hidden_layers={}",
+            "layer weight outside config: layer {layer}, num_hidden_layers={}",
             config.num_hidden_layers
         )));
     }
     Ok(())
 }
 
-/// Valide la description par couche de flint : types d'attention, fenêtre et
-/// indices NoPE / MLP dense dans les bornes.
+/// Validates flint's per-layer description: attention types, window and
+/// NoPE / dense MLP indices within bounds.
 fn validate_flint_config(config: &ModelConfig) -> Result<()> {
     let layers = config.num_hidden_layers;
     if config.layer_types.len() != layers {
         return Err(InferError::Config(format!(
-            "flint: layer_types a {} entrées pour {layers} couches",
+            "flint: layer_types has {} entries for {layers} layers",
             config.layer_types.len()
         )));
     }
@@ -617,7 +617,7 @@ fn validate_flint_config(config: &ModelConfig) -> Result<()> {
         .find(|kind| !matches!(kind.as_str(), "full_attention" | "sliding_attention"))
     {
         return Err(InferError::Config(format!(
-            "flint: type de couche {kind} non supporté"
+            "flint: layer type {kind} not supported"
         )));
     }
     let has_sliding = config
@@ -626,7 +626,7 @@ fn validate_flint_config(config: &ModelConfig) -> Result<()> {
         .any(|kind| kind == "sliding_attention");
     if has_sliding && config.sliding_window.unwrap_or(0) == 0 {
         return Err(InferError::Config(
-            "flint: couches sliding_attention sans sliding_window".to_string(),
+            "flint: sliding_attention layers without sliding_window".to_string(),
         ));
     }
     for (name, indices) in [
@@ -635,18 +635,18 @@ fn validate_flint_config(config: &ModelConfig) -> Result<()> {
     ] {
         if let Some(layer) = indices.iter().find(|layer| **layer >= layers) {
             return Err(InferError::Config(format!(
-                "flint: {name} contient la couche {layer} hors des {layers} couches"
+                "flint: {name} contains layer {layer} outside the {layers} layers"
             )));
         }
     }
     Ok(())
 }
 
-/// Refuse les tenseurs que le chargeur ne consommerait pas (flint).
+/// Refuses the tensors that the loader would not consume (flint).
 ///
-/// Un `softmax_offset` ou un `expert_bias` ignoré donnerait du charabia sans
-/// erreur : tout tenseur hors specs (et hors scales/biases affines d'un
-/// poids des specs) est une erreur explicite.
+/// An ignored `softmax_offset` or `expert_bias` would give gibberish without an
+/// error: any tensor outside the specs (and outside the affine scales/biases of a
+/// spec weight) is an explicit error.
 fn validate_no_orphan_tensors(
     config: &ModelConfig,
     specs: &[TensorSpec],
@@ -659,7 +659,7 @@ fn validate_no_orphan_tensors(
     let mut known = std::collections::HashSet::with_capacity(specs.len() * 3);
     for spec in specs {
         known.insert(spec.source.clone());
-        // Scales et biases affines seulement pour un poids réellement empaqueté.
+        // Affine scales and biases only for a weight that is actually packed.
         let packed = match entries.get(&spec.source) {
             Some(entry_ref) => packed_u32_entry(&entry_ref.entry, &spec.source)?.is_some(),
             None => false,
@@ -678,19 +678,19 @@ fn validate_no_orphan_tensors(
     }
     orphans.sort();
     Err(InferError::Config(format!(
-        "{} tenseurs non consommés par le chargeur flint, ex. {:?}",
+        "{} tensors not consumed by the flint loader, e.g. {:?}",
         orphans.len(),
         orphans.iter().take(5).collect::<Vec<_>>()
     )))
 }
 
-/// Valide la section `rope_scaling` déclarée par la config.
+/// Validates the `rope_scaling` section declared by the config.
 ///
-/// Types implémentés : `default`, `linear` (Gemma 3 ≥4B : ×8 des positions des
-/// couches globales) et `llama3` (table de fréquences de Llama 3.1+). Tout
-/// autre type (`yarn`, `longrope`, `dynamic`…) produirait une RoPE fausse sans
-/// erreur : refus net, comme le softcapping Gemma 2. Gemma n'accepte que
-/// `default` et `linear`.
+/// Implemented types: `default`, `linear` (Gemma 3 ≥4B: ×8 on the positions of
+/// global layers) and `llama3` (Llama 3.1+ frequency table). Any
+/// other type (`yarn`, `longrope`, `dynamic`…) would produce a wrong RoPE without an
+/// error: refused outright, like the Gemma 2 softcapping. Gemma accepts only
+/// `default` and `linear`.
 fn validate_rope_scaling(config: &ModelConfig) -> Result<()> {
     let Some(scaling) = config.rope_scaling.as_ref() else {
         return Ok(());
@@ -698,20 +698,20 @@ fn validate_rope_scaling(config: &ModelConfig) -> Result<()> {
     if let (Some(legacy), Some(modern)) = (&scaling.legacy_type, &scaling.rope_type) {
         if legacy != modern {
             return Err(InferError::Config(format!(
-                "rope_scaling: type {legacy} et rope_type {modern} contradictoires"
+                "rope_scaling: type {legacy} and rope_type {modern} contradict each other"
             )));
         }
     }
     let scaling_type = scaling.scaling_type();
     if config.is_gemma() && !matches!(scaling_type, "linear" | "default") {
         return Err(InferError::Config(format!(
-            "rope_scaling type {scaling_type} non supporté pour Gemma"
+            "rope_scaling type {scaling_type} not supported for Gemma"
         )));
     }
     match scaling_type {
         "default" => Ok(()),
         "linear" if config.rope_position_scale().is_none() => Err(InferError::Config(format!(
-            "rope_scaling linear sans facteur exploitable: {:?}",
+            "rope_scaling linear without a usable factor: {:?}",
             scaling.factor
         ))),
         "linear" => Ok(()),
@@ -728,12 +728,12 @@ fn validate_rope_scaling(config: &ModelConfig) -> Result<()> {
                 Ok(())
             } else {
                 Err(InferError::Config(format!(
-                    "rope_scaling llama3 invalide (facteur > 0, high > low > 0, contexte > 0): {scaling:?}"
+                    "invalid rope_scaling llama3 (factor > 0, high > low > 0, context > 0): {scaling:?}"
                 )))
             }
         }
         other => Err(InferError::Config(format!(
-            "rope_scaling type {other} non supporté (default, linear, llama3)"
+            "rope_scaling type {other} not supported (default, linear, llama3)"
         ))),
     }
 }
@@ -741,21 +741,21 @@ fn validate_rope_scaling(config: &ModelConfig) -> Result<()> {
 fn validate_hybrid_config(config: &ModelConfig) -> Result<()> {
     let interval = config
         .full_attention_interval
-        .ok_or_else(|| InferError::Config("hybride sans full_attention_interval".to_string()))?;
+        .ok_or_else(|| InferError::Config("hybrid without full_attention_interval".to_string()))?;
     if interval == 0 {
         return Err(InferError::Config(
-            "full_attention_interval nul".to_string(),
+            "zero full_attention_interval".to_string(),
         ));
     }
-    // Qwen3.8 nomme l'activation du gate de sortie DeltaNet ; seul `swish`
-    // (SiLU, implicite avant Qwen3.8) est implémenté par `linear_attention`.
+    // Qwen3.8 names the activation of the DeltaNet output gate; only `swish`
+    // (SiLU, implicit before Qwen3.8) is implemented by `linear_attention`.
     if let Some(gate) = config
         .output_gate_type
         .as_deref()
         .filter(|gate| !matches!(*gate, "swish" | "silu"))
     {
         return Err(InferError::Config(format!(
-            "output_gate_type {gate} non supporté (attendu swish)"
+            "output_gate_type {gate} not supported (expected swish)"
         )));
     }
     for (name, value) in [
@@ -767,7 +767,7 @@ fn validate_hybrid_config(config: &ModelConfig) -> Result<()> {
     ] {
         if value.unwrap_or(0) == 0 {
             return Err(InferError::Config(format!(
-                "config hybride sans {name} exploitable"
+                "hybrid config without usable {name}"
             )));
         }
     }
@@ -782,7 +782,7 @@ fn validate_affine_quantization(quant: &QuantConfig) -> Result<()> {
     {
         if !matches!(quant.fmt.as_deref(), None | Some("e4m3") | Some("E4M3")) {
             return Err(InferError::Config(format!(
-                "format FP8 non supporté: {:?}",
+                "FP8 format not supported: {:?}",
                 quant.fmt
             )));
         }
@@ -795,12 +795,12 @@ fn validate_affine_quantization(quant: &QuantConfig) -> Result<()> {
     let (group_size, bits) = quant_params(quant)?;
     if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) {
         return Err(InferError::Config(format!(
-            "quantification affine bits={bits} non supportée"
+            "affine quantization bits={bits} not supported"
         )));
     }
     if group_size == 0 {
         return Err(InferError::Config(
-            "quantification affine avec group_size nul".to_string(),
+            "affine quantization with zero group_size".to_string(),
         ));
     }
     Ok(())
@@ -808,8 +808,8 @@ fn validate_affine_quantization(quant: &QuantConfig) -> Result<()> {
 
 fn micro_mode_for(quant: &QuantConfig, source: &str) -> Result<Option<crate::MicroMode>> {
     let base = source.strip_suffix(".weight").unwrap_or(source);
-    // Comme `to_quantized(**override)` dans MLX : un override par couche
-    // sans `mode` vaut affine, il n'hérite pas du mode global.
+    // Like `to_quantized(**override)` in MLX: a per-layer override
+    // without `mode` means affine, it does not inherit the global mode.
     let value = match quant.extra.get(base) {
         Some(entry) if entry.is_object() => entry.get("mode"),
         _ => quant.extra.get("mode"),
@@ -827,7 +827,7 @@ fn validate_micro_params(quant: &QuantConfig, source: &str, mode: crate::MicroMo
     let (group, bits) = quant_params_for(quant, source)?;
     if (group, bits) != (mode.group_size(), mode.bits()) {
         return Err(InferError::Config(format!(
-            "{} exige group_size={} bits={}, reçu {group}/{bits}",
+            "{} requires group_size={} bits={}, got {group}/{bits}",
             mode.name(),
             mode.group_size(),
             mode.bits()
@@ -844,10 +844,10 @@ fn quant_params_for(quant: &QuantConfig, source: &str) -> Result<(usize, usize)>
     let base = source.strip_suffix(".weight").unwrap_or(source);
     let group_size = quant_override_usize(quant, base, "group_size")?
         .or(quant.group_size)
-        .ok_or_else(|| InferError::Config("quantification affine sans group_size".to_string()))?;
+        .ok_or_else(|| InferError::Config("affine quantization without group_size".to_string()))?;
     let bits = quant_override_usize(quant, base, "bits")?
         .or(quant.bits)
-        .ok_or_else(|| InferError::Config("quantification affine sans bits".to_string()))?;
+        .ok_or_else(|| InferError::Config("affine quantization without bits".to_string()))?;
     Ok((group_size, bits))
 }
 
@@ -857,12 +857,12 @@ fn quant_override_usize(quant: &QuantConfig, base: &str, field: &str) -> Result<
     };
     let Some(raw) = value.as_u64() else {
         return Err(InferError::Config(format!(
-            "quantification {base}.{field} non numérique"
+            "quantization {base}.{field} is not numeric"
         )));
     };
     usize::try_from(raw).map(Some).map_err(|_| {
         InferError::Config(format!(
-            "quantification {base}.{field} hors plage usize: {raw}"
+            "quantization {base}.{field} out of usize range: {raw}"
         ))
     })
 }
@@ -968,7 +968,7 @@ pub(crate) struct ShardTensorEntry {
 }
 
 impl ShardTensorEntry {
-    /// Vérifie la taille sérialisée avant toute allocation ou lecture du payload.
+    /// Checks the serialized size before any allocation or payload read.
     pub(crate) fn payload_len(&self, name: &str) -> Result<usize> {
         if !self.dtype.bitsize().is_multiple_of(8) {
             return Err(InferError::UnsupportedDtype {
@@ -980,11 +980,11 @@ impl ShardTensorEntry {
             .shape
             .iter()
             .try_fold(self.dtype.bitsize() / 8, |n, dim| n.checked_mul(*dim))
-            .ok_or_else(|| InferError::Shape(format!("taille trop grande pour {name}")))?;
+            .ok_or_else(|| InferError::Shape(format!("size too large for {name}")))?;
         let actual = self.data_offsets[1].checked_sub(self.data_offsets[0]);
         if actual != Some(expected) {
             return Err(InferError::Shape(format!(
-                "tensor {name} {:?} shape={:?} attend {expected} octets, offsets={:?}",
+                "tensor {name} {:?} shape={:?} expects {expected} bytes, offsets={:?}",
                 self.dtype, self.shape, self.data_offsets
             )));
         }
@@ -1038,7 +1038,7 @@ fn load_decoder_tensors_with_context(
         };
         if out.contains_key(&spec.target) {
             return Err(InferError::Config(format!(
-                "poids dupliqué pour {} depuis {}",
+                "duplicate weight for {} from {}",
                 spec.target, spec.source
             )));
         }
@@ -1052,8 +1052,8 @@ fn load_decoder_tensors_with_context(
     Ok(out)
 }
 
-/// Vérifie avant toute lecture que chaque module LoRA corrige un poids de base
-/// chargé, 2D et non quantifié (BF16, F16 ou F32). Un module sans cible serait ignoré en silence.
+/// Checks before any read that each LoRA module corrects a loaded base weight
+/// that is 2D and unquantized (BF16, F16 or F32). A module with no target would be silently ignored.
 fn validate_lora_targets(
     lora: &LoraAdapter,
     specs: &[TensorSpec],
@@ -1066,14 +1066,14 @@ fn validate_lora_targets(
             .then(|| entries.get(name))
             .flatten()
             .ok_or_else(|| {
-                InferError::Config(format!("LoRA : {name} absent des poids chargés de la base"))
+                InferError::Config(format!("LoRA: {name} missing from the loaded base weights"))
             })?;
         let dense = matches!(entry.entry.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32);
         if !dense || entry.entry.shape.len() != 2 {
             return Err(InferError::Config(format!(
-                "LoRA : {name} doit être une matrice de base non quantifiée (BF16, F16 \
-                 ou F32), reçu {:?} {:?} ; la fusion sur une base quantifiée n'est pas \
-                 prise en charge",
+                "LoRA: {name} must be an unquantized base matrix (BF16, F16 \
+                 or F32), got {:?} {:?}; merging into a quantized base is not \
+                 supported",
                 entry.entry.dtype, entry.entry.shape
             )));
         }
@@ -1081,8 +1081,8 @@ fn validate_lora_targets(
     Ok(())
 }
 
-/// Checkpoint Qwen3.5 transformers brut (conv1d `[canaux, 1, noyau]`), dont
-/// les normes reçoivent `1 + weight` ; la conv1d n'est pas modifiée par l'offset.
+/// Raw transformers Qwen3.5 checkpoint (conv1d `[channels, 1, kernel]`), whose
+/// norms receive `1 + weight`; the conv1d is not modified by the offset.
 fn qwen35_hf_raw(config: &ModelConfig, tensors: &HashMap<String, DecoderTensor>) -> bool {
     matches!(
         config.model_type.as_str(),
@@ -1093,17 +1093,17 @@ fn qwen35_hf_raw(config: &ModelConfig, tensors: &HashMap<String, DecoderTensor>)
     })
 }
 
-/// Les checkpoints HF Qwen3.5 stockent les RMSNorm comme `1 + weight`.
-/// MLX intègre déjà cet offset dans `sanitize()` et transpose les convolutions
-/// de `[canaux, 1, noyau]` vers `[canaux, noyau, 1]`. Comme MLX, utiliser ce
-/// layout pour distinguer les poids bruts des exports déjà convertis, quel que
-/// soit leur préfixe ou dtype. Nos kernels acceptent les deux layouts conv1d.
+/// HF Qwen3.5 checkpoints store RMSNorm as `1 + weight`.
+/// MLX already folds this offset into `sanitize()` and transposes the convolutions
+/// from `[channels, 1, kernel]` to `[channels, kernel, 1]`. Like MLX, use this
+/// layout to tell raw weights from already converted exports, whatever
+/// their prefix or dtype. Our kernels accept both conv1d layouts.
 fn bake_qwen35_norm_offset(config: &ModelConfig, tensors: &mut HashMap<String, DecoderTensor>) {
     if !qwen35_hf_raw(config, tensors) {
         return;
     }
     for (key, tensor) in tensors.iter_mut() {
-        // La RMSNorm gated de linear_attn utilise directement weight, sans offset.
+        // The gated RMSNorm of linear_attn uses weight directly, without offset.
         if key != "norm.weight"
             && ![
                 ".input_layernorm.weight",
@@ -1124,10 +1124,10 @@ fn bake_qwen35_norm_offset(config: &ModelConfig, tensors: &mut HashMap<String, D
     }
 }
 
-/// Intègre l'offset `1 + weight` des RMSNorm Gemma 2/3 dans les poids.
+/// Folds the `1 + weight` offset of Gemma 2/3 RMSNorms into the weights.
 ///
-/// Gemma 4 sérialise des poids RMSNorm directs (`x_normé · weight`), donc il
-/// emprunte le même chemin que Qwen/Llama pour éviter de doubler les échelles.
+/// Gemma 4 serializes direct RMSNorm weights (`normed_x · weight`), so it
+/// takes the same path as Qwen/Llama to avoid doubling the scales.
 fn bake_gemma_norm_offset(config: &ModelConfig, tensors: &mut HashMap<String, DecoderTensor>) {
     if !config.is_gemma() || config.is_gemma4() {
         return;
@@ -1142,13 +1142,13 @@ fn bake_gemma_norm_offset(config: &ModelConfig, tensors: &mut HashMap<String, De
     }
 }
 
-/// Substitue les embeddings d'entrée à la tête LM pour les modèles à
-/// embeddings liés (`tie_word_embeddings`) qui ne stockent pas de `lm_head.weight`.
+/// Substitutes the input embeddings for the LM head on models with
+/// tied embeddings (`tie_word_embeddings`) that do not store `lm_head.weight`.
 ///
-/// Llama-3.2-1B/3B, Qwen3-0.6B, Gemma… réutilisent `embed_tokens.weight` comme
-/// projection finale ; mlx_lm ne sérialise donc pas de tête séparée. Le clone est
-/// borné aux modèles tied : les Qwen prod (27B/30B/35B) stockent leur `lm_head`
-/// et empruntent ce chemin sans aucune copie (byte-identité préservée).
+/// Llama-3.2-1B/3B, Qwen3-0.6B, Gemma… reuse `embed_tokens.weight` as the
+/// final projection; mlx_lm therefore serializes no separate head. The clone is
+/// limited to tied models: the prod Qwens (27B/30B/35B) store their `lm_head`
+/// and take this path with no copy at all (byte-identity preserved).
 fn tie_lm_head_to_embeddings<T: Clone>(config: &ModelConfig, tensors: &mut HashMap<String, T>) {
     if !config.tie_word_embeddings
         || tensors.contains_key(LM_HEAD_WEIGHT)
@@ -1183,7 +1183,7 @@ fn index_shard_entries(headers: &[ShardHeader]) -> Result<HashMap<String, Tensor
                 .is_some()
             {
                 return Err(InferError::Config(format!(
-                    "poids dupliqué dans les headers: {name}"
+                    "duplicate weight in the headers: {name}"
                 )));
             }
         }
@@ -1206,13 +1206,13 @@ pub(crate) fn read_shard_header(path: &Path) -> Result<ShardHeader> {
     if header_len == 0 || header_len > 128 * 1024 * 1024 {
         return Err(InferError::SafetensorsHeader {
             path: path.to_path_buf(),
-            message: format!("taille header invalide: {header_len}"),
+            message: format!("invalid header size: {header_len}"),
         });
     }
     let header_len_usize =
         usize::try_from(header_len).map_err(|_| InferError::SafetensorsHeader {
             path: path.to_path_buf(),
-            message: format!("taille header non représentable: {header_len}"),
+            message: format!("unrepresentable header size: {header_len}"),
         })?;
     crate::safetensor::check_file_range(&file, 8, header_len_usize, "header safetensors")?;
     let mut header = vec![0_u8; header_len_usize];
@@ -1239,15 +1239,15 @@ pub(crate) fn read_shard_header(path: &Path) -> Result<ShardHeader> {
         if entry.data_offsets[1] < entry.data_offsets[0] {
             return Err(InferError::SafetensorsHeader {
                 path: path.to_path_buf(),
-                message: format!("offsets invalides pour {name}: {:?}", entry.data_offsets),
+                message: format!("invalid offsets for {name}: {:?}", entry.data_offsets),
             });
         }
         if vision::tensor_name(&name).is_some() {
-            // Les payloads vision restent non chargés, mais leur plage doit
-            // exister : un export tronqué n'est pas un encodeur valide.
+            // Vision payloads stay unloaded, but their range must
+            // exist: a truncated export is not a valid encoder.
             let offset = (8 + header_len)
                 .checked_add(entry.data_offsets[0] as u64)
-                .ok_or_else(|| InferError::Shape("offset vision trop grand".into()))?;
+                .ok_or_else(|| InferError::Shape("vision offset too large".into()))?;
             crate::safetensor::check_file_range(&file, offset, entry.payload_len(&name)?, &name)?;
         }
         tensors.insert(name, entry);
@@ -1317,8 +1317,8 @@ fn decoder_specs(
         true,
     )
     .collect::<Vec<_>>();
-    // La tête LM n'est requise que pour les modèles non liés ; les modèles
-    // `tie_word_embeddings` réutilisent `embed_tokens.weight` (substitué après chargement).
+    // The LM head is required only for untied models; `tie_word_embeddings`
+    // models reuse `embed_tokens.weight` (substituted after loading).
     specs.extend(specs_for(
         prefixes,
         [LM_HEAD_WEIGHT.to_string()],
@@ -1392,7 +1392,7 @@ fn decoder_specs(
             specs.extend(specs_for(prefixes, layer_shared_expert, true));
         }
 
-        // Gemma : double norme feed-forward, requise quand l'architecture est Gemma.
+        // Gemma: double feed-forward norm, required when the architecture is Gemma.
         let gemma_ffn_norms = GEMMA_FFN_NORM_WEIGHTS
             .iter()
             .map(|suffix| layer_target(layer, suffix))
@@ -1406,8 +1406,8 @@ fn decoder_specs(
             config.is_gemma4(),
         ));
 
-        // flint : sinks et QK-norms obligatoires (la QK-norm porte seule la
-        // normalisation des couches NoPE) ; ils sortent donc des optionnels.
+        // flint: sinks and QK-norms mandatory (the QK-norm alone carries the
+        // normalization of the NoPE layers); they therefore leave the optionals.
         if config.has_attention_sinks() {
             let flint_attention = FLINT_ATTENTION_LAYER_WEIGHTS
                 .iter()

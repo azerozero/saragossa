@@ -1353,7 +1353,7 @@ mod tests {
         };
         let error = ServeError::Inference(saragossa::InferError::MemoryGuard(refusal));
         assert_eq!(error_status(&error), 503);
-        assert!(error.to_string().contains("mémoire insuffisante"));
+        assert!(error.to_string().contains("insufficient memory"));
     }
 
     /// Full path of a connection without threads: front then engine.
@@ -1436,7 +1436,7 @@ mod tests {
                 &mut std::io::Cursor::new(raw),
                 std::time::Instant::now() + std::time::Duration::from_secs(5),
             )
-            .expect("invariant: lecture")
+            .expect("invariant: read")
             .expect("invariant: request");
             let mut wire = Vec::new();
             let _ = handle_job(&mut wire, &mut state, &request);
@@ -1457,7 +1457,7 @@ mod tests {
             &mut std::io::Cursor::new(raw),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
-        .expect("invariant: lecture")
+        .expect("invariant: read")
         .expect("invariant: request");
         assert!(is_authorized(&request, "secret"));
         let front = Front::new(Some("other".into()), vec![]);
@@ -1473,7 +1473,7 @@ mod tests {
             &mut std::io::Cursor::new(raw),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
-        .expect_err("invariant: trop grand");
+        .expect_err("invariant: too large");
         assert!(matches!(
             error,
             ServeError::BodyTooLarge { anthropic: true }
@@ -1748,7 +1748,7 @@ mod tests {
             "--model".to_string(),
             "beta=/m/b".to_string(),
         ])
-        .expect("invariant: args valides");
+        .expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let raw = b"GET /health HTTP/1.1\r\n\r\n";
         let mut stream = Cursor::new(raw.to_vec());
@@ -1767,7 +1767,7 @@ mod tests {
 
     #[test]
     fn bearer_still_protects_other_routes() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let raw = b"GET /v1/models HTTP/1.1\r\n\r\n";
         let mut stream = Cursor::new(raw.to_vec());
@@ -1790,7 +1790,7 @@ mod tests {
         let addr = listener
             .local_addr()
             .expect("invariant: adresse listener disponible");
-        let client = TcpStream::connect(addr).expect("invariant: connexion locale possible");
+        let client = TcpStream::connect(addr).expect("invariant: connexion local possible");
         let (stream, _) = listener.accept().expect("invariant: accept local possible");
         let timeout = Duration::from_secs(7);
 
@@ -1799,7 +1799,7 @@ mod tests {
         assert_eq!(
             stream
                 .read_timeout()
-                .expect("invariant: timeout TCP lisible"),
+                .expect("invariant: readable timeout TCP"),
             Some(timeout)
         );
         assert_eq!(
@@ -1814,7 +1814,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn accepted_unix_stream_gets_read_and_write_timeout() {
-        let (stream, peer) = UnixStream::pair().expect("invariant: paire Unix locale possible");
+        let (stream, peer) = UnixStream::pair().expect("invariant: paire Unix local possible");
         let timeout = Duration::from_secs(7);
 
         configure_unix_stream(&stream, timeout).expect("invariant: timeout Unix applicable");
@@ -1822,7 +1822,7 @@ mod tests {
         assert_eq!(
             stream
                 .read_timeout()
-                .expect("invariant: timeout Unix lisible"),
+                .expect("invariant: readable timeout Unix"),
             Some(timeout)
         );
         assert_eq!(
@@ -1837,7 +1837,7 @@ mod tests {
     #[test]
     #[cfg(feature = "diar")]
     fn diarization_route_without_model_returns_400() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let mut wav = Cursor::new(Vec::new());
         let spec = hound::WavSpec {
@@ -1867,7 +1867,7 @@ mod tests {
 
     #[test]
     fn missing_modalities_return_501_before_parsing_body() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         for (enabled, route, feature) in [
             (cfg!(feature = "stt"), "/v1/audio/transcriptions", "stt"),
@@ -1915,7 +1915,7 @@ mod tests {
 
     #[test]
     fn chat_rejects_multiple_choices_but_accepts_one_or_absent() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         for n in [None, Some(1), Some(2), Some(0)] {
             for streaming in [false, true] {
@@ -1961,7 +1961,7 @@ mod tests {
                     .into_iter()
                     .flat_map(|flag| [flag.to_string(), "unused".into()]),
             )
-            .expect("invariant: options auxiliaires valides");
+            .expect("invariant: valid auxiliary options");
             super::super::model_selection::select_if_missing(&mut args)
                 .expect("invariant: no LLM selector for auxiliary models");
             super::super::model_selection::resolve_models(&mut args)
@@ -2022,7 +2022,7 @@ mod tests {
     #[test]
     fn chat_request_above_max_tokens_cap_returns_400() {
         let args = ServeArgs::parse(["--max-tokens-cap".to_string(), "4".to_string()])
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let body = br#"{"model":"reti-35b","messages":[],"max_tokens":5}"#;
         let raw = format!(
@@ -2071,7 +2071,7 @@ mod tests {
     #[test]
     #[cfg(feature = "tts")]
     fn audio_speech_route_without_model_returns_400() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let body = br#"{"model":"reti-tts","input":"Bonjour"}"#;
         let raw = format!(
@@ -2093,7 +2093,7 @@ mod tests {
     #[test]
     #[cfg(feature = "stt")]
     fn audio_transcription_route_without_model_returns_400() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let boundary = "BND";
         let mut body = Vec::new();
@@ -2125,7 +2125,7 @@ mod tests {
     #[test]
     #[cfg(feature = "embed")]
     fn embeddings_route_without_model_returns_400() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let body = br#"{"model":"e5","input":"bonjour"}"#;
         let raw = format!(
@@ -2147,7 +2147,7 @@ mod tests {
     #[test]
     #[cfg(feature = "decision")]
     fn decision_routes_without_model_return_400() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         for (route, flag) in [
             ("/v1/decide", "--decide-model"),
@@ -2169,7 +2169,7 @@ mod tests {
 
     #[test]
     fn anthropic_messages_errors_use_anthropic_shape() {
-        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+        let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
         let mut state = ServeState::new(&args);
         let body = br#"{"model":"reti-35b","messages":[{"role":"user","content":"Bonjour"}]}"#;
         let raw = format!(
@@ -2207,7 +2207,7 @@ mod tests {
                 serde_json::json!({"42": 0}),
                 serde_json::json!(false),
             ] {
-                let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+                let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
                 let mut state = ServeState::new(&args);
                 let body = serde_json::json!({
                     "model": "modele-inexistant", "messages": [], "max_tokens": 1,
@@ -2256,7 +2256,7 @@ mod tests {
                 }
                 for bias in biases {
                     let args =
-                        ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+                        ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
                     let mut state = ServeState::new(&args);
                     let mut body = serde_json::json!({
                         "model": "modele-inexistant", "messages": [], "max_tokens": 1,
@@ -2300,7 +2300,7 @@ mod tests {
             ("frequency_penalty", -1.0),
             ("repetition_penalty", 1.1),
         ] {
-            let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: args valides");
+            let args = ServeArgs::parse(Vec::<String>::new()).expect("invariant: valid args");
             let mut state = ServeState::new(&args);
             let body = serde_json::json!({"model":"m", "messages":[], "max_tokens":1,
                 field: value})

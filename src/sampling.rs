@@ -1,31 +1,31 @@
-//! Échantillonnage déterministe et filtrage des logits.
+//! Deterministic sampling and logits filtering.
 
 use std::collections::HashMap;
 
 use crate::{InferError, Result};
 
-/// Distribution discrète filtrée sous forme `(token, probabilité normalisée)`.
+/// Filtered discrete distribution as `(token, normalized probability)`.
 pub type TokenDistribution = Vec<(usize, f32)>;
 
 #[derive(Clone, Debug)]
-/// Génère un flux pseudo-aléatoire déterministe pour le sampling.
+/// Generates a deterministic pseudo-random stream for sampling.
 pub struct DeterministicSampler {
     state: u64,
 }
 
-/// Incrément de l'état SplitMix64 par tirage (`next_u64`, kernels GPU).
+/// SplitMix64 state increment per draw (`next_u64`, GPU kernels).
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// État de `DeterministicSampler::new(seed)` AVANT son tirage `index` (0 = le
-/// premier) : l'état avance d'une constante par tirage, l'état du tirage `i` se
-/// calcule donc sans rejouer les précédents. Le DFlash échantillonné tire ainsi
-/// chaque ligne de vérification à l'indice du token qu'elle produirait.
+/// State of `DeterministicSampler::new(seed)` BEFORE its draw `index` (0 = the
+/// first): the state advances by a constant per draw, so the state of draw `i`
+/// is computed without replaying the previous ones. Sampled DFlash thus draws
+/// each verification row at the index of the token it would produce.
 pub(crate) fn rng_state_for_draw(seed: u64, index: usize) -> u64 {
     seed.wrapping_add((index as u64).wrapping_mul(SPLITMIX_GAMMA))
 }
 
 impl DeterministicSampler {
-    /// Crée un sampler déterministe depuis une graine.
+    /// Creates a deterministic sampler from a seed.
     pub fn new(seed: u64) -> Self {
         Self { state: seed }
     }
@@ -38,32 +38,32 @@ impl DeterministicSampler {
         z ^ (z >> 31)
     }
 
-    /// Tire un uniforme dans [0, 1) sur 24 bits (même calcul que `splitmix_unit_f32`
-    /// des kernels).
+    /// Draws a uniform in [0, 1) on 24 bits (same computation as `splitmix_unit_f32`
+    /// in the kernels).
     pub(crate) fn next_unit_f32(&mut self) -> f32 {
         let mantissa = (self.next_u64() >> 40) as u32;
         mantissa as f32 / (1_u32 << 24) as f32
     }
 
-    /// Renvoie l'état interne courant.
+    /// Returns the current internal state.
     pub fn state(&self) -> u64 {
         self.state
     }
 
-    /// Avance le flux d'un tirage.
+    /// Advances the stream by one draw.
     pub fn advance(&mut self) {
         let _ = self.next_u64();
     }
 }
 
-/// Renvoie l'indice du maximum, avec tie-break au premier maximum.
+/// Returns the index of the maximum, breaking ties toward the first maximum.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la liste est vide.
+/// Returns an error if the list is empty.
 pub fn argmax(xs: &[f32]) -> Result<usize> {
     if xs.is_empty() {
-        return Err(InferError::Dimension("argmax sur logits vides".to_string()));
+        return Err(InferError::Dimension("argmax on empty logits".to_string()));
     }
     let mut best = 0_usize;
     let mut best_value = f32::NEG_INFINITY;
@@ -76,11 +76,11 @@ pub fn argmax(xs: &[f32]) -> Result<usize> {
     Ok(best)
 }
 
-/// Échantillonne un token avec température et nucleus sampling.
+/// Samples a token with temperature and nucleus sampling.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les logits ou paramètres sont invalides.
+/// Returns an error if the logits or parameters are invalid.
 pub fn sample_token(
     logits: &[f32],
     temperature: f32,
@@ -92,27 +92,27 @@ pub fn sample_token(
     }
     if logits.is_empty() {
         return Err(InferError::Dimension(
-            "sampling sur logits vides".to_string(),
+            "sampling on empty logits".to_string(),
         ));
     }
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(InferError::Config(
-            "temperature sampling invalide".to_string(),
+            "invalid sampling temperature".to_string(),
         ));
     }
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(InferError::Config("top_p sampling invalide".to_string()));
+        return Err(InferError::Config("invalid sampling top_p".to_string()));
     }
 
     let distribution = token_distribution_top_k_top_p(logits, temperature, top_p, 0)?;
     sample_from_token_distribution(&distribution, sampler)
 }
 
-/// Échantillonne avec température, top-k puis top-p.
+/// Samples with temperature, top-k then top-p.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les logits ou paramètres sont invalides.
+/// Returns an error if the logits or parameters are invalid.
 pub fn sample_token_top_k_top_p(
     logits: &[f32],
     temperature: f32,
@@ -128,23 +128,23 @@ pub fn sample_token_top_k_top_p(
     }
     if logits.is_empty() {
         return Err(InferError::Dimension(
-            "sampling sur logits vides".to_string(),
+            "sampling on empty logits".to_string(),
         ));
     }
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(InferError::Config(
-            "temperature sampling invalide".to_string(),
+            "invalid sampling temperature".to_string(),
         ));
     }
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(InferError::Config("top_p sampling invalide".to_string()));
+        return Err(InferError::Config("invalid sampling top_p".to_string()));
     }
 
     let distribution = token_distribution_top_k_top_p(logits, temperature, top_p, top_k)?;
     sample_from_token_distribution(&distribution, sampler)
 }
 
-/// Calcule une distribution softmax stable.
+/// Computes a stable softmax distribution.
 pub fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     let temperature = temperature.max(0.000_1);
     let max = logits
@@ -167,11 +167,11 @@ pub fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     out
 }
 
-/// Matérialise la distribution top-k/top-p utilisée par le sampler.
+/// Materializes the top-k/top-p distribution used by the sampler.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les logits ou paramètres sont invalides.
+/// Returns an error if the logits or parameters are invalid.
 pub fn token_distribution_top_k_top_p(
     logits: &[f32],
     temperature: f32,
@@ -180,7 +180,7 @@ pub fn token_distribution_top_k_top_p(
 ) -> Result<TokenDistribution> {
     if logits.is_empty() {
         return Err(InferError::Dimension(
-            "distribution sur logits vides".to_string(),
+            "distribution on empty logits".to_string(),
         ));
     }
     if temperature <= f32::EPSILON {
@@ -188,16 +188,16 @@ pub fn token_distribution_top_k_top_p(
     }
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(InferError::Config(
-            "temperature sampling invalide".to_string(),
+            "invalid sampling temperature".to_string(),
         ));
     }
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(InferError::Config("top_p sampling invalide".to_string()));
+        return Err(InferError::Config("invalid sampling top_p".to_string()));
     }
 
     let probs = softmax(logits, temperature);
-    // Sur un petit vocabulaire (cb0 TTS : k = 50 sur 3072), les insertions du
-    // balayage coûtent plus que `select_nth` : mesuré 8,3 contre 11,8 µs.
+    // On a small vocabulary (TTS cb0: k = 50 out of 3072), the sweep's insertions
+    // cost more than `select_nth`: measured 8.3 vs 11.8 µs.
     let indexed_probs = if top_k > 0
         && top_k.saturating_mul(256) <= logits.len()
         && crate::runtime_flags::sampling_topk_scan_enabled()
@@ -207,9 +207,9 @@ pub fn token_distribution_top_k_top_p(
         let mut indexed_probs: TokenDistribution = probs.into_iter().enumerate().collect();
         if top_k == 0 || top_k >= logits.len() {
             if top_p >= 1.0 {
-                // Distribution complète : le tri de tout le vocabulaire (248k sur
-                // Qwen3.5) ne sert qu'à la troncature nucleus. Ordre naturel des
-                // tokens, sans les probabilités nulles (exp sous-dépassé).
+                // Full distribution: sorting the whole vocabulary (248k on
+                // Qwen3.5) is only needed for the nucleus truncation. Natural order of
+                // tokens, without the zero probabilities (exp underflow).
                 indexed_probs.retain(|(_, prob)| *prob > 0.0);
                 return normalize_distribution(indexed_probs, logits);
             }
@@ -239,24 +239,24 @@ pub fn token_distribution_top_k_top_p(
     normalize_distribution(nucleus, logits)
 }
 
-/// Échantillonne une distribution déjà filtrée.
+/// Samples an already filtered distribution.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la distribution est vide ou dégénérée.
+/// Returns an error if the distribution is empty or degenerate.
 pub fn sample_from_token_distribution(
     distribution: &[(usize, f32)],
     sampler: &mut DeterministicSampler,
 ) -> Result<usize> {
     if distribution.is_empty() {
         return Err(InferError::Dimension(
-            "sampling sur distribution vide".to_string(),
+            "sampling on empty distribution".to_string(),
         ));
     }
     let sum = distribution.iter().map(|(_, prob)| *prob).sum::<f32>();
     if sum <= f32::EPSILON {
         return Err(InferError::Config(
-            "distribution sampling dégénérée".to_string(),
+            "degenerate sampling distribution".to_string(),
         ));
     }
     let roll = sampler.next_unit_f32() * sum;
@@ -273,17 +273,17 @@ pub fn sample_from_token_distribution(
     distribution
         .last()
         .map(|(token, _)| *token)
-        .ok_or_else(|| InferError::Dimension("distribution vide".to_string()))
+        .ok_or_else(|| InferError::Dimension("empty distribution".to_string()))
 }
 
-/// Résultat d'un pas de sampling spéculatif exact.
+/// Result of one exact speculative sampling step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LosslessSpeculativeSample {
-    /// Indique si le token draft est accepté.
+    /// Tells whether the draft token is accepted.
     pub accepted: bool,
-    /// Token à émettre ou rejouer côté cible.
+    /// Token to emit or replay on the target side.
     pub token: usize,
-    /// Probabilité d'acceptation `min(1, p(t)/q(t))`.
+    /// Acceptance probability `min(1, p(t)/q(t))`.
     pub accept_probability: f32,
 }
 
@@ -291,7 +291,7 @@ pub struct LosslessSpeculativeSample {
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les distributions sont invalides.
+/// Returns an error if the distributions are invalid.
 pub fn lossless_speculative_sample(
     target: &[(usize, f32)],
     draft: &[(usize, f32)],
@@ -329,26 +329,26 @@ pub fn lossless_speculative_sample(
     })
 }
 
-/// Échantillonne une distribution dense `probs[token]` (non nécessairement
-/// normalisée) : chemin complet (top_k = 0, top_p = 1) du spéculatif résident,
-/// sans matérialiser 248k paires (token, probabilité).
+/// Samples a dense distribution `probs[token]` (not necessarily
+/// normalized): full path (top_k = 0, top_p = 1) of resident speculative decoding,
+/// without materializing 248k (token, probability) pairs.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la distribution est vide ou dégénérée.
+/// Returns an error if the distribution is empty or degenerate.
 pub fn sample_from_dense_distribution(
     probs: &[f32],
     sampler: &mut DeterministicSampler,
 ) -> Result<usize> {
     if probs.is_empty() {
         return Err(InferError::Dimension(
-            "sampling sur distribution dense vide".to_string(),
+            "sampling on empty dense distribution".to_string(),
         ));
     }
     let sum = probs.iter().sum::<f32>();
     if !sum.is_finite() || sum <= f32::EPSILON {
         return Err(InferError::Config(
-            "distribution dense dégénérée".to_string(),
+            "degenerate dense distribution".to_string(),
         ));
     }
     let roll = sampler.next_unit_f32() * sum;
@@ -364,17 +364,17 @@ pub fn sample_from_dense_distribution(
             return Ok(token);
         }
     }
-    last.ok_or_else(|| InferError::Config("distribution dense sans masse".to_string()))
+    last.ok_or_else(|| InferError::Config("dense distribution without mass".to_string()))
 }
 
-/// Accept/reject lossless sur distributions denses complètes (`p[token]`,
-/// `q[token]`) : même décision que [`lossless_speculative_sample`], résiduel
-/// `max(p - q, 0)` construit en un passage.
+/// Lossless accept/reject on full dense distributions (`p[token]`,
+/// `q[token]`): same decision as [`lossless_speculative_sample`], residual
+/// `max(p - q, 0)` built in one pass.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les distributions sont vides, de tailles différentes
-/// ou si `draft_token` est hors vocabulaire.
+/// Returns an error if the distributions are empty, of different sizes
+/// or if `draft_token` is outside the vocabulary.
 pub fn lossless_speculative_sample_dense(
     target: &[f32],
     draft: &[f32],
@@ -390,7 +390,7 @@ pub fn lossless_speculative_sample_dense(
     }
     let (Some(p), Some(q)) = (target.get(draft_token), draft.get(draft_token)) else {
         return Err(InferError::Dimension(format!(
-            "draft token {draft_token} hors vocabulaire {}",
+            "draft token {draft_token} outside vocabulary {}",
             target.len()
         )));
     };
@@ -411,8 +411,8 @@ pub fn lossless_speculative_sample_dense(
             accept_probability,
         });
     }
-    // Même seuil que `residual_distribution` (paires) : un résidu <= EPSILON
-    // ne porte aucune masse.
+    // Same threshold as `residual_distribution` (pairs): a residual <= EPSILON
+    // carries no mass.
     let mut residual_sum = 0.0_f32;
     let residual: Vec<f32> = target
         .iter()
@@ -438,20 +438,20 @@ pub fn lossless_speculative_sample_dense(
     })
 }
 
-/// Ordre total (probabilité décroissante, puis indice) : identique au tri
-/// stable par probabilité décroissante de la distribution énumérée, et sans
-/// ex aequo, donc une sélection partielle en rend exactement le préfixe.
-/// Clé entière croissante de `f32::total_cmp` : même ordre sur toutes les
-/// valeurs, NaN et zéros signés compris.
+/// Total order (descending probability, then index): identical to the stable
+/// sort by descending probability of the enumerated distribution, and with
+/// no ties, so a partial selection returns exactly its prefix.
+/// Increasing integer key of `f32::total_cmp`: same order on all
+/// values, including NaN and signed zeros.
 fn total_cmp_key(value: f32) -> i32 {
     let bits = value.to_bits() as i32;
     bits ^ (((bits >> 31) as u32) >> 1) as i32
 }
 
-/// Les `k` premiers rangs de [`by_rank`] (probabilité décroissante, indice
-/// croissant), triés, en un balayage : un candidat n'entre que s'il bat le
-/// k-ième ; à clé égale, son indice plus grand le classe après. `by_rank`
-/// étant un ordre total strict, le résultat égale `select_nth` puis tri.
+/// The first `k` ranks of [`by_rank`] (descending probability, ascending
+/// index), sorted, in one sweep: a candidate enters only if it beats the
+/// k-th; on an equal key, its larger index ranks it after. Since `by_rank`
+/// is a strict total order, the result equals `select_nth` then sort.
 fn top_k_by_rank(probs: &[f32], k: usize) -> TokenDistribution {
     let mut top: TokenDistribution = Vec::with_capacity(k + 1);
     let mut threshold = i32::MIN;
@@ -481,11 +481,11 @@ fn by_rank(
     right.total_cmp(left).then_with(|| left_idx.cmp(right_idx))
 }
 
-/// Préfixe nucleus du tri complet par [`by_rank`], cumul compris : même
-/// résultat bit à bit que trier tout le vocabulaire puis tronquer, mais les
-/// `k` premiers seuls sont triés, `k` quadruplant tant que leur masse
-/// n'atteint pas `top_p`. Sur 248k tokens, le noyau tient presque toujours
-/// dans les 256 premiers : O(V) au lieu de O(V log V) par token.
+/// Nucleus prefix of the full sort by [`by_rank`], cumulative sum included: same
+/// result bit for bit as sorting the whole vocabulary then truncating, but only the
+/// first `k` are sorted, with `k` quadrupling until their mass
+/// reaches `top_p`. On 248k tokens, the nucleus almost always fits
+/// in the first 256: O(V) instead of O(V log V) per token.
 fn nucleus_prefix(mut indexed_probs: TokenDistribution, top_p: f32) -> TokenDistribution {
     let len = indexed_probs.len();
     let mut k = len.min(256);
@@ -526,19 +526,21 @@ fn normalize_distribution(
 
 fn validate_distribution(distribution: &[(usize, f32)], name: &str) -> Result<()> {
     if distribution.is_empty() {
-        return Err(InferError::Dimension(format!("distribution {name} vide")));
+        return Err(InferError::Dimension(format!("empty distribution {name}")));
     }
     let mut sum = 0.0_f32;
     for (_, prob) in distribution {
         if !prob.is_finite() || *prob < 0.0 {
             return Err(InferError::Config(format!(
-                "distribution {name} contient une probabilité invalide"
+                "distribution {name} contains an invalid probability"
             )));
         }
         sum += *prob;
     }
     if sum <= f32::EPSILON {
-        return Err(InferError::Config(format!("distribution {name} dégénérée")));
+        return Err(InferError::Config(format!(
+            "degenerate distribution {name}"
+        )));
     }
     Ok(())
 }
@@ -554,9 +556,9 @@ fn residual_distribution(
     target: &[(usize, f32)],
     draft: &[(usize, f32)],
 ) -> Result<TokenDistribution> {
-    // Table indexée par token : un scan linéaire du draft par token du target
-    // coûtait vocab² (248k² sur Qwen3.5) à chaque rejet. Premier match conservé,
-    // comme `distribution_probability`.
+    // Token-indexed table: a linear scan of the draft per target token
+    // cost vocab² (248k² on Qwen3.5) at each rejection. First match kept,
+    // like `distribution_probability`.
     let mut draft_probs: HashMap<usize, f32> = HashMap::with_capacity(draft.len());
     for (token, q) in draft {
         draft_probs.entry(*token).or_insert(*q);
@@ -585,9 +587,9 @@ mod tests {
 
     #[test]
     fn nucleus_prefix_stops_at_exact_top_p() {
-        // Fractions binaires exactes : aucun arrondi softmax ne masque l'égalité.
+        // Exact binary fractions: no softmax rounding hides the equality.
         let ranked = [(3, 0.5_f32), (1, 0.25), (0, 0.125), (2, 0.125)];
-        // Exercer le tri direct et la sélection partielle (au-delà de 256).
+        // Exercise the direct sort and the partial selection (beyond 256).
         for len in [4, 300] {
             let mut probs = vec![0.0_f32; len];
             probs[..4].copy_from_slice(&[0.125, 0.25, 0.125, 0.5]);
@@ -595,7 +597,7 @@ mod tests {
                 let expected = &ranked[..kept];
                 assert_eq!(expected.iter().map(|(_, prob)| *prob).sum::<f32>(), top_p);
                 let got = nucleus_prefix(probs.iter().copied().enumerate().collect(), top_p);
-                // Inclut le token qui atteint le seuil et exclut son successeur.
+                // Includes the token that reaches the threshold and excludes its successor.
                 assert_eq!(got, expected, "len={len} top_p={top_p}");
             }
         }
@@ -603,7 +605,7 @@ mod tests {
 
     #[test]
     fn nucleus_prefix_matches_full_sort() {
-        // Oracle : l'ancien chemin, tri stable complet puis cumul.
+        // Oracle: the old path, full stable sort then cumulative sum.
         fn reference(probs: &[f32], top_p: f32) -> TokenDistribution {
             let mut indexed: TokenDistribution = probs.iter().copied().enumerate().collect();
             indexed.sort_by(|(_, left), (_, right)| right.total_cmp(left));
@@ -621,7 +623,7 @@ mod tests {
         let mut state = 0x9e37_79b9_u32;
         for &len in &[1_usize, 7, 256, 257, 1024, 5000, 70_000] {
             for &temperature in &[0.05_f32, 0.7, 5.0, 1000.0] {
-                // Logits quantifiés : nombreux ex aequo, noyaux courts et longs.
+                // Quantized logits: many ties, short and long nuclei.
                 let logits: Vec<f32> = (0..len)
                     .map(|_| {
                         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -644,7 +646,7 @@ mod tests {
 
     #[test]
     fn top_k_partial_selection_matches_full_sort() {
-        // Référence : tri complet puis troncature, l'ancien chemin.
+        // Reference: full sort then truncation, the old path.
         fn reference(
             logits: &[f32],
             temperature: f32,
@@ -661,7 +663,7 @@ mod tests {
             indexed.truncate(top_k);
             let top_sum = indexed.iter().map(|(_, prob)| *prob).sum::<f32>();
             if top_sum <= f32::EPSILON {
-                return vec![(argmax(logits).expect("invariant: logits non vides"), 1.0)];
+                return vec![(argmax(logits).expect("invariant: non-empty logits"), 1.0)];
             }
             let mut nucleus = Vec::new();
             let mut cumulative = 0.0_f32;
@@ -673,21 +675,21 @@ mod tests {
                 }
                 break;
             }
-            normalize_distribution(nucleus, logits).expect("invariant: nucleus non vide")
+            normalize_distribution(nucleus, logits).expect("invariant: non-empty nucleus")
         }
         let mut sampler = DeterministicSampler::new(11);
         let mut cases: Vec<Vec<f32>> = (0..40)
             .map(|case| {
                 let len = [3, 20, 21, 257, 4096][case % 5];
-                // Ex aequo fréquents (logits quantifiés) pour exercer le départage par indice.
+                // Frequent ties (quantized logits) to exercise the index tie-break.
                 (0..len)
                     .map(|_| (sampler.next_unit_f32() * 16.0).floor() - 8.0)
                     .collect()
             })
             .collect();
-        // Égalité totale, `-inf` partiels et masse concentrée sur un token. Le
-        // repli `top_sum <= EPSILON` reste inatteignable (top_sum ≥ 1/V) ; la
-        // référence le recopie pour rester fidèle à l'ancien chemin.
+        // Total equality, partial `-inf` and mass concentrated on one token. The
+        // `top_sum <= EPSILON` fallback stays unreachable (top_sum ≥ 1/V); the
+        // reference copies it to stay faithful to the old path.
         cases.push(vec![0.0; 21]);
         cases.push(vec![1.0, f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY, 0.5]);
         let mut crushed = vec![0.0_f32; 300];
@@ -695,8 +697,8 @@ mod tests {
         cases.push(crushed);
         for logits in &cases {
             let len = logits.len();
-            // Tous les k sur les petits vocabulaires, une grille sinon ; top_k ≥ V
-            // prend le chemin sans troncature, hors du champ de ce test.
+            // All k on small vocabularies, a grid otherwise; top_k ≥ V
+            // takes the path without truncation, outside this test's scope.
             let ks: Vec<usize> = if len <= 21 {
                 (1..len).collect()
             } else {
@@ -704,7 +706,7 @@ mod tests {
             };
             for (top_k, top_p) in ks.into_iter().flat_map(|k| [(k, 1.0), (k, 0.8), (k, 0.5)]) {
                 let fast = token_distribution_top_k_top_p(logits, 0.7, top_p, top_k)
-                    .expect("invariant: logits valides");
+                    .expect("invariant: valid logits");
                 let full = reference(logits, 0.7, top_p, top_k);
                 assert_eq!(fast.len(), full.len());
                 for (a, b) in fast.iter().zip(&full) {
@@ -721,11 +723,11 @@ mod tests {
         let mut sampler = DeterministicSampler::new(7);
         for _ in 0..64 {
             let token = sample_from_token_distribution(&distribution, &mut sampler)
-                .expect("invariant: distribution valide");
+                .expect("invariant: valid distribution");
             assert_eq!(token, 2);
         }
         let full = token_distribution_top_k_top_p(&[0.0, -200.0, 1.0], 1.0, 1.0, 0)
-            .expect("invariant: logits valides");
+            .expect("invariant: valid logits");
         assert!(full.iter().all(|(_, prob)| *prob > 0.0));
         assert_eq!(full.len(), 2);
     }
@@ -752,9 +754,9 @@ mod tests {
                     draft_token,
                     &mut left,
                 )
-                .expect("invariant: distributions valides");
+                .expect("invariant: valid distributions");
                 let b = lossless_speculative_sample_dense(&target, &draft, draft_token, &mut right)
-                    .expect("invariant: distributions valides");
+                    .expect("invariant: valid distributions");
                 assert_eq!((a.accepted, a.token), (b.accepted, b.token));
                 assert!((a.accept_probability - b.accept_probability).abs() < 1e-6);
             }
@@ -762,17 +764,17 @@ mod tests {
         let mut sampler = DeterministicSampler::new(3);
         for _ in 0..16 {
             let token = sample_from_dense_distribution(&[0.0, 0.0, 1.0, 0.0], &mut sampler)
-                .expect("invariant: distribution valide");
+                .expect("invariant: valid distribution");
             assert_eq!(token, 2);
         }
-        // Résiduel vide (draft == target) : repli sur la cible, même tirage.
+        // Empty residual (draft == target): fall back to the target, same draw.
         for seed in 0..8_u64 {
             let mut left = DeterministicSampler::new(seed);
             let mut right = DeterministicSampler::new(seed);
             let a = lossless_speculative_sample(&sparse(&target), &sparse(&target), 1, &mut left)
-                .expect("invariant: distributions valides");
+                .expect("invariant: valid distributions");
             let b = lossless_speculative_sample_dense(&target, &target, 1, &mut right)
-                .expect("invariant: distributions valides");
+                .expect("invariant: valid distributions");
             assert_eq!((a.accepted, a.token), (b.accepted, b.token));
         }
         assert!(lossless_speculative_sample_dense(&target, &draft[..3], 0, &mut sampler).is_err());
@@ -784,7 +786,7 @@ mod tests {
         let target = vec![(0, 0.5), (3, 0.3), (7, 0.2)];
         let draft = vec![(7, 0.6), (0, 0.1), (5, 0.3)];
         let residual =
-            residual_distribution(&target, &draft).expect("invariant: distributions valides");
+            residual_distribution(&target, &draft).expect("invariant: valid distributions");
         let expected: Vec<(usize, f32)> = target
             .iter()
             .map(|(token, p)| {
@@ -804,24 +806,24 @@ mod tests {
         assert_eq!(residual.len(), 2);
         assert!(residual.iter().all(|(token, _)| *token != 7));
 
-        // Identifiants arbitraires (API publique) : ni débordement ni allocation.
+        // Arbitrary identifiers (public API): neither overflow nor allocation.
         let huge = vec![(usize::MAX, 0.5), (1, 0.5)];
         let residual = residual_distribution(&huge, &[(usize::MAX, 1.0)])
-            .expect("invariant: distributions valides");
+            .expect("invariant: valid distributions");
         assert_eq!(residual, vec![(1, 1.0)]);
     }
 
     #[test]
     fn argmax_returns_first_max() {
         assert_eq!(
-            argmax(&[1.0, 3.0, 3.0, 2.0]).expect("invariant: logits non vides"),
+            argmax(&[1.0, 3.0, 3.0, 2.0]).expect("invariant: non-empty logits"),
             1
         );
     }
 
     #[test]
     fn argmax_rejects_empty_logits() {
-        let err = argmax(&[]).expect_err("invariant: logits vides rejetés");
+        let err = argmax(&[]).expect_err("invariant: empty logits rejected");
         assert!(matches!(err, InferError::Dimension(_)));
     }
 
@@ -834,11 +836,11 @@ mod tests {
         let left_tokens = (0..8)
             .map(|_| sample_token(&logits, 0.8, 1.0, &mut left))
             .collect::<Result<Vec<_>>>()
-            .expect("invariant: sampling valide");
+            .expect("invariant: valid sampling");
         let right_tokens = (0..8)
             .map(|_| sample_token(&logits, 0.8, 1.0, &mut right))
             .collect::<Result<Vec<_>>>()
-            .expect("invariant: sampling valide");
+            .expect("invariant: valid sampling");
 
         assert_eq!(left_tokens, right_tokens);
     }
@@ -847,7 +849,7 @@ mod tests {
     fn sampling_top_p_keeps_best_token_when_nucleus_is_tight() {
         let mut sampler = DeterministicSampler::new(7);
         let token = sample_token(&[0.0, 1.0, 8.0], 1.0, 0.1, &mut sampler)
-            .expect("invariant: sampling valide");
+            .expect("invariant: valid sampling");
 
         assert_eq!(token, 2);
     }
@@ -864,7 +866,7 @@ mod tests {
     fn sampling_top_k_limits_candidates() {
         let mut sampler = DeterministicSampler::new(7);
         let token = sample_token_top_k_top_p(&[8.0, 7.0, 6.0, 5.0], 1.0, 1.0, 2, &mut sampler)
-            .expect("invariant: sampling valide");
+            .expect("invariant: valid sampling");
 
         assert!(token <= 1, "token={token}");
     }
@@ -901,9 +903,9 @@ mod tests {
         for seed in 0..samples {
             let mut sampler = DeterministicSampler::new(seed as u64);
             let draft_token = sample_from_token_distribution(&draft, &mut sampler)
-                .expect("invariant: distribution draft valide");
+                .expect("invariant: valid draft distribution");
             let sample = lossless_speculative_sample(&target, &draft, draft_token, &mut sampler)
-                .expect("invariant: distributions valides");
+                .expect("invariant: valid distributions");
             counts[sample.token] += 1;
         }
 
@@ -923,14 +925,14 @@ mod tests {
         let mut sampler = DeterministicSampler::new(1);
 
         let sample = lossless_speculative_sample(&target, &draft, 0, &mut sampler)
-            .expect("invariant: distributions valides");
+            .expect("invariant: valid distributions");
 
         assert!(!sample.accepted);
         assert_ne!(sample.token, 0);
     }
 
-    /// Oracle au bit : balayage top-k contre `select_nth` puis tri, sur des
-    /// logits avec ex aequo, -inf, NaN, zéros signés et k hors vocabulaire.
+    /// Bit-level oracle: top-k sweep against `select_nth` then sort, on
+    /// logits with ties, -inf, NaN, signed zeros and k outside the vocabulary.
     #[test]
     fn topk_scan_matches_select_nth_bitwise() {
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
@@ -956,7 +958,7 @@ mod tests {
                         // Ex aequo massifs.
                         0 => (raw % 4) as f32,
                         1 => (raw % 20_000) as f32 / 1000.0 - 10.0,
-                        // Croissant : chaque élément entre dans le top-k.
+                        // Ascending: each element enters the top-k.
                         2 => (raw % 3) as f32 * 1e-3,
                         _ => (raw % 200) as f32 * 0.25 - 25.0,
                     }

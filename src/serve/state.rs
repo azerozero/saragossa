@@ -2532,7 +2532,7 @@ mod tests {
     fn olala_slot_is_detected_once_and_estimates_resident_bytes() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
         let mut slot = ModelSlot::new(
-            &cfg("o", dir.to_str().expect("invariant: chemin UTF-8")),
+            &cfg("o", dir.to_str().expect("invariant: path UTF-8")),
             RuntimeKind::Cpu,
         );
         assert!(slot.is_olala);
@@ -2928,7 +2928,7 @@ mod tests {
     #[test]
     fn only_the_main_engine_serves_lane_evictions() {
         let args = ServeArgs::parse(["--model", "alpha=/nonexistent/a"].map(String::from))
-            .expect("invariant: args valides");
+            .expect("invariant: valid args");
         let mut main = ServeState::new(&args);
         main.serve_evictions_here();
         let mut lane = main.lane_seed(1).build();

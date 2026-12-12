@@ -1312,7 +1312,7 @@ mod tests {
         let decoder = tiny_decoder_without_layers();
         let out = decoder
             .embed_tokens_at(&[0, 2], 1)
-            .expect("invariant: embeddings valides");
+            .expect("invariant: valid embeddings");
         assert_eq!(out.shape(), &[2, 2]);
         assert_eq!(out.data(), &[11.0, 22.0, 35.0, 46.0]);
     }

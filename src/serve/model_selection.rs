@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(selected.path, PathBuf::from("models/local-beta"));
         assert_eq!(selected.hf_repo, None);
         assert!(String::from_utf8(output)
-            .expect("invariant: sortie UTF-8")
+            .expect("invariant: output UTF-8")
             .contains("Which model to serve? [1-2 or org/repo]"));
     }
 

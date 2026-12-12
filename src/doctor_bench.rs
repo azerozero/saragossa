@@ -1,4 +1,4 @@
-//! Sous-commandes d'introspection et de benchmark du binaire saragossa.
+//! Introspection and benchmark subcommands of the saragossa binary.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use super::{
 };
 use saragossa::{runtime_flags::env_flag, GenerationOptions, ModelAssets, ModelConfig};
 
-const MEASURED_CEILING_DATE: &str = "mesure 2026-06-28";
+const MEASURED_CEILING_DATE: &str = "measured 2026-06-28";
 const DEFAULT_STT_MS: f64 = 127.0;
 const DEFAULT_TTS_TTFA_MS: f64 = 4310.0;
 
@@ -29,7 +29,7 @@ impl OutputFormat {
             "md" | "markdown" => Ok(Self::Markdown),
             "json" => Ok(Self::Json),
             other => Err(cli_error(format!(
-                "format inconnu: {other} - attendu md ou json"
+                "unknown format: {other} - expected md or json"
             ))),
         }
     }
@@ -116,7 +116,7 @@ struct VoiceChain {
     e2e_first_audio_ms: f64,
 }
 
-/// Exécute `saragossa doctor`.
+/// Runs `saragossa doctor`.
 pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let Some(args) = DoctorArgs::parse(args)? else {
         return Ok(());
@@ -124,7 +124,7 @@ pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()
     let model_dirs = resolve_model_dirs(&args)?;
     if model_dirs.is_empty() {
         return Err(cli_error(
-            "aucun modele detecte: passe --model-dir <dir> ou --model-root <dir>",
+            "no model detected: pass --model-dir <dir> or --model-root <dir>",
         ));
     }
     let mut models = Vec::with_capacity(model_dirs.len());
@@ -139,7 +139,7 @@ pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()
     Ok(())
 }
 
-/// Exécute `saragossa bench`.
+/// Runs `saragossa bench`.
 pub(crate) fn run_bench(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let Some(args) = BenchArgs::parse(args)? else {
         return Ok(());
@@ -180,7 +180,7 @@ impl DoctorArgs {
                 "--model-dir" => model_dirs.push(next_value(&mut iter, "--model-dir")?.into()),
                 "--model-root" => model_roots.push(next_value(&mut iter, "--model-root")?.into()),
                 "--format" => format = OutputFormat::parse(&next_value(&mut iter, "--format")?)?,
-                other => return Err(cli_error(format!("argument doctor inconnu: {other}"))),
+                other => return Err(cli_error(format!("unknown doctor argument: {other}"))),
             }
         }
         Ok(Some(Self {
@@ -226,7 +226,7 @@ impl BenchArgs {
                 "--prompt-file" => {
                     let path = next_value(&mut iter, "--prompt-file")?;
                     prompt = Some(std::fs::read_to_string(&path).map_err(|source| {
-                        cli_error(format!("lecture --prompt-file {path}: {source}"))
+                        cli_error(format!("reading --prompt-file {path}: {source}"))
                     })?);
                 }
                 "--raw" => raw = true,
@@ -234,15 +234,15 @@ impl BenchArgs {
                 "--tts-ttfa-ms" => {
                     tts_ttfa_ms = next_value(&mut iter, "--tts-ttfa-ms")?.parse()?;
                 }
-                other => return Err(cli_error(format!("argument bench inconnu: {other}"))),
+                other => return Err(cli_error(format!("unknown bench argument: {other}"))),
             }
         }
         let model_dir = model_dir.ok_or_else(|| cli_error("bench requiert --model-dir <dir>"))?;
         if repeats == 0 {
-            return Err(cli_error("--repeats doit etre > 0"));
+            return Err(cli_error("--repeats must be > 0"));
         }
         if decode_tokens == 0 {
-            return Err(cli_error("--decode-tokens doit etre > 0"));
+            return Err(cli_error("--decode-tokens must be > 0"));
         }
         if pp_tokens.is_empty() {
             pp_tokens = vec![264, 8192, 32768];
@@ -265,7 +265,7 @@ impl BenchArgs {
 
 fn next_value(iter: &mut impl Iterator<Item = String>, flag: &'static str) -> CliResult<String> {
     iter.next()
-        .ok_or_else(|| cli_error(format!("valeur manquante pour {flag}")))
+        .ok_or_else(|| cli_error(format!("missing value for {flag}")))
 }
 
 fn resolve_model_dirs(args: &DoctorArgs) -> CliResult<Vec<PathBuf>> {
@@ -293,12 +293,12 @@ fn resolve_model_dirs(args: &DoctorArgs) -> CliResult<Vec<PathBuf>> {
             continue;
         }
         for entry in std::fs::read_dir(&root).map_err(|source| {
-            cli_error(format!("lecture model-root {}: {source}", root.display()))
+            cli_error(format!("reading model-root {}: {source}", root.display()))
         })? {
             let path = entry
                 .map_err(|source| {
                     cli_error(format!(
-                        "lecture entree model-root {}: {source}",
+                        "reading model-root entry {}: {source}",
                         root.display()
                     ))
                 })?
@@ -334,7 +334,7 @@ fn load_model_summary(path: &Path) -> CliResult<ModelSummary> {
     let weight_bytes = safetensor_bytes(path)?;
     let shard_count = list_safetensors(path)?.len();
     let tensor_count = match &assets {
-        // Une tête embarquée est déjà dans le catalogue du trunk.
+        // An embedded head is already in the trunk catalog.
         Some(assets) if assets.mtp.embedded => assets.catalog.tensor_count(),
         Some(assets) => assets.catalog.tensor_count() + assets.mtp.tensor_count,
         None => count_safetensor_keys(path)?,
@@ -348,7 +348,7 @@ fn load_model_summary(path: &Path) -> CliResult<ModelSummary> {
         advice.push(command);
     }
     #[cfg(feature = "devtools")]
-    // Même critère que l'activation automatique : dense BF16 seulement.
+    // Same criterion as automatic activation: dense BF16 only.
     if let Some(config) = config.as_ref().filter(|config| {
         mtp_present && config.quantization.is_none() && !config.is_moe() && raw_is_bf16(&raw)
     }) {
@@ -401,8 +401,8 @@ fn load_model_summary(path: &Path) -> CliResult<ModelSummary> {
     })
 }
 
-/// Un LLM dense (non quantifié) de plus de 4 Go gagne en débit à passer en
-/// 4 bits : renvoie la commande de conversion exacte.
+/// A dense (non-quantized) LLM above 4 GB gains throughput by moving to
+/// 4 bits: returns the exact conversion command.
 fn quantize_advice(
     path: &Path,
     role: &str,
@@ -413,10 +413,10 @@ fn quantize_advice(
     if !dense || !role.starts_with("LLM") || weight_bytes < 4 * 1024 * 1024 * 1024 {
         return None;
     }
-    // NOTE: ce conseil `mlx_lm convert` sera remplacé par `saragossa convert`
-    // (chantier feat/convert-natif).
+    // NOTE: this `mlx_lm convert` advice will be replaced by `saragossa convert`
+    // (feat/convert-natif work item).
     Some(format!(
-        "modèle non quantifié ({}) : un 4 bits décode plus vite et tient en mémoire : \
+        "unquantized model ({}): a 4-bit one decodes faster and fits in memory: \
          python3 -m mlx_lm convert --hf-path {} --mlx-path {}-4bit -q --q-bits 4 --q-group-size 64",
         format_bytes(weight_bytes),
         path.display(),
@@ -424,7 +424,7 @@ fn quantize_advice(
     ))
 }
 
-/// Drafter DFlash introuvable pour un modèle qui a une tête MTP.
+/// DFlash drafter not found for a model that has an MTP head.
 #[cfg(feature = "devtools")]
 fn drafter_advice(path: &Path, name: &str, config: &ModelConfig) -> Option<String> {
     let env = saragossa::runtime_flags::env_var_os(saragossa::devtools::DFLASH_DRAFT_DIR_ENV);
@@ -435,9 +435,9 @@ fn drafter_advice(path: &Path, name: &str, config: &ModelConfig) -> Option<Strin
         return None;
     }
     Some(format!(
-        "aucun drafter DFlash : le décodage spéculatif peut gagner 30 à 90 % sur le code : \
-         poser un drafter DFlash 2 de {name} dans {}/{} (hidden_size, num_target_layers et \
-         vocab_size identiques au modèle)",
+        "no DFlash drafter: speculative decoding can gain 30 to 90 % on code: \
+         place a DFlash 2 drafter for {name} in {}/{} (hidden_size, num_target_layers and \
+         vocab_size identical to the model)",
         path.display(),
         saragossa::devtools::DFLASH_SIBLING_DIR
     ))
@@ -445,7 +445,7 @@ fn drafter_advice(path: &Path, name: &str, config: &ModelConfig) -> Option<Strin
 
 fn read_json(path: &Path) -> CliResult<Value> {
     let file = std::fs::File::open(path)
-        .map_err(|source| cli_error(format!("lecture {}: {source}", path.display())))?;
+        .map_err(|source| cli_error(format!("reading {}: {source}", path.display())))?;
     serde_json::from_reader(file)
         .map_err(|source| cli_error(format!("json {}: {source}", path.display())))
 }
@@ -453,10 +453,10 @@ fn read_json(path: &Path) -> CliResult<Value> {
 fn list_safetensors(path: &Path) -> CliResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(path)
-        .map_err(|source| cli_error(format!("lecture {}: {source}", path.display())))?
+        .map_err(|source| cli_error(format!("reading {}: {source}", path.display())))?
     {
         let entry = entry
-            .map_err(|source| cli_error(format!("lecture entree {}: {source}", path.display())))?;
+            .map_err(|source| cli_error(format!("reading entry {}: {source}", path.display())))?;
         let item = entry.path();
         if item.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
             files.push(item);
@@ -602,8 +602,8 @@ fn config_context(raw: &Value) -> Option<usize> {
 }
 
 #[cfg(feature = "devtools")]
-/// Poids déclarés en bfloat16 (`torch_dtype` ou `dtype`, racine ou `text_config`) :
-/// F16 et F32 ne sont pas le cas `dense_bf16_mlp` qui active DFlash seul.
+/// Weights declared in bfloat16 (`torch_dtype` or `dtype`, root or `text_config`):
+/// F16 and F32 are not the `dense_bf16_mlp` case that enables DFlash alone.
 fn raw_is_bf16(raw: &Value) -> bool {
     ["torch_dtype", "dtype"].into_iter().any(|key| {
         json_string(raw, &[key]).or_else(|| json_string(raw, &["text_config", key]))
@@ -784,9 +784,9 @@ fn stats(samples: &[f64]) -> Stats {
 fn print_doctor_markdown(models: &[ModelSummary], memory: Option<u64>) {
     println!("# saragossa doctor");
     println!();
-    println!("## MODELES");
+    println!("## MODELS");
     println!(
-        "| nom | role | arch | quant | couches | contexte | head_dim | MTP | tenseurs | poids |"
+        "| name | role | arch | quant | layers | context | head_dim | MTP | tensors | weights |"
     );
     println!("| --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |");
     for model in models {
@@ -799,16 +799,16 @@ fn print_doctor_markdown(models: &[ModelSummary], memory: Option<u64>) {
             opt_usize(model.layers),
             opt_usize(model.context),
             opt_usize(model.head_dim),
-            if model.mtp_present { "oui" } else { "non" },
+            if model.mtp_present { "yes" } else { "no" },
             model.tensor_count,
             format_bytes(model.weight_bytes)
         );
     }
     println!();
-    println!("## CHARGE / RESIDENT");
-    println!("Processus saragossa: one-shot CLI, pas de daemon resident; % GPU live indisponible sans serveur.");
+    println!("## LOAD / RESIDENT");
+    println!("Process saragossa: one-shot CLI, no resident daemon; live GPU % unavailable without a server.");
     println!(
-        "| modele | footprint poids | KV max contexte | decode resident | prefix-cache | GPU % |"
+        "| model | weight footprint | KV max context | resident decode | prefix-cache | GPU % |"
     );
     println!("| --- | ---: | ---: | --- | --- | --- |");
     for model in models {
@@ -825,7 +825,7 @@ fn print_doctor_markdown(models: &[ModelSummary], memory: Option<u64>) {
         );
     }
     println!();
-    println!("## CONSEILS");
+    println!("## ADVICE");
     let mut any = false;
     for model in models {
         for line in &model.advice {
@@ -834,10 +834,10 @@ fn print_doctor_markdown(models: &[ModelSummary], memory: Option<u64>) {
         }
     }
     if !any {
-        println!("- aucun : quantification et drafters déjà en place");
+        println!("- none: quantization and drafters already in place");
     }
     println!();
-    println!("## SANTE");
+    println!("## HEALTH");
     for (status, name, detail) in health_checks() {
         println!("- {status} **{name}** - {detail}");
     }
@@ -845,20 +845,20 @@ fn print_doctor_markdown(models: &[ModelSummary], memory: Option<u64>) {
     println!("### FIT-CHECK");
     print_fit_check(models, memory);
     println!();
-    println!("## PLAFONDS MESURES / RESTE");
+    println!("## MEASURED CEILINGS / REMAINDER");
     println!(
-        "| surface | plafond mesure | reste honnete |\n| --- | --- | --- |\n| decode 35B resident | 151 t/s ({MEASURED_CEILING_DATE}), mur ~510 GB/s atteint | MTP/fusion spec fermes sauf nouvelle preuve |\n| prefill voix | ~209 ms = 127 ms fixe + 0.31 ms/token ({MEASURED_CEILING_DATE}) | residence/warmup avant 4-bit |\n| budget voix | <500 ms fin-parole -> premier token/audio | STT/TTS dominent selon chemin |\n| 4-bit NA voix | mesure plus lente et drift qualite ({MEASURED_CEILING_DATE}) | pas levier par defaut |\n| chunked linear-attn | dead end mesure: recurrent deja equivalent oMLX | ne pas reactiver sans nouvelle preuve |"
+        "| surface | measured ceiling | honest remainder |\n| --- | --- | --- |\n| resident 35B decode | 151 t/s ({MEASURED_CEILING_DATE}), ~510 GB/s wall reached | MTP/spec fusion closed unless new evidence |\n| voice prefill | ~209 ms = 127 ms fixed + 0.31 ms/token ({MEASURED_CEILING_DATE}) | residency/warmup before 4-bit |\n| voice budget | <500 ms end of speech -> first token/audio | STT/TTS dominate depending on path |\n| 4-bit NA voice | measured slower with quality drift ({MEASURED_CEILING_DATE}) | not a default lever |\n| chunked linear-attn | measured dead end: recurrent already equivalent to oMLX | do not reactivate without new evidence |"
     );
     println!();
-    println!("## POURQUOI RETI / POURQUOI PAS");
-    println!("| Utilise saragossa pour | Pas pour |");
+    println!("## WHY RETI / WHY NOT");
+    println!("| Use saragossa for | Not for |");
     println!("| --- | --- |");
-    println!("| voix temps-reel FR locale | multi-GPU |");
-    println!("| Apple Silicon / Metal / NA tensor cores | CUDA ou non-Apple |");
-    println!("| decode resident pur Rust, zero Python | serving batch massif type vLLM/TGI |");
-    println!("| MoE A3B rapide single-stream | modeles non portes / configs inconnues |");
-    println!("| chaine STT + LLM + TTS integree | debit agrege multi-tenant |");
-    println!("| reproductibilite byte-id quand le chemin l'exige | quantifs experimentales sans oracle |");
+    println!("| local real-time French voice | multi-GPU |");
+    println!("| Apple Silicon / Metal / NA tensor cores | CUDA or non-Apple |");
+    println!("| resident pure-Rust decode, zero Python | massive batch serving like vLLM/TGI |");
+    println!("| fast single-stream A3B MoE | unported models / unknown configs |");
+    println!("| integrated STT + LLM + TTS chain | aggregate multi-tenant throughput |");
+    println!("| byte-identical reproducibility when the path requires it | experimental quants without an oracle |");
 }
 
 fn print_doctor_json(models: &[ModelSummary], memory: Option<u64>) {
@@ -912,9 +912,9 @@ fn health_checks() -> Vec<(&'static str, &'static str, String)> {
             check(metal),
             "backend rust-metal",
             if metal {
-                format!("build Metal actif, macOS {macos}")
+                format!("Metal build active, macOS {macos}")
             } else {
-                "build sans feature metal".to_string()
+                "build without the metal feature".to_string()
             },
         ),
         (
@@ -927,7 +927,7 @@ fn health_checks() -> Vec<(&'static str, &'static str, String)> {
         ),
         (
             check(runtime_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL", true)),
-            "decode resident full",
+            "resident full decode",
             format!(
                 "full={}, linear={}",
                 flag_text(runtime_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL", true)),
@@ -939,7 +939,7 @@ fn health_checks() -> Vec<(&'static str, &'static str, String)> {
         ),
         (
             check(runtime_flag("SARAGOSSA_RUST_PREFILL_RESIDENT", true)),
-            "prefill resident",
+            "resident prefill",
             format!(
                 "SARAGOSSA_RUST_PREFILL_RESIDENT={}",
                 flag_text(runtime_flag("SARAGOSSA_RUST_PREFILL_RESIDENT", true))
@@ -948,7 +948,7 @@ fn health_checks() -> Vec<(&'static str, &'static str, String)> {
         (
             check(metal),
             "bf16 Metal",
-            "chemins bf16/NA disponibles quand Metal est actif".to_string(),
+            "bf16/NA paths available when Metal is active".to_string(),
         ),
         (
             check(runtime_flag("SARAGOSSA_RUST_GPU_SAMPLER", true)),
@@ -980,7 +980,7 @@ fn health_checks() -> Vec<(&'static str, &'static str, String)> {
         (
             "⚠",
             "ANE",
-            "non cable: Metal GPU/NA uniquement pour saragossa".to_string(),
+            "not wired: Metal GPU/NA only for saragossa".to_string(),
         ),
     ]
 }
@@ -1003,7 +1003,7 @@ fn resident_status(model: &ModelSummary) -> String {
     let full = runtime_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL", true);
     let linear = runtime_flag("SARAGOSSA_RUST_DECODE_RESIDENT_FULL_LINEAR", false);
     if model.linear_layers.unwrap_or(0) > 0 && !linear {
-        format!("partiel: full={}, linear=off", flag_text(full))
+        format!("partial: full={}, linear=off", flag_text(full))
     } else {
         flag_text(full).to_string()
     }
@@ -1011,11 +1011,11 @@ fn resident_status(model: &ModelSummary) -> String {
 
 fn print_fit_check(models: &[ModelSummary], memory: Option<u64>) {
     let Some(memory) = memory else {
-        println!("⚠ memoire unifiee inconnue (sysctl hw.memsize indisponible).");
+        println!("⚠ unified memory unknown (sysctl hw.memsize unavailable).");
         return;
     };
-    println!("Memoire unifiee detectee: {}.", format_bytes(memory));
-    println!("| modele | poids + KV contexte | part memoire | verdict |");
+    println!("Unified memory detected: {}.", format_bytes(memory));
+    println!("| model | weights + context KV | memory share | verdict |");
     println!("| --- | ---: | ---: | --- |");
     let mut aggregate = 0_u64;
     for model in models {
@@ -1033,7 +1033,7 @@ fn print_fit_check(models: &[ModelSummary], memory: Option<u64>) {
     }
     if models.len() > 1 {
         println!(
-            "| tous modeles listes | {} | {:.1}% | {} |",
+            "| all listed models | {} | {:.1}% | {} |",
             format_bytes(aggregate),
             100.0 * aggregate as f64 / memory as f64,
             fit_verdict(aggregate, memory)
@@ -1062,11 +1062,11 @@ fn fit_check_json(models: &[ModelSummary], memory: Option<u64>) -> Value {
 fn fit_verdict(bytes: u64, memory: u64) -> &'static str {
     let ratio = bytes as f64 / memory as f64;
     if ratio >= 1.0 {
-        "✗ risque swap/OOM"
+        "✗ swap/OOM risk"
     } else if ratio >= 0.85 {
-        "⚠ marge faible, swap possible"
+        "⚠ low margin, swap possible"
     } else {
-        "✓ tient en memoire"
+        "✓ fits in memory"
     }
 }
 
@@ -1086,8 +1086,8 @@ fn print_bench_markdown(result: &BenchResult) {
     }
     print_bench_row(result, &result.tg);
     println!();
-    println!("## Latence");
-    println!("| metrique | ms | stddev |");
+    println!("## Latency");
+    println!("| metric | ms | stddev |");
     println!("| --- | ---: | ---: |");
     println!(
         "| TTFT | {:.1} | {:.1} |",
@@ -1098,8 +1098,8 @@ fn print_bench_markdown(result: &BenchResult) {
         result.tpot_ms.median, result.tpot_ms.stddev
     );
     println!();
-    println!("## Chaine voix E2E");
-    println!("| STT | prefill TTFT | decode TPOT | TTS TTFA | e2e premier audio |");
+    println!("## Voice E2E chain");
+    println!("| STT | prefill TTFT | decode TPOT | TTS TTFA | e2e first audio |");
     println!("| ---: | ---: | ---: | ---: | ---: |");
     println!(
         "| {:.1} ms | {:.1} ms | {:.2} ms | {:.1} ms | {:.1} ms |",
@@ -1111,7 +1111,7 @@ fn print_bench_markdown(result: &BenchResult) {
     );
     println!();
     println!(
-        "Note: STT et TTS TTFA sont des plafonds mesures injectables via --stt-ms/--tts-ttfa-ms; LLM TTFT/TPOT sont mesures dans ce run."
+        "Note: STT and TTS TTFA are measured ceilings injectable via --stt-ms/--tts-ttfa-ms; LLM TTFT/TPOT are measured in this run."
     );
 }
 
@@ -1254,8 +1254,8 @@ mod tests {
             "--format".to_string(),
             "json".to_string(),
         ])
-        .expect("invariant: args doctor valides")
-        .expect("invariant: commande doctor");
+        .expect("invariant: valid doctor args")
+        .expect("invariant: command doctor");
 
         assert_eq!(args.model_dirs.len(), 2);
         assert_eq!(args.format, OutputFormat::Json);
@@ -1269,8 +1269,8 @@ mod tests {
             "--repeats".to_string(),
             "2".to_string(),
         ])
-        .expect("invariant: args bench valides")
-        .expect("invariant: commande bench");
+        .expect("invariant: valid bench args")
+        .expect("invariant: command bench");
 
         assert_eq!(args.pp_tokens, vec![264, 8192, 32768]);
         assert_eq!(args.repeats, 2);
