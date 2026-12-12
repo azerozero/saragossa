@@ -3,9 +3,9 @@ use super::*;
 use crate::metal_backend::rope::create_rope_frequencies;
 use crate::metal_backend::EncoderEndGuard;
 
-// Kernels minimaux pour la chaîne synthétique : `scale` (out = in*s) et
-// `add` (out = a+b). Suffisent à exercer ping-pong + scratch + accumulateur
-// persistant dans UN seul command buffer (squelette de 1c).
+// Minimal kernels for the synthetic chain: `scale` (out = in*s) and
+// `add` (out = a+b). Enough to exercise ping-pong + scratch + persistent
+// accumulator in ONE command buffer (skeleton of 1c).
 const RESIDENT_TEST_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -33,9 +33,9 @@ kernel void resident_add_f32(
 }
 "#;
 
-/// Renvoie l'état résident, ou `None` proprement si aucun device Metal n'est
-/// disponible (miroir des tests `metal_backend`, pour la CI sans GPU). Une
-/// erreur de compilation des kernels FAIT échouer le test (pas de skip).
+/// Returns the resident state, or `None` cleanly if no Metal device is
+/// available (mirrors the `metal_backend` tests, for CI without a GPU). A
+/// kernel compilation error FAILS the test (no skip).
 pub(super) fn try_state() -> Result<Option<DecodeResidentState>> {
     match Device::system_default() {
         Some(device) => Ok(Some(DecodeResidentState::new(device)?)),
@@ -47,13 +47,13 @@ fn build_pipeline(device: &Device, name: &str) -> ComputePipelineState {
     let options = crate::metal_backend::compile_options(true);
     let library = device
         .new_library_with_source(RESIDENT_TEST_KERNELS, &options)
-        .expect("invariant: kernels de test compilent");
+        .expect("invariant: test kernels compile");
     let function = library
         .get_function(name, None)
-        .expect("invariant: fonction de test présente");
+        .expect("invariant: test function present");
     device
         .new_compute_pipeline_state_with_function(&function)
-        .expect("invariant: pipeline de test valide")
+        .expect("invariant: test pipeline valid")
 }
 
 fn set_f32(encoder: &metal::ComputeCommandEncoderRef, index: u64, value: f32) {
@@ -74,14 +74,14 @@ fn set_u32(encoder: &metal::ComputeCommandEncoderRef, index: u64, value: u32) {
 
 #[allow(
     unsafe_code,
-    reason = "écriture d'un MTLBuffer partagé avant commit (test)"
+    reason = "write to a shared MTLBuffer before commit (test)"
 )]
 pub(super) fn seed_f32(tensor: &GpuTensor, data: &[f32]) {
-    assert_eq!(tensor.len(), data.len(), "seed: longueur incohérente");
+    assert_eq!(tensor.len(), data.len(), "seed: inconsistent length");
     let ptr = tensor.buffer().contents().cast::<f32>();
-    assert!(!ptr.is_null(), "MTLBuffer partagé sans pointeur CPU");
-    // SAFETY: buffer en StorageModeShared, dimensionné pour `data.len()` f32,
-    // écrit avant tout commit ; copie de longueur exacte, sans chevauchement.
+    assert!(!ptr.is_null(), "shared MTLBuffer without a CPU pointer");
+    // SAFETY: StorageModeShared buffer sized for `data.len()` f32, written
+    // before any commit. The copy has exact length and no overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
     }
@@ -89,14 +89,14 @@ pub(super) fn seed_f32(tensor: &GpuTensor, data: &[f32]) {
 
 #[allow(
     unsafe_code,
-    reason = "lecture d'un MTLBuffer partagé après wait_until_completed (test)"
+    reason = "read of a shared MTLBuffer after wait_until_completed (test)"
 )]
 pub(super) fn read_f32(tensor: &GpuTensor) -> Vec<f32> {
     let ptr = tensor.buffer().contents().cast::<f32>();
-    assert!(!ptr.is_null(), "MTLBuffer partagé sans pointeur CPU");
+    assert!(!ptr.is_null(), "shared MTLBuffer without a CPU pointer");
     let mut out = vec![0.0_f32; tensor.len()];
-    // SAFETY: buffer en StorageModeShared dont le command buffer a terminé ;
-    // copie de `len` f32 vers `out` (même longueur), sans chevauchement.
+    // SAFETY: StorageModeShared buffer whose command buffer has finished.
+    // The copy of `len` f32 into `out` (same length) has no overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), tensor.len());
     }
@@ -114,43 +114,43 @@ pub(super) fn bf16_round_to_f32(value: f32) -> f32 {
     f32::from_bits(u32::from(f32_to_bf16_bits(value)) << 16)
 }
 
-/// Égalité de bits (zéros signés et NaN compris), longueurs vérifiées.
+/// Bit equality (signed zeros and NaN included), lengths checked.
 fn assert_bits_rows(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "longueurs");
     let bad = actual
         .iter()
         .zip(expected)
         .position(|(a, b)| a.to_bits() != b.to_bits());
-    assert!(bad.is_none(), "bits divergents à l'index {bad:?}");
+    assert!(bad.is_none(), "bits differ at index {bad:?}");
 }
 
 #[test]
 fn legacy_resident_maximum_edges_and_diagnostics() {
     use crate::oracle::assert_panics_with;
     assert_close_eps(&[], &[], 0.0);
-    // f32::max ignore NaN ; la moyenne NaN n'était pas une condition d'échec.
+    // f32::max ignores NaN. A NaN mean was not a failure condition.
     assert_close_eps(&[f32::NAN], &[0.0], 0.0);
     assert_close_eps(&[0.0], &[f32::NAN], 0.0);
     assert_close_eps(&[f32::INFINITY], &[f32::INFINITY], 0.0);
     assert_close_eps(&[f32::NEG_INFINITY], &[f32::NEG_INFINITY], 0.0);
     assert_close_eps(&[f32::INFINITY], &[0.0], f32::INFINITY);
-    assert_panics_with("écart max 2e0 > 1e0 (mean NaN)", || {
+    assert_panics_with("max gap 2e0 > 1e0 (mean NaN)", || {
         assert_close_eps(&[f32::NAN, 2.0], &[0.0, 0.0], 1.0);
     });
-    assert_panics_with("écart max inf > 1e0 (mean inf)", || {
+    assert_panics_with("max gap inf > 1e0 (mean inf)", || {
         assert_close_eps(&[f32::INFINITY], &[0.0], 1.0);
     });
-    assert_panics_with("écart max 0e0 > NaN (mean 0e0)", || {
+    assert_panics_with("max gap 0e0 > NaN (mean 0e0)", || {
         assert_close_eps(&[], &[], f32::NAN);
     });
     assert_panics_with(
-        "assertion `left == right` failed: longueurs différentes\n  left: 1\n right: 0",
+        "assertion `left == right` failed: different lengths\n  left: 1\n right: 0",
         || assert_close_eps(&[f32::NAN], &[], 0.1),
     );
 }
 
 fn assert_close_eps(actual: &[f32], expected: &[f32], eps: f32) {
-    assert_eq!(actual.len(), expected.len(), "longueurs différentes");
+    assert_eq!(actual.len(), expected.len(), "different lengths");
     let mut max_abs = 0.0_f32;
     let mut mean_abs = 0.0_f32;
     for (&actual, &expected) in actual.iter().zip(expected.iter()) {
@@ -161,20 +161,20 @@ fn assert_close_eps(actual: &[f32], expected: &[f32], eps: f32) {
     mean_abs /= actual.len().max(1) as f32;
     assert!(
         max_abs <= eps,
-        "écart max {max_abs:e} > {eps:e} (mean {mean_abs:e})"
+        "max gap {max_abs:e} > {eps:e} (mean {mean_abs:e})"
     );
 }
 
 #[allow(
     unsafe_code,
-    reason = "lecture d'un MTLBuffer partagé après wait_until_completed (test)"
+    reason = "read of a shared MTLBuffer after wait_until_completed (test)"
 )]
 pub(super) fn read_bf16_as_f32(tensor: &GpuTensor) -> Vec<f32> {
     let ptr = tensor.buffer().contents().cast::<u16>();
-    assert!(!ptr.is_null(), "MTLBuffer partagé sans pointeur CPU");
+    assert!(!ptr.is_null(), "shared MTLBuffer without a CPU pointer");
     let mut out = Vec::with_capacity(tensor.len());
-    // SAFETY: buffer en StorageModeShared dont les écritures CPU/GPU ont fini
-    // pour les tests ; lecture de `len` u16 dans les bornes du tenseur bf16.
+    // SAFETY: StorageModeShared buffer whose CPU/GPU writes have finished
+    // for the tests. The read of `len` u16 stays within the bf16 tensor bounds.
     unsafe {
         for index in 0..tensor.len() {
             let bits = u32::from(ptr.add(index).read()) << 16;
@@ -193,7 +193,7 @@ fn dispatch(
     encoder.dispatch_threads(MTLSize::new(len as u64, 1, 1), MTLSize::new(width, 1, 1));
 }
 
-// Chaîne synthétique de référence (oracle CPU) : pour chaque couche `s`,
+// Reference synthetic chain (CPU oracle): for each layer `s`,
 //   next = current*s + current ;  acc += next ;  current = next.
 fn cpu_oracle(input: &[f32], scales: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let mut current = input.to_vec();
@@ -208,9 +208,9 @@ fn cpu_oracle(input: &[f32], scales: &[f32]) -> (Vec<f32>, Vec<f32>) {
     (current, acc)
 }
 
-/// Dérisquage 1c : 3 « couches » résidentes (ping-pong + scratch + accumulateur
-/// persistant) chaînées dans UN seul command buffer, un commit/wait, les bails
-/// tenus vivants jusqu'au wait → résultat identique à l'oracle CPU.
+/// 1c de-risking: 3 resident "layers" (ping-pong + scratch + persistent
+/// accumulator) chained in ONE command buffer, one commit/wait, the leases
+/// kept alive until the wait → result identical to the CPU oracle.
 #[test]
 fn resident_three_layer_chain_matches_cpu() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -224,7 +224,7 @@ fn resident_three_layer_chain_matches_cpu() -> Result<()> {
     let scale_pipeline = build_pipeline(state.device(), "resident_scale_f32");
     let add_pipeline = build_pipeline(state.device(), "resident_add_f32");
 
-    // Ping-pong + accumulateur : buffers persistants distincts (jamais aliasés).
+    // Ping-pong + accumulator: distinct persistent buffers (never aliased).
     let buf_a = state.persistent(n, GpuElement::F32)?;
     let buf_b = state.persistent(n, GpuElement::F32)?;
     let acc = state.persistent(n, GpuElement::F32)?;
@@ -235,9 +235,9 @@ fn resident_three_layer_chain_matches_cpu() -> Result<()> {
     let command_buffer = queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
 
-    // Les bails sont conservés vivants jusqu'APRÈS le wait : discipline de
-    // liveness du chemin résident (un scratch encodé ne doit pas être rendu
-    // au pool tant que le GPU ne l'a pas consommé).
+    // The leases are kept alive until AFTER the wait: liveness discipline of
+    // the resident path (an encoded scratch must not be returned to the pool
+    // until the GPU has consumed it).
     let mut leases = Vec::new();
     let mut current = &buf_a;
     let mut other = &buf_b;
@@ -250,7 +250,7 @@ fn resident_three_layer_chain_matches_cpu() -> Result<()> {
         set_f32(encoder, 2, scale);
         set_u32(encoder, 3, n as u32);
         dispatch(encoder, &scale_pipeline, n);
-        // other = tmp + current  (résiduel → buffer ping-pong opposé)
+        // other = tmp + current  (residual → opposite ping-pong buffer)
         encoder.set_compute_pipeline_state(&add_pipeline);
         encoder.set_buffer(0, Some(tmp.tensor().buffer()), 0);
         encoder.set_buffer(1, Some(current.buffer()), 0);
@@ -288,13 +288,13 @@ fn resident_three_layer_chain_matches_cpu() -> Result<()> {
             "acc[{idx}] gpu={gpu} cpu={cpu}"
         );
     }
-    // 3 bails simultanément vivants → 3 slots physiques distincts (anti-aliasing).
+    // 3 simultaneously live leases → 3 distinct physical slots (anti-aliasing).
     assert_eq!(state.scratch().slot_count(), 3);
     Ok(())
 }
 
-/// Réserve B : deux bails simultanément vivants pointent vers des buffers
-/// PHYSIQUEMENT DISTINCTS ; un bail libéré rend son slot réutilisable.
+/// Reserve B: two simultaneously live leases point to PHYSICALLY DISTINCT
+/// buffers. A released lease makes its slot reusable.
 #[test]
 fn scratch_leases_never_alias_while_live() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -307,22 +307,22 @@ fn scratch_leases_never_alias_while_live() -> Result<()> {
     assert_ne!(
         a.tensor().buffer().gpu_address(),
         b.tensor().buffer().gpu_address(),
-        "deux bails vivants ne doivent jamais partager de buffer"
+        "two live leases must never share a buffer"
     );
     assert_eq!(pool.slot_count(), 2);
 
-    // Libère `a` : son slot redevient réutilisable.
+    // Releases `a`: its slot becomes reusable again.
     drop(a);
     let c = pool.lease(16, GpuElement::F32)?;
     assert_eq!(
         pool.slot_count(),
         2,
-        "un bail séquentiel réutilise le slot libéré (pas de nouvelle alloc)"
+        "a sequential lease reuses the released slot (no new allocation)"
     );
     assert_ne!(
         b.tensor().buffer().gpu_address(),
         c.tensor().buffer().gpu_address(),
-        "`c` ne doit pas aliaser `b` (toujours vivant)"
+        "`c` must not alias `b` (still alive)"
     );
     drop(b);
     drop(c);
@@ -367,7 +367,7 @@ fn pipeline_scratch_slots_are_physically_disjoint() -> Result<()> {
     Ok(())
 }
 
-/// Une taille (ou un type) différent n'est jamais servi par un slot existant.
+/// A different size (or type) is never served by an existing slot.
 #[test]
 fn scratch_distinct_sizes_use_distinct_slots() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -376,13 +376,13 @@ fn scratch_distinct_sizes_use_distinct_slots() -> Result<()> {
     let pool = state.scratch();
     let small = pool.lease(8, GpuElement::F32)?;
     drop(small);
-    // Même slot réutilisé pour la même taille/type.
+    // Same slot reused for the same size/type.
     let small_again = pool.lease(8, GpuElement::F32)?;
     assert_eq!(pool.slot_count(), 1);
-    // Taille différente → nouveau slot.
+    // Different size → new slot.
     let big = pool.lease(32, GpuElement::F32)?;
     assert_eq!(pool.slot_count(), 2);
-    // Type différent à taille d'octets identique → nouveau slot.
+    // Different type with the same byte size → new slot.
     let typed = pool.lease(8, GpuElement::U32)?;
     assert_eq!(pool.slot_count(), 3);
     drop(small_again);
@@ -391,7 +391,7 @@ fn scratch_distinct_sizes_use_distinct_slots() -> Result<()> {
     Ok(())
 }
 
-/// Les buffers persistants sont toujours des allocations distinctes.
+/// Persistent buffers are always distinct allocations.
 #[test]
 fn persistent_buffers_are_distinct() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -402,17 +402,17 @@ fn persistent_buffers_are_distinct() -> Result<()> {
     assert_ne!(
         first.buffer().gpu_address(),
         second.buffer().gpu_address(),
-        "deux buffers persistants ne doivent jamais partager d'allocation"
+        "two persistent buffers must never share an allocation"
     );
     Ok(())
 }
 
-// --- 1b.1 : KV-cache full-attn résident (FullAttentionMetalState) ---
+// --- 1b.1: resident full-attn KV cache (FullAttentionMetalState) ---
 
-/// 1b.1 — seed (prefill) puis append (decode) : le buffer KV GPU est
-/// bit-identique au `Vec<f32>` CPU append-only (l'oracle `LayerKvCache`), sur
-/// les **dimensions réelles** Qwen3.6-35B-A3B full-attn (q=16, kv=2, hd=256).
-/// Couvre la transition prefill → premier decode et les offsets non nuls.
+/// 1b.1: seed (prefill) then append (decode). The GPU KV buffer is
+/// bit-identical to the append-only CPU `Vec<f32>` (the `LayerKvCache` oracle),
+/// on the **real dimensions** of Qwen3.6-35B-A3B full-attn (q=16, kv=2, hd=256).
+/// Covers the prefill → first decode transition and non-zero offsets.
 #[test]
 fn kv_seed_then_append_matches_cpu() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -427,7 +427,7 @@ fn kv_seed_then_append_matches_cpu() -> Result<()> {
     let mut cpu_keys: Vec<f32> = Vec::new();
     let mut cpu_values: Vec<f32> = Vec::new();
 
-    // Seed prefill : 3 lignes.
+    // Seed prefill: 3 rows.
     let seed_rows = 3;
     let mut seed_k = Vec::new();
     let mut seed_v = Vec::new();
@@ -442,7 +442,7 @@ fn kv_seed_then_append_matches_cpu() -> Result<()> {
     cpu_values.extend_from_slice(&seed_v);
     assert_eq!(kv.len(), seed_rows);
 
-    // Premiers decodes : append une ligne à la fois (offsets seed_rows·kv_dim, …).
+    // First decodes: append one row at a time (offsets seed_rows·kv_dim, ...).
     for r in seed_rows..(seed_rows + 2) {
         let k: Vec<f32> = (0..kv_dim)
             .map(|c| (r * kv_dim + c) as f32 * 0.003)
@@ -456,7 +456,7 @@ fn kv_seed_then_append_matches_cpu() -> Result<()> {
     }
     assert_eq!(kv.len(), seed_rows + 2);
 
-    // Relire les buffers résidents et comparer aux Vec CPU (lignes valides).
+    // Read back the resident buffers and compare with the CPU Vecs (valid rows).
     let gpu_keys = read_f32(kv.keys());
     let gpu_values = read_f32(kv.values());
     let valid = kv.len() * kv_dim;
@@ -465,9 +465,9 @@ fn kv_seed_then_append_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// C1B — seed prefill puis append decode en KV bf16 : les lignes valides sont
-/// arrondies bf16 (RNE), la longueur logique reste en lignes et la taille mémoire
-/// est divisée par deux.
+/// C1B: seed prefill then append decode in bf16 KV. The valid rows are
+/// rounded to bf16 (RNE), the logical length stays in rows and the memory size
+/// is halved.
 #[test]
 fn kv_bf16_seed_then_append_rounds_to_bf16() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -513,8 +513,8 @@ fn kv_bf16_seed_then_append_rounds_to_bf16() -> Result<()> {
     Ok(())
 }
 
-/// 1b.1 / R5 — l'append écrit au BON offset (les helpers 1a.5 n'écrivaient
-/// qu'au début du buffer) : la 2e ligne ne clobbe pas la 1re.
+/// 1b.1 / R5: the append writes at the RIGHT offset (the 1a.5 helpers wrote
+/// only at the start of the buffer): the 2nd row does not clobber the 1st.
 #[test]
 fn kv_append_writes_at_nonzero_offset() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -527,7 +527,7 @@ fn kv_append_writes_at_nonzero_offset() -> Result<()> {
     kv.append_row(&row0_k, &row0_v)?; // offset 0
     let row1_k = [10.0, 20.0, 30.0, 40.0];
     let row1_v = [50.0, 60.0, 70.0, 80.0];
-    kv.append_row(&row1_k, &row1_v)?; // offset kv_dim = 4 (NON nul)
+    kv.append_row(&row1_k, &row1_v)?; // offset kv_dim = 4 (NON-zero)
 
     let gpu_keys = read_f32(kv.keys());
     let gpu_values = read_f32(kv.values());
@@ -538,8 +538,8 @@ fn kv_append_writes_at_nonzero_offset() -> Result<()> {
     Ok(())
 }
 
-/// 1b.1 / R5 — overflow : capacité == prefill_len, puis append → `InferError`
-/// (pas de corruption silencieuse).
+/// 1b.1 / R5: overflow. Capacity == prefill_len, then append → `InferError`
+/// (no silent corruption).
 #[test]
 fn kv_overflow_at_capacity_errors() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -555,7 +555,7 @@ fn kv_overflow_at_capacity_errors() -> Result<()> {
     let row = vec![0.0_f32; kv_dim];
     assert!(
         kv.append_row(&row, &row).is_err(),
-        "append au-delà de la capacité doit échouer"
+        "append beyond the capacity must fail"
     );
     Ok(())
 }
@@ -568,15 +568,15 @@ fn full_attention_state_rejects_non_multiple_gqa() -> Result<()> {
     };
     assert!(
         state.full_attention(4, 3, 2, 8, false).is_err(),
-        "q_heads=3 non multiple de kv_heads=2 doit être rejeté"
+        "q_heads=3 not a multiple of kv_heads=2 must be rejected"
     );
     Ok(())
 }
 
 // --- 1b.2 : kernel d'attention decode single-query (attention_decode) ---
 
-/// Données pseudo-aléatoires déterministes dans `[-0.1, 0.1]` (pas de crate
-/// rand ; reproductible). Garde des produits scalaires modérés (softmax sain).
+/// Deterministic pseudo-random data in `[-0.1, 0.1]` (no rand crate;
+/// reproducible). Keeps the dot products moderate (healthy softmax).
 pub(super) fn pseudo(seed: usize) -> f32 {
     let x = (seed.wrapping_mul(2_654_435_761) ^ 0x9E37_79B9) % 1000;
     (x as f32 / 1000.0 - 0.5) * 0.2
@@ -618,7 +618,7 @@ fn gemma_tail_affine_weight(
     let values_per_word = 32 / bits;
     if !cols.is_multiple_of(values_per_word) {
         return Err(InferError::Dimension(format!(
-            "fixture affine cols={cols} non multiple de {values_per_word}"
+            "affine fixture cols={cols} not a multiple of {values_per_word}"
         )));
     }
     let packed_cols = cols / values_per_word;
@@ -776,14 +776,14 @@ fn run_gemma_dense_tail_case(case: GemmaTailCase) -> Result<()> {
     commit_and_wait(command_buffer)?;
 
     let gpu = read_f32(&out_buf);
-    // Near-tie documenté : l'oracle per-op garde RMSNorm et gelu_tanh côté CPU,
-    // alors que cette brique résidente les évalue dans Metal (réductions par
-    // threadgroup + fast-math `tanh`). Les écarts attendus restent au niveau ULP.
+    // Documented near-tie: the per-op oracle keeps RMSNorm and gelu_tanh on the
+    // CPU, whereas this resident brick evaluates them in Metal (per-threadgroup
+    // reductions + fast-math `tanh`). The expected gaps stay at the ULP level.
     assert_close_eps(&gpu, oracle.data(), 2.0e-5);
     Ok(())
 }
 
-/// Phase 1 Gemma : le tail dense résident reproduit l'oracle per-op générique.
+/// Gemma phase 1: the resident dense tail reproduces the generic per-op oracle.
 #[test]
 fn gemma_dense_tail_resident_matches_per_op_oracle() -> Result<()> {
     for case in [
@@ -884,14 +884,14 @@ fn run_gemma_moe_tail_case(case: GemmaMoeTailCase) -> Result<()> {
     commit_and_wait(command_buffer)?;
 
     let gpu = read_f32(&out_buf);
-    // Near-tie documenté : l'oracle per-op générique garde le routage MoE et
-    // GeGLU en CPU f32 ; le résident évalue top-k softmax, GeGLU tanh et RMSNorm
-    // dans Metal (fast-math + réductions threadgroup, scales/biases bf16).
+    // Documented near-tie: the generic per-op oracle keeps the MoE routing and
+    // GeGLU in CPU f32. The resident path evaluates top-k softmax, GeGLU tanh and
+    // RMSNorm in Metal (fast-math + threadgroup reductions, bf16 scales/biases).
     assert_close_eps(&gpu, oracle.data(), 5.0e-5);
     Ok(())
 }
 
-/// Phase 1b Gemma : le tail MoE routed résident reproduit l'oracle per-op.
+/// Gemma phase 1b: the resident routed MoE tail reproduces the per-op oracle.
 #[test]
 fn gemma_moe_tail_resident_matches_per_op_oracle() -> Result<()> {
     for case in [
@@ -928,7 +928,7 @@ fn gemma_moe_tail_resident_matches_per_op_oracle() -> Result<()> {
     Ok(())
 }
 
-/// Le tail parallèle Gemma 4 du decode résident reproduit la référence CPU.
+/// The Gemma 4 parallel tail of the resident decode reproduces the CPU reference.
 #[test]
 fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -1049,9 +1049,9 @@ fn gemma_parallel_tail_decode_resident_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Oracle CPU : réplique EXACTEMENT `cached_attention_one` (decoder.rs:2158) —
-/// GQA `kv_head = q_head / (q_heads/kv_heads)`, scale `1/√head_dim`, softmax
-/// causal sur `0..len`, somme pondérée des valeurs.
+/// CPU oracle: replicates `cached_attention_one` (decoder.rs:2158) EXACTLY:
+/// GQA `kv_head = q_head / (q_heads/kv_heads)`, scale `1/√head_dim`, causal
+/// softmax over `0..len`, weighted sum of the values.
 fn cpu_attention(
     q: &[f32],
     keys: &[f32],
@@ -1066,7 +1066,7 @@ fn cpu_attention(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "oracle CPU de test: tenseurs, dimensions et fenêtre doivent rester explicites"
+    reason = "CPU test oracle: tensors, dimensions and window must stay explicit"
 )]
 fn cpu_attention_windowed(
     q: &[f32],
@@ -1119,7 +1119,7 @@ fn cpu_attention_windowed(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "oracle CPU de test: tenseurs et paramètres RoPE doivent rester explicites"
+    reason = "CPU test oracle: tensors and RoPE parameters must stay explicit"
 )]
 fn cpu_rms_norm_rope_heads_at(
     input: &[f32],
@@ -1223,10 +1223,10 @@ fn run_gemma4_global_attention_decode_case(prefill_len: usize, seed: usize) -> R
         mean_abs += delta;
     }
     mean_abs /= gpu.len() as f32;
-    // Le chemin résident utilise fast-math Metal et une réduction SDPA GPU dont
-    // l'ordre diffère de l'oracle CPU. Les cas ci-dessous restent typiquement
-    // sous 1e-6 ; 1e-4/1e-5 laisse de la marge cross-GPU sans couvrir une erreur
-    // de position RoPE, de GQA ou de rope_dims (observée à >1e-2).
+    // The resident path uses Metal fast-math and a GPU SDPA reduction whose
+    // order differs from the CPU oracle. The cases below typically stay under
+    // 1e-6. 1e-4/1e-5 leaves cross-GPU margin without covering a RoPE position,
+    // GQA or rope_dims error (observed at >1e-2).
     assert!(
         max_abs <= 1.0e-4,
         "gemma4 global prefill={prefill_len} seed={seed}: max_abs={max_abs:e} > 1e-4"
@@ -1238,8 +1238,8 @@ fn run_gemma4_global_attention_decode_case(prefill_len: usize, seed: usize) -> R
     Ok(())
 }
 
-/// Phase 2a Gemma 4 : attention globale decode résidente avec `head_dim` réduit
-/// et RoPE partiel 0.25, KV seedé depuis un préfill court.
+/// Gemma 4 phase 2a: resident global decode attention with a reduced `head_dim`
+/// and partial RoPE 0.25, KV seeded from a short prefill.
 #[test]
 fn gemma4_global_attention_decode_resident_matches_per_op_oracle() -> Result<()> {
     for (prefill_len, seed) in [(1_usize, 3_usize), (4, 19), (9, 41)] {
@@ -1312,10 +1312,10 @@ fn run_gemma4_sliding_attention_decode_case(position: usize, seed: usize) -> Res
         .map(|(actual, expected)| (actual - expected).abs())
         .sum::<f32>()
         / gpu.len() as f32;
-    // La réduction Metal additionne les 256 composantes en arbre, tandis que
-    // l'oracle les additionne en série. Cette différence f32 atteint ~1e-5 sur
-    // les seeds ci-dessous ; 2e-4 (max) / 2e-5 (moyenne) couvre les near-ties
-    // cross-GPU sans masquer l'inclusion d'une ancienne ligne (écart > 1e-2).
+    // The Metal reduction sums the 256 components as a tree, while the oracle
+    // sums them serially. This f32 difference reaches ~1e-5 on the seeds below.
+    // 2e-4 (max) / 2e-5 (mean) covers the cross-GPU near-ties without hiding the
+    // inclusion of an old row (gap > 1e-2).
     assert!(
         max_abs <= 2.0e-4,
         "sliding position={position} seed={seed}: max_abs={max_abs:e}"
@@ -1338,7 +1338,7 @@ fn run_gemma4_sliding_attention_decode_case(position: usize, seed: usize) -> Res
     Ok(())
 }
 
-/// Phase 2b Gemma 4 : GQA, q/k norm, RoPE complet et KV plus long que la fenêtre.
+/// Gemma 4 phase 2b: GQA, q/k norm, full RoPE and a KV longer than the window.
 #[test]
 fn gemma4_sliding_attention_decode_resident_matches_windowed_oracle() -> Result<()> {
     for (position, seed) in [(1_usize, 5_usize), (4, 23), (8, 47)] {
@@ -1347,7 +1347,7 @@ fn gemma4_sliding_attention_decode_resident_matches_windowed_oracle() -> Result<
     Ok(())
 }
 
-/// `window_start=0` emprunte exactement le chemin historique flash/2-pass.
+/// `window_start=0` takes exactly the legacy flash/2-pass path.
 #[test]
 fn attention_decode_window_start_zero_is_byte_exact() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -1373,9 +1373,9 @@ fn attention_decode_window_start_zero_is_byte_exact() -> Result<()> {
     Ok(())
 }
 
-/// Non-régression Qwen : head_dim/RoPE uniformes (`rope_dims=head_dim`) sur le
-/// chemin full-attn résident. Avec une seule ligne KV, softmax vaut exactement 1,
-/// donc le contexte doit être byte-identique à l'oracle.
+/// Qwen non-regression: uniform head_dim/RoPE (`rope_dims=head_dim`) on the
+/// resident full-attn path. With a single KV row, softmax is exactly 1, so the
+/// context must be byte-identical to the oracle.
 #[test]
 fn qwen_uniform_attention_decode_resident_is_byte_exact_single_key() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -1407,9 +1407,9 @@ fn qwen_uniform_attention_decode_resident_is_byte_exact_single_key() -> Result<(
     Ok(())
 }
 
-/// Différentiel GPU vs CPU pour une longueur de KV donnée, sur les dimensions
-/// RÉELLES Qwen3.6-35B-A3B full-attn (q=16, kv=2, hd=256). Tolérance numérique
-/// (le kernel change l'ordre de réduction f32 du produit scalaire — réserve E).
+/// GPU vs CPU differential for a given KV length, on the REAL dimensions of
+/// Qwen3.6-35B-A3B full-attn (q=16, kv=2, hd=256). Numerical tolerance (the
+/// kernel changes the f32 reduction order of the dot product, reserve E).
 fn run_attention_case(len: usize) -> Result<()> {
     run_attention_case_with_dims(len, 16, 2, 256)
 }
@@ -1444,10 +1444,10 @@ fn run_attention_case_with_dims(
         sum_abs += delta;
     }
     let mean_abs = sum_abs / gpu.len() as f32;
-    // Résidus mesurés (Apple GPU, ce matériel) : len=1 → 0 (bit-exact) ;
-    // len=64 → max 7.5e-9 ; len=257 → max 4.7e-9. Seuls l'ordre de réduction
-    // f32 du produit scalaire diffère du CPU (réserve E). Bornes ci-dessous =
-    // garde-fou de régression (≈4 ordres sous un vrai bug), robuste cross-GPU.
+    // Measured residuals (Apple GPU, this hardware): len=1 → 0 (bit-exact);
+    // len=64 → max 7.5e-9; len=257 → max 4.7e-9. Only the f32 reduction order
+    // of the dot product differs from the CPU (reserve E). The bounds below are a
+    // regression guard (≈4 orders below a real bug), robust across GPUs.
     assert!(max_abs <= 1.0e-4, "len={len}: max_abs={max_abs:e} > 1e-4");
     assert!(
         mean_abs <= 1.0e-5,
@@ -1456,9 +1456,9 @@ fn run_attention_case_with_dims(
     Ok(())
 }
 
-/// Même différentiel que `run_attention_case`, mais avec KV résident bf16. L'oracle
-/// CPU lit des K/V arrondis bf16, donc l'écart toléré couvre seulement l'ordre de
-/// réduction GPU/CPU et le fast-math de l'exponentielle.
+/// Same differential as `run_attention_case`, but with resident bf16 KV. The
+/// CPU oracle reads bf16-rounded K/V, so the tolerated gap covers only the
+/// GPU/CPU reduction order and the exponential's fast-math.
 fn run_attention_case_bf16(len: usize) -> Result<()> {
     run_attention_case_bf16_with_dims(len, 16, 2, 256)
 }
@@ -1514,13 +1514,13 @@ fn run_attention_case_bf16_with_dims(
     Ok(())
 }
 
-/// Microbench AUTONOME du kernel `attention_decode` (SDPA résident decode) aux
-/// dimensions réelles 35B full-attn (q16/kv2/hd256) puis 27B (q24/kv4/hd256),
-/// pour chaque format de KV, à plusieurs longueurs de KV,
-/// SANS prefill (KV synthétique seedé) → itération en secondes, pas 34 min.
-/// Mesure ms/appel et **GB/s effectif** (octets K+V UNIQUES lus une fois ;
-/// le déficit GQA gonfle le trafic réel mais on veut la lecture unique).
-/// Activé par `SARAGOSSA_RUST_BENCH_SDPA` ; `SARAGOSSA_RUST_FLASH_SDPA=0` = kernel naïf. Run :
+/// STANDALONE microbench of the `attention_decode` kernel (resident decode SDPA)
+/// at the real 35B full-attn dimensions (q16/kv2/hd256) then 27B (q24/kv4/hd256),
+/// for each KV format, at several KV lengths,
+/// WITHOUT prefill (seeded synthetic KV) → iteration in seconds, not 34 min.
+/// Measures ms/call and **effective GB/s** (UNIQUE K+V bytes read once;
+/// the GQA deficit inflates the real traffic but we want the unique read).
+/// Enabled by `SARAGOSSA_RUST_BENCH_SDPA`; `SARAGOSSA_RUST_FLASH_SDPA=0` = naive kernel. Run:
 /// `SARAGOSSA_RUST_BENCH_SDPA=1 cargo test --release -p saragossa attention_decode_bench -- --nocapture`
 #[test]
 fn attention_decode_bench() -> Result<()> {
@@ -1567,7 +1567,7 @@ fn attention_decode_bench() -> Result<()> {
                     let _ = kv.attention_decode(&q_data)?;
                 }
                 let ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-                // Bits K+V stockés par valeur, échelles (64 bits pour 64 valeurs) comprises.
+                // K+V bits stored per value, scales (64 bits for 64 values) included.
                 let bits = |encoding: super::kv_quant::KvEncoding| match encoding.bits() {
                     Some(bits) => bits + 1,
                     None if format == KvFormat::F32 => 32,
@@ -1586,25 +1586,25 @@ fn attention_decode_bench() -> Result<()> {
     Ok(())
 }
 
-/// SDPA 2-passes split-K (len ≥ seuil 2048) vs CPU — len=4096 (blocks=32).
+/// 2-pass split-K SDPA (len ≥ threshold 2048) vs CPU: len=4096 (blocks=32).
 #[test]
 fn attention_decode_2pass_matches_cpu_len4096() -> Result<()> {
     run_attention_case(4096)
 }
 
-/// C1B — SDPA 2-passes split-K avec KV bf16 vs oracle CPU bf16.
+/// C1B: 2-pass split-K SDPA with bf16 KV vs the bf16 CPU oracle.
 #[test]
 fn attention_decode_2pass_bf16_matches_cpu_len4096() -> Result<()> {
     run_attention_case_bf16(4096)
 }
 
-/// SDPA 2-passes vs CPU — len=8193 (impair, blocks=64, dernier bloc partiel).
+/// 2-pass SDPA vs CPU: len=8193 (odd, blocks=64, last block partial).
 #[test]
 fn attention_decode_2pass_matches_cpu_len8193() -> Result<()> {
     run_attention_case(8193)
 }
 
-/// SDPA 2-passes vs CPU — len=33000 (≈32k, blocks=256), cas cible long-contexte.
+/// 2-pass SDPA vs CPU: len=33000 (≈32k, blocks=256), long-context target case.
 #[test]
 fn attention_decode_2pass_matches_cpu_len33000() -> Result<()> {
     run_attention_case(33000)
@@ -1640,33 +1640,33 @@ fn attention_decode_2pass_d128_bf16_matches_cpu_len33000() -> Result<()> {
     run_attention_case_bf16_with_dims(33000, 32, 4, 128)
 }
 
-/// 1b.2 / R5 — len=1 (la requête n'attend qu'elle-même : softmax d'un seul
-/// score = 1 → contexte = la valeur du token courant).
+/// 1b.2 / R5: len=1 (the query attends only to itself: softmax of a single
+/// score = 1 → context = the current token's value).
 #[test]
 fn attention_decode_matches_cpu_len1() -> Result<()> {
     run_attention_case(1)
 }
 
-/// 1b.2 — len=64 (cas nominal court).
+/// 1b.2: len=64 (short nominal case).
 #[test]
 fn attention_decode_matches_cpu_len64() -> Result<()> {
     run_attention_case(64)
 }
 
-/// C1B — SDPA single-pass flash avec KV bf16 vs oracle CPU bf16.
+/// C1B: single-pass flash SDPA with bf16 KV vs the bf16 CPU oracle.
 #[test]
 fn attention_decode_bf16_matches_cpu_len64() -> Result<()> {
     run_attention_case_bf16(64)
 }
 
-/// 1b.2 / R5 — len=257 : AU-DELÀ du plafond `seq ≤ 256` du kernel de prefill ;
-/// prouve que le kernel decode gère un KV non borné (scores en device-scratch).
+/// 1b.2 / R5: len=257, BEYOND the `seq ≤ 256` ceiling of the prefill kernel.
+/// Proves the decode kernel handles an unbounded KV (scores in device scratch).
 #[test]
 fn attention_decode_matches_cpu_len257() -> Result<()> {
     run_attention_case(257)
 }
 
-// --- Micro-jalon R3/R1 : mécaniques du chaînage 40-couches (réserves Codex) ---
+// --- Micro-milestone R3/R1: mechanics of the 40-layer chaining (Codex reserves) ---
 
 fn enc_scale(
     encoder: &metal::ComputeCommandEncoderRef,
@@ -1700,13 +1700,13 @@ fn enc_add(
     dispatch(encoder, pipeline, n);
 }
 
-/// R3 — append device-side (écriture à un OFFSET par un dispatch) PUIS lecture
-/// par le dispatch SUIVANT dans le MÊME compute encoder = correct SANS barrière
-/// explicite : le hazard-tracking Metal par défaut (ressources tracked,
-/// StorageModeShared) ordonne la lecture après l'écriture. Mime exactement
-/// l'append KV[len] device-side puis l'attention qui lit KV[0..=len] (le cas
-/// signalé par Codex pour 1c). À exécuter avec `MTL_DEBUG_LAYER=1` (Metal API
-/// Validation) → aucune erreur attendue.
+/// R3: device-side append (write at an OFFSET by one dispatch) THEN read by
+/// the NEXT dispatch in the SAME compute encoder is correct WITHOUT an explicit
+/// barrier: the default Metal hazard tracking (tracked resources,
+/// StorageModeShared) orders the read after the write. Mimics exactly the
+/// device-side KV[len] append followed by the attention that reads KV[0..=len]
+/// (the case Codex flagged for 1c). Run with `MTL_DEBUG_LAYER=1` (Metal API
+/// Validation) → no error expected.
 #[test]
 fn resident_device_append_then_read_same_encoder() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -1716,7 +1716,7 @@ fn resident_device_append_then_read_same_encoder() -> Result<()> {
     let add_pipeline = build_pipeline(state.device(), "resident_add_f32");
     let width = 4;
     let capacity_rows = 3;
-    let append_row = 1; // offset NON nul (16 octets)
+    let append_row = 1; // NON-zero offset (16 bytes)
 
     let kv = state.persistent(capacity_rows * width, GpuElement::F32)?;
     let row0 = [1.0_f32, 2.0, 3.0, 4.0];
@@ -1731,15 +1731,15 @@ fn resident_device_append_then_read_same_encoder() -> Result<()> {
     let queue = state.device().new_command_queue();
     let command_buffer = queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
-    // dispatch 1 (APPEND) : kv[append_row] = src * scale (écriture device à offset).
+    // dispatch 1 (APPEND): kv[append_row] = src * scale (device write at an offset).
     encoder.set_compute_pipeline_state(&scale_pipeline);
     encoder.set_buffer(0, Some(src.buffer()), 0);
     encoder.set_buffer(1, Some(kv.buffer()), offset);
     set_f32(encoder, 2, scale);
     set_u32(encoder, 3, width as u32);
     dispatch(encoder, &scale_pipeline, width);
-    // dispatch 2 (LECTURE) : result = kv[append_row] + kv[0] — lit la ligne juste
-    // écrite par le dispatch précédent, dans le MÊME encoder, sans barrière.
+    // dispatch 2 (READ): result = kv[append_row] + kv[0]. Reads the row just
+    // written by the previous dispatch, in the SAME encoder, without a barrier.
     encoder.set_compute_pipeline_state(&add_pipeline);
     encoder.set_buffer(0, Some(kv.buffer()), offset);
     encoder.set_buffer(1, Some(kv.buffer()), 0);
@@ -1761,12 +1761,12 @@ fn resident_device_append_then_read_same_encoder() -> Result<()> {
     Ok(())
 }
 
-/// R1 — drop d'un scratch en fin de « couche » + REUSE du slot par la couche
-/// suivante AVANT la fin GPU, dans UN encoder = correct (==CPU). Le pool POSSÈDE
-/// le buffer (drop = libère le slot, ne désalloue pas) ; les 4 dispatches sur le
-/// buffer réutilisé sont ordonnés par le hazard-tracking → la valeur de la
-/// couche 0 (lue par son `add`) n'est pas clobbée par le `scale` de la couche 1.
-/// C'est la mécanique EXACTE de l'assemblage 40-couches (BLOQUANT 3 Codex).
+/// R1: dropping a scratch at the end of a "layer" + REUSE of the slot by the
+/// next layer BEFORE the GPU finishes, in ONE encoder, is correct (==CPU). The
+/// pool OWNS the buffer (drop = frees the slot, does not deallocate). The 4
+/// dispatches on the reused buffer are ordered by hazard tracking → the value
+/// of layer 0 (read by its `add`) is not clobbered by the `scale` of layer 1.
+/// This is the EXACT mechanic of the 40-layer assembly (Codex BLOCKER 3).
 #[test]
 fn resident_scratch_drop_reuse_within_one_encoder() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -1788,7 +1788,7 @@ fn resident_scratch_drop_reuse_within_one_encoder() -> Result<()> {
     let command_buffer = queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
 
-    // Couche 0 : tmp0 = x*scale0 ; acc += tmp0 ; DROP tmp0 (slot libéré).
+    // Layer 0: tmp0 = x*scale0 ; acc += tmp0 ; DROP tmp0 (slot released).
     {
         let tmp0 = pool.lease(n, GpuElement::F32)?;
         enc_scale(
@@ -1808,18 +1808,14 @@ fn resident_scratch_drop_reuse_within_one_encoder() -> Result<()> {
             n,
         );
     }
-    assert_eq!(
-        pool.slot_count(),
-        1,
-        "un seul slot physique après la couche 0"
-    );
+    assert_eq!(pool.slot_count(), 1, "a single physical slot after layer 0");
 
-    // Couche 1 : tmp1 REUSE le slot de tmp0 (même buffer) ; tmp1 = x*scale1 ; acc += tmp1.
+    // Layer 1: tmp1 REUSES the slot of tmp0 (same buffer) ; tmp1 = x*scale1 ; acc += tmp1.
     let tmp1 = pool.lease(n, GpuElement::F32)?;
     assert_eq!(
         pool.slot_count(),
         1,
-        "le slot est RÉUTILISÉ (aucune nouvelle alloc)"
+        "the slot is REUSED (no new allocation)"
     );
     enc_scale(
         encoder,
@@ -1841,7 +1837,7 @@ fn resident_scratch_drop_reuse_within_one_encoder() -> Result<()> {
     encoder.end_encoding();
     command_buffer.commit();
     command_buffer.wait_until_completed();
-    drop(tmp1); // après le wait
+    drop(tmp1); // after the wait
 
     let got = read_f32(&acc);
     for (idx, value) in got.iter().enumerate() {
@@ -1856,10 +1852,11 @@ fn resident_scratch_drop_reuse_within_one_encoder() -> Result<()> {
 
 // --- 1c.1b / BLOQUANT 1 : gate q_proj (split q/gate GPU + attn_gate) ---
 
-/// `split_q_gate` GPU == `split_attention_gate` CPU (decoder.rs) : désinterleave
-/// la projection q_proj gated `[2·q_dim]` (layout par tête `[q | gate]`) sur les
-/// dimensions RÉELLES (16 têtes, head_dim 256). Bit-exact (pur gather, aucune
-/// arithmétique flottante). Sans lui, 1c devrait relire q/gate sur CPU au milieu.
+/// GPU `split_q_gate` == CPU `split_attention_gate` (decoder.rs): deinterleaves
+/// the gated q_proj projection `[2·q_dim]` (per-head layout `[q | gate]`) on the
+/// REAL dimensions (16 heads, head_dim 256). Bit-exact (pure gather, no
+/// floating-point arithmetic). Without it, 1c would have to read q/gate back on
+/// the CPU in the middle.
 #[test]
 fn split_q_gate_matches_cpu() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -1879,22 +1876,22 @@ fn split_q_gate_matches_cpu() -> Result<()> {
         cpu_q.extend_from_slice(&proj[base..base + head_dim]);
         cpu_gate.extend_from_slice(&proj[base + head_dim..base + 2 * head_dim]);
     }
-    assert_eq!(gpu_q, cpu_q, "q désinterleavé != split_attention_gate");
+    assert_eq!(gpu_q, cpu_q, "deinterleaved q != split_attention_gate");
     assert_eq!(
         gpu_gate, cpu_gate,
-        "gate désinterleavé != split_attention_gate"
+        "deinterleaved gate != split_attention_gate"
     );
     Ok(())
 }
 
-/// `apply_attn_gate` GPU == `ctx · σ(gate)` CPU (le gate de sortie full-attn,
-/// appliqué après l'attention). Tolérance (fast-math exp vs std exp).
+/// GPU `apply_attn_gate` == CPU `ctx · σ(gate)` (the full-attn output gate,
+/// applied after the attention). Tolerance (fast-math exp vs std exp).
 #[test]
 fn apply_attn_gate_matches_cpu() -> Result<()> {
     let Some(state) = try_state()? else {
         return Ok(());
     };
-    let n = 4096; // q_dim réel Qwen3.6 full-attn
+    let n = 4096; // real Qwen3.6 full-attn q_dim
     let ctx: Vec<f32> = (0..n).map(|i| (i as f32 % 7.0 - 3.0) * 0.1).collect();
     let gate: Vec<f32> = (0..n).map(|i| (i as f32 % 5.0 - 2.0) * 0.5).collect();
     let gpu = state.apply_attn_gate(&ctx, &gate)?;
@@ -1910,8 +1907,8 @@ fn apply_attn_gate_matches_cpu() -> Result<()> {
 
 // --- 1c.2 : RoPE-decode position-aware + append KV device-side ---
 
-/// `rms_norm_rope_decode` GPU == rms_norm+RoPE CPU À LA POSITION du token (pas
-/// l'index de ligne — le kernel de prefill roterait à 0). Reproduit
+/// GPU `rms_norm_rope_decode` == CPU rms_norm+RoPE AT the token's POSITION (not
+/// the row index: the prefill kernel would rotate at 0). Reproduces
 /// `rms_norm_rope_heads_at` (decoder.rs).
 #[test]
 fn rms_norm_rope_decode_matches_cpu() -> Result<()> {
@@ -1919,7 +1916,7 @@ fn rms_norm_rope_decode_matches_cpu() -> Result<()> {
         return Ok(());
     };
     let (num_heads, head_dim) = (2, 8);
-    // rope_dims 8 = RoPE plein ; 4 = partiel (cas 35B hybride, rope_dims < head_dim).
+    // rope_dims 8 = full RoPE; 4 = partial (hybrid 35B case, rope_dims < head_dim).
     for rope_dims in [8_usize, 4] {
         let dim = num_heads * head_dim;
         let position = 5;
@@ -1970,9 +1967,9 @@ fn rms_norm_rope_decode_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// `encode_append_kv` (device-side, offset) == append CPU : la ligne K/V du token
-/// courant atterrit à `KV[len]` sans clobber `KV[0]`, et `len` avance. Metal API
-/// Validation activée.
+/// `encode_append_kv` (device-side, offset) == CPU append: the K/V row of the
+/// current token lands at `KV[len]` without clobbering `KV[0]`, and `len`
+/// advances. Metal API Validation enabled.
 #[test]
 fn encode_append_kv_device_matches_cpu() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -2001,13 +1998,13 @@ fn encode_append_kv_device_matches_cpu() -> Result<()> {
 
     let gpu_keys = read_f32(kv.keys());
     let gpu_values = read_f32(kv.values());
-    assert_eq!(&gpu_keys[0..kv_dim], &row0[..], "K row0 clobbé");
+    assert_eq!(&gpu_keys[0..kv_dim], &row0[..], "K row0 clobbered");
     assert_eq!(
         &gpu_keys[kv_dim..2 * kv_dim],
         &k_data[..],
         "K row1 device append"
     );
-    assert_eq!(&gpu_values[0..kv_dim], &row0[..], "V row0 clobbé");
+    assert_eq!(&gpu_values[0..kv_dim], &row0[..], "V row0 clobbered");
     assert_eq!(
         &gpu_values[kv_dim..2 * kv_dim],
         &v_data[..],
@@ -2016,8 +2013,8 @@ fn encode_append_kv_device_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// C1B — `encode_append_kv` f32→bf16 écrit la ligne device au bon offset et
-/// arrondit exactement comme le seed CPU bf16.
+/// C1B: `encode_append_kv` f32→bf16 writes the device row at the right offset
+/// and rounds exactly like the CPU bf16 seed.
 #[test]
 fn encode_append_kv_device_bf16_roundtrip() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -2063,12 +2060,12 @@ fn encode_append_kv_device_bf16_roundtrip() -> Result<()> {
     Ok(())
 }
 
-/// Rotation de K fusionnée à l'append (F8c) == rotation seule puis append,
-/// bit à bit, en KV f32 et bf16, aux dimensions réelles (head_dim 64, 128 et
-/// 256, RoPE complète ou partielle), sur une arène rebasée (F6, lignes
-/// stockées et non absolues) remplie jusqu'à sa capacité ; l'append suivant
-/// déborde. Le kill-switch replie sans rien encoder. La référence emploie
-/// le kernel decode courant, qui partage son corps avec l’append.
+/// K rotation fused into the append (F8c) == rotation alone then append,
+/// bit for bit, in f32 and bf16 KV, at the real dimensions (head_dim 64, 128
+/// and 256, full or partial RoPE), on a rebased arena (F6, stored rather than
+/// absolute rows) filled to capacity; the next append overflows. The
+/// kill-switch falls back without encoding anything. The reference uses the
+/// current decode kernel, which shares its body with the append.
 #[test]
 fn rope_append_kv_matches_rope_then_append_bitwise() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -2138,7 +2135,7 @@ fn rope_append_kv_matches_rope_then_append_bitwise() -> Result<()> {
                         &frequencies,
                     )
                 })?;
-                assert!(hit, "{label}: append fusionné attendu");
+                assert!(hit, "{label}: fused append expected");
                 let fallback = crate::runtime_flags::with_rope_append_kv_override(false, || {
                     split.encode_rope_append_kv(
                         encoder,
@@ -2151,7 +2148,7 @@ fn rope_append_kv_matches_rope_then_append_bitwise() -> Result<()> {
                         &frequencies,
                     )
                 })?;
-                assert!(!fallback, "{label}: kill-switch ignoré");
+                assert!(!fallback, "{label}: kill-switch ignored");
                 state.encode_rms_norm_rope_decode_with_offset(
                     encoder,
                     k_in.buffer(),
@@ -2201,20 +2198,20 @@ fn rope_append_kv_matches_rope_then_append_bitwise() -> Result<()> {
             encoder.end_encoding();
             assert!(
                 overflow.is_err(),
-                "{label}: append au-delà de la capacité accepté"
+                "{label}: append beyond the capacity accepted"
             );
             assert_eq!(
                 fused.len(),
                 base + capacity,
-                "{label}: len avancé sur overflow"
+                "{label}: len advanced on overflow"
             );
         }
     }
     Ok(())
 }
 
-/// Encode le kernel de rotation d'avant la factorisation de son corps
-/// (référence figée), avec les liaisons de `encode_rms_norm_rope_decode_param`.
+/// Encodes the rotation kernel as it was before its body was factored out
+/// (frozen reference), with the bindings of `encode_rms_norm_rope_decode_param`.
 pub(super) fn encode_legacy_rope(
     encoder: &metal::ComputeCommandEncoderRef,
     pipeline: &ComputePipelineState,
@@ -2224,7 +2221,7 @@ pub(super) fn encode_legacy_rope(
     dims: &FullAttnLayerDims,
 ) -> Result<()> {
     let to_u32 = |value: usize| {
-        u32::try_from(value).map_err(|_| InferError::Dimension("rope hors u32".to_string()))
+        u32::try_from(value).map_err(|_| InferError::Dimension("rope out of u32 range".to_string()))
     };
     let packed = [
         to_u32(dims.kv_heads)?,
@@ -2261,7 +2258,7 @@ pub(super) fn encode_legacy_rope(
     Ok(())
 }
 
-/// Kernel figé avant F8c : témoin négatif de la dérive aux positions longues.
+/// Kernel frozen before F8c: negative control for the drift at long positions.
 pub(crate) const LEGACY_ROPE_DECODE_KERNEL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2316,11 +2313,11 @@ kernel void rms_norm_rope_heads_decode_f32(
 }
 "#;
 
-/// Oracle BIT-EXACT dé-fusion du gate o_proj (gate E2.2 light-batch) :
-/// `attn_gate` (ctx · σ(gate)) suivi du qmv == le kernel FUSIONNÉ
-/// `affine_qmv_gated_input_fast` (chemin solo prod de l'o_proj), en bits —
-/// l'expression sigmoïde est identique dans les deux kernels, compilés avec les
-/// mêmes options fast-math.
+/// BIT-EXACT oracle for un-fusing the o_proj gate (E2.2 light-batch gate):
+/// `attn_gate` (ctx · σ(gate)) followed by the qmv == the FUSED kernel
+/// `affine_qmv_gated_input_fast` (production solo path of the o_proj), in bits.
+/// The sigmoid expression is identical in both kernels, compiled with the same
+/// fast-math options.
 #[test]
 fn attn_gate_then_qmv_bitwise_matches_fused_gated_o_proj() -> Result<()> {
     let Some(mut state) = try_state()? else {
@@ -2395,7 +2392,7 @@ fn attn_gate_then_qmv_bitwise_matches_fused_gated_o_proj() -> Result<()> {
         assert_eq!(
             fused,
             Some(out_dim),
-            "le chemin o_proj fusionné doit s'appliquer en {bits} bits"
+            "the fused o_proj path must apply at {bits} bits"
         );
         state.encode_attn_gate(
             encoder,
@@ -2423,14 +2420,14 @@ fn attn_gate_then_qmv_bitwise_matches_fused_gated_o_proj() -> Result<()> {
             assert_eq!(
                 a.to_bits(),
                 b.to_bits(),
-                "o_proj gated {bits} bits: bits divergents à l'index {idx} (split={a:e} fused={b:e})"
+                "o_proj gated {bits} bits: bits differ at index {idx} (split={a:e} fused={b:e})"
             );
         }
     }
     Ok(())
 }
 
-// --- Positions GPU (RoPE / append KV / SDPA lus dans `ctrl[slot]`) ---
+// --- GPU positions (RoPE / KV append / SDPA read from `ctrl[slot]`) ---
 
 #[test]
 fn gpu_position_templates_follow_ctrl_and_clamp_to_host_bound() -> Result<()> {
@@ -2438,7 +2435,7 @@ fn gpu_position_templates_follow_ctrl_and_clamp_to_host_bound() -> Result<()> {
     let templates = gpu_position_templates(4, 2, 128, 64, 6, 2, 0)?;
     assert_eq!(templates.len(), 8);
     let blocks = |len| super::utils::sdpa_2pass_blocks(len) as u32;
-    // ctrl = 5 : ligne r rotée à 5+r, SDPA sur 5+r+1 lignes.
+    // ctrl = 5: row r rotated at 5+r, SDPA over 5+r+1 rows.
     assert_eq!(
         gpu_position_params_cpu(&templates, 5),
         vec![
@@ -2452,7 +2449,7 @@ fn gpu_position_templates_follow_ctrl_and_clamp_to_host_bound() -> Result<()> {
             [4, 2, 7, blocks(8)],
         ]
     );
-    // ctrl hors contrat : borné à max_position (jamais au-delà de la capacité).
+    // ctrl outside the contract: clamped to max_position (never beyond the capacity).
     let clamped = gpu_position_params_cpu(&templates, u32::MAX);
     assert_eq!(clamped[0][3], 6);
     assert_eq!(clamped[2][3], 7);
@@ -2490,7 +2487,7 @@ fn gpu_position_preconditions_reject_unsupported_and_capacity() {
                 check_gpu_position_rows(64, 256, element, window, 4, rows),
                 Err(InferError::Config(_))
             ),
-            "{element:?} window={window} rows={rows} doit être refusé (repli)"
+            "{element:?} window={window} rows={rows} must be rejected (fallback)"
         );
     }
 }
@@ -2513,8 +2510,8 @@ struct PositionCycleBuffers<'a> {
     ctx: &'a [ScratchLease],
 }
 
-/// Une couche réduite à RoPE q/k + append + SDPA sur `POS_ROWS` lignes, en
-/// position hôte (`gpu == None`, base `base`) ou GPU (`ctrl`).
+/// A layer reduced to RoPE q/k + append + SDPA over `POS_ROWS` rows, with
+/// host position (`gpu == None`, base `base`) or GPU position (`ctrl`).
 fn encode_position_cycle(
     state: &DecodeResidentState,
     encoder: &metal::ComputeCommandEncoderRef,
@@ -2584,10 +2581,10 @@ pub(super) fn lease_with(state: &DecodeResidentState, data: &[f32]) -> Result<Sc
     Ok(lease)
 }
 
-/// Deux cycles de 2 lignes : cycle 1 à `P`, rejet simulé (position `P+1`,
-/// réécriture de la ligne `P+1`), cycle 2 à `P+1`. Chemin hôte = 2 command
-/// buffers avec `truncate` ; chemin GPU = 1 command buffer, `ctrl` modifié par
-/// un blit entre les cycles, `len` hôte volontairement faux (0).
+/// Two cycles of 2 rows: cycle 1 at `P`, simulated rejection (position `P+1`,
+/// rewrite of row `P+1`), cycle 2 at `P+1`. Host path = 2 command buffers with
+/// `truncate`; GPU path = 1 command buffer, `ctrl` modified by a blit between
+/// the cycles, host `len` deliberately wrong (0).
 fn run_gpu_position_case(
     state: &DecodeResidentState,
     prefix: usize,
@@ -2661,7 +2658,7 @@ fn run_gpu_position_case(
         ctx: &ctx[(path * 2 + cycle) * POS_ROWS..(path * 2 + cycle + 1) * POS_ROWS],
     };
 
-    // Référence : positions hôte, rejet = truncate(P+1) entre les cycles.
+    // Reference: host positions, rejection = truncate(P+1) between the cycles.
     for (cycle, base) in [(0, prefix), (1, prefix + 1)] {
         kv_host.truncate(base)?;
         let command_buffer = state.queue().new_command_buffer();
@@ -2671,7 +2668,7 @@ fn run_gpu_position_case(
         commit_and_wait(command_buffer)?;
     }
 
-    // Position GPU : un seul command buffer, aucun readback intermédiaire.
+    // GPU position: a single command buffer, no intermediate readback.
     let ctrl = state.scratch().lease(2, GpuElement::U32)?;
     write_u32_at(
         ctrl.tensor(),
@@ -2725,7 +2722,7 @@ fn run_gpu_position_case(
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
 
-    assert_eq!(kv_gpu.len(), 0, "len hôte inchangé en position GPU");
+    assert_eq!(kv_gpu.len(), 0, "host len unchanged with GPU position");
     for (host, gpu) in ctx_host.iter().zip(ctx_gpu) {
         assert_close_eps(&read_f32(gpu.tensor()), &read_f32(host.tensor()), 0.0);
     }
@@ -2755,15 +2752,15 @@ fn run_gpu_position_case(
         assert_eq!(
             &params[index * 64..index * 64 + 4],
             entry,
-            "params entrée {index}"
+            "params input {index}"
         );
     }
     Ok(())
 }
 
-/// Chemin en lignes fusionné (`rows.rs`) contre la boucle par ligne sur `ROWS`
-/// lignes : RoPE q/k, append KV et attention. Mêmes kernels mono-ligne repris
-/// dans le même ordre → égalité bit à bit des contextes et du KV.
+/// Fused row-wise path (`rows.rs`) against the per-row loop over `ROWS` rows:
+/// RoPE q/k, KV append and attention. Same single-row kernels reused in the
+/// same order → bit-for-bit equality of the contexts and the KV.
 fn run_rows_fused_case(
     state: &DecodeResidentState,
     prefix: usize,
@@ -2790,7 +2787,7 @@ fn run_rows_fused_case(
     let mut kv_fused = make_kv()?;
     assert!(
         kv_fused.rows_fused_supported(),
-        "préconditions du chemin en lignes"
+        "preconditions of the row-wise path"
     );
 
     let q_norm = lease_with(
@@ -2824,7 +2821,7 @@ fn run_rows_fused_case(
             .collect::<Vec<_>>(),
     )?;
 
-    // Référence : boucle par ligne (kernels mono-ligne).
+    // Reference: per-row loop (single-row kernels).
     let q_roped = state.scratch().lease(q_dim, GpuElement::F32)?;
     let k_roped = state.scratch().lease(kv_dim, GpuElement::F32)?;
     let scores = state.scratch().lease(POS_Q * capacity, GpuElement::F32)?;
@@ -2875,7 +2872,7 @@ fn run_rows_fused_case(
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
 
-    // Chemin en lignes : un dispatch par étape.
+    // Row-wise path: one dispatch per stage.
     let kernels = state.rows_kernels()?;
     let q_rows = state.scratch().lease(rows * q_dim, GpuElement::F32)?;
     let k_rows = state.scratch().lease(rows * kv_dim, GpuElement::F32)?;
@@ -2939,7 +2936,7 @@ fn run_rows_fused_case(
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
 
-    assert_eq!(kv_fused.len(), prefix + rows, "len après append en lignes");
+    assert_eq!(kv_fused.len(), prefix + rows, "len after row-wise append");
     assert_eq!(kv_loop.len(), prefix + rows);
     let fused_ctx = read_f32(ctx_rows.tensor());
     for (row, expected) in ctx_loop.iter().enumerate() {
@@ -2951,7 +2948,7 @@ fn run_rows_fused_case(
     if format.is_quantized() {
         assert!(
             kv_quant_bytes(&kv_fused)? == kv_quant_bytes(&kv_loop)?,
-            "{format:?}: KV en lignes ≠ boucle"
+            "{format:?}: row-wise KV != loop"
         );
         return Ok(());
     }
@@ -2970,16 +2967,16 @@ fn run_rows_fused_case(
     Ok(())
 }
 
-/// Oracle O1 de l'attention full en lignes (RoPE q/k, append KV, flash ou
-/// 2-passes, hors préfixe NAX) : bits de la boucle par ligne pour R = 1..9,
-/// KV f32, bf16 et quantifiés, de part et d'autre du seuil 2-passes.
+/// O1 oracle of row-wise full attention (RoPE q/k, KV append, flash or
+/// 2-pass, outside the NAX prefix): bits of the per-row loop for R = 1..9,
+/// f32, bf16 and quantized KV, on both sides of the 2-pass threshold.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_rows_fused_matches_row_loop_all_rows() -> Result<()> {
     full_attn_rows_fused_matches_row_loop_all_rows_body()
 }
 
-/// Poids affine u4 gs64 synthétique `[out_dim, in_dim]`, résolu sur `executor`.
+/// Synthetic affine u4 gs64 weight `[out_dim, in_dim]`, resolved on `executor`.
 fn dense_layer_u4(
     executor: &MetalExecutor,
     out_dim: usize,
@@ -3011,30 +3008,29 @@ fn dense_layer_u4(
     executor.resolve_linear_weight_buffers(&crate::LinearWeight::AffineQuantized(weight), label)
 }
 
-/// Oracle O1 d'une couche full-attn dense (27B : hidden 5120, 24/4 têtes de
-/// 256, gate de sortie, QKV concaténé) : la ligne `r` de
-/// `encode_full_attn_dense_layer_rows` (norme d'entrée, QKV, RoPE, append,
-/// attention, o_proj, queue dense) contre `encode_full_attn_dense_layer` pas
-/// par pas, en bits, R = 1..9, skinny coupé. Couvre la condition de miroir de
-/// la norme fusionnée au QKV dans `encode_full_attn_dense_layer_rows_impl`.
+/// O1 oracle of a dense full-attn layer (27B: hidden 5120, 24/4 heads of 256,
+/// output gate, concatenated QKV): row `r` of
+/// `encode_full_attn_dense_layer_rows` (input norm, QKV, RoPE, append,
+/// attention, o_proj, dense tail) against `encode_full_attn_dense_layer` step
+/// by step, in bits, R = 1..9, skinny off. Covers the mirror condition of the
+/// norm fused into the QKV in `encode_full_attn_dense_layer_rows_impl`.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_dense_layer_rows_matches_mono_bits() -> Result<()> {
     dense_layer_rows_vs_mono(false)
 }
 
-/// Même oracle en vérification greedy stricte : skinny au seuil par défaut,
-/// matmuls de 3 lignes et plus servis par le qmv-T (engagement vérifié).
+/// Same oracle in strict greedy verification: skinny at the default threshold,
+/// matmuls of 3 rows and more served by the qmv-T (engagement verified).
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_dense_layer_rows_strict_qmvt_matches_mono_bits() -> Result<()> {
     dense_layer_rows_vs_mono(true)
 }
 
 fn dense_layer_rows_vs_mono(strict: bool) -> Result<()> {
-    let state = try_state()?.ok_or_else(|| {
-        InferError::Metal("aucun device Metal : test GPU non exécuté".to_string())
-    })?;
+    let state = try_state()?
+        .ok_or_else(|| InferError::Metal("no Metal device: GPU test not run".to_string()))?;
     let executor = MetalExecutor::new()?;
     let (hidden, q_heads, kv_heads, head_dim, inter) =
         (5120usize, 24usize, 4usize, 256usize, 1024usize);
@@ -3042,7 +3038,7 @@ fn dense_layer_rows_vs_mono(strict: bool) -> Result<()> {
     let qkv = dense_layer_u4(&executor, 2 * q_dim + 2 * kv_dim, hidden, 11, "dl_qkv")?;
     assert!(
         executor.full_attn_qkv_split_rms_applies(&qkv, hidden),
-        "le mono doit fusionner la norme au QKV pour que l'oracle couvre le miroir"
+        "the single-row path must fuse the norm into the QKV so the oracle covers the mirror"
     );
     let o_proj = dense_layer_u4(&executor, hidden, q_dim, 12, "dl_o")?;
     let gate_proj = dense_layer_u4(&executor, inter, hidden, 13, "dl_gate")?;
@@ -3066,7 +3062,7 @@ fn dense_layer_rows_vs_mono(strict: bool) -> Result<()> {
         qkv_proj: Some(&qkv),
         qkv_proj_without_gate: false,
         value_norm: false,
-        // Projections séparées inutilisées : le QKV concaténé les remplace.
+        // Separate projections unused: the concatenated QKV replaces them.
         q_proj: &qkv,
         k_proj: &qkv,
         v_proj: &qkv,
@@ -3161,12 +3157,15 @@ fn dense_layer_rows_vs_mono(strict: bool) -> Result<()> {
                     .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
                 if bad > 0 {
                     failures.push(format!(
-                        "R={rows} ligne {r}: {bad}/{hidden} (écart max {worst:e})"
+                        "R={rows} row {r}: {bad}/{hidden} (max gap {worst:e})"
                     ));
                 }
             }
         }
-        assert!(failures.is_empty(), "couche dense ≠ mono : {failures:#?}");
+        assert!(
+            failures.is_empty(),
+            "dense layer != single-row: {failures:#?}"
+        );
         Ok(())
     };
     if !strict {
@@ -3177,15 +3176,14 @@ fn dense_layer_rows_vs_mono(strict: bool) -> Result<()> {
     crate::metal_backend::with_verify_strict_override(true, run)?;
     assert!(
         crate::metal_backend::qmvt_dispatches_for_test() > before,
-        "mode strict : aucun qmv-T engagé"
+        "strict mode: no qmv-T engaged"
     );
     Ok(())
 }
 
 fn full_attn_rows_fused_matches_row_loop_all_rows_body() -> Result<()> {
-    let state = try_state()?.ok_or_else(|| {
-        InferError::Metal("aucun device Metal : test GPU non exécuté".to_string())
-    })?;
+    let state = try_state()?
+        .ok_or_else(|| InferError::Metal("no Metal device: GPU test not run".to_string()))?;
     for rows in 1..=9 {
         for head_dim in [128, 256] {
             for format in [KvFormat::F32, KvFormat::Bf16, KvFormat::Q8] {
@@ -3195,7 +3193,7 @@ fn full_attn_rows_fused_matches_row_loop_all_rows_body() -> Result<()> {
         }
         run_rows_fused_case(&state, 4221, 4232, 256, KvFormat::F32, None, rows)?;
     }
-    // Contextes longs du greedy à KV bf16 (≥ 16k), hors préfixe NAX.
+    // Long greedy contexts with bf16 KV (≥ 16k), outside the NAX prefix.
     for rows in 2..=4 {
         for prefix in [16390, 32819] {
             run_rows_fused_case(&state, prefix, prefix + 8, 256, KvFormat::Bf16, None, rows)?;
@@ -3205,11 +3203,10 @@ fn full_attn_rows_fused_matches_row_loop_all_rows_body() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_rows_fused_matches_row_loop() -> Result<()> {
-    let state = try_state()?.ok_or_else(|| {
-        InferError::Metal("aucun device Metal : test GPU non exécuté".to_string())
-    })?;
+    let state = try_state()?
+        .ok_or_else(|| InferError::Metal("no Metal device: GPU test not run".to_string()))?;
     let formats = [
         KvFormat::F32,
         KvFormat::Bf16,
@@ -3219,20 +3216,20 @@ fn full_attn_rows_fused_matches_row_loop() -> Result<()> {
     ];
     for head_dim in [128, 256] {
         for format in formats {
-            // Flash en lignes (len courte, 2-passes si quantifié), puis 2-passes en
-            // lignes (len ≥ 2048) en un chunk et en chunks d'une ligne.
+            // Row-wise flash (short len, 2-pass if quantized), then row-wise 2-pass
+            // (len ≥ 2048) in one chunk and in one-row chunks.
             run_rows_fused_case(&state, 5, 16, head_dim, format, None, 3)?;
             run_rows_fused_case(&state, 2050, 2060, head_dim, format, None, 3)?;
             run_rows_fused_case(&state, 2050, 2060, head_dim, format, Some(1), 3)?;
         }
     }
-    // Frontières de partition chevauchées par les 3 lignes : seuil flash/2-passes
-    // (lignes 2047, 2048, 2049) et nombre de blocs split-K (4222 → 32, 4224 → 64).
+    // Partition boundaries straddled by the 3 rows: flash/2-pass threshold
+    // (rows 2047, 2048, 2049) and number of split-K blocks (4222 → 32, 4224 → 64).
     run_rows_fused_case(&state, 2046, 2052, 128, KvFormat::F32, None, 3)?;
     run_rows_fused_case(&state, 4221, 4226, 256, KvFormat::F32, None, 3)?;
     run_rows_fused_case(&state, 4221, 4226, 256, KvFormat::Q4, None, 3)?;
     run_rows_fused_case(&state, 4221, 4226, 128, KvFormat::K8V4, None, 3)?;
-    // Capacité insuffisante : erreur AVANT tout encodage, `len` inchangé.
+    // Insufficient capacity: error BEFORE any encoding, `len` unchanged.
     let kernels = state.rows_kernels()?;
     let mut kv = state.full_attention_f32_for_test(4, POS_Q, POS_KV, 128)?;
     kv.seed(
@@ -3254,13 +3251,13 @@ fn full_attn_rows_fused_matches_row_loop() -> Result<()> {
     Ok(())
 }
 
-/// Attention en lignes fenêtrée (drafter DFlash) contre la boucle naïve fenêtrée
-/// ligne par ligne et l'oracle CPU, mêmes entrées : la ligne `row` d'un bloc posé
-/// après `context` positions n'attend que `[max(0, context+row+1−window), context+row+1)`.
-/// Retourne l'écart max (rows vs naïf, rows vs CPU).
+/// Windowed row-wise attention (DFlash drafter) against the naive windowed
+/// row-by-row loop and the CPU oracle, same inputs: row `row` of a block placed
+/// after `context` positions attends only to `[max(0, context+row+1−window), context+row+1)`.
+/// Returns the max gap (rows vs naive, rows vs CPU).
 #[allow(
     clippy::too_many_arguments,
-    reason = "cas de test : contexte, bloc, fenêtre, format et découpage explicites"
+    reason = "test case: context, block, window, format and chunking are explicit"
 )]
 fn run_rows_windowed_case(
     state: &DecodeResidentState,
@@ -3275,8 +3272,8 @@ fn run_rows_windowed_case(
     let total = context + block;
     let q_dim = POS_Q * head_dim;
     let kv_dim = POS_KV * head_dim;
-    // q amplifié : softmax piquée, pour qu'une position hors fenêtre comptée à
-    // tort se voie nettement au-dessus de la tolérance.
+    // Amplified q: peaked softmax, so that an out-of-window position counted by
+    // mistake shows up clearly above the tolerance.
     let q: Vec<f32> = (0..block * q_dim)
         .map(|i| 30.0 * pseudo(5000 + i))
         .collect();
@@ -3320,7 +3317,7 @@ fn run_rows_windowed_case(
         Some(window),
         max_rows_per_group,
     )?;
-    // Référence GPU : boucle naïve de `encode_block_attention` (dflash.rs).
+    // GPU reference: naive loop of `encode_block_attention` (dflash.rs).
     for row in 0..block {
         let q_offset = (row * q_dim * 4) as u64;
         let kv_offset = (row * kv_dim * 4) as u64;
@@ -3364,7 +3361,7 @@ fn run_rows_windowed_case(
 
     let (rows_out, loop_out) = (read_f32(ctx_rows.tensor()), read_f32(ctx_loop.tensor()));
     let label = format!("context={context} block={block} window={window} d{head_dim} {format:?}");
-    // `f32::max` ignore les NaN : une sortie non finie passerait l'écart à 0.
+    // `f32::max` ignores NaN: a non-finite output would leave the gap at 0.
     let max_delta = |a: &[f32], b: &[f32]| {
         assert!(
             a.iter().chain(b).all(|value| value.is_finite()),
@@ -3394,17 +3391,17 @@ fn run_rows_windowed_case(
         let d_cpu = max_delta(&rows_out[range.clone()], &cpu);
         assert!(
             d_loop <= eps,
-            "{label} ligne {row}: rows vs naïf {d_loop:e} > {eps:e}"
+            "{label} row {row}: rows vs naive {d_loop:e} > {eps:e}"
         );
         assert!(
             d_cpu <= eps,
-            "{label} ligne {row}: rows vs CPU {d_cpu:e} > {eps:e}"
+            "{label} row {row}: rows vs CPU {d_cpu:e} > {eps:e}"
         );
         if 4 * start >= window {
-            // Quand la fenêtre exclut une part notable du contexte, elle change
-            // réellement le résultat : sans elle, l'écart dépasse largement la
-            // tolérance (le test discrimine bien la borne basse). Exclure quelques
-            // positions sur 2048 reste, lui, sous la tolérance.
+            // When the window excludes a notable part of the context, it really changes
+            // the result: without it, the gap far exceeds the tolerance (the test does
+            // discriminate the lower bound). Excluding a few positions out of 2048 stays
+            // under the tolerance.
             let unwindowed = cpu_attention_windowed(
                 &q[range.clone()],
                 &keys_ref,
@@ -3418,7 +3415,7 @@ fn run_rows_windowed_case(
             let gap = max_delta(&cpu, &unwindowed);
             assert!(
                 gap > 10.0 * eps,
-                "{label} ligne {row}: fenêtre sans effet ({gap:e})"
+                "{label} row {row}: window has no effect ({gap:e})"
             );
         }
         vs_loop = vs_loop.max(d_loop);
@@ -3428,34 +3425,33 @@ fn run_rows_windowed_case(
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_rows_windowed_matches_naive_and_cpu() -> Result<()> {
-    let state = try_state()?.ok_or_else(|| {
-        InferError::Metal("aucun device Metal : test GPU non exécuté".to_string())
-    })?;
-    // Tolérance : naïf, flash et split-K réduisent la même softmax dans des
-    // ordres différents (exp rapide, max glissant). Écart observé ≤ 2e-8 sur des
-    // sorties ~1e-1 (imprimé en fin de test) : 1e-6 garde une marge ×50.
+    let state = try_state()?
+        .ok_or_else(|| InferError::Metal("no Metal device: GPU test not run".to_string()))?;
+    // Tolerance: naive, flash and split-K reduce the same softmax in different
+    // orders (fast exp, running max). Observed gap ≤ 2e-8 on outputs ~1e-1
+    // (printed at the end of the test): 1e-6 keeps a ×50 margin.
     const EPS: f32 = 1.0e-6;
     let mut worst = (0.0_f32, 0.0_f32);
     for head_dim in [128, 256] {
         for format in [KvFormat::F32, KvFormat::Bf16] {
-            // (contexte, bloc, fenêtre, lignes par groupe) : flash en lignes.
+            // (context, block, window, rows per group): row-wise flash.
             for (context, block, window, group) in [
-                (5, 4, 16, None),     // contexte + bloc < fenêtre
-                (12, 4, 16, None),    // dernière ligne = fenêtre
-                (14, 4, 16, None),    // bloc qui franchit la fenêtre
-                (16, 4, 16, None),    // contexte = fenêtre
-                (40, 8, 16, None),    // contexte > fenêtre
-                (40, 8, 16, Some(3)), // queue de chunk (3 + 3 + 2)
+                (5, 4, 16, None),     // context + block < window
+                (12, 4, 16, None),    // last row = window
+                (14, 4, 16, None),    // block that crosses the window
+                (16, 4, 16, None),    // context = window
+                (40, 8, 16, None),    // context > window
+                (40, 8, 16, Some(3)), // chunk tail (3 + 3 + 2)
                 (40, 8, 16, Some(1)),
-                // Fenêtre < bloc : la borne basse tombe dans les lignes du bloc.
+                // Window < block: the lower bound falls inside the block's rows.
                 (10, 8, 4, None),
                 (40, 8, 3, None),
                 (40, 8, 3, Some(3)),
-                (40, 8, 1, None), // chaque ligne ne voit que sa propre position
-                // 2-passes (longueur effective = fenêtre ≥ seuil 2048) : bloc qui
-                // franchit la bascule flash → 2-passes, puis fenêtre pleine.
+                (40, 8, 1, None), // each row sees only its own position
+                // 2-pass (effective length = window ≥ threshold 2048): block that
+                // crosses the flash → 2-pass switch, then full window.
                 (2044, 8, 2048, None),
                 (4000, 16, 2048, None),
                 (4000, 16, 2048, Some(3)),
@@ -3471,10 +3467,10 @@ fn full_attn_rows_windowed_matches_naive_and_cpu() -> Result<()> {
         }
     }
     eprintln!(
-        "rows fenêtré : écart max vs naïf {:e}, vs CPU {:e}",
+        "windowed rows: max gap vs naive {:e}, vs CPU {:e}",
         worst.0, worst.1
     );
-    // Fenêtre sur KV quantifié ou nulle : refus explicite.
+    // Window on quantized KV, or a zero window: explicit rejection.
     let kernels = state.rows_kernels()?;
     let kv_dim = POS_KV * 128;
     let mut kv = state.full_attention_format_for_test(8, POS_Q, POS_KV, 128, KvFormat::Q8)?;
@@ -3498,18 +3494,17 @@ fn full_attn_rows_windowed_matches_naive_and_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn gpu_position_two_cycles_one_command_buffer_matches_host_positions() -> Result<()> {
-    let state = try_state()?.ok_or_else(|| {
-        InferError::Metal("aucun device Metal : test GPU non exécuté".to_string())
-    })?;
-    // Flash single-pass (len courte), puis 2-passes split-K (len ≥ 2048 par défaut).
+    let state = try_state()?
+        .ok_or_else(|| InferError::Metal("no Metal device: GPU test not run".to_string()))?;
+    // Single-pass flash (short len), then 2-pass split-K (len ≥ 2048 by default).
     run_gpu_position_case(&state, 5, 16)?;
     run_gpu_position_case(&state, 2050, 2060)
 }
 
 // ---------------------------------------------------------------------------
-// Drafter DFlash 2 résident : oracle CPU `DFlashDraft` sur des poids synthétiques.
+// Resident DFlash 2 drafter: `DFlashDraft` CPU oracle on synthetic weights.
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "devtools")]
@@ -3544,7 +3539,7 @@ mod dflash_resident {
             shape.to_vec(),
             (0..len).map(|i| pseudo(seed + i) * scale).collect(),
         )
-        .expect("invariant: tenseur synthétique")
+        .expect("invariant: synthetic tensor")
     }
 
     fn norm(dim: usize, seed: usize) -> Tensor {
@@ -3552,11 +3547,11 @@ mod dflash_resident {
             vec![dim],
             (0..dim).map(|i| 1.0 + 0.5 * pseudo(seed + i)).collect(),
         )
-        .expect("invariant: norme synthétique")
+        .expect("invariant: synthetic norm")
     }
 
     fn linear(rows: usize, cols: usize, seed: usize) -> Linear {
-        Linear::new(tensor(&[rows, cols], seed, 1.0), None).expect("invariant: linéaire")
+        Linear::new(tensor(&[rows, cols], seed, 1.0), None).expect("invariant: linear")
     }
 
     fn conv(seed: usize) -> DFlashConv {
@@ -3653,7 +3648,7 @@ mod dflash_resident {
         };
         let executor = MetalExecutor::new()?;
         let draft = draft(window);
-        let selector = draft.selector.as_ref().expect("invariant: sélecteur");
+        let selector = draft.selector.as_ref().expect("invariant: selector");
         let lm_head = tensor(&[VOCAB, HIDDEN], 19, 4.0);
         let target_hidden = tensor(&[CONTEXT, TARGET_LAYERS * HIDDEN], 23, 8.0);
         let noise = tensor(&[BLOCK, HIDDEN], 29, 8.0);
@@ -3678,7 +3673,7 @@ mod dflash_resident {
             ForwardRuntime::cpu(),
         )?;
 
-        // Chemin résident.
+        // Resident path.
         let mut resident = DFlashResident::new(&state, &executor, &draft, CAPACITY)?;
         let hidden_buf = state.persistent(CONTEXT * TARGET_LAYERS * HIDDEN, GpuElement::F32)?;
         write_f32_at(&hidden_buf, 0, target_hidden.data())?;
@@ -3729,7 +3724,7 @@ mod dflash_resident {
         commit_and_wait(command_buffer)?;
 
         assert_close(
-            "états du bloc",
+            "block states",
             &read_f32(&out_states),
             states.data(),
             2.0e-3,
@@ -3745,23 +3740,20 @@ mod dflash_resident {
             row_candidates.sort_by_key(|(token, _)| *token);
             let tokens_gpu: Vec<usize> = row_candidates.iter().map(|(t, _)| *t).collect();
             let tokens_cpu: Vec<usize> = candidates_cpu[row].iter().map(|(t, _)| *t).collect();
-            assert_eq!(tokens_gpu, tokens_cpu, "top-k ligne {}", row + 1);
+            assert_eq!(tokens_gpu, tokens_cpu, "top-k row {}", row + 1);
             candidates_gpu.push(row_candidates);
         }
         let projected_gpu = read_f32(&out_projected);
         let path_gpu =
             selector.select_projected(&projected_gpu[RANK..], &candidates_gpu, anchor)?;
-        assert_eq!(
-            path_gpu, path_cpu,
-            "parcours du sélecteur (fenêtre {window:?})"
-        );
+        assert_eq!(path_gpu, path_cpu, "selector walk (window {window:?})");
         Ok(())
     }
 
     #[test]
     fn dflash_resident_block_matches_cpu() -> Result<()> {
         run_case(None)?;
-        // Fenêtre plus courte que contexte + bloc : chemin ligne par ligne fenêtré.
+        // Window shorter than context + block: windowed row-by-row path.
         run_case(Some(3))
     }
 
@@ -3769,13 +3761,14 @@ mod dflash_resident {
         values.iter().map(|v| v.to_bits()).collect()
     }
 
-    /// Même semis, mêmes formes de matmul, mêmes blocs et mêmes commits : seule
-    /// l'origine physique diffère. Un GPU absent fait échouer cet oracle explicite.
+    /// Same seeding, same matmul shapes, same blocks and same commits: only the
+    /// physical origin differs. A missing GPU makes this explicit oracle fail.
     fn fixed_base_case(window: usize, prompt: usize, head_dim: usize) -> Result<()> {
-        let mut state = try_state()?.ok_or_else(|| InferError::Metal("GPU Metal requis".into()))?;
+        let mut state =
+            try_state()?.ok_or_else(|| InferError::Metal("Metal GPU required".into()))?;
         let executor = MetalExecutor::new()?;
         let draft = draft_with_head_dim(Some(window), head_dim);
-        let selector = draft.selector.as_ref().expect("invariant: sélecteur");
+        let selector = draft.selector.as_ref().expect("invariant: selector");
         let skip = prompt.saturating_sub(window);
         let retained = prompt - skip;
         let max_new = 8;
@@ -3813,10 +3806,10 @@ mod dflash_resident {
             commit_and_wait(cb)?;
             assert_eq!(resident.context_len(), prompt);
         }
-        // Rebase après semis : refus sans mutation.
+        // Rebase after seeding: rejected without mutation.
         assert!(matches!(fixed.rebase(skip), Err(InferError::Dimension(_))));
-        // Rejets (0), acceptation partielle (1), puis bloc complet (BLOCK).
-        // Les deux premiers blocs identiques sont reproposés sans aucun commit.
+        // Rejections (0), partial acceptance (1), then full block (BLOCK).
+        // The first two identical blocks are re-proposed without any commit.
         for (turn, committed) in [0, 0, 1, BLOCK, 0].into_iter().enumerate() {
             let noise = tensor(&[BLOCK, HIDDEN], if turn < 2 { 29 } else { 29 + turn }, 8.0);
             write_f32_at(&noise_buf, 0, noise.data())?;
@@ -3882,7 +3875,7 @@ mod dflash_resident {
                 assert_eq!(
                     kv_bits(&before),
                     kv_bits(&after),
-                    "bloc temporaire: KV commis altéré"
+                    "temporary block: committed KV altered"
                 );
                 assert_eq!(resident.context_len(), context);
                 let result = (
@@ -3917,7 +3910,7 @@ mod dflash_resident {
             }
             if committed > 0 {
                 let accepted = tensor(&[committed, TARGET_LAYERS * HIDDEN], 500 + turn, 8.0);
-                // Buffer distinct, assez grand même pour les prompts très courts.
+                // Distinct buffer, large enough even for very short prompts.
                 let accepted_buf =
                     state.persistent(committed * TARGET_LAYERS * HIDDEN, GpuElement::F32)?;
                 write_f32_at(&accepted_buf, 0, accepted.data())?;
@@ -3941,21 +3934,21 @@ mod dflash_resident {
         Ok(())
     }
 
-    /// W=2048 couvre le split-K ; W=64 couvre le flash et les chunks de semis.
+    /// W=2048 covers the split-K; W=64 covers the flash and the seeding chunks.
     fn fixed_base_matrix(rows: bool) -> Result<()> {
         assert_eq!(
             crate::runtime_flags::dflash_windowed_rows(),
             rows,
-            "lancer avec SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS={}",
+            "run with SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS={}",
             u8::from(rows)
         );
         assert!(
             super::super::utils::flash_sdpa_enabled(),
-            "FLASH_SDPA=1 requis"
+            "FLASH_SDPA=1 required"
         );
         assert!(
             super::super::utils::sdpa_2pass_enabled(),
-            "SDPA_2PASS=1 requis"
+            "SDPA_2PASS=1 required"
         );
         assert_eq!(super::super::utils::sdpa_2pass_min_len(), 2048);
         for head_dim in [128, 256] {
@@ -3969,23 +3962,23 @@ mod dflash_resident {
     }
 
     #[test]
-    #[ignore = "GPU Metal requis, DFLASH_WINDOWED_ROWS=1"]
+    #[ignore = "Metal GPU required, DFLASH_WINDOWED_ROWS=1"]
     fn dflash_fixed_base_rows_matches_full_bits() -> Result<()> {
         fixed_base_matrix(true)
     }
 
     #[test]
-    #[ignore = "GPU Metal requis, DFLASH_WINDOWED_ROWS=0"]
+    #[ignore = "Metal GPU required, DFLASH_WINDOWED_ROWS=0"]
     fn dflash_fixed_base_fallback_matches_full_bits() -> Result<()> {
         fixed_base_matrix(false)
     }
 
-    /// Début absolu non nul devenu zéro local : doit garder le kernel naïf
-    /// du KV plein, même au seuil split-K et dans les deux formats denses.
+    /// Non-zero absolute start that became local zero: must keep the full-KV
+    /// naive kernel, even at the split-K threshold and in both dense formats.
     #[test]
-    #[ignore = "GPU Metal requis"]
+    #[ignore = "Metal GPU required"]
     fn dflash_fixed_base_window_start_bits() -> Result<()> {
-        let state = try_state()?.ok_or_else(|| InferError::Metal("GPU Metal requis".into()))?;
+        let state = try_state()?.ok_or_else(|| InferError::Metal("Metal GPU required".into()))?;
         for bf16 in [false, true] {
             for window in [64, 2048] {
                 let base = 65;
@@ -4013,8 +4006,8 @@ mod dflash_resident {
                     reference,
                     bits(&fixed.attention_decode_windowed(q.data(), base)?)
                 );
-                // Mutation d'une ligne vers le passé, mêmes octets physiques :
-                // la garde de rétention seule ne suffit pas, l'oracle doit rougir.
+                // Mutation by one row toward the past, same physical bytes: the retention
+                // guard alone is not enough, the oracle must go red.
                 let mut shifted = make(window)?;
                 shifted.rebase(base - 1)?;
                 shifted.seed(
@@ -4025,7 +4018,7 @@ mod dflash_resident {
                 assert_ne!(
                     reference,
                     bits(&shifted.attention_decode_windowed(q.data(), base)?),
-                    "l'oracle doit détecter une base décalée d'une ligne"
+                    "the oracle must detect a base shifted by one row"
                 );
             }
         }
@@ -4044,12 +4037,13 @@ mod dflash_resident {
             .collect()
     }
 
-    /// Remplit la réserve max_new + ancre, propose jusqu'au dernier slot,
-    /// puis remplit aussi la réserve temporaire : l'append suivant est atomiquement refusé.
+    /// Fills the max_new + anchor reserve, proposes up to the last slot, then
+    /// also fills the temporary reserve: the next append is atomically rejected.
     #[test]
-    #[ignore = "GPU Metal requis"]
+    #[ignore = "Metal GPU required"]
     fn dflash_fixed_base_capacity_boundary() -> Result<()> {
-        let mut state = try_state()?.ok_or_else(|| InferError::Metal("GPU Metal requis".into()))?;
+        let mut state =
+            try_state()?.ok_or_else(|| InferError::Metal("Metal GPU required".into()))?;
         let executor = MetalExecutor::new()?;
         let (window, prompt, max_new) = (64, 1024, 8);
         let base = prompt - window;
@@ -4102,7 +4096,7 @@ mod dflash_resident {
         assert_eq!(resident.context_len(), prompt + max_new + 1);
         assert_eq!(context_snapshot(&resident, base)?, before);
 
-        // Consomme les slots du bloc temporaire pour tester la borne physique d'append.
+        // Consumes the slots of the temporary block to test the physical append bound.
         let cb = state.queue().new_command_buffer();
         let encoder = cb.new_compute_command_encoder();
         resident.encode_context_append(
@@ -4133,8 +4127,8 @@ mod dflash_resident {
         encoder.end_encoding();
         assert!(
             matches!(result, Err(InferError::Dimension(ref message))
-            if message == &format!("append KV rows: {capacity} + 1 lignes hors capacité {capacity}")),
-            "refus de capacité attendu, reçu {result:?}"
+            if message == &format!("append KV rows: {capacity} + 1 rows beyond capacity {capacity}")),
+            "capacity rejection expected, got {result:?}"
         );
         commit_and_wait(cb)?;
         assert_eq!(resident.context_len(), base + capacity);
@@ -4142,12 +4136,13 @@ mod dflash_resident {
         Ok(())
     }
 
-    /// Contrôle négatif : une mutation base = P-W+1 perd une ligne requise.
-    /// L'oracle doit refuser la proposition, avant toute écriture temporaire.
+    /// Negative control: a mutation base = P-W+1 loses a required row.
+    /// The oracle must reject the proposal, before any temporary write.
     #[test]
-    #[ignore = "GPU Metal requis"]
+    #[ignore = "Metal GPU required"]
     fn dflash_fixed_base_rejects_shifted_base() -> Result<()> {
-        let mut state = try_state()?.ok_or_else(|| InferError::Metal("GPU Metal requis".into()))?;
+        let mut state =
+            try_state()?.ok_or_else(|| InferError::Metal("Metal GPU required".into()))?;
         let executor = MetalExecutor::new()?;
         let (window, prompt) = (64, 1024);
         let capacity = window + BLOCK + 1;
@@ -4156,8 +4151,8 @@ mod dflash_resident {
         let noise = state.persistent(BLOCK * HIDDEN, GpuElement::F32)?;
         write_f32_at(&noise, 0, tensor(&[BLOCK, HIDDEN], 29, 8.0).data())?;
         let out = state.persistent(BLOCK * HIDDEN, GpuElement::F32)?;
-        // Même modèle, capacité, contexte absolu, bruit et suffixe capturé.
-        // Seule la base décalée retire la première ligne requise au témoin.
+        // Same model, capacity, absolute context, noise and captured suffix.
+        // Only the shifted base removes the first required row from the control.
         for shift in [0, 1] {
             let mut resident =
                 DFlashResident::new(&state, &executor, &draft(Some(window)), capacity)?;
@@ -4203,8 +4198,8 @@ mod dflash_resident {
             } else {
                 assert!(
                     matches!(result, Err(InferError::Dimension(ref message))
-                    if message == "DFlash base 961 > début de fenêtre 960 (contexte 1024)"),
-                    "refus de base attendu, reçu {result:?}"
+                    if message == "DFlash base 961 > window start 960 (context 1024)"),
+                    "base rejection expected, got {result:?}"
                 );
             }
             commit_and_wait(cb)?;
@@ -4215,10 +4210,9 @@ mod dflash_resident {
     }
 }
 
-/// Semis de l'arène depuis une vue GPU partagée (K/V d'un prefill complet) :
-/// mêmes octets que l'écriture CPU, en f32 comme en bf16 (arrondi au plus
-/// proche pair des deux côtés, égalités comprises), sur un segment CPU suivi
-/// d'une vue décalée.
+/// Arena seeding from a shared GPU view (K/V of a full prefill): same bytes
+/// as the CPU write, in f32 as in bf16 (round to nearest even on both sides,
+/// ties included), over a CPU segment followed by an offset view.
 #[test]
 fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -4227,7 +4221,7 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
     let (q_heads, kv_heads, head_dim) = (8, 2, 128);
     let kv_dim = kv_heads * head_dim;
     let rows = 5;
-    // Valeurs quelconques et égalités bf16 exactes (bit 15 seul sous la coupe).
+    // Arbitrary values and exact bf16 ties (only bit 15 below the cut).
     let values: Vec<f32> = (0..(rows + 1) * kv_dim)
         .map(|i| {
             if i % 7 == 0 {
@@ -4242,9 +4236,9 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
         (values.len() * std::mem::size_of::<f32>()) as u64,
         MTLResourceOptions::StorageModeShared,
     );
-    // La vue saute la première ligne : offset non nul dans le buffer source.
-    // SAFETY: buffer propre au test, plus écrit après sa création.
-    #[expect(unsafe_code, reason = "vue partagée sur un buffer de test figé")]
+    // The view skips the first row: non-zero offset in the source buffer.
+    // SAFETY: buffer owned by the test, not written after its creation.
+    #[expect(unsafe_code, reason = "shared view over a frozen test buffer")]
     let view =
         unsafe { crate::metal_backend::SharedF32Rows::new(buffer, kv_dim, (rows - 1) * kv_dim)? };
     let head = &values[..kv_dim];
@@ -4258,13 +4252,13 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
         (bits.len() * std::mem::size_of::<u16>()) as u64,
         MTLResourceOptions::StorageModeShared,
     );
-    // SAFETY: buffer propre au test, plus écrit après sa création.
-    #[expect(unsafe_code, reason = "vue partagée sur un buffer de test figé")]
+    // SAFETY: buffer owned by the test, not written after its creation.
+    #[expect(unsafe_code, reason = "shared view over a frozen test buffer")]
     let bf16_view = unsafe {
         crate::metal_backend::SharedBf16Rows::new(bf16_buffer, kv_dim, (rows - 1) * kv_dim)?
     };
     for bf16 in [false, true] {
-        // Variantes de test : dtype forcé, indépendant de SARAGOSSA_RUST_KV_BF16.
+        // Test variants: forced dtype, independent of SARAGOSSA_RUST_KV_BF16.
         let arena = |state: &DecodeResidentState| {
             if bf16 {
                 state.full_attention_bf16_for_test(rows + 2, q_heads, kv_heads, head_dim)
@@ -4284,8 +4278,8 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
         let copied = [KvSegment::Cpu(head), KvSegment::Cpu(view.as_slice())];
         gpu.seed_segments(&shared, &shared, rows)?;
         cpu.seed_segments(&copied, &copied, rows)?;
-        // Même KV stocké en bf16 (CPU puis vue GPU) : arène bf16 identique au
-        // semis f32, arène f32 aux valeurs arrondies élargies.
+        // Same KV stored as bf16 (CPU then GPU view): bf16 arena identical to the
+        // f32 seeding, f32 arena holding the widened rounded values.
         let mut stored = arena(&state)?;
         let bf16_head = [KvSegment::CpuBf16(&bits[..kv_dim])];
         let bf16_shared = [bf16_head[0], KvSegment::SharedBf16(&bf16_view)];
@@ -4295,7 +4289,7 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
         rounded_arena.seed_segments(&rounded_copied, &rounded_copied, rows)?;
         let cells = rows * kv_dim;
         let reference = if bf16 { &cpu } else { &rounded_arena };
-        // Octets comparés en u16 : deux par f32.
+        // Bytes compared as u16: two per f32.
         let words = if bf16 { cells } else { 2 * cells };
         for (stored, reference) in [
             (stored.keys(), reference.keys()),
@@ -4304,7 +4298,7 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
             assert_eq!(
                 crate::metal_backend::read_u16_buffer(stored.buffer(), words)?,
                 crate::metal_backend::read_u16_buffer(reference.buffer(), words)?,
-                "semis depuis bf16 (arène bf16 = {bf16})"
+                "seeding from bf16 (bf16 arena = {bf16})"
             );
         }
         for (gpu, cpu) in [(gpu.keys(), cpu.keys()), (gpu.values(), cpu.values())] {
@@ -4327,10 +4321,10 @@ fn kv_seed_from_shared_view_matches_cpu_bytes() -> Result<()> {
     Ok(())
 }
 
-/// L'arène adopte les buffers bf16 d'un prefill : préfixe laissé en place,
-/// queue semée à la suite, mêmes octets que le semis par copie. Droit
-/// d'écriture exclusif tant qu'elle vit, préfixe jamais réécrit ni tronqué,
-/// refus si la réserve est trop courte.
+/// The arena adopts the bf16 buffers of a prefill: prefix left in place,
+/// tail seeded after it, same bytes as seeding by copy. Exclusive write
+/// right while it lives, prefix never rewritten or truncated, rejected if the
+/// reserve is too short.
 #[test]
 fn kv_arena_adopts_prefill_bf16_buffers() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -4345,8 +4339,8 @@ fn kv_arena_adopts_prefill_bf16_buffers() -> Result<()> {
     let bits: Vec<u16> = (0..(prefix + tail) * kv_dim)
         .map(|i| f32_to_bf16_bits((i as f32 * 0.3711).sin() * 7.0))
         .collect();
-    // Réserve remplie d'octets étrangers (prolongement abandonné) : la queue
-    // semée doit les remplacer.
+    // Reserve filled with foreign bytes (abandoned extension): the seeded tail
+    // must replace them.
     let mut stored = bits[..prefix * kv_dim].to_vec();
     stored.resize(capacity * kv_dim, 0x7fc0);
     let buffer = || {
@@ -4357,8 +4351,8 @@ fn kv_arena_adopts_prefill_bf16_buffers() -> Result<()> {
         )
     };
     let (keys, values) = (buffer(), buffer());
-    // SAFETY: buffers propres au test ; seule la réserve, hors vue, est écrite.
-    #[expect(unsafe_code, reason = "vues partagées sur des buffers de test")]
+    // SAFETY: buffers owned by the test; only the reserve, outside the view, is written.
+    #[expect(unsafe_code, reason = "shared views over test buffers")]
     let (key_view, value_view) = unsafe {
         (
             crate::metal_backend::SharedBf16Rows::new(keys.clone(), 0, prefix * kv_dim)?,
@@ -4379,19 +4373,19 @@ fn kv_arena_adopts_prefill_bf16_buffers() -> Result<()> {
     let all_keys = [KvSegment::SharedBf16(&key_view), tail_segments[0]];
     let all_values = [KvSegment::SharedBf16(&value_view), tail_segments[0]];
 
-    let mut adopted = adopt(capacity)?.expect("invariant: adoption de buffers qui ont la place");
+    let mut adopted = adopt(capacity)?.expect("invariant: adoption of buffers that have room");
     assert_eq!(adopted.keys().buffer().contents(), keys.contents());
-    assert!(adopt(capacity)?.is_none(), "réserve déjà tenue");
+    assert!(adopt(capacity)?.is_none(), "reserve already held");
     assert!(
         adopted
             .seed_segments(&all_keys, &all_values, prefix + tail)
             .is_err(),
-        "le préfixe adopté n'est jamais resemé"
+        "the adopted prefix is never reseeded"
     );
     adopted.seed_segments(&tail_segments, &tail_segments, prefix + tail)?;
     assert!(
         adopted.truncate(prefix - 1).is_err(),
-        "sous le préfixe adopté"
+        "under the adopted prefix"
     );
     adopted.truncate(prefix + 1)?;
 
@@ -4405,31 +4399,28 @@ fn kv_arena_adopts_prefill_bf16_buffers() -> Result<()> {
         assert_eq!(
             crate::metal_backend::read_u16_buffer(adopted.buffer(), cells)?,
             crate::metal_backend::read_u16_buffer(copied.buffer(), cells)?,
-            "arène adoptée"
+            "adopted arena"
         );
     }
     assert_eq!(key_view.as_slice(), &bits[..prefix * kv_dim]);
-    // L'arène tient la réserve : un prolongement recopie.
+    // The arena holds the reserve: an extension copies.
     assert!(crate::metal_backend::InPlaceClaim::try_after([&key_view, &value_view]).is_none());
     drop(adopted);
-    // Prolongement en place qui tient la réserve : l'arène recopie.
+    // In-place extension that holds the reserve: the arena copies.
     let held = crate::metal_backend::InPlaceClaim::try_after([&key_view, &value_view]);
-    assert!(held.is_some(), "réserve rendue par l'arène");
-    assert!(
-        adopt(capacity)?.is_none(),
-        "réserve tenue par le prolongement"
-    );
+    assert!(held.is_some(), "reserve returned by the arena");
+    assert!(adopt(capacity)?.is_none(), "reserve held by the extension");
     drop(held);
-    assert!(adopt(capacity + 1)?.is_none(), "réserve trop courte");
-    assert!(adopt(capacity)?.is_some(), "réserve rendue au drop");
+    assert!(adopt(capacity + 1)?.is_none(), "reserve too short");
+    assert!(adopt(capacity)?.is_some(), "reserve returned on drop");
     Ok(())
 }
 
-/// Course prefill contre adoption : l'arène a jugé la vue du préfixe
-/// adoptable (`is_whole`) avant qu'un prolongement en place ne prenne la
-/// réserve, écrive et publie une vue plus longue. Revalidée sous le claim,
-/// l'adoption refuse alors, sans toucher aux lignes publiées, puis accepte
-/// dès que la vue plus longue meurt.
+/// Prefill versus adoption race: the arena judged the prefix view
+/// adoptable (`is_whole`) before an in-place extension took the reserve,
+/// wrote and published a longer view. Revalidated under the claim, the
+/// adoption then refuses, without touching the published rows, and accepts
+/// as soon as the longer view dies.
 #[test]
 fn kv_arena_adoption_revalidates_after_concurrent_extension() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -4448,9 +4439,9 @@ fn kv_arena_adoption_revalidates_after_concurrent_extension() -> Result<()> {
         )
     };
     let (keys, values) = (buffer(), buffer());
-    // SAFETY: buffers neufs propres au test, mis à zéro par Metal ; seules
-    // les lignes réservées sont écrites ensuite, sous claim.
-    #[expect(unsafe_code, reason = "vues partagées sur des buffers de test")]
+    // SAFETY: fresh buffers owned by the test, zeroed by Metal; only the
+    // reserved rows are written afterwards, under claim.
+    #[expect(unsafe_code, reason = "shared views over test buffers")]
     let (key_view, value_view) = unsafe {
         (
             crate::metal_backend::SharedBf16Rows::new(keys.clone(), 0, prefix * kv_dim)?,
@@ -4467,11 +4458,11 @@ fn kv_arena_adoption_revalidates_after_concurrent_extension() -> Result<()> {
             [&key_view, &value_view],
         )
     };
-    // L'arène lit l'état avant tout claim : adoptable.
+    // The arena reads the state before any claim: adoptable.
     assert!(key_view.is_whole() && value_view.is_whole());
-    // Le prolongement prend la réserve, écrit ses lignes et les publie.
+    // The extension takes the reserve, writes its rows and publishes them.
     let claim = crate::metal_backend::InPlaceClaim::try_after([&key_view, &value_view])
-        .expect("invariant: réserve libre");
+        .expect("invariant: reserve free");
     let marker = 0x3f80_u16;
     write_u16_rows(
         &keys,
@@ -4479,9 +4470,9 @@ fn kv_arena_adoption_revalidates_after_concurrent_extension() -> Result<()> {
         (published - prefix) * kv_dim,
         marker,
     );
-    // SAFETY: lignes `[prefix, published)` écrites ci-dessus sur le CPU sous
-    // `claim`, aucune commande GPU en vol.
-    #[expect(unsafe_code, reason = "publication de lignes écrites sous claim")]
+    // SAFETY: rows `[prefix, published)` written above on the CPU under
+    // `claim`, no GPU command in flight.
+    #[expect(unsafe_code, reason = "publication of rows written under claim")]
     let longer = unsafe {
         (
             key_view.extended(&claim, published * kv_dim)?,
@@ -4489,38 +4480,38 @@ fn kv_arena_adoption_revalidates_after_concurrent_extension() -> Result<()> {
         )
     };
     drop(claim);
-    assert!(adopt()?.is_none(), "vue publiée plus longue que le préfixe");
+    assert!(adopt()?.is_none(), "published view longer than the prefix");
     assert!(longer.0.as_slice()[prefix * kv_dim..]
         .iter()
         .all(|&bits| bits == marker));
     drop(longer);
-    let adopted = adopt()?.expect("invariant: plus aucune vue au-delà du préfixe");
+    let adopted = adopt()?.expect("invariant: no view beyond the prefix remains");
     assert_eq!(adopted.len(), prefix);
     Ok(())
 }
 
-/// Écrit `len` bits bf16 `value` à partir de l'élément `offset` d'un buffer
-/// partagé (lignes réservées, sous claim).
-#[expect(unsafe_code, reason = "écriture CPU d'un buffer de test sous claim")]
+/// Writes `len` bf16 bits `value` starting at element `offset` of a shared
+/// buffer (reserved rows, under claim).
+#[expect(unsafe_code, reason = "CPU write to a test buffer under claim")]
 fn write_u16_rows(buffer: &Buffer, offset: usize, len: usize, value: u16) {
     assert!((offset + len) * std::mem::size_of::<u16>() <= buffer.length() as usize);
-    // SAFETY: buffer partagé dont la plage est vérifiée ci-dessus ; l'appelant
-    // tient la réserve et aucune vue ne la couvre.
+    // SAFETY: shared buffer whose range is checked above. The caller holds the
+    // reserve and no view covers it.
     unsafe {
         std::slice::from_raw_parts_mut(buffer.contents().cast::<u16>().add(offset), len)
             .fill(value);
     }
 }
 
-/// Valeur synthétique d'un KV quantifié : amplitude et centre variables par
-/// groupe de 64, un groupe sur sept constant (échelle nulle).
+/// Synthetic value of a quantized KV: amplitude and center vary per group
+/// of 64, one group in seven is constant (zero scale).
 fn kv_quant_value(i: usize) -> f32 {
     let group = i / 64;
     if group % 7 == 3 {
         return 2.5 - (group % 11) as f32 * 0.3;
     }
-    // Hachage (splitmix) plutôt qu'un sinus : des lignes périodiques
-    // produiraient des quasi-égalités de scores qui faussent la perte mesurée.
+    // Hash (splitmix) rather than a sine: periodic rows would produce
+    // near-equal scores that skew the measured loss.
     let mut x = (i as u64) ^ 0x9e37_79b9_7f4a_7c15;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 31;
@@ -4530,23 +4521,23 @@ fn kv_quant_value(i: usize) -> f32 {
 
 #[allow(
     unsafe_code,
-    reason = "lecture d'un MTLBuffer partagé après wait_until_completed (test)"
+    reason = "read of a shared MTLBuffer after wait_until_completed (test)"
 )]
 fn read_bytes(tensor: &GpuTensor, count: usize) -> Vec<u8> {
-    assert!(count <= tensor.byte_len(), "lecture hors buffer");
+    assert!(count <= tensor.byte_len(), "read outside the buffer");
     let ptr = tensor.buffer().contents().cast::<u8>();
-    assert!(!ptr.is_null(), "MTLBuffer partagé sans pointeur CPU");
-    // SAFETY: buffer en StorageModeShared dont le command buffer a terminé ;
-    // `count` octets dans la taille logique vérifiée ci-dessus.
+    assert!(!ptr.is_null(), "shared MTLBuffer without a CPU pointer");
+    // SAFETY: StorageModeShared buffer whose command buffer has finished.
+    // `count` bytes lie within the logical size checked above.
     unsafe { std::slice::from_raw_parts(ptr, count).to_vec() }
 }
 
-/// Octets valides (codes K, codes V, échelles K, échelles V en bits) des
-/// `len` premières lignes d'un KV quantifié.
+/// Valid bytes (K codes, V codes, K scales, V scales as bits) of the first
+/// `len` rows of a quantized KV.
 fn kv_quant_bytes(kv: &FullAttentionMetalState) -> Result<[Vec<u8>; 4]> {
     let quant = kv
         .quant()
-        .ok_or_else(|| InferError::Config("KV non quantifié".into()))?;
+        .ok_or_else(|| InferError::Config("KV not quantized".into()))?;
     let cells = kv.len() * kv.kv_dim();
     let scales = |tensor: &GpuTensor| -> Result<Vec<u8>> {
         Ok(read_f32_buffer(tensor.buffer(), cells / 64 * 2)?
@@ -4565,10 +4556,10 @@ fn kv_quant_bytes(kv: &FullAttentionMetalState) -> Result<[Vec<u8>; 4]> {
     ])
 }
 
-/// Écritures du KV quantifié sur GPU contre l'oracle CPU : semis (segment CPU
-/// puis vue GPU à offset non nul), append mono-ligne, append en lignes (stride
-/// source > kv_dim), troncature puis ré-append. Codes et échelles identiques
-/// bit à bit ; `read_rows` déquantifie à l'identique.
+/// Quantized KV writes on the GPU against the CPU oracle: seeding (CPU
+/// segment then GPU view at a non-zero offset), single-row append, row-wise
+/// append (source stride > kv_dim), truncation then re-append. Codes and
+/// scales are bit-identical. `read_rows` dequantizes identically.
 fn run_kv_quant_writes_case(
     state: &DecodeResidentState,
     format: KvFormat,
@@ -4582,8 +4573,8 @@ fn run_kv_quant_writes_case(
         (data.len() * std::mem::size_of::<f32>()) as u64,
         MTLResourceOptions::StorageModeShared,
     );
-    // SAFETY: buffer propre au test, plus écrit après sa création.
-    #[expect(unsafe_code, reason = "vue partagée sur un buffer de test figé")]
+    // SAFETY: buffer owned by the test, not written after its creation.
+    #[expect(unsafe_code, reason = "shared view over a frozen test buffer")]
     let view =
         unsafe { crate::metal_backend::SharedF32Rows::new(buffer, kv_dim, (rows - 1) * kv_dim)? };
     let head = &data[..kv_dim];
@@ -4601,7 +4592,7 @@ fn run_kv_quant_writes_case(
         "{format:?} d{head_dim}: semis GPU ≠ CPU"
     );
 
-    // Lignes source entrelacées K, V (stride 2·kv_dim) : append mono puis 2 lignes.
+    // Source rows interleaved K, V (stride 2·kv_dim): single append then 2 rows.
     let extra: Vec<f32> = (0..8 * kv_dim)
         .map(|i| kv_quant_value(i + 7777) * 1.7)
         .collect();
@@ -4636,7 +4627,7 @@ fn run_kv_quant_writes_case(
         "{format:?} d{head_dim}: append GPU ≠ CPU"
     );
 
-    // Rejet simulé : troncature puis ré-append d'une autre ligne au même rang.
+    // Simulated rejection: truncation then re-append of another row at the same index.
     gpu.truncate(rows + 1)?;
     cpu.truncate(rows + 1)?;
     let command_buffer = state.queue().new_command_buffer();
@@ -4647,7 +4638,7 @@ fn run_kv_quant_writes_case(
     cpu.append_row(&extra[6 * kv_dim..7 * kv_dim], &extra[7 * kv_dim..])?;
     assert!(
         kv_quant_bytes(&gpu)? == kv_quant_bytes(&cpu)?,
-        "{format:?} d{head_dim}: ré-append GPU ≠ CPU"
+        "{format:?} d{head_dim}: GPU re-append != CPU"
     );
     let (gpu_k, gpu_v) = gpu.read_rows(0, rows + 2)?;
     let (cpu_k, cpu_v) = cpu.read_rows(0, rows + 2)?;
@@ -4659,7 +4650,7 @@ fn run_kv_quant_writes_case(
         .iter()
         .zip(&cpu_v)
         .all(|(a, b)| a.to_bits() == b.to_bits()));
-    // Dernière ligne relue ≈ source (au demi-pas Q4 près, large ici).
+    // Last row read back ≈ source (within half a Q4 step, loose here).
     let last = &gpu_k[(rows + 1) * kv_dim..];
     let source = &extra[6 * kv_dim..7 * kv_dim];
     let max_err = last
@@ -4668,7 +4659,7 @@ fn run_kv_quant_writes_case(
         .fold(0.0_f32, |acc, (a, b)| acc.max((a - b).abs()));
     assert!(
         max_err < 2.0,
-        "{format:?}: ligne relue trop loin ({max_err})"
+        "{format:?}: row read back too far off ({max_err})"
     );
     Ok(())
 }
@@ -4683,8 +4674,8 @@ fn kv_quant_gpu_writes_match_cpu_bytes() -> Result<()> {
             run_kv_quant_writes_case(&state, format, head_dim)?;
         }
     }
-    // Volume : 4096 lignes quantifiées sur GPU contre CPU, mantisses quelconques
-    // et grille de 1000 pas (égalités d'arrondi fréquentes) en alternance.
+    // Volume: 4096 rows quantized on GPU against CPU, alternating arbitrary
+    // mantissas and a 1000-step grid (frequent rounding ties).
     let (rows, kv_dim) = (4096, 256);
     let data: Vec<f32> = (0..rows * kv_dim)
         .map(|i| {
@@ -4701,8 +4692,8 @@ fn kv_quant_gpu_writes_match_cpu_bytes() -> Result<()> {
         (data.len() * std::mem::size_of::<f32>()) as u64,
         MTLResourceOptions::StorageModeShared,
     );
-    // SAFETY: buffer propre au test, plus écrit après sa création.
-    #[expect(unsafe_code, reason = "vue partagée sur un buffer de test figé")]
+    // SAFETY: buffer owned by the test, not written after its creation.
+    #[expect(unsafe_code, reason = "shared view over a frozen test buffer")]
     let view = unsafe { crate::metal_backend::SharedF32Rows::new(buffer, 0, data.len())? };
     for format in [KvFormat::Q8, KvFormat::Q4] {
         let mut gpu = state.full_attention_format_for_test(rows, 8, 2, 128, format)?;
@@ -4716,20 +4707,20 @@ fn kv_quant_gpu_writes_match_cpu_bytes() -> Result<()> {
             "{format:?}: semis volumineux GPU ≠ CPU"
         );
     }
-    // Une ligne (kv_dim 256) coupée en segments de 64 et 192 : total juste,
-    // segments hors lignes entières, refusés avant toute écriture.
+    // One row (kv_dim 256) split into segments of 64 and 192: correct total,
+    // segments that are not whole rows, rejected before any write.
     let mut kv = state.full_attention_format_for_test(4, 8, 2, 128, KvFormat::Q8)?;
     let row = vec![0.0_f32; 256];
     let split = [KvSegment::Cpu(&row[..64]), KvSegment::Cpu(&row[64..])];
     assert!(kv.seed_segments(&split, &split, 1).is_err());
-    // head_dim sans attention quantifiée : refusé à la construction.
+    // head_dim without quantized attention: rejected at construction.
     assert!(state
         .full_attention_format_for_test(4, 8, 2, 64, KvFormat::Q8)
         .is_err());
     Ok(())
 }
 
-/// Déquantifie sur le CPU (oracle `kv_quant`) des lignes f32 encodées `encoding`.
+/// Dequantizes on the CPU (`kv_quant` oracle) f32 rows encoded as `encoding`.
 fn kv_quant_oracle(
     encoding: super::kv_quant::KvEncoding,
     kv_dim: usize,
@@ -4756,11 +4747,11 @@ fn max_mean_abs(actual: &[f32], expected: &[f32]) -> (f32, f32) {
     (max, sum / actual.len().max(1) as f32)
 }
 
-/// Attention 2-passes sur KV quantifié (q16/kv2) contre `cpu_attention` sur le
-/// KV déquantifié par l'oracle CPU (mêmes valeurs que lit le GPU) : seul
-/// l'ordre de réduction et l'exponentielle fast-math diffèrent. L'écart à
-/// l'attention exacte sur le KV f32 d'origine mesure la perte de
-/// quantification ; il est affiché (`--nocapture`) et borné large.
+/// 2-pass attention on quantized KV (q16/kv2) against `cpu_attention` on the
+/// KV dequantized by the CPU oracle (same values the GPU reads): only the
+/// reduction order and the fast-math exponential differ. The gap to exact
+/// attention on the original f32 KV measures the quantization loss. It is
+/// printed (`--nocapture`) and loosely bounded.
 fn run_attention_case_quant(len: usize, head_dim: usize, format: KvFormat) -> Result<()> {
     let Some(state) = try_state()? else {
         return Ok(());
@@ -4782,18 +4773,18 @@ fn run_attention_case_quant(len: usize, head_dim: usize, format: KvFormat) -> Re
     let (max_deq, mean_deq) = max_mean_abs(&gpu, &cpu_deq);
     let (max_f32, mean_f32) = max_mean_abs(&gpu, &cpu_f32);
     eprintln!(
-        "attention {format:?} d{head_dim} len={len}: vs oracle déquantifié max={max_deq:e} \
-         moy={mean_deq:e} ; vs f32 exact max={max_f32:e} moy={mean_f32:e}"
+        "attention {format:?} d{head_dim} len={len}: vs dequantized oracle max={max_deq:e} \
+         mean={mean_deq:e}; vs exact f32 max={max_f32:e} mean={mean_f32:e}"
     );
-    // Mesuré (Apple GPU) : max 1,3e-5, moyenne 2,7e-6 à len=33000, 0 à len=1.
-    // Bornes ×8 au-dessus, quatre ordres sous un défaut de lecture des codes ou
-    // des échelles (valeurs jusqu'à ±7).
+    // Measured (Apple GPU): max 1.3e-5, mean 2.7e-6 at len=33000, 0 at len=1.
+    // Bounds ×8 above, four orders below a code or scale read defect (values up
+    // to ±7).
     assert!(
         max_deq <= 1.0e-4 && mean_deq <= 2.0e-5,
-        "{format:?} d{head_dim} len={len}: GPU vs oracle déquantifié max={max_deq:e} moy={mean_deq:e}"
+        "{format:?} d{head_dim} len={len}: GPU vs dequantized oracle max={max_deq:e} mean={mean_deq:e}"
     );
-    // Perte de quantification mesurée : Q8 ≤ 2,5e-2, V en Q4 ≤ 0,43 (len=1,
-    // où la sortie est une ligne de V sans moyenne ; demi-pas Q4 ≈ 0,43 ici).
+    // Measured quantization loss: Q8 ≤ 2.5e-2, V in Q4 ≤ 0.43 (len=1, where
+    // the output is a row of V with no averaging; half a Q4 step ≈ 0.43 here).
     let bound = if format.values() == super::kv_quant::KvEncoding::Q4 {
         0.6
     } else {
@@ -4801,7 +4792,7 @@ fn run_attention_case_quant(len: usize, head_dim: usize, format: KvFormat) -> Re
     };
     assert!(
         max_f32 <= bound,
-        "{format:?} d{head_dim} len={len}: perte de quantification max={max_f32:e}"
+        "{format:?} d{head_dim} len={len}: quantization loss max={max_f32:e}"
     );
     Ok(())
 }
@@ -4818,17 +4809,17 @@ fn attention_decode_quant_matches_dequantized_oracle() -> Result<()> {
     Ok(())
 }
 
-// Adaptateur réservé aux oracles CPU/GPU.
+// Adapter reserved for the CPU/GPU oracles.
 impl DecodeResidentState {
-    /// Désinterleave la projection q_proj `[2·q_dim]` (gate de sortie full-attn) en
-    /// `q [q_dim]` + `gate [q_dim]` sur GPU, en UN command buffer ; renvoie `(q, gate)`.
-    /// Reproduit `split_attention_gate` (decoder.rs) sans readback au milieu. La
-    /// variante encode (encoder partagé) sera extraite en 1c.2.
+    /// Deinterleaves the q_proj projection `[2·q_dim]` (full-attn output gate) into
+    /// `q [q_dim]` + `gate [q_dim]` on the GPU, in ONE command buffer; returns `(q, gate)`.
+    /// Reproduces `split_attention_gate` (decoder.rs) without a readback in the middle. The
+    /// encode variant (shared encoder) will be extracted in 1c.2.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `proj.len() != 2·num_heads·head_dim` ou si une
-    /// dimension déborde / l'exécution Metal échoue.
+    /// Returns an error if `proj.len() != 2·num_heads·head_dim` or if a
+    /// dimension overflows / the Metal execution fails.
     fn split_q_gate(
         &self,
         proj: &[f32],
@@ -4837,10 +4828,10 @@ impl DecodeResidentState {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let q_dim = num_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| InferError::Dimension("split q/gate q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("split q/gate q_dim overflows".to_string()))?;
         if proj.len() != 2 * q_dim {
             return Err(InferError::Dimension(format!(
-                "split q/gate: proj attendu {}, reçu {}",
+                "split q/gate: proj expected {}, got {}",
                 2 * q_dim,
                 proj.len()
             )));
@@ -4868,15 +4859,15 @@ impl DecodeResidentState {
     }
 }
 
-// Adaptateur réservé aux oracles CPU/GPU.
+// Adapter reserved for the CPU/GPU oracles.
 impl DecodeResidentState {
-    /// Applique le gate de sortie full-attn `out = ctx · σ(gate)` sur GPU, en UN
-    /// command buffer. Variante encode extraite en 1c.2.
+    /// Applies the full-attn output gate `out = ctx · σ(gate)` on the GPU, in ONE
+    /// command buffer. Encode variant extracted in 1c.2.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `ctx`/`gate` ont des longueurs différentes ou nulles,
-    /// ou si l'exécution Metal échoue.
+    /// Returns an error if `ctx`/`gate` have different or zero lengths, or if the
+    /// Metal execution fails.
     fn apply_attn_gate(&self, ctx: &[f32], gate: &[f32]) -> Result<Vec<f32>> {
         let n = ctx.len();
         if n == 0 || gate.len() != n {
@@ -4906,18 +4897,18 @@ impl DecodeResidentState {
     }
 }
 
-// Adaptateur réservé aux oracles CPU/GPU.
+// Adapter reserved for the CPU/GPU oracles.
 impl DecodeResidentState {
-    /// Variante standalone (un command buffer) de [`Self::encode_rms_norm_rope_decode`]
-    /// pour le test ==CPU. Renvoie le tenseur normé+roté `[num_heads·head_dim]`.
+    /// Standalone variant (one command buffer) of [`Self::encode_rms_norm_rope_decode`]
+    /// for the ==CPU test. Returns the normalized+rotated tensor `[num_heads·head_dim]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `input`/`weight` ont des longueurs incohérentes ou si
-    /// l'exécution Metal échoue.
+    /// Returns an error if `input`/`weight` have inconsistent lengths or if the
+    /// Metal execution fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres rms_norm+RoPE"
+        reason = "mirrors the rms_norm+RoPE parameters"
     )]
     fn rms_norm_rope_decode(
         &self,
@@ -4933,10 +4924,10 @@ impl DecodeResidentState {
     ) -> Result<Vec<f32>> {
         let dim = num_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| InferError::Dimension("rope dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("rope dim overflows".to_string()))?;
         if input.len() != dim || weight.len() != head_dim {
             return Err(InferError::Dimension(format!(
-                "rope decode: input={} (attendu {dim}), weight={} (attendu {head_dim})",
+                "rope decode: input={} (expected {dim}), weight={} (expected {head_dim})",
                 input.len(),
                 weight.len()
             )));

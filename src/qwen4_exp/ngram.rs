@@ -1,11 +1,11 @@
-//! Hachage n-gram du PLE `qwen4_exp` (transformers `Qwen4ExpTextNGramEmbedding`).
+//! N-gram hashing of the `qwen4_exp` PLE (transformers `Qwen4ExpTextNGramEmbedding`).
 //!
-//! Identifiants : pour chaque n ∈ 2..=ngram_size et chaque tête de ce n,
-//! `id = (⊕_{j<n} tok_{t−j}·mult_j) mod premier_tête + offset_tête`, les
-//! tokens décalés étant remplacés par EOS au-delà du début de segment (le
-//! segment démarre après le dernier EOS strictement antérieur).
+//! Ids: for each n ∈ 2..=ngram_size and each head of that n,
+//! `id = (⊕_{j<n} tok_{t−j}·mult_j) mod head_prime + head_offset`. Shifted
+//! tokens are replaced by EOS before the segment start (the segment starts
+//! after the last strictly earlier EOS).
 
-/// Seed du hachage : défaut de `Qwen4ExpTextConfig`, absent de `config.json`.
+/// Hash seed: default of `Qwen4ExpTextConfig`, absent from `config.json`.
 pub(crate) const NGRAM_SEED: u64 = 1234;
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -20,7 +20,7 @@ fn splitmix64(value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// Multiplicateurs de couche (`_build_layer_multipliers`).
+/// Layer multipliers (`_build_layer_multipliers`).
 pub(crate) fn layer_multipliers(
     unigram_vocab: u64,
     ngram_size: usize,
@@ -34,7 +34,7 @@ pub(crate) fn layer_multipliers(
     (0..ngram_size as u64)
         .map(|index| {
             let value = base_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(index + 1));
-            // Borné par 2·half_bound+1 ≤ i64::MAX : la conversion est exacte.
+            // Bounded by 2·half_bound+1 ≤ i64::MAX, so the conversion is exact.
             (2 * (splitmix64(value) % half_bound) + 1) as i64
         })
         .collect()
@@ -57,7 +57,7 @@ fn is_prime(value: u64) -> bool {
     true
 }
 
-/// Tailles de vocabulaire par tête : `(i+1)`-ième premier après `base − 1`.
+/// Vocabulary size per head: the `(i+1)`-th prime after `base − 1`.
 pub(crate) fn head_vocab_sizes(base: u64, heads: usize) -> Vec<i64> {
     let mut sizes = Vec::with_capacity(heads);
     let mut prime = base.saturating_sub(1);
@@ -71,13 +71,13 @@ pub(crate) fn head_vocab_sizes(base: u64, heads: usize) -> Vec<i64> {
     sizes
 }
 
-/// `_shift_right_ignore_eos` : token à `t − shift` s'il reste dans le segment
-/// de `t`, EOS sinon.
+/// `_shift_right_ignore_eos`: token at `t − shift` if it stays in the segment
+/// of `t`, EOS otherwise.
 fn shifted(history: &[u64], eos: u64, shift: usize) -> Vec<u64> {
     let mut previous_eos: Option<usize> = None;
     let mut out = Vec::with_capacity(history.len());
     for (position, &token) in history.iter().enumerate() {
-        // Segment : après le dernier EOS strictement antérieur à `position`.
+        // Segment: after the last EOS strictly before `position`.
         let segment_start = previous_eos.map_or(0, |eos_position| eos_position + 1);
         let valid = position >= shift && position - shift >= segment_start;
         out.push(if valid {
@@ -92,13 +92,13 @@ fn shifted(history: &[u64], eos: u64, shift: usize) -> Vec<u64> {
     out
 }
 
-/// Identifiants de lignes `[tokens.len(), heads]` (têtes des bigrammes puis
-/// des trigrammes…), contexte initial rempli d'EOS (pas de cache).
+/// Row ids `[tokens.len(), heads]` (bigram heads, then trigram heads, ...),
+/// with the initial context filled with EOS (no cache).
 ///
-/// `multipliers`, `vocab_sizes` et `offsets` sont les buffers I64 du
-/// checkpoint ; les produits et le XOR sont faits en u64 (les multiplicateurs
-/// sont bornés par `2^63 / vocab`, le produit ne déborde pas), le modulo par
-/// un premier positif est donc positif.
+/// `multipliers`, `vocab_sizes` and `offsets` are the checkpoint's I64
+/// buffers. Products and XOR run in u64 (multipliers are bounded by
+/// `2^63 / vocab`, so the product does not overflow), hence the modulo by a
+/// positive prime is positive.
 pub(crate) fn ngram_ids(
     tokens: &[u64],
     eos: u64,
@@ -132,8 +132,8 @@ pub(crate) fn ngram_ids(
     ids
 }
 
-/// Contexte incrémental du hachage : les `ngram_size − 1` tokens précédents du
-/// segment courant, le plus récent d'abord, EOS au-delà du début de segment.
+/// Incremental hash context: the previous `ngram_size − 1` tokens of the
+/// current segment, most recent first, EOS before the segment start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(any(test, gpu_metal))]
 pub(crate) struct NgramContext {
@@ -143,7 +143,7 @@ pub(crate) struct NgramContext {
 
 #[cfg(any(test, gpu_metal))]
 impl NgramContext {
-    /// Contexte initial (début de séquence) : rempli d'EOS, comme `ngram_ids`.
+    /// Initial context (sequence start): filled with EOS, like `ngram_ids`.
     pub(crate) fn new(ngram_size: usize, eos: u64) -> Self {
         Self {
             recent: vec![eos; ngram_size.saturating_sub(1)],
@@ -151,9 +151,9 @@ impl NgramContext {
         }
     }
 
-    /// Identifiants des `(ngram_size − 1)·heads_per_ngram` têtes pour `token`,
-    /// puis avance le contexte. Un EOS garde son propre historique, mais le
-    /// token suivant repart d'un segment vide (`_shift_right_ignore_eos`).
+    /// Ids of the `(ngram_size − 1)·heads_per_ngram` heads for `token`, then
+    /// advances the context. An EOS keeps its own history, but the next token
+    /// starts from an empty segment (`_shift_right_ignore_eos`).
     pub(crate) fn step(
         &mut self,
         token: u64,
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn real_checkpoint_hash_goldens() {
-        // Valeurs lues dans le checkpoint officiel (rev 236dfdf2).
+        // Values read from the official checkpoint (rev 236dfdf2).
         assert_eq!(
             layer_multipliers(248_320, 3, 0, NGRAM_SEED),
             vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
@@ -200,10 +200,10 @@ mod tests {
     #[test]
     fn eos_restarts_context_but_keeps_its_own_history() {
         let eos = 5;
-        // Historique effectif : [eos, eos, 7, 8, eos, 9].
+        // Effective history: [eos, eos, 7, 8, eos, 9].
         let history = [eos, eos, 7, 8, eos, 9];
         let one = shifted(&history, eos, 1);
-        // L'EOS (position 4) voit encore 8 ; le 9 qui le suit repart après lui.
+        // The EOS (position 4) still sees 8; the 9 after it restarts after it.
         assert_eq!(one, vec![eos, eos, eos, 7, 8, eos]);
         let two = shifted(&history, eos, 2);
         assert_eq!(two, vec![eos, eos, eos, eos, 7, eos]);
@@ -232,7 +232,7 @@ mod tests {
         let offsets = [0_i64, 11, 24, 41];
         let ids = ngram_ids(&[2, 4], 1, 3, 2, &mult, &sizes, &offsets);
         assert_eq!(ids.len(), 2 * 4);
-        // Token 4 en position 1 : bigramme 4·3 ⊕ 2·5, trigramme ⊕ 1·7 (EOS initial).
+        // Token 4 at position 1: bigram 4·3 ⊕ 2·5, trigram ⊕ 1·7 (initial EOS).
         let bigram = (4 * 3) ^ (2 * 5);
         let trigram = bigram ^ 7;
         assert_eq!(

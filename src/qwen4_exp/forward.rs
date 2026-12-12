@@ -1,8 +1,8 @@
-//! Forward de référence CPU f32 `qwen4_exp`, couche par couche, sans cache.
+//! Layer-by-layer, uncached f32 CPU reference forward for `qwen4_exp`.
 //!
-//! Chaque couche est lue, exécutée puis libérée : poids denses déquantifiés en
-//! f32 pour la seule couche courante, experts déquantifiés un par un, lm_head
-//! par blocs de lignes et embedding limité aux lignes utiles.
+//! Each layer is read, run, then released: dense weights dequantized to
+//! f32 for the current layer only, experts dequantized one by one, lm_head
+//! in blocks of rows, and embedding limited to the rows needed.
 
 use super::attention::{qsa, QsaDims, QsaWeights};
 use super::math::linear;
@@ -14,33 +14,33 @@ use crate::linear_attention::{LinearAttention, LinearAttentionConfig, LinearAtte
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpLayerKind};
 use crate::{InferError, Linear, Result, Tensor};
 
-/// Lignes de lm_head déquantifiées par bloc (≈ 256 Mo f32 à hidden 2560).
+/// lm_head rows dequantized per block (≈ 256 MB f32 at hidden 2560).
 const LM_HEAD_BLOCK_ROWS: usize = 25_600;
 
-/// Sortie d'une couche et traces de sélection.
+/// Output of a layer and selection traces.
 pub struct LayerOutput {
-    /// Résiduel élargi `[T, hc·hidden]` après la couche.
+    /// Widened residual `[T, hc·hidden]` after the layer.
     pub hidden: Tensor,
-    /// Experts routés par token (ensembles triés).
+    /// Routed experts per token (sorted sets).
     pub routing: Vec<Vec<usize>>,
-    /// Écart de probabilité au seuil du top-k du routeur, par token.
+    /// Probability gap to the router's top-k threshold, per token.
     pub routing_margins: Vec<f32>,
     /// Logit gap at the router top-k threshold, per token (the space the
     /// Metal top-k ranks).
     pub routing_logit_margins: Vec<f32>,
-    /// `(k-ième, (k+1)-ième)` experts au seuil du top-k, par token.
+    /// `(k-th, (k+1)-th)` experts at the top-k threshold, per token.
     pub routing_boundary: Vec<(usize, usize)>,
-    /// Trace QSA (couches d'attention seulement).
+    /// QSA trace (attention layers only).
     pub qsa: Option<QsaTrace>,
 }
 
-/// Sélection propre de l'indexeur (tokens triés) et scores de blocs par requête.
+/// Own selection of the indexer (sorted tokens) and block scores per query.
 pub struct QsaTrace {
     pub selected: Vec<Vec<usize>>,
     pub scores: Vec<Vec<f32>>,
 }
 
-/// Référence CPU f32 sur un checkpoint q4e8.
+/// f32 CPU reference on a q4e8 checkpoint.
 pub struct Qwen4ExpReference {
     ckpt: Qwen4ExpCheckpoint,
 }
@@ -54,32 +54,32 @@ fn tensor(rows: usize, cols: usize, data: Vec<f32>) -> Result<Tensor> {
 }
 
 impl Qwen4ExpReference {
-    /// Enveloppe un checkpoint ouvert.
+    /// Wraps an open checkpoint.
     pub fn new(ckpt: Qwen4ExpCheckpoint) -> Self {
         Self { ckpt }
     }
 
-    /// Nombre de blocs retenus par l'indexeur QSA (`budget / compress`).
+    /// Number of blocks kept by the QSA indexer (`budget / compress`).
     pub fn budget_blocks(&self) -> usize {
         let c = &self.ckpt.config;
         c.indexer_budget / c.indexer_compress
     }
 
-    /// Taille des blocs de l'indexeur QSA.
+    /// Block size of the QSA indexer.
     pub fn compress(&self) -> usize {
         self.ckpt.config.indexer_compress
     }
 
-    /// Checkpoint sous-jacent.
+    /// Underlying checkpoint.
     pub fn checkpoint(&self) -> &Qwen4ExpCheckpoint {
         &self.ckpt
     }
 
-    /// Embedding répété sur les `hc` flux : `[T, hc·hidden]`.
+    /// Embedding repeated over the `hc` streams: `[T, hc·hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un token sort du vocabulaire ou sur lecture.
+    /// Returns an error if a token is outside the vocabulary or on a read failure.
     pub fn embed(&self, ids: &[usize]) -> Result<Tensor> {
         let c = &self.ckpt.config;
         let rows = self.embed_rows(ids)?;
@@ -92,18 +92,20 @@ impl Qwen4ExpReference {
         tensor(ids.len(), c.hc_width(), out)
     }
 
-    /// Lignes d'embedding `[T, hidden]` (un seul flux).
+    /// Embedding rows `[T, hidden]` (a single stream).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un token sort du vocabulaire ou sur lecture.
+    /// Returns an error if a token is outside the vocabulary or on a read failure.
     pub(crate) fn embed_rows(&self, ids: &[usize]) -> Result<Tensor> {
         let c = &self.ckpt.config;
         let base = Qwen4ExpCheckpoint::trunk("embed_tokens");
         let mut out = Vec::with_capacity(ids.len() * c.hidden);
         for &id in ids {
             if id >= c.vocab {
-                return Err(InferError::Shape(format!("token {id} hors vocabulaire")));
+                return Err(InferError::Shape(format!(
+                    "token {id} outside the vocabulary"
+                )));
             }
             out.extend_from_slice(self.ckpt.affine_rows(&base, None, id..id + 1)?.data());
         }
@@ -154,7 +156,7 @@ impl Qwen4ExpReference {
             )?,
             a_log: vector(self.ckpt.floats(&format!("{l}A_log"))?)?,
             dt_bias: vector(self.ckpt.floats(&format!("{l}dt_bias"))?)?,
-            // Gain direct `w` (Qwen4ExpTextRMSNormGated), sans ajout de 1.
+            // Direct gain `w` (Qwen4ExpTextRMSNormGated), no added 1.
             norm_weight: vector(self.ckpt.floats(&format!("{l}norm.weight"))?)?,
         };
         let config = LinearAttentionConfig {
@@ -168,11 +170,11 @@ impl Qwen4ExpReference {
         LinearAttention::new(weights).forward_flash_next_cpu(config, x, c.sigmoid_output_gate)
     }
 
-    /// Attention QSA seule de la couche `index` sur `x` `[T, hidden]` (oracle).
+    /// QSA attention alone of layer `index` on `x` `[T, hidden]` (oracle).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture, de forme ou si la couche n'est pas QSA.
+    /// Returns an error on a read or shape failure, or if the layer is not QSA.
     #[cfg(all(test, feature = "devtools"))]
     pub(crate) fn attention_layer(
         &self,
@@ -182,7 +184,7 @@ impl Qwen4ExpReference {
     ) -> Result<(Tensor, QsaTrace)> {
         if self.ckpt.config.layer_kinds.get(index) != Some(&Qwen4ExpLayerKind::Full) {
             return Err(InferError::Config(format!(
-                "couche {index}: pas d'attention QSA"
+                "layer {index}: no QSA attention"
             )));
         }
         self.attention(&Qwen4ExpCheckpoint::layer_prefix(index), x, forced)
@@ -296,20 +298,20 @@ impl Qwen4ExpReference {
         Ok(out)
     }
 
-    /// Une couche complète sur `h` (`[T, hc·hidden]`), poids lus puis libérés.
+    /// A complete layer on `h` (`[T, hc·hidden]`), weights read then released.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture ou de forme.
+    /// Returns an error on a read or shape failure.
     pub fn layer(&self, index: usize, h: &Tensor, ids: &[usize]) -> Result<LayerOutput> {
         self.layer_with_selection(index, h, ids, None)
     }
 
-    /// Comme [`Self::layer`], avec une sélection QSA imposée (oracle).
+    /// Like [`Self::layer`], with a forced QSA selection (oracle).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture, de forme ou si la sélection n'est pas causale.
+    /// Returns an error on a read or shape failure, or if the selection is not causal.
     pub fn layer_with_selection(
         &self,
         index: usize,
@@ -320,12 +322,12 @@ impl Qwen4ExpReference {
         self.layer_forced(index, h, ids, forced, None)
     }
 
-    /// Comme [`Self::layer_with_selection`], avec en plus des experts imposés
-    /// par token (`Some(ensemble)` aux quasi-égalités de l'oracle).
+    /// Like [`Self::layer_with_selection`], plus forced experts
+    /// per token (`Some(set)` at the oracle's near-ties).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture, de forme ou si la sélection n'est pas causale.
+    /// Returns an error on a read or shape failure, or if the selection is not causal.
     pub(crate) fn layer_forced(
         &self,
         index: usize,
@@ -338,14 +340,14 @@ impl Qwen4ExpReference {
         let kind = *c
             .layer_kinds
             .get(index)
-            .ok_or_else(|| InferError::Shape(format!("couche {index} hors modèle")))?;
+            .ok_or_else(|| InferError::Shape(format!("layer {index} outside the model")))?;
         let prefix = Qwen4ExpCheckpoint::layer_prefix(index);
         let ple = (index == c.ple_layer).then_some(ids);
         self.layer_at(&prefix, kind, ple, h, forced, forced_routing)
     }
 
-    /// Couche `prefix` (tronc ou MTP) sur `h`, PLE ajouté si `ple` porte les
-    /// tokens de la séquence.
+    /// Layer `prefix` (trunk or MTP) on `h`, PLE added if `ple` carries the
+    /// tokens of the sequence.
     pub(super) fn layer_at(
         &self,
         prefix: &str,
@@ -358,7 +360,7 @@ impl Qwen4ExpReference {
         let c = &self.ckpt.config;
         let mut h = h.clone();
         if let Some(ids) = ple {
-            // PLE ajouté aux flux AVANT l'hyper-connection d'attention.
+            // PLE added to the streams BEFORE the attention hyper-connection.
             h = h.add(&self.ple_contribution(prefix, &h, ids)?)?;
         }
         let attn_hc = self.residual(&format!("{prefix}attn_hyper_connection."), true)?;
@@ -372,14 +374,14 @@ impl Qwen4ExpReference {
         };
         let inject = mixed
             .inject
-            .ok_or_else(|| InferError::Config("hyper-connection sans injection".to_string()))?;
+            .ok_or_else(|| InferError::Config("hyper-connection without injection".to_string()))?;
         let h = combine(&h, &branch, &inject, c.hc_count)?;
         let mlp_hc = self.residual(&format!("{prefix}mlp_hyper_connection."), true)?;
         let mixed = mlp_hc.mix(&h, c.hc_count, c.hidden, c.rms_eps)?;
         let moe_out = self.moe_block(prefix, &mixed.input, forced_routing)?;
         let inject = mixed
             .inject
-            .ok_or_else(|| InferError::Config("hyper-connection sans injection".to_string()))?;
+            .ok_or_else(|| InferError::Config("hyper-connection without injection".to_string()))?;
         Ok(LayerOutput {
             hidden: combine(&h, &moe_out.output, &inject, c.hc_count)?,
             routing: moe_out.routing,
@@ -390,27 +392,27 @@ impl Qwen4ExpReference {
         })
     }
 
-    /// Mixer final (sans injection ni norme supplémentaire) : `[T, hidden]`.
+    /// Final mixer (no injection or extra norm): `[T, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture ou de forme.
+    /// Returns an error on a read or shape failure.
     pub fn final_mixer(&self, h: &Tensor) -> Result<Tensor> {
         self.head_mixer(&Qwen4ExpCheckpoint::trunk("hyper_connection_mixer."), h)
     }
 
-    /// Mixer de tête `prefix` (sans injection) sur `h` : `[T, hidden]`.
+    /// Head mixer `prefix` (no injection) on `h`: `[T, hidden]`.
     pub(super) fn head_mixer(&self, prefix: &str, h: &Tensor) -> Result<Tensor> {
         let c = &self.ckpt.config;
         let mixer = self.residual(prefix, false)?;
         Ok(mixer.mix(h, c.hc_count, c.hidden, c.rms_eps)?.input)
     }
 
-    /// Forward complet sans cache : embedding, couches, mixer final, logits.
+    /// Full uncached forward: embedding, layers, final mixer, logits.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture ou de forme.
+    /// Returns an error on a read or shape failure.
     pub fn forward_logits(&self, ids: &[usize]) -> Result<Tensor> {
         let mut h = self.embed(ids)?;
         for index in 0..self.ckpt.config.layer_kinds.len() {
@@ -420,15 +422,15 @@ impl Qwen4ExpReference {
         self.logits(&final_hidden)
     }
 
-    /// Génération gloutonne de référence sur identifiants déjà tokenisés.
-    /// La longueur est fixe, y compris si EOS est émis, pour comparer deux moteurs.
+    /// Greedy reference generation on already tokenized ids.
+    /// The length is fixed, even if EOS is emitted, to compare two engines.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le prompt est vide, ou si le forward échoue.
+    /// Returns an error if the prompt is empty or the forward fails.
     pub fn greedy_ids(&self, prompt: &[usize], count: usize) -> Result<Vec<usize>> {
         if prompt.is_empty() {
-            return Err(crate::InferError::Config("prompt Qwen4 vide".into()));
+            return Err(crate::InferError::Config("empty Qwen4 prompt".into()));
         }
         let mut sequence = prompt.to_vec();
         for _ in 0..count {
@@ -438,11 +440,11 @@ impl Qwen4ExpReference {
         Ok(sequence.split_off(prompt.len()))
     }
 
-    /// Logits `[T, vocab]`, lm_head déquantifié par blocs de lignes.
+    /// Logits `[T, vocab]`, lm_head dequantized in blocks of rows.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de lecture ou de forme.
+    /// Returns an error on a read or shape failure.
     pub fn logits(&self, final_hidden: &Tensor) -> Result<Tensor> {
         let c = &self.ckpt.config;
         let (tokens, _) = final_hidden.as_matrix()?;

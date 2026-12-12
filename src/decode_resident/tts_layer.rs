@@ -1,32 +1,32 @@
-//! Couche du code predictor Qwen3-TTS en 8 dispatches (trame échantillonnée).
+//! Qwen3-TTS code predictor layer in 8 dispatches (sampled frame).
 //!
-//! Le chemin général `encode_full_attn_dense_layer` encode 16 dispatches par
-//! couche sur ce modèle (q, k et v séparés, norm+RoPE de Q puis de K, deux
-//! copies K/V, gate, up, SwiGLU, down puis somme résiduelle). Ici : norme
-//! d'entrée, QKV concaténé, norm+RoPE de Q et K avec append K/V, attention,
-//! O, résiduel + post-norme, gate+up+SwiGLU, down + résiduel.
-//! Quand q, k et v restent trois vues du stockage (sans concat), un seul
-//! dispatch `affine_qkv3_aligned_u6_gs64_f32` les calcule bout à bout.
+//! The general path `encode_full_attn_dense_layer` encodes 16 dispatches per
+//! layer on this model (separate q, k and v, norm+RoPE of Q then of K, two
+//! K/V copies, gate, up, SwiGLU, down, then the residual sum). Here: input
+//! norm, concatenated QKV, norm+RoPE of Q and K with K/V append, attention,
+//! O, residual + post-norm, gate+up+SwiGLU, down + residual.
+//! When q, k and v stay three views of the storage (no concat), a single
+//! `affine_qkv3_aligned_u6_gs64_f32` dispatch computes them back to back.
 //!
-//! NOTE: les normes en prologue du QKV et du gate+up (6 dispatches) ont été
-//! mesurées plus lentes (+1,3 ms par trame) : chaque threadgroup recalcule la
-//! norme de la ligne. Elles restent des dispatches séparés.
+//! NOTE: norms in the prologue of QKV and gate+up (6 dispatches) measured
+//! slower (+1.3 ms per frame): each threadgroup recomputes the row norm. They
+//! stay as separate dispatches.
 //!
-//! Chaque kernel fusionné reprend la boucle et les associations du kernel
-//! qu'il remplace : la sortie de couche est identique au bit à celle du chemin
-//! général (`tts_cp_fused_kernels_match_general_layers`). Seule la trame fusionnée
-//! du code predictor l'emprunte ; le glouton et le decode LLM n'y passent pas.
+//! Each fused kernel keeps the loop and the association order of the kernel
+//! it replaces: the layer output is bit-identical to the general path
+//! (`tts_cp_fused_kernels_match_general_layers`). Only the fused code
+//! predictor frame takes this path; greedy and LLM decode do not.
 
 use super::utils::byte_offset_f32;
 use super::*;
 
-/// Poids résolus d'une couche du code predictor pour [`DecodeResidentState::encode_tts_cp_layer`].
+/// Resolved weights of a code predictor layer for [`DecodeResidentState::encode_tts_cp_layer`].
 #[derive(Clone, Copy)]
 pub(crate) struct TtsCpLayerWeights<'a> {
     pub rope_frequencies: &'a BufferRef,
     pub input_norm: &'a BufferRef,
-    /// Projection q, k, v concaténée (lignes dans cet ordre).
-    /// Un poids concaténé q+k+v, ou trois poids q, k, v (vues du stockage, sans copie).
+    /// Concatenated q, k, v projection (rows in that order).
+    /// One concatenated q+k+v weight, or three q, k, v weights (storage views, no copy).
     pub qkv_proj: &'a [MetalLinearWeightBuffers],
     pub q_norm: &'a BufferRef,
     pub k_norm: &'a BufferRef,
@@ -38,19 +38,19 @@ pub(crate) struct TtsCpLayerWeights<'a> {
 }
 
 impl DecodeResidentState {
-    /// Encode une couche du code predictor : `layer_in [hidden]` → `layer_out`.
+    /// Encodes a code predictor layer: `layer_in [hidden]` → `layer_out`.
     ///
-    /// Couche Qwen3 sans gate de sortie, sans norme de V et sans sinks, KV f32
-    /// ou bf16, poids u6 gs64 alignés. Renvoie `false` sans rien encoder si la
-    /// couche sort de ce périmètre : l'appelant prend alors le chemin général.
+    /// Qwen3 layer without output gate, V norm or sinks, f32 or bf16 KV, aligned
+    /// u6 gs64 weights. Returns `false` without encoding anything if the layer
+    /// is outside this scope: the caller then takes the general path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un kernel fusionné refuse les poids après la
-    /// vérification préalable, si le KV déborde ou si un encodage échoue.
+    /// Returns an error if a fused kernel rejects the weights after the
+    /// upfront check, if the KV overflows or if an encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow d'une couche : exécuteur + KV + poids + dims + ping-pong"
+        reason = "layer data flow: executor + KV + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_tts_cp_layer(
         &self,
@@ -68,8 +68,8 @@ impl DecodeResidentState {
         let kv_dim = dims.kv_heads * dims.head_dim;
         let qkv_dim = q_dim + 2 * kv_dim;
         let inter = executor.linear_weight_out_dim(weights.gate_proj);
-        // Tout le périmètre est vérifié avant le premier dispatch : un refus
-        // après l'append K/V ne pourrait plus se replier sur le chemin général.
+        // The whole scope is checked before the first dispatch: a refusal
+        // after the K/V append could no longer fall back to the general path.
         let eligible = !dims.attn_output_gate
             && !kv.has_sinks()
             && kv.supports_fused_rope_append()
@@ -131,8 +131,7 @@ impl DecodeResidentState {
                 )?
                 .ok_or_else(|| {
                     InferError::Config(
-                        "couche TTS fusionnée: qkv en un dispatch refusé après vérification"
-                            .to_string(),
+                        "fused TTS layer: single-dispatch qkv rejected after the check".to_string(),
                     )
                 })?,
             parts => {
@@ -143,12 +142,11 @@ impl DecodeResidentState {
                         normed.tensor().buffer(),
                         part,
                         qkv.tensor().buffer(),
-                        byte_offset_f32(rows, "couche TTS qkv offset")?,
+                        byte_offset_f32(rows, "TTS layer qkv offset")?,
                         hidden,
                     )? {
                         return Err(InferError::Config(
-                            "couche TTS fusionnée: qkv séparé refusé après vérification"
-                                .to_string(),
+                            "fused TTS layer: separate qkv rejected after the check".to_string(),
                         ));
                     }
                     rows += executor.linear_weight_out_dim(part);
@@ -158,7 +156,7 @@ impl DecodeResidentState {
         };
         if projected != qkv_dim {
             return Err(InferError::Dimension(format!(
-                "couche TTS fusionnée: qkv sort {projected}, attendu {qkv_dim}"
+                "fused TTS layer: qkv yields {projected}, expected {qkv_dim}"
             )));
         }
         if !kv.encode_rope_qk_append_kv(
@@ -166,14 +164,14 @@ impl DecodeResidentState {
             qkv.tensor().buffer(),
             weights.q_norm,
             q_roped.tensor().buffer(),
-            byte_offset_f32(q_dim, "couche TTS k offset")?,
+            byte_offset_f32(q_dim, "TTS layer k offset")?,
             weights.k_norm,
-            byte_offset_f32(q_dim + kv_dim, "couche TTS v offset")?,
+            byte_offset_f32(q_dim + kv_dim, "TTS layer v offset")?,
             &dims,
             weights.rope_frequencies,
         )? {
             return Err(InferError::Config(
-                "couche TTS fusionnée: append K/V refusé après vérification".to_string(),
+                "fused TTS layer: K/V append rejected after the check".to_string(),
             ));
         }
         Self::encode_query_attention_scale(
@@ -231,7 +229,7 @@ impl DecodeResidentState {
         )?;
         if !fused_mlp {
             return Err(InferError::Config(
-                "couche TTS fusionnée: MLP refusé après vérification".to_string(),
+                "fused TTS layer: MLP rejected after the check".to_string(),
             ));
         }
         Ok(true)

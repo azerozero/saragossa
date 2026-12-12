@@ -1,6 +1,6 @@
-//! Chemin full-attn en lignes sous un arbre de vérification (DFlash) : attention
-//! masquée par ancêtres (flash, 2-passes, NAX) et RoPE par profondeur, contre un
-//! oracle CPU f64 et, pour une chaîne, au bit près contre le chemin historique.
+//! Row-wise full-attn path under a verification tree (DFlash): attention
+//! masked by ancestors (flash, 2-pass, NAX) and RoPE by depth, against a
+//! f64 CPU oracle and, for a chain, bit for bit against the historical path.
 
 use super::rows::RowsNax;
 use super::tests::{bf16_round_to_f32, lease_with, pseudo, read_f32, try_state};
@@ -12,11 +12,10 @@ const Q_HEADS: usize = 4;
 const KV_HEADS: usize = 2;
 
 fn gpu_state() -> Result<DecodeResidentState> {
-    try_state()?
-        .ok_or_else(|| InferError::Metal("aucun device Metal : test GPU non exécuté".to_string()))
+    try_state()?.ok_or_else(|| InferError::Metal("no Metal device: GPU test not run".to_string()))
 }
 
-/// Arbre donné par ses parents (ordre topologique).
+/// Tree given by its parents (topological order).
 fn tree(parents: &[usize]) -> Result<Rc<VerifyTree>> {
     let mut depths = vec![0usize; parents.len()];
     let mut masks = vec![1u32; parents.len()];
@@ -27,8 +26,8 @@ fn tree(parents: &[usize]) -> Result<Rc<VerifyTree>> {
     Ok(Rc::new(VerifyTree::new(parents, &depths, &masks)?))
 }
 
-/// Chaînes (9 et 16 lignes), arbres touffus et arbres mêlant branches
-/// profondes et feuilles, jusqu'aux 16 lignes du journal (B = 15).
+/// Chains (9 and 16 rows), bushy trees and trees mixing deep
+/// branches and leaves, up to the 16 rows of the journal (B = 15).
 const TREES: [&[usize]; 5] = [
     &[0, 0, 1, 2, 3, 4, 5, 6, 7],
     &[0, 0, 0, 1, 1, 2, 3, 3, 5],
@@ -37,8 +36,8 @@ const TREES: [&[usize]; 5] = [
     &[0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
 ];
 
-/// Vrai pour une chaîne (`parent = ligne − 1`) : comparée bit à bit au chemin
-/// historique.
+/// True for a chain (`parent = row − 1`): compared bit for bit with the
+/// historical path.
 fn is_chain(parents: &[usize]) -> bool {
     parents
         .iter()
@@ -47,11 +46,11 @@ fn is_chain(parents: &[usize]) -> bool {
         .all(|(row, &parent)| parent + 1 == row)
 }
 
-/// Oracle f64 de la ligne `row` : préfixe `[0, context)` (requête `q_prefix`)
-/// puis lignes d'arbre visibles selon `mask` (requête `q_tree`).
+/// f64 oracle of row `row`: prefix `[0, context)` (query `q_prefix`)
+/// then tree rows visible according to `mask` (query `q_tree`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "oracle CPU de test : requêtes, K/V, masque et géométrie explicites"
+    reason = "CPU test oracle: explicit queries, K/V, mask and geometry"
 )]
 fn cpu_tree_row(
     q_prefix: &[f32],
@@ -103,7 +102,7 @@ fn cpu_tree_row(
     out
 }
 
-/// Sortie GPU, requêtes, K et V (arrondis bf16 si KV bf16) d'un cas.
+/// GPU output, queries, K and V (rounded to bf16 if KV is bf16) of a case.
 type CaseRun = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 struct Case {
@@ -112,8 +111,8 @@ struct Case {
     context: usize,
 }
 
-/// Lance l'attention en lignes de `rows` lignes sous `tree` (ou sans arbre) et
-/// rend la sortie ; `nax` force le NAX arbre (KV bf16).
+/// Runs the row-wise attention of `rows` rows under `tree` (or with no tree) and
+/// returns the output; `nax` forces the tree NAX path (bf16 KV).
 fn run_case(
     state: &DecodeResidentState,
     case: &Case,
@@ -130,7 +129,7 @@ fn run_case(
     let total = context + rows;
     let q_dim = Q_HEADS * head_dim;
     let kv_dim = KV_HEADS * head_dim;
-    // q amplifié : softmax piquée, une clé masquée comptée à tort se voit.
+    // amplified q: peaked softmax, a wrongly counted masked key shows.
     let q: Vec<f32> = (0..rows * q_dim).map(|i| 30.0 * pseudo(7000 + i)).collect();
     let keys: Vec<f32> = (0..total * kv_dim).map(|i| pseudo(i + 3)).collect();
     let values: Vec<f32> = (0..total * kv_dim).map(|i| pseudo(i + 11)).collect();
@@ -143,7 +142,7 @@ fn run_case(
     let nax_kernels = if nax {
         Some(
             RowsNax::compile(state.device(), head_dim, tree.is_some())?
-                .ok_or_else(|| InferError::Metal("NAX indisponible".to_string()))?,
+                .ok_or_else(|| InferError::Metal("NAX unavailable".to_string()))?,
         )
     } else {
         None
@@ -184,16 +183,16 @@ fn run_case(
 }
 
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_rows_tree_matches_cpu() -> Result<()> {
     let state = gpu_state()?;
-    // Ordres de réduction différents du naïf f64 (exp rapide, max glissant) ;
-    // écart observé imprimé en fin de test.
+    // Reduction orders differ from the naive f64 (fast exp, running max);
+    // observed gap printed at the end of the test.
     const EPS: f64 = 1.0e-5;
     let mut worst = 0.0_f64;
     for head_dim in [128, 256] {
         for format in [KvFormat::F32, KvFormat::Bf16] {
-            // Flash (court), 2-passes (≥ 2048) et bascule du nombre de blocs.
+            // Flash (short), 2-pass (≥ 2048) and change in the number of blocks.
             for context in [5, 40, 2100, 4220] {
                 let case = Case {
                     head_dim,
@@ -208,16 +207,16 @@ fn full_attn_rows_tree_matches_cpu() -> Result<()> {
                         let (got, q, keys, values) =
                             run_case(&state, &case, rows, Some(tree), group, false)?;
                         let label = format!(
-                            "d{head_dim} {format:?} contexte {context} groupe {group:?} arbre {parents:?}"
+                            "d{head_dim} {format:?} context {context} group {group:?} tree {parents:?}"
                         );
-                        assert!(got.iter().all(|v| v.is_finite()), "{label}: non fini");
+                        assert!(got.iter().all(|v| v.is_finite()), "{label}: not finite");
                         if is_chain(parents) {
-                            // Chaîne : bit à bit le chemin historique.
+                            // Chain: bit for bit the historical path.
                             let (chain_ref, ..) =
                                 run_case(&state, &case, rows, None, group, false)?;
                             let bits =
                                 |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                            assert_eq!(bits(&got), bits(&chain_ref), "{label}: chaîne");
+                            assert_eq!(bits(&got), bits(&chain_ref), "{label}: chain");
                         }
                         let q_dim = Q_HEADS * head_dim;
                         let mut discriminant = 0.0_f64;
@@ -240,7 +239,7 @@ fn full_attn_rows_tree_matches_cpu() -> Result<()> {
                             for (i, (&g, &e)) in got[range].iter().zip(&expected).enumerate() {
                                 let delta = (f64::from(g) - e).abs();
                                 worst = worst.max(delta);
-                                assert!(delta <= EPS, "{label} ligne {row} [{i}]: {g} vs {e}");
+                                assert!(delta <= EPS, "{label} row {row} [{i}]: {g} vs {e}");
                             }
                             discriminant = expected
                                 .iter()
@@ -248,26 +247,26 @@ fn full_attn_rows_tree_matches_cpu() -> Result<()> {
                                 .map(|(a, b)| (a - b).abs())
                                 .fold(discriminant, f64::max);
                         }
-                        // Le masque change réellement le résultat hors chaîne
-                        // (contexte court : les lignes d'arbre pèsent).
+                        // The mask really changes the result outside a chain
+                        // (short context: the tree rows weigh in).
                         if !is_chain(parents) && context < 100 {
-                            assert!(discriminant > 100.0 * EPS, "{label}: masque sans effet");
+                            assert!(discriminant > 100.0 * EPS, "{label}: mask has no effect");
                         }
                     }
                 }
             }
         }
     }
-    eprintln!("attention en lignes arbre : écart max à l'oracle f64 {worst:e}");
+    eprintln!("row-wise tree attention: max gap to the f64 oracle {worst:e}");
     Ok(())
 }
 
 #[test]
-#[ignore = "NAX requis : exécution locale sur M5 avec --ignored"]
+#[ignore = "NAX required: run locally on M5 with --ignored"]
 fn full_attn_rows_tree_nax_matches_cpu() -> Result<()> {
     let state = gpu_state()?;
-    // Préfixe en Q bf16 (comme `verify_rows_nax_matches_cpu_oracle`), diagonale
-    // en Q f32 : oracle aux mêmes entrées, écart d'accumulation seul.
+    // Prefix in bf16 Q (like `verify_rows_nax_matches_cpu_oracle`), diagonal
+    // in f32 Q: oracle on the same inputs, accumulation gap only.
     const EPS: f64 = 1.0e-4;
     let mut worst = 0.0_f64;
     for head_dim in [128, 256] {
@@ -282,11 +281,11 @@ fn full_attn_rows_tree_nax_matches_cpu() -> Result<()> {
                 let tree = tree(parents)?;
                 let masks = tree.masks().to_vec();
                 let (got, q, keys, values) = run_case(&state, &case, rows, Some(tree), None, true)?;
-                let label = format!("NAX d{head_dim} contexte {context} arbre {parents:?}");
+                let label = format!("NAX d{head_dim} context {context} tree {parents:?}");
                 if is_chain(parents) {
                     let (chain_ref, ..) = run_case(&state, &case, rows, None, None, true)?;
                     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                    assert_eq!(bits(&got), bits(&chain_ref), "{label}: chaîne");
+                    assert_eq!(bits(&got), bits(&chain_ref), "{label}: chain");
                 }
                 let q_dim = Q_HEADS * head_dim;
                 let q_bf16: Vec<f32> = q.iter().copied().map(bf16_round_to_f32).collect();
@@ -305,20 +304,20 @@ fn full_attn_rows_tree_nax_matches_cpu() -> Result<()> {
                     for (i, (&g, &e)) in got[range].iter().zip(&expected).enumerate() {
                         let delta = (f64::from(g) - e).abs();
                         worst = worst.max(delta);
-                        assert!(delta <= EPS, "{label} ligne {row} [{i}]: {g} vs {e}");
+                        assert!(delta <= EPS, "{label} row {row} [{i}]: {g} vs {e}");
                     }
                 }
             }
         }
     }
-    eprintln!("attention NAX arbre : écart max à l'oracle f64 {worst:e}");
+    eprintln!("tree NAX attention: max gap to the f64 oracle {worst:e}");
     Ok(())
 }
 
-/// RoPE en lignes sous un arbre : la ligne `r` tourne à `base + profondeur(r)`,
-/// au bit près le kernel historique lancé ligne par ligne à cette position.
+/// Row-wise RoPE under a tree: row `r` rotates at `base + depth(r)`,
+/// bit for bit the historical kernel launched row by row at that position.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn rope_rows_tree_rotates_at_depth() -> Result<()> {
     let state = gpu_state()?;
     let frequencies =
@@ -360,8 +359,8 @@ fn rope_rows_tree_rotates_at_depth() -> Result<()> {
             )?;
         }
         for (row, &depth) in depths.iter().enumerate() {
-            // Une ligne : sortie écrite à `row · width` via l'offset d'entrée et
-            // un stride de sortie nul ; on recopie ensuite la ligne.
+            // One row: output written at `row · width` via the input offset and
+            // a zero output stride; the row is copied afterwards.
             let single = state.scratch().lease(width, GpuElement::F32)?;
             state.encode_rms_norm_rope_decode_rows(
                 encoder,
@@ -395,17 +394,17 @@ fn rope_rows_tree_rotates_at_depth() -> Result<()> {
         assert_eq!(
             bits(read_f32(got.tensor())),
             bits(read_f32(expected.tensor())),
-            "RoPE arbre {parents:?}"
+            "RoPE tree {parents:?}"
         );
     }
     Ok(())
 }
 
-/// Compaction du KV après un tour en arbre : lignes du chemin ramenées au bout
-/// du préfixe (oracle CPU), longueur, préfixe adopté intact, refus des chemins
-/// invalides et du KV quantifié ; éligibilité arbre par format.
+/// KV compaction after a tree turn: path rows brought to the end
+/// of the prefix (CPU oracle), length, adopted prefix intact, rejection of invalid
+/// paths and of quantized KV; tree eligibility per format.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn compact_tree_rows_matches_cpu_and_refuses_invalid_paths() -> Result<()> {
     let state = gpu_state()?;
     let head_dim = 128;
@@ -434,8 +433,8 @@ fn compact_tree_rows_matches_cpu_and_refuses_invalid_paths() -> Result<()> {
             kv.seed(&keys, &values, total)?;
             Ok(kv)
         };
-        assert!(make()?.verify_tree_supported(), "{format:?} éligible");
-        // Feuille sur la dernière ligne physique compris ([0, 2, 8], [0..9]).
+        assert!(make()?.verify_tree_supported(), "{format:?} eligible");
+        // Leaf on the last physical row included ([0, 2, 8], [0..9]).
         let paths: [&[usize]; 6] = [
             &[0],
             &[0, 2, 3],
@@ -451,7 +450,7 @@ fn compact_tree_rows_matches_cpu_and_refuses_invalid_paths() -> Result<()> {
             assert_eq!(
                 kv.len(),
                 context + path.len(),
-                "{format:?} {path:?}: longueur"
+                "{format:?} {path:?}: length"
             );
             let (got_keys, got_values) = kv.read_rows(0, context + path.len())?;
             let source = (0..context).chain(path.iter().map(|&row| context + row));
@@ -461,17 +460,17 @@ fn compact_tree_rows_matches_cpu_and_refuses_invalid_paths() -> Result<()> {
                 assert_eq!(
                     got_keys[range.clone()],
                     expect(&keys_ref)[..],
-                    "{format:?} {path:?} K ligne {row}"
+                    "{format:?} {path:?} K row {row}"
                 );
                 assert_eq!(
                     got_values[range],
                     expect(&values_ref)[..],
-                    "{format:?} {path:?} V ligne {row}"
+                    "{format:?} {path:?} V row {row}"
                 );
             }
         }
-        // Refus : chemin non croissant, hors des lignes valides, sous le préfixe
-        // adopté, ne partant pas de la racine.
+        // Rejected: non-increasing path, outside the valid rows, below the adopted
+        // prefix, not starting at the root.
         for (first, path) in [
             (context, &[0usize, 3, 2][..]),
             (context, &[0, 9][..]),
@@ -484,22 +483,22 @@ fn compact_tree_rows_matches_cpu_and_refuses_invalid_paths() -> Result<()> {
                 kv.compact_tree_rows(first, path).is_err(),
                 "{format:?} {first} {path:?}"
             );
-            assert_eq!(kv.len(), total, "refus sans effet");
+            assert_eq!(kv.len(), total, "rejection has no effect");
         }
     }
     let mut quantized =
         state.full_attention_format_for_test(total, Q_HEADS, KV_HEADS, head_dim, KvFormat::Q8)?;
     quantized.seed(&keys, &values, total)?;
-    assert!(!quantized.verify_tree_supported(), "Q8 refusé");
+    assert!(!quantized.verify_tree_supported(), "Q8 rejected");
     assert!(quantized.compact_tree_rows(context, &[0, 2]).is_err());
     Ok(())
 }
 
-/// Attention en lignes de `rows` requêtes `q` sur le KV `keys`/`values`
-/// (`len` positions), sous `tree` éventuel, hors NAX.
+/// Row-wise attention of `rows` queries `q` on the KV `keys`/`values`
+/// (`len` positions), under an optional `tree`, outside NAX.
 #[expect(
     clippy::too_many_arguments,
-    reason = "cas de test : géométrie, KV, requêtes et arbre explicites"
+    reason = "test case: explicit geometry, KV, queries and tree"
 )]
 fn run_attention_rows(
     state: &DecodeResidentState,
@@ -538,13 +537,13 @@ fn run_attention_rows(
     Ok(read_f32(out.tensor()))
 }
 
-/// Oracle O1 de l'arbre : la ligne d'un nœud, calculée sous l'arbre (KV du
-/// préfixe puis de tous les nœuds, masque d'ancêtres), doit rendre les bits de
-/// la même requête en dernière ligne d'une chaîne dont le KV ne contient que
-/// le préfixe puis le chemin du nœud (ce que voit le pas AR). Diagnostic :
-/// imprime les nœuds divergents.
+/// Tree oracle O1: the row of a node, computed under the tree (KV of the
+/// prefix then of all nodes, ancestor mask), must give the bits of
+/// the same query as the last row of a chain whose KV only holds
+/// the prefix then the node's path (what the AR step sees). Diagnostic:
+/// prints the diverging nodes.
 #[test]
-#[ignore = "GPU Metal requis : échoue explicitement sans device"]
+#[ignore = "Metal GPU required: fails explicitly without a device"]
 fn full_attn_rows_tree_node_matches_path_chain_bits() -> Result<()> {
     let state = gpu_state()?;
     let mut report = Vec::new();
@@ -573,8 +572,8 @@ fn full_attn_rows_tree_node_matches_path_chain_bits() -> Result<()> {
                     )?;
                     for node in 0..rows {
                         let mut path = vec![node];
-                        while *path.last().expect("invariant: chemin non vide") != 0 {
-                            let parent = parents[*path.last().expect("invariant: chemin")];
+                        while *path.last().expect("invariant: path is non-empty") != 0 {
+                            let parent = parents[*path.last().expect("invariant: path")];
                             path.push(parent);
                         }
                         path.reverse();
@@ -606,7 +605,7 @@ fn full_attn_rows_tree_node_matches_path_chain_bits() -> Result<()> {
                             .count();
                         if differing > 0 && report.len() < 12 {
                             report.push(format!(
-                                "d{head_dim} {format:?} contexte {context} arbre {parents:?} nœud {node} (profondeur {}): {differing}/{q_dim}",
+                                "d{head_dim} {format:?} context {context} tree {parents:?} node {node} (depth {}): {differing}/{q_dim}",
                                 path.len() - 1
                             ));
                         }
@@ -615,6 +614,6 @@ fn full_attn_rows_tree_node_matches_path_chain_bits() -> Result<()> {
             }
         }
     }
-    assert!(report.is_empty(), "arbre ≠ chaîne du chemin : {report:#?}");
+    assert!(report.is_empty(), "tree ≠ path chain: {report:#?}");
     Ok(())
 }

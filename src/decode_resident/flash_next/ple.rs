@@ -1,12 +1,12 @@
-//! PLE résident de Flash-Next (embedding n-gram de la couche d'indice 1).
+//! Resident Flash-Next PLE (n-gram embedding of layer index 1).
 //!
-//! Avant le commit du pas, le CPU hache le token et prépare ses lignes dans
-//! un buffer partagé. Flash-Next décode les octets E4M3 sur le GPU avec une
-//! LUT. Pour Qwen4-MoE, le CPU lit les lignes affines demandées et fournit
-//! directement les valeurs f32. Le buffer est réutilisé après la fin du pas.
+//! Before the step is committed, the CPU hashes the token and stages its rows
+//! in a shared buffer. Flash-Next decodes the E4M3 bytes on the GPU with a
+//! LUT. For Qwen4-MoE, the CPU reads the requested affine rows and supplies
+//! the f32 values directly. The buffer is reused after the step ends.
 //!
-//! État résident : contexte n-gram (2 tokens précédents, CPU) et anneau des
-//! `span = (k−1)·dilation` dernières colonnes `normed` (GPU), indexé par le pas.
+//! Resident state: n-gram context (2 previous tokens, CPU) and a ring of the
+//! last `span = (k−1)·dilation` `normed` columns (GPU), indexed by step.
 
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
 
@@ -20,7 +20,7 @@ use crate::metal_backend::{
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::{InferError, Result};
 
-/// Poids GPU du PLE.
+/// GPU weights of the PLE.
 pub(crate) struct PleWeights {
     /// `[hc·hidden, ple_dim]`.
     pub(crate) key_proj: MetalLinearWeightBuffers,
@@ -29,16 +29,16 @@ pub(crate) struct PleWeights {
     pub(crate) norm_key: Buffer,
     pub(crate) norm_query: Buffer,
     pub(crate) norm_conv: Buffer,
-    /// `[hc·hidden, 1, kernel]` aplati.
+    /// `[hc·hidden, 1, kernel]` flattened.
     pub(crate) conv: Buffer,
-    /// E4M3 × échelle per-tensor, 256 valeurs.
+    /// E4M3 × per-tensor scale, 256 values.
     pub(crate) lut: Option<Buffer>,
     pub(crate) kernel: usize,
     pub(crate) dilation: usize,
     pub(crate) ple_dim: usize,
 }
 
-/// Intermédiaires du PLE (largeur `hc·hidden` sauf mention).
+/// PLE intermediates (width `hc·hidden` unless noted).
 pub(crate) struct PleScratch {
     /// `[ple_dim]`.
     pub(crate) emb: Buffer,
@@ -51,47 +51,47 @@ pub(crate) struct PleScratch {
     pub(crate) normed: Buffer,
 }
 
-/// État PLE d'une séquence.
+/// PLE state of one sequence.
 pub(crate) struct PleState {
-    /// Entrée partagée du token courant, octets E4M3 ou valeurs f32.
+    /// Shared input of the current token, E4M3 bytes or f32 values.
     pub(crate) bytes: Buffer,
-    /// Anneau `[span, hc·hidden]` des colonnes `normed` passées.
+    /// Ring `[span, hc·hidden]` of past `normed` columns.
     pub(crate) ring: Buffer,
     pub(crate) context: NgramContext,
-    /// Position du token courant dans la séquence.
+    /// Position of the current token in the sequence.
     pub(crate) step: usize,
 }
 
 impl PleState {
-    /// Remet la séquence à zéro : contexte EOS et historique de conv vide (le
-    /// kernel ignore les colonnes antérieures au pas 0).
+    /// Resets the sequence: EOS context and empty conv history (the kernel
+    /// ignores columns before step 0).
     pub(crate) fn reset(&mut self, ngram_size: usize, eos: u64) {
         self.context = NgramContext::new(ngram_size, eos);
         self.step = 0;
     }
 
-    /// Copie les octets lus pour le token courant dans le buffer partagé.
+    /// Copies the bytes read for the current token into the shared buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la longueur ne correspond pas au buffer.
+    /// Returns an error if the length does not match the buffer.
     #[cfg(test)]
     pub(crate) fn stage_bytes(&mut self, rows: &[u8]) -> Result<()> {
         if rows.len() as u64 != self.bytes.length() {
             return Err(InferError::Dimension(format!(
-                "PLE : {} octets lus, {} attendus",
+                "PLE: {} bytes read, {} expected",
                 rows.len(),
                 self.bytes.length()
             )));
         }
-        // NOTE: le GPU ne lit plus `bytes` : le command buffer précédent est
-        // terminé (voir l'en-tête).
+        // NOTE: the GPU no longer reads `bytes`: the previous command buffer has
+        // completed (see the module header).
         write_u8_buffer(&self.bytes, rows)?;
         Ok(())
     }
 }
 
-/// Le buffer partagé est propre au pas courant (ou à la ligne de vérification).
+/// The shared buffer belongs to the current step (or to the verification row).
 pub(crate) fn stage_rows(
     ckpt: &crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
     ids: &[u64],
@@ -106,11 +106,11 @@ pub(crate) fn stage_rows(
     }
 }
 
-/// Ajoute la contribution PLE du token courant : `out = h + PLE(h, lignes)`.
-/// `bytes` contient les lignes préparées par [`stage_rows`] pour ce token.
+/// Adds the PLE contribution of the current token: `out = h + PLE(h, rows)`.
+/// `bytes` holds the rows staged by [`stage_rows`] for this token.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : pipelines, poids, état, scratch et buffers explicites"
+    reason = "Metal encoding: pipelines, weights, state, scratch and buffers are explicit"
 )]
 pub(crate) fn encode_ple(
     kernels: &FlashNextKernels,
@@ -133,7 +133,7 @@ pub(crate) fn encode_ple(
 /// (contiguous prefill rows).
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : pipelines, poids, état, scratch et buffers explicites"
+    reason = "Metal encoding: pipelines, weights, state, scratch and buffers are explicit"
 )]
 pub(crate) fn encode_ple_at(
     kernels: &FlashNextKernels,
@@ -159,7 +159,7 @@ pub(crate) fn encode_ple_at(
         post_dispatch_barrier(encoder);
         &*scratch.emb
     } else {
-        // Les lignes MLX affines sont déjà déquantifiées dans le buffer partagé.
+        // The MLX affine rows are already dequantized in the shared buffer.
         bytes
     };
 
@@ -206,7 +206,7 @@ pub(crate) fn encode_ple_at(
     post_dispatch_barrier(encoder);
 
     let step = u32::try_from(state.step)
-        .map_err(|_| InferError::Dimension(format!("PLE : pas {} hors u32", state.step)))?;
+        .map_err(|_| InferError::Dimension(format!("PLE: step {} out of u32 range", state.step)))?;
     encoder.set_compute_pipeline_state(&kernels.ple_conv_add);
     encoder.set_buffer(0, Some(h), offset);
     encoder.set_buffer(1, Some(&scratch.gated), 0);
@@ -230,7 +230,7 @@ pub(crate) fn encode_ple_at(
     Ok(())
 }
 
-/// Norme RMS groupée par `hidden`, gain `1 + w` (largeur `hc·hidden`).
+/// RMS norm grouped by `hidden`, gain `1 + w` (width `hc·hidden`).
 pub(crate) fn encode_rms_norm_1p(
     kernels: &FlashNextKernels,
     encoder: &ComputeCommandEncoderRef,

@@ -1,12 +1,12 @@
-//! Types de poids et de profilage du decode résident.
+//! Weight and profiling types of the resident decode.
 
 use super::*;
 
-/// Poids d'UNE couche full-attn MoE (decode résident 1c) : handles Metal résolus
-/// au setup de génération, sans lookup de cache dans le chemin par token.
+/// Weights of ONE full-attn MoE layer (resident decode 1c): Metal handles
+/// resolved at generation setup, with no cache lookup on the per-token path.
 #[derive(Clone, Copy)]
 pub(crate) struct FullAttnLayerWeights<'a> {
-    /// Table résolue au setup pour éviter tout verrou pendant l'encodage.
+    /// Table resolved at setup to avoid any lock during encoding.
     pub rope_frequencies: &'a BufferRef,
     pub input_norm: &'a Buffer,
     pub qkv_proj: Option<&'a MetalLinearWeightBuffers>,
@@ -24,15 +24,15 @@ pub(crate) struct FullAttnLayerWeights<'a> {
     pub top_k: usize,
 }
 
-/// Poids d'UNE couche full-attn MoE routed-only résidente.
+/// Weights of ONE resident routed-only full-attn MoE layer.
 #[derive(Clone, Copy)]
 pub(crate) struct FullAttnRoutedLayerWeights<'a> {
-    /// Table résolue au setup pour éviter tout verrou pendant l'encodage.
+    /// Table resolved at setup to avoid any lock during encoding.
     pub rope_frequencies: &'a BufferRef,
     pub input_norm: &'a Buffer,
-    /// Le chemin routed-only résident est construit uniquement quand le QKV
-    /// concaténé est disponible. Sinon le setup refuse le decode résident avant
-    /// d'instancier ce type, ce qui rend le fallback 3-matmuls inatteignable ici.
+    /// The resident routed-only path is built only when the concatenated QKV
+    /// is available. Otherwise setup rejects the resident decode before
+    /// instantiating this type, which makes the 3-matmul fallback unreachable here.
     pub qkv_proj: &'a MetalLinearWeightBuffers,
     pub o_proj: &'a MetalLinearWeightBuffers,
     pub q_norm: &'a Buffer,
@@ -45,23 +45,23 @@ pub(crate) struct FullAttnRoutedLayerWeights<'a> {
     pub top_k: usize,
 }
 
-/// Poids d'UNE couche full-attn dense (decode résident 1c). Structure séparée
-/// du chemin MoE pour garder les préconditions et les poids MoE inchangés.
+/// Weights of ONE dense full-attn layer (resident decode 1c). Kept separate
+/// from the MoE path so the MoE preconditions and weights stay unchanged.
 #[derive(Clone, Copy)]
 pub(crate) struct FullAttnDenseLayerWeights<'a> {
-    /// Table résolue au setup pour éviter tout verrou pendant l'encodage.
+    /// Table resolved at setup to avoid any lock during encoding.
     pub rope_frequencies: &'a BufferRef,
     pub input_norm: &'a Buffer,
     pub qkv_proj: Option<&'a MetalLinearWeightBuffers>,
-    /// Emploie `qkv_proj` (si présent) hors porte de sortie : layout K=V
-    /// sans `v_proj` séparé, ou q/k/v séparés de flint (sinks).
+    /// Uses `qkv_proj` (if present) outside the output gate: K=V layout
+    /// without a separate `v_proj`, or flint's separate q/k/v (sinks).
     pub qkv_proj_without_gate: bool,
     pub value_norm: bool,
     pub q_proj: &'a MetalLinearWeightBuffers,
     pub k_proj: &'a MetalLinearWeightBuffers,
     pub v_proj: &'a MetalLinearWeightBuffers,
     pub o_proj: &'a MetalLinearWeightBuffers,
-    /// `None` sans QK-norm (Llama, Mistral) : RoPE seule.
+    /// `None` without QK-norm (Llama, Mistral): RoPE only.
     pub q_norm: Option<&'a BufferRef>,
     pub k_norm: Option<&'a BufferRef>,
     pub post_norm: &'a Buffer,
@@ -73,12 +73,12 @@ pub(crate) struct FullAttnDenseLayerWeights<'a> {
     pub down_proj: &'a MetalLinearWeightBuffers,
     pub tail_score: &'a Buffer,
     pub parallel_moe: Option<GemmaParallelMoeTailWeights<'a>>,
-    /// MoE routé sigmoïde flint `(poids, top_k)` : `gate/up/down` portent alors
-    /// l'expert partagé sans gate, sommé avec un score de 1,0.
+    /// Flint sigmoid-routed MoE `(weights, top_k)`: `gate/up/down` then carry
+    /// the shared expert without a gate, summed with a score of 1.0.
     pub sigmoid_moe: Option<(&'a MetalMoeRoutedWeights, usize)>,
 }
 
-/// Dimensions + paramètres RoPE d'UNE couche full-attn de decode résident.
+/// Dimensions and RoPE parameters of ONE resident-decode full-attn layer.
 #[derive(Clone, Copy)]
 pub(crate) struct FullAttnLayerDims {
     pub hidden: usize,
@@ -89,15 +89,15 @@ pub(crate) struct FullAttnLayerDims {
     pub rope_dims: usize,
     pub rope_frequency_dim: usize,
     pub position: usize,
-    /// Première ligne KV incluse dans le softmax (`0` = contexte complet).
+    /// First KV row included in the softmax (`0` = full context).
     pub window_start: usize,
     pub eps: f32,
     pub theta: f32,
     pub attn_output_gate: bool,
 }
 
-/// Poids d'UNE couche linear-attn MoE (decode résident 1c) : handles Metal
-/// résolus au setup de génération, sans lookup de cache dans le chemin par token.
+/// Weights of ONE linear-attn MoE layer (resident decode 1c): Metal handles
+/// resolved at generation setup, with no cache lookup on the per-token path.
 #[derive(Clone, Copy)]
 pub(crate) struct LinearAttnLayerWeights<'a> {
     pub input_norm: &'a Buffer,
@@ -107,8 +107,8 @@ pub(crate) struct LinearAttnLayerWeights<'a> {
     pub top_k: usize,
 }
 
-/// Poids d'UNE couche linear-attn dense (decode résident 1c). Structure séparée
-/// du chemin MoE.
+/// Weights of ONE dense linear-attn layer (resident decode 1c). Kept separate
+/// from the MoE path.
 #[derive(Clone, Copy)]
 pub(crate) struct LinearAttnDenseLayerWeights<'a> {
     pub input_norm: &'a Buffer,
@@ -120,7 +120,7 @@ pub(crate) struct LinearAttnDenseLayerWeights<'a> {
     pub tail_score: &'a Buffer,
 }
 
-/// Poids additionnels du tail FFN dense Gemma 4.
+/// Extra weights of the Gemma 4 dense FFN tail.
 #[derive(Clone, Copy)]
 pub(crate) struct GemmaDenseTailWeights<'a> {
     pub pre_feedforward_norm: &'a Buffer,
@@ -128,7 +128,7 @@ pub(crate) struct GemmaDenseTailWeights<'a> {
     pub layer_scalar: Option<f32>,
 }
 
-/// Poids additionnels du tail MoE routed Gemma 4.
+/// Extra weights of the Gemma 4 routed MoE tail.
 #[derive(Clone, Copy)]
 pub(crate) struct GemmaMoeTailWeights<'a> {
     pub pre_feedforward_norm: &'a Buffer,
@@ -138,7 +138,7 @@ pub(crate) struct GemmaMoeTailWeights<'a> {
     pub top_k: usize,
 }
 
-/// Poids du tail dense + MoE parallèle Gemma 4.
+/// Weights of the Gemma 4 parallel dense + MoE tail.
 #[derive(Clone, Copy)]
 pub(crate) struct GemmaParallelMoeTailWeights<'a> {
     pub dense_gate_proj: &'a MetalLinearWeightBuffers,
@@ -157,14 +157,15 @@ pub(crate) struct GemmaParallelMoeTailWeights<'a> {
     pub dense_inter_dim: usize,
 }
 
-/// Cumul CPU des temps par section du decode résident (ÉTAPE 0 tranche 3,
-/// fallback `SARAGOSSA_RUST_GPU_COUNTERS`). Sur Apple Silicon (AGX) l'échantillonnage
-/// programmatique de compteurs GPU (`sampleCountersInBuffer`) est **refusé par le
-/// device** → on segmente le forward en command buffers par section, chronométrés
-/// CPU (`commit_and_wait` borné). Chaque couche = 1 CB (full-attn ou linear-attn,
-/// MoE incluse), lm_head = 1 CB. Le surcoût commit/wait par section est UNIFORME
-/// par couche → il s'annule dans la différence full↔linear et le rapport
-/// privilégie les **%** ; l'isolation MoE vient d'un microbench séparé.
+/// CPU accumulation of per-section times of the resident decode (STEP 0 slice 3,
+/// fallback `SARAGOSSA_RUST_GPU_COUNTERS`). On Apple Silicon (AGX), programmatic
+/// GPU counter sampling (`sampleCountersInBuffer`) is **refused by the
+/// device**, so the forward is split into one command buffer per section, timed
+/// on the CPU (bounded `commit_and_wait`). Each layer = 1 CB (full-attn or
+/// linear-attn, MoE included), lm_head = 1 CB. The commit/wait overhead per
+/// section is UNIFORM per layer, so it cancels in the full vs linear difference
+/// and the report favors the **%** figures. MoE isolation comes from a separate
+/// microbench.
 #[derive(Debug, Default, Clone, Copy)]
 struct SectionAccum {
     full_layer_ns: u128,
@@ -175,11 +176,11 @@ struct SectionAccum {
     tokens: u64,
 }
 
-/// Chronomètre per-section (CPU) du decode résident segmenté.
+/// Per-section (CPU) timer of the segmented resident decode.
 ///
-/// N'altère jamais le résultat numérique : la segmentation ne change que le
-/// découpage en command buffers (mêmes kernels, même ordre, état GPU persistant
-/// inchangé entre CBs).
+/// Never alters the numerical result: segmentation only changes how the work
+/// is split into command buffers (same kernels, same order, persistent GPU
+/// state unchanged between CBs).
 #[derive(Debug, Default)]
 pub(crate) struct GpuSectionTimer {
     accum: RefCell<SectionAccum>,
@@ -188,9 +189,9 @@ pub(crate) struct GpuSectionTimer {
     mtp_d2: RefCell<MtpD2Segments>,
 }
 
-/// Temps CPU submit/wait des segments d'UN cycle D2 fusionné (ns), ou leur somme
-/// sur plusieurs cycles : append différé, tête MTP (deux drafts), couches de
-/// vérification full et linear, queue (norme finale, lm_head, copies).
+/// CPU submit/wait time of the segments of ONE fused D2 cycle (ns), or their sum
+/// over several cycles: deferred append, MTP head (two drafts), full and linear
+/// verification layers, tail (final norm, lm_head, copies).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MtpD2Segments {
     pub(crate) append_ns: u128,
@@ -210,15 +211,15 @@ impl MtpD2Segments {
 }
 
 impl GpuSectionTimer {
-    /// Construit le timer si `SARAGOSSA_RUST_GPU_COUNTERS` est défini, sinon `None`
-    /// (le decode reste le chemin résident à command buffer unique, inchangé).
+    /// Builds the timer if `SARAGOSSA_RUST_GPU_COUNTERS` is set, otherwise `None`
+    /// (decode stays the unchanged single-command-buffer resident path).
     pub(crate) fn try_new() -> Option<Self> {
         crate::runtime_flags::gpu_counters_enabled().then_some(())?;
-        eprintln!("gpu sections: actif (AR et cycle MTP D2 segmentés, chronométrage CPU)");
+        eprintln!("gpu sections: active (AR and MTP D2 cycle segmented, CPU timing)");
         Some(Self::default())
     }
 
-    /// Enregistre le temps d'UNE couche (full ou linear, MoE incluse).
+    /// Records the time of ONE layer (full or linear, MoE included).
     pub(crate) fn record_layer(&self, is_full: bool, elapsed_ns: u128) {
         let mut accum = self.accum.borrow_mut();
         if is_full {
@@ -230,15 +231,15 @@ impl GpuSectionTimer {
         }
     }
 
-    /// Enregistre le temps de la section lm_head (final_norm + lm_head + argmax) et
-    /// clôt le token.
+    /// Records the time of the lm_head section (final_norm + lm_head + argmax) and
+    /// closes the token.
     pub(crate) fn record_lmhead(&self, elapsed_ns: u128) {
         let mut accum = self.accum.borrow_mut();
         accum.lmhead_ns += elapsed_ns;
         accum.tokens += 1;
     }
 
-    /// Mesure CPU submit/wait du cycle fusionné, sans segmenter ses kernels.
+    /// CPU submit/wait measurement of the fused cycle, without segmenting its kernels.
     pub(crate) fn record_mtp_cycle(&self, depth: usize, elapsed_ns: u128) {
         if let Some((total, count)) = self.mtp_cycles.borrow_mut().get_mut(match depth {
             1 => 0,
@@ -250,7 +251,7 @@ impl GpuSectionTimer {
         }
     }
 
-    /// Segments d'un cycle D2 fusionné ; le total alimente aussi le compteur de cycles.
+    /// Segments of a fused D2 cycle. The total also feeds the cycle counter.
     pub(crate) fn record_mtp_d2_segments(&self, segments: MtpD2Segments) {
         {
             let mut accum = self.mtp_d2.borrow_mut();
@@ -266,15 +267,15 @@ impl GpuSectionTimer {
         self.record_mtp_cycle(2, segments.total_ns());
     }
 
-    /// Coût supplémentaire du flush d'historique avant un changement de chemin.
+    /// Extra cost of the history flush before a path change.
     pub(crate) fn record_mtp_flush(&self, elapsed_ns: u128) {
         let mut accum = self.mtp_flush.borrow_mut();
         accum.0 += elapsed_ns;
         accum.1 += 1;
     }
 
-    /// Formate le classement per-section (ms/token + %), ou `None` si rien
-    /// d'accumulé. Donne les moyennes par couche full vs linear et le total lm_head.
+    /// Formats the per-section ranking (ms/token + %), or `None` if nothing was
+    /// accumulated. Gives per-layer averages for full vs linear and the lm_head total.
     pub(crate) fn report(&self) -> Option<String> {
         let accum = *self.accum.borrow();
         let mut mtp = self
@@ -285,7 +286,7 @@ impl GpuSectionTimer {
             .filter(|(_, (_, count))| *count > 0)
             .map(|(index, (total, count))| {
                 format!(
-                    "MTP fused D{} (n={count}, CPU submit/wait, non segmenté): {:.3} ms/cycle",
+                    "MTP fused D{} (n={count}, CPU submit/wait, not segmented): {:.3} ms/cycle",
                     index + 1,
                     *total as f64 / 1.0e6 / *count as f64
                 )
@@ -298,7 +299,7 @@ impl GpuSectionTimer {
                 mtp.push_str(" | ");
             }
             mtp.push_str(&format!(
-                "MTP history flush (n={count}, CPU submit/wait, supplément aux cycles): {:.3} ms/flush",
+                "MTP history flush (n={count}, CPU submit/wait, extra to the cycles): {:.3} ms/flush",
                 total as f64 / 1.0e6 / count as f64
             ));
         }
@@ -314,9 +315,9 @@ impl GpuSectionTimer {
                 }
             };
             mtp.push_str(&format!(
-                " | MTP D2 segments/cycle (n={}) : append {:.3} ms | tête {:.3} ms | \
-                 verify full-attn {:.3} ms ({:.3} ms/couche ×{}) | \
-                 verify linear-attn {:.3} ms ({:.3} ms/couche ×{}) | queue {:.3} ms",
+                " | MTP D2 segments/cycle (n={}): append {:.3} ms | head {:.3} ms | \
+                 verify full-attn {:.3} ms ({:.3} ms/layer ×{}) | \
+                 verify linear-attn {:.3} ms ({:.3} ms/layer ×{}) | tail {:.3} ms",
                 d2.cycles,
                 ms(d2.append_ns),
                 ms(d2.head_ns),
@@ -350,9 +351,9 @@ impl GpuSectionTimer {
             0.0
         };
         Some(format!(
-            "gpu sections/token (n={tok}, segmenté CPU) : \
-             couches full-attn {full_total:.3} ms ({full_p:.1}%, {full_per:.3} ms/couche ×{nf}) | \
-             couches linear-attn {linear_total:.3} ms ({linear_p:.1}%, {linear_per:.3} ms/couche ×{nl}) | \
+            "gpu sections/token (n={tok}, CPU segmented): \
+             full-attn layers {full_total:.3} ms ({full_p:.1}%, {full_per:.3} ms/layer ×{nf}) | \
+             linear-attn layers {linear_total:.3} ms ({linear_p:.1}%, {linear_per:.3} ms/layer ×{nl}) | \
              lm_head {lmhead:.3} ms ({lmhead_p:.1}%) | Σ {sum:.3} ms/token{mtp_suffix}",
             mtp_suffix = if mtp.is_empty() {
                 String::new()
@@ -382,18 +383,18 @@ mod timer_tests {
         timer.record_mtp_cycle(1, 2_000_000);
         timer.record_mtp_cycle(1, 4_000_000);
         timer.record_mtp_cycle(2, 5_000_000);
-        let report = timer.report().expect("invariant: cycles enregistrés");
+        let report = timer.report().expect("invariant: cycles recorded");
         assert!(report.contains("D1 (n=2"));
         assert!(report.contains("3.000 ms/cycle"));
         assert!(report.contains("D2 (n=1"));
         assert!(!report.contains("ms/token"));
         timer.record_layer(true, 1_000_000);
         timer.record_lmhead(1_000_000);
-        let mixed = timer.report().expect("invariant: token enregistré");
+        let mixed = timer.report().expect("invariant: token recorded");
         assert!(mixed.contains("sections/token (n=1"));
         assert!(mixed.contains(&report));
         timer.record_mtp_flush(7_000_000);
-        let flushed = timer.report().expect("invariant: flush enregistré");
+        let flushed = timer.report().expect("invariant: flush recorded");
         assert!(flushed.contains("7.000 ms/flush"));
         assert!(flushed.contains(&mixed));
         timer.record_mtp_d2_segments(super::MtpD2Segments {
@@ -406,14 +407,14 @@ mod timer_tests {
             tail_ns: 1_000_000,
             cycles: 1,
         });
-        let segmented = timer.report().expect("invariant: segments enregistrés");
+        let segmented = timer.report().expect("invariant: segments recorded");
         assert!(
             segmented.contains("D2 (n=2"),
-            "le total des segments compte un cycle D2"
+            "the segment total counts one D2 cycle"
         );
         assert!(segmented.contains("8.000 ms/cycle"), "(5 + 11) / 2");
-        assert!(segmented.contains("tête 2.000 ms"));
-        assert!(segmented.contains("verify full-attn 4.000 ms (2.000 ms/couche ×2)"));
-        assert!(segmented.contains("verify linear-attn 3.000 ms (1.000 ms/couche ×3)"));
+        assert!(segmented.contains("head 2.000 ms"));
+        assert!(segmented.contains("verify full-attn 4.000 ms (2.000 ms/layer ×2)"));
+        assert!(segmented.contains("verify linear-attn 3.000 ms (1.000 ms/layer ×3)"));
     }
 }

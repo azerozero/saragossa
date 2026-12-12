@@ -1,19 +1,19 @@
-//! Chemin full-attn « en lignes » fusionné (vérification MTP, position hôte).
+//! Fused row-wise full-attn path (MTP verification, host position).
 //!
-//! Pour `rows` positions contiguës, le RoPE (Q puis K), l'append KV (K puis V)
-//! et l'attention tiennent chacun en UN dispatch au lieu d'un par ligne. Le
-//! kernel 2-passes en lignes lit chaque bloc KV une fois pour `gqa × rows`
-//! simdgroups (le L1 sert les relectures), là où la boucle par ligne relisait
-//! tout le KV par ligne. Les kernels reprennent l'arithmétique des kernels
-//! mono-ligne (même ordre d'accumulation) : résultats bit-identiques sans
-//! fenêtre, prouvés par `full_attn_rows_fused_matches_row_loop` (tests). Avec
-//! fenêtre (drafter DFlash), flash/2-passes et split-K se choisissent sur la
-//! longueur effective de chaque ligne : l'ordre de réduction diffère du naïf
-//! (écart ≤ 2e-8, `full_attn_rows_windowed_matches_naive_and_cpu`).
-//! Sur KV bf16 dense, à partir de 2 lignes et de 16k de contexte, le préfixe
-//! passe par défaut par le NAX du prefill (`SARAGOSSA_RUST_VERIFY_ROWS_NAX=0`
-//! pour l'écarter) : Q en bf16, plus bit-identique à la boucle par ligne
-//! (écart ≤ 2,3e-5 à l'oracle CPU, `verify_rows_nax_matches_cpu_oracle`).
+//! For `rows` contiguous positions, RoPE (Q then K), the KV append (K then V)
+//! and attention each fit in ONE dispatch instead of one per row. The row-wise
+//! 2-pass kernel reads each KV block once for `gqa × rows` simdgroups (the L1
+//! serves the re-reads), where the per-row loop re-read the whole KV for each
+//! row. The kernels reuse the arithmetic of the single-row kernels (same
+//! accumulation order): bit-identical results without a window, proven by
+//! `full_attn_rows_fused_matches_row_loop` (tests). With a window (DFlash
+//! drafter), flash/2-pass and split-K are chosen on the effective length of
+//! each row: the reduction order differs from the naive one (gap ≤ 2e-8,
+//! `full_attn_rows_windowed_matches_naive_and_cpu`).
+//! On dense bf16 KV, from 2 rows and 16k of context, the prefix goes through
+//! the prefill NAX by default (`SARAGOSSA_RUST_VERIFY_ROWS_NAX=0` turns it
+//! off): Q in bf16, no longer bit-identical to the per-row loop (gap ≤ 2.3e-5
+//! to the CPU oracle, `verify_rows_nax_matches_cpu_oracle`).
 
 use super::attention::FullAttentionMetalState;
 use super::gpu_position::to_u32;
@@ -25,16 +25,16 @@ use super::*;
 use crate::metal_backend::VerifyTree;
 use std::rc::Rc;
 
-/// Source compilée deux fois : `KV_T` → `float`/`bfloat`, `SUFFIX` → `f32`/`bf16`.
-/// Le kernel RoPE en lignes (f32 seul) n'est pris que dans la variante f32.
+/// Source compiled twice: `KV_T` → `float`/`bfloat`, `SUFFIX` → `f32`/`bf16`.
+/// The row-wise RoPE kernel (f32 only) is taken only in the f32 variant.
 const ROWS_KERNELS_TEMPLATE: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
 #ifdef TREE_ROWS
-// Position virtuelle `v` d'une ligne d'arbre → ligne stockée : le préfixe
-// `[0, root)` tel quel, puis le k-ième ancêtre du masque (ordre topologique,
-// donc par profondeur croissante).
+// Virtual position `v` of a tree row → stored row: the prefix `[0, root)`
+// as is, then the k-th ancestor of the mask (topological order, hence by
+// increasing depth).
 static inline uint tree_stored_row(uint v, uint root, uint mask) {
     if (v < root) { return v; }
     uint m = mask;
@@ -43,7 +43,7 @@ static inline uint tree_stored_row(uint v, uint root, uint mask) {
 }
 #endif
 
-// Flash single-pass en lignes : threadgroup (q_head, ligne), len = dims.w + ligne.
+// Row-wise single-pass flash: threadgroup (q_head, row), len = dims.w + row.
 kernel void attention_decode_flash_rows_SUFFIX(
     device const float* q [[buffer(0)]],
     device const KV_T* keys [[buffer(1)]],
@@ -52,8 +52,8 @@ kernel void attention_decode_flash_rows_SUFFIX(
     constant uint4& dims [[buffer(4)]],
     constant uint& window [[buffer(5)]],
 #ifdef TREE_ROWS
-    // Arbre (vérification DFlash) : tree[0] = ligne stockée de la racine,
-    // tree[1] = première ligne du chunk, tree[2 + ligne] = masque d'ancêtres.
+    // Tree (DFlash verification): tree[0] = stored row of the root,
+    // tree[1] = first row of the chunk, tree[2 + row] = ancestor mask.
     constant uint* tree [[buffer(6)]],
 #endif
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -70,9 +70,9 @@ kernel void attention_decode_flash_rows_SUFFIX(
     const uint q_head = tg.x;
     const uint row = tg.y;
 #ifdef TREE_ROWS
-    // Arbre : la ligne voit le préfixe puis son chemin (racine comprise),
-    // parcourus en positions virtuelles contiguës comme le pas AR du chemin :
-    // même affectation clé → simdgroup, donc mêmes bits.
+    // Tree: the row sees the prefix then its path (root included), walked in
+    // contiguous virtual positions like the AR step of the path: same
+    // key → simdgroup assignment, hence the same bits.
     const uint tree_mask = tree[2u + tree[1] + row];
     const uint len = tree[0] + popcount(tree_mask);
 #else
@@ -106,8 +106,8 @@ kernel void attention_decode_flash_rows_SUFFIX(
 
     float max_score = -INFINITY;
     float sum_exp_score = 0.0f;
-    // Fenêtre glissante (`window` > 0) : la ligne n'attend que ses `window`
-    // dernières positions, début propre à chaque ligne.
+    // Sliding window (`window` > 0): the row attends only to its last `window`
+    // positions, with a start specific to each row.
     const uint start = (window != 0u && len > window) ? (len - window) : 0u;
     for (uint v = start + simd_gid; v < len; v += BN) {
 #ifdef TREE_ROWS
@@ -169,8 +169,8 @@ kernel void attention_decode_flash_rows_SUFFIX(
     }
 }
 
-// Append de `p.z` cellules : `out[i] = in[row * p.y + col]`, `cols = p.x`.
-// `out` est lié à l'offset de la première ligne KV cible (lignes contiguës).
+// Append of `p.z` cells: `out[i] = in[row * p.y + col]`, `cols = p.x`.
+// `out` is bound at the offset of the first target KV row (contiguous rows).
 kernel void copy_rows_at_SUFFIX(
     device const float* input [[buffer(0)]],
     device KV_T* output [[buffer(1)]],
@@ -183,8 +183,8 @@ kernel void copy_rows_at_SUFFIX(
     output[i] = KV_T(input[row * p.y + col]);
 }
 
-// rms_norm par tête + RoPE de `rows` lignes : threadgroup (tête, ligne), position
-// `dims.w + ligne`, strides d'entrée/sortie en éléments (`strides.x`, `strides.y`).
+// Per-head rms_norm + RoPE of `rows` rows: threadgroup (head, row), position
+// `dims.w + row`, input/output strides in elements (`strides.x`, `strides.y`).
 kernel void rms_norm_rope_heads_decode_rows_f32(
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
@@ -194,7 +194,7 @@ kernel void rms_norm_rope_heads_decode_rows_f32(
     device const float* inv_freq [[buffer(5)]],
     constant uint2& strides [[buffer(6)]],
 #ifdef TREE_ROWS
-    // Arbre : la ligne tourne à `dims.w + profondeur` (frères à la même position).
+    // Tree: the row rotates at `dims.w + depth` (siblings at the same position).
     constant uint* depths [[buffer(7)]],
 #endif
     uint tid [[thread_index_in_threadgroup]],
@@ -217,10 +217,10 @@ kernel void rms_norm_rope_heads_decode_rows_f32(
 
     threadgroup float partial[256];
     const uint start = head * head_dim;
-    // `params.z` non nul : tête sans QK-norm (Llama, Mistral), rotation seule,
-    // x × 1 × 1 exact ; `weight` est alors un tampon lié mais jamais utile.
-    // Drapeau uniforme sur le threadgroup : la réduction et ses barrières sont
-    // sautées d'un bloc, l'ordre arithmétique de la branche normée est inchangé.
+    // `params.z` non-zero: head without QK-norm (Llama, Mistral), rotation only,
+    // x × 1 × 1 exact; `weight` is then a bound but unused buffer. The flag is
+    // uniform across the threadgroup: the reduction and its barriers are skipped
+    // as a block, and the arithmetic order of the normed branch is unchanged.
     const bool rope_only = params.z != 0.0f;
     float inv_rms = 1.0f;
     if (!rope_only) {
@@ -238,8 +238,8 @@ kernel void rms_norm_rope_heads_decode_rows_f32(
         inv_rms = rsqrt((partial[0] / float(head_dim)) + eps);
     }
     const uint pairs = rope_dims / 2u;
-    // Gemma proportional sépare les partenaires sur la tête entière ;
-    // Qwen partiel conserve la demi-tranche rotative.
+    // Gemma proportional separates the partners over the whole head;
+    // partial Qwen keeps the rotary half-slice.
     const uint pair_offset = uint(params.y);
     for (uint col = tid; col < head_dim; col += 256u) {
         float value = input[start + col] * inv_rms * (rope_only ? 1.0f : weight[col]);
@@ -250,8 +250,8 @@ kernel void rms_norm_rope_heads_decode_rows_f32(
             const float s = precise::sin(angle);
             const float first = input[start + pair] * inv_rms * (rope_only ? 1.0f : weight[pair]);
             const float second = input[start + pair + pair_offset] * inv_rms * (rope_only ? 1.0f : weight[pair + pair_offset]);
-            // Fast-math peut contracter first*c - second*s en FMA ;
-            // cet écart est admis sous la porte CPU de 1e-5.
+            // Fast-math may contract first*c - second*s into an FMA;
+            // this gap is accepted under the 1e-5 CPU gate.
             value = (col < pair_offset) ? (first * c - second * s) : (first * s + second * c);
         }
         out[start + col] = value;
@@ -259,17 +259,17 @@ kernel void rms_norm_rope_heads_decode_rows_f32(
 }
 "#;
 
-/// Source compilée par `head_dim` (`DHEAD` → `128`/`256`) et dtype KV : 2-passes en
-/// lignes et flash en lignes spécialisé (boucles déroulées sur `HEAD_DIM / 32`
-/// éléments par lane, comme `attention_decode_flash_d256_*`).
+/// Source compiled per `head_dim` (`DHEAD` → `128`/`256`) and KV dtype: row-wise
+/// 2-pass and specialized row-wise flash (loops unrolled over `HEAD_DIM / 32`
+/// elements per lane, like `attention_decode_flash_d256_*`).
 const ROWS_HEAD_KERNELS_TEMPLATE: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
 #ifdef TREE_ROWS
-// Position virtuelle `v` d'une ligne d'arbre → ligne stockée : le préfixe
-// `[0, root)` tel quel, puis le k-ième ancêtre du masque (ordre topologique,
-// donc par profondeur croissante).
+// Virtual position `v` of a tree row → stored row: the prefix `[0, root)`
+// as is, then the k-th ancestor of the mask (topological order, hence by
+// increasing depth).
 static inline uint tree_stored_row(uint v, uint root, uint mask) {
     if (v < root) { return v; }
     uint m = mask;
@@ -286,8 +286,8 @@ kernel void attention_decode_flash_rows_dDHEAD_SUFFIX(
     constant uint4& dims [[buffer(4)]],
     constant uint& window [[buffer(5)]],
 #ifdef TREE_ROWS
-    // Arbre (vérification DFlash) : tree[0] = ligne stockée de la racine,
-    // tree[1] = première ligne du chunk, tree[2 + ligne] = masque d'ancêtres.
+    // Tree (DFlash verification): tree[0] = stored row of the root,
+    // tree[1] = first row of the chunk, tree[2 + row] = ancestor mask.
     constant uint* tree [[buffer(6)]],
 #endif
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -304,9 +304,9 @@ kernel void attention_decode_flash_rows_dDHEAD_SUFFIX(
     const uint q_head = tg.x;
     const uint row = tg.y;
 #ifdef TREE_ROWS
-    // Arbre : la ligne voit le préfixe puis son chemin (racine comprise),
-    // parcourus en positions virtuelles contiguës comme le pas AR du chemin :
-    // même affectation clé → simdgroup, donc mêmes bits.
+    // Tree: the row sees the prefix then its path (root included), walked in
+    // contiguous virtual positions like the AR step of the path: same
+    // key → simdgroup assignment, hence the same bits.
     const uint tree_mask = tree[2u + tree[1] + row];
     const uint len = tree[0] + popcount(tree_mask);
 #else
@@ -333,8 +333,8 @@ kernel void attention_decode_flash_rows_dDHEAD_SUFFIX(
 
     float max_score = -INFINITY;
     float sum_exp_score = 0.0f;
-    // Fenêtre glissante (`window` > 0) : la ligne n'attend que ses `window`
-    // dernières positions, début propre à chaque ligne.
+    // Sliding window (`window` > 0): the row attends only to its last `window`
+    // positions, with a start specific to each row.
     const uint start = (window != 0u && len > window) ? (len - window) : 0u;
     for (uint v = start + simd_gid; v < len; v += BN) {
 #ifdef TREE_ROWS
@@ -389,10 +389,10 @@ kernel void attention_decode_flash_rows_dDHEAD_SUFFIX(
     }
 }
 
-// 2-passes split-K en lignes, passe 1 : threadgroup (32, gqa, lignes) par
-// (kv_head, bloc) ; la ligne `row` attend sur `dims.z + row` positions. Les
-// partiels sont indexés par `slot = row * q_heads + q_head`, lisibles tels
-// quels par la passe 2 mono-ligne dispatchée sur `q_heads × lignes`.
+// Row-wise 2-pass split-K, pass 1: threadgroup (32, gqa, rows) per
+// (kv_head, block). Row `row` attends to `dims.z + row` positions. The
+// partials are indexed by `slot = row * q_heads + q_head`, readable as is by
+// the single-row pass 2 dispatched over `q_heads × rows`.
 kernel void attention_decode_2pass_1_rows_dDHEAD_SUFFIX(
     device const float* q [[buffer(0)]],
     device const KV_T* keys [[buffer(1)]],
@@ -437,8 +437,8 @@ kernel void attention_decode_2pass_1_rows_dDHEAD_SUFFIX(
         const device float* q_ = q + slot * D + simd_lid * QK;
         for (uint j = 0u; j < QK; ++j) { ql[j] = scale * q_[j]; }
     }
-    // Fenêtre glissante (`window` > 0) : début propre à chaque ligne, les blocs
-    // split-K partitionnent `[start, len)` au lieu de `[0, len)`.
+    // Sliding window (`window` > 0): start specific to each row, the split-K
+    // blocks partition `[start, len)` instead of `[0, len)`.
     const uint start = (window != 0u && len > window) ? (len - window) : 0u;
     const uint first = start + block_idx;
     const device KV_T* k_ = keys + first * kv_dim + kv_head * D + simd_lid * QK;
@@ -451,7 +451,7 @@ kernel void attention_decode_2pass_1_rows_dDHEAD_SUFFIX(
 
     for (uint i = first; i < len; i += blocks) {
 #ifdef TREE_ROWS
-        // Position virtuelle `i` → ligne stockée (préfixe, puis chemin).
+        // Virtual position `i` → stored row (prefix, then path).
         const uint stored = tree_stored_row(i, tree[0], tree_mask);
         k_ = keys + stored * kv_dim + kv_head * D + simd_lid * QK;
         v_ = values + stored * kv_dim + kv_head * D + simd_lid * QK;
@@ -466,7 +466,7 @@ kernel void attention_decode_2pass_1_rows_dDHEAD_SUFFIX(
         sum_exp = sum_exp * factor + exp_score;
         for (uint j = 0u; j < QK; ++j) { o[j] = o[j] * factor + exp_score * float(v_[j]); }
 #ifndef TREE_ROWS
-        // Sous arbre, les pointeurs sont recalculés par position virtuelle.
+        // Under a tree, the pointers are recomputed per virtual position.
         k_ += blocks * kv_dim;
         v_ += blocks * kv_dim;
 #endif
@@ -482,14 +482,14 @@ kernel void attention_decode_2pass_1_rows_dDHEAD_SUFFIX(
 
 "#;
 
-/// Noyaux scalaires autour du préfixe NAX en lignes (KV bf16, `DHEAD` → 128/256).
+/// Scalar kernels around the row-wise NAX prefix (bf16 KV, `DHEAD` → 128/256).
 const ROWS_NAX_KERNELS_TEMPLATE: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
 
-// Q f32 `[ligne][q_head][d]` → bf16 `[kv_head][ligne·gqa + h][d]`, où
-// `q_head = kv_head·gqa + h` : une tuile NAX par tête KV. dims = (q_heads, kv_heads, lignes).
+// Q f32 `[row][q_head][d]` → bf16 `[kv_head][row·gqa + h][d]`, where
+// `q_head = kv_head·gqa + h`: one NAX tile per KV head. dims = (q_heads, kv_heads, rows).
 kernel void rows_nax_pack_q_dDHEAD(
     device const float* q [[buffer(0)]],
     device bfloat* packed [[buffer(1)]],
@@ -508,11 +508,11 @@ kernel void rows_nax_pack_q_dDHEAD(
     packed[((kv * rows + row) * gqa + h) * D + i % D] = bfloat(q[i]);
 }
 
-// Threadgroup (q_head, ligne), un thread par composante : la diagonale
-// `[prefix, prefix + ligne]` en scalaire (Q f32), puis fusion en ligne des
-// `blocks` partiels NAX (sortie normalisée, LSE en log naturel) :
-// `out = Σ exp(lse_b − M)·O_b / Σ exp(lse_b − M)`, exact quand chaque bloc
-// est non vide. dims = (q_heads, kv_heads, prefix, blocks).
+// Threadgroup (q_head, row), one thread per component: the diagonal
+// `[prefix, prefix + row]` in scalar (f32 Q), then per-row merge of the
+// `blocks` NAX partials (normalized output, LSE in natural log):
+// `out = Σ exp(lse_b − M)·O_b / Σ exp(lse_b − M)`, exact when every block
+// is non-empty. dims = (q_heads, kv_heads, prefix, blocks).
 kernel void rows_nax_reduce_dDHEAD(
     device const float* q [[buffer(0)]],
     device const bfloat* keys [[buffer(1)]],
@@ -522,7 +522,7 @@ kernel void rows_nax_reduce_dDHEAD(
     device float* out [[buffer(5)]],
     constant uint4& dims [[buffer(6)]],
 #ifdef TREE_ROWS
-    // Arbre : tree[2 + ligne] = masque d'ancêtres (tree[0], tree[1] inutilisés).
+    // Tree: tree[2 + row] = ancestor mask (tree[0], tree[1] unused).
     constant uint* tree [[buffer(7)]],
 #endif
     uint d [[thread_index_in_threadgroup]],
@@ -553,8 +553,8 @@ kernel void rows_nax_reduce_dDHEAD(
     float acc = 0.0f;
     for (uint p = prefix; p <= prefix + row; ++p) {
 #ifdef TREE_ROWS
-        // Uniforme sur le threadgroup (ligne et position partagées) : les
-        // barrières de la boucle restent atteintes par tous.
+        // Uniform across the threadgroup (row and position shared): the loop
+        // barriers are still reached by all.
         if (((tree[2u + row] >> (p - prefix)) & 1u) == 0u) {
             continue;
         }
@@ -587,23 +587,23 @@ kernel void rows_nax_reduce_dDHEAD(
 }
 "#;
 
-/// Chemin NAX en lignes d'une `head_dim` : NAX du prefill et ses deux noyaux
-/// scalaires (packing de Q, diagonale + fusion).
+/// Row-wise NAX path of one `head_dim`: the prefill NAX and its two scalar
+/// kernels (Q packing, diagonal + merge).
 #[derive(Debug)]
 pub(super) struct RowsNax {
     nax: crate::metal_backend::NaxRowsAttention,
     pack_q: ComputePipelineState,
     reduce: ComputePipelineState,
-    /// Réduction compilée en variante arbre (`TREE_ROWS`).
+    /// Reduction compiled as the tree variant (`TREE_ROWS`).
     tree: bool,
 }
 
 impl RowsNax {
-    /// `Ok(None)` si le NAX ne compile pas pour cette forme (repli 2-passes).
+    /// `Ok(None)` if the NAX does not compile for this shape (2-pass fallback).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les noyaux scalaires ne compilent pas.
+    /// Returns an error if the scalar kernels do not compile.
     pub(super) fn compile(device: &Device, head_dim: usize, tree: bool) -> Result<Option<Self>> {
         let Some(nax) = crate::metal_backend::NaxRowsAttention::compile(device, head_dim) else {
             return Ok(None);
@@ -620,7 +620,7 @@ impl RowsNax {
         )?
         .into_iter();
         let (Some(pack_q), Some(reduce)) = (pipelines.next(), pipelines.next()) else {
-            return Err(InferError::Metal("rows NAX: pipelines absents".to_string()));
+            return Err(InferError::Metal("rows NAX: pipelines missing".to_string()));
         };
         Ok(Some(Self {
             nax,
@@ -631,16 +631,16 @@ impl RowsNax {
     }
 }
 
-/// Pipelines du chemin en lignes, compilés au premier usage (hors MTP : aucun coût).
+/// Pipelines of the row-wise path, compiled on first use (outside MTP: no cost).
 #[derive(Debug)]
 pub(super) struct RowsKernels {
-    /// Flash en lignes générique (`head_dim ≤ 256`, multiple de 32), par dtype KV.
+    /// Generic row-wise flash (`head_dim ≤ 256`, multiple of 32), per KV dtype.
     flash_rows: ComputePipelineState,
     flash_rows_bf16: ComputePipelineState,
-    /// Flash en lignes spécialisé d256, par dtype KV.
+    /// Specialized d256 row-wise flash, per KV dtype.
     flash_rows_d256: ComputePipelineState,
     flash_rows_d256_bf16: ComputePipelineState,
-    /// 2-passes en lignes (passe 1), par `head_dim` puis dtype KV.
+    /// Row-wise 2-pass (pass 1), per `head_dim` then KV dtype.
     two_pass_rows_d128: ComputePipelineState,
     two_pass_rows_d128_bf16: ComputePipelineState,
     two_pass_rows_d256: ComputePipelineState,
@@ -648,24 +648,24 @@ pub(super) struct RowsKernels {
     rope_rows: ComputePipelineState,
     copy_rows: ComputePipelineState,
     copy_rows_bf16: ComputePipelineState,
-    /// Préfixe NAX (`SARAGOSSA_RUST_VERIFY_ROWS_NAX`, défaut ON), compilé au
-    /// premier usage de chaque `head_dim` (`None` : NAX indisponible).
+    /// NAX prefix (`SARAGOSSA_RUST_VERIFY_ROWS_NAX`, default ON), compiled on
+    /// first use of each `head_dim` (`None`: NAX unavailable).
     device: Device,
     nax_d128: OnceLock<Option<RowsNax>>,
     nax_d256: OnceLock<Option<RowsNax>>,
-    /// Variante arbre (`TREE_ROWS`) : masque d'ancêtres et RoPE par profondeur.
+    /// Tree variant (`TREE_ROWS`): ancestor mask and RoPE by depth.
     tree: bool,
-    /// Variante arbre de ces kernels, compilée au premier arbre installé
+    /// Tree variant of these kernels, compiled when the first tree is installed
     /// ([`crate::metal_backend::install_verify_tree_scope`]).
     tree_variant: OnceLock<Box<RowsKernels>>,
 }
 
 impl RowsKernels {
-    /// Chemin NAX de `head_dim`, compilé à la première demande.
+    /// NAX path of `head_dim`, compiled on first request.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les noyaux scalaires ne compilent pas.
+    /// Returns an error if the scalar kernels do not compile.
     fn nax(&self, head_dim: usize) -> Result<Option<&RowsNax>> {
         let cell = match head_dim {
             128 => &self.nax_d128,
@@ -677,17 +677,17 @@ impl RowsKernels {
         }
         let nax = RowsNax::compile(&self.device, head_dim, self.tree)?;
         if nax.is_none() {
-            eprintln!("attention NAX en lignes d{head_dim} indisponible : repli 2-passes");
+            eprintln!("row-wise NAX attention d{head_dim} unavailable: 2-pass fallback");
         }
         Ok(cell.get_or_init(|| nax).as_ref())
     }
 
-    /// Kernels à utiliser pour un encodage : la variante arbre si un arbre est
-    /// installé sur ce thread (rendu avec), sinon `self` inchangé.
+    /// Kernels to use for an encoding: the tree variant if a tree is installed
+    /// on this thread (returned with it), otherwise `self` unchanged.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la variante arbre ne compile pas.
+    /// Returns an error if the tree variant does not compile.
     fn select(&self) -> Result<(&Self, Option<Rc<VerifyTree>>)> {
         let Some(tree) = crate::metal_backend::verify_tree() else {
             return Ok((self, None));
@@ -695,12 +695,12 @@ impl RowsKernels {
         Ok((self.tree_variant()?, Some(tree)))
     }
 
-    /// Variante arbre de ces kernels (`self` s'il l'est déjà), compilée à la
-    /// première demande.
+    /// Tree variant of these kernels (`self` if it already is), compiled on
+    /// first request.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la variante arbre ne compile pas.
+    /// Returns an error if the tree variant does not compile.
     fn tree_variant(&self) -> Result<&Self> {
         if self.tree {
             return Ok(self);
@@ -713,8 +713,8 @@ impl RowsKernels {
     }
 }
 
-/// `#define TREE_ROWS` en tête de source pour la variante arbre ; rien sinon
-/// (source historique inchangée).
+/// `#define TREE_ROWS` at the top of the source for the tree variant; nothing
+/// otherwise (legacy source unchanged).
 fn tree_define(tree: bool) -> String {
     if tree {
         "#define TREE_ROWS 1\n".to_string()
@@ -723,19 +723,19 @@ fn tree_define(tree: bool) -> String {
     }
 }
 
-/// Données d'arbre d'un dispatch d'attention : `[racine stockée, première ligne
-/// du chunk, masques…]` (cf. `tree` des kernels `TREE_ROWS`).
+/// Tree data of an attention dispatch: `[stored root, first row of the chunk,
+/// masks...]` (see `tree` of the `TREE_ROWS` kernels).
 fn tree_attention_bytes(tree: &VerifyTree, base: usize, first_row: usize) -> Result<Vec<u32>> {
     let mut bytes = Vec::with_capacity(tree.rows() + 2);
-    bytes.push(to_u32(base, "attention arbre base")?);
-    bytes.push(to_u32(first_row, "attention arbre ligne")?);
+    bytes.push(to_u32(base, "attention tree base")?);
+    bytes.push(to_u32(first_row, "attention tree row")?);
     bytes.extend_from_slice(tree.masks());
     Ok(bytes)
 }
 
-/// Découpage split-K du préfixe : `(clés par bloc, blocs pleins, reste, blocs)`.
-/// Les blocs font `⌈préfixe / cible⌉` clés arrondies à 32 ; le reste forme un
-/// dernier bloc.
+/// Split-K division of the prefix: `(keys per block, full blocks, remainder, blocks)`.
+/// The blocks hold `⌈prefix / target⌉` keys rounded to 32; the remainder forms a
+/// last block.
 fn rows_nax_layout(prefix: usize, target_blocks: usize) -> (usize, usize, usize, usize) {
     let block_len = prefix
         .div_ceil(target_blocks.max(1))
@@ -745,9 +745,9 @@ fn rows_nax_layout(prefix: usize, target_blocks: usize) -> (usize, usize, usize,
     (block_len, full, rem, full + usize::from(rem > 0))
 }
 
-/// Les noyaux scalaires indexent K/V (`position·kv_dim`) et les partiels
-/// (`cellule·d`) en `uint` : refus du NAX dès qu'un de ces indices sortirait
-/// de `u32` (le 2-passes prend le relais).
+/// The scalar kernels index K/V (`position·kv_dim`) and the partials
+/// (`cell·d`) as `uint`: the NAX is rejected as soon as one of these indices
+/// would leave `u32` (the 2-pass takes over).
 pub(super) fn rows_nax_indices_fit(
     len: usize,
     rows: usize,
@@ -787,11 +787,11 @@ fn rows_head_source(kv_type: &str, suffix: &str, head_dim: usize, tree: bool) ->
             .replace("DHEAD", &head_dim.to_string())
 }
 
-/// Compile les kernels en lignes, historiques ou variante arbre (`tree`).
+/// Compiles the row-wise kernels, legacy or tree variant (`tree`).
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si un kernel ne compile pas.
+/// Returns an error if a kernel does not compile.
 fn compile_rows_kernels(device: &Device, tree: bool) -> Result<RowsKernels> {
     let f32_source = rows_source("float", "f32", tree);
     let bf16_source = rows_source("bfloat", "bf16", tree);
@@ -837,13 +837,13 @@ fn compile_rows_kernels(device: &Device, tree: bool) -> Result<RowsKernels> {
 }
 
 impl DecodeResidentState {
-    /// Compile d'avance les kernels en lignes de la vérification en arbre (et
-    /// leur NAX pour `head_dims` si le NAX en lignes est actif) : hors de tout
-    /// encodeur ouvert, pour ne pas payer la compilation au premier tour.
+    /// Precompiles the row-wise kernels of the tree verification (and their NAX
+    /// for `head_dims` if the row-wise NAX is active): outside any open encoder,
+    /// so the compilation is not paid on the first round.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un kernel ne compile pas.
+    /// Returns an error if a kernel does not compile.
     #[cfg(feature = "devtools")]
     pub(crate) fn warm_verify_tree_kernels(&self, head_dims: &[usize]) -> Result<()> {
         let tree = self.rows_kernels()?.tree_variant()?;
@@ -863,16 +863,16 @@ impl DecodeResidentState {
         Ok(self.rows_kernels.get_or_init(|| kernels))
     }
 
-    /// rms_norm par tête + RoPE de `rows` lignes en un dispatch : la ligne `row`
-    /// lit `input[input_offset + row·input_stride ..]`, tourne à `position + row`
-    /// et écrit `output[row·output_stride ..]` (strides en éléments f32).
+    /// Per-head rms_norm + RoPE of `rows` rows in one dispatch: row `row` reads
+    /// `input[input_offset + row·input_stride ..]`, rotates at `position + row`
+    /// and writes `output[row·output_stride ..]` (strides in f32 elements).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde `u32` ou si les kernels ne compilent pas.
+    /// Returns an error if a dimension overflows `u32` or if the kernels do not compile.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres rms_norm+RoPE (dims + position + fréquences) et strides"
+        reason = "mirrors the rms_norm+RoPE parameters (dims + position + frequencies) and strides"
     )]
     pub(super) fn encode_rms_norm_rope_decode_rows(
         &self,
@@ -905,7 +905,7 @@ impl DecodeResidentState {
         ];
         let (kernels, tree) = kernels.select()?;
         if let Some(tree) = &tree {
-            tree.check_rows(rows, "RoPE en lignes")?;
+            tree.check_rows(rows, "row-wise RoPE")?;
             set_bytes(encoder, 7, tree.depths());
         }
         encoder.set_compute_pipeline_state(&kernels.rope_rows);
@@ -927,14 +927,14 @@ impl DecodeResidentState {
 }
 
 impl FullAttentionMetalState {
-    /// Le chemin en lignes couvre les KV denses sous flash SDPA, `head_dim ≤ 256`
-    /// multiple de 32 (le 2-passes exige en plus `head_dim` 128/256 et une GQA
-    /// réelle, sinon le flash en lignes prend le relais quelle que soit la
-    /// longueur). Un KV quantifié (d128/d256 par construction) passe toujours
-    /// par le 2-passes en lignes, comme son chemin mono-ligne.
-    /// La vérification en arbre (DFlash) passe uniquement par le chemin en
-    /// lignes fusionné sur KV dense sans sinks : seuls ces kernels ont une
-    /// variante masquée par ancêtres.
+    /// The row-wise path covers dense KV under flash SDPA, `head_dim ≤ 256`
+    /// multiple of 32 (the 2-pass also requires `head_dim` 128/256 and a real GQA,
+    /// otherwise the row-wise flash takes over whatever the length). A quantized
+    /// KV (d128/d256 by construction) always goes through the row-wise 2-pass,
+    /// like its single-row path.
+    /// Tree verification (DFlash) goes only through the fused row-wise path on
+    /// dense KV without sinks: only these kernels have an ancestor-masked
+    /// variant.
     #[cfg(any(feature = "devtools", test))]
     pub(crate) fn verify_tree_supported(&self) -> bool {
         self.rows_fused_supported()
@@ -944,17 +944,17 @@ impl FullAttentionMetalState {
     }
 
     pub(super) fn rows_fused_supported(&self) -> bool {
-        // Arène bornée (couche glissante à sinks) : fenêtre non nulle, hors
-        // du chemin en lignes.
+        // Bounded arena (sliding layer with sinks): non-zero window, outside
+        // the row-wise path.
         self.len() == self.stored_len()
             && flash_sdpa_enabled()
             && self.head_dim() <= 256
             && self.head_dim().is_multiple_of(32)
     }
 
-    /// Exception réservée au drafter : la translation conserve pour chaque
-    /// ligne min(N, W), donc les mêmes SIMD, partitions split-K et chunks.
-    /// Le prédicat partagé avec la cible reste inchangé.
+    /// Exception reserved for the drafter: the translation keeps min(N, W) for
+    /// each row, hence the same SIMD, split-K partitions and chunks. The
+    /// predicate shared with the target is unchanged.
     pub(super) fn dflash_rows_supported(&self, window: Option<usize>) -> bool {
         window.is_some_and(|w| w > 0)
             && self.dflash_dense_unadopted()
@@ -963,15 +963,15 @@ impl FullAttentionMetalState {
             && self.head_dim().is_multiple_of(32)
     }
 
-    /// Append des `rows` K puis V (lignes contiguës à partir de `len`) en deux
-    /// dispatches ; `k_buf`/`v_buf` sont lus à `offset + row·stride` (éléments).
+    /// Appends the `rows` K then V (contiguous rows starting at `len`) in two
+    /// dispatches. `k_buf`/`v_buf` are read at `offset + row·stride` (elements).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la capacité est dépassée ou si une dimension déborde.
+    /// Returns an error if the capacity is exceeded or a dimension overflows.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers K/V, offsets et strides sources, lignes"
+        reason = "Metal encoding: K/V buffers, source offsets and strides, rows"
     )]
     pub(super) fn encode_append_kv_rows(
         &mut self,
@@ -986,15 +986,15 @@ impl FullAttentionMetalState {
         rows: usize,
     ) -> Result<()> {
         let kv_dim = self.kv_dim();
-        // Capacité vérifiée AVANT tout encodage : rien n'est lié ni dispatché hors
-        // du KV (le `advance_len` final ne fait que consommer les lignes).
+        // Capacity checked BEFORE any encoding: nothing is bound or dispatched
+        // outside the KV (the final `advance_len` only consumes the rows).
         let fits = self
             .stored_len()
             .checked_add(rows)
             .is_some_and(|next| next <= self.capacity());
         if rows == 0 || !fits {
             return Err(InferError::Dimension(format!(
-                "append KV rows: {} + {rows} lignes hors capacité {}",
+                "append KV rows: {} + {rows} rows beyond capacity {}",
                 self.stored_len(),
                 self.capacity()
             )));
@@ -1019,21 +1019,21 @@ impl FullAttentionMetalState {
         }
         let cells = rows
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("append KV rows déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("append KV rows overflows".to_string()))?;
         let element = self.keys().element();
         let pipeline = match element {
             GpuElement::F32 => &kernels.copy_rows,
             GpuElement::Bf16 => &kernels.copy_rows_bf16,
             GpuElement::U32 | GpuElement::U8 => {
                 return Err(InferError::Metal(format!(
-                    "append KV rows vers un buffer {element:?} invalide"
+                    "append KV rows into an invalid {element:?} buffer"
                 )));
             }
         };
         let base = self
             .stored_len()
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("append KV rows offset déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("append KV rows offset overflows".to_string()))?;
         let output_offset = byte_offset(base, element, "append KV rows offset")?;
         let n = to_u32(cells, "append KV rows cells")?;
         let cols = to_u32(kv_dim, "append KV rows kv_dim")?;
@@ -1054,17 +1054,17 @@ impl FullAttentionMetalState {
         self.advance_len(rows)
     }
 
-    /// Attention des `rows` dernières lignes appendues : la ligne `row` (requête
-    /// `q_rows[row·q_dim ..]`) attend sur `len - rows + row + 1` positions et écrit
-    /// `out_rows[row·q_dim ..]`. 2-passes en lignes dès `len ≥ seuil` (chunks de
-    /// lignes bornés par le threadgroup), flash en lignes sinon. Avec une fenêtre
-    /// glissante `window`, la ligne de longueur `l` n'attend que les positions
-    /// `[max(0, l − window), l)` (KV dense non borné : positions absolues).
+    /// Attention of the last `rows` appended rows: row `row` (query
+    /// `q_rows[row·q_dim ..]`) attends to `len - rows + row + 1` positions and
+    /// writes `out_rows[row·q_dim ..]`. Row-wise 2-pass from `len ≥ threshold`
+    /// (chunks of rows bounded by the threadgroup), row-wise flash otherwise. With
+    /// a sliding window `window`, the row of length `l` attends only to positions
+    /// `[max(0, l − window), l)` (unbounded dense KV: absolute positions).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rows > len`, si le KV n'est pas f32/bf16, si une
-    /// fenêtre est nulle ou demandée sur un KV quantifié, ou si une dimension déborde.
+    /// Returns an error if `rows > len`, if the KV is not f32/bf16, if a window is
+    /// zero or requested on a quantized KV, or if a dimension overflows.
     pub(super) fn encode_attention_decode_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1091,12 +1091,12 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// Chemin historique de [`Self::encode_attention_decode_rows`] (flash ou
-    /// 2-passes en lignes, jamais le NAX) ; `max_rows_per_group` borne les
-    /// lignes par threadgroup du 2-passes (tests : chunks forcés).
+    /// Legacy path of [`Self::encode_attention_decode_rows`] (row-wise flash or
+    /// 2-pass, never the NAX). `max_rows_per_group` bounds the rows per
+    /// threadgroup of the 2-pass (tests: forced chunks).
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers Q/sortie, lignes, fenêtre et découpage"
+        reason = "Metal encoding: Q/output buffers, rows, window and chunking"
     )]
     pub(super) fn encode_attention_decode_rows_chunked(
         &self,
@@ -1111,35 +1111,34 @@ impl FullAttentionMetalState {
         let len = self.stored_len();
         if rows == 0 || rows > len {
             return Err(InferError::Dimension(format!(
-                "attention rows: rows={rows} hors [1, len={len}]"
+                "attention rows: rows={rows} outside [1, len={len}]"
             )));
         }
-        // Longueurs locales pour les adresses, fenêtre inchangée : si la base
-        // dépasse N-W, min(longueur locale, W) ne serait plus celle du KV plein.
+        // Local lengths for addresses, window unchanged: if the base exceeds
+        // N-W, min(local length, W) would no longer be that of the full KV.
         if self.len() != len {
             self.check_dflash_window(self.len() - rows, window)?;
             if !self.dflash_rows_supported(window) {
                 return Err(InferError::Config(
-                    "attention rows: base hors périmètre drafter".to_string(),
+                    "attention rows: base outside drafter scope".to_string(),
                 ));
             }
         }
         let (kernels, tree) = kernels.select()?;
         if let Some(tree) = &tree {
-            tree.check_rows(rows, "attention en lignes")?;
-            // Le 2-passes quantifié et la fenêtre n'ont pas de variante arbre.
+            tree.check_rows(rows, "row-wise attention")?;
+            // The quantized 2-pass and the window have no tree variant.
             if self.quant().is_some() || window.is_some() {
                 return Err(InferError::Config(
-                    "attention en lignes arbre sur KV quantifié ou fenêtré non supportée"
-                        .to_string(),
+                    "row-wise tree attention on quantized or windowed KV not supported".to_string(),
                 ));
             }
         }
-        // Les kernels en lignes n'ont pas de variante avec sink : refus
-        // explicite plutôt qu'une attention fausse (MTP, DFlash, prefill résident).
+        // The row-wise kernels have no sink variant: explicit rejection rather
+        // than wrong attention (MTP, DFlash, resident prefill).
         if self.has_sinks() {
             return Err(InferError::Config(
-                "attention en lignes avec sinks non supportée".to_string(),
+                "row-wise attention with sinks not supported".to_string(),
             ));
         }
         let (q_heads, kv_heads, head_dim) = (self.q_heads(), self.kv_heads(), self.head_dim());
@@ -1147,27 +1146,27 @@ impl FullAttentionMetalState {
         let len0 = len - rows + 1;
         let element = self.keys().element();
         let q_dim = q_heads * head_dim;
-        // Même choix flash/2-passes que `encode_attention_decode_dims`, évalué sur la
-        // longueur de la DERNIÈRE ligne du chunk (toujours 2-passes si quantifié).
+        // Same flash/2-pass choice as `encode_attention_decode_dims`, evaluated on the
+        // length of the LAST row of the chunk (always 2-pass if quantized).
         let quant = self.quant();
-        // Fenêtre → `u32` lu par les kernels (0 = sans fenêtre). Le 2-passes
-        // quantifié n'a pas de borne basse : refus plutôt qu'une attention fausse.
+        // Window → `u32` read by the kernels (0 = no window). The quantized 2-pass
+        // has no lower bound: rejection rather than wrong attention.
         let window_u32 = match window {
             None => 0,
             Some(0) => {
                 return Err(InferError::Dimension(
-                    "attention rows: fenêtre nulle".to_string(),
+                    "attention rows: zero window".to_string(),
                 ));
             }
             Some(_) if quant.is_some() => {
                 return Err(InferError::Config(
-                    "attention rows fenêtrée sur KV quantifié non supportée".to_string(),
+                    "windowed attention rows on quantized KV not supported".to_string(),
                 ));
             }
             Some(window) => to_u32(window, "attention rows window")?,
         };
-        // Longueur réellement lue par une ligne : c'est elle qui choisit le kernel
-        // et la grille split-K, comme pour un KV de cette longueur.
+        // Length actually read by a row: it picks the kernel and the split-K grid,
+        // as for a KV of that length.
         let effective = |length: usize| window.map_or(length, |window| length.min(window));
         let two_pass_for = |length: usize| {
             let length = effective(length);
@@ -1179,7 +1178,7 @@ impl FullAttentionMetalState {
                     && q_heads % kv_heads == 0
                     && length >= sdpa_2pass_min_len()
         };
-        // `None` pour un KV quantifié : `two_pass_for` exclut alors le flash.
+        // `None` for a quantized KV: `two_pass_for` then excludes the flash.
         let flash = match (element, head_dim == 256) {
             (GpuElement::F32, true) => Some(&kernels.flash_rows_d256),
             (GpuElement::F32, false) => Some(&kernels.flash_rows),
@@ -1188,7 +1187,7 @@ impl FullAttentionMetalState {
             (GpuElement::U8, _) if quant.is_some() => None,
             (GpuElement::U32 | GpuElement::U8, _) => {
                 return Err(InferError::Metal(format!(
-                    "attention rows sur KV {element:?} invalide"
+                    "attention rows on an invalid {element:?} KV"
                 )));
             }
         };
@@ -1200,7 +1199,7 @@ impl FullAttentionMetalState {
             (None, GpuElement::Bf16, _) => &kernels.two_pass_rows_d256_bf16,
             (None, GpuElement::U32 | GpuElement::U8, _) => {
                 return Err(InferError::Metal(format!(
-                    "attention rows 2pass sur KV {element:?} invalide"
+                    "attention rows 2pass on an invalid {element:?} KV"
                 )));
             }
         };
@@ -1209,13 +1208,13 @@ impl FullAttentionMetalState {
         } else {
             self.attention_2pass_2()
         };
-        // Frontière de partition entre la première et la dernière ligne (seuil
-        // flash/2-passes ou nombre de blocs split-K) : chunks d'une ligne, chacun
-        // avec le choix et les blocs de SA longueur, pour rester bit-identique à la
-        // boucle par ligne.
-        // Sous un arbre, une ligne lit le préfixe puis son chemin : sa longueur
-        // est `préfixe + profondeur + 1`, celle du pas AR de ce chemin (kernel et
-        // blocs choisis dessus), pas sa position stockée.
+        // Partition boundary between the first and the last row (flash/2-pass
+        // threshold or number of split-K blocks): one-row chunks, each with the
+        // choice and blocks of ITS length, to stay bit-identical to the per-row
+        // loop.
+        // Under a tree, a row reads the prefix then its path: its length is
+        // `prefix + depth + 1`, that of the AR step of this path (kernel and
+        // blocks chosen on it), not its stored position.
         let row_len = |row: usize| match &tree {
             Some(tree) => len - rows + tree.depths()[row] as usize + 1,
             None => len0 + row,
@@ -1246,7 +1245,7 @@ impl FullAttentionMetalState {
             let row_offset = byte_offset(start * q_dim, GpuElement::F32, "attention rows offset")?;
             if !two_pass_for(last_len(start, chunk)) {
                 let flash = flash.ok_or_else(|| {
-                    InferError::Metal("attention rows: flash sur KV quantifié".to_string())
+                    InferError::Metal("attention rows: flash on quantized KV".to_string())
                 })?;
                 let dims = [
                     to_u32(q_heads, "attention rows q_heads")?,
@@ -1280,10 +1279,10 @@ impl FullAttentionMetalState {
                 .checked_mul(chunk)
                 .and_then(|slots| slots.checked_mul(blocks))
                 .ok_or_else(|| {
-                    InferError::Dimension("attention rows reduce déborde".to_string())
+                    InferError::Dimension("attention rows reduce overflows".to_string())
                 })?;
             let partial_cells = reduce_cells.checked_mul(head_dim).ok_or_else(|| {
-                InferError::Dimension("attention rows partials débordent".to_string())
+                InferError::Dimension("attention rows partials overflow".to_string())
             })?;
             let partials = self.scratch().lease(partial_cells, GpuElement::F32)?;
             let sums = self.scratch().lease(reduce_cells, GpuElement::F32)?;
@@ -1339,11 +1338,11 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Périmètre du préfixe NAX (hors flag) : d128/d256 en GQA réelle, KV bf16
-    /// dense sans fenêtre ni sinks, préfixe non vide (`1 < rows < len`),
-    /// longueur ≥ seuil du 2-passes et ≥ `verify_rows_nax_min_len`, indices
-    /// `u32` des noyaux scalaires. À
-    /// une ligne, le 2-passes (limité par la bande passante) reste plus rapide.
+    /// Scope of the NAX prefix (flag aside): d128/d256 with real GQA, dense bf16
+    /// KV without window or sinks, non-empty prefix (`1 < rows < len`),
+    /// length ≥ the 2-pass threshold and ≥ `verify_rows_nax_min_len`, `u32`
+    /// indices for the scalar kernels. At one row, the 2-pass (bandwidth-limited)
+    /// stays faster.
     pub(super) fn rows_nax_eligible(&self, rows: usize, window: Option<usize>) -> bool {
         let len = self.stored_len();
         let (q_heads, kv_heads, head_dim) = (self.q_heads(), self.kv_heads(), self.head_dim());
@@ -1371,17 +1370,17 @@ impl FullAttentionMetalState {
             )
     }
 
-    /// Attention des `rows` dernières lignes par le NAX : le préfixe
-    /// `[0, len − rows)` en split-K sur la dimension batch (Q packé en bf16),
-    /// la diagonale (lignes du tour, causale) et la fusion des blocs par
-    /// `rows_nax_reduce`. Périmètre vérifié par l'appelant
-    /// ([`Self::rows_nax_eligible`]). Le reste du préfixe (voir
-    /// `rows_nax_layout`) est dispatché à part.
+    /// Attention of the last `rows` rows through the NAX: the prefix
+    /// `[0, len − rows)` as split-K over the batch dimension (Q packed as bf16),
+    /// the diagonal (rows of the round, causal) and the block merge by
+    /// `rows_nax_reduce`. Scope checked by the caller
+    /// ([`Self::rows_nax_eligible`]). The remainder of the prefix (see
+    /// `rows_nax_layout`) is dispatched separately.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rows` n'est pas dans `[1, len)`, si le KV n'est pas
-    /// bf16, ou si une dimension ou un indice des noyaux déborde.
+    /// Returns an error if `rows` is not in `[1, len)`, if the KV is not bf16, or
+    /// if a dimension or a kernel index overflows.
     pub(super) fn encode_attention_rows_nax(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1393,13 +1392,13 @@ impl FullAttentionMetalState {
         let len = self.stored_len();
         if rows == 0 || rows >= len || self.keys().element() != GpuElement::Bf16 {
             return Err(InferError::Dimension(format!(
-                "attention rows NAX: rows={rows} hors [1, len={len}) ou KV non bf16"
+                "attention rows NAX: rows={rows} outside [1, len={len}) or KV not bf16"
             )));
         }
         let tree = crate::metal_backend::verify_tree();
         if tree.is_some() != nax.tree {
             return Err(InferError::Config(
-                "attention rows NAX: variante arbre et arbre installé divergent".to_string(),
+                "attention rows NAX: tree variant and installed tree disagree".to_string(),
             ));
         }
         if let Some(tree) = &tree {
@@ -1412,18 +1411,18 @@ impl FullAttentionMetalState {
         let target_blocks = crate::runtime_flags::verify_rows_nax_blocks();
         if !rows_nax_indices_fit(len, rows, q_heads, kv_heads, head_dim, target_blocks) {
             return Err(InferError::Dimension(format!(
-                "attention rows NAX: indices hors u32 (len={len}, rows={rows})"
+                "attention rows NAX: indices out of u32 range (len={len}, rows={rows})"
             )));
         }
         let prefix = len - rows;
         let (block_len, full, rem, blocks) = rows_nax_layout(prefix, target_blocks);
-        let overflow = || InferError::Dimension("attention rows NAX déborde".to_string());
+        let overflow = || InferError::Dimension("attention rows NAX overflows".to_string());
         let q_cells = rows.checked_mul(q_dim).ok_or_else(overflow)?;
         let lse_cells = blocks.checked_mul(rows * q_heads).ok_or_else(overflow)?;
         let partial_cells = q_cells.checked_mul(blocks).ok_or_else(overflow)?;
-        // NOTE: les baux sont rendus au retour, avant le commit : c'est sûr
-        // seulement parce que tout réemploi suit dans le même encodeur,
-        // derrière la barrière de fin de dispatch (`post_dispatch_barrier`).
+        // NOTE: the leases are returned on return, before the commit. This is
+        // safe only because any reuse follows in the same encoder, behind the
+        // end-of-dispatch barrier (`post_dispatch_barrier`).
         let packed = self.scratch().lease(q_cells, GpuElement::Bf16)?;
         let partials = self.scratch().lease(partial_cells, GpuElement::F32)?;
         let lse = self.scratch().lease(lse_cells, GpuElement::F32)?;
@@ -1445,7 +1444,7 @@ impl FullAttentionMetalState {
         crate::metal_backend::post_dispatch_barrier(encoder);
 
         let (keys, values) = (self.keys().buffer(), self.values().buffer());
-        // Bloc plein puis reste : `(premier bloc, blocs, clés par bloc)`.
+        // Full block then remainder: `(first block, blocks, keys per block)`.
         for (first, batches, block) in [(0, full, block_len), (full, 1, rem)] {
             if batches == 0 || block == 0 {
                 continue;
@@ -1504,8 +1503,8 @@ impl FullAttentionMetalState {
     }
 }
 
-/// Diagnostic : `SARAGOSSA_RUST_FULL_ROWS_GROUP=n` borne les lignes par threadgroup
-/// du 2-passes en lignes (1 = un dispatch par ligne, comme la boucle historique).
+/// Diagnostic: `SARAGOSSA_RUST_FULL_ROWS_GROUP=n` bounds the rows per threadgroup
+/// of the row-wise 2-pass (1 = one dispatch per row, like the legacy loop).
 pub(super) fn rows_group_override() -> Option<usize> {
     static VALUE: OnceLock<Option<usize>> = OnceLock::new();
     *VALUE.get_or_init(|| {
@@ -1516,7 +1515,7 @@ pub(super) fn rows_group_override() -> Option<usize> {
 }
 
 fn to_u64(value: usize, label: &str) -> Result<u64> {
-    u64::try_from(value).map_err(|_| InferError::Dimension(format!("{label} hors u64")))
+    u64::try_from(value).map_err(|_| InferError::Dimension(format!("{label} out of u64 range")))
 }
 
 fn set_bytes<T: Copy>(encoder: &ComputeCommandEncoderRef, index: u64, values: &[T]) {

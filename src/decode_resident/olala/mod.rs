@@ -1,26 +1,26 @@
-//! Decode et prefill Metal des couches V d'Olala (attention TPA différentielle).
+//! Metal decode and prefill of the Olala V layers (differential TPA attention).
 //!
-//! Une passe de `T` tokens (1 en decode) par couche : une projection fusionnée
-//! (`c_q`, `W_A`/`W_B` de K et V, `shift_proj`, `lambda_proj`, `gate_proj`),
-//! normes et token shift, attention causale à softcap sur un anneau KV bf16 de
-//! `W + T_max` lignes (fenêtre glissante `[pos − W, pos]`, sans borne de
-//! longueur ; le K/V d'une passe est écrit avant l'attention), combinaison
-//! différentielle et gate, puis `mixer_proj`. Chaque kernel transcrit l'ordre
-//! des opérations f32 de la référence CPU (`src/olala_ref/attention.rs`) :
-//! sommes séquentielles, contraction FMA coupée, arrondis bf16 de `q`/`k`/`v`
-//! et de la sortie d'attention aux mêmes endroits.
+//! One pass of `T` tokens (1 in decode) per layer: a fused projection
+//! (`c_q`, `W_A`/`W_B` of K and V, `shift_proj`, `lambda_proj`, `gate_proj`),
+//! norms and token shift, causal softcap attention over a bf16 KV ring of
+//! `W + T_max` rows (sliding window `[pos − W, pos]`, no length
+//! bound; the K/V of a pass is written before the attention), differential
+//! combination and gate, then `mixer_proj`. Each kernel transcribes the f32
+//! operation order of the CPU reference (`src/olala_ref/attention.rs`):
+//! sequential sums, split FMA contraction, bf16 roundings of `q`/`k`/`v`
+//! and of the attention output at the same places.
 //!
-//! Ces kernels exacts restent l'oracle (`SARAGOSSA_OLALA_EXACT=1`). Le défaut
-//! ([`OlalaFast::DEFAULT`]) prend les poids denses bf16 par le qmv bf16 et
-//! des réorganisations, identiques au bit à l'exact ; attention en softmax en
-//! ligne et sommes en arbre restent hors défaut (tolérances v3 non tenues,
-//! voir `corpus_tests.rs`), disponibles par `SARAGOSSA_OLALA_FAST`.
+//! These exact kernels remain the oracle (`SARAGOSSA_OLALA_EXACT=1`). The default
+//! ([`OlalaFast::DEFAULT`]) takes the dense bf16 weights through the bf16 qmv and
+//! reorganizations, bit-identical to the exact path; online-softmax attention and
+//! tree sums stay off by default (v3 tolerances not met,
+//! see `corpus_tests.rs`), available through `SARAGOSSA_OLALA_FAST`.
 //!
-//! Les couches M (Mamba-3 MIMO) passent par [`mamba::OlalaMambaMetal`], les
-//! géodésiques et le MoE par [`moe::OlalaMoeMetal`] ;
-//! [`block::OlalaBlocksMetal`] enchaîne mélangeur et fin de bloc sur GPU sans
-//! relecture intermédiaire ; [`session::OlalaSession`] y ajoute embeddings,
-//! lm_head et sampling dans le même command buffer.
+//! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
+//! geodesics and the MoE through [`moe::OlalaMoeMetal`];
+//! [`block::OlalaBlocksMetal`] chains mixer and block tail on the GPU without
+//! intermediate readback; [`session::OlalaSession`] adds embeddings,
+//! lm_head and sampling to it in the same command buffer.
 
 mod block;
 #[cfg(test)]
@@ -38,28 +38,28 @@ mod tests;
 
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
-/// Leviers des kernels rapides, chacun avec son oracle exact.
+/// Fast-kernel levers, each with its exact oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OlalaFast {
-    /// Poids denses bf16 exacts par le qmv bf16, au prefill comme au decode.
+    /// Exact dense bf16 weights through the bf16 qmv, in prefill as in decode.
     pub(crate) weights: bool,
-    /// Attention à softcap en softmax en ligne.
+    /// Softcap attention with online softmax.
     pub(crate) attention: bool,
-    /// Sommes en arbre ou par simdgroup : géodésiques, routeur, experts,
-    /// sortie MIMO ; experts regroupés par expert au prefill.
+    /// Tree or per-simdgroup sums: geodesics, router, experts,
+    /// MIMO output; experts grouped by expert in prefill.
     pub(crate) reductions: bool,
-    /// Réorganisations identiques au bit aux kernels exacts : logits du
-    /// routeur répartis sur plusieurs threadgroups (somme séquentielle) et
-    /// top-k par `simd_max`, sortie des experts en un thread par `(t, j, c)`,
-    /// préparation Mamba en deux dispatchs, opérandes des sommes séquentielles
-    /// des géodésiques et du softmax d'attention copiés d'abord en mémoire de
-    /// threadgroup, `s·q_r` Mamba et géodésiques lus par float4, maximum et
-    /// `exp` de l'attention en parallèle.
+    /// Reorganizations bit-identical to the exact kernels: router logits
+    /// spread over several threadgroups (sequential sum) and
+    /// top-k by `simd_max`, expert output with one thread per `(t, j, c)`,
+    /// Mamba preparation in two dispatches, operands of the sequential sums
+    /// of the geodesics and of the attention softmax first copied to
+    /// threadgroup memory, Mamba `s·q_r` and geodesics read as float4, attention
+    /// maximum and `exp` in parallel.
     pub(crate) reorg: bool,
 }
 
 impl OlalaFast {
-    /// Tous les leviers.
+    /// All levers.
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         weights: true,
@@ -67,18 +67,18 @@ impl OlalaFast {
         reductions: true,
         reorg: true,
     };
-    /// Leviers par défaut : la configuration la plus rapide qui tient les
-    /// tolérances v3 du corpus (`corpus_tests.rs`) : poids bf16 par le qmv
-    /// bf16 et réorganisations, tous deux identiques au bit aux kernels
-    /// exacts ; attention en ligne et sommes en arbre échouent v3 et restent
-    /// hors défaut (`SARAGOSSA_OLALA_FAST`).
+    /// Default levers: the fastest configuration that meets the
+    /// v3 tolerances of the corpus (`corpus_tests.rs`): bf16 weights through the
+    /// bf16 qmv and reorganizations, both bit-identical to the exact
+    /// kernels; online attention and tree sums fail v3 and stay
+    /// off by default (`SARAGOSSA_OLALA_FAST`).
     pub(crate) const DEFAULT: Self = Self {
         weights: true,
         attention: false,
         reductions: false,
         reorg: true,
     };
-    /// Kernels exacts, oracle.
+    /// Exact kernels, oracle.
     pub(crate) const EXACT: Self = Self {
         weights: false,
         attention: false,
@@ -86,8 +86,8 @@ impl OlalaFast {
         reorg: false,
     };
 
-    /// Leviers des drapeaux : `SARAGOSSA_OLALA_EXACT=1`, sinon la liste de
-    /// `SARAGOSSA_OLALA_FAST`, sinon [`Self::DEFAULT`].
+    /// Levers from the flags: `SARAGOSSA_OLALA_EXACT=1`, otherwise the list in
+    /// `SARAGOSSA_OLALA_FAST`, otherwise [`Self::DEFAULT`].
     pub(crate) fn from_flags() -> Self {
         if crate::runtime_flags::olala_exact_kernels() {
             return Self::EXACT;
@@ -127,16 +127,16 @@ const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Arrondi au plus proche pair vers bf16 (`bf16_round` de la référence).
+// Round to nearest even to bf16 (`bf16_round` of the reference).
 static inline float bf16r(float v) {
     uint b = as_type<uint>(v);
     b = (b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u;
     return as_type<float>(b);
 }
 
-// q : un threadgroup de `d` threads par (tête, ligne `t`). Norme RMS à gain
-// `1 + w` (somme séquentielle), échelle `scaler[h]·ln(min(pos_t+1, W))`
-// (`log_pos[t]`, calculé sur CPU), arrondi bf16.
+// q: one threadgroup of `d` threads per (head, row `t`). RMS norm with gain
+// `1 + w` (sequential sum), scale `scaler[h]·ln(min(pos_t+1, W))`
+// (`log_pos[t]`, computed on CPU), bf16 rounding.
 kernel void olala_q_prep(
     device const float* proj [[buffer(0)]],
     device const float* gain [[buffer(1)]],
@@ -169,7 +169,7 @@ kernel void olala_q_prep(
     q[i] = bf16r(((proj[i] * inv) * (1.0f + gain[tid])) * s);
 }
 
-// `(A·B)/R` brut de la tête KV `j` (K ou V selon les décalages) d'une ligne.
+// Raw `(A·B)/R` of the KV head `j` (K or V depending on the offsets) of a row.
 static inline float olala_tpa_raw(
     device const float* proj, uint a_off, uint b_off, uint j, uint rank, uint d, uint tid
 ) {
@@ -181,13 +181,13 @@ static inline float olala_tpa_raw(
     return raw / float(rank);
 }
 
-// K (tg.y pair) et V (tg.y impair) d'une tête KV `tg.x` à la ligne
-// `t = tg.y / 2`, `d` threads : `(A·B)/R`, token shift `α·brut_{t-1} +
-// (1-α)·brut_t` (absent à la position 0 ; le brut précédent est recalculé
-// depuis la ligne `t - 1`, ou lu dans `prev` pour `t = 0`), norme RMS `1 + w`
-// de K, arrondi bf16 écrit dans la ligne `(slot0 + t) % ring` de l'anneau KV.
-// Le brut de la dernière ligne va dans `prev` pour un seul token, sinon dans
-// `last` (copié dans `prev` après le dispatch : `prev` est encore lu).
+// K (tg.y even) and V (tg.y odd) of a KV head `tg.x` at row
+// `t = tg.y / 2`, `d` threads: `(A·B)/R`, token shift `α·raw_{t-1} +
+// (1-α)·raw_t` (absent at position 0; the previous raw is recomputed
+// from row `t - 1`, or read from `prev` for `t = 0`), RMS norm `1 + w`
+// of K, bf16 rounding written to row `(slot0 + t) % ring` of the KV ring.
+// The raw of the last row goes to `prev` for a single token, otherwise to
+// `last` (copied to `prev` after the dispatch: `prev` is still being read).
 kernel void olala_kv_prep(
     device const float* proj [[buffer(0)]],
     device const float* k_norm [[buffer(1)]],
@@ -218,7 +218,7 @@ kernel void olala_kv_prep(
     const float raw = olala_tpa_raw(pr, a_off, b_off, j, rank, d, tid);
     const uint cell = (is_v ? kv * d : 0u) + j * d + tid;
     float value = raw;
-    // dims.w : la première ligne a un token précédent.
+    // dims.w: the first row has a previous token.
     if (t > 0u || dims.w != 0u) {
         const float before = t > 0u
             ? olala_tpa_raw(pr - stride, a_off, b_off, j, rank, d, tid)
@@ -254,12 +254,12 @@ kernel void olala_kv_prep(
     keys[row_off] = bfloat(bf16r((value * inv) * (1.0f + k_norm[tid])));
 }
 
-// Attention causale à softcap, 256 threads par (tête q, ligne `t0 + tg.y`) :
-// la ligne à la position `p = pos0 + t` voit les positions `first..=p`, `first
-// = max(p − W, 0)` (ligne `pos % cap` de l'anneau). Scores à produit
-// séquentiel, `cap·tanh(s·scale/cap)`, softmax séquentiel (thread 0), sortie
-// `Σ (e/Σe)·v` dans l'ordre des positions, comme la référence ; chaque ligne
-// refait exactement le calcul du decode d'un token.
+// Causal softcap attention, 256 threads per (q head, row `t0 + tg.y`):
+// the row at position `p = pos0 + t` sees positions `first..=p`, `first
+// = max(p − W, 0)` (row `pos % cap` of the ring). Scores with sequential
+// product, `cap·tanh(s·scale/cap)`, sequential softmax (thread 0), output
+// `Σ (e/Σe)·v` in position order, like the reference; each row
+// redoes exactly the decode computation of one token.
 kernel void olala_attention_softcap_bf16(
     device const float* q [[buffer(0)]],
     device const bfloat* keys [[buffer(1)]],
@@ -276,7 +276,7 @@ kernel void olala_attention_softcap_bf16(
     const uint q_heads = dims.x;
     const uint kv_heads = dims.y;
     const uint d = dims.z;
-    // ring : (pos0, W, cap, largeur d'une ligne de scores) ; t0 = dims.w.
+    // ring: (pos0, W, cap, width of a score row); t0 = dims.w.
     const uint t = dims.w + tg.y;
     const uint p = ring.x + t;
     const uint first = p > ring.y ? p - ring.y : 0u;
@@ -322,12 +322,12 @@ kernel void olala_attention_softcap_bf16(
     }
 }
 
-// Réorganisation exacte de `olala_attention_softcap_bf16`, mêmes buffers :
-// `q` copié en mémoire de threadgroup, maximum réduit en parallèle (le
-// maximum ne dépend pas de l'ordre), `exp` en parallèle, somme séquentielle
-// du thread 0 par blocs de 1024 copiés en mémoire de threadgroup, poids
-// `e/Σe` calculés une fois en parallèle, puis la même somme `Σ (e/Σe)·v`
-// dans l'ordre des positions par blocs. Chaque valeur est celle du kernel
+// Exact reorganization of `olala_attention_softcap_bf16`, same buffers:
+// `q` copied to threadgroup memory, maximum reduced in parallel (the
+// maximum does not depend on the order), `exp` in parallel, sequential sum
+// by thread 0 over blocks of 1024 copied to threadgroup memory, weights
+// `e/Σe` computed once in parallel, then the same sum `Σ (e/Σe)·v`
+// in position order by blocks. Each value is that of the kernel
 // exact.
 kernel void olala_attention_softcap_reorg(
     device const float* q [[buffer(0)]],
@@ -426,8 +426,8 @@ kernel void olala_attention_softcap_reorg(
     }
 }
 
-// Combinaison différentielle par groupe (`signal − σ(λ)·bruit`, sorties
-// d'attention arrondies en bf16) puis gate `silu(g + biais)`, `rows.x` lignes.
+// Differential combination per group (`signal − σ(λ)·noise`, attention
+// outputs rounded to bf16) then gate `silu(g + bias)`, `rows.x` rows.
 kernel void olala_diff_gate(
     device const float* ctx [[buffer(0)]],
     device const float* proj [[buffer(1)]],
@@ -444,7 +444,7 @@ kernel void olala_diff_gate(
     if (gid >= rows.x * dims.w) {
         return;
     }
-    // rows : (lignes, largeur de `proj`, largeur de `ctx`).
+    // rows: (rows, width of `proj`, width of `ctx`).
     const uint t = gid / dims.w;
     const uint idx = gid % dims.w;
     ctx += ulong(t) * rows.z;
@@ -461,16 +461,16 @@ kernel void olala_diff_gate(
     out[idx] = (sig - lam * noise) * (gv * (1.0f / (1.0f + exp(-gv))));
 }
 
-// Attention à softcap rapide (softmax en ligne), mode rapide : un threadgroup
-// de `heads / kv` simdgroups par (tête KV `tg.x`, ligne `t0 + tg.y`, tranche
-// `tg.z` des positions visibles). Chaque simdgroup porte une tête q du groupe
-// (K/V relus depuis le cache par les autres têtes) et parcourt les positions
-// par blocs de 32 : la lane `l` fait le produit q·k entier de la position
-// `bloc + l` (q en mémoire de threadgroup), softcap, `exp` et maximum une
-// fois par position, puis chaque lane accumule ses canaux `l + 32·i` de
-// `Σ p·v` (poids diffusés par `simd_shuffle`). Une seule tranche écrit la
-// sortie normalisée ; plusieurs (decode) écrivent `(m, l, acc)` dans
-// `partial`, fusionnés par `olala_attention_merge`. `d % 4 == 0`,
+// Fast softcap attention (online softmax), fast mode: one threadgroup
+// of `heads / kv` simdgroups per (KV head `tg.x`, row `t0 + tg.y`, slice
+// `tg.z` of the visible positions). Each simdgroup carries one q head of the group
+// (K/V re-read from the cache by the other heads) and walks the positions
+// in blocks of 32: lane `l` computes the whole q·k product of position
+// `block + l` (q in threadgroup memory), softcap, `exp` and maximum once
+// per position, then each lane accumulates its channels `l + 32·i` of
+// `Σ p·v` (weights broadcast by `simd_shuffle`). A single slice writes the
+// normalized output; several (decode) write `(m, l, acc)` to
+// `partial`, merged by `olala_attention_merge`. `d % 4 == 0`,
 // `(heads / kv)·d ≤ 4096`.
 kernel void olala_attention_fast(
     device const float* q [[buffer(0)]],
@@ -485,7 +485,7 @@ kernel void olala_attention_fast(
     uint lane [[thread_index_in_simdgroup]],
     uint3 tg [[threadgroup_position_in_grid]]
 ) {
-    // dims : (têtes q, têtes KV, d, tranches) ; ring : (pos0, W, cap, t0).
+    // dims: (q heads, KV heads, d, slices); ring: (pos0, W, cap, t0).
     const uint heads = dims.x;
     const uint kv = dims.y;
     const uint d = dims.z;
@@ -567,7 +567,7 @@ kernel void olala_attention_fast(
     }
 }
 
-// Fusion des tranches de `olala_attention_fast` : `d` threads par (tête, ligne).
+// Merge of the slices of `olala_attention_fast`: `d` threads per (head, row).
 kernel void olala_attention_merge(
     device const float* partial [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -596,22 +596,22 @@ kernel void olala_attention_merge(
 }
 "#;
 
-/// Tranches de positions au plus de l'attention rapide d'un token seul.
+/// Maximum position slices of the fast attention of a single token.
 const MAX_SPLITS: usize = 64;
 
-/// Tokens au plus par passe : `ln(min(pos + 1, W))` de chaque ligne part en
-/// `set_bytes` (4 Kio).
+/// Maximum tokens per pass: `ln(min(pos + 1, W))` of each row goes through
+/// `set_bytes` (4 KiB).
 pub(crate) const MAX_ROWS: usize = 1024;
 
-/// Scores f32 d'attention d'une passe : une ligne `[heads, ring]` au moins,
-/// sinon un budget fixe découpé en sous-passes de lignes.
+/// f32 attention scores of a pass: at least one `[heads, ring]` row,
+/// otherwise a fixed budget split into row sub-passes.
 const SCORES_BUDGET: usize = 16 << 20;
 
 fn scores_len(heads: usize, ring: usize, rows: usize) -> usize {
     (heads * ring).max(SCORES_BUDGET.min(rows * heads * ring))
 }
 
-/// Pipelines des couches V.
+/// Pipelines of the V layers.
 struct Kernels {
     q_prep: ComputePipelineState,
     kv_prep: ComputePipelineState,
@@ -622,7 +622,7 @@ struct Kernels {
     attention_merge: ComputePipelineState,
 }
 
-/// Dimensions et décalages de la projection fusionnée `[rows, hidden]` :
+/// Dimensions and offsets of the fused projection `[rows, hidden]`:
 /// `q | A_k | B_k | A_v | B_v | shift_k | shift_v | λ | gate`.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
@@ -640,8 +640,8 @@ struct Layout {
     lambda: usize,
     gate: usize,
     rows: usize,
-    /// Largeur d'une ligne de la projection (`rows` ; plus de complément
-    /// depuis le retrait du GEMM NAX).
+    /// Width of a projection row (`rows`; no padding
+    /// since the NAX GEMM was removed).
     stride: usize,
 }
 
@@ -650,7 +650,7 @@ impl Layout {
         let (heads, kv, rank, d) = (c.heads, c.noise_heads(), c.tpa_rank, c.head_dim);
         if kv == 0 || heads % kv != 0 || heads / kv < 2 || d == 0 || d > 256 || rank == 0 {
             return Err(InferError::Config(format!(
-                "olala Metal : têtes {heads}/{kv}, head_dim {d}, rang {rank} non supportés"
+                "olala Metal: heads {heads}/{kv}, head_dim {d}, rank {rank} unsupported"
             )));
         }
         let a_k = heads * d;
@@ -664,7 +664,7 @@ impl Layout {
         let rows = gate + kv * (heads / kv - 1) * d;
         if u32::try_from(rows.max(c.window)).is_err() {
             return Err(InferError::Config(
-                "olala Metal : dimensions hors u32".into(),
+                "olala Metal: dimensions exceed u32".into(),
             ));
         }
         Ok(Self {
@@ -695,68 +695,68 @@ impl Layout {
     }
 }
 
-/// Couche V résidente : poids, anneau KV bf16 et K/V bruts du dernier token.
+/// Resident V layer: weights, bf16 KV ring and raw K/V of the last token.
 struct VLayer {
     proj: MetalLinearWeightBuffers,
     mixer_proj: MetalLinearWeightBuffers,
     q_norm: Buffer,
     k_norm: Buffer,
     scaler: Buffer,
-    /// `[W + 1, kv·d]` bf16 : la position `p` occupe la ligne `p % (W + 1)`.
+    /// `[W + 1, kv·d]` bf16: position `p` occupies row `p % (W + 1)`.
     keys: Buffer,
     values: Buffer,
-    /// `[2, kv·d]` f32 : K puis V bruts (avant shift) du dernier token.
+    /// `[2, kv·d]` f32: raw K then V (before shift) of the last token.
     prev: Buffer,
-    /// Position absolue du prochain token.
+    /// Absolute position of the next token.
     pos: usize,
 }
 
-/// Intermédiaires partagés par les couches.
+/// Intermediates shared by the layers.
 struct Scratch {
     proj: Buffer,
     q: Buffer,
     scores: Buffer,
     ctx: Buffer,
     gated: Buffer,
-    /// `[2, kv·d]` : K/V bruts du dernier token d'un morceau, avant copie
-    /// dans `VLayer::prev`.
+    /// `[2, kv·d]`: raw K/V of the last token of a chunk, before copy
+    /// to `VLayer::prev`.
     last: Buffer,
-    /// `[heads, MAX_SPLITS, d + 2]` : tranches `(m, l, acc)` de l'attention
-    /// rapide d'un token seul.
+    /// `[heads, MAX_SPLITS, d + 2]`: `(m, l, acc)` slices of the fast
+    /// attention of a single token.
     partial: Buffer,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     y: Buffer,
 }
 
-/// Couches V d'Olala sur Metal, pour le decode hybride.
+/// Olala V layers on Metal, for hybrid decode.
 pub(crate) struct OlalaAttnMetal {
     executor: MetalExecutor,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
     window: usize,
-    /// Lignes de l'anneau KV : `W + rows` (un morceau de `rows` tokens écrit
-    /// son K/V avant l'attention sans écraser une position encore visible).
+    /// Rows of the KV ring: `W + rows` (a chunk of `rows` tokens writes
+    /// its K/V before the attention without overwriting a still-visible position).
     ring: usize,
-    /// Tokens au plus par passe.
+    /// Maximum tokens per pass.
     rows: usize,
     eps: f32,
     gate_bias: f32,
     softmax_scale: f32,
     softcap: f32,
-    /// Attention en softmax en ligne (`olala_attention_fast`) au lieu de
-    /// l'ordre séquentiel exact.
+    /// Online-softmax attention (`olala_attention_fast`) instead of
+    /// the exact sequential order.
     fast_attention: bool,
-    /// Attention exacte réorganisée (`olala_attention_softcap_reorg`).
+    /// Reorganized exact attention (`olala_attention_softcap_reorg`).
     reorg_attention: bool,
-    /// Une entrée par couche du modèle, `Some` pour les couches V.
+    /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
     scratch: Scratch,
 }
@@ -777,7 +777,7 @@ fn dense(
 ) -> Result<MetalLinearWeightBuffers> {
     if data.len() != rows * cols {
         return Err(InferError::Shape(format!(
-            "olala Metal : poids [{rows}, {cols}] de {} valeurs",
+            "olala Metal: weights [{rows}, {cols}] of {} values",
             data.len()
         )));
     }
@@ -789,9 +789,9 @@ fn dense(
     })
 }
 
-/// Poids `[rows, cols]` d'un matmul, lignes complétées de zéros jusqu'à
-/// `stride` : bf16 en mode rapide si chaque valeur l'est exactement (lecture
-/// sans perte, qmv bf16 de [`linear`]), f32 sinon.
+/// Weights `[rows, cols]` of a matmul, rows padded with zeros up to
+/// `stride`: bf16 in fast mode if every value is exactly bf16 (lossless
+/// read, bf16 qmv of [`linear`]), f32 otherwise.
 fn weights(
     executor: &MetalExecutor,
     rows: usize,
@@ -806,7 +806,7 @@ fn weights(
     }
     if data.len() != rows * cols || stride < rows {
         return Err(InferError::Shape(format!(
-            "olala Metal : poids [{rows}, {cols}] de {} valeurs",
+            "olala Metal: weights [{rows}, {cols}] of {} values",
             data.len()
         )));
     }
@@ -899,10 +899,10 @@ fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<Olala
     OlalaAffine::concat(&refs, rows).map(Some)
 }
 
-/// Matmul `out = x·Wᵀ` de `rows` lignes. Poids bf16 : qmv bf16 (blocs de 256,
-/// en lignes de 16 au prefill), même arithmétique par ligne que le decode et
-/// mêmes bits que le qmv f32 exact, jamais le GEMM NAX hi + lo (activation
-/// tronquée à ~16 bits). Poids f32 : chemin résident habituel.
+/// Matmul `out = x·Wᵀ` of `rows` rows. bf16 weights: bf16 qmv (blocks of 256,
+/// in rows of 16 at prefill), same per-row arithmetic as decode and
+/// same bits as the exact f32 qmv, never the NAX hi + lo GEMM (activation
+/// truncated to ~16 bits). f32 weights: usual resident path.
 fn linear(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
@@ -928,14 +928,14 @@ fn linear(
     Ok(())
 }
 
-/// Lie `buffers` aux indices 0, 1, 2… de `encoder`.
+/// Binds `buffers` to indices 0, 1, 2… of `encoder`.
 fn bind(encoder: &ComputeCommandEncoderRef, buffers: &[&Buffer]) {
     for (index, buffer) in buffers.iter().enumerate() {
         encoder.set_buffer(index as u64, Some(buffer), 0);
     }
 }
 
-/// Pipelines `names` de `source`, dans l'ordre des noms.
+/// Pipelines `names` of `source`, in name order.
 fn pipelines<const N: usize>(
     executor: &MetalExecutor,
     source: &str,
@@ -943,7 +943,7 @@ fn pipelines<const N: usize>(
 ) -> Result<[ComputePipelineState; N]> {
     compile_kernels(executor.device(), source, &names, false)?
         .try_into()
-        .map_err(|_| InferError::Metal("pipelines olala incomplets".into()))
+        .map_err(|_| InferError::Metal("incomplete olala pipelines".into()))
 }
 
 fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
@@ -964,15 +964,15 @@ fn dispatch(encoder: &ComputeCommandEncoderRef, groups: (usize, usize), threads:
 }
 
 impl OlalaAttnMetal {
-    /// Charge les couches V de `reference` sur GPU pour des passes d'au plus
-    /// `rows` tokens (1 à [`MAX_ROWS`]), anneau KV de `W + rows` lignes.
+    /// Loads the V layers of `reference` onto the GPU for passes of at most
+    /// `rows` tokens (1 to [`MAX_ROWS`]), KV ring of `W + rows` rows.
     ///
-    /// Poids f32 (exacts, la fixture mêle f32 et bf16) ; si `fast`, bf16
-    /// quand ils le sont exactement et attention en softmax en ligne.
+    /// f32 weights (exact, the fixture mixes f32 and bf16); if `fast`, bf16
+    /// when they are exactly bf16 and online-softmax attention.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de config, de lecture ou de compilation Metal.
+    /// Returns a config, read or Metal compilation error.
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
@@ -1104,21 +1104,21 @@ impl OlalaAttnMetal {
         })
     }
 
-    /// Mélangeur de la couche V `layer` sur `x` `[T, hidden]` (prefill joué
-    /// token par token) → `[T, hidden]` après `mixer_proj`.
+    /// Mixer of V layer `layer` on `x` `[T, hidden]` (prefill played
+    /// token by token) → `[T, hidden]` after `mixer_proj`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche V, sur forme ou
-    /// échec Metal.
+    /// Returns an error if `layer` is not a V layer, on shape or
+    /// Metal failure.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
         let (tokens, width) = x.as_matrix()?;
         if width != self.layout.hidden {
-            return Err(InferError::Shape(format!("olala Metal : largeur {width}")));
+            return Err(InferError::Shape(format!("olala Metal: width {width}")));
         }
         let mut out = Vec::with_capacity(tokens * width);
         for row in x.data().chunks_exact(width) {
@@ -1127,15 +1127,15 @@ impl OlalaAttnMetal {
         Tensor::from_vec(vec![tokens, width], out)
     }
 
-    /// Repart de la position 0 : l'anneau est réécrit avant d'être lu et le
-    /// token shift est absent à la position 0.
+    /// Restarts from position 0: the ring is rewritten before being read and the
+    /// token shift is absent at position 0.
     pub(super) fn reset(&mut self) {
         self.layers.iter_mut().flatten().for_each(|l| l.pos = 0);
     }
 
-    /// États des couches V, bits par couche : K/V bruts du dernier token puis
-    /// lignes K et V des positions encore visibles `[pos − W, pos)`, dans
-    /// l'ordre des positions (indépendant de la taille de l'anneau).
+    /// States of the V layers, bits per layer: raw K/V of the last token then
+    /// K and V rows of the still-visible positions `[pos − W, pos)`, in
+    /// position order (independent of the ring size).
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> Result<Vec<(String, Vec<u32>)>> {
         let width = self.layout.kv * self.layout.d;
@@ -1144,7 +1144,7 @@ impl OlalaAttnMetal {
             let Some(l) = layer else { continue };
             let prev = read_f32_buffer(&l.prev, 2 * width)?;
             out.push((
-                format!("couche {index} prev"),
+                format!("layer {index} prev"),
                 prev.iter().map(|v| v.to_bits()).collect(),
             ));
             for (what, buffer) in [("K", &l.keys), ("V", &l.values)] {
@@ -1164,24 +1164,24 @@ impl OlalaAttnMetal {
                         .iter()
                         .map(|&v| u32::from(v))
                 });
-                out.push((format!("couche {index} {what}"), rows.collect()));
+                out.push((format!("layer {index} {what}"), rows.collect()));
             }
         }
         Ok(out)
     }
 
-    /// Vrai si `layer` est une couche V chargée.
+    /// True if `layer` is a loaded V layer.
     pub(crate) fn is_attention(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
 
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
-        // ponytail: un buffer d'entrée par pas ; le bloc complet passe par
-        // `OlalaBlocksMetal` sans relecture.
+        // ponytail: one input buffer per step; the full block goes through
+        // `OlalaBlocksMetal` without readback.
         let x_buf = f32_buffer(&self.executor, x);
         let command_buffer = self.queue.new_command_buffer().to_owned();
         let encoder = command_buffer.new_compute_command_encoder();
@@ -1193,15 +1193,15 @@ impl OlalaAttnMetal {
         read_f32_buffer(&y, self.layout.hidden)
     }
 
-    /// Encode le mélangeur de la couche V `layer` sur `rows` tokens, `x`
-    /// `[rows, hidden]` → `y` `[rows, hidden]`, et avance la position d'autant.
-    /// Chaque ligne refait le calcul du decode d'un token dans le même ordre
-    /// f32 : le K/V du morceau est écrit dans l'anneau avant l'attention.
+    /// Encodes the mixer of V layer `layer` on `rows` tokens, `x`
+    /// `[rows, hidden]` → `y` `[rows, hidden]`, and advances the position by that much.
+    /// Each row redoes the decode computation of one token in the same
+    /// f32 order: the K/V of the chunk is written to the ring before the attention.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche V, si `rows` dépasse
-    /// la capacité, sur position hors u32 ou sur encodage.
+    /// Returns an error if `layer` is not a V layer, if `rows` exceeds
+    /// the capacity, on a position outside u32 or on encoding.
     pub(super) fn encode(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
@@ -1214,7 +1214,7 @@ impl OlalaAttnMetal {
         let (window, ring) = (self.window, self.ring);
         if rows == 0 || rows > self.rows {
             return Err(InferError::Shape(format!(
-                "olala Metal : {rows} lignes pour une capacité de {}",
+                "olala Metal: {rows} rows for a capacity of {}",
                 self.rows
             )));
         }
@@ -1228,11 +1228,13 @@ impl OlalaAttnMetal {
         let state = layers
             .get_mut(layer)
             .and_then(Option::as_mut)
-            .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} non V")))?;
+            .ok_or_else(|| {
+                InferError::Config(format!("olala Metal: layer {layer} is not a V layer"))
+            })?;
         let pos = state.pos;
         let pos_u32 = u32::try_from(pos + rows)
             .map(|end| end - rows as u32)
-            .map_err(|_| InferError::Config("olala Metal : position hors u32".into()))?;
+            .map_err(|_| InferError::Config("olala Metal: position exceeds u32".into()))?;
         let log_pos: Vec<f32> = (pos..pos + rows)
             .map(|p| ((p + 1).min(window) as f32).ln())
             .collect();
@@ -1312,8 +1314,8 @@ impl OlalaAttnMetal {
             post_dispatch_barrier(encoder);
         }
         if self.fast_attention {
-            // Un token seul découpe ses positions visibles en tranches de 64
-            // au moins ; un morceau a assez de lignes pour remplir le GPU.
+            // A single token splits its visible positions into slices of at least
+            // 64; a chunk has enough rows to fill the GPU.
             let splits = if rows == 1 {
                 ((pos.min(window) + 1).div_ceil(64)).clamp(1, MAX_SPLITS)
             } else {
@@ -1364,9 +1366,9 @@ impl OlalaAttnMetal {
                 ],
             );
             set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
-            // Sous-passes de lignes : la ligne `[heads, largeur]` de scores de
-            // chaque token tient dans le budget, largeur = positions visibles
-            // du dernier token de la sous-passe.
+            // Row sub-passes: the `[heads, width]` score row of
+            // each token fits in the budget, width = visible positions
+            // of the last token of the sub-pass.
             let budget = scratch.scores.length() as usize / 4;
             let visible = |t: usize| (pos + t).min(window) + 1;
             let mut t0 = 0;

@@ -1,17 +1,17 @@
-//! Attention QSA (Qwen Sparse Attention) de `qwen4_exp`, référence sans cache.
+//! QSA (Qwen Sparse Attention) of `qwen4_exp`, uncached reference.
 //!
-//! Transcription de `Qwen4ExpTextQSAIndexer` et `Qwen4ExpTextAttention`
-//! (transformers 5.20.2, modeling l. 664-893) :
-//! - requêtes de l'indexeur : `q_layernorm` puis RoPE à la position courante ;
-//! - clés de bloc : moyenne des clés brutes de 4 tokens visibles consécutifs,
-//!   puis `k_layernorm`, puis RoPE à la position du premier token du bloc ;
-//! - score `Σ_têtes ReLU(q·k)/√d_idx`, top-`min(budget/4, blocs)`, plus la
-//!   queue incomplète : `4·min(⌊V/4⌋, budget/4) + V mod 4` tokens ;
-//! - attention GQA sur ces tokens, `q_proj` entrelacé par tête
-//!   `(d query | d gate)`, `σ(gate)` avant `o_proj`.
+//! Transcription of `Qwen4ExpTextQSAIndexer` and `Qwen4ExpTextAttention`
+//! (transformers 5.20.2, modeling l. 664-893):
+//! - indexer queries: `q_layernorm`, then RoPE at the current position;
+//! - block keys: mean of the raw keys of 4 consecutive visible tokens, then
+//!   `k_layernorm`, then RoPE at the position of the block's first token;
+//! - score `Σ_heads ReLU(q·k)/√d_idx`, top-`min(budget/4, blocks)`, plus the
+//!   incomplete tail: `4·min(⌊V/4⌋, budget/4) + V mod 4` tokens;
+//! - GQA attention over these tokens, `q_proj` interleaved per head
+//!   `(d query | d gate)`, `σ(gate)` before `o_proj`.
 //!
-//! Le masque est causal et contigu : les tokens visibles de la requête `i`
-//! sont `0..=i`, les blocs sont donc `[4b, 4b+4)` pour toute requête.
+//! The mask is causal and contiguous: the visible tokens of query `i` are
+//! `0..=i`, so the blocks are `[4b, 4b+4)` for every query.
 
 use rayon::prelude::*;
 
@@ -20,7 +20,7 @@ use crate::rope::inv_freq;
 use super::math::{linear, rms_norm_1p, rope_in_place, sigmoid};
 use crate::{InferError, Result, Tensor};
 
-/// Poids d'une couche QSA (déquantifiés en f32).
+/// Weights of a QSA layer (dequantized to f32).
 pub(crate) struct QsaWeights {
     pub(crate) q_proj: Tensor,
     pub(crate) k_proj: Tensor,
@@ -48,8 +48,8 @@ pub(crate) struct QsaDims {
     pub(crate) eps: f32,
 }
 
-/// Sortie de couche, sélection propre de l'indexeur (tokens triés) et scores
-/// de blocs.
+/// Layer output, the indexer's own selection (sorted tokens) and block
+/// scores.
 pub(crate) struct QsaOutput {
     pub(crate) output: Tensor,
     pub(crate) selected: Vec<Vec<usize>>,
@@ -74,8 +74,8 @@ fn per_head_norm_rope(
     out
 }
 
-/// Scores de l'indexeur `Σ_têtes ReLU(q·k)/√d_idx` de chaque requête sur ses
-/// blocs complets visibles (`⌊(i+1)/compress⌋` valeurs pour la requête `i`).
+/// Indexer scores `Σ_heads ReLU(q·k)/√d_idx` of each query over its visible
+/// complete blocks (`⌊(i+1)/compress⌋` values for query `i`).
 pub(crate) fn block_scores(
     x: &Tensor,
     w: &QsaWeights,
@@ -100,7 +100,7 @@ pub(crate) fn block_scores(
         d.eps,
         freqs,
     );
-    // Clés de bloc : identiques pour toute requête qui voit le bloc entier.
+    // Block keys: identical for every query that sees the whole block.
     let block_keys = pooled_block_keys(&k_raw, tokens / d.compress, &w.index_k_norm, d, freqs);
     let heads = d.index_heads * ihd;
     Ok((0..tokens)
@@ -116,9 +116,9 @@ pub(crate) fn block_scores(
         .collect())
 }
 
-/// Clés poolées des `blocks` premiers blocs complets : moyenne des clés brutes
-/// de l'indexeur (`[tokens, d_idx]`), `k_layernorm` (1+w), puis RoPE à la
-/// position du premier token du bloc. `[blocks, d_idx]`.
+/// Pooled keys of the first `blocks` complete blocks: mean of the indexer's
+/// raw keys (`[tokens, d_idx]`), `k_layernorm` (1+w), then RoPE at the
+/// position of the block's first token. `[blocks, d_idx]`.
 pub(crate) fn pooled_block_keys(
     k_raw: &[f32],
     blocks: usize,
@@ -144,8 +144,8 @@ pub(crate) fn pooled_block_keys(
     block_keys
 }
 
-/// Scores `Σ_têtes ReLU(q·k̄_b)/√d_idx` d'une requête (`[têtes, d_idx]`, normée
-/// et tournée) sur ses `complete` premiers blocs.
+/// Scores `Σ_heads ReLU(q·k̄_b)/√d_idx` of a query (`[heads, d_idx]`, normed
+/// and rotated) over its first `complete` blocks.
 pub(crate) fn query_block_scores(
     q: &[f32],
     block_keys: &[f32],
@@ -161,15 +161,15 @@ pub(crate) fn query_block_scores(
                 .chunks_exact(ihd)
                 .map(|qh| qh.iter().zip(key).map(|(a, k)| a * k).sum::<f32>().max(0.0))
                 .sum();
-            // `+ 0.0` normalise −0.0 : le départage des ex æquo (et le radix GPU)
-            // ne distingue pas les zéros signés, comme `torch.topk`.
+            // `+ 0.0` normalizes −0.0: tie-breaking (and the GPU radix) does not
+            // distinguish signed zeros, like `torch.topk`.
             s / scale + 0.0
         })
         .collect()
 }
 
-/// Tokens retenus (triés) par une requête de visibilité `visible` à partir de
-/// ses scores de blocs complets (`⌊visible/compress⌋` valeurs).
+/// Tokens kept (sorted) by a query with visibility `visible`, from
+/// its complete-block scores (`⌊visible/compress⌋` values).
 pub(crate) fn select_for_query(row: &[f32], visible: usize, d: QsaDims) -> Vec<usize> {
     let keep = d.budget / d.compress;
     let complete = row.len();
@@ -182,8 +182,8 @@ pub(crate) fn select_for_query(row: &[f32], visible: usize, d: QsaDims) -> Vec<u
             .enumerate()
             .map(|(b, s)| (s, b))
             .collect();
-        // Ex æquo départagés par l'indice de bloc : torch.topk ne fixe pas
-        // cet ordre, les comparaisons d'oracle les traitent à part.
+        // Ties are broken by block index: torch.topk does not fix this
+        // order, so oracle comparisons handle them separately.
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.truncate(keep);
         scored.into_iter().map(|(_, b)| b).collect()
@@ -197,8 +197,8 @@ pub(crate) fn select_for_query(row: &[f32], visible: usize, d: QsaDims) -> Vec<u
     selected
 }
 
-/// Tokens retenus (triés) à partir des scores de blocs : top-`budget/compress`
-/// blocs complets plus la queue incomplète.
+/// Tokens kept (sorted) from the block scores: top-`budget/compress`
+/// complete blocks plus the incomplete tail.
 pub(crate) fn select_from_scores(scores: &[Vec<f32>], d: QsaDims) -> Vec<Vec<usize>> {
     scores
         .iter()
@@ -207,7 +207,7 @@ pub(crate) fn select_from_scores(scores: &[Vec<f32>], d: QsaDims) -> Vec<Vec<usi
         .collect()
 }
 
-/// Blocs retenus par l'indexeur pour chaque requête (tokens triés).
+/// Blocks kept by the indexer for each query (sorted tokens).
 #[cfg(test)]
 pub(crate) fn select_tokens(
     x: &Tensor,
@@ -218,8 +218,8 @@ pub(crate) fn select_tokens(
     Ok(select_from_scores(&block_scores(x, w, d, freqs)?, d))
 }
 
-/// Couche QSA complète sur `x` `[T, hidden]`. `forced` impose une sélection
-/// (oracle : sélection torch en cas d'ex æquo), sinon celle de l'indexeur.
+/// Full QSA layer over `x` `[T, hidden]`. `forced` imposes a selection
+/// (oracle: the torch selection on ties), otherwise the indexer's.
 pub(crate) fn qsa(
     x: &Tensor,
     w: &QsaWeights,
@@ -230,7 +230,7 @@ pub(crate) fn qsa(
     let (hd, heads, kvh) = (d.head_dim, d.heads, d.kv_heads);
     if heads % kvh != 0 || d.rotary_dim > hd || d.rotary_dim > d.index_head_dim {
         return Err(InferError::Config(
-            "qsa: dimensions incohérentes".to_string(),
+            "qsa: inconsistent dimensions".to_string(),
         ));
     }
     let freqs = inv_freq(d.rotary_dim, d.rope_theta as f32);
@@ -245,7 +245,7 @@ pub(crate) fn qsa(
                     .any(|(i, sel)| sel.iter().any(|&j| j > i))
             {
                 return Err(InferError::Config(
-                    "qsa: sélection imposée non causale".to_string(),
+                    "qsa: forced selection is not causal".to_string(),
                 ));
             }
             forced

@@ -1,4 +1,4 @@
-//! Oracles CPU des briques résidentes Flash-Next, aux dimensions réelles.
+//! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
 use metal::{Buffer, MTLResourceOptions};
 
@@ -16,8 +16,8 @@ use crate::qwen4_exp::math::relative_error;
 use crate::qwen4_exp::residual::{combine, GatedResidual};
 use crate::{AffineQuantizedTensor, InferError, LinearWeight, Result, Tensor};
 
-/// Longueur d'un oracle de brique : `default`, ou `SARAGOSSA_FLASH_NEXT_STEPS`
-/// pour la bisection longue (jusqu'à 2051 positions).
+/// Length of a brick oracle: `default`, or `SARAGOSSA_FLASH_NEXT_STEPS`
+/// for the long bisection (up to 2051 positions).
 fn oracle_steps(default: usize) -> usize {
     crate::runtime_flags::env_var("SARAGOSSA_FLASH_NEXT_STEPS")
         .and_then(|v| v.parse().ok())
@@ -27,7 +27,7 @@ fn oracle_steps(default: usize) -> usize {
 fn executor() -> Result<Option<MetalExecutor>> {
     match MetalExecutor::new() {
         Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("aucun device") => Ok(None),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -44,8 +44,8 @@ fn zeros(executor: &MetalExecutor, len: usize) -> Buffer {
     buffer(executor, &vec![0.0; len])
 }
 
-/// Poids u8 gs64 (format q4e8 des projections hc) et leur déquantification,
-/// seule vérité commune au CPU et au GPU.
+/// u8 gs64 weights (q4e8 format of the hc projections) and their dequantization,
+/// the single truth shared by CPU and GPU.
 fn u8_weight(
     executor: &MetalExecutor,
     rng: &mut DeterministicF32,
@@ -56,7 +56,7 @@ fn u8_weight(
     affine_weight(executor, rng, rows, cols, scale, 8)
 }
 
-/// Poids affine gs64 de `bits` bits, échelles et biais arrondis en bf16.
+/// Affine gs64 weights of `bits` bits, scales and biases rounded to bf16.
 fn affine_weight(
     executor: &MetalExecutor,
     rng: &mut DeterministicF32,
@@ -74,7 +74,7 @@ fn affine_weight(
     Ok((gpu, reference))
 }
 
-/// Poids affine gs64 aléatoire, échelles et biais arrondis en bf16.
+/// Random affine gs64 weights, scales and biases rounded to bf16.
 fn affine_quantized(
     rng: &mut DeterministicF32,
     rows: usize,
@@ -84,7 +84,7 @@ fn affine_quantized(
 ) -> Result<AffineQuantizedTensor> {
     let dense = Tensor::from_vec(vec![rows, cols], rng.fill(rows * cols, -scale, scale))?;
     let raw = AffineQuantizedTensor::quantize(&dense, 64, bits)?;
-    // Échelles et biais bf16, comme dans le checkpoint : le GPU les lit en bf16.
+    // bf16 scales and biases, as in the checkpoint: the GPU reads them as bf16.
     let bf16 = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| bf16_round_f32(*x)).collect() };
     AffineQuantizedTensor::new(
         raw.packed_shape(),
@@ -96,9 +96,9 @@ fn affine_quantized(
     )
 }
 
-/// Hyper-connection aux dimensions réelles (4 flux × 2560, rang 320) : entrée
-/// de branche, injection et combinaison contre `GatedResidual` CPU ; mixer
-/// final (sans injection) inclus.
+/// Hyper-connection at real dimensions (4 streams × 2560, rank 320): branch
+/// input, injection and combination against the CPU `GatedResidual`; final
+/// mixer (without injection) included.
 #[test]
 fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
     let Some(executor) = executor()? else {
@@ -130,7 +130,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
         inject: zeros(&executor, dims.hc * super::hc::INJECT_CHUNKS),
         down_partial: zeros(&executor, dims.lowrank * super::hc::DOWN_CHUNKS),
     };
-    // Down dense f32 : repli sur le qmv standard (une seule tranche, SiLU en place).
+    // Dense f32 Down: falls back to the standard qmv (a single slice, SiLU in place).
     let down_dense_gpu = executor.resolve_linear_weight_buffers(
         &LinearWeight::Dense(down.clone()),
         "flash_next_down_dense",
@@ -180,21 +180,21 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
         let (err, max) = relative_error(&x, mixed.input.data());
         assert!(
             err <= 1.0e-5,
-            "entrée de branche (injection {with_inject}, Down dense {dense_down}) : {err} (max {max})"
+            "branch input (injection {with_inject}, dense Down {dense_down}): {err} (max {max})"
         );
         if let Some(inject) = mixed.inject {
             let expected = combine(&h, &f, &inject, dims.hc)?;
             let out = read_f32_buffer(&out_buf, width)?;
             let (err, max) = relative_error(&out, expected.data());
-            assert!(err <= 1.0e-6, "combinaison : {err} (max {max})");
+            assert!(err <= 1.0e-6, "combination: {err} (max {max})");
         }
     }
     Ok(())
 }
 
-/// PLE résident pas à pas (4 flux × 2560, table de 2560 octets, conv k4
-/// dilatée 3) contre `ple` CPU sans cache sur 14 tokens : l'anneau de 9
-/// colonnes fait le tour. Un reset rejoue ensuite les premiers pas à l'identique.
+/// Resident PLE step by step (4 streams × 2560, 2560-byte table, k4 conv
+/// dilated by 3) against the uncached CPU `ple` over 14 tokens: the 9-column
+/// ring wraps around. A reset then replays the first steps identically.
 #[test]
 fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     use crate::qwen4_exp::ngram::NgramContext;
@@ -221,7 +221,7 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     let lut: Vec<f32> = (0..=255_u8)
         .map(|b| f8_e4m3_to_f32(b).map_or(f32::NAN, |v| v * scale))
         .collect();
-    // Octets sans NaN (0x7F, 0xFF), dont des zéros signés.
+    // Bytes without NaN (0x7F, 0xFF), including signed zeros.
     let bytes: Vec<u8> = (0..tokens * ple_dim)
         .map(|i| {
             let b = (rng.next_in(0.0, 254.0) as u8).wrapping_add(i as u8 % 3);
@@ -311,7 +311,7 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
             .map(|(p, h)| h + p)
             .collect();
         let (err, max) = relative_error(&got, &reference);
-        assert!(err <= 1.0e-5, "PLE pas {t} : {err} (max {max})");
+        assert!(err <= 1.0e-5, "PLE step {t}: {err} (max {max})");
         if t < 3 {
             first.push(got);
         }
@@ -321,25 +321,25 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
         assert_eq!(
             &run(&weights, &mut state, t)?,
             before,
-            "pas {t} après reset"
+            "step {t} after reset"
         );
     }
-    // La table affine de Qwen4-MoE fournit directement les mêmes lignes f32.
+    // The Qwen4-MoE affine table directly provides the same f32 rows.
     weights.lut = None;
     state.reset(3, 0);
     for (t, before) in first.iter().enumerate() {
         assert_eq!(
             &run(&weights, &mut state, t)?,
             before,
-            "entrée affine au pas {t}"
+            "affine input at step {t}"
         );
     }
     Ok(())
 }
 
-/// Attention QSA résidente en régime dense (24 têtes, 2 KV, d256, RoPE 64,
-/// θ = 1e7, `q_proj` entrelacé) pas à pas contre `qsa` CPU sans cache sur
-/// 40 tokens ; puis refus explicite d'une position ≥ 2051.
+/// Resident QSA attention in the dense regime (24 heads, 2 KV, d256, RoPE 64,
+/// θ = 1e7, interleaved `q_proj`) step by step against the uncached CPU `qsa` over
+/// 40 tokens; then explicit refusal of a position ≥ 2051.
 #[test]
 fn flash_next_qsa_dense_steps_match_cpu_sequence() -> Result<()> {
     use crate::decode_resident::DecodeResidentState;
@@ -443,7 +443,7 @@ fn flash_next_qsa_dense_steps_match_cpu_sequence() -> Result<()> {
         let got = read_f32_buffer(&out, dims.hidden)?;
         let want = &expected.data()[t * dims.hidden..(t + 1) * dims.hidden];
         let (err, max) = relative_error(&got, want);
-        assert!(err <= 1.0e-5, "QSA dense pas {t} : {err} (max {max})");
+        assert!(err <= 1.0e-5, "dense QSA step {t}: {err} (max {max})");
     }
     let command_buffer = queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
@@ -463,11 +463,11 @@ fn flash_next_qsa_dense_steps_match_cpu_sequence() -> Result<()> {
         &x_buf,
     );
     encoder.end_encoding();
-    assert!(refused.is_err(), "position 2051 acceptée");
+    assert!(refused.is_err(), "position 2051 accepted");
     Ok(())
 }
 
-/// Le KV Flash-Next reste f32 sous un override de format (bf16 ou quantifié).
+/// The Flash-Next KV stays f32 under a format override (bf16 or quantized).
 #[cfg(feature = "devtools")]
 #[test]
 fn flash_next_kv_format_is_pinned_to_f32() -> Result<()> {
@@ -485,10 +485,10 @@ fn flash_next_kv_format_is_pinned_to_f32() -> Result<()> {
     Ok(())
 }
 
-/// Identifiants `input_ids` du golden N2 `layers.safetensors` (texte réel).
+/// `input_ids` of the N2 golden `layers.safetensors` (real text).
 fn n2_input_ids(golden: &std::path::Path) -> Vec<usize> {
     let path = golden.join("layers.safetensors");
-    let header = crate::qwen_loader::read_shard_header(&path).expect("invariant: golden lisible");
+    let header = crate::qwen_loader::read_shard_header(&path).expect("invariant: golden readable");
     let entry = header
         .tensors
         .get("input_ids")
@@ -502,11 +502,11 @@ fn n2_input_ids(golden: &std::path::Path) -> Vec<usize> {
     .expect("invariant: lecture input_ids");
     bytes
         .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 octets")) as usize)
+        .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 bytes")) as usize)
         .collect()
 }
 
-/// KL(p‖q) en f64 entre deux vecteurs de logits.
+/// KL(p‖q) in f64 between two logit vectors.
 fn kl_logits(p: &[f32], q: &[f32]) -> f64 {
     let log_softmax = |x: &[f32]| -> Vec<f64> {
         let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -517,44 +517,44 @@ fn kl_logits(p: &[f32], q: &[f32]) -> f64 {
     lp.iter().zip(&lq).map(|(a, b)| a.exp() * (a - b)).sum()
 }
 
-/// Mode d'une passe N2 résidente.
+/// Mode of a resident N2 pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RoutingMode {
-    /// Routage et sélection propres du GPU.
+    /// Routing and selection of the GPU itself.
     Native,
-    /// Comme `Native`, plus un mauvais bloc QSA imposé à `(token, couche)`
-    /// (puissance de l'oracle ré-ancré).
+    /// Like `Native`, plus a wrong QSA block forced at `(token, layer)`
+    /// (power of the re-anchored oracle).
     NativeQsaMutation(usize, usize),
-    /// Experts du CPU imposés aux points de marge de probabilité ≤ seuil ;
-    /// sélection QSA propre du GPU.
+    /// CPU experts forced at the points with a probability margin ≤ threshold;
+    /// GPU's own QSA selection.
     Forced(f32),
-    /// Comme `Forced`, plus un mauvais expert imposé à `(token, couche)`.
+    /// Like `Forced`, plus a wrong expert forced at `(token, layer)`.
     Mutation(usize, usize, f32),
 }
 
-/// Sélection QSA GPU d'une couche : blocs retenus, scores, blocs natifs.
+/// GPU QSA selection of a layer: retained blocks, scores, native blocks.
 type GpuQsa = (Vec<usize>, Vec<f32>);
 
-/// Mesures d'un token.
+/// Measurements of one token.
 struct TokenReport {
-    /// Écart relatif par couche (NaN si une sortie n'est pas finie).
+    /// Relative error per layer (NaN if an output is not finite).
     layer_errors: Vec<f64>,
     kl: f64,
-    /// `(argmax CPU, argmax GPU, écart de probabilité oracle)` s'ils diffèrent.
+    /// `(CPU argmax, GPU argmax, oracle probability gap)` if they differ.
     swap: Option<(usize, usize, f64)>,
-    /// Experts routés par le GPU `[couche]`, triés.
+    /// Experts routed by the GPU `[layer]`, sorted.
     routing: Vec<Vec<usize>>,
-    /// Points `(couche)` imposés à ce token.
+    /// Points `(layer)` forced for this token.
     imposed: Vec<usize>,
-    /// Blocs QSA retenus par le GPU et scores de son indexeur `[couche]`
-    /// (régime creux seulement).
-    /// `(blocs retenus, scores, blocs natifs avant imposition)`.
+    /// QSA blocks retained by the GPU and scores of its indexer `[layer]`
+    /// (sparse regime only).
+    /// `(retained blocks, scores, native blocks before forcing)`.
     qsa: Vec<Option<GpuQsa>>,
-    /// Passes natives : `(couche QSA, entrée GPU, sortie GPU)`.
+    /// Native passes: `(QSA layer, GPU input, GPU output)`.
     anchors: Vec<(usize, Vec<f32>, Vec<f32>)>,
 }
 
-/// Blocs retenus au token `t` d'une trace QSA en régime creux.
+/// Blocks retained at token `t` of a QSA trace in the sparse regime.
 fn trace_blocks(
     trace: &crate::qwen4_exp::QsaTrace,
     t: usize,
@@ -569,8 +569,8 @@ fn trace_blocks(
     })
 }
 
-/// Score du dernier bloc retenu (seuil du top-k QSA) et marge relative au
-/// premier bloc écarté : `(s_keep − s_keep+1) / max(|s_keep|, 1)`.
+/// Score of the last retained block (QSA top-k threshold) and margin relative to the
+/// first discarded block: `(s_keep − s_keep+1) / max(|s_keep|, 1)`.
 fn row_threshold(row: &[f32], keep: usize) -> Option<(f32, f32)> {
     if row.len() <= keep {
         return None;
@@ -584,14 +584,14 @@ fn row_threshold(row: &[f32], keep: usize) -> Option<(f32, f32)> {
     ))
 }
 
-/// Vrai si `gpu` ne diffère de `want` que par des blocs dont le score `row`
-/// est à `tie` (relatif à `max(|seuil|, 1)`) du seuil.
+/// True if `gpu` differs from `want` only by blocks whose `row` score
+/// is at `tie` (relative to `max(|threshold|, 1)`) of the threshold.
 fn swap_justified(row: &[f32], want: &[usize], gpu: &[usize], keep: usize, tie: f32) -> bool {
     let Some((threshold, _)) = row_threshold(row, keep) else {
         return false;
     };
-    // Sélection GPU bien formée : `keep` blocs distincts, triés, complets.
-    // Sinon un doublon (`[0, 0]` contre `[0, 1]` à scores nuls) passerait.
+    // Well-formed GPU selection: `keep` distinct, sorted, complete blocks.
+    // Otherwise a duplicate (`[0, 0]` against `[0, 1]` with zero scores) would pass.
     if gpu.len() != keep
         || gpu.windows(2).any(|w| w[0] >= w[1])
         || gpu.last().is_some_and(|&b| b >= row.len())
@@ -604,12 +604,12 @@ fn swap_justified(row: &[f32], want: &[usize], gpu: &[usize], keep: usize, tie: 
         .all(|&b| b < row.len() && (row[b] - threshold).abs() <= tie * threshold.abs().max(1.0))
 }
 
-/// Écart max des scores GPU aux scores `want`, dans l'unité des marges QSA :
-/// `max_b |g_b − w_b| / max(|seuil|, 1)` (NaN si longueurs ou valeurs
-/// incohérentes).
+/// Max gap of the GPU scores to the `want` scores, in the unit of the QSA margins:
+/// `max_b |g_b − w_b| / max(|threshold|, 1)` (NaN if lengths or values
+/// are inconsistent).
 fn score_error(gpu: &[f32], want: &[f32], keep: usize) -> f64 {
     let Some((threshold, _)) = row_threshold(want, keep) else {
-        // CPU dense : le GPU ne doit pas avoir de scores creux.
+        // Dense CPU: the GPU must not have sparse scores.
         return if gpu.is_empty() { 0.0 } else { f64::NAN };
     };
     if gpu.len() != want.len() {
@@ -622,17 +622,17 @@ fn score_error(gpu: &[f32], want: &[f32], keep: usize) -> f64 {
         .fold(0.0, nan_max)
 }
 
-/// Blocs retenus par le CPU au token `t` d'une couche QSA en régime creux.
+/// Blocks retained by the CPU at token `t` of a QSA layer in the sparse regime.
 fn cpu_blocks(cpu: &CpuChain, layer: usize, t: usize) -> Option<Vec<usize>> {
     trace_blocks(cpu.qsa[layer].as_ref()?, t, cpu.keep, cpu.compress)
 }
 
-/// Seuil et marge relative QSA du CPU au token `t` ([`row_threshold`]).
+/// QSA threshold and relative margin of the CPU at token `t` ([`row_threshold`]).
 fn qsa_threshold(cpu: &CpuChain, layer: usize, t: usize) -> Option<(f32, f32)> {
     row_threshold(&cpu.qsa[layer].as_ref()?.scores[t], cpu.keep)
 }
 
-/// [`swap_justified`] sur la chaîne CPU.
+/// [`swap_justified`] on the CPU chain.
 fn qsa_swap_justified(cpu: &CpuChain, layer: usize, t: usize, gpu: &[usize], tie: f32) -> bool {
     let (Some(want), Some(trace)) = (cpu_blocks(cpu, layer, t), cpu.qsa[layer].as_ref()) else {
         return false;
@@ -640,31 +640,31 @@ fn qsa_swap_justified(cpu: &CpuChain, layer: usize, t: usize, gpu: &[usize], tie
     swap_justified(&trace.scores[t], &want, gpu, cpu.keep, tie)
 }
 
-/// Référence CPU d'une séquence.
+/// CPU reference of a sequence.
 struct CpuChain {
     layers: Vec<crate::Tensor>,
     logits: crate::Tensor,
-    /// Experts routés `[couche][token]`, triés.
+    /// Routed experts `[layer][token]`, sorted.
     routing: Vec<Vec<Vec<usize>>>,
-    /// Marge de probabilité au seuil du top-k `[couche][token]`.
+    /// Probability margin at the top-k threshold `[layer][token]`.
     margins: Vec<Vec<f32>>,
-    /// `(k-ième, (k+1)-ième)` experts `[couche][token]`.
+    /// `(k-th, (k+1)-th)` experts `[layer][token]`.
     boundary: Vec<Vec<(usize, usize)>>,
-    /// Trace QSA (tokens retenus, scores de blocs) des couches QSA.
+    /// QSA trace (retained tokens, block scores) of the QSA layers.
     qsa: Vec<Option<crate::qwen4_exp::QsaTrace>>,
-    /// Blocs retenus en régime creux (`budget / compress`).
+    /// Blocks retained in the sparse regime (`budget / compress`).
     keep: usize,
     compress: usize,
     width: usize,
     vocab: usize,
 }
 
-/// Seuils de marge de probabilité essayés, du plus strict au plus large.
+/// Probability margin thresholds tried, from strictest to widest.
 const TIE_THRESHOLDS: [f32; 3] = [1.0e-7, 1.0e-6, 1.0e-5];
-/// Marge maximale admise pour la première bascule native.
+/// Maximum margin allowed for the first native flip.
 const NATIVE_FIRST_TIE: f32 = 1.0e-6;
 
-/// Écart relatif, NaN si l'une des entrées n'est pas finie.
+/// Relative error, NaN if one of the inputs is not finite.
 fn finite_relative_error(got: &[f32], want: &[f32]) -> f64 {
     if got.len() != want.len() || got.iter().chain(want).any(|v| !v.is_finite()) {
         return f64::NAN;
@@ -672,13 +672,13 @@ fn finite_relative_error(got: &[f32], want: &[f32]) -> f64 {
     relative_error(got, want).0
 }
 
-/// Vrai si `value` est finie et ≤ `limit` (NaN et infinis refusés).
+/// True if `value` is finite and ≤ `limit` (NaN and infinities refused).
 fn within<T: Into<f64>>(value: T, limit: f64) -> bool {
     let value = value.into();
     value.is_finite() && value <= limit
 }
 
-/// Maximum qui propage NaN (`f64::max` l'ignorerait).
+/// Maximum that propagates NaN (`f64::max` would ignore it).
 fn nan_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
@@ -701,7 +701,7 @@ fn run_resident_pass(
         ids.len(),
         Some(&guard),
     )
-    .expect("invariant: session résidente");
+    .expect("invariant: resident session");
     let layers = cpu.layers.len();
     let (width, vocab) = (cpu.width, cpu.vocab);
     let mut reports = Vec::with_capacity(steps);
@@ -714,10 +714,10 @@ fn run_resident_pass(
             .map(|layer| {
                 let set = &cpu.routing[layer][t];
                 if matches!(mode, RoutingMode::Mutation(mt, ml, _) if (mt, ml) == (t, layer)) {
-                    // Un expert retenu remplacé par le premier expert non retenu.
+                    // A retained expert replaced by the first non-retained expert.
                     let outsider = (0..)
                         .find(|e| !set.contains(e))
-                        .expect("invariant: expert libre");
+                        .expect("invariant: free expert");
                     let mut wrong: Vec<u32> = set.iter().map(|&e| e as u32).collect();
                     wrong[0] = outsider as u32;
                     Some(wrong)
@@ -737,7 +737,7 @@ fn run_resident_pass(
                 {
                     return None;
                 }
-                // Un bloc retenu remplacé par le premier bloc complet écarté.
+                // A retained block replaced by the first discarded full block.
                 let blocks = cpu_blocks(cpu, layer, t)?;
                 let outsider = (0..).find(|b| !blocks.contains(b))?;
                 let mut wrong: Vec<u32> = blocks.iter().map(|&b| b as u32).collect();
@@ -748,12 +748,12 @@ fn run_resident_pass(
             .collect();
         let out = session
             .step(token, true, true)
-            .expect("invariant: pas résident");
-        let got_layers = out.layers.expect("invariant: résiduels");
-        // Passes natives : entrée (sortie GPU de la couche précédente) et
-        // sortie de chaque couche QSA, pour l'oracle ré-ancré.
-        // La couche 0 n'est pas QSA (vérifié par l'appelant) : son entrée
-        // serait l'embedding. En mutation, seule la couche mutée est gardée.
+            .expect("invariant: resident step");
+        let got_layers = out.layers.expect("invariant: residuals");
+        // Native passes: input (GPU output of the previous layer) and
+        // output of each QSA layer, for the re-anchored oracle.
+        // Layer 0 is not QSA (checked by the caller): its input
+        // would be the embedding. In mutation, only the mutated layer is kept.
         let anchors = match mode {
             RoutingMode::Native | RoutingMode::NativeQsaMutation(..) => (1..layers)
                 .filter(|&l| cpu.qsa[l].is_some())
@@ -781,7 +781,7 @@ fn run_resident_pass(
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
             .map(|(i, _)| i)
-            .expect("invariant: vocabulaire non vide");
+            .expect("invariant: non-empty vocabulary");
         let gpu_top = out.argmax as usize;
         let swap = (gpu_top != cpu_top).then(|| {
             let max = want[cpu_top];
@@ -794,7 +794,7 @@ fn run_resident_pass(
         });
         let routing = out
             .routing
-            .expect("invariant: routage GPU")
+            .expect("invariant: GPU routing")
             .into_iter()
             .map(|set| {
                 let mut set: Vec<usize> = set.into_iter().map(|e| e as usize).collect();
@@ -830,34 +830,34 @@ fn run_resident_pass(
     reports
 }
 
-/// Seuil de l'oracle ré-ancré : quasi-égalités du routage et écart des scores
-/// de l'indexeur, dans l'unité des marges. Les scores GPU et CPU, aux mêmes
-/// entrées, diffèrent par l'ordre d'accumulation f32 (qmv u8 sur 2560, puis
-/// 4 têtes × d128) : 8,1e-6 mesuré au plus.
+/// Threshold of the re-anchored oracle: routing near-ties and indexer
+/// score gap, in the unit of the margins. GPU and CPU scores, on the same
+/// inputs, differ by the f32 accumulation order (u8 qmv over 2560, then
+/// 4 heads × d128): 8.1e-6 measured at most.
 const ANCHORED_TIE: f32 = 1.0e-5;
-/// Justification des échanges de sélection : une erreur ε par score peut
-/// échanger des blocs à 2ε du seuil.
+/// Justification of selection swaps: an error ε per score can
+/// swap blocks within 2ε of the threshold.
 const ANCHORED_SWAP_TIE: f32 = 2.0 * ANCHORED_TIE;
-/// Écart relatif admis sur la sortie d'une couche QSA ré-ancrée. La couche 0,
-/// aux entrées identiques, s'écarte déjà de 1,1e-5 (N2 de l'étape 4) : 1e-5
-/// serait sous le bruit des kernels, 1e-4 reste dix fois sous la porte de
-/// bout en bout (1e-3). Une mutation numérique de 2e-4 doit la faire rougir.
+/// Relative gap allowed on the output of a re-anchored QSA layer. Layer 0,
+/// on identical inputs, already deviates by 1.1e-5 (N2 of step 4): 1e-5
+/// would be below the kernel noise, 1e-4 stays ten times under the end-to-end
+/// gate (1e-3). A numerical mutation of 2e-4 must make it fail.
 const ANCHORED_OUTPUT_TOL: f64 = 1.0e-4;
 
-/// Bilan de l'oracle ré-ancré sur une couche QSA.
+/// Outcome of the re-anchored oracle on a QSA layer.
 #[derive(Debug)]
 struct AnchoredLayer {
     layer: usize,
-    /// Écart max des scores GPU/CPU ([`score_error`]).
+    /// Max gap of the GPU/CPU scores ([`score_error`]).
     score_error: f64,
-    /// Sélections différentes, dont non justifiées à [`ANCHORED_TIE`].
+    /// Different selections, of which unjustified at [`ANCHORED_TIE`].
     selection_swaps: usize,
     selection_unjustified: usize,
-    /// Routages différents, dont non justifiés (marge > seuil ou autre
-    /// échange que la paire au seuil).
+    /// Different routings, of which unjustified (margin > threshold or a swap
+    /// other than the pair at the threshold).
     routing_swaps: usize,
     routing_unjustified: usize,
-    /// Écart relatif max de la sortie (NaN si non finie).
+    /// Max relative gap of the output (NaN if not finite).
     output_error: f64,
 }
 
@@ -870,11 +870,11 @@ impl AnchoredLayer {
     }
 }
 
-/// Oracle local ré-ancré : chaque couche QSA CPU repart, sur toute la
-/// séquence, des entrées GPU de la passe native (`anchors`), sélection et
-/// routage GPU imposés. Les choix propres du CPU (trace et routage naturels)
-/// justifient ceux du GPU ; la sortie compare les kernels seuls, sans dérive
-/// accumulée.
+/// Re-anchored local oracle: each CPU QSA layer restarts, over the whole
+/// sequence, from the GPU inputs of the native pass (`anchors`), with GPU selection and
+/// routing forced. The CPU's own choices (natural trace and routing)
+/// justify those of the GPU; the output compares the kernels alone, with no accumulated
+/// drift.
 fn anchored_qsa_layers(
     reference: &crate::qwen4_exp::Qwen4ExpReference,
     ids: &[usize],
@@ -899,16 +899,16 @@ fn anchored_qsa_layers(
             .anchors
             .iter()
             .position(|a| a.0 == layer)
-            .expect("invariant: ancre de la couche");
+            .expect("invariant: layer anchor");
         let width = first.anchors[slot].1.len();
         let input: Vec<f32> = reports
             .iter()
             .flat_map(|r| r.anchors[slot].1.iter().copied())
             .collect();
         let input = crate::Tensor::from_vec(vec![tokens, width], input)
-            .expect("invariant: entrées ré-ancrées");
-        // Sélection GPU effectivement utilisée : blocs retenus puis queue en
-        // régime creux, tous les tokens visibles en régime dense.
+            .expect("invariant: re-anchored inputs");
+        // GPU selection actually used: retained blocks then tail in
+        // sparse regime, all visible tokens in dense regime.
         let selection: Vec<Vec<usize>> = reports
             .iter()
             .enumerate()
@@ -936,7 +936,7 @@ fn anchored_qsa_layers(
                 Some(&selection),
                 Some(&routing),
             )
-            .expect("invariant: couche CPU ré-ancrée");
+            .expect("invariant: re-anchored CPU layer");
         let trace = out.qsa.as_ref().expect("invariant: trace QSA");
         let mut entry = AnchoredLayer {
             layer,
@@ -977,7 +977,7 @@ fn anchored_qsa_layers(
                     }
                 }
             } else if trace.scores[t].len() > keep {
-                // Régime creux côté CPU sans capture GPU : incohérence.
+                // Sparse regime on the CPU side without GPU capture: inconsistency.
                 entry.selection_unjustified += 1;
             }
             let row = &out.hidden.data()[t * width..(t + 1) * width];
@@ -986,29 +986,29 @@ fn anchored_qsa_layers(
                 finite_relative_error(&r.anchors[slot].2, row),
             );
         }
-        eprintln!("ré-ancrée, couche {} : {entry:?}", entry.layer);
+        eprintln!("re-anchored, layer {}: {entry:?}", entry.layer);
         summary.push(entry);
     }
     summary
 }
 
-/// Synthèse d'une passe sur un préfixe.
+/// Summary of a pass over a prefix.
 struct Summary {
-    /// NaN si une valeur n'est pas finie.
+    /// NaN if a value is not finite.
     worst: f64,
     kl: f64,
-    /// `(token, argmax CPU, argmax GPU, écart de probabilité)`.
+    /// `(token, CPU argmax, GPU argmax, probability gap)`.
     swaps: Vec<(usize, usize, usize, f64)>,
     bad: usize,
     first: Option<(usize, usize, f64)>,
-    /// Points non imposés où le GPU route autrement que le CPU.
+    /// Non-forced points where the GPU routes differently from the CPU.
     routing_mismatches: usize,
-    /// Points QSA non imposés où le GPU retient d'autres blocs que le CPU.
+    /// Non-forced QSA points where the GPU retains other blocks than the CPU.
     qsa_mismatches: usize,
 }
 
-/// Points QSA où le GPU retient d'autres blocs que le CPU :
-/// `(token, couche, marge CPU au seuil)`.
+/// QSA points where the GPU retains other blocks than the CPU:
+/// `(token, layer, CPU margin at the threshold)`.
 fn qsa_mismatch_points(reports: &[TokenReport], cpu: &CpuChain) -> Vec<(usize, usize, f32)> {
     reports
         .iter()
@@ -1023,7 +1023,7 @@ fn qsa_mismatch_points(reports: &[TokenReport], cpu: &CpuChain) -> Vec<(usize, u
         .collect()
 }
 
-/// Synthèse d'une passe sur le préfixe `[0, prefix)`.
+/// Summary of a pass over the prefix `[0, prefix)`.
 fn summarize(reports: &[TokenReport], cpu: &CpuChain, prefix: usize) -> Summary {
     let reports = &reports[..prefix.min(reports.len())];
     let worst = reports
@@ -1067,10 +1067,10 @@ fn summarize(reports: &[TokenReport], cpu: &CpuChain, prefix: usize) -> Summary 
     }
 }
 
-/// Porte d'une passe imposée : écart ≤ 1e-3, KL ≤ 1e-3, valeurs finies,
-/// argmax identique sauf quasi-égalité (≤ 1e-5), routage identique aux points
-/// non imposés. Évaluée sur le régime dense, où la clause QSA est vraie par
-/// construction : elle garde la porte honnête si un préfixe creux y entrait.
+/// Gate of a forced pass: gap ≤ 1e-3, KL ≤ 1e-3, finite values,
+/// identical argmax except near-ties (≤ 1e-5), identical routing at the
+/// non-forced points. Evaluated on the dense regime, where the QSA clause is true by
+/// construction: it keeps the gate honest if a sparse prefix entered it.
 fn forced_gate_green(summary: &Summary) -> bool {
     within(summary.worst, 1.0e-3)
         && within(summary.kl, 1.0e-3)
@@ -1079,16 +1079,16 @@ fn forced_gate_green(summary: &Summary) -> bool {
         && summary.qsa_mismatches == 0
 }
 
-/// Contrôle de la passe native : jusqu'à la première bascule de routage
-/// `(t₀, l₀)`, écart ≤ 1e-3 (fini) et argmax identique ; la bascule tombe sur
-/// une marge de probabilité ≤ [`NATIVE_FIRST_TIE`] et n'échange que la paire
-/// au seuil (k-ième ↔ (k+1)-ième expert du CPU). Renvoie `(t₀, l₀, marge)`.
+/// Check of the native pass: up to the first routing flip
+/// `(t₀, l₀)`, gap ≤ 1e-3 (finite) and identical argmax; the flip falls on
+/// a probability margin ≤ [`NATIVE_FIRST_TIE`] and only swaps the pair
+/// at the threshold (CPU k-th ↔ (k+1)-th expert). Returns `(t₀, l₀, margin)`.
 fn native_check(
     reports: &[TokenReport],
     cpu: &CpuChain,
 ) -> std::result::Result<Option<(usize, usize, f32)>, String> {
-    // Première divergence : sélection QSA (calculée avant le MoE de la couche)
-    // ou routage, dans l'ordre (token, couche).
+    // First divergence: QSA selection (computed before the layer MoE)
+    // or routing, in (token, layer) order.
     let qsa_diff = |t: usize, r: &TokenReport, l: usize| {
         r.qsa[l].as_ref().map(|(b, _)| b) != cpu_blocks(cpu, l, t).as_ref()
     };
@@ -1106,13 +1106,13 @@ fn native_check(
         };
         if let Some(l) = (0..layers).find(|&l| !within(r.layer_errors[l], 1.0e-3)) {
             return Err(format!(
-                "écart {:.2e} au token {t}, couche {l}, avant la première bascule",
+                "gap {:.2e} at token {t}, layer {l}, before the first flip",
                 r.layer_errors[l]
             ));
         }
         if t < end_token && r.swap.is_some() {
             return Err(format!(
-                "argmax différent au token {t}, avant la première bascule"
+                "different argmax at token {t}, before the first flip"
             ));
         }
     }
@@ -1126,7 +1126,7 @@ fn native_check(
             .unwrap_or_default();
         if !qsa_swap_justified(cpu, l, t, &gpu, NATIVE_FIRST_TIE) {
             return Err(format!(
-                "première divergence QSA (token {t}, couche {l}) hors quasi-égalité"
+                "first QSA divergence (token {t}, layer {l}) outside near-ties"
             ));
         }
         let (_, margin) = qsa_threshold(cpu, l, t).unwrap_or((0.0, f32::NAN));
@@ -1135,7 +1135,7 @@ fn native_check(
     let margin = cpu.margins[l][t];
     if !within(margin, f64::from(NATIVE_FIRST_TIE)) {
         return Err(format!(
-            "première bascule (token {t}, couche {l}) à marge {margin:.2e}"
+            "first flip (token {t}, layer {l}) at margin {margin:.2e}"
         ));
     }
     let (kth, next) = cpu.boundary[l][t];
@@ -1146,22 +1146,22 @@ fn native_check(
     expected.sort_unstable();
     if reports[t].routing[l] != expected {
         return Err(format!(
-            "bascule (token {t}, couche {l}) hors de la paire au seuil : GPU {:?}, CPU {:?}",
+            "flip (token {t}, layer {l}) outside the pair at the threshold: GPU {:?}, CPU {:?}",
             reports[t].routing[l], cpu.routing[l][t]
         ));
     }
     Ok(Some((t, l, margin)))
 }
 
-/// Vrai si toutes les sorties et métriques d'une passe sont finies.
+/// True if all outputs and metrics of a pass are finite.
 fn all_finite(reports: &[TokenReport]) -> bool {
     reports
         .iter()
         .all(|r| r.kl.is_finite() && r.layer_errors.iter().all(|e| e.is_finite()))
 }
 
-/// Toutes les bascules de routage d'une passe : `(token, couche, paire au
-/// seuil ?, marge CPU)`.
+/// All routing flips of a pass: `(token, layer, pair at the
+/// threshold?, CPU margin)`.
 fn routing_swaps(reports: &[TokenReport], cpu: &CpuChain) -> Vec<(usize, usize, bool, f32)> {
     let mut out = Vec::new();
     for (t, r) in reports.iter().enumerate() {
@@ -1180,12 +1180,12 @@ fn routing_swaps(reports: &[TokenReport], cpu: &CpuChain) -> Vec<(usize, usize, 
     out
 }
 
-/// La porte refuse les NaN et un écart tardif, que `f64::max` aurait masqués.
+/// The gate rejects NaN and a late gap, which `f64::max` would have masked.
 #[test]
 fn n2_gate_refuses_late_nan_and_native_check_refuses_early_drift() {
     let cpu = CpuChain {
-        layers: vec![crate::Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: tenseur")],
-        logits: crate::Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: tenseur"),
+        layers: vec![crate::Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: tensor")],
+        logits: crate::Tensor::from_vec(vec![1], vec![0.0]).expect("invariant: tensor"),
         routing: vec![vec![vec![1, 2]; 4]],
         margins: vec![vec![1.0; 4]],
         boundary: vec![vec![(2, 3); 4]],
@@ -1210,41 +1210,44 @@ fn n2_gate_refuses_late_nan_and_native_check_refuses_early_drift() {
     late_nan.push(report(f64::NAN, 1.0e-9));
     assert!(
         !forced_gate_green(&summarize(&late_nan, &cpu, 4)),
-        "NaN d'écart accepté"
+        "NaN gap accepted"
     );
     let mut late_kl: Vec<TokenReport> = (0..3).map(|_| report(1.0e-6, 1.0e-9)).collect();
     late_kl.push(report(1.0e-6, f64::NAN));
     assert!(
         !forced_gate_green(&summarize(&late_kl, &cpu, 4)),
-        "NaN de KL accepté"
+        "NaN KL accepted"
     );
-    assert!(native_check(&late_nan, &cpu).is_err(), "NaN natif accepté");
+    assert!(
+        native_check(&late_nan, &cpu).is_err(),
+        "native NaN accepted"
+    );
     assert!(all_finite(&clean) && !all_finite(&late_nan) && !all_finite(&late_kl));
     let mut wrong = (0..4).map(|_| report(1.0e-6, 1.0e-9)).collect::<Vec<_>>();
     wrong[2].routing[0] = vec![1, 9];
     assert!(
         native_check(&wrong, &cpu).is_err(),
-        "bascule à marge nette acceptée"
+        "flip at a clear margin accepted"
     );
 }
 
-/// N2 résident : decode GPU token par token (teacher forcing sur le texte du
-/// golden) contre la référence CPU f32 sans cache. Longueur :
-/// `SARAGOSSA_QWEN4EXP_TOKENS` (4096 par défaut, régime QSA creux au-delà de
+/// Resident N2: GPU decode token by token (teacher forcing on the golden
+/// text) against the uncached f32 CPU reference. Length:
+/// `SARAGOSSA_QWEN4EXP_TOKENS` (4096 by default, sparse QSA regime beyond
 /// 2051).
 ///
-/// - Passe native contrôlée jusqu'à la première bascule ([`native_check`]).
-/// - Oracle ré-ancré, porte stricte ([`anchored_qsa_layers`]) : chaque couche
-///   QSA CPU repart des entrées GPU de la passe native ; mutations de
-///   sélection et numérique.
-/// - Bout en bout, experts du CPU imposés aux quasi-égalités, sélection QSA
-///   propre du GPU : régime dense vert au seuil le plus strict de
-///   [`TIE_THRESHOLDS`] ([`forced_gate_green`]), aucun argmax différent au
-///   seuil 1e-6 sur toute la séquence ; dérive publiée sans porte au-delà.
-/// - Mutations de routage : un mauvais expert imposé à marge nette fait
-///   échouer la porte du régime dense.
+/// - Native pass checked up to the first flip ([`native_check`]).
+/// - Re-anchored oracle, strict gate ([`anchored_qsa_layers`]): each CPU
+///   QSA layer restarts from the GPU inputs of the native pass; selection
+///   and numerical mutations.
+/// - End to end, CPU experts forced at the near-ties, GPU's own QSA
+///   selection: dense regime green at the strictest threshold of
+///   [`TIE_THRESHOLDS`] ([`forced_gate_green`]), no different argmax at
+///   threshold 1e-6 over the whole sequence; drift published without a gate beyond.
+/// - Routing mutations: a wrong expert forced at a clear margin makes
+///   the dense regime gate fail.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_resident_decode_matches_cpu_reference() {
     use crate::qwen4_exp::Qwen4ExpReference;
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
@@ -1270,7 +1273,7 @@ fn n2_resident_decode_matches_cpu_reference() {
     for index in 0..config.layer_kinds.len() {
         let out = reference
             .layer(index, &h, &ids)
-            .expect("invariant: couche CPU");
+            .expect("invariant: CPU layer");
         h = out.hidden;
         layers.push(h.clone());
         routing.push(out.routing);
@@ -1297,13 +1300,13 @@ fn n2_resident_decode_matches_cpu_reference() {
         "logits CPU non finis"
     );
     eprintln!(
-        "référence CPU : {tokens} tokens en {:.0} s",
+        "CPU reference: {tokens} tokens in {:.0} s",
         started.elapsed().as_secs_f64()
     );
     for th in TIE_THRESHOLDS {
         let n = cpu.margins.iter().flatten().filter(|&&m| m <= th).count();
         eprintln!(
-            "points de marge de probabilité ≤ {th:.0e} : {n} sur {}",
+            "probability margin points ≤ {th:.0e}: {n} of {}",
             tokens * cpu.layers.len()
         );
     }
@@ -1313,27 +1316,30 @@ fn n2_resident_decode_matches_cpu_reference() {
         .filter(|&p| p <= tokens)
         .collect();
     prefixes.dedup();
-    assert!(cpu.qsa[0].is_none(), "couche 0 QSA : entrée non ancrable");
-    // L'étape 5 se valide en régime creux : au moins un pas au-delà de 2051.
+    assert!(
+        cpu.qsa[0].is_none(),
+        "layer 0 QSA: input cannot be anchored"
+    );
+    // Step 5 is validated in the sparse regime: at least one step beyond 2051.
     assert!(
         tokens > dense_max_visible(cpu.keep * cpu.compress, cpu.compress),
-        "N2 sans pas creux : SARAGOSSA_QWEN4EXP_TOKENS = {tokens}"
+        "N2 without a sparse step: SARAGOSSA_QWEN4EXP_TOKENS = {tokens}"
     );
     let native = run_resident_pass(&dir, &ids, &cpu, RoutingMode::Native, tokens);
     let native_first = native_check(&native, &cpu);
-    // Points QSA par marge relative au seuil du top-512.
+    // QSA points by margin relative to the top-512 threshold.
     for th in TIE_THRESHOLDS {
         let n = (0..tokens)
             .flat_map(|t| (0..cpu.layers.len()).map(move |l| (t, l)))
             .filter(|&(t, l)| qsa_threshold(&cpu, l, t).is_some_and(|(_, m)| m <= th))
             .count();
-        eprintln!("points QSA de marge relative ≤ {th:.0e} : {n}");
+        eprintln!("QSA points with relative margin ≤ {th:.0e}: {n}");
     }
-    // Toute la séquence native : sorties et métriques finies.
+    // The whole native sequence: finite outputs and metrics.
     let native_finite = all_finite(&native);
     let swaps = routing_swaps(&native, &cpu);
     eprintln!(
-        "native : première bascule {native_first:?} ; bascules {} (paire au seuil : {}), 10 premières {:?}",
+        "native: first flip {native_first:?}; flips {} (pair at the threshold: {}), first 10 {:?}",
         swaps.len(),
         swaps.iter().filter(|s| s.2).count(),
         &swaps[..swaps.len().min(10)]
@@ -1341,23 +1347,23 @@ fn n2_resident_decode_matches_cpu_reference() {
     for &prefix in &prefixes {
         let s = summarize(&native, &cpu, prefix);
         eprintln!(
-            "native  {prefix:4} : écart max {:.2e}, KL max {:.2e}, argmax ≠ {}, tokens > 1e-3 : {}, premier {:?}",
+            "native  {prefix:4}: max gap {:.2e}, max KL {:.2e}, argmax ≠ {}, tokens > 1e-3: {}, first {:?}",
             s.worst, s.kl, s.swaps.len(), s.bad, s.first
         );
     }
-    // Oracle local ré-ancré (porte stricte) : chaque couche QSA CPU repart des
-    // entrées GPU de la passe native, sans dérive accumulée.
+    // Re-anchored local oracle (strict gate): each CPU QSA layer restarts from
+    // the GPU inputs of the native pass, with no accumulated drift.
     let anchored = anchored_qsa_layers(&reference, &ids, &native, cpu.keep, cpu.compress, None);
     let anchored_green = !anchored.is_empty() && anchored.iter().all(AnchoredLayer::green);
     drop(native);
 
-    // Bout en bout : experts du CPU imposés aux quasi-égalités, sélection QSA
-    // propre du GPU. Au-delà du régime dense, la dérive des scores (1e-3 à 4k,
-    // comme entre le CPU et torch) rend une imposition QSA stricte vide de
-    // sens : la sélection y est un contrôle publié, la porte stricte est
-    // l'oracle ré-ancré. Portes : régime dense comme à l'étape 4 (seuil de
-    // routage le plus strict qui la garde verte), et aucun argmax différent
-    // sur toute la séquence au seuil de routage 1e-6.
+    // End to end: CPU experts forced at the near-ties, GPU's own QSA
+    // selection. Beyond the dense regime, the score drift (1e-3 at 4k,
+    // as between CPU and torch) makes a strict QSA forcing meaningless:
+    // the selection there is a published check, the strict gate is
+    // the re-anchored oracle. Gates: dense regime as in step 4 (strictest
+    // routing threshold that keeps it green), and no different argmax
+    // over the whole sequence at routing threshold 1e-6.
     let sparse_start = dense_max_visible(cpu.keep * cpu.compress, cpu.compress).min(tokens);
     let dense_prefixes: Vec<usize> = prefixes.iter().map(|&p| p.min(sparse_start)).collect();
     let mut chosen = None;
@@ -1380,10 +1386,10 @@ fn n2_resident_decode_matches_cpu_reference() {
         let imposed: usize = forced.iter().map(|r| r.imposed.len()).sum();
         let mismatches = qsa_mismatch_points(&forced, &cpu);
         eprintln!(
-            "imposée ≤ {th:.0e} : régime dense (préfixes {dense_prefixes:?}) {}, \
-             {tokens} tokens : écart max {:.2e}, KL max {:.2e}, argmax ≠ {:?}, premier {:?}, \
-             routage imposé {imposed} points sur {} ({:.2} %), routage ≠ hors imposition {}, \
-             sélections QSA ≠ {} (10 premières {:?}), dérive des scores {score_drift:.2e}",
+            "forced ≤ {th:.0e}: dense regime (prefixes {dense_prefixes:?}) {}, \
+             {tokens} tokens: max gap {:.2e}, max KL {:.2e}, argmax ≠ {:?}, first {:?}, \
+             forced routing {imposed} points of {} ({:.2} %), routing ≠ outside forcing {}, \
+             QSA selections ≠ {} (first 10 {:?}), score drift {score_drift:.2e}",
             if dense_green { "vert" } else { "rouge" },
             s.worst,
             s.kl,
@@ -1404,7 +1410,7 @@ fn n2_resident_decode_matches_cpu_reference() {
             })
             .collect();
         eprintln!(
-            "imposée ≤ {th:.0e}, écart max par couche : {}",
+            "forced ≤ {th:.0e}, max gap per layer: {}",
             by_layer.join(" ")
         );
         if th == 1.0e-6 {
@@ -1414,26 +1420,26 @@ fn n2_resident_decode_matches_cpu_reference() {
             chosen = Some(th);
         }
     }
-    eprintln!("seuil de routage retenu (régime dense) : {chosen:?}");
+    eprintln!("routing threshold kept (dense regime): {chosen:?}");
     let threshold = chosen.unwrap_or(TIE_THRESHOLDS[TIE_THRESHOLDS.len() - 1]);
 
-    // Mutations : un mauvais expert imposé au point de plus grande marge CPU,
-    // tôt (tokens 8 à 63) puis tard (64 tokens après la première bascule
-    // native), dans la passe imposée au seuil retenu.
+    // Mutations: a wrong expert forced at the point of largest CPU margin,
+    // early (tokens 8 to 63) then late (64 tokens after the first native
+    // flip), in the pass forced at the kept threshold.
     let after = native_first
         .as_ref()
         .ok()
         .and_then(|f| f.map(|(t, _, _)| t + 1))
         .unwrap_or(8);
     for (label, range) in [
-        ("précoce", 8..tokens.min(64)),
-        ("tardive", after..sparse_start.min(after + 64)),
+        ("early", 8..tokens.min(64)),
+        ("late", after..sparse_start.min(after + 64)),
     ] {
         let Some((token, layer)) = range
             .flat_map(|t| (0..cpu.margins.len()).map(move |l| (t, l)))
             .max_by(|a, b| cpu.margins[a.1][a.0].total_cmp(&cpu.margins[b.1][b.0]))
         else {
-            eprintln!("mutation {label} non exécutée : plage vide en régime dense");
+            eprintln!("mutation {label} not run: empty range in dense regime");
             continue;
         };
         let steps = (token + 8).min(sparse_start);
@@ -1446,24 +1452,24 @@ fn n2_resident_decode_matches_cpu_reference() {
         );
         let s = summarize(&mutated, &cpu, steps);
         eprintln!(
-            "mutation (token {token}, couche {layer}, marge {:.2e}) : écart max {:.2e}, KL max {:.2e}, premier {:?}",
+            "mutation (token {token}, layer {layer}, margin {:.2e}): max gap {:.2e}, max KL {:.2e}, first {:?}",
             cpu.margins[layer][token], s.worst, s.kl, s.first
         );
         assert!(
             !forced_gate_green(&s),
-            "mutation au token {token} non détectée par la porte"
+            "mutation at token {token} not detected by the gate"
         );
     }
-    // Puissance de l'oracle ré-ancré : un mauvais bloc imposé en passe native,
-    // au dernier token et sur la couche QSA de plus grande marge, doit le
-    // faire rougir.
+    // Power of the re-anchored oracle: a wrong block forced in the native pass,
+    // at the last token and on the QSA layer of largest margin, must
+    // make it fail.
     if tokens > sparse_start {
         let token = tokens - 1;
         let layer = (0..cpu.layers.len())
             .filter_map(|l| qsa_threshold(&cpu, l, token).map(|(_, m)| (l, m)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(l, _)| l)
-            .expect("invariant: une couche QSA en régime creux");
+            .expect("invariant: a QSA layer in sparse regime");
         let mut mutated = run_resident_pass(
             &dir,
             &ids,
@@ -1479,9 +1485,9 @@ fn n2_resident_decode_matches_cpu_reference() {
             cpu.compress,
             Some(layer),
         );
-        // Mutation numérique : la sortie GPU du token précédent, sur cette
-        // couche, est mise à l'échelle de 1 + 2e-4 (sélections intactes avant
-        // `token`) ; seule la porte de sortie doit rougir.
+        // Numerical mutation: the GPU output of the previous token, on this
+        // layer, is scaled by 1 + 2e-4 (selections intact before
+        // `token`); only the output gate must fail.
         let mut scaled: Vec<TokenReport> = mutated.drain(..token).collect();
         for v in &mut scaled[token - 1].anchors[0].2 {
             *v *= 1.0 + 2.0e-4;
@@ -1500,35 +1506,35 @@ fn n2_resident_decode_matches_cpu_reference() {
                 .any(|c| !within(c.output_error, ANCHORED_OUTPUT_TOL)
                     && c.selection_unjustified == 0
                     && c.routing_unjustified == 0),
-            "mutation numérique non détectée par l'oracle ré-ancré : {numeric:?}"
+            "numerical mutation not detected by the re-anchored oracle: {numeric:?}"
         );
-        // Rouge par la branche sélection, le reste vert : c'est bien la
-        // mutation qui est vue, pas une panne du harnais.
+        // Red through the selection branch, the rest green: it is the
+        // mutation that is seen, not a harness failure.
         assert!(
             check.iter().any(|c| c.selection_unjustified > 0
                 && within(c.score_error, f64::from(ANCHORED_TIE))
                 && within(c.output_error, ANCHORED_OUTPUT_TOL)),
-            "mutation QSA (token {token}, couche {layer}) non détectée par l'oracle ré-ancré : {check:?}"
+            "QSA mutation (token {token}, layer {layer}) not detected by the re-anchored oracle: {check:?}"
         );
     }
-    assert!(anchored_green, "oracle ré-ancré rouge : {anchored:?}");
-    assert!(chosen.is_some(), "régime dense rouge à tous les seuils");
-    let (swaps, finite) = argmax_at_1e6.expect("invariant: passe à 1e-6");
+    assert!(anchored_green, "re-anchored oracle red: {anchored:?}");
+    assert!(chosen.is_some(), "dense regime red at every threshold");
+    let (swaps, finite) = argmax_at_1e6.expect("invariant: pass at 1e-6");
     assert!(
         swaps.is_empty() && finite,
-        "argmax différents au seuil de routage 1e-6 : {swaps:?}"
+        "different argmax at routing threshold 1e-6: {swaps:?}"
     );
-    native_first.unwrap_or_else(|e| panic!("passe native : {e}"));
-    assert!(native_finite, "passe native : valeur non finie");
+    native_first.unwrap_or_else(|e| panic!("native pass: {e}"));
+    assert!(native_finite, "native pass: non-finite value");
 }
 
-/// Empreinte au bit près du decode résident, pour prouver qu'un refactor ne
-/// change aucun bit : rejoue 2048 tokens du golden N2 sans tête, puis écrit, pour
-/// 8 pas (dont les derniers en régime QSA creux), l'argmax, les logits et les
-/// résiduels hc de chaque couche dans `SARAGOSSA_FLASH_NEXT_BITS_OUT`. Deux
-/// binaires (avant / après) doivent produire des fichiers identiques.
+/// Bit-exact fingerprint of the resident decode, to prove that a refactor does not
+/// change any bit: replays 2048 tokens of the N2 golden without a head, then writes, for
+/// 8 steps (the last ones in the sparse QSA regime), the argmax, logits and
+/// hc residuals of each layer to `SARAGOSSA_FLASH_NEXT_BITS_OUT`. Two
+/// binaries (before / after) must produce identical files.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN, SARAGOSSA_FLASH_NEXT_BITS_OUT"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN, SARAGOSSA_FLASH_NEXT_BITS_OUT"]
 fn flash_next_step_bits_dump() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     use std::io::Write;
@@ -1539,7 +1545,7 @@ fn flash_next_step_bits_dump() {
         return;
     };
     let out = std::env::var_os("SARAGOSSA_FLASH_NEXT_BITS_OUT")
-        .expect("invariant: SARAGOSSA_FLASH_NEXT_BITS_OUT requis");
+        .expect("invariant: SARAGOSSA_FLASH_NEXT_BITS_OUT required");
     let (context, steps) = (2048, 8);
     let ids = n2_input_ids(std::path::Path::new(&golden));
     let mut session = FlashNextSession::open(
@@ -1549,34 +1555,36 @@ fn flash_next_step_bits_dump() {
     )
     .expect("invariant: session");
     for &token in &ids[..context] {
-        session.replay(token).expect("invariant: rejeu");
+        session.replay(token).expect("invariant: replay");
     }
-    let mut file = std::fs::File::create(&out).expect("invariant: fichier de sortie");
+    let mut file = std::fs::File::create(&out).expect("invariant: output file");
     for &token in &ids[context..context + steps] {
-        let step = session.step(token, true, true).expect("invariant: pas");
+        let step = session.step(token, true, true).expect("invariant: step");
         file.write_all(&step.argmax.to_le_bytes())
-            .expect("invariant: écriture");
+            .expect("invariant: write");
         let values = step
             .logits
             .into_iter()
             .flatten()
             .chain(step.layers.into_iter().flatten().flatten());
         for v in values {
-            file.write_all(&v.to_le_bytes())
-                .expect("invariant: écriture");
+            file.write_all(&v.to_le_bytes()).expect("invariant: write");
         }
     }
-    eprintln!("empreinte écrite : {} pas après {context} tokens", steps);
+    eprintln!(
+        "fingerprint written: {} steps after {context} tokens",
+        steps
+    );
 }
 
-/// Débit AR résident : `SARAGOSSA_FLASH_NEXT_BENCH_RUNS` répétitions (3 par
-/// défaut) d'un contexte de 1024 tokens (texte du golden, reset entre les
-/// répétitions) puis de 256 pas gloutons chronométrés. Publie, par
-/// répétition, le débit mural `tokens / durée totale` (porte des 45 tok/s,
-/// évaluée sur la plus lente), la médiane, p10/p90 et le maximum par pas, et le
-/// temps CPU de préparation (embedding + PLE). À lancer seulement machine libre.
+/// Resident AR throughput: `SARAGOSSA_FLASH_NEXT_BENCH_RUNS` repetitions (3 by
+/// default) of a 1024-token context (golden text, reset between
+/// repetitions) then 256 timed greedy steps. Publishes, per
+/// repetition, the wall throughput `tokens / total duration` (45 tok/s gate,
+/// evaluated on the slowest), the median, p10/p90 and the per-step maximum, and the
+/// CPU preparation time (embedding + PLE). Run only on an idle machine.
 #[test]
-#[ignore = "débit : poids réels, machine libre"]
+#[ignore = "throughput: real weights, idle machine"]
 fn bench_resident_decode_after_1k_context() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
@@ -1590,7 +1598,7 @@ fn bench_resident_decode_after_1k_context() {
         .unwrap_or(3);
     assert!(
         runs > 0,
-        "SARAGOSSA_FLASH_NEXT_BENCH_RUNS doit valoir au moins 1"
+        "SARAGOSSA_FLASH_NEXT_BENCH_RUNS must be at least 1"
     );
     let (context, generated) = (1024, 256);
     let ids = n2_input_ids(std::path::Path::new(&golden));
@@ -1612,7 +1620,7 @@ fn bench_resident_decode_after_1k_context() {
         for &token in &ids[..context] {
             next = session
                 .step(token, false, false)
-                .expect("invariant: contexte")
+                .expect("invariant: context")
                 .argmax as usize;
         }
         let mut walls = Vec::with_capacity(generated);
@@ -1630,8 +1638,8 @@ fn bench_resident_decode_after_1k_context() {
         let throughput = generated as f64 / started.elapsed().as_secs_f64();
         slowest = slowest.min(throughput);
         eprintln!(
-            "répétition {run} : {throughput:.1} tok/s ({generated} tokens / durée totale) ; \
-             par pas médiane {:.2} ms, p10 {:.2}, p90 {:.2}, max {:.2} ; préparation CPU médiane {:.3} ms, encodage médian {:.3} ms",
+            "repetition {run}: {throughput:.1} tok/s ({generated} tokens / total duration); \
+             per-step median {:.2} ms, p10 {:.2}, p90 {:.2}, max {:.2}; median CPU preparation {:.3} ms, median encoding {:.3} ms",
             pct(&walls, 0.5),
             pct(&walls, 0.1),
             pct(&walls, 0.9),
@@ -1640,17 +1648,17 @@ fn bench_resident_decode_after_1k_context() {
             pct(&encodes, 0.5)
         );
     }
-    eprintln!("porte 45 tok/s à 1k : répétition la plus lente à {slowest:.1} tok/s");
-    assert!(slowest.is_finite(), "débit non mesuré : {slowest}");
+    eprintln!("45 tok/s gate at 1k: slowest repetition at {slowest:.1} tok/s");
+    assert!(slowest.is_finite(), "throughput not measured: {slowest}");
     assert!(
         slowest >= 45.0,
-        "porte de débit rouge : {slowest:.1} tok/s < 45"
+        "throughput gate red: {slowest:.1} tok/s < 45"
     );
 }
 
-/// Validation à l'ouverture : la configuration de Flash-Next est acceptée
-/// (borne dense 2051, calculée depuis budget et compression) ; chaque variante
-/// non portée est refusée avant toute allocation.
+/// Validation at open: the Flash-Next configuration is accepted
+/// (dense bound 2051, computed from budget and compression); each
+/// unsupported variant is refused before any allocation.
 #[test]
 fn resident_config_validation_accepts_flash_next_and_refuses_variants() -> Result<()> {
     use super::session::validate_resident_config;
@@ -1658,10 +1666,10 @@ fn resident_config_validation_accepts_flash_next_and_refuses_variants() -> Resul
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/qwen4exp_mini/source/config.json");
     let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path).expect("invariant: config de la fixture"))
+        serde_json::from_slice(&std::fs::read(path).expect("invariant: fixture config"))
             .map_err(|e| InferError::Config(e.to_string()))?;
     let mut base = Qwen4ExpConfig::from_json(&json)?;
-    // Géométrie résidente de Flash-Next sur la fixture.
+    // Resident geometry of Flash-Next on the fixture.
     (base.linear_key_dim, base.linear_value_dim, base.conv_kernel) = (128, 128, 4);
     (base.linear_key_heads, base.linear_value_heads) = (16, 48);
     (base.indexer_budget, base.indexer_compress) = (2048, 4);
@@ -1673,29 +1681,29 @@ fn resident_config_validation_accepts_flash_next_and_refuses_variants() -> Resul
         ("norm_topk_prob", |c| c.norm_topk_prob = false),
         ("gate SiLU", |c| c.sigmoid_output_gate = false),
         ("d_k 64", |c| c.linear_key_dim = 64),
-        ("têtes V", |c| c.linear_value_heads = 47),
+        ("V heads", |c| c.linear_value_heads = 47),
         ("top-k 17", |c| (c.top_k, c.experts) = (17, 512)),
         ("budget", |c| c.indexer_budget = 2047),
         ("attention d 320", |c| c.head_dim = 320),
-        ("indexeur d 48", |c| c.indexer_head_dim = 48),
+        ("indexer d 48", |c| c.indexer_head_dim = 48),
     ];
     for (label, edit) in variants {
         let mut config = base.clone();
         edit(&mut config);
         assert!(
             validate_resident_config(&config).is_err(),
-            "{label} accepté"
+            "{label} accepted"
         );
     }
     Ok(())
 }
 
-/// Reprise après échec : au token 6, une lecture n-gram puis un encodage
-/// (après la couche 20) échouent ; la session garde sa position, restaure KV
-/// et PLE, puis redonne au bit près les logits d'une session sans échec. Un
-/// reset rejoue ensuite le début de la séquence à l'identique.
+/// Recovery after failure: at token 6, an n-gram read then an encoding
+/// (after layer 20) fail; the session keeps its position, restores KV
+/// and PLE, then gives back bit for bit the logits of a session without failure. A
+/// reset then replays the start of the sequence identically.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn resident_session_recovers_after_ple_and_encode_failures() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
@@ -1715,12 +1723,12 @@ fn resident_session_recovers_after_ple_and_encode_failures() {
     };
     let expected: Vec<Vec<f32>> = {
         let mut session = open();
-        // Budget de session : allocations propres, plus le scratch interne de
-        // l'exécuteur alloué au premier pas, sous `session_state_bytes`.
+        // Session budget: own allocations, plus the executor's internal scratch
+        // allocated at the first step, under `session_state_bytes`.
         let before = session.device_allocated_bytes();
         let first = session
             .step(ids[0], true, false)
-            .expect("invariant: premier pas");
+            .expect("invariant: first step");
         let lazy = session.device_allocated_bytes().saturating_sub(before);
         let budget = super::session::session_state_bytes(
             &Qwen4ExpCheckpoint::open(&dir)
@@ -1729,10 +1737,10 @@ fn resident_session_recovers_after_ple_and_encode_failures() {
             ids.len(),
         );
         let used = session.owned_state_bytes() + lazy;
-        eprintln!("session : {used} octets alloués (dont {lazy} au premier pas), budget {budget}");
+        eprintln!("session: {used} bytes allocated ({lazy} at the first step), budget {budget}");
         assert!(
             used <= budget,
-            "allocations de session {used} > budget {budget}"
+            "session allocations {used} > budget {budget}"
         );
         session.reset().expect("invariant: reset");
         drop(first);
@@ -1740,7 +1748,7 @@ fn resident_session_recovers_after_ple_and_encode_failures() {
             .map(|&t| {
                 session
                     .step(t, true, false)
-                    .expect("invariant: pas")
+                    .expect("invariant: step")
                     .logits
                     .expect("invariant: logits")
             })
@@ -1752,158 +1760,152 @@ fn resident_session_recovers_after_ple_and_encode_failures() {
             session.fail_next_ngram_read = true;
             assert!(
                 session.step(token, true, false).is_err(),
-                "échec PLE ignoré"
+                "PLE failure ignored"
             );
             assert_eq!(session.position(), 6);
             session.fail_encode_after_layer = Some(20);
             assert!(
                 session.step(token, true, false).is_err(),
-                "échec d'encodage ignoré"
+                "encoding failure ignored"
             );
             assert_eq!(session.position(), 6);
         }
         let got = session
             .step(token, true, false)
-            .expect("invariant: pas repris");
+            .expect("invariant: resumed step");
         assert!(
             got.logits.expect("invariant: logits") == expected[t],
             "token {t}"
         );
     }
-    // Reset : la séquence rejouée depuis le début redonne les mêmes logits.
+    // Reset: the sequence replayed from the start gives the same logits.
     session.reset().expect("invariant: reset");
     for (t, &token) in ids.iter().enumerate().take(4) {
         let got = session
             .step(token, true, false)
-            .expect("invariant: pas après reset");
+            .expect("invariant: step after reset");
         assert!(
             got.logits.expect("invariant: logits") == expected[t],
-            "token {t} après reset"
+            "token {t} after reset"
         );
     }
-    // Rejeu sans tête puis point de reprise : après la reprise, les mêmes
-    // tokens redonnent les mêmes logits au bit près ; un point d'avant un reset
-    // est refusé.
+    // Replay without a head then resume point: after the resume, the same
+    // tokens give the same logits bit for bit; a point from before a reset
+    // is refused.
     session.reset().expect("invariant: reset");
-    session.replay(ids[0]).expect("invariant: rejeu");
-    let point = session
-        .checkpoint(None)
-        .expect("invariant: point de reprise");
+    session.replay(ids[0]).expect("invariant: replay");
+    let point = session.checkpoint(None).expect("invariant: resume point");
     let after: Vec<Vec<f32>> = (1..4)
         .map(|t| {
             session
                 .step(ids[t], true, false)
-                .expect("invariant: pas")
+                .expect("invariant: step")
                 .logits
                 .expect("invariant: logits")
         })
         .collect();
     assert!(
         after[0] == expected[1],
-        "rejeu sans tête : logits du token 1"
+        "replay without a head: logits of token 1"
     );
-    session.restore(&point).expect("invariant: reprise");
+    session.restore(&point).expect("invariant: resume");
     for (i, t) in (1..4).enumerate() {
         let again = session
             .step(ids[t], true, false)
-            .expect("invariant: pas repris")
+            .expect("invariant: resumed step")
             .logits
             .expect("invariant: logits");
-        assert!(again == after[i], "token {t} après reprise");
+        assert!(again == after[i], "token {t} after resume");
     }
-    // Reprise à une position non alignée (1) après avoir franchi un bloc :
-    // les clés brutes du bloc 0 sont restaurées, la clé poolée recalculée
-    // est identique (couche QSA 3, sans effet sur les logits en régime dense).
+    // Resume at an unaligned position (1) after crossing a block:
+    // the raw keys of block 0 are restored, the recomputed pooled key
+    // is identical (QSA layer 3, no effect on the logits in dense regime).
     let qsa_layer = 3;
-    session.restore(&point).expect("invariant: reprise");
+    session.restore(&point).expect("invariant: resume");
     for &token in &ids[1..6] {
-        session.step(token, false, false).expect("invariant: pas");
+        session.step(token, false, false).expect("invariant: step");
     }
     let pooled_first = session
         .indexer_probe(qsa_layer, 1)
-        .expect("invariant: sonde")
+        .expect("invariant: probe")
         .pooled;
     session
         .restore(&point)
-        .expect("invariant: reprise après un bloc");
+        .expect("invariant: resume after a block");
     for &token in &ids[1..4] {
-        session.step(token, false, false).expect("invariant: pas");
+        session.step(token, false, false).expect("invariant: step");
     }
     let pooled_again = session
         .indexer_probe(qsa_layer, 1)
-        .expect("invariant: sonde")
+        .expect("invariant: probe")
         .pooled;
     assert!(
         pooled_again == pooled_first,
-        "clé poolée du bloc 0 après reprise non alignée"
+        "pooled key of block 0 after unaligned resume"
     );
-    // Filiation : un point pris sur une branche abandonnée est refusé ; la base
-    // de la branche courante reste réutilisable.
-    let later = session
-        .checkpoint(None)
-        .expect("invariant: point ultérieur");
+    // Lineage: a point taken on an abandoned branch is refused; the base
+    // of the current branch stays reusable.
+    let later = session.checkpoint(None).expect("invariant: later point");
     session
         .restore(&point)
-        .expect("invariant: reprise à la base");
+        .expect("invariant: resume at the base");
     session
         .step(ids[5], false, false)
-        .expect("invariant: autre branche");
+        .expect("invariant: other branch");
     assert!(
         session.restore(&later).is_err(),
-        "point d'une branche abandonnée accepté"
+        "point of an abandoned branch accepted"
     );
-    session
-        .restore(&point)
-        .expect("invariant: base réutilisable");
+    session.restore(&point).expect("invariant: reusable base");
     session.reset().expect("invariant: reset");
     assert!(
         session.restore(&point).is_err(),
-        "point d'avant un reset accepté"
+        "point from before a reset accepted"
     );
     for (t, &token) in ids.iter().enumerate().take(4) {
-        let got = session.step(token, true, false).expect("invariant: pas");
+        let got = session.step(token, true, false).expect("invariant: step");
         assert!(
             got.logits.expect("invariant: logits") == expected[t],
-            "token {t} après reset"
+            "token {t} after reset"
         );
     }
-    // Reset en échec après quelques couches, capacité non saturée (4 / 16) :
-    // le pas suivant est refusé par l'invalidation, pas par la capacité ; un
-    // reset complet réhabilite la session.
+    // Reset failing after a few layers, capacity not saturated (4 / 16):
+    // the next step is refused by the invalidation, not by the capacity; a
+    // full reset rehabilitates the session.
     session.fail_reset_after_layer = Some(3);
-    assert!(session.reset().is_err(), "échec de reset ignoré");
+    assert!(session.reset().is_err(), "reset failure ignored");
     let refused = session
         .step(ids[4], true, false)
         .err()
-        .expect("invariant: pas accepté après un reset partiel");
+        .expect("invariant: step accepted after a partial reset");
     assert!(
-        refused.to_string().contains("session invalidée"),
-        "refus inattendu : {refused}"
+        refused.to_string().contains("session invalidated"),
+        "unexpected refusal: {refused}"
     );
     let refused = session
         .checkpoint(None)
         .err()
-        .expect("invariant: point pris sur une session invalidée");
+        .expect("invariant: point taken on an invalidated session");
     assert!(
-        refused.to_string().contains("session invalidée"),
-        "refus inattendu : {refused}"
+        refused.to_string().contains("session invalidated"),
+        "unexpected refusal: {refused}"
     );
-    session.reset().expect("invariant: reset complet");
+    session.reset().expect("invariant: full reset");
     for (t, &token) in ids.iter().enumerate().take(2) {
         let got = session
             .step(token, true, false)
-            .expect("invariant: pas après reset complet");
+            .expect("invariant: step after full reset");
         assert!(
             got.logits.expect("invariant: logits") == expected[t],
-            "token {t} après reset complet"
+            "token {t} after full reset"
         );
     }
 }
 
-/// Garde mémoire du chargement : un plafond égal à l'état résident final est
-/// refusé, car une étape a un pic transitoire (copies CPU des triplets,
-/// empilement des experts) ; un plafond égal au pic est accepté. La simulation
-/// suit l'ordre du chargement réel, sur la fixture N1 convertie.
+/// Memory guard of the load: a ceiling equal to the final resident state is
+/// refused, because one stage has a transient peak (CPU copies of the triplets,
+/// stacking of the experts); a ceiling equal to the peak is accepted. The simulation
+/// follows the order of the real load, on the converted N1 fixture.
 #[cfg(feature = "devtools")]
 #[test]
 fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
@@ -1913,7 +1915,7 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
     use crate::{MemoryGuard, MemoryLimits};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     convert_qwen4exp(&ConvertOptions {
         src: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/qwen4exp_mini/source"),
@@ -1935,7 +1937,7 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
         peak = peak.max(before + stage.resident + stage.transient);
         before += stage.resident;
     }
-    assert!(peak > total, "aucun pic transitoire : {peak} ≤ {total}");
+    assert!(peak > total, "no transient peak: {peak} ≤ {total}");
     let simulate = |cap: u64| -> Result<()> {
         let current = Arc::new(AtomicU64::new(0));
         let probe = Arc::clone(&current);
@@ -1957,17 +1959,17 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
     };
     assert!(
         matches!(simulate(total), Err(InferError::MemoryGuard(_))),
-        "plafond au résident final accepté malgré le pic"
+        "ceiling at the final resident accepted despite the peak"
     );
     simulate(peak)
 }
 
-/// Profil GPU par brique après un contexte de 1024 tokens (128 pas gloutons).
-/// À lancer avec `SARAGOSSA_FLASH_NEXT_PROFILE=1` (temps par brique) et
-/// `SARAGOSSA_RUST_DECODE_PROFILE=1` (dispatches par pas), machine libre.
+/// GPU profile per brick after a 1024-token context (128 greedy steps).
+/// Run with `SARAGOSSA_FLASH_NEXT_PROFILE=1` (time per brick) and
+/// `SARAGOSSA_RUST_DECODE_PROFILE=1` (dispatches per step), idle machine.
 #[cfg(feature = "devtools")]
 #[test]
-#[ignore = "profil : poids réels, machine libre"]
+#[ignore = "profile: real weights, idle machine"]
 fn profile_resident_decode_after_1k_context() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
@@ -1988,12 +1990,12 @@ fn profile_resident_decode_after_1k_context() {
     for &token in &ids[..context] {
         next = session
             .step(token, false, false)
-            .expect("invariant: contexte")
+            .expect("invariant: context")
             .argmax as usize;
     }
     session
         .profiler_mut()
-        .expect("invariant: SARAGOSSA_FLASH_NEXT_PROFILE=1 requis")
+        .expect("invariant: SARAGOSSA_FLASH_NEXT_PROFILE=1 required")
         .clear();
     let started = std::time::Instant::now();
     for _ in 0..generated {
@@ -2003,12 +2005,12 @@ fn profile_resident_decode_after_1k_context() {
             .argmax as usize;
     }
     let wall = started.elapsed().as_secs_f64() * 1e3 / generated as f64;
-    let (rows, dispatches) = session.profiler_mut().expect("invariant: profil").report();
+    let (rows, dispatches) = session.profiler_mut().expect("invariant: profile").report();
     let gpu: f64 = rows.iter().map(|r| r.ms_per_step).sum();
-    eprintln!("profil après {context} tokens, {generated} pas : {wall:.2} ms/pas mural (profilé), GPU {gpu:.2} ms, {dispatches:.0} dispatches/pas");
+    eprintln!("profile after {context} tokens, {generated} steps: {wall:.2} ms/step wall (profiled), GPU {gpu:.2} ms, {dispatches:.0} dispatches/step");
     for row in rows {
         eprintln!(
-            "  {:24} {:7.3} ms/pas  {:5.1} %  {:5.1} encodeurs/pas  {:6.0} dispatches/pas",
+            "  {:24} {:7.3} ms/step  {:5.1} %  {:5.1} encoders/step  {:6.0} dispatches/step",
             row.brick.label(),
             row.ms_per_step,
             100.0 * row.ms_per_step / gpu,
@@ -2016,16 +2018,16 @@ fn profile_resident_decode_after_1k_context() {
             row.dispatches_per_step
         );
     }
-    profile_rows_rest(&session).expect("invariant: profil du reste");
-    profile_rows_deltanet_moe(&session).expect("invariant: profil DeltaNet et MoE");
+    profile_rows_rest(&session).expect("invariant: profile of the rest");
+    profile_rows_deltanet_moe(&session).expect("invariant: DeltaNet and MoE profile");
 }
 
-/// Étape 6 D, mesures in situ sur les vrais poids (toutes les couches, donc
-/// lues depuis la DRAM), en vérification greedy stricte : couche DeltaNet
-/// entière contre ses matmuls en R lignes (reste in situ = scan, conv, normes,
-/// portes), et MoE entier en R lignes par le kernel existant contre le MoE
-/// mono, avec l'exactitude au bit de chaque ligne. Chauffe, puis minimum de 3.
-/// Les états DeltaNet avancent : la session n'est plus utilisable ensuite.
+/// Step 6 D, in-situ measurements on the real weights (all layers, hence
+/// read from DRAM), in strict greedy verification: a whole DeltaNet layer
+/// against its R-row matmuls (in-situ rest = scan, conv, norms,
+/// gates), and the whole MoE in R rows by the existing kernel against the
+/// single-row MoE, with the bit-exactness of each row. Warm-up, then minimum of 3.
+/// The DeltaNet states advance: the session is not usable afterwards.
 #[cfg(feature = "devtools")]
 fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
     use crate::metal_backend::{
@@ -2055,8 +2057,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
         }
         Ok(best)
     };
-    // Comparaison publiée en trois classes : identique au bit, identique au
-    // signe des zéros près, différente.
+    // Comparison published in three classes: bit-identical, identical up
+    // to the sign of zeros, different.
     #[derive(Default)]
     struct Exactness {
         bits: usize,
@@ -2080,7 +2082,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
         }
         fn report(&self) -> String {
             format!(
-                "{} identiques au bit, {} au signe des zéros près, {} différentes",
+                "{} bit-identical, {} identical up to the sign of zeros, {} different",
                 self.bits, self.signed_zero, self.different
             )
         }
@@ -2097,8 +2099,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
     let v_rows: Vec<_> = (0..4)
         .map(|r| buffer(executor, &v_host[r * value_dim..(r + 1) * value_dim]))
         .collect();
-    // Matmuls d'une couche DeltaNet par leurs poids séparés : (poids, entrée en
-    // lignes, entrées par ligne, dimension d'entrée).
+    // Matmuls of a DeltaNet layer through their separate weights: (weights, input in
+    // rows, inputs per row, input dimension).
     fn projections(
         w: &crate::metal_backend::MetalLinearAttnResidentDenseWeights,
     ) -> Vec<(&MetalLinearWeightBuffers, bool)> {
@@ -2129,7 +2131,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
             Ok(())
         })?;
         let mut line = format!(
-            "DeltaNet in situ ({} couches) : couche entière {:.3} ms",
+            "DeltaNet in situ ({} layers): whole layer {:.3} ms",
             parts.linear.len(),
             t_dn * 1e3
         );
@@ -2151,7 +2153,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
             if rows == 1 {
                 mono = t;
                 line += &format!(
-                    " ; matmuls R1 {:.3} ms, reste in situ {:.3} ms",
+                    "; R1 matmuls {:.3} ms, in-situ rest {:.3} ms",
                     t * 1e3,
                     (t_dn - t) * 1e3
                 );
@@ -2159,8 +2161,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                 line += &format!(" ; matmuls R{rows} {:.3} ms (ρ {:.2})", t * 1e3, t / mono);
             }
         }
-        // Exactitude des projections de toutes les couches, R = 2..4 : chaque
-        // ligne contre son matmul mono.
+        // Exactness of the projections of all layers, R = 2..4: each
+        // row against its single-row matmul.
         let mut exact = Exactness::default();
         for (weights, _) in &parts.linear {
             for (weight, on_x) in projections(weights) {
@@ -2193,12 +2195,9 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                 }
             }
         }
-        eprintln!(
-            "{line} ; lignes (toutes couches, R = 2..4) : {}",
-            exact.report()
-        );
+        eprintln!("{line}; rows (all layers, R = 2..4): {}", exact.report());
 
-        // MoE : mono (chemin du pas) puis lignes (kernel de vérification).
+        // MoE: single-row (step path) then rows (verification kernel).
         let moe_out = zeros(executor, 4 * hidden);
         let residual = zeros(executor, 4 * hidden);
         let t_moe = best_of(&|encoder, owned| {
@@ -2217,7 +2216,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
             Ok(())
         })?;
         let mut line = format!(
-            "MoE in situ ({} couches) : mono {:.3} ms",
+            "MoE in situ ({} layers): single-row {:.3} ms",
             parts.moe.len(),
             t_moe * 1e3
         );
@@ -2240,8 +2239,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
             })?;
             line += &format!(" ; R{rows} {:.3} ms (ρ {:.2})", t * 1e3, t / t_moe);
         }
-        // Exactitude, R = 2..4, couche par couche : chaque ligne contre le MoE
-        // mono du pas (sans résiduel, comme en decode).
+        // Exactness, R = 2..4, layer by layer: each row against the
+        // step's single-row MoE (without residual, as in decode).
         let mut exact = Exactness::default();
         for weights in &parts.moe {
             for rows in 2..=4 {
@@ -2284,7 +2283,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
             }
         }
         eprintln!(
-            "{line} ; lignes ({} couches, R = 2..4) : {}",
+            "{line}; rows ({} layers, R = 2..4): {}",
             parts.moe.len(),
             exact.report()
         );
@@ -2292,11 +2291,11 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
     })
 }
 
-/// Étape 6 D, reste du pas hors matmuls : latence d'un dispatch suivi d'une
-/// barrière (part amortie par un kernel en lignes, qui garde un dispatch pour
-/// R lignes), et argmax de tête en lignes sur le vrai lm_head u6, contre R
-/// argmax mono (ρ et égalité des indices). Chaque mesure : chauffe, puis
-/// minimum de 3 command buffers.
+/// Step 6 D, rest of the step outside matmuls: latency of a dispatch followed by
+/// a barrier (share amortized by a row kernel, which keeps one dispatch for
+/// R rows), and head argmax in rows on the real u6 lm_head, against R
+/// single-row argmax (ρ and index equality). Each measurement: warm-up, then
+/// minimum of 3 command buffers.
 #[cfg(feature = "devtools")]
 fn profile_rows_rest(session: &FlashNextSession) -> Result<()> {
     let (executor, kernels, lm_head, hidden) = session.head_parts();
@@ -2316,7 +2315,7 @@ fn profile_rows_rest(session: &FlashNextSession) -> Result<()> {
         }
         Ok(best)
     };
-    // Latence d'un petit dispatch (copie de 1 à 10 240 mots) et de sa barrière.
+    // Latency of a small dispatch (copy of 1 to 10,240 words) and of its barrier.
     let source = zeros(executor, 4 * 10_240);
     let target = zeros(executor, 4 * 10_240);
     let count = 2000;
@@ -2333,11 +2332,11 @@ fn profile_rows_rest(session: &FlashNextSession) -> Result<()> {
             Ok(())
         })?;
         eprintln!(
-            "dispatch + barrière, copie de {len} mots : {:.2} µs",
+            "dispatch + barrier, copy of {len} words: {:.2} µs",
             elapsed * 1e6 / count as f64
         );
     }
-    // Argmax de tête : R mono contre une passe en lignes.
+    // Head argmax: R single-row against one row pass.
     let mut rng = DeterministicF32::new(0x6e);
     let input = buffer(executor, &rng.fill(4 * hidden, -1.0, 1.0));
     let rows_in: Vec<_> = (0..4)
@@ -2371,7 +2370,7 @@ fn profile_rows_rest(session: &FlashNextSession) -> Result<()> {
             hidden,
         )
     })?;
-    let mut line = format!("argmax de tête (u6 réel) : mono {:.2} ms", mono * 1e3);
+    let mut line = format!("head argmax (real u6): single-row {:.2} ms", mono * 1e3);
     for rows in 2..=4 {
         let batched = best_of(&|encoder| {
             executor.encode_lm_head_argmax_rows_buffers(
@@ -2402,9 +2401,9 @@ fn profile_rows_rest(session: &FlashNextSession) -> Result<()> {
             " ; R{rows} ρ {:.2}{}",
             batched / mono,
             if same {
-                " mêmes indices"
+                " same indices"
             } else {
-                " indices DIFFÉRENTS"
+                " DIFFERENT indices"
             }
         );
     }
@@ -2412,11 +2411,11 @@ fn profile_rows_rest(session: &FlashNextSession) -> Result<()> {
     Ok(())
 }
 
-/// Micro-bench des morceaux d'une hyper-connection aux formes réelles
-/// (4 × 2560, rang 320) : chaque morceau encodé 200 fois dans un command
-/// buffer, temps mural par appel. Diagnostic du profil, machine libre.
+/// Micro-benchmark of the pieces of a hyper-connection at real shapes
+/// (4 × 2560, rank 320): each piece encoded 200 times in a command
+/// buffer, wall time per call. Profile diagnostic, idle machine.
 #[test]
-#[ignore = "diagnostic de débit, machine libre"]
+#[ignore = "throughput diagnostic, idle machine"]
 fn bench_hc_pieces_at_real_dims() -> Result<()> {
     let Some(executor) = executor()? else {
         return Ok(());
@@ -2460,18 +2459,18 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
             commit_and_wait(command_buffer)?;
             if !warm {
                 eprintln!(
-                    "{label:28} {:8.2} µs/appel",
+                    "{label:28} {:8.2} µs/call",
                     started.elapsed().as_secs_f64() * 1e6 / reps as f64
                 );
             }
         }
         Ok(())
     };
-    time("norme groupée (1+w)", &|e| {
+    time("grouped norm (1+w)", &|e| {
         super::ple::encode_rms_norm_1p(&kernels, e, &h, &norm, &scratch.normed, dims);
         Ok(())
     })?;
-    time("Down u8 qmv standard (repli)", &|e| {
+    time("Down u8 standard qmv (fallback)", &|e| {
         executor
             .encode_matmul_weight_buffers(e, &scratch.normed, 1, width, &down, &scratch.low, true)
             .map(|_| ())
@@ -2493,10 +2492,10 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         up: up.clone(),
         inject: None,
     };
-    time("mix sans injection", &|e| {
+    time("mix without injection", &|e| {
         encode_hc_mix(&kernels, &executor, e, &no_inject, &scratch, dims, &h, &x)
     })?;
-    time("mix complet (6 dispatches)", &|e| {
+    time("full mix (6 dispatches)", &|e| {
         encode_hc_mix(&kernels, &executor, e, &weights, &scratch, dims, &h, &x)
     })?;
     time("combine", &|e| {
@@ -2506,8 +2505,8 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
     Ok(())
 }
 
-/// Injection en tranches : la somme des partiels couvre toute la ligne, y
-/// compris quand la largeur n'est pas divisible par le nombre de tranches.
+/// Injection in slices: the sum of the partials covers the whole row, including
+/// when the width is not divisible by the number of slices.
 #[test]
 fn hc_inject_partials_cover_widths_not_divisible_by_chunks() -> Result<()> {
     use super::hc::INJECT_CHUNKS;
@@ -2544,16 +2543,16 @@ fn hc_inject_partials_cover_widths_not_divisible_by_chunks() -> Result<()> {
                 .sum();
             assert!(
                 (f64::from(sum) - want).abs() <= 1.0e-4 * want.abs().max(1.0),
-                "largeur {width}, ligne {row} : {sum} contre {want}"
+                "width {width}, row {row}: {sum} against {want}"
             );
         }
     }
     Ok(())
 }
 
-/// Top-512 de l'indexeur (radix exact) : à scores identiques, mêmes blocs que
-/// `select_for_query`, égalités comprises — aléatoire, tous nuls, −0,0 et +0,0
-/// mêlés, égalités massives au seuil, 511 / 512 / 513 / 8192 / 65 536 blocs.
+/// Indexer top-512 (exact radix): at identical scores, same blocks as
+/// `select_for_query`, ties included: random, all zero, −0.0 and +0.0
+/// mixed, massive ties at the threshold, 511 / 512 / 513 / 8192 / 65,536 blocks.
 #[test]
 fn flash_next_index_topk_matches_cpu_selection() -> Result<()> {
     use crate::qwen4_exp::attention::{select_for_query, QsaDims};
@@ -2620,20 +2619,20 @@ fn flash_next_index_topk_matches_cpu_selection() -> Result<()> {
             .into_iter()
             .map(|b| b as usize)
             .collect();
-        // Blocs retenus par le CPU (tokens triés → blocs), avec `+ 0.0` comme `query_block_scores`.
+        // Blocks retained by the CPU (sorted tokens → blocks), with `+ 0.0` like `query_block_scores`.
         let normalized: Vec<f32> = scores.iter().map(|s| s + 0.0).collect();
         let tokens = select_for_query(&normalized, count * 4, d);
         let want: Vec<usize> = tokens.chunks_exact(4).map(|c| c[0] / 4).collect();
-        assert_eq!(got, want, "cas {case} ({count} blocs)");
+        assert_eq!(got, want, "case {case} ({count} blocks)");
     }
     Ok(())
 }
 
-/// Couche QSA résidente en régime creux, pas à pas contre `qsa` CPU sur 200
-/// tokens avec un budget réduit (16 blocs de 4 : creux dès 68 tokens visibles)
-/// et un indexeur aux formes réelles (4 têtes × 128, RoPE 64). Sorties à 1e-5 ;
-/// une sélection GPU différente n'est admise que si chaque bloc échangé a un
-/// score CPU à 1e-5 près du score du dernier bloc retenu (quasi-égalité).
+/// Resident QSA layer in the sparse regime, step by step against the CPU `qsa` over 200
+/// tokens with a reduced budget (16 blocks of 4: sparse from 68 visible tokens)
+/// and an indexer at real shapes (4 heads × 128, RoPE 64). Outputs within 1e-5;
+/// a different GPU selection is only allowed if each swapped block has a
+/// CPU score within 1e-5 of the score of the last retained block (near-tie).
 #[test]
 fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
     use super::attention::{IndexerDims, IndexerScratch, IndexerState, IndexerWeights, QsaSparse};
@@ -2758,7 +2757,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
             &scratch,
             dims,
             Some(QsaSparse {
-                weights: weights.indexer.as_ref().expect("invariant: indexeur"),
+                weights: weights.indexer.as_ref().expect("invariant: indexer"),
                 state: &state,
                 scratch: &indexer_scratch,
                 gathered: &mut gathered,
@@ -2788,10 +2787,10 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                 .chunks_exact(compress)
                 .map(|c| c[0] / compress)
                 .collect();
-            // Scores GPU de l'indexeur contre le CPU (mêmes entrées à 1e-5 près).
+            // GPU indexer scores against the CPU (same inputs within 1e-5).
             let gpu_scores = read_f32_buffer(&indexer_scratch.scores, complete)?;
             let (score_err, _) = relative_error(&gpu_scores, &cpu_scores[t]);
-            assert!(score_err <= 1.0e-5, "scores pas {t} : {score_err}");
+            assert!(score_err <= 1.0e-5, "scores step {t}: {score_err}");
             if got != want {
                 let row = &cpu_scores[t];
                 let threshold = want.iter().map(|&b| row[b]).fold(f32::INFINITY, f32::min);
@@ -2802,7 +2801,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                 {
                     assert!(
                         (row[*b] - threshold).abs() <= 1.0e-5 * threshold.abs().max(1.0),
-                        "pas {t} : bloc {b} échangé hors quasi-égalité ({} contre {threshold})",
+                        "step {t}: block {b} swapped outside a near-tie ({} against {threshold})",
                         row[*b]
                     );
                 }
@@ -2813,34 +2812,32 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
         let got = read_f32_buffer(&out, dims.hidden)?;
         let want = &expected.data()[t * dims.hidden..(t + 1) * dims.hidden];
         let (err, max) = relative_error(&got, want);
-        assert!(err <= 1.0e-5, "QSA pas {t} : {err} (max {max})");
+        assert!(err <= 1.0e-5, "QSA step {t}: {err} (max {max})");
     }
-    eprintln!(
-        "régime creux : {sparse_steps} pas, {justified} sélections justifiées par quasi-égalité"
-    );
+    eprintln!("sparse regime: {sparse_steps} steps, {justified} selections justified by near-tie");
     assert!(
         sparse_steps > 100,
-        "régime creux trop court : {sparse_steps}"
+        "sparse regime too short: {sparse_steps}"
     );
     assert!(
         justified * 10 <= sparse_steps,
-        "trop de quasi-égalités : {justified}"
+        "too many near-ties: {justified}"
     );
     Ok(())
 }
 
-/// Débit AR résident après 32 768 tokens de contexte (corpus figé
-/// `SARAGOSSA_FLASH_NEXT_CORPUS` : `ids.u32` et `provenance.json`), QSA
-/// creuse : un seul rejeu du contexte (sans lm_head), point de reprise, puis
-/// `SARAGOSSA_FLASH_NEXT_BENCH_RUNS` répétitions (3) de 256 pas gloutons
-/// restaurées depuis ce point. Pendant le rejeu, tous les 4096 tokens, la
-/// dernière couche QSA est sondée : scores de l'indexeur recalculés sur CPU
-/// depuis ses requêtes et clés poolées GPU (1e-5), sélection identique à
-/// `select_for_query` sur ces scores, et clés poolées du bloc qui vient de se
-/// compléter recalculées depuis ses clés brutes (1e-5). Porte : ≥ 40 tok/s sur
-/// la plus lente (256 / durée totale). Machine libre.
+/// Resident AR throughput after 32,768 tokens of context (frozen corpus
+/// `SARAGOSSA_FLASH_NEXT_CORPUS`: `ids.u32` and `provenance.json`), sparse
+/// QSA: a single replay of the context (without lm_head), resume point, then
+/// `SARAGOSSA_FLASH_NEXT_BENCH_RUNS` repetitions (3) of 256 greedy steps
+/// restored from that point. During the replay, every 4096 tokens, the
+/// last QSA layer is probed: indexer scores recomputed on CPU
+/// from its GPU queries and pooled keys (1e-5), selection identical to
+/// `select_for_query` on these scores, and pooled keys of the block that just
+/// completed recomputed from its raw keys (1e-5). Gate: ≥ 40 tok/s on
+/// the slowest (256 / total duration). Idle machine.
 #[test]
-#[ignore = "débit : poids réels, machine libre"]
+#[ignore = "throughput: real weights, idle machine"]
 fn bench_resident_decode_after_32k_context() {
     use crate::qwen4_exp::attention::{
         pooled_block_keys, query_block_scores, select_for_query, QsaDims,
@@ -2852,29 +2849,29 @@ fn bench_resident_decode_after_32k_context() {
     };
     let corpus = std::path::PathBuf::from(
         std::env::var_os("SARAGOSSA_FLASH_NEXT_CORPUS")
-            .expect("invariant: SARAGOSSA_FLASH_NEXT_CORPUS requis"),
+            .expect("invariant: SARAGOSSA_FLASH_NEXT_CORPUS required"),
     );
     let runs: usize = crate::runtime_flags::env_var("SARAGOSSA_FLASH_NEXT_BENCH_RUNS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
     assert!(
         runs > 0,
-        "SARAGOSSA_FLASH_NEXT_BENCH_RUNS doit valoir au moins 1"
+        "SARAGOSSA_FLASH_NEXT_BENCH_RUNS must be at least 1"
     );
     let ids: Vec<usize> = std::fs::read(corpus.join("ids.u32"))
         .expect("invariant: corpus")
         .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().expect("invariant: 4 octets")) as usize)
+        .map(|c| u32::from_le_bytes(c.try_into().expect("invariant: 4 bytes")) as usize)
         .collect();
     let (context, generated) = (32_768, 256);
-    assert!(ids.len() >= context, "corpus de {} tokens", ids.len());
+    assert!(ids.len() >= context, "corpus of {} tokens", ids.len());
     let ckpt = Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint");
     let c = ckpt.config.clone();
     let probe_layer = c
         .layer_kinds
         .iter()
         .rposition(|k| *k == Qwen4ExpLayerKind::Full)
-        .expect("invariant: une couche QSA");
+        .expect("invariant: a QSA layer");
     let d = QsaDims {
         heads: c.heads,
         kv_heads: c.kv_heads,
@@ -2912,22 +2909,22 @@ fn bench_resident_decode_after_32k_context() {
     for (t, &token) in ids[..context - 1].iter().enumerate() {
         let probe = t > 2051 && (t + 1) % 4096 == 0;
         if !probe {
-            session.replay(token).expect("invariant: rejeu");
+            session.replay(token).expect("invariant: replay");
             continue;
         }
-        // Pas sondé : t ≡ 3 (mod 4), le bloc t/4 vient de se compléter.
+        // Probed step: t ≡ 3 (mod 4), block t/4 has just completed.
         let out = session
             .step(token, false, true)
-            .expect("invariant: pas sondé");
+            .expect("invariant: probed step");
         let (blocks, scores) = out.qsa.expect("invariant: QSA")[probe_layer]
             .clone()
-            .expect("invariant: régime creux");
+            .expect("invariant: sparse regime");
         let complete = (t + 1) / d.compress;
         let probe_data = session
             .indexer_probe(probe_layer, complete)
-            .expect("invariant: sonde");
+            .expect("invariant: probe");
         let (q, pooled, raw) = (&probe_data.q, &probe_data.pooled, &probe_data.raw);
-        // Requêtes de l'indexeur : q_layernorm (1+w) puis RoPE à la position t, sur CPU.
+        // Indexer queries: q_layernorm (1+w) then RoPE at position t, on CPU.
         let ihd = d.index_head_dim;
         let mut cpu_q = crate::qwen4_exp::math::rms_norm_1p(
             &probe_data.qk[..d.index_heads * ihd],
@@ -2941,13 +2938,10 @@ fn bench_resident_decode_after_32k_context() {
         }
         let (q_err, _) = relative_error(q, &cpu_q);
         worst_q = worst_q.max(q_err);
-        assert!(
-            q_err <= 1.0e-5,
-            "token {t} : requêtes de l'indexeur (RoPE) {q_err}"
-        );
+        assert!(q_err <= 1.0e-5, "token {t}: indexer queries (RoPE) {q_err}");
         let cpu_scores = query_block_scores(q, pooled, complete, d);
         let (err, _) = relative_error(&scores, &cpu_scores);
-        assert!(err <= 1.0e-5, "token {t} : scores de l'indexeur {err}");
+        assert!(err <= 1.0e-5, "token {t}: indexer scores {err}");
         let tokens = select_for_query(&scores, t + 1, d);
         let mut want: Vec<u32> = tokens[..d.budget]
             .chunks_exact(d.compress)
@@ -2956,8 +2950,8 @@ fn bench_resident_decode_after_32k_context() {
         want.sort_unstable();
         let mut got = blocks.clone();
         got.sort_unstable();
-        assert_eq!(got, want, "token {t} : sélection");
-        // Bloc complété : moyenne, k_layernorm et RoPE à la position 4·b recalculées.
+        assert_eq!(got, want, "token {t}: selection");
+        // Completed block: mean, k_layernorm and RoPE at position 4·b recomputed.
         let block = complete - 1;
         let mut raw_seq = vec![0.0_f32; complete * d.compress * d.index_head_dim];
         raw_seq[block * d.compress * d.index_head_dim..].copy_from_slice(raw);
@@ -2966,22 +2960,22 @@ fn bench_resident_decode_after_32k_context() {
         let (err, _) = relative_error(&pooled[range.clone()], &cpu_pooled[range]);
         assert!(
             err <= 1.0e-5,
-            "token {t} : clé poolée du bloc {block} {err}"
+            "token {t}: pooled key of block {block} {err}"
         );
         probes += 1;
     }
     let mut next = session
         .step(ids[context - 1], false, false)
-        .expect("invariant: dernier token du contexte")
+        .expect("invariant: last token of the context")
         .argmax as usize;
     eprintln!(
-        "rejeu de {context} tokens en {:.0} s, {probes} sondes de l'indexeur conformes \
-         (écart max des requêtes après RoPE {worst_q:.2e})",
+        "replay of {context} tokens in {:.0} s, {probes} indexer probes conforming \
+         (max query gap after RoPE {worst_q:.2e})",
         started.elapsed().as_secs_f64()
     );
     let point = session
         .checkpoint(Some(&crate::MemoryGuard::process()))
-        .expect("invariant: point de reprise");
+        .expect("invariant: resume point");
     let first = next;
     let pct = |v: &[f64], q: f64| {
         let mut v = v.to_vec();
@@ -2990,7 +2984,7 @@ fn bench_resident_decode_after_32k_context() {
     };
     let mut slowest = f64::INFINITY;
     for run in 0..runs {
-        session.restore(&point).expect("invariant: reprise");
+        session.restore(&point).expect("invariant: resume");
         next = first;
         let mut walls = Vec::with_capacity(generated);
         let started = std::time::Instant::now();
@@ -3005,29 +2999,29 @@ fn bench_resident_decode_after_32k_context() {
         let throughput = generated as f64 / started.elapsed().as_secs_f64();
         slowest = slowest.min(throughput);
         eprintln!(
-            "répétition {run} : {throughput:.1} tok/s ({generated} tokens / durée totale) ; \
-             par pas médiane {:.2} ms, p10 {:.2}, p90 {:.2}, max {:.2}",
+            "repetition {run}: {throughput:.1} tok/s ({generated} tokens / total duration); \
+             per-step median {:.2} ms, p10 {:.2}, p90 {:.2}, max {:.2}",
             pct(&walls, 0.5),
             pct(&walls, 0.1),
             pct(&walls, 0.9),
             pct(&walls, 1.0)
         );
     }
-    eprintln!("porte 40 tok/s à 32k : répétition la plus lente à {slowest:.1} tok/s");
-    assert!(slowest.is_finite(), "débit non mesuré : {slowest}");
+    eprintln!("40 tok/s gate at 32k: slowest repetition at {slowest:.1} tok/s");
+    assert!(slowest.is_finite(), "throughput not measured: {slowest}");
     assert!(
         slowest >= 40.0,
-        "porte de débit rouge : {slowest:.1} tok/s < 40"
+        "throughput gate red: {slowest:.1} tok/s < 40"
     );
 }
 
-/// Troncature de l'historique MTP : un dépassement d'historique est signalé
-/// avant l'absence d'instantané ; une copie de restauration des clés brutes en
-/// échec invalide la session (longueur déjà réduite) : troncature, même à
-/// longueur inchangée, instantané, pas MTP et pas du tronc sont refusés jusqu'à
-/// un `reset`, qui la réhabilite.
+/// Truncation of the MTP history: a history overflow is reported
+/// before the missing snapshot; a failed restore copy of the raw keys
+/// invalidates the session (length already reduced): truncation, even at
+/// unchanged length, snapshot, MTP step and trunk step are refused until
+/// a `reset`, which rehabilitates it.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
 fn mtp_failed_raw_restore_poisons_session() {
     use super::session::MtpInput;
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
@@ -3045,53 +3039,53 @@ fn mtp_failed_raw_restore_poisons_session() {
         for token in 0..count {
             session
                 .mtp_step(MtpInput::Host(&h), token + 1, false, false)
-                .expect("invariant: pas MTP");
+                .expect("invariant: MTP step");
         }
     };
-    // 6 lignes : bloc en cours non vide (compress = 4), la troncature à 6
-    // exige donc la restauration, où l'échec est injecté.
+    // 6 rows: current block non-empty (compress = 4), truncating to 6
+    // therefore requires the restore, where the failure is injected.
     append(&mut session, 6);
-    session.mtp_snapshot_raw().expect("invariant: instantané");
+    session.mtp_snapshot_raw().expect("invariant: snapshot");
     append(&mut session, 2);
-    let overflow = session.mtp_truncate(9).expect_err("invariant: dépassement");
-    assert!(overflow.to_string().contains("au-delà"), "{overflow}");
+    let overflow = session.mtp_truncate(9).expect_err("invariant: overflow");
+    assert!(overflow.to_string().contains("beyond"), "{overflow}");
     session.fail_mtp_raw_restore = true;
     let failed = session
         .mtp_truncate(6)
-        .expect_err("invariant: échec injecté");
+        .expect_err("invariant: injected failure");
     session.fail_mtp_raw_restore = false;
-    assert!(failed.to_string().contains("injecté"), "{failed}");
+    assert!(failed.to_string().contains("injected"), "{failed}");
     assert_eq!(
         session.mtp_rows(),
         Some(6),
-        "longueur réduite avant la copie"
+        "length reduced before the copy"
     );
     assert!(
         session.mtp_truncate(6).is_err(),
-        "troncature à longueur inchangée"
+        "truncation at unchanged length"
     );
-    assert!(session.mtp_snapshot_raw().is_err(), "instantané");
+    assert!(session.mtp_snapshot_raw().is_err(), "snapshot");
     assert!(
         session
             .mtp_step(MtpInput::Host(&h), 1, false, false)
             .is_err(),
-        "pas MTP"
+        "MTP step"
     );
-    assert!(session.step(1, false, false).is_err(), "pas du tronc");
+    assert!(session.step(1, false, false).is_err(), "trunk step");
     session.reset().expect("invariant: reset");
     session
         .step(1, false, false)
-        .expect("invariant: pas après reset");
-    assert_eq!(session.mtp_rows(), Some(0), "historique MTP remis à zéro");
+        .expect("invariant: step after reset");
+    assert_eq!(session.mtp_rows(), Some(0), "MTP history reset to zero");
 }
 
-/// Capacité maximale (262 144 tokens) : la session s'ouvre sous la garde
-/// mémoire, ses allocations (états, KV f32, clés poolées, KV compact, scratch,
-/// plus le scratch du premier pas) restent sous `session_state_bytes`, et un
-/// pas s'exécute. Le pic mémoire se lit avec `/usr/bin/time -l`. Le remplissage
-/// à 256k exige le prefill résident (étape suivante).
+/// Maximum capacity (262,144 tokens): the session opens under the memory
+/// guard, its allocations (states, f32 KV, pooled keys, compact KV, scratch,
+/// plus the scratch of the first step) stay under `session_state_bytes`, and a
+/// step runs. The memory peak is read with `/usr/bin/time -l`. Filling
+/// to 256k requires the resident prefill (next step).
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
 fn resident_session_allocates_max_capacity() {
     use super::session::{session_state_bytes, MAX_CAPACITY};
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
@@ -3106,12 +3100,12 @@ fn resident_session_allocates_max_capacity() {
         MAX_CAPACITY,
         Some(&crate::MemoryGuard::process()),
     )
-    .expect("invariant: session à 256k");
+    .expect("invariant: 256k session");
     let before = session.device_allocated_bytes();
     session
         .step(0, false, false)
-        .expect("invariant: premier pas");
-    // Tête MTP : un pas (scratch paresseux de la couche et du lm_head).
+        .expect("invariant: first step");
+    // MTP head: one step (lazy scratch of the layer and of lm_head).
     if session.mtp_rows().is_some() {
         session
             .mtp_step(
@@ -3120,16 +3114,16 @@ fn resident_session_allocates_max_capacity() {
                 false,
                 false,
             )
-            .expect("invariant: premier pas MTP");
+            .expect("invariant: first MTP step");
     }
     let lazy = session.device_allocated_bytes().saturating_sub(before);
     let used = session.owned_state_bytes() + lazy;
     let budget = session_state_bytes(&config, MAX_CAPACITY);
-    // Point de reprise (MTP comprise) : accepté sous la garde du process,
-    // refusé sous un plafond inférieur à ses copies.
+    // Resume point (MTP included): accepted under the process guard,
+    // refused under a ceiling below its copies.
     session
         .checkpoint(Some(&crate::MemoryGuard::process()))
-        .expect("invariant: point de reprise sous la garde");
+        .expect("invariant: resume point under the guard");
     let tiny = crate::MemoryGuard::from_limits(
         true,
         crate::memory_guard::MemoryLimits {
@@ -3142,10 +3136,10 @@ fn resident_session_allocates_max_capacity() {
     );
     assert!(
         session.checkpoint(Some(&tiny)).is_err(),
-        "point de reprise accepté sous un plafond de 1 octet"
+        "resume point accepted under a ceiling of 1 byte"
     );
     eprintln!(
-        "session {MAX_CAPACITY} tokens : {:.2} Go alloués hors poids (dont {:.1} Mo au premier pas), budget {:.2} Go",
+        "session {MAX_CAPACITY} tokens: {:.2} GB allocated outside weights ({:.1} MB at the first step), budget {:.2} GB",
         used as f64 / 1e9,
         lazy as f64 / 1e6,
         budget as f64 / 1e9
@@ -3153,11 +3147,11 @@ fn resident_session_allocates_max_capacity() {
     assert!(used <= budget, "allocations {used} > budget {budget}");
 }
 
-/// RoPE résidente de Flash-Next (`encode_norm_rope` : q/k de l'attention et
-/// requêtes de l'indexeur) contre `rms_norm_1p` + `rope_in_place` CPU aux
-/// positions longues : l'angle `position·inv_freq` doit rester exact à 1e-5
-/// jusqu'à 262 143. La copie figée de l'ancien kernel d'arène (fast-math,
-/// `position / pow`) sert de témoin : elle dépasse 1e-4 dès 32k.
+/// Resident Flash-Next RoPE (`encode_norm_rope`: attention q/k and
+/// indexer queries) against CPU `rms_norm_1p` + `rope_in_place` at
+/// long positions: the angle `position·inv_freq` must stay exact to 1e-5
+/// up to 262,143. The frozen copy of the old arena kernel (fast-math,
+/// `position / pow`) serves as witness: it exceeds 1e-4 from 32k.
 #[test]
 fn flash_next_rope_decode_matches_cpu_at_long_positions() -> Result<()> {
     use super::attention::encode_norm_rope;
@@ -3174,7 +3168,7 @@ fn flash_next_rope_decode_matches_cpu_at_long_positions() -> Result<()> {
     let kernels = FlashNextKernels::new(executor.device())?;
     let queue = executor.device().new_command_queue();
     let mut report = Vec::new();
-    // Indexeur (4 × 128) puis attention (24 × 256), RoPE sur 64 dimensions.
+    // Indexer (4 × 128) then attention (24 × 256), RoPE over 64 dimensions.
     for (heads, d) in [(4_usize, 128_usize), (24, 256)] {
         let (rotary, theta) = (64_usize, 1.0e7_f32);
         let mut rng = DeterministicF32::new(0x20e);
@@ -3195,7 +3189,7 @@ fn flash_next_rope_decode_matches_cpu_at_long_positions() -> Result<()> {
                 &kernels, encoder, &x_buf, &gains_buf, &freqs_buf, &out, heads, d, rotary,
                 position, 1.0e-6,
             )?;
-            // Témoin : ancien kernel, `frequency_dim` passé en octets (slot 5).
+            // Witness: old kernel, `frequency_dim` passed in bytes (slot 5).
             encoder.set_compute_pipeline_state(&legacy);
             encoder.set_buffer(0, Some(&x_buf), 0);
             encoder.set_buffer(1, Some(&gains_buf), 0);
@@ -3223,26 +3217,26 @@ fn flash_next_rope_decode_matches_cpu_at_long_positions() -> Result<()> {
         }
     }
     eprintln!(
-        "RoPE résidente contre CPU (d, position, écart Flash-Next, écart du témoin figé) : {report:?}"
+        "resident RoPE against CPU (d, position, Flash-Next gap, frozen witness gap): {report:?}"
     );
     for (d, position, err, _) in &report {
         assert!(*err <= 1.0e-5, "d {d}, position {position} : {err}");
     }
-    // Le témoin montre que le test discrimine l'angle imprécis.
+    // The witness shows that the test discriminates the imprecise angle.
     assert!(
         report.iter().any(|r| r.3 > 1.0e-4),
-        "le témoin figé ne s'écarte plus aux positions longues"
+        "the frozen witness no longer deviates at long positions"
     );
     Ok(())
 }
 
-/// Tenseur d'un golden safetensors : `(forme, octets)`.
+/// Tensor of a safetensors golden: `(shape, bytes)`.
 fn golden_tensor(path: &std::path::Path, name: &str) -> (Vec<usize>, Vec<u8>) {
-    let header = crate::qwen_loader::read_shard_header(path).expect("invariant: golden lisible");
+    let header = crate::qwen_loader::read_shard_header(path).expect("invariant: golden readable");
     let entry = header
         .tensors
         .get(name)
-        .unwrap_or_else(|| panic!("golden sans {name}"));
+        .unwrap_or_else(|| panic!("golden without {name}"));
     let mut bytes = vec![0_u8; entry.data_offsets[1] - entry.data_offsets[0]];
     crate::safetensor::pread_exact(
         &std::fs::File::open(path).expect("invariant: golden"),
@@ -3265,12 +3259,12 @@ fn golden_i64(path: &std::path::Path, name: &str) -> Vec<usize> {
     golden_tensor(path, name)
         .1
         .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 octets")) as usize)
+        .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 bytes")) as usize)
         .collect()
 }
 
-/// Comparaison à un golden : longueurs égales et valeurs finies exigées
-/// ([`finite_relative_error`]), NaN sinon.
+/// Comparison to a golden: equal lengths and finite values required
+/// ([`finite_relative_error`]), NaN otherwise.
 fn golden_error(got: &[f32], want: &[f32]) -> f64 {
     if got.len() != want.len() {
         return f64::NAN;
@@ -3278,27 +3272,27 @@ fn golden_error(got: &[f32], want: &[f32]) -> f64 {
     finite_relative_error(got, want)
 }
 
-/// N2 de la tête MTP résidente contre la tête CPU (`qwen4_exp/mtp.rs`), sur
-/// les 4095 paires `(h_t, tok_{t+1})` de `mtp_golden.safetensors` (dont 2044
-/// en régime QSA creux, frontières 2047-2052 comprises). Chaque ligne GPU part
-/// du même `h` que le CPU : la couche est ré-ancrée par construction.
+/// N2 of the resident MTP head against the CPU head (`qwen4_exp/mtp.rs`), over
+/// the 4095 pairs `(h_t, tok_{t+1})` of `mtp_golden.safetensors` (of which 2044
+/// in the sparse QSA regime, boundaries 2047-2052 included). Each GPU row starts
+/// from the same `h` as the CPU: the layer is re-anchored by construction.
 ///
-/// - Portes contre le CPU, à chaque ligne : entrée fc et sortie hc ≤ 1e-4,
-///   scores ≤ 1e-5, échanges de sélection justifiés à 2e-5, routage à la
-///   paire au seuil (marge ≤ 1e-5), valeurs finies ; logits aux positions
-///   figées : KL ≤ 1e-3, argmax renvoyé identique sauf quasi-égalité ≤ 1e-5.
-/// - Triangulation avec transformers aux positions figées : sortie hc
-///   (1e-4), scores (1e-4 relatif à `1 + |torch|`), sélection et routage
-///   justifiés par les marges torch (1e-5).
-/// - Accord du brouillon avec l'argmax du tronc (golden long) ≥ ½.
-/// - Mutations (rouges) : gains d'entrée doublés ou absents, paires
-///   décalées, flux permutés, requêtes seules décalées (attention, indexeur),
-///   historique figé, expert, bloc ; gain doublé aussi contre transformers
-///   (une erreur commune au CPU et au GPU y reste visible).
-/// - Reprise : point de reprise, drafts parasites à travers une frontière de
-///   bloc, restauration, puis continuation exacte.
+/// - Gates against the CPU, at each row: fc input and hc output ≤ 1e-4,
+///   scores ≤ 1e-5, selection swaps justified at 2e-5, routing at the
+///   pair at the threshold (margin ≤ 1e-5), finite values; logits at the
+///   frozen positions: KL ≤ 1e-3, returned argmax identical except near-ties ≤ 1e-5.
+/// - Triangulation with transformers at the frozen positions: hc output
+///   (1e-4), scores (1e-4 relative to `1 + |torch|`), selection and routing
+///   justified by the torch margins (1e-5).
+/// - Agreement of the draft with the trunk argmax (long golden) ≥ ½.
+/// - Mutations (red): doubled or missing input gains, shifted pairs,
+///   permuted streams, shifted queries alone (attention, indexer),
+///   frozen history, expert, block; doubled gain also against transformers
+///   (an error common to CPU and GPU stays visible there).
+/// - Resume: resume point, stray drafts across a block
+///   boundary, restore, then exact continuation.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_resident_mtp_head_matches_cpu() {
     use super::session::MtpInput;
     use crate::qwen4_exp::Qwen4ExpReference;
@@ -3325,48 +3319,48 @@ fn n2_resident_mtp_head_matches_cpu() {
         config.top_k,
     );
     let sparse_start = dense_max_visible(keep * compress, compress);
-    // Formes : 4095 paires, positions dans l'historique, frontières couvertes.
+    // Shapes: 4095 pairs, positions in the history, boundaries covered.
     assert_eq!(rows, 4095, "paires MTP");
     assert_eq!(h.len(), rows * width, "h MTP");
     assert!(!positions.is_empty() && positions.iter().all(|&p| p < rows));
     let shape = |name: &str| golden_tensor(&golden, name).0;
-    assert_eq!(shape("mtp_h"), vec![rows, width], "forme mtp_h");
+    assert_eq!(shape("mtp_h"), vec![rows, width], "mtp_h shape");
     assert_eq!(
         shape("mtp_input"),
         vec![positions.len(), width],
-        "forme mtp_input"
+        "mtp_input shape"
     );
     assert_eq!(
         shape("mtp_output"),
         vec![positions.len(), width],
-        "forme mtp_output"
+        "mtp_output shape"
     );
     assert_eq!(
         shape("routing.0"),
         vec![rows, config.top_k],
-        "forme du routage"
+        "routing shape"
     );
     assert_eq!(
         shape("router_logits.0"),
         vec![rows, config.experts],
-        "forme des logits du routeur"
+        "router logits shape"
     );
-    // Frontière du régime creux parmi les positions figées des logits.
+    // Sparse regime boundary among the frozen logit positions.
     assert!(
         positions
             .iter()
             .any(|&p| p + 1 >= dense_max_visible(keep * compress, compress) && p < rows),
-        "aucune position figée en régime creux"
+        "no frozen position in the sparse regime"
     );
-    assert!(rows > sparse_start + 4, "régime creux non couvert");
+    assert!(rows > sparse_start + 4, "sparse regime not covered");
     let started = std::time::Instant::now();
     let h_tensor = Tensor::from_vec(vec![rows, width], h.clone()).expect("invariant: forme");
     let x = reference
         .mtp_input(&h_tensor, &next)
-        .expect("invariant: entrée MTP CPU");
+        .expect("invariant: CPU MTP input");
     let cpu = reference
         .mtp_layer(&x, None, None)
-        .expect("invariant: couche MTP CPU");
+        .expect("invariant: CPU MTP layer");
     let trace = cpu.qsa.as_ref().expect("invariant: trace QSA");
     let picked: Vec<f32> = positions
         .iter()
@@ -3381,13 +3375,13 @@ fn n2_resident_mtp_head_matches_cpu() {
             &reference
                 .mtp_head(
                     &Tensor::from_vec(vec![positions.len(), width], picked)
-                        .expect("invariant: lignes"),
+                        .expect("invariant: rows"),
                 )
                 .expect("invariant: mixer MTP"),
         )
         .expect("invariant: logits MTP CPU");
     eprintln!(
-        "référence CPU MTP : {rows} paires en {:.0} s",
+        "CPU MTP reference: {rows} pairs in {:.0} s",
         started.elapsed().as_secs_f64()
     );
     let cpu_row = |j: usize| &cpu.hidden.data()[j * width..(j + 1) * width];
@@ -3398,7 +3392,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     )
     .expect("invariant: session");
 
-    // Passe native, une ligne d'historique par paire.
+    // Native pass, one history row per pair.
     let (mut in_err, mut out_err, mut score_err, mut kl_max) = (0.0_f64, 0.0, 0.0, 0.0_f64);
     let (mut sel_swaps, mut sel_bad, mut route_swaps, mut route_bad, mut argmax_bad) =
         (0, 0, 0, 0, 0);
@@ -3413,16 +3407,16 @@ fn n2_resident_mtp_head_matches_cpu() {
                 at.is_some(),
                 true,
             )
-            .expect("invariant: pas MTP");
+            .expect("invariant: MTP step");
         in_err = nan_max(
             in_err,
             golden_error(&step.input, &x.data()[j * width..(j + 1) * width]),
         );
-        let hidden = step.hidden.expect("invariant: sortie hc");
+        let hidden = step.hidden.expect("invariant: hc output");
         out_err = nan_max(out_err, golden_error(&hidden, cpu_row(j)));
         let mut routing: Vec<usize> = step
             .routing
-            .expect("invariant: routage")
+            .expect("invariant: routing")
             .into_iter()
             .map(|e| e as usize)
             .collect();
@@ -3475,7 +3469,7 @@ fn n2_resident_mtp_head_matches_cpu() {
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
                 .map(|(t, _)| t)
-                .expect("invariant: vocabulaire");
+                .expect("invariant: vocabulary");
             let gpu_top = step.argmax as usize;
             if gpu_top != top {
                 let max = want[top];
@@ -3493,7 +3487,7 @@ fn n2_resident_mtp_head_matches_cpu() {
         }
     }
 
-    // Triangulation avec transformers aux positions figées.
+    // Triangulation with transformers at the frozen positions.
     let torch_err = golden_error(&gpu_out, &golden_f32(&golden, "mtp_output"));
     let torch_in_err = golden_error(&gpu_in, &golden_f32(&golden, "mtp_input"));
     let torch_ids = golden_i64(&golden, "routing.0");
@@ -3511,7 +3505,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     assert_eq!(mask_shape, vec![rows, rows], "masque torch");
     let (mut torch_route_bad, mut torch_sel_bad, mut torch_score_err) = (0, 0, 0.0_f64);
     for (i, &p) in positions.iter().enumerate() {
-        // Routage : écart justifié par la marge de probabilité torch au seuil.
+        // Routing: gap justified by the torch probability margin at the threshold.
         let logits_p = &torch_logits[p * experts..(p + 1) * experts];
         let max = logits_p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let exp: Vec<f32> = logits_p.iter().map(|v| (v - max).exp()).collect();
@@ -3520,7 +3514,7 @@ fn n2_resident_mtp_head_matches_cpu() {
         let mut torch_set: Vec<usize> = torch_ids[p * top_k..(p + 1) * top_k].to_vec();
         torch_set.sort_unstable();
         if gpu_routing[i] != torch_set {
-            // Chaque expert échangé doit être au seuil torch du top-k.
+            // Each swapped expert must be at the torch top-k threshold.
             let mut sorted = probs.clone();
             sorted.sort_by(|a, b| b.total_cmp(a));
             let threshold = sorted[top_k - 1];
@@ -3534,7 +3528,7 @@ fn n2_resident_mtp_head_matches_cpu() {
                 torch_route_bad += 1;
             }
         }
-        // Scores et sélection de l'indexeur contre torch.
+        // Indexer scores and selection against torch.
         if let Some((blocks, scores)) = &gpu_qsa[i] {
             let ts = &torch_scores[p];
             if ts.len() != scores.len() {
@@ -3552,7 +3546,7 @@ fn n2_resident_mtp_head_matches_cpu() {
             }
         }
     }
-    // Accord du brouillon (ligne p, prédit tok_{p+2}) avec l'argmax du tronc.
+    // Draft agreement (row p, predicts tok_{p+2}) with the trunk argmax.
     let long = golden_dir.join("long.safetensors");
     let trunk_positions = golden_i64(&long, "logit_positions");
     let trunk = golden_f32(&long, "logits");
@@ -3566,17 +3560,17 @@ fn n2_resident_mtp_head_matches_cpu() {
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
                 .map(|(t, _)| t)
-                .expect("invariant: vocabulaire");
+                .expect("invariant: vocabulary");
             agree += usize::from(drafts[i] == top);
         }
     }
     eprintln!(
-        "MTP résidente : entrée {in_err:.2e}, sortie {out_err:.2e}, scores {score_err:.2e}, \
-         sélections ≠ {sel_swaps} (injustifiées {sel_bad}), routages ≠ {route_swaps} \
-         (injustifiés {route_bad}), KL max {kl_max:.2e}, argmax injustifiés {argmax_bad} ; \
-         transformers : entrée {torch_in_err:.2e}, sortie {torch_err:.2e}, scores {torch_score_err:.2e}, routages \
-         injustifiés {torch_route_bad}, sélections injustifiées {torch_sel_bad} ; accord avec \
-         le tronc {agree}/{denominator}"
+        "resident MTP: input {in_err:.2e}, output {out_err:.2e}, scores {score_err:.2e}, \
+         selections ≠ {sel_swaps} (unjustified {sel_bad}), routings ≠ {route_swaps} \
+         (unjustified {route_bad}), max KL {kl_max:.2e}, unjustified argmax {argmax_bad}; \
+         transformers: input {torch_in_err:.2e}, output {torch_err:.2e}, scores {torch_score_err:.2e}, unjustified routings \
+         {torch_route_bad}, unjustified selections {torch_sel_bad}; agreement with \
+         the trunk {agree}/{denominator}"
     );
     let green = within(in_err, ANCHORED_OUTPUT_TOL)
         && within(out_err, ANCHORED_OUTPUT_TOL)
@@ -3593,16 +3587,16 @@ fn n2_resident_mtp_head_matches_cpu() {
         && denominator > 0
         && 2 * agree >= denominator;
 
-    // Mutations, sur la même session remise à zéro : `hook(session, j)` avant
-    // chaque pas, entrée `(h_j, tok)` éventuellement altérée par `pair(j)`.
+    // Mutations, on the same reset session: `hook(session, j)` before
+    // each step, input `(h_j, tok)` possibly altered by `pair(j)`.
     type Hook<'a> = &'a dyn Fn(&mut FlashNextSession, usize);
     type Pair<'a> = &'a dyn Fn(usize) -> (Vec<f32>, usize);
     let plain = |j: usize| (h[j * width..(j + 1) * width].to_vec(), next[j]);
-    // Chaque mutation est jugée par la porte de l'observable qu'elle touche :
-    // `Watch::Output` (sortie hc, 1e-4), `Watch::Scores` (scores de l'indexeur
-    // contre le CPU, 1e-5, avec un écart muté d'au moins 2 × la porte) ou
-    // `Watch::Selection` (top-512 basculé hors quasi-égalité). Les trois
-    // mesures sont publiées pour chaque mutation.
+    // Each mutation is judged by the gate of the observable it touches:
+    // `Watch::Output` (hc output, 1e-4), `Watch::Scores` (indexer scores
+    // against the CPU, 1e-5, with a mutated gap of at least 2 × the gate) or
+    // `Watch::Selection` (top-512 flipped outside a near-tie). The three
+    // measurements are published for each mutation.
     #[derive(Clone, Copy, PartialEq)]
     enum Watch {
         Output,
@@ -3613,8 +3607,8 @@ fn n2_resident_mtp_head_matches_cpu() {
         output: f64,
         scores: f64,
         selection_bad: usize,
-        /// Sélections malformées (doublons, hors bornes, taille ≠ keep) ou
-        /// scores non finis : une bascule n'est pas prouvée par celles-ci.
+        /// Malformed selections (duplicates, out of bounds, size ≠ keep) or
+        /// non-finite scores: a flip is not proven by these.
         malformed: usize,
         sparse_rows: usize,
         torch: f64,
@@ -3641,8 +3635,8 @@ fn n2_resident_mtp_head_matches_cpu() {
             let (hj, tok) = pair(j);
             let step = session
                 .mtp_step(MtpInput::Host(&hj), tok, false, true)
-                .expect("invariant: pas muté");
-            let hidden = step.hidden.expect("invariant: sortie hc");
+                .expect("invariant: mutated step");
+            let hidden = step.hidden.expect("invariant: hc output");
             m.output = nan_max(m.output, golden_error(&hidden, cpu_row(j)));
             if let Some((blocks, scores)) = step.qsa {
                 m.sparse_rows += 1;
@@ -3672,8 +3666,8 @@ fn n2_resident_mtp_head_matches_cpu() {
         let n = torch.len() / width;
         m.torch = golden_error(&torch, &golden_f32(&golden, "mtp_output")[..n * width]);
         eprintln!(
-            "mutation {label} : sortie {:.2e}, scores {:.2e} (natif {score_err:.2e}), \
-             sélections injustifiées {} (malformées {}) sur {} lignes creuses",
+            "mutation {label}: output {:.2e}, scores {:.2e} (native {score_err:.2e}), \
+             unjustified selections {} (malformed {}) over {} sparse rows",
             m.output, m.scores, m.selection_bad, m.malformed, m.sparse_rows
         );
         let detected = match watch {
@@ -3685,11 +3679,11 @@ fn n2_resident_mtp_head_matches_cpu() {
             }
             Watch::Selection => m.selection_bad > 0 && m.malformed == 0,
         };
-        assert!(detected, "mutation {label} non détectée");
+        assert!(detected, "mutation {label} not detected");
         m
     };
     let gains = |session: &FlashNextSession| {
-        let (e, hd) = session.mtp_norm_buffers().expect("invariant: tête MTP");
+        let (e, hd) = session.mtp_norm_buffers().expect("invariant: MTP head");
         (
             read_f32_buffer(e, config.hidden).expect("invariant: gains"),
             read_f32_buffer(hd, width).expect("invariant: gains"),
@@ -3697,16 +3691,16 @@ fn n2_resident_mtp_head_matches_cpu() {
     };
     let (gain_e, gain_h) = gains(&session);
     let set_gains = |session: &FlashNextSession, e: &[f32], hd: &[f32]| {
-        let (eb, hb) = session.mtp_norm_buffers().expect("invariant: tête MTP");
-        crate::metal_backend::write_f32_buffer(eb, e).expect("invariant: écriture");
-        crate::metal_backend::write_f32_buffer(hb, hd).expect("invariant: écriture");
+        let (eb, hb) = session.mtp_norm_buffers().expect("invariant: MTP head");
+        crate::metal_backend::write_f32_buffer(eb, e).expect("invariant: write");
+        crate::metal_backend::write_f32_buffer(hb, hd).expect("invariant: write");
     };
     let doubled = |w: &[f32]| w.iter().map(|v| 2.0 * v + 1.0).collect::<Vec<_>>();
     let probe = 64;
     let none: Hook<'_> = &|_, _| {};
     let torch_doubled = run(
         &mut session,
-        "gain doublé (flux)",
+        "doubled gain (stream)",
         probe,
         Watch::Output,
         &|s, j| {
@@ -3718,12 +3712,12 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     assert!(
         !within(torch_doubled.torch, ANCHORED_OUTPUT_TOL),
-        "gain doublé invisible contre transformers ({:.2e})",
+        "doubled gain invisible against transformers ({:.2e})",
         torch_doubled.torch
     );
     run(
         &mut session,
-        "gain absent (flux)",
+        "missing gain (stream)",
         probe,
         Watch::Output,
         &|s, j| {
@@ -3735,7 +3729,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     run(
         &mut session,
-        "gain doublé (embedding)",
+        "doubled gain (embedding)",
         probe,
         Watch::Output,
         &|s, j| {
@@ -3748,7 +3742,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     set_gains(&session, &gain_e, &gain_h);
     run(
         &mut session,
-        "paires décalées",
+        "shifted pairs",
         probe,
         Watch::Output,
         none,
@@ -3756,7 +3750,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     run(
         &mut session,
-        "flux permutés",
+        "permuted streams",
         probe,
         Watch::Output,
         none,
@@ -3768,7 +3762,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     run(
         &mut session,
-        "requêtes d'attention décalées",
+        "shifted attention queries",
         probe,
         Watch::Output,
         &|s, j| {
@@ -3779,13 +3773,13 @@ fn n2_resident_mtp_head_matches_cpu() {
         &plain,
     );
     let b_row = sparse_start + 4;
-    // Requêtes de l'indexeur seules décalées, sur 256 lignes creuses : d'une
-    // position (scores, porte 1e-5 inchangée), puis de 1024 positions (le
-    // top-512 bascule, porte de sélection).
+    // Indexer queries alone shifted, over 256 sparse rows: by one
+    // position (scores, gate 1e-5 unchanged), then by 1024 positions (the
+    // top-512 flips, selection gate).
     let index_rows = sparse_start + 256;
     let shifted = run(
         &mut session,
-        "requêtes d'indexeur décalées d'une position",
+        "indexer queries shifted by one position",
         index_rows,
         Watch::Scores,
         &|s, j| {
@@ -3797,12 +3791,12 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     assert!(
         shifted.sparse_rows >= 200,
-        "lignes creuses sondées : {}",
+        "sparse rows probed: {}",
         shifted.sparse_rows
     );
     run(
         &mut session,
-        "requêtes d'indexeur décalées de 1024 positions",
+        "indexer queries shifted by 1024 positions",
         index_rows,
         Watch::Selection,
         &|s, j| {
@@ -3814,12 +3808,12 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     run(
         &mut session,
-        "historique figé",
+        "frozen history",
         probe,
         Watch::Output,
         &|s, j| {
             if j > 0 {
-                s.mtp_truncate(0).expect("invariant: troncature");
+                s.mtp_truncate(0).expect("invariant: truncation");
             }
         },
         &plain,
@@ -3827,7 +3821,7 @@ fn n2_resident_mtp_head_matches_cpu() {
     let e_row = 8;
     run(
         &mut session,
-        "mauvais expert",
+        "wrong expert",
         e_row + 1,
         Watch::Output,
         &|s, j| {
@@ -3835,7 +3829,7 @@ fn n2_resident_mtp_head_matches_cpu() {
                 let set = &cpu.routing[e_row];
                 let outsider = (0..)
                     .find(|e| !set.contains(e))
-                    .expect("invariant: expert libre");
+                    .expect("invariant: free expert");
                 let mut wrong: Vec<u32> = set.iter().map(|&e| e as u32).collect();
                 wrong[0] = outsider as u32;
                 s.mtp_forced_routing = Some(wrong);
@@ -3845,16 +3839,16 @@ fn n2_resident_mtp_head_matches_cpu() {
     );
     run(
         &mut session,
-        "mauvais bloc",
+        "wrong block",
         b_row + 1,
         Watch::Output,
         &|s, j| {
             if j == b_row {
                 let blocks =
-                    trace_blocks(trace, b_row, keep, compress).expect("invariant: régime creux");
+                    trace_blocks(trace, b_row, keep, compress).expect("invariant: sparse regime");
                 let outsider = (0..)
                     .find(|b| !blocks.contains(b))
-                    .expect("invariant: bloc libre");
+                    .expect("invariant: free block");
                 let mut wrong: Vec<u32> = blocks.iter().map(|&b| b as u32).collect();
                 wrong[0] = outsider as u32;
                 wrong.sort_unstable();
@@ -3864,16 +3858,12 @@ fn n2_resident_mtp_head_matches_cpu() {
         &plain,
     );
 
-    // Reprise : point à `cp` lignes, trois drafts parasites qui complètent un
-    // bloc (`cp + 2` termine le bloc `(cp + 2) / 4`), restauration, puis
-    // continuation exacte jusqu'à `cp + 8`.
+    // Resume: point at `cp` rows, three stray drafts that complete a
+    // block (`cp + 2` finishes block `(cp + 2) / 4`), restore, then exact
+    // continuation up to `cp + 8`.
     session.reset().expect("invariant: reset");
     let cp = sparse_start - 2;
-    assert_eq!(
-        (cp + 2) % compress,
-        compress - 1,
-        "le bloc doit se compléter"
-    );
+    assert_eq!((cp + 2) % compress, compress - 1, "the block must complete");
     for j in 0..cp {
         session
             .mtp_step(
@@ -3882,11 +3872,9 @@ fn n2_resident_mtp_head_matches_cpu() {
                 false,
                 false,
             )
-            .expect("invariant: historique");
+            .expect("invariant: history");
     }
-    let checkpoint = session
-        .checkpoint(None)
-        .expect("invariant: point de reprise");
+    let checkpoint = session.checkpoint(None).expect("invariant: resume point");
     for j in cp..cp + 3 {
         let parasite = &h[(rows - 1 - j) * width..(rows - j) * width];
         session
@@ -3911,17 +3899,17 @@ fn n2_resident_mtp_head_matches_cpu() {
             golden_error(&step.hidden.expect("invariant: sortie"), cpu_row(j)),
         );
     }
-    // Draft enchaîné : entrée résidente (sortie du pas précédent) contre la
-    // même entrée relue sur l'hôte, au bit près.
-    // Copie réelle : le buffer de sortie de la session est réécrit par le pas
-    // hôte, un alias fausserait la comparaison.
+    // Chained draft: resident input (output of the previous step) against the
+    // same input read back on the host, bit for bit.
+    // Real copy: the session output buffer is overwritten by the host
+    // step, an alias would skew the comparison.
     let host_copy = read_f32_buffer(
         session
             .mtp_hidden_buffer()
-            .expect("invariant: sortie résidente"),
+            .expect("invariant: resident output"),
         width,
     )
-    .expect("invariant: relecture");
+    .expect("invariant: readback");
     let chained = metal::Device::system_default()
         .expect("invariant: device Metal")
         .new_buffer_with_data(
@@ -3929,18 +3917,16 @@ fn n2_resident_mtp_head_matches_cpu() {
             std::mem::size_of_val(host_copy.as_slice()) as u64,
             MTLResourceOptions::StorageModeShared,
         );
-    let before = session
-        .checkpoint(None)
-        .expect("invariant: point de reprise");
+    let before = session.checkpoint(None).expect("invariant: resume point");
     let token = next[cp + 8];
     let from_host = session
         .mtp_step(MtpInput::Host(&host_copy), token, false, true)
-        .expect("invariant: draft hôte");
+        .expect("invariant: host draft");
     session.restore(&before).expect("invariant: restauration");
     let from_buffer = session
         .mtp_step(MtpInput::Resident(&chained), token, false, true)
-        .expect("invariant: draft résident");
-    assert_eq!(from_host.argmax, from_buffer.argmax, "draft enchaîné");
+        .expect("invariant: resident draft");
+    assert_eq!(from_host.argmax, from_buffer.argmax, "chained draft");
     let bits = |v: Option<Vec<f32>>| -> Vec<u32> {
         v.expect("invariant: sortie")
             .iter()
@@ -3950,26 +3936,26 @@ fn n2_resident_mtp_head_matches_cpu() {
     assert_eq!(
         bits(from_host.hidden),
         bits(from_buffer.hidden),
-        "entrée résidente ≠ entrée hôte"
+        "resident input ≠ host input"
     );
-    eprintln!("reprise après drafts parasites : écart de sortie {resumed:.2e}");
+    eprintln!("resume after stray drafts: output gap {resumed:.2e}");
     assert!(
         within(resumed, ANCHORED_OUTPUT_TOL),
-        "continuation après reprise : {resumed:.2e}"
+        "continuation after resume: {resumed:.2e}"
     );
-    assert!(green, "N2 MTP résidente rouge");
+    assert!(green, "resident MTP N2 red");
 }
 
-/// Vérification en pas mono contre l'AR, au bit près : après un contexte de
-/// `P` tokens du golden N2 (`P` = 2046..2049, les quatre alignements modulo 4
-/// autour de l'entrée du régime creux), `verify(t_0..t_3)` doit rendre pour
-/// chaque ligne l'argmax et le résiduel hc avant mixer de l'AR (mêmes bits).
-/// Puis, pour chaque `k` de 0 à 3 : `accept(k)` suivi d'un pas sur un token
-/// divergent doit égaler l'AR `t_0..t_k` puis ce token (argmax et résiduels de
-/// toutes les couches) : le retour arrière (DeltaNet, KV, clés brutes, PLE)
-/// est exact. Une seconde vérification, ou un pas, avant `accept` est refusé.
+/// Single-row verification against AR, bit for bit: after a context of
+/// `P` tokens of the N2 golden (`P` = 2046..2049, the four alignments modulo 4
+/// around the sparse regime entry), `verify(t_0..t_3)` must return for
+/// each row the argmax and the hc residual before mixer of AR (same bits).
+/// Then, for each `k` from 0 to 3: `accept(k)` followed by a step on a
+/// divergent token must equal AR `t_0..t_k` then that token (argmax and residuals of
+/// all layers): the rollback (DeltaNet, KV, raw keys, PLE)
+/// is exact. A second verification, or a step, before `accept` is refused.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn resident_verify_rows_and_accept_match_ar_bitwise() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
@@ -3989,90 +3975,90 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
         .expect("invariant: session")
     };
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-    // Une seule session (deux copies des poids dépasseraient le plafond) : les
-    // références AR et les vérifications repartent du même point de reprise.
+    // A single session (two copies of the weights would exceed the ceiling): the
+    // AR references and the verifications restart from the same resume point.
     let mut session = open();
-    // Token divergent : différent de tous les tokens vérifiés.
+    // Divergent token: different from all verified tokens.
     let divergent = 13;
     for context in 2046..2050 {
         let tokens = &ids[context..context + rows];
         assert!(!tokens.contains(&divergent));
         session.reset().expect("invariant: reset");
         for &token in &ids[..context] {
-            session.replay(token).expect("invariant: rejeu");
+            session.replay(token).expect("invariant: replay");
         }
-        let base = session
-            .checkpoint(None)
-            .expect("invariant: point de reprise");
-        // Références AR : pas t_0..t_3 (résiduel avant mixer = sortie de la
-        // dernière couche), puis pour chaque k, t_0..t_k et le token divergent.
+        let base = session.checkpoint(None).expect("invariant: resume point");
+        // AR references: steps t_0..t_3 (residual before mixer = output of the
+        // last layer), then for each k, t_0..t_k and the divergent token.
         let mut want = Vec::new();
         for &token in tokens {
-            let step = session.step(token, false, true).expect("invariant: pas AR");
-            let layers = step.layers.expect("invariant: résiduels");
+            let step = session
+                .step(token, false, true)
+                .expect("invariant: AR step");
+            let layers = step.layers.expect("invariant: residuals");
             want.push((step.argmax, layers[layers.len() - 1].clone()));
         }
         let mut continuations = Vec::new();
         for k in 0..rows {
-            session.restore(&base).expect("invariant: reprise");
+            session.restore(&base).expect("invariant: resume");
             for &token in &tokens[..=k] {
                 session
                     .step(token, false, false)
-                    .expect("invariant: pas AR");
+                    .expect("invariant: AR step");
             }
-            let digest = session.state_digest().expect("invariant: état AR");
+            let digest = session.state_digest().expect("invariant: AR state");
             let step = session
                 .step(divergent, false, true)
                 .expect("invariant: continuation AR");
             continuations.push((
                 step.argmax,
-                step.layers.expect("invariant: résiduels"),
+                step.layers.expect("invariant: residuals"),
                 digest,
             ));
         }
         for (k, (argmax, reference, digest)) in continuations.iter().enumerate() {
-            session.restore(&base).expect("invariant: reprise");
-            let got = session.verify(tokens).expect("invariant: vérification");
+            session.restore(&base).expect("invariant: resume");
+            let got = session.verify(tokens).expect("invariant: verification");
             assert!(
                 session.verify(tokens).is_err(),
-                "seconde vérification acceptée"
+                "second verification accepted"
             );
             assert!(
                 session.step(tokens[0], false, false).is_err(),
-                "pas accepté en attente"
+                "step accepted while pending"
             );
             for (r, (row, (want_argmax, residual))) in got.iter().zip(&want).enumerate() {
-                assert_eq!(row.argmax, *want_argmax, "P {context}, ligne {r} : argmax");
+                assert_eq!(row.argmax, *want_argmax, "P {context}, row {r}: argmax");
                 assert_eq!(
                     bits(&row.residual),
                     bits(residual),
-                    "P {context}, ligne {r} : résiduel"
+                    "P {context}, row {r}: residual"
                 );
             }
-            assert!(session.accept(rows).is_err(), "acceptation hors bornes");
+            assert!(session.accept(rows).is_err(), "acceptance out of bounds");
             session.accept(k).expect("invariant: acceptation");
             assert_eq!(session.position(), context + k + 1);
-            // Oracle d'état direct : DeltaNet, préfixes KV et blocs poolés valides,
-            // clés brutes du bloc en cours, anneau, pas et contexte PLE.
+            // Direct state oracle: DeltaNet, KV prefixes and valid pooled blocks,
+            // raw keys of the current block, ring, step and PLE context.
             assert!(
-                session.state_digest().expect("invariant: état") == *digest,
-                "P {context}, k {k} : état après acceptation ≠ AR"
+                session.state_digest().expect("invariant: state") == *digest,
+                "P {context}, k {k}: state after acceptance ≠ AR"
             );
             let after = session
                 .step(divergent, false, true)
                 .expect("invariant: continuation");
             assert_eq!(after.argmax, *argmax, "P {context}, k {k} : argmax");
-            let layers = after.layers.expect("invariant: résiduels");
+            let layers = after.layers.expect("invariant: residuals");
             for (layer, (x, y)) in layers.iter().zip(reference).enumerate() {
-                assert_eq!(bits(x), bits(y), "P {context}, k {k}, couche {layer}");
+                assert_eq!(bits(x), bits(y), "P {context}, k {k}, layer {layer}");
             }
         }
-        eprintln!("vérification P {context} : 4 lignes et k = 0..3 identiques à l'AR");
+        eprintln!("verification P {context}: 4 rows and k = 0..3 identical to AR");
         if context != 2047 {
             continue;
         }
-        // Mutations (k = 1, P = 2047) : chacune doit écarter l'état ou les
-        // sorties de l'AR.
+        // Mutations (k = 1, P = 2047): each must move the state or the
+        // outputs away from AR.
         use super::session::VerifyMutation;
         for mutation in [
             VerifyMutation::CaptureNext,
@@ -4082,56 +4068,57 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
             VerifyMutation::AliasFirstRow,
             VerifyMutation::WrongResidual,
         ] {
-            session.restore(&base).expect("invariant: reprise");
+            session.restore(&base).expect("invariant: resume");
             session.verify_mutation = Some(mutation);
             let got = session
                 .verify(tokens)
-                .expect("invariant: vérification mutée");
-            session.accept(1).expect("invariant: acceptation mutée");
+                .expect("invariant: mutated verification");
+            session.accept(1).expect("invariant: mutated acceptance");
             session.verify_mutation = None;
             let rows_differ = got.iter().zip(&want).any(|(row, (argmax, residual))| {
                 row.argmax != *argmax || bits(&row.residual) != bits(residual)
             });
             let state_differs =
-                session.state_digest().expect("invariant: état") != continuations[1].2;
-            eprintln!("mutation {mutation:?} : sorties ≠ {rows_differ}, état ≠ {state_differs}");
+                session.state_digest().expect("invariant: state") != continuations[1].2;
+            eprintln!("mutation {mutation:?}: outputs ≠ {rows_differ}, state ≠ {state_differs}");
             assert!(
                 rows_differ || state_differs,
-                "mutation {mutation:?} non détectée"
+                "mutation {mutation:?} not detected"
             );
         }
-        // Échec d'encodage injecté sur la dernière ligne : rien n'est engagé.
-        session.restore(&base).expect("invariant: reprise");
-        let before = session.state_digest().expect("invariant: état");
+        // Encoding failure injected on the last row: nothing is committed.
+        session.restore(&base).expect("invariant: resume");
+        let before = session.state_digest().expect("invariant: state");
         session.fail_verify_row = Some(rows - 1);
-        assert!(session.verify(tokens).is_err(), "échec injecté ignoré");
+        assert!(session.verify(tokens).is_err(), "injected failure ignored");
         session.fail_verify_row = None;
         assert!(
-            session.state_digest().expect("invariant: état") == before,
-            "état modifié par une vérification non soumise"
+            session.state_digest().expect("invariant: state") == before,
+            "state modified by an unsubmitted verification"
         );
-        // Refus : pas d'acceptation sans vérification ; pendant une transaction,
-        // ni rejeu, ni pas MTP, ni point de reprise, ni reprise.
-        assert!(session.accept(0).is_err(), "acceptation sans vérification");
+        // Refusals: no acceptance without verification; during a transaction,
+        // no replay, no MTP step, no resume point, no resume.
+        assert!(
+            session.accept(0).is_err(),
+            "acceptance without verification"
+        );
         assert!(
             session.accept(usize::MAX).is_err(),
-            "acceptation hors bornes"
+            "acceptance out of bounds"
         );
-        assert!(session.verify(&[]).is_err(), "vérification vide");
+        assert!(session.verify(&[]).is_err(), "empty verification");
         assert!(
             session.verify(&[usize::MAX]).is_err(),
-            "token hors vocabulaire"
+            "token out of vocabulary"
         );
-        assert!(session.verify(&ids[..rows + 1]).is_err(), "trop de lignes");
-        session
-            .verify(&tokens[..2])
-            .expect("invariant: deux lignes");
-        assert!(session.replay(tokens[0]).is_err(), "rejeu en attente");
+        assert!(session.verify(&ids[..rows + 1]).is_err(), "too many rows");
+        session.verify(&tokens[..2]).expect("invariant: two rows");
+        assert!(session.replay(tokens[0]).is_err(), "replay while pending");
         assert!(
             session.checkpoint(None).is_err(),
-            "point de reprise en attente"
+            "resume point while pending"
         );
-        assert!(session.restore(&base).is_err(), "reprise en attente");
+        assert!(session.restore(&base).is_err(), "resume while pending");
         if session.mtp_rows().is_some() {
             assert!(
                 session
@@ -4142,44 +4129,42 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
                         false
                     )
                     .is_err(),
-                "pas MTP en attente"
+                "MTP step while pending"
             );
         }
-        session
-            .accept(0)
-            .expect("invariant: acceptation d'une ligne");
+        session.accept(0).expect("invariant: acceptance of one row");
         assert!(
-            session.state_digest().expect("invariant: état") == continuations[0].2,
-            "deux lignes, k = 0 : état ≠ AR"
+            session.state_digest().expect("invariant: state") == continuations[0].2,
+            "two rows, k = 0: state ≠ AR"
         );
-        // Une seule ligne : pas de capture ni de restauration.
-        session.restore(&base).expect("invariant: reprise");
-        let one = session.verify(&tokens[..1]).expect("invariant: une ligne");
-        assert_eq!(one[0].argmax, want[0].0, "une ligne : argmax");
+        // A single row: no capture or restore.
+        session.restore(&base).expect("invariant: resume");
+        let one = session.verify(&tokens[..1]).expect("invariant: one row");
+        assert_eq!(one[0].argmax, want[0].0, "one row: argmax");
         session.accept(0).expect("invariant: acceptation");
         assert!(
-            session.state_digest().expect("invariant: état") == continuations[0].2,
-            "une ligne : état ≠ AR"
+            session.state_digest().expect("invariant: state") == continuations[0].2,
+            "one row: state ≠ AR"
         );
-        // `reset` pendant une transaction la lève et rend la session utilisable.
-        session.verify(tokens).expect("invariant: vérification");
-        session.reset().expect("invariant: reset en attente");
+        // `reset` during a transaction lifts it and makes the session usable again.
+        session.verify(tokens).expect("invariant: verification");
+        session.reset().expect("invariant: pending reset");
         session
             .step(ids[0], false, false)
-            .expect("invariant: pas après reset");
+            .expect("invariant: step after reset");
     }
 }
 
-/// Identité stricte du décodage spéculatif MTP (pas mono) contre l'AR glouton :
-/// 8 prompts réels (golden N2 de 64, 512, 2040 et 3000 tokens, wikitext figé de
-/// 1024 et 2600 tokens, deux fichiers de code tokenisés) × 256 jetons, aux
-/// profondeurs 1, 2 et 3 : mêmes jetons, et mêmes résiduels avant mixer au bit
-/// près sur les positions engagées communes. Le prompt de 2040 tokens traverse
-/// 2047-2052 pendant la génération. Cas limites : drafts forcés faux (rejet
-/// total), jeton d'arrêt rencontré en cours de route, capacité atteinte en fin
-/// de génération. L'acceptation (jetons par cycle) est publiée.
+/// Strict identity of MTP speculative decoding (single-row steps) against greedy AR:
+/// 8 real prompts (N2 golden of 64, 512, 2040 and 3000 tokens, frozen wikitext of
+/// 1024 and 2600 tokens, two tokenized code files) × 256 tokens, at
+/// depths 1, 2 and 3: same tokens, and same residuals before mixer bit for bit
+/// on the common committed positions. The 2040-token prompt crosses
+/// 2047-2052 during generation. Edge cases: forced wrong drafts (total
+/// rejection), stop token met along the way, capacity reached at the end
+/// of generation. Acceptance (tokens per cycle) is published.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN, SARAGOSSA_FLASH_NEXT_CORPUS"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN, SARAGOSSA_FLASH_NEXT_CORPUS"]
 fn speculative_greedy_matches_ar_bitwise() {
     use super::session::MtpInput;
     use super::speculative::{
@@ -4195,7 +4180,7 @@ fn speculative_greedy_matches_ar_bitwise() {
     };
     let corpus = std::path::PathBuf::from(
         std::env::var_os("SARAGOSSA_FLASH_NEXT_CORPUS")
-            .expect("invariant: SARAGOSSA_FLASH_NEXT_CORPUS requis"),
+            .expect("invariant: SARAGOSSA_FLASH_NEXT_CORPUS required"),
     );
     let ids = n2_input_ids(std::path::Path::new(&golden));
     let wiki: Vec<usize> = std::fs::read(corpus.join("ids.u32"))
@@ -4211,10 +4196,10 @@ fn speculative_greedy_matches_ar_bitwise() {
                 .join("tests/fixtures/rowsexact")
                 .join(name),
         )
-        .expect("invariant: fixture de code");
+        .expect("invariant: code fixture");
         let ids: Vec<usize> = tokenizer
             .encode(text, false)
-            .expect("invariant: tokenisation")
+            .expect("invariant: tokenization")
             .get_ids()
             .iter()
             .map(|&t| t as usize)
@@ -4241,20 +4226,20 @@ fn speculative_greedy_matches_ar_bitwise() {
     .expect("invariant: session");
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
     let same = |label: &str, ar: &Generation, spec: &Generation| {
-        assert_eq!(spec.tokens, ar.tokens, "{label} : jetons");
-        // `residuals[i]` : résiduel de la position qui produit `tokens[i]`.
+        assert_eq!(spec.tokens, ar.tokens, "{label}: tokens");
+        // `residuals[i]`: residual of the position that produces `tokens[i]`.
         assert_eq!(
             spec.residuals.len(),
             ar.residuals.len(),
-            "{label} : résiduels"
+            "{label}: residuals"
         );
         for (i, (a, b)) in ar.residuals.iter().zip(&spec.residuals).enumerate() {
-            assert_eq!(bits(a), bits(b), "{label} : résiduel {i}");
+            assert_eq!(bits(a), bits(b), "{label}: residual {i}");
         }
     };
-    // Jetons, résiduels et état final du tronc (position, KV, DeltaNet, PLE)
-    // égaux à l'AR : le dernier jeton émis n'est consommé ni par l'un ni par
-    // l'autre.
+    // Tokens, residuals and final trunk state (position, KV, DeltaNet, PLE)
+    // equal to AR: the last emitted token is consumed by neither one nor the
+    // other.
     let check = |session: &mut FlashNextSession,
                  label: &str,
                  prompt: &[usize],
@@ -4264,63 +4249,63 @@ fn speculative_greedy_matches_ar_bitwise() {
                  options: &SpecOptions<'_>|
      -> Generation {
         let ar = generate_ar(session, prompt, budget, stop).expect("invariant: AR");
-        let ar_state = session.state_digest().expect("invariant: état AR");
+        let ar_state = session.state_digest().expect("invariant: AR state");
         let spec = generate_speculative(session, prompt, budget, depth, stop, options)
-            .expect("invariant: spéculatif");
+            .expect("invariant: speculative");
         same(label, &ar, &spec);
         assert!(
-            session.state_digest().expect("invariant: état") == ar_state,
-            "{label} : état final du tronc"
+            session.state_digest().expect("invariant: state") == ar_state,
+            "{label}: final trunk state"
         );
         spec
     };
     let started = std::time::Instant::now();
     for (label, prompt) in &prompts {
         let ar = generate_ar(&mut session, prompt, generated, &[]).expect("invariant: AR");
-        let ar_state = session.state_digest().expect("invariant: état AR");
+        let ar_state = session.state_digest().expect("invariant: AR state");
         for depth in 1..=3 {
             let spec = generate_speculative(&mut session, prompt, generated, depth, &[], &none)
-                .expect("invariant: spéculatif");
-            same(&format!("{label}, profondeur {depth}"), &ar, &spec);
+                .expect("invariant: speculative");
+            same(&format!("{label}, depth {depth}"), &ar, &spec);
             assert!(
-                session.state_digest().expect("invariant: état") == ar_state,
-                "{label}, profondeur {depth} : état final du tronc"
+                session.state_digest().expect("invariant: state") == ar_state,
+                "{label}, depth {depth}: final trunk state"
             );
             let cycles = spec.accepted.len().max(1);
             let per_cycle =
                 spec.accepted.iter().map(|k| k + 1).sum::<usize>() as f64 / cycles as f64;
             eprintln!(
-                "{label}, profondeur {depth} : identique ; {per_cycle:.2} jetons par cycle sur {cycles} cycles"
+                "{label}, depth {depth}: identical; {per_cycle:.2} tokens per cycle over {cycles} cycles"
             );
         }
     }
-    // Rejet total : chaque draft forcé faux.
+    // Total rejection: each draft forced wrong.
     let (_, prompt) = &prompts[1];
     let wrong = |_: usize, _: usize, _: usize, draft: usize| (draft + 1) % 1000;
     let forced = SpecOptions {
         overrides: Some(&wrong),
         ..SpecOptions::default()
     };
-    let spec = check(&mut session, "rejet total", prompt, 64, 3, &[], &forced);
-    // Un draft forcé peut retomber par hasard sur la cible : compte publié.
+    let spec = check(&mut session, "total rejection", prompt, 64, 3, &[], &forced);
+    // A forced draft may land on the target by chance: published count.
     eprintln!(
-        "rejet forcé : {} drafts acceptés sur {} cycles",
+        "forced rejection: {} drafts accepted over {} cycles",
         spec.accepted.iter().sum::<usize>(),
         spec.accepted.len()
     );
-    // Arrêt : jeton d'arrêt pris au milieu de la génération AR.
+    // Stop: stop token taken in the middle of the AR generation.
     let full = generate_ar(&mut session, prompt, 96, &[]).expect("invariant: AR");
     let stop = [full.tokens[40]];
-    let spec = check(&mut session, "arrêt", prompt, 96, 3, &stop, &none);
-    assert!(stop.contains(spec.tokens.last().expect("invariant: jetons")));
-    // Acceptation complète forcée (drafts = jetons AR) : chaque cycle se
-    // termine sur un draft accepté, y compris en fin de budget.
+    let spec = check(&mut session, "stop", prompt, 96, 3, &stop, &none);
+    assert!(stop.contains(spec.tokens.last().expect("invariant: tokens")));
+    // Forced full acceptance (drafts = AR tokens): each cycle
+    // ends on an accepted draft, including at the end of the budget.
     let reference = generate_ar(&mut session, prompt, 64, &[]).expect("invariant: AR");
     let oracle = |_: usize, emitted: usize, rank: usize, _: usize| {
         *reference
             .tokens
             .get(emitted + 1 + rank)
-            .expect("invariant: draft d'oracle dans la sortie AR")
+            .expect("invariant: oracle draft in the AR output")
     };
     let all = SpecOptions {
         overrides: Some(&oracle),
@@ -4329,15 +4314,15 @@ fn speculative_greedy_matches_ar_bitwise() {
     for budget in 2..=8 {
         let spec = check(
             &mut session,
-            &format!("acceptation complète, budget {budget}"),
+            &format!("full acceptance, budget {budget}"),
             prompt,
             budget,
             3,
             &[],
             &all,
         );
-        // Cycles attendus : 3 drafts acceptés tant que le budget le permet,
-        // le dernier cycle réduit à `restant − 2`, le dernier jeton émis seul.
+        // Expected cycles: 3 drafts accepted as long as the budget allows,
+        // the last cycle reduced to `remaining − 2`, the last token emitted alone.
         let mut expected = Vec::new();
         let mut left = budget;
         while left >= 2 {
@@ -4347,12 +4332,12 @@ fn speculative_greedy_matches_ar_bitwise() {
         }
         assert_eq!(spec.accepted, expected, "budget {budget} : acceptations");
     }
-    // Capacité : génération jusqu'à l'avant-dernière puis la dernière position.
+    // Capacity: generation up to the second-to-last then the last position.
     let (_, prompt) = &prompts[3];
     for budget in [capacity - prompt.len(), capacity - prompt.len() + 1] {
         check(
             &mut session,
-            &format!("capacité, budget {budget}"),
+            &format!("capacity, budget {budget}"),
             prompt,
             budget,
             3,
@@ -4362,22 +4347,22 @@ fn speculative_greedy_matches_ar_bitwise() {
         assert_eq!(
             session.mtp_rows(),
             Some(session.position() - 1),
-            "historique MTP en fin de génération"
+            "MTP history at the end of generation"
         );
     }
 
-    // Oracle de l'historique MTP : le D_1 de chaque cycle (position p) doit
-    // égaler le draft d'un rejeu séquentiel des paires AR vérifiées
-    // (h_j, x_{j+1}). Une troncature oubliée ou des paires bâties sur un mauvais
-    // résiduel laissent les jetons identiques (le tronc vérifie toujours) mais
-    // changent les drafts.
+    // MTP history oracle: the D_1 of each cycle (position p) must
+    // equal the draft of a sequential replay of the verified AR pairs
+    // (h_j, x_{j+1}). A forgotten truncation or pairs built on a wrong
+    // residual leave the tokens identical (the trunk always verifies) but
+    // change the drafts.
     let reference_drafts = |session: &mut FlashNextSession, sequence: &[usize]| -> Vec<usize> {
         session.reset().expect("invariant: reset");
         let mut drafts = Vec::with_capacity(sequence.len());
         for j in 0..sequence.len() - 1 {
             let row = session
                 .verify(&sequence[j..=j])
-                .expect("invariant: pas de référence");
+                .expect("invariant: reference step");
             session.accept(0).expect("invariant: acceptation");
             let step = session
                 .mtp_step(
@@ -4386,7 +4371,7 @@ fn speculative_greedy_matches_ar_bitwise() {
                     false,
                     false,
                 )
-                .expect("invariant: pas MTP de référence");
+                .expect("invariant: reference MTP step");
             drafts.push(step.argmax as usize);
         }
         drafts
@@ -4395,7 +4380,7 @@ fn speculative_greedy_matches_ar_bitwise() {
                         prompt: &[usize],
                         mutation: Option<SpecMutation>|
      -> (Generation, Vec<Option<usize>>) {
-        // D_1 par cycle : un cycle de fin de budget peut n'avoir aucun draft.
+        // D_1 per cycle: an end-of-budget cycle may have no draft.
         let seen = std::cell::RefCell::new(Vec::new());
         let record = |cycle: usize, _: usize, rank: usize, draft: usize| {
             if rank == 0 {
@@ -4413,7 +4398,7 @@ fn speculative_greedy_matches_ar_bitwise() {
             ..SpecOptions::default()
         };
         let out = generate_speculative(session, prompt, generated, 3, &[], &options)
-            .expect("invariant: spéculatif");
+            .expect("invariant: speculative");
         (out, seen.into_inner())
     };
     for index in [1, 6] {
@@ -4422,7 +4407,7 @@ fn speculative_greedy_matches_ar_bitwise() {
         let mut sequence = prompt.clone();
         sequence.extend_from_slice(&spec.tokens);
         let reference = reference_drafts(&mut session, &sequence);
-        // Position p du cycle c : p_0 = |prompt| − 1, p_{c+1} = p_c + 1 + k_c.
+        // Position p of cycle c: p_0 = |prompt| − 1, p_{c+1} = p_c + 1 + k_c.
         let mut p = prompt.len() - 1;
         let mut mismatches = 0;
         for (c, &k) in spec.accepted.iter().enumerate() {
@@ -4436,15 +4421,15 @@ fn speculative_greedy_matches_ar_bitwise() {
             p += 1 + k;
         }
         eprintln!(
-            "{label} : D_1 de {} cycles contre le rejeu des paires AR, {mismatches} écarts",
+            "{label}: D_1 of {} cycles against the replay of the AR pairs, {mismatches} gaps",
             spec.accepted.len()
         );
-        assert_eq!(mismatches, 0, "{label} : drafts ≠ historique AR");
+        assert_eq!(mismatches, 0, "{label}: drafts ≠ AR history");
         for mutation in [SpecMutation::NoTruncate, SpecMutation::StaleHistory] {
             let (mutated, drafts) = first_drafts(&mut session, prompt, Some(mutation));
             assert_eq!(
                 mutated.tokens, spec.tokens,
-                "{label} : jetons sous {mutation:?}"
+                "{label}: tokens under {mutation:?}"
             );
             let mut p = prompt.len() - 1;
             let mut mismatches = 0;
@@ -4458,34 +4443,34 @@ fn speculative_greedy_matches_ar_bitwise() {
                 );
                 p += 1 + k;
             }
-            eprintln!("{label}, mutation {mutation:?} : {mismatches} écarts de D_1");
+            eprintln!("{label}, mutation {mutation:?}: {mismatches} D_1 gaps");
             assert!(
                 mismatches > 0,
-                "{label} : mutation {mutation:?} non détectée"
+                "{label}: mutation {mutation:?} not detected"
             );
         }
     }
 
-    // Oracle d'état de l'historique MTP (KV, clés poolées et brutes) contre le
-    // rejeu séquentiel des paires AR, en régime dense (512) et creux (3000).
-    // Les drafts enchaînés écrivent l'anneau des clés brutes : sans
-    // restauration, un bloc est poolé avec la clé d'une ligne retirée.
+    // State oracle of the MTP history (KV, pooled and raw keys) against the
+    // sequential replay of the AR pairs, in dense (512) and sparse (3000) regimes.
+    // The chained drafts write the raw key ring: without
+    // restoration, a block is pooled with the key of a removed row.
     let mtp_state =
-        |session: &mut FlashNextSession| session.mtp_state_digest().expect("invariant: état MTP");
-    // Prompt creux : 64 jetons, pour que la mutation NoTruncate (lignes de
-    // drafts jamais retirées) tienne dans la capacité de la session.
+        |session: &mut FlashNextSession| session.mtp_state_digest().expect("invariant: MTP state");
+    // Sparse prompt: 64 tokens, so that the NoTruncate mutation (draft rows
+    // never removed) fits in the session capacity.
     for (index, budget) in [(1, generated), (3, 64)] {
         let (label, prompt) = &prompts[index];
         let spec = generate_speculative(&mut session, prompt, budget, 3, &[], &none)
-            .expect("invariant: spéculatif");
+            .expect("invariant: speculative");
         let state = mtp_state(&mut session);
         let mut sequence = prompt.clone();
         sequence.extend_from_slice(&spec.tokens);
-        // Le dernier jeton émis n'est pas consommé : l'historique s'arrête à
-        // la paire de l'avant-dernier.
+        // The last emitted token is not consumed: the history stops at
+        // the pair of the second-to-last.
         reference_drafts(&mut session, &sequence[..sequence.len() - 1]);
         let reference = mtp_state(&mut session);
-        assert!(state == reference, "{label} : état MTP ≠ rejeu séquentiel");
+        assert!(state == reference, "{label}: MTP state ≠ sequential replay");
         for mutation in [
             SpecMutation::NoRawRestore,
             SpecMutation::NoTruncate,
@@ -4496,17 +4481,17 @@ fn speculative_greedy_matches_ar_bitwise() {
                 ..SpecOptions::default()
             };
             generate_speculative(&mut session, prompt, budget, 3, &[], &options)
-                .expect("invariant: spéculatif muté");
+                .expect("invariant: mutated speculative");
             assert!(
                 mtp_state(&mut session) != reference,
-                "{label} : mutation {mutation:?} non détectée par l'état MTP"
+                "{label}: mutation {mutation:?} not detected by the MTP state"
             );
         }
-        eprintln!("{label} : état MTP égal au rejeu séquentiel, 3 mutations détectées");
+        eprintln!("{label}: MTP state equal to the sequential replay, 3 mutations detected");
     }
 
-    // Échec d'encodage de la vérification au 3ᵉ cycle, après les drafts :
-    // l'historique MTP revient à ses lignes vérifiées.
+    // Verification encoding failure at the 3rd cycle, after the drafts:
+    // the MTP history goes back to its verified rows.
     let (_, prompt) = &prompts[1];
     let failing = SpecOptions {
         fail_verify_cycle: Some(3),
@@ -4516,14 +4501,14 @@ fn speculative_greedy_matches_ar_bitwise() {
     assert_eq!(
         session.mtp_rows(),
         Some(session.position()),
-        "historique MTP après un échec de vérification"
+        "MTP history after a verification failure"
     );
-    // Échec de la reconstruction de l'historique après deux cycles d'acceptation
-    // complète : au cycle 2, l'historique propre a `|prompt| + 8` lignes et le
-    // tronc est à `|prompt| + 12`. Échec à la 2ᵉ paire sur un préfixe aligné
-    // (512), puis à la 3ᵉ sur un préfixe congru à 3 modulo 4 (515) : la
-    // reconstruction complète le bloc en cours et écrit une clé brute du bloc
-    // suivant avant d'échouer ; l'anneau doit être restauré.
+    // Failure of the history rebuild after two full-acceptance
+    // cycles: at cycle 2, the clean history has `|prompt| + 8` rows and the
+    // trunk is at `|prompt| + 12`. Failure at the 2nd pair on an aligned prefix
+    // (512), then at the 3rd on a prefix congruent to 3 modulo 4 (515): the
+    // rebuild completes the current block and writes a raw key of the next
+    // block before failing; the ring must be restored.
     for (length, pair) in [(512, 1), (515, 2)] {
         let prompt = &ids[..length];
         let reference = generate_ar(&mut session, prompt, 64, &[]).expect("invariant: AR");
@@ -4531,7 +4516,7 @@ fn speculative_greedy_matches_ar_bitwise() {
             *reference
                 .tokens
                 .get(emitted + 1 + rank)
-                .expect("invariant: draft d'oracle dans la sortie AR")
+                .expect("invariant: oracle draft in the AR output")
         };
         let failing = SpecOptions {
             overrides: Some(&oracle),
@@ -4540,34 +4525,26 @@ fn speculative_greedy_matches_ar_bitwise() {
         };
         let error = generate_speculative(&mut session, prompt, 64, 3, &[], &failing)
             .err()
-            .expect("invariant: échec injecté");
+            .expect("invariant: injected failure");
         assert!(
-            error.to_string().contains("injecté"),
-            "{length} : erreur inattendue {error}"
+            error.to_string().contains("injected"),
+            "{length}: unexpected error {error}"
         );
-        assert_eq!(
-            session.mtp_rows(),
-            Some(length + 8),
-            "{length} : lignes MTP"
-        );
-        assert_eq!(
-            session.position(),
-            length + 12,
-            "{length} : position du tronc"
-        );
+        assert_eq!(session.mtp_rows(), Some(length + 8), "{length}: MTP rows");
+        assert_eq!(session.position(), length + 12, "{length}: trunk position");
         let state = mtp_state(&mut session);
         let mut sequence = prompt.to_vec();
         sequence.extend_from_slice(&reference.tokens);
         reference_drafts(&mut session, &sequence[..=length + 8]);
         assert!(
             mtp_state(&mut session) == state,
-            "{length} : historique MTP après un échec de reconstruction"
+            "{length}: MTP history after a rebuild failure"
         );
     }
     let (_, prompt) = &prompts[1];
 
-    // Draft d'arrêt accepté : jeton d'arrêt = un D_1 accepté dont c'est la
-    // première occurrence dans la sortie.
+    // Accepted stop draft: stop token = an accepted D_1 of which this is the
+    // first occurrence in the output.
     let (spec, drafts) = first_drafts(&mut session, prompt, None);
     let mut emitted = 0;
     let mut accepted_stop = None;
@@ -4582,21 +4559,21 @@ fn speculative_greedy_matches_ar_bitwise() {
         }
         emitted += 1 + k;
     }
-    let stop = [accepted_stop.expect("invariant: un draft accepté en première occurrence")];
+    let stop = [accepted_stop.expect("invariant: an accepted draft at first occurrence")];
     check(
         &mut session,
-        "draft d'arrêt accepté",
+        "accepted stop draft",
         prompt,
         generated,
         3,
         &stop,
         &none,
     );
-    // Draft d'arrêt rejeté : un jeton jamais émis, imposé comme draft.
+    // Rejected stop draft: a never-emitted token, forced as a draft.
     let full = generate_ar(&mut session, prompt, 64, &[]).expect("invariant: AR");
     let never = (0..)
         .find(|t| !full.tokens.contains(t))
-        .expect("invariant: jeton libre");
+        .expect("invariant: free token");
     let stop = [never];
     let reject = |cycle: usize, _: usize, rank: usize, draft: usize| {
         if cycle == 2 && rank == 0 {
@@ -4611,19 +4588,19 @@ fn speculative_greedy_matches_ar_bitwise() {
     };
     let spec = check(
         &mut session,
-        "draft d'arrêt rejeté",
+        "rejected stop draft",
         prompt,
         64,
         3,
         &stop,
         &options,
     );
-    same("draft d'arrêt rejeté (sans arrêt)", &full, &spec);
-    // Profondeur nulle (AR pur) et budgets de 0 à 3 jetons.
+    same("rejected stop draft (without stop)", &full, &spec);
+    // Zero depth (pure AR) and budgets from 0 to 3 tokens.
     for (depth, budget) in [(0, 32), (3, 0), (3, 1), (3, 2), (3, 3)] {
         check(
             &mut session,
-            &format!("profondeur {depth}, budget {budget}"),
+            &format!("depth {depth}, budget {budget}"),
             prompt,
             budget,
             depth,
@@ -4633,20 +4610,20 @@ fn speculative_greedy_matches_ar_bitwise() {
     }
     assert!(generate_speculative(&mut session, prompt, 8, usize::MAX, &[], &none).is_err());
     eprintln!(
-        "identité spéculative : tout vert en {:.0} s",
+        "speculative identity: all green in {:.0} s",
         started.elapsed().as_secs_f64()
     );
 }
 
-/// Étape 6 D, mesure (2) : acceptation d'un draft restreint à un
-/// sous-vocabulaire, sur C à profondeur 3. Le sous-vocabulaire (les 32 000
-/// jetons les plus fréquents, ou tous les jetons vus, plus EOS) est choisi sur
-/// un corpus distinct des prompts d'évaluation : wikitext `corpus32k`,
-/// `code4k-2`, `code4k-3`, `chat-1` à `chat-6`. Évaluation : golden 512
-/// (prose) et `code4k-1` (code, 1024 jetons), 256 jetons, drafts pleins puis
-/// restreints ; identité à l'AR vérifiée. Publié sans porte.
+/// Step 6 D, measurement (2): acceptance of a draft restricted to a
+/// sub-vocabulary, on C at depth 3. The sub-vocabulary (the 32,000
+/// most frequent tokens, or all seen tokens, plus EOS) is chosen on a
+/// corpus distinct from the evaluation prompts: wikitext `corpus32k`,
+/// `code4k-2`, `code4k-3`, `chat-1` to `chat-6`. Evaluation: golden 512
+/// (prose) and `code4k-1` (code, 1024 tokens), 256 tokens, full drafts then
+/// restricted; identity to AR verified. Published without a gate.
 #[test]
-#[ignore = "mesure : poids réels, machine libre"]
+#[ignore = "measurement: real weights, idle machine"]
 fn measure_subvocab_draft_acceptance() {
     use super::speculative::{generate_ar, generate_speculative, Generation, SpecOptions};
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
@@ -4658,7 +4635,7 @@ fn measure_subvocab_draft_acceptance() {
     };
     let corpus = std::path::PathBuf::from(
         std::env::var_os("SARAGOSSA_FLASH_NEXT_CORPUS")
-            .expect("invariant: SARAGOSSA_FLASH_NEXT_CORPUS requis"),
+            .expect("invariant: SARAGOSSA_FLASH_NEXT_CORPUS required"),
     );
     let tokenizer =
         tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).expect("invariant: tokenizer");
@@ -4671,7 +4648,7 @@ fn measure_subvocab_draft_acceptance() {
         .expect("invariant: fixture");
         tokenizer
             .encode(text, false)
-            .expect("invariant: tokenisation")
+            .expect("invariant: tokenization")
             .get_ids()
             .iter()
             .map(|&t| t as usize)
@@ -4679,7 +4656,7 @@ fn measure_subvocab_draft_acceptance() {
     };
     let ckpt = Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint");
     let (vocab, eos) = (ckpt.config.vocab, ckpt.config.eos as usize);
-    // Fréquences sur le corpus distinct des prompts d'évaluation.
+    // Frequencies on the corpus distinct from the evaluation prompts.
     let mut counts = vec![0usize; vocab];
     let mut seen_tokens = 0usize;
     let wiki: Vec<usize> = std::fs::read(corpus.join("ids.u32"))
@@ -4710,7 +4687,7 @@ fn measure_subvocab_draft_acceptance() {
     }
     mask[eos] = true;
     let size = mask.iter().filter(|&&keep| keep).count();
-    eprintln!("sous-vocabulaire : {size} jetons ({seen_tokens} jetons de corpus)");
+    eprintln!("sub-vocabulary: {size} tokens ({seen_tokens} corpus tokens)");
 
     let ids = n2_input_ids(std::path::Path::new(&golden));
     let code = fixture("code4k-1.txt");
@@ -4743,13 +4720,13 @@ fn measure_subvocab_draft_acceptance() {
             &[],
             &SpecOptions::default(),
         )
-        .expect("invariant: spéculatif");
+        .expect("invariant: speculative");
         let sub = generate_speculative(&mut session, prompt, generated, 3, &[], &restricted)
-            .expect("invariant: spéculatif restreint");
-        assert_eq!(full.tokens, ar.tokens, "{label} : drafts pleins ≠ AR");
-        assert_eq!(sub.tokens, ar.tokens, "{label} : drafts restreints ≠ AR");
+            .expect("invariant: restricted speculative");
+        assert_eq!(full.tokens, ar.tokens, "{label}: full drafts ≠ AR");
+        assert_eq!(sub.tokens, ar.tokens, "{label}: restricted drafts ≠ AR");
         eprintln!(
-            "{label} : sortie AR couverte {covered}/{} ; profondeur 3 : {:.2} jetons par cycle (pleins), {:.2} (restreints)",
+            "{label}: AR output covered {covered}/{}; depth 3: {:.2} tokens per cycle (full), {:.2} (restricted)",
             ar.tokens.len(),
             per_cycle(&full),
             per_cycle(&sub)
@@ -4757,13 +4734,13 @@ fn measure_subvocab_draft_acceptance() {
     }
 }
 
-/// Débit du décodage spéculatif en pas mono (étape 6 C), publié sans porte :
-/// sans lignes, une vérification de R lignes coûte R pas du tronc, d'où un
-/// débit attendu sous l'AR. AR et spéculatif (profondeurs 1 à 3) alternés,
-/// 2 répétitions, 256 jetons après un prompt de prose (golden 512) puis de
-/// code (code4k-1, 1024 tokens) ; débit = jetons / durée après le prompt.
+/// Throughput of speculative decoding in single-row steps (step 6 C), published without a gate:
+/// without row kernels, a verification of R rows costs R trunk steps, hence an
+/// expected throughput below AR. AR and speculative (depths 1 to 3) alternated,
+/// 2 repetitions, 256 tokens after a prose prompt (golden 512) then
+/// code (code4k-1, 1024 tokens); throughput = tokens / duration after the prompt.
 #[test]
-#[ignore = "débit : poids réels, machine libre"]
+#[ignore = "throughput: real weights, idle machine"]
 fn bench_speculative_mono_vs_ar() {
     use super::speculative::{generate_ar, generate_speculative};
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
@@ -4783,7 +4760,7 @@ fn bench_speculative_mono_vs_ar() {
     .expect("invariant: fixture");
     let code: Vec<usize> = tokenizer
         .encode(code_text, false)
-        .expect("invariant: tokenisation")
+        .expect("invariant: tokenization")
         .get_ids()
         .iter()
         .take(1024)
@@ -4800,7 +4777,7 @@ fn bench_speculative_mono_vs_ar() {
         for repeat in 0..2 {
             let ar = generate_ar(&mut session, &prompt, generated, &[]).expect("invariant: AR");
             let ar_rate = ar.tokens.len() as f64 / ar.decode.as_secs_f64();
-            let mut line = format!("{label}, répétition {repeat} : AR {ar_rate:.1} tok/s");
+            let mut line = format!("{label}, repetition {repeat}: AR {ar_rate:.1} tok/s");
             for depth in 1..=3 {
                 let spec = generate_speculative(
                     &mut session,
@@ -4810,20 +4787,20 @@ fn bench_speculative_mono_vs_ar() {
                     &[],
                     &super::speculative::SpecOptions::default(),
                 )
-                .expect("invariant: spéculatif");
-                assert_eq!(spec.tokens, ar.tokens, "{label} : jetons");
+                .expect("invariant: speculative");
+                assert_eq!(spec.tokens, ar.tokens, "{label}: tokens");
                 let rate = spec.tokens.len() as f64 / spec.decode.as_secs_f64();
                 let per_cycle = spec.accepted.iter().map(|k| k + 1).sum::<usize>() as f64
                     / spec.accepted.len().max(1) as f64;
                 line += &format!(
-                    " ; d{depth} {rate:.1} tok/s ({per_cycle:.2} jetons/cycle, ×{:.2})",
+                    "; d{depth} {rate:.1} tok/s ({per_cycle:.2} tokens/cycle, ×{:.2})",
                     rate / ar_rate
                 );
             }
             eprintln!("{line}");
         }
     }
-    // Coût d'un pas MTP rapporté au pas AR (modèle de gain de l'étape 6 D).
+    // Cost of an MTP step relative to the AR step (gain model of step 6 D).
     let ar = generate_ar(&mut session, &ids[..512], 64, &[]).expect("invariant: AR");
     let t_ar = ar.decode.as_secs_f64() / ar.tokens.len() as f64;
     let h = vec![0.0_f32; session_width(&session)];
@@ -4832,38 +4809,38 @@ fn bench_speculative_mono_vs_ar() {
     for &token in &ids[..steps] {
         session
             .mtp_step(super::session::MtpInput::Host(&h), token, false, false)
-            .expect("invariant: pas MTP");
+            .expect("invariant: MTP step");
     }
     let t_mtp = started.elapsed().as_secs_f64() / steps as f64;
     eprintln!(
-        "pas AR {:.2} ms, pas MTP {:.2} ms : T_mtp/T_ar = {:.3}",
+        "AR step {:.2} ms, MTP step {:.2} ms: T_mtp/T_ar = {:.3}",
         t_ar * 1e3,
         t_mtp * 1e3,
         t_mtp / t_ar
     );
 }
 
-/// Profil de l'étape 6 D (sans porte, poids synthétiques) : pour chaque matmul
-/// du tronc Flash-Next à ses formes et bits réels, un lot de R lignes
-/// (R = 1..4) contre R pas mono, en mode normal puis en vérification greedy
-/// stricte. Publie l'exactitude au bit près de chaque ligne et
-/// ρ_brique(R) = durée du lot / durée d'un pas mono. Chaque command buffer lit
-/// des copies distinctes du poids (≥ 512 Mio, buffers GPU vérifiés distincts,
-/// une lecture par copie) pour mesurer depuis la DRAM comme le decode, et non
-/// depuis le SLC ; chauffe puis minimum de 3 ; débit mono publié en Go/s. Le
-/// hc Down de production (qmv split-K) est mesuré en mono à part. Le lm_head
-/// u6 (kernel argmax en lignes à part) est hors profil. Les experts sont
-/// mesurés isolément, témoins du kernel MoE fusionné du decode.
+/// Step 6 D profile (no gate, synthetic weights): for each matmul
+/// of the Flash-Next trunk at its real shapes and bits, a batch of R rows
+/// (R = 1..4) against R single-row steps, in normal mode then in strict
+/// greedy verification. Publishes the bit-exactness of each row and
+/// ρ_brick(R) = batch duration / duration of a single-row step. Each command buffer reads
+/// distinct copies of the weight (≥ 512 MiB, GPU buffers checked distinct,
+/// one read per copy) to measure from DRAM like decode, and not
+/// from the SLC; warm-up then minimum of 3; single-row throughput published in GB/s. The
+/// production hc Down (split-K qmv) is measured single-row separately. The u6
+/// lm_head (separate row argmax kernel) is outside the profile. The experts are
+/// measured in isolation, witnesses of the fused decode MoE kernel.
 #[test]
-#[ignore = "profil GPU : machine libre"]
+#[ignore = "GPU profile: idle machine"]
 fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
     use crate::metal_backend::{install_verify_greedy_scope, with_verify_strict_override};
     let Some(executor) = executor()? else {
         return Ok(());
     };
     let queue = executor.device().new_command_queue();
-    // (nom, sorties, entrées, bits, nombre par pas de tronc)
-    // bits 32 : poids dense f32, témoin (2× les octets) des linéaires bf16.
+    // (name, outputs, inputs, bits, count per trunk step)
+    // bits 32: dense f32 weight, witness (2× the bytes) of the bf16 linears.
     let shapes: [(&str, usize, usize, usize, usize); 15] = [
         ("attention q_proj (q + gate)", 12288, 2560, 8, 12),
         ("attention k/v_proj", 512, 2560, 8, 24),
@@ -4874,11 +4851,11 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
         ("hc Up", 10240, 320, 8, 96),
         ("expert gate/up (u4)", 640, 2560, 4, 960),
         ("expert down (u4)", 2560, 640, 4, 480),
-        ("expert partagé gate/up", 640, 2560, 8, 96),
-        ("expert partagé down", 2560, 640, 8, 48),
-        ("hc Down (split-K en mono)", 320, 10240, 8, 97),
-        ("indexeur index_qk_proj", 640, 2560, 8, 12),
-        ("routeur MoE (bf16)", 512, 2560, 32, 48),
+        ("shared expert gate/up", 640, 2560, 8, 96),
+        ("shared expert down", 2560, 640, 8, 48),
+        ("hc Down (split-K single-row)", 320, 10240, 8, 97),
+        ("indexer index_qk_proj", 640, 2560, 8, 12),
+        ("MoE router (bf16)", 512, 2560, 32, 48),
         ("DeltaNet in_proj_a/b (bf16)", 48, 2560, 32, 72),
     ];
     let run = |copies: usize,
@@ -4904,7 +4881,7 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
         } else {
             LinearWeight::AffineQuantized(affine_quantized(&mut rng, out_dim, in_dim, 0.05, bits)?)
         };
-        // Octets lus par pas : codes, plus échelles et biais bf16 par groupe.
+        // Bytes read per step: codes, plus bf16 scales and biases per group.
         let bytes = if bits == 32 {
             out_dim * in_dim * 4
         } else {
@@ -4943,7 +4920,7 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
                             .map(|_| ())
                     })
                 };
-                // Chauffe, puis minimum de 3 tours alternés mono / lots.
+                // Warm-up, then minimum of 3 alternating single-row / batch rounds.
                 for rows in 1..=4 {
                     timed(rows)?;
                 }
@@ -4955,14 +4932,14 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
                 }
                 let mono = best[1];
                 let mut line = format!(
-                    "{name} [{out_dim}×{in_dim}, u{bits}, ×{per_step}/pas] {} : mono {:.1} µs ({:.0} Go/s, {copies} copies)",
+                    "{name} [{out_dim}×{in_dim}, u{bits}, ×{per_step}/step] {}: single-row {:.1} µs ({:.0} GB/s, {copies} copies)",
                     if strict { "strict" } else { "normal" },
                     mono * 1e6,
                     bytes as f64 / mono / 1e9
                 );
                 for (rows, &batched) in best.iter().enumerate().skip(2) {
                     let out = zeros(&executor, rows * out_dim);
-                    // Exactitude : chaque ligne contre son pas mono.
+                    // Exactness: each row against its single-row step.
                     let command_buffer = queue.new_command_buffer();
                     let encoder = command_buffer.new_compute_command_encoder();
                     let singles: Vec<_> = (0..rows).map(|_| zeros(&executor, out_dim)).collect();
@@ -5002,8 +4979,8 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
             })?;
         }
     }
-    // hc Down de production : qmv u8 split-K de `encode_hc_mix` (même
-    // dispatch), mono ; la réduction des partiels reste dans le reste du pas.
+    // Production hc Down: split-K u8 qmv of `encode_hc_mix` (same
+    // dispatch), single-row; the reduction of the partials stays in the rest of the step.
     let kernels = FlashNextKernels::new(executor.device())?;
     let (out_dim, in_dim) = (320, 10_240);
     let mut rng = DeterministicF32::new(0x6e);
@@ -5028,7 +5005,7 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
         } = &weights[copy]
         else {
             return Err(InferError::Config(
-                "hc Down : poids non quantifié".to_string(),
+                "hc Down: unquantized weight".to_string(),
             ));
         };
         encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk);
@@ -5061,18 +5038,18 @@ fn profile_rows_matmuls_flash_next_shapes() -> Result<()> {
         best = best.min(run(copies, &encode)?);
     }
     eprintln!(
-        "hc Down de production (split-K) [{out_dim}×{in_dim}, u8, ×97/pas] : mono {:.1} µs ({:.0} Go/s, {copies} copies)",
+        "production hc Down (split-K) [{out_dim}×{in_dim}, u8, ×97/step]: single-row {:.1} µs ({:.0} GB/s, {copies} copies)",
         best * 1e6,
         bytes as f64 / best / 1e9
     );
     Ok(())
 }
 
-/// `copies` poids GPU distincts de même contenu que `linear`. Le cache de
-/// buffers est indexé par `weight_id` (affine, conservé par `clone`) et par
-/// adresse (dense) : chaque copie est un tenseur neuf, rendu avec ses buffers
-/// pour rester vivant pendant la mesure. Les adresses GPU sont vérifiées
-/// distinctes.
+/// `copies` distinct GPU weights with the same content as `linear`. The
+/// buffer cache is indexed by `weight_id` (affine, kept by `clone`) and by
+/// address (dense): each copy is a fresh tensor, returned with its buffers
+/// to stay alive during the measurement. The GPU addresses are checked
+/// distinct.
 fn distinct_weights(
     executor: &MetalExecutor,
     linear: &LinearWeight,
@@ -5120,14 +5097,14 @@ fn distinct_weights(
     let distinct: std::collections::HashSet<u64> = weights.iter().map(address).collect();
     if distinct.len() != copies {
         return Err(InferError::Metal(format!(
-            "profil : {} buffers distincts pour {copies} copies",
+            "profile: {} distinct buffers for {copies} copies",
             distinct.len()
         )));
     }
     Ok((linears, weights))
 }
 
-/// Largeur hc d'une session (oracles).
+/// hc width of a session (oracles).
 fn session_width(session: &FlashNextSession) -> usize {
     session.hc_width()
 }

@@ -1,8 +1,8 @@
-//! Référence CPU f32 sans cache pour le tronc Flash-Next et Qwen4-MoE.
+//! Uncached f32 CPU reference for the Flash-Next trunk and Qwen4-MoE.
 //!
-//! Chaque forward traite toute la séquence. La mini-fixture Flash-Next a un
-//! oracle Transformers ; le parcours Qwen4-MoE sert à comparer les mêmes
-//! identifiants et poids quantifiés entre moteurs.
+//! Each forward processes the whole sequence. The Flash-Next mini-fixture has a
+//! Transformers oracle; the Qwen4-MoE path compares the same token ids and
+//! quantized weights across engines.
 
 pub(crate) mod attention;
 mod forward;
@@ -10,10 +10,7 @@ pub(crate) mod math;
 mod moe;
 #[cfg_attr(
     not(test),
-    allow(
-        dead_code,
-        reason = "tête MTP : oracle des tests, chemin résident à l'étape 6 B"
-    )
+    allow(dead_code, reason = "MTP head: test oracle, resident path at step 6 B")
 )]
 mod mtp;
 pub(crate) mod ngram;
