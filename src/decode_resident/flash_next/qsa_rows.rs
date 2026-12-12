@@ -138,6 +138,39 @@ pub(super) struct QsaRowsScratch {
 }
 
 impl QsaRowsScratch {
+    /// f32 lengths of the buffers, in field order (shared with [`Self::bytes`]).
+    fn lengths(rows: usize, dims: QsaDecodeDims, idx: IndexerDims, capacity: usize) -> [usize; 11] {
+        let q_dim = dims.heads * dims.head_dim;
+        let kv_dim = dims.kv_heads * dims.head_dim;
+        let score_stride = capacity / idx.compress;
+        let max_blocks = sdpa_2pass_blocks(idx.keep * idx.compress + idx.compress - 1);
+        let slots = ATTENTION_ROWS.min(rows) * dims.heads * max_blocks;
+        [
+            rows * q_dim,
+            rows * q_dim,
+            rows * q_dim,
+            rows * kv_dim,
+            rows * q_dim,
+            rows * idx.heads * idx.head_dim,
+            rows * score_stride.max(1),
+            rows * idx.keep,
+            slots * dims.head_dim,
+            slots,
+            slots,
+        ]
+    }
+
+    /// Bytes [`Self::new`] allocates.
+    pub(super) fn bytes(
+        rows: usize,
+        dims: QsaDecodeDims,
+        idx: IndexerDims,
+        capacity: usize,
+    ) -> u64 {
+        let floats: usize = Self::lengths(rows, dims, idx, capacity).iter().sum();
+        (floats * std::mem::size_of::<f32>()) as u64
+    }
+
     pub(super) fn new(
         alloc: impl Fn(usize) -> Buffer,
         rows: usize,
@@ -145,25 +178,22 @@ impl QsaRowsScratch {
         idx: IndexerDims,
         capacity: usize,
     ) -> Self {
-        let q_dim = dims.heads * dims.head_dim;
-        let kv_dim = dims.kv_heads * dims.head_dim;
-        let score_stride = capacity / idx.compress;
-        let max_blocks = sdpa_2pass_blocks(idx.keep * idx.compress + idx.compress - 1);
-        let slots = ATTENTION_ROWS.min(rows) * dims.heads * max_blocks;
+        let [q_raw, gate, q_roped, k_roped, ctx, index_q, scores, selected, partials, sums, maxs] =
+            Self::lengths(rows, dims, idx, capacity).map(&alloc);
         Self {
-            q_raw: alloc(rows * q_dim),
-            gate: alloc(rows * q_dim),
-            q_roped: alloc(rows * q_dim),
-            k_roped: alloc(rows * kv_dim),
-            ctx: alloc(rows * q_dim),
-            index_q: alloc(rows * idx.heads * idx.head_dim),
-            scores: alloc(rows * score_stride.max(1)),
-            selected: alloc(rows * idx.keep),
-            partials: alloc(slots * dims.head_dim),
-            sums: alloc(slots),
-            maxs: alloc(slots),
-            score_stride,
-            max_blocks,
+            q_raw,
+            gate,
+            q_roped,
+            k_roped,
+            ctx,
+            index_q,
+            scores,
+            selected,
+            partials,
+            sums,
+            maxs,
+            score_stride: capacity / idx.compress,
+            max_blocks: sdpa_2pass_blocks(idx.keep * idx.compress + idx.compress - 1),
         }
     }
 }
