@@ -9,6 +9,10 @@ pieces with a power-of-two row prescale, affine factor per group in f32) is now
 the default inside that scope, from 32 rows and when the NA library is
 available (`metal_tensor`).
 
+The default chunk is 1024 rows (it was 16, below the 32-row minimum of the
+exact NA, so #451 changed nothing unless the chunk was raised). See "Chunk
+size" below.
+
 ## Switches
 
 | `SARAGOSSA_RUST_NA_EXACT` | row prefill | other paths |
@@ -17,7 +21,9 @@ available (`metal_tensor`).
 | `off` or `0` | off: bit identity with the replay | off |
 | `b` or `1`, `a`, `c` | that variant | that variant |
 
-`SARAGOSSA_RUST_NA_EXACT=off` is the kill switch. The replay identity test
+`SARAGOSSA_RUST_NA_EXACT=off` is the kill switch for the exact NA, and
+`SARAGOSSA_QWEN4_PREFILL_ROWS=16` restores the previous default chunk (no exact
+NA, replay bits). The replay identity test
 (`qwen4_prefill_rows_match_replay`) turns the exact NA off itself.
 
 ## Numerical gate: K2
@@ -51,8 +57,9 @@ of the exact NA, so `X` is `metal`.
 
 ## Cost
 
-Per-brick GPU profile of the 4k and 32k prefill at rows 256
-(`profile_qwen4_row_prefill`, same stack):
+Per-brick GPU profile of the 4k and 32k prefill with
+`SARAGOSSA_QWEN4_PREFILL_ROWS=256` (`profile_qwen4_row_prefill`, same stack;
+before the default chunk became 1024, these numbers needed that setting):
 
 | | 4k off | 4k b | 32k off | 32k b |
 |---|---|---|---|---|
@@ -61,3 +68,40 @@ Per-brick GPU profile of the 4k and 32k prefill at rows 256
 
 DeltaNet drops from 0.648 to 0.292 ms/token and the hyper-connections from
 0.381 to 0.235 at 4k; the routed MoE gather is not affected.
+
+## Chunk size
+
+Pre-registered comparison of 512, 1024 and 2048 rows against 256, on main
+f79d0637 with b by default (11-12 Dec 2026, M5 Max).
+
+- Identity with the NA off (`qwen4_prefill_rows_match_replay`, 256 to 2048
+  rows, `long` and `code` prompts): 0 differing state words, logits diff 0.
+- K2 with b: the teacher-forced logits of the four prompts are byte-equal at
+  256, 512, 1024 and 2048 rows, so the K2 table above holds at each size.
+  On `moyen`, `code` and `long` every chunk has at least 32 rows; `court`
+  stays under 32 and takes the row kernels at every size. In general a tail chunk under 32
+  rows takes the row kernels, so b is not bit-identical across chunk sizes.
+- Screening, one ABBA block each (prefill speed against 256 at 4096 / 32768
+  tokens): 512 1.044 / 1.056, 1024 1.050 / 1.060, 2048 1.028 / 1.060.
+- Paired bench, 1024 against 256 (frozen ABBA protocol, 6 blocks at 4096 and
+  4 at 32768, fresh runs):
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, 256 rows | 6.346 | 51.738 |
+| prefill s, 1024 rows | 6.053 | 48.758 |
+| speed (median of blocks) | 1.049 | 1.060 |
+| block range | 1.046-1.086 | 1.059-1.071 |
+| peak footprint, 256 → 1024 rows (GB) | 23.58 → 24.27 | 24.80 → 25.52 |
+| generated ids | identical | identical |
+
+Against the previous default (16 rows, no exact NA), one paired bench at 4096
+tokens (6 blocks): prefill 10.594 → 6.062 s, 1.75x (block range 1.742-1.759),
+peak footprint 23.34 → 24.27 GB, generated ids identical.
+
+Decode is unchanged within noise (0.9997 and 0.995). The prefill checks its
+row buffers and the executor's row scratch against the process memory guard
+first; if they do not fit, the chunk halves down to 16 rows, then the prefill
+fails with a memory guard error. The row buffers grow
+with the chunk; the QSA block scores are `rows × capacity / 4` f32, about
+268 MB at 1024 rows for a 256k context.
