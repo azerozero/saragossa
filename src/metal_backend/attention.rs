@@ -1814,7 +1814,10 @@ impl MetalExecutor {
         }
     }
 
-    fn encode_steel_causal_attention_prefill(
+    /// Encodes the Steel/NAX causal prefill attention when the shape, the
+    /// flags and the pipelines allow it; `Ok(false)` encodes nothing, so the
+    /// caller can fall back.
+    pub(crate) fn encode_steel_causal_attention_prefill(
         &self,
         encoder: &ComputeCommandEncoderRef,
         q_buffer: &BufferRef,

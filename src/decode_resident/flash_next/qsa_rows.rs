@@ -7,7 +7,8 @@
 //! norm + RoPE, K/V append, pooling of the blocks completed inside the chunk,
 //! index queries, block scores and top-k. The dense rows (every complete
 //! block kept) go through the row attention of the MTP verify
-//! (`encode_attention_decode_rows_chunked`). The sparse rows run an indexed
+//! (`encode_attention_decode_rows_chunked`), or the Steel f32 prefill kernel
+//! under the opt-in `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1` (not bit-exact). The sparse rows run an indexed
 //! twin of the split-K pass 1 that reads the selected K/V rows in place,
 //! with no gathered copy: same keys in the same order, same block count,
 //! hence the bits of the gathered attention. The state after a prefill is
@@ -22,7 +23,7 @@ use super::attention::{IndexerDims, IndexerState, IndexerWeights, QsaDecodeDims,
 use super::kernels::FlashNextKernels;
 use super::set_value;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
-use crate::metal_backend::{post_dispatch_barrier, MetalExecutor};
+use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, PrefillAttentionSpec};
 use crate::{InferError, Result};
 
 /// Indexed twin of `attention_decode_2pass_1_d256_f32` (decode arena), in the
@@ -218,6 +219,15 @@ pub(super) fn qsa_rows_enabled() -> bool {
     *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_QSA_ROWS", true))
 }
 
+/// Opt-in `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1`: the dense rows go through the
+/// Steel f32 causal prefill kernel instead of the row attention. Not
+/// bit-identical to the replay (another summation order), hence opt-in.
+pub(super) fn qsa_dense_steel_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_QSA_DENSE_STEEL", false))
+}
+
 impl QsaRowsLayer<'_> {
     /// Whether the batched core keeps the per-row bits for rows `[base,
     /// base + rows)`: f32 d256 KV with no window, sinks nor quantization, and
@@ -308,15 +318,7 @@ impl QsaRowsLayer<'_> {
                 kv_dim,
                 dense,
             )?;
-            self.kv.encode_attention_decode_rows_chunked(
-                encoder,
-                rows_kernels,
-                &scratch.q_roped,
-                &scratch.ctx,
-                dense,
-                None,
-                None,
-            )?;
+            self.encode_dense_attention(encoder, scratch, base, dense)?;
         }
         let sparse = rows - dense;
         if sparse > 0 {
@@ -337,6 +339,63 @@ impl QsaRowsLayer<'_> {
         }
         self.arena
             .encode_attn_gate(encoder, &scratch.ctx, &scratch.gate, gated, rows * q_dim)
+    }
+
+    /// Causal attention of the `dense` first rows (whose K/V are already
+    /// appended): Steel f32 prefill kernel when opted in and in scope, else
+    /// the row attention of the MTP verify.
+    fn encode_dense_attention(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        scratch: &QsaRowsScratch,
+        base: usize,
+        dense: usize,
+    ) -> Result<()> {
+        let dims = self.dims;
+        let spec = PrefillAttentionSpec {
+            seq: dense,
+            hidden_dim: dims.heads * dims.head_dim,
+            q_heads: dims.heads,
+            kv_heads: dims.kv_heads,
+            head_dim: dims.head_dim,
+            rope_dims: dims.head_dim,
+            rope_frequency_dim: dims.head_dim,
+            rope_theta: 0.0,
+            // Scale 1/sqrt(head_dim), as the row attention.
+            attn_scalar: dims.head_dim as f32,
+            window: None,
+            k_eq_v: false,
+            value_norm: false,
+            eps: 0.0,
+        };
+        // `Ok(false)` (Steel f32 pipeline missing, shape or length out of its
+        // scope) encodes nothing: the row attention below takes over.
+        if qsa_dense_steel_enabled() {
+            let (keys, values) = self.kv.dense_f32_buffers()?;
+            if self.executor.encode_steel_causal_attention_prefill(
+                encoder,
+                &scratch.q_roped,
+                keys,
+                values,
+                &scratch.ctx,
+                spec,
+                base + dense,
+                self.kv.capacity(),
+                None,
+                false,
+            )? {
+                return Ok(());
+            }
+        }
+        self.kv.encode_attention_decode_rows_chunked(
+            encoder,
+            self.arena.rows_kernels()?,
+            &scratch.q_roped,
+            &scratch.ctx,
+            dense,
+            None,
+            None,
+        )
     }
 
     /// Row twin of `encode_norm_rope`: `heads` heads per row, input row `r`
