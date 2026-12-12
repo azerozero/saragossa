@@ -1,15 +1,15 @@
-/// Oracle au bit du balayage top-k contre le chemin historique (kill-switch) :
-/// mêmes tokens sur des lignes avec ex aequo, zéros signés gagnants, -inf,
-/// +inf, NaN, -FLT_MAX, dernier bloc de 256 plus court que `top_k`, softcap,
-/// k = vocabulaire et plus de 32 groupes à fusionner. Le chemin réellement
-/// exécuté est vérifié par ligne : balayage si les logits (après softcap) sont
-/// réguliers, repli historique sinon, et une part significative des lignes
-/// doit tirer par le balayage.
+/// Bit-exact oracle of the top-k scan against the historical path (kill-switch):
+/// same tokens on rows with ties, winning signed zeros, -inf,
+/// +inf, NaN, -FLT_MAX, last 256-block shorter than `top_k`, softcap,
+/// k = vocabulary and more than 32 groups to merge. The path actually
+/// taken is checked per row: scan if the logits (after softcap) are
+/// regular, historical fallback otherwise, and a significant share of the rows
+/// must sample through the scan.
 #[test]
 fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let mut seed = 0x2545_F491_4F6C_DD1D_u64;
@@ -22,7 +22,7 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
     let rows = 3_usize;
     let (mut total_rows, mut scanned_rows, mut fallback_rows) = (0_usize, 0_usize, 0_usize);
     for case in 0..180_usize {
-        // 300 000 logits : 37 groupes de 8192, fusion au-delà des 32 voies.
+        // 300,000 logits: 37 groups of 8192, merge beyond the 32 lanes.
         let vocab = [300, 8192, 8193, 20_005, 248_320, 40, 257, 20, 300_000][case % 9];
         let mut logits: Vec<f32> = (0..vocab * rows)
             .map(|_| {
@@ -31,7 +31,7 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
                     0 => (raw % 5) as f32,
                     1 => (raw % 20_000) as f32 / 1000.0 - 10.0,
                     2 => (raw % 64) as f32 * 0.5 - 16.0,
-                    // Zéros signés en tête : le maximum est ±0.
+                    // Signed zeros first: the maximum is ±0.
                     3 => [-0.0, 0.0, -1.0, -2.5][(raw % 4) as usize],
                     _ => ((raw % 1000) as f32 / 125.0 - 4.0) * 3.0,
                 }
@@ -42,7 +42,7 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
                 *value = if next() % 2 == 0 { -0.0 } else { 0.0 };
             }
         }
-        // Valeurs spéciales sur la ligne 1 seulement.
+        // Special values on row 1 only.
         let special = case % 4;
         if special != 0 {
             for value in logits[vocab..2 * vocab].iter_mut() {
@@ -58,7 +58,7 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
                 logits[vocab + vocab / 2] = f32::INFINITY;
             }
         }
-        // k = vocabulaire une fois sur six.
+        // k = vocabulary one time in six.
         let top_k = if case % 6 == 5 {
             vocab.min(crate::metal_backend::MAX_SAMPLER_TOP_K)
         } else {
@@ -69,7 +69,7 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
         let softcap = (case % 7 == 0).then_some(30.0);
         let buffer = executor.upload_f32_buffer(&logits, "scan_oracle_logits")?;
         let states: Vec<u64> = (0..rows as u64).map(|row| next() ^ row).collect();
-        // Toutes les lignes dans un command buffer, comme la vérification DFlash.
+        // All rows in one command buffer, like the DFlash verification.
         let run = |scan: bool| -> Result<Vec<u32>> {
             crate::runtime_flags::with_sampler_topk_scan(scan, || {
                 let index = executor.new_u32_buffer(rows, "scan_oracle_index")?;
@@ -90,9 +90,13 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
                 crate::metal_backend::read_u32_buffer(&index, rows)
             })
         };
-        assert_eq!(run(true)?, run(false)?, "cas {case} vocab={vocab} k={top_k}");
-        // Chemin réellement pris, une ligne par command buffer : le drapeau
-        // `run` de scratch peut être réutilisé d'une ligne à l'autre.
+        assert_eq!(
+            run(true)?,
+            run(false)?,
+            "cas {case} vocab={vocab} k={top_k}"
+        );
+        // Path actually taken, one row per command buffer: the scratch
+        // `run` flag can be reused from one row to the next.
         let path = |row: usize, scan: bool| -> Result<Vec<u32>> {
             crate::runtime_flags::with_sampler_topk_scan(scan, || {
                 super::flags::with_private_scratch_override(false, || {
@@ -127,19 +131,22 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
             .map(|row| path(row, true))
             .collect::<Result<Vec<_>>>()?
             .concat();
-        assert!(path(0, false)?.is_empty(), "cas {case} : le kill-switch balaie");
+        assert!(
+            path(0, false)?.is_empty(),
+            "case {case}: the kill-switch scans"
+        );
         let eligible = vocab % 256 == 0 || vocab % 256 >= top_k;
         if !eligible {
-            assert!(flags.is_empty(), "cas {case} : balayage hors domaine");
+            assert!(flags.is_empty(), "case {case}: scan outside its domain");
             continue;
         }
-        assert_eq!(flags.len(), rows, "cas {case} : un balayage par ligne");
+        assert_eq!(flags.len(), rows, "case {case}: one scan per row");
         for (row, &flag) in flags.iter().enumerate() {
             let irregular = logits[row * vocab..(row + 1) * vocab].iter().any(|&raw| {
                 let value = softcap.map_or(raw, |cap| cap * (raw / cap).tanh());
                 !value.is_finite() || value == -f32::MAX
             });
-            assert_eq!(flag, u32::from(irregular), "cas {case} ligne {row}");
+            assert_eq!(flag, u32::from(irregular), "case {case} row {row}");
             total_rows += 1;
             scanned_rows += usize::from(flag == 0);
             fallback_rows += usize::from(flag == 1);
@@ -147,20 +154,20 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
     }
     assert!(
         scanned_rows * 2 > total_rows && fallback_rows > 20,
-        "balayage {scanned_rows}, repli {fallback_rows} sur {total_rows} lignes"
+        "scan {scanned_rows}, fallback {fallback_rows} out of {total_rows} rows"
     );
     Ok(())
 }
 
-/// Mesure du sampler GPU LLM sur un vocabulaire Qwen3.5 (248 320) : une ligne
-/// (decode AR) et 16 lignes (vérification DFlash), top-k 20 / top-p 0,95.
+/// Measures the GPU LLM sampler on a Qwen3.5 vocabulary (248,320): one row
+/// (AR decode) and 16 rows (DFlash verification), top-k 20 / top-p 0.95.
 /// `cargo test --release --all-features llm_sampler_bench -- --ignored --nocapture`
 #[test]
-#[ignore = "bench GPU, à lancer sous verrou"]
+#[ignore = "GPU bench, run under the lock"]
 fn llm_sampler_bench() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let vocab = 248_320_usize;
@@ -173,7 +180,7 @@ fn llm_sampler_bench() -> Result<()> {
         .collect();
     let buffer = executor.upload_f32_buffer(&logits, "bench_logits")?;
     let index = executor.new_u32_buffer(rows, "bench_index")?;
-    // Répartition : le kernel de blocs seul, 16 lignes.
+    // Breakdown: the block kernel alone, 16 rows.
     let partial_len = vocab.div_ceil(256) * 20;
     let partial_values = executor.private_f32_buffer(partial_len, "bench_pv")?;
     let partial_indices = executor.private_u32_buffer(partial_len, "bench_pi")?;
@@ -201,7 +208,10 @@ fn llm_sampler_bench() -> Result<()> {
         crate::metal_backend::commit_and_wait(cb)?;
         best = best.min(started.elapsed().as_secs_f64());
     }
-    println!("llm_sampler blocs_seuls rows={rows} us_par_ligne={:.1}", best * 1e6 / rows as f64);
+    println!(
+        "llm_sampler blocs_seuls rows={rows} us_par_ligne={:.1}",
+        best * 1e6 / rows as f64
+    );
     for (scan, top_k, top_p) in [(true, 20, 0.95), (false, 20, 0.95), (true, 0, 1.0)] {
         for n in [1_usize, rows] {
             let states: Vec<u64> = (0..n as u64).collect();

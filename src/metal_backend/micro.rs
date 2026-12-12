@@ -1,4 +1,4 @@
-//! Dispatch des poids à micro-échelles, sans matérialisation dense des poids.
+//! Dispatch of micro-scaled weights, without dense materialization of the weights.
 
 use super::*;
 use crate::{MicroMode, MicroQuantizedTensor};
@@ -17,13 +17,13 @@ impl MetalExecutor {
         let mut cache = self
             .qmvt_pipelines
             .lock()
-            .map_err(|_| InferError::Metal("cache micro empoisonné".into()))?;
+            .map_err(|_| InferError::Metal("micro cache poisoned".into()))?;
         if let Some(pipeline) = cache.get(name) {
             return Ok(pipeline.clone());
         }
-        // Le MLP fusionné calcule SwiGLU comme `swiglu_f32` : même texte, même
-        // mode fast-math que la bibliothèque principale. Le reste garde le mode
-        // précis exigé par les échelles extrêmes.
+        // The fused MLP computes SwiGLU like `swiglu_f32`: same source text, same
+        // fast-math mode as the main library. The rest keeps the precise mode
+        // required by extreme scales.
         let fast = name.starts_with("micro_gemm_gate_up_swiglu_");
         let slot = if fast {
             &self.micro_fast_library
@@ -32,7 +32,7 @@ impl MetalExecutor {
         };
         let mut library = slot
             .lock()
-            .map_err(|_| InferError::Metal("bibliothèque micro empoisonnée".into()))?;
+            .map_err(|_| InferError::Metal("micro library poisoned".into()))?;
         if library.is_none() {
             let source = format!(
                 "{}{}\n{}",
@@ -49,7 +49,7 @@ impl MetalExecutor {
         }
         let library = library
             .as_ref()
-            .ok_or_else(|| InferError::Metal("bibliothèque micro absente".into()))?;
+            .ok_or_else(|| InferError::Metal("micro library missing".into()))?;
         let pipeline = super::pipelines::pipeline(library, &self.device, name)?;
         cache.insert(name.to_owned(), pipeline.clone());
         Ok(pipeline)
@@ -60,8 +60,8 @@ impl MetalExecutor {
         weight: &MicroQuantizedTensor,
     ) -> Result<MicroWeightBuffers> {
         if let Some((packed, scales)) = weight.metal_views() {
-            // Poids adossé à la mémoire unifiée : les kernels lisent les mêmes
-            // buffers que la vue CPU, sans copie ni entrée de cache.
+            // Weights backed by unified memory: the kernels read the same
+            // buffers as the CPU view, with no copy and no cache entry.
             return Ok(MicroWeightBuffers {
                 packed: packed.clone(),
                 scales: scales.clone(),
@@ -70,8 +70,8 @@ impl MetalExecutor {
                 mode: weight.mode(),
             });
         }
-        // Les échelles U8 restent compactes ; le cache réutilise le stockage
-        // immuable des poids entre les tokens.
+        // U8 scales stay compact; the cache reuses the immutable weight
+        // storage across tokens.
         let scales = self.cached_buffer(
             MetalBufferSource::Micro {
                 weight_id: weight.weight_id(),
@@ -100,10 +100,10 @@ impl MetalExecutor {
         })
     }
 
-    /// Produit Metal avec codes micro-échelles conservés compacts.
+    /// Metal product with micro-scale codes kept compact.
     ///
     /// # Errors
-    /// Refuse les dimensions incompatibles ou une indisponibilité Metal/NAX.
+    /// Rejects incompatible dimensions or an unavailable Metal/NAX.
     pub fn matmul_rhs_t_micro(
         &self,
         input: &Tensor,
@@ -145,7 +145,7 @@ impl MetalExecutor {
         self.encode_micro_dispatch(encoder, lhs, output, batch, in_dim, weight, false)
     }
 
-    /// GEMM micro sur un lhs déjà en bf16 (`batch >= 16`, `in_dim % 64 == 0`).
+    /// Micro GEMM on an lhs already in bf16 (`batch >= 16`, `in_dim % 64 == 0`).
     pub(super) fn encode_micro_gemm_bf16(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -163,7 +163,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatch micro: buffers, formes et choix GEMM explicites"
+        reason = "micro dispatch: buffers, shapes and GEMM choices are explicit"
     )]
     fn encode_micro_dispatch(
         &self,
@@ -175,8 +175,8 @@ impl MetalExecutor {
         weight: &MicroWeightBuffers,
         use_gemm: bool,
     ) -> Result<usize> {
-        // QMV à quatre lignes par simdgroup : x lu une fois pour quatre lignes,
-        // sommes de chaque ligne inchangées (égal au bit).
+        // QMV with four rows per simdgroup: x is read once for four rows,
+        // per-row sums unchanged (bit-equal).
         let rows4 = !use_gemm && super::flags::micro_qmv_rows4_enabled();
         let kind = match (use_gemm, rows4) {
             (true, _) => "gemm",
@@ -224,9 +224,9 @@ impl MetalExecutor {
         Ok(weight.out_dim)
     }
 
-    /// Vrai si gate, up et down sont des poids micro du même mode éligibles au
-    /// MLP fusionné. `fast::exp` du kernel ne reproduit `swiglu_f32` que si
-    /// la bibliothèque principale est compilée en fast-math.
+    /// True if gate, up and down are micro weights of the same mode eligible for the
+    /// fused MLP. The kernel `fast::exp` only reproduces `swiglu_f32` if
+    /// the main library is compiled with fast-math.
     pub(super) fn fused_micro_mlp_supported(
         batch: usize,
         in_dim: usize,
@@ -251,7 +251,7 @@ impl MetalExecutor {
     /// `hidden = bf16(silu(lhs·gateᵀ) ⊙ lhs·upᵀ)`, lhs bf16 `[batch, in_dim]`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "MLP micro fusionné: buffers et formes explicites"
+        reason = "fused micro MLP: buffers and shapes are explicit"
     )]
     pub(super) fn encode_micro_gate_up_swiglu(
         &self,
@@ -297,7 +297,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "gather résident avec offsets, formes et échelle explicites"
+        reason = "resident gather with explicit offsets, shapes and scale"
     )]
     pub(super) fn encode_micro_embedding(
         &self,

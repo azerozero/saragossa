@@ -2781,7 +2781,10 @@ fn synthetic_flint_kl_reference_roundtrip() {
     let err = gpu
         .resident_reference_initial_logits(&gpu.empty_cache(), &hidden)
         .expect_err("invariant: resident arena required");
-    assert!(err.to_string().contains("sans arène résidente"), "{err}");
+    assert!(
+        err.to_string().contains("without a resident arena"),
+        "{err}"
+    );
     drop(cache);
     for (i, (prompt, n)) in [(&[1][..], 1), (&[1][..], 4), (&[1, 2, 3][..], 4)]
         .iter()
@@ -2830,14 +2833,14 @@ fn synthetic_flint_kl_reference_roundtrip() {
                 .expect_err("invariant: resident prefill required at record time");
             assert!(
                 err.to_string()
-                    .contains("prefill résident indisponible pour KL"),
+                    .contains("resident prefill unavailable for KL"),
                 "{err}"
             );
             let err = crate::devtools::kl_ref::compare(&gpu, &path)
                 .expect_err("invariant: resident prefill required at compare time");
             assert!(
                 err.to_string()
-                    .contains("prefill résident indisponible pour KL"),
+                    .contains("resident prefill unavailable for KL"),
                 "{err}"
             );
         });

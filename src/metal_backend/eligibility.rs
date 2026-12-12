@@ -1,11 +1,11 @@
-//! Prédicats d'éligibilité des chemins rapides Metal.
+//! Eligibility predicates of the Metal fast paths.
 
 use super::*;
 
 pub(super) fn ensure_biasless(linear: &Linear, label: &'static str) -> Result<()> {
     if linear.bias().is_some() {
         return Err(InferError::Config(format!(
-            "MoE Metal ne supporte pas les biais expert {label}"
+            "Metal MoE does not support expert biases {label}"
         )));
     }
     Ok(())
@@ -20,7 +20,7 @@ pub(super) fn dense_vector<'a>(
         [n] if *n == dim => Ok(tensor.data()),
         [1, n] if *n == dim => Ok(tensor.data()),
         shape => Err(InferError::Dimension(format!(
-            "{label} attendu [{dim}] ou [1,{dim}], reçu {shape:?}"
+            "{label} expected [{dim}] or [1,{dim}], got {shape:?}"
         ))),
     }
 }
@@ -29,7 +29,7 @@ pub(super) fn linear_out_dim(weight: &LinearWeight) -> Result<usize> {
     match weight.shape() {
         [out_dim, _] => Ok(*out_dim),
         shape => Err(InferError::Dimension(format!(
-            "poids Linear attendu rang 2, reçu {shape:?}"
+            "Linear weight expected rank 2, got {shape:?}"
         ))),
     }
 }
@@ -38,7 +38,7 @@ pub(super) fn linear_in_dim(weight: &LinearWeight) -> Result<usize> {
     match weight.shape() {
         [_, in_dim] => Ok(*in_dim),
         shape => Err(InferError::Dimension(format!(
-            "poids Linear attendu rang 2, reçu {shape:?}"
+            "Linear weight expected rank 2, got {shape:?}"
         ))),
     }
 }
@@ -52,7 +52,7 @@ pub(super) fn expect_linear_shape(
     match weight.shape() {
         [out_dim, in_dim] if *out_dim == expected_out && *in_dim == expected_in => Ok(()),
         shape => Err(InferError::Dimension(format!(
-            "{label}.weight attendu [{expected_out},{expected_in}], reçu {shape:?}"
+            "{label}.weight expected [{expected_out},{expected_in}], got {shape:?}"
         ))),
     }
 }
@@ -65,7 +65,7 @@ pub(super) fn expect_linear_in(
     match weight.shape() {
         [_, in_dim] if *in_dim == expected_in => Ok(()),
         shape => Err(InferError::Dimension(format!(
-            "{label}.weight entrée attendue {expected_in}, reçu {shape:?}"
+            "{label}.weight expected input {expected_in}, got {shape:?}"
         ))),
     }
 }
@@ -160,15 +160,15 @@ pub(super) fn can_use_fast_affine_qmv_u3(
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Kernel u4 gs64 à huit lignes (`affine_qmm8_fast_aligned_u4_gs64_f32`) pour les
-/// largeurs 3 à `qmm_na_min_batch() - 1` : les poids d'un bloc sont lus une fois
-/// pour huit lignes au lieu d'une fois par ligne (qmv répliqué). **Opt-in**
-/// (`SARAGOSSA_RUST_QMM8=1`), résultat négatif mesuré le 2026-10-16
-/// (`small_m_qmm_microbench`, M5 Max) : égal au qmv à quelques ULP mais environ
-/// trois fois le coût d'un qmv M=1 quelle que soit la largeur (chaque thread
-/// sérialise huit lignes de calcul), alors que le qmv répliqué est servi par le
-/// cache système ; en défaut il ramenait le decode D2 (3 lignes) de 50 à 30 tok/s.
-/// Un kernel « skinny » rentable passera par les unités matricielles.
+/// Eight-row u4 gs64 kernel (`affine_qmm8_fast_aligned_u4_gs64_f32`) for
+/// widths 3 to `qmm_na_min_batch() - 1`: the weights of a block are read once
+/// for eight rows instead of once per row (replicated qmv). **Opt-in**
+/// (`SARAGOSSA_RUST_QMM8=1`), negative result measured on 2026-10-16
+/// (`small_m_qmm_microbench`, M5 Max): equal to qmv within a few ULP but about
+/// three times the cost of an M=1 qmv whatever the width (each thread
+/// serializes eight rows of compute), while the replicated qmv is served by the
+/// system cache; as a default it brought decode D2 (3 rows) from 50 down to 30 tok/s.
+/// A profitable "skinny" kernel will go through the matrix units.
 pub(super) fn can_use_fast_affine_qmm8_buffers(
     batch: usize,
     in_dim: usize,
@@ -199,25 +199,25 @@ pub(super) fn can_use_fast_affine_qmm8(
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// GEMM « skinny » u2/u3/u4 gs64 sur unités matricielles (`gemm_nax_skinny_u4_x2`
-/// et ses variantes u2/u3 en x2, `na_gemm.metal`) pour les largeurs de [`SkinnyPolicy::min_batch`] à
-/// `qmm_na_min_batch() - 1` (vérification spéculative large) : les poids d'une
-/// tuile sont dé-quantifiés une fois pour seize lignes au lieu d'un qmv par ligne.
-/// Mesuré le 2026-10-16 (M5 Max, `small_m_qmm_microbench`) : gate/up M=8 0,19 ms
-/// contre 0,30 en qmv répliqué, lm_head 2,4 contre 4,4 ; rentable dès 5 lignes
-/// contre le qmv répliqué. In u4 the exact qmv-T beats it at 5-6 rows, so the u4
-/// floor is 7 (see [`SkinnyPolicy::min_batch`]). Le défaut D2 fusionné
-/// (3 lignes) n'est pas concerné. Variantes (`SARAGOSSA_RUST_QMM_SKINNY_KERNEL`,
-/// voir [`SkinnyKernel`]) : `x2` par défaut (q brut exact × A hi+lo, deux MMA,
-/// échelle et biais par groupe en f32), `x3` (A et B scindés en bf16 hi+lo, trois
-/// MMA) et `bf16` (un seul MMA, gate/up 0,14 ms, lm_head 1,8, écart 5e-3). Contre
-/// une référence f64 (formes du Qwen 27B), x2 reste à 2-3e-6 de l'échelle et x3 à
-/// 5-6e-6, y compris en régime d'annulation (`s·q + b ≈ 0`) ; sorties greedy
-/// identiques (DFlash et MTP+lookup, prompts code et prose 4k, 400 tokens, deux
-/// essais). Mesuré le 2026-10-31 (M5 Max, code 4k) : vérification à 8 lignes de
-/// 66-72 à 61-62 ms, à 16 lignes de 94-96 à 89-90 ms.
-/// `SARAGOSSA_RUST_QMM_SKINNY=0` rétablit le qmv répliqué. Exclu en vérification
-/// greedy stricte, où il n'est pas exact.
+/// "Skinny" u2/u3/u4 gs64 GEMM on matrix units (`gemm_nax_skinny_u4_x2`
+/// and its u2/u3 variants in x2, `na_gemm.metal`) for widths from [`SkinnyPolicy::min_batch`] to
+/// `qmm_na_min_batch() - 1` (wide speculative verification): the weights of a
+/// tile are dequantized once for sixteen rows instead of one qmv per row.
+/// Measured on 2026-10-16 (M5 Max, `small_m_qmm_microbench`): gate/up M=8 0.19 ms
+/// against 0.30 in replicated qmv, lm_head 2.4 against 4.4; profitable from 5 rows
+/// against the replicated qmv. In u4 the exact qmv-T beats it at 5-6 rows, so the u4
+/// floor is 7 (see [`SkinnyPolicy::min_batch`]). The fused D2 default
+/// (3 rows) is not concerned. Variants (`SARAGOSSA_RUST_QMM_SKINNY_KERNEL`,
+/// see [`SkinnyKernel`]): `x2` by default (exact raw q × A hi+lo, two MMAs,
+/// scale and bias per group in f32), `x3` (A and B split into bf16 hi+lo, three
+/// MMAs) and `bf16` (a single MMA, gate/up 0.14 ms, lm_head 1.8, gap 5e-3). Against
+/// an f64 reference (Qwen 27B shapes), x2 stays at 2-3e-6 of the scale and x3 at
+/// 5-6e-6, including in the cancellation regime (`s·q + b ≈ 0`); identical greedy
+/// outputs (DFlash and MTP+lookup, code and prose 4k prompts, 400 tokens, two
+/// runs). Measured on 2026-10-31 (M5 Max, code 4k): 8-row verification from
+/// 66-72 to 61-62 ms, 16-row from 94-96 to 89-90 ms.
+/// `SARAGOSSA_RUST_QMM_SKINNY=0` restores the replicated qmv. Excluded in strict
+/// greedy verification, where it is not exact.
 pub(super) fn can_use_qmm_skinny_buffers(
     batch: usize,
     in_dim: usize,
@@ -237,22 +237,22 @@ pub(super) fn can_use_qmm_skinny_buffers(
         && out_dim.is_multiple_of(32)
 }
 
-/// Largeur maximale servie par le qmv-T (instances `r3` à `r16` de
-/// `kernels.metal`, `r16` en variante device seule) ; au-delà, le mode strict
-/// exclut le skinny et les GEMM NA et garde le qmv répliqué, exact aussi.
+/// Maximum width served by qmv-T (instances `r3` to `r16` of
+/// `kernels.metal`, `r16` as a device-only variant); beyond it, strict mode
+/// excludes the skinny and NA GEMMs and keeps the replicated qmv, also exact.
 pub(super) const QMVT_MAX_BATCH: usize = 16;
 
-/// qmv-T u4 gs64 exact (`affine_qmvt_*`) : en vérification greedy stricte de 3
-/// à [`QMVT_MAX_BATCH`] lignes, et hors strict sous le seuil du skinny
-/// ([`qmvt_small_enabled`]). Il prend la place du skinny,
-/// du qmm8 et du qmv répliqué ; chaque ligne rend les bits du qmv mono.
-/// Mesuré le 2026-11-05 (M5 Max, formes 27B, R = 9) : gate 0,251 ms, down
-/// 0,284 ms, lm_head 3,9 ms, contre 0,19 / 0,21 / 2,1 en skinny et 0,36 /
-/// 0,38 / 5,7 en qmv répliqué.
+/// Exact u4 gs64 qmv-T (`affine_qmvt_*`): in strict greedy verification from 3
+/// to [`QMVT_MAX_BATCH`] rows, and outside strict mode below the skinny threshold
+/// ([`qmvt_small_enabled`]). It takes the place of the skinny,
+/// qmm8 and replicated qmv; each row returns the bits of the single-row qmv.
+/// Measured on 2026-11-05 (M5 Max, 27B shapes, R = 9): gate 0.251 ms, down
+/// 0.284 ms, lm_head 3.9 ms, against 0.19 / 0.21 / 2.1 in skinny and 0.36 /
+/// 0.38 / 5.7 in replicated qmv.
 ///
-/// `prefer_fast_affine` : même règle que le qmv mono (`FastQmvU4` sous
-/// `fast_affine_qmv_enabled(out_dim) || prefer_fast_affine`) ; quand le mono
-/// quitte le qmv rapide (`SARAGOSSA_RUST_QMV_FAST`), le qmv-T aussi.
+/// `prefer_fast_affine`: same rule as the single-row qmv (`FastQmvU4` under
+/// `fast_affine_qmv_enabled(out_dim) || prefer_fast_affine`); when the single-row
+/// leaves the fast qmv (`SARAGOSSA_RUST_QMV_FAST`), qmv-T does too.
 pub(super) fn can_use_qmvt_buffers(
     batch: usize,
     in_dim: usize,
@@ -270,19 +270,19 @@ pub(super) fn can_use_qmvt_buffers(
         && SkinnyPolicy::current().serves_qmvt_rows(batch, bits, super::verify_strict_active())
 }
 
-/// qmv-T hors mode strict pour les largeurs sous le skinny (3-4 lignes : la
-/// vérification MTP à profondeur 2) : sans lui, ces lignes passent par le qmv
-/// répliqué, qui relit le poids une fois par ligne. Mêmes bits que le qmv mono,
-/// comme le qmv répliqué qu'il remplace. Kill-switch `SARAGOSSA_RUST_QMVT_SMALL=0`.
+/// qmv-T outside strict mode for widths below the skinny (3-4 rows: the
+/// MTP verification at depth 2): without it, these rows go through the
+/// replicated qmv, which rereads the weight once per row. Same bits as the single-row qmv,
+/// like the replicated qmv it replaces. Kill-switch `SARAGOSSA_RUST_QMVT_SMALL=0`.
 pub(super) fn qmvt_small_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_QMVT_SMALL", true))
 }
 
-/// qmv u3/u5/u6 en R lignes (`affine_qmv_fast_rows_u*_gs64_f32_r*`) dès 3 lignes
-/// servies par le qmv aligné : vérification MTP/DFlash (u5/u6 n'ont pas de
-/// skinny), mode strict et replis du prefill. Mêmes bits que le qmv mono.
-/// Kill-switch `SARAGOSSA_RUST_QMV_ROWS=0` (qmv répliqué).
+/// u3/u5/u6 qmv in R rows (`affine_qmv_fast_rows_u*_gs64_f32_r*`) from 3 rows
+/// served by the aligned qmv: MTP/DFlash verification (u5/u6 have no
+/// skinny), strict mode and prefill fallbacks. Same bits as the single-row qmv.
+/// Kill-switch `SARAGOSSA_RUST_QMV_ROWS=0` (replicated qmv).
 pub(super) fn qmv_rows_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_QMV_ROWS", true))
@@ -324,28 +324,28 @@ pub(super) fn qmm_skinny_enabled() -> bool {
     *ENABLED.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_QMM_SKINNY", true))
 }
 
-/// Variante du GEMM skinny u4 gs64 (`na_gemm.metal`).
+/// Variant of the u4 gs64 skinny GEMM (`na_gemm.metal`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SkinnyKernel {
-    /// Un seul MMA bf16 : rapide, mais fait diverger le greedy du tronc.
+    /// A single bf16 MMA: fast, but makes the trunk greedy diverge.
     Bf16,
-    /// A et B déquantifié scindés hi+lo, trois MMA.
+    /// A and dequantized B split into hi+lo, three MMAs.
     X3,
-    /// q brut exact × A hi+lo, deux MMA, échelle et biais par groupe en f32.
+    /// Exact raw q × A hi+lo, two MMAs, scale and bias per group in f32.
     X2,
 }
 
-/// Variante précise par défaut quand ni l'environnement ni une portée ne la fixent.
+/// Precise variant by default when neither the environment nor a scope sets it.
 const SKINNY_PRECISE_DEFAULT: SkinnyKernel = SkinnyKernel::X2;
 
 thread_local! {
-    // Forçage local de la variante skinny (drafter DFlash en bf16 : ses sorties ne
-    // sont que des propositions, la vérification garantit la parité ; le tronc
-    // garde une variante précise car bf16 fait diverger le greedy).
+    // Local override of the skinny variant (DFlash drafter in bf16: its outputs
+    // are only proposals, verification guarantees parity; the trunk
+    // keeps a precise variant because bf16 makes the greedy diverge).
     static SKINNY_OVERRIDE: Cell<Option<SkinnyKernel>> = const { Cell::new(None) };
 }
 
-/// Garde RAII restaurant le choix précédent du kernel skinny à sa sortie de portée.
+/// RAII guard restoring the previous skinny kernel choice on scope exit.
 #[cfg(any(feature = "devtools", test))]
 pub(crate) struct SkinnyBf16ScopeGuard(Option<SkinnyKernel>);
 
@@ -356,9 +356,9 @@ impl Drop for SkinnyBf16ScopeGuard {
     }
 }
 
-/// Force le kernel skinny bf16 (`enabled`) ou la variante précise (`!enabled` :
-/// `x2`/`x3` de `SARAGOSSA_RUST_QMM_SKINNY_KERNEL`, sinon le défaut) pour les
-/// matmuls encodés sur ce thread tant que la garde vit.
+/// Forces the bf16 skinny kernel (`enabled`) or the precise variant (`!enabled`:
+/// `x2`/`x3` from `SARAGOSSA_RUST_QMM_SKINNY_KERNEL`, otherwise the default) for the
+/// matmuls encoded on this thread while the guard lives.
 #[cfg(any(feature = "devtools", test))]
 pub(crate) fn install_qmm_skinny_bf16_scope(enabled: bool) -> SkinnyBf16ScopeGuard {
     let kernel = if enabled {
@@ -369,7 +369,7 @@ pub(crate) fn install_qmm_skinny_bf16_scope(enabled: bool) -> SkinnyBf16ScopeGua
     install_qmm_skinny_kernel_scope(kernel)
 }
 
-/// Force une variante skinny sur ce thread (tests de précision croisés).
+/// Forces a skinny variant on this thread (cross-precision tests).
 #[cfg(any(feature = "devtools", test))]
 pub(super) fn install_qmm_skinny_kernel_scope(kernel: SkinnyKernel) -> SkinnyBf16ScopeGuard {
     SKINNY_OVERRIDE.with(|slot| SkinnyBf16ScopeGuard(slot.replace(Some(kernel))))
@@ -403,11 +403,11 @@ thread_local! {
     static QMM_SKINNY_MIN_BATCH_TEST_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Force le seuil du skinny sur ce thread le temps de `run` (oracles : même lot
-/// en qmv répliqué, comparé en bits).
+/// Forces the skinny threshold on this thread for the duration of `run` (oracles: same batch
+/// in replicated qmv, compared in bits).
 #[cfg(test)]
 pub(crate) fn with_qmm_skinny_min_batch_override<R>(min: usize, run: impl FnOnce() -> R) -> R {
-    /// Rétablit le réglage précédent, panique comprise.
+    /// Restores the previous setting, including on panic.
     struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -583,7 +583,7 @@ pub(super) fn can_use_fast_affine_qmv_u8(
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Vérifie l'éligibilité d'un poids u8 gs64 au qmv aligné 64.
+/// Checks the eligibility of a u8 gs64 weight for the 64-aligned qmv.
 pub(super) fn can_use_fast_affine_qmv_u8_align64(
     batch: usize,
     in_dim: usize,
@@ -601,7 +601,7 @@ pub(super) fn can_use_fast_affine_qmv_u8_align64(
     ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Vérifie l'éligibilité d'un poids u4 gs64 au qmv aligné 64.
+/// Checks the eligibility of a u4 gs64 weight for the 64-aligned qmv.
 pub(super) fn can_use_fast_affine_qmv_u4_align64(
     batch: usize,
     in_dim: usize,
@@ -619,9 +619,9 @@ pub(super) fn can_use_fast_affine_qmv_u4_align64(
     ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Prédicat du GEMM NA tuilé à dé-quant fusionnée : A bf16, B u8 staged en
-/// threadgroup bf16 par tuile BM=BN=BK=64. Opt-in, car le gain dépend du trafic
-/// poids et les résultats suivent l'ordre d'accumulation tuilé.
+/// Predicate of the tiled NA GEMM with fused dequantization: bf16 A, u8 B staged in
+/// bf16 threadgroup memory per BM=BN=BK=64 tile. Opt-in, because the gain depends on weight
+/// traffic and the results follow the tiled accumulation order.
 pub(super) fn can_use_qmm_na_fused_tiled_u8_buffers(
     batch: usize,
     in_dim: usize,
@@ -654,20 +654,20 @@ pub(super) fn can_use_qmm_na_fused_tiled_u8(
     ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Plancher par défaut de `in_dim` et `out_dim` pour le GEMM NA u4 gs64.
+/// Default floor of `in_dim` and `out_dim` for the u4 gs64 NA GEMM.
 pub(super) const QMM_NA_U4_DEFAULT_MIN_DIM: usize = 2048;
 
-/// Plancher abaissé pour flint. Les formes entre ce plancher et le défaut
-/// passent par le bf16×3, plus précis que le GEMM bf16 qui sert au-delà.
+/// Lowered floor for flint. The shapes between this floor and the default
+/// go through bf16×3, more precise than the bf16 GEMM that serves beyond.
 pub(super) const QMM_NA_U4_FLINT_MIN_DIM: usize = 512;
 
-/// Variante 4-bit gs64 du GEMM NA tuilé. Le chemin reste borné aux grandes
-/// projections denses (`min_dim` = [`QMM_NA_U4_DEFAULT_MIN_DIM`]) : les petites
-/// projections shared-expert de Qwen divergent en oracle greedy avec
-/// l'accumulation bf16 tensor-core ; elles gardent le qmv f32, sauf sur les
-/// Qwen MoE où le bf16×4 les sert (KL corpus dans le bruit). Le plancher est porté
-/// par l'executor parce que flint partage ces formes avec Qwen : seule
-/// l'identité du modèle, validée par ses propres oracles, peut l'abaisser.
+/// 4-bit gs64 variant of the tiled NA GEMM. The path stays bounded to large
+/// dense projections (`min_dim` = [`QMM_NA_U4_DEFAULT_MIN_DIM`]): the small
+/// Qwen shared-expert projections diverge in the greedy oracle with
+/// bf16 tensor-core accumulation; they keep the f32 qmv, except on
+/// Qwen MoE where bf16×4 serves them (corpus KL within noise). The floor is carried
+/// by the executor because flint shares these shapes with Qwen: only
+/// the model identity, validated by its own oracles, can lower it.
 pub(super) fn can_use_qmm_na_fused_tiled_u4_buffers(
     batch: usize,
     in_dim: usize,
@@ -687,10 +687,10 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4_buffers(
         && in_dim.is_multiple_of(512)
 }
 
-/// GEMM NA tuilé u3/u5/u6 gs64 (`gemm_nax_coop_qb_tiled_u{3,5,6}`) : mêmes
-/// formes et même plancher que le u4 par défaut, aux deux sélecteurs. Sous le
-/// plancher, le qmv f32 (en lignes dès 3) reste servi. Le prefill résident
-/// u5/u6, sans déquantification bf16, passait sinon par le qmv à M = 1024.
+/// Tiled u3/u5/u6 gs64 NA GEMM (`gemm_nax_coop_qb_tiled_u{3,5,6}`): same
+/// shapes and same floor as the default u4, at both selectors. Below the
+/// floor, the f32 qmv (in rows from 3) is still served. The resident u5/u6 prefill,
+/// without bf16 dequantization, otherwise went through the qmv at M = 1024.
 pub(super) fn can_use_qmm_na_fused_tiled_ub_buffers(
     batch: usize,
     in_dim: usize,
@@ -702,9 +702,9 @@ pub(super) fn can_use_qmm_na_fused_tiled_ub_buffers(
         && batch >= qmm_na_min_batch()
         && out_dim.is_multiple_of(64)
         && in_dim.min(out_dim) >= QMM_NA_U4_DEFAULT_MIN_DIM
-        // NOTE: u5/u6 gardent les contrôles de `QmmNaDequant` (docs/perf/qmv-u56.md) :
-        // portée bf16 du prefill (TTS : qmv par défaut), `SARAGOSSA_RUST_QMM_NA=0`
-        // et priorité de l'opt-in `SARAGOSSA_RUST_QMM_U6=1`.
+        // NOTE: u5/u6 keep the `QmmNaDequant` controls (docs/perf/qmv-u56.md):
+        // bf16 prefill scope (TTS: default qmv), `SARAGOSSA_RUST_QMM_NA=0`
+        // and priority of the `SARAGOSSA_RUST_QMM_U6=1` opt-in.
         && (bits == 3
             || (matches!(bits, 5 | 6)
                 && crate::runtime_flags::qmm_na_dequant_allowed()
@@ -750,7 +750,7 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4(
     ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Vérifie l'éligibilité du GEMM NA u4 pour K aligné sur 64 hors chemin Qwen.
+/// Checks the eligibility of the NA u4 GEMM for K aligned to 64 outside the Qwen path.
 pub(super) fn can_use_qmm_na_fused_tiled_u4_align64_buffers(
     batch: usize,
     in_dim: usize,
@@ -770,7 +770,7 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4_align64_buffers(
         && !in_dim.is_multiple_of(512)
 }
 
-/// Vérifie l'éligibilité owned du GEMM NA u4 aligné sur 64.
+/// Checks the owned eligibility of the 64-aligned NA u4 GEMM.
 pub(super) fn can_use_qmm_na_fused_tiled_u4_align64(
     batch: usize,
     in_dim: usize,
@@ -788,10 +788,10 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4_align64(
     ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Prédicat du GEMM prefill sur Neural Accelerators (matmul2d bf16) : dé-quant
-/// u5/u6/u8→bf16 transposée du poids + activations bf16 + tensor-cores. `batch` grand
-/// (prefill). Activé par défaut (`SARAGOSSA_RUST_QMM_NA`) ; l'appelant vérifie EN PLUS que la NA est
-/// dispo (`na_gemm_bf16.is_some()`, macOS≥26). bf16 ⇒ non bit-à-bit identique.
+/// Predicate of the prefill GEMM on Neural Accelerators (bf16 matmul2d): transposed
+/// u5/u6/u8→bf16 dequantization of the weight + bf16 activations + tensor cores. Large `batch`
+/// (prefill). Enabled by default (`SARAGOSSA_RUST_QMM_NA`); the caller ALSO checks that the NA is
+/// available (`na_gemm_bf16.is_some()`, macOS>=26). bf16 => not bit-identical.
 pub(super) fn can_use_qmm_na_dequant(
     batch: usize,
     in_dim: usize,
@@ -815,8 +815,8 @@ pub(super) fn can_use_qmm_na_dequant(
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Prédicat du GEMM NA fusé dense gs128 : dé-quant u8 directement dans le kernel.
-/// Le kernel masque la queue M ; N reste aligné 32 pour éviter les stores hors poids.
+/// Predicate of the dense gs128 fused NA GEMM: u8 dequantization directly in the kernel.
+/// The kernel masks the M tail; N stays 32-aligned to avoid stores outside the weight.
 pub(super) fn can_use_qmm_na_u8_gs128_buffers(
     batch: usize,
     in_dim: usize,
@@ -888,7 +888,7 @@ pub(super) fn can_use_fast_affine_qmm2_buffers(
         && out_dim.is_multiple_of(8)
 }
 
-/// Prédicat du qmm2 u3 gs64 : même layout MLX LSB-first que le qmv u3.
+/// Predicate of the u3 gs64 qmm2: same LSB-first MLX layout as the u3 qmv.
 pub(super) fn can_use_fast_affine_qmm2_u3_buffers(
     batch: usize,
     in_dim: usize,
@@ -899,7 +899,7 @@ pub(super) fn can_use_fast_affine_qmm2_u3_buffers(
     batch == 2 && can_use_fast_affine_qmv_u3_buffers(batch, in_dim, out_dim, group_size, bits)
 }
 
-/// Le flux MLX u5 traverse les mots u32 ; gs64 garantit dix mots par groupe.
+/// The MLX u5 stream crosses u32 words; gs64 guarantees ten words per group.
 pub(super) fn can_use_fast_affine_qmv_u5_buffers(
     batch: usize,
     in_dim: usize,
@@ -916,8 +916,8 @@ pub(super) fn can_use_fast_affine_qmv_u5_buffers(
         && in_dim.is_multiple_of(FAST_QMV_GROUP_SIZE)
 }
 
-/// Prédicat du qmv 6-bit gs64 pour le talker TTS : même contrat de buffers que
-/// les qmv rapides u4/u8, mais dépaquetage 6-bit identique au kernel générique.
+/// Predicate of the 6-bit gs64 qmv for the TTS talker: same buffer contract as
+/// the fast u4/u8 qmv, but 6-bit unpacking identical to the generic kernel.
 pub(super) fn can_use_fast_affine_qmv_u6_buffers(
     batch: usize,
     in_dim: usize,
@@ -933,7 +933,7 @@ pub(super) fn can_use_fast_affine_qmv_u6_buffers(
         && in_dim.is_multiple_of(FAST_QMV_GROUP_SIZE)
 }
 
-/// Vérifie l'éligibilité du qmv u2 gs64 au packing MLX de 16 valeurs par `u32`.
+/// Checks the eligibility of the u2 gs64 qmv for the MLX packing of 16 values per `u32`.
 pub(super) fn can_use_fast_affine_qmv_u2_buffers(
     batch: usize,
     in_dim: usize,
@@ -949,7 +949,7 @@ pub(super) fn can_use_fast_affine_qmv_u2_buffers(
         && out_dim.is_multiple_of(8)
 }
 
-/// Vérifie l'éligibilité du qmv u3 gs64 au layout MLX de 8 valeurs sur 3 octets.
+/// Checks the eligibility of the u3 gs64 qmv for the MLX layout of 8 values over 3 bytes.
 pub(super) fn can_use_fast_affine_qmv_u3_buffers(
     batch: usize,
     in_dim: usize,
@@ -965,8 +965,8 @@ pub(super) fn can_use_fast_affine_qmv_u3_buffers(
         && out_dim.is_multiple_of(8)
 }
 
-/// Prédicat du qmv 8-bit aligné : même géométrie que le qmv 4-bit rapide,
-/// mais poids oQ/DWQ en u8.
+/// Predicate of the aligned 8-bit qmv: same geometry as the fast 4-bit qmv,
+/// but oQ/DWQ weights in u8.
 pub(super) fn can_use_fast_affine_qmv_u8_buffers(
     batch: usize,
     in_dim: usize,
@@ -982,7 +982,7 @@ pub(super) fn can_use_fast_affine_qmv_u8_buffers(
         && out_dim.is_multiple_of(8)
 }
 
-/// Vérifie le qmv u8 gs64 réservé aux entrées alignées 64, mais pas 512.
+/// Checks the u8 gs64 qmv reserved for 64-aligned but not 512-aligned inputs.
 pub(super) fn can_use_fast_affine_qmv_u8_align64_buffers(
     batch: usize,
     in_dim: usize,
@@ -999,7 +999,7 @@ pub(super) fn can_use_fast_affine_qmv_u8_align64_buffers(
         && out_dim.is_multiple_of(8)
 }
 
-/// Vérifie le qmv u4 gs64 réservé aux entrées alignées 64, mais pas 512.
+/// Checks the u4 gs64 qmv reserved for 64-aligned but not 512-aligned inputs.
 pub(super) fn can_use_fast_affine_qmv_u4_align64_buffers(
     batch: usize,
     in_dim: usize,
@@ -1016,8 +1016,8 @@ pub(super) fn can_use_fast_affine_qmv_u4_align64_buffers(
         && out_dim.is_multiple_of(8)
 }
 
-/// Prédicat du qmv scalaire 8-bit gs64 : cible `shared_expert_gate` oQ
-/// (out_dim=1), actif par défaut après A/B et désactivable par env.
+/// Predicate of the 8-bit gs64 scalar qmv: targets the oQ `shared_expert_gate`
+/// (out_dim=1), enabled by default after A/B and disableable by env.
 pub(super) fn can_use_fast_affine_qmv_one_u8_buffers(
     batch: usize,
     in_dim: usize,
@@ -1033,8 +1033,8 @@ pub(super) fn can_use_fast_affine_qmv_one_u8_buffers(
         && in_dim.is_multiple_of(512)
 }
 
-/// Prédicat du qmm2 8-bit (duo light-batch sur poids DWQ) : mêmes gates que le
-/// qmv u8 aligned, à batch == 2.
+/// Predicate of the 8-bit qmm2 (light-batch duo on DWQ weights): same gates as the
+/// aligned u8 qmv, at batch == 2.
 pub(super) fn can_use_fast_affine_qmm2_u8_buffers(
     batch: usize,
     in_dim: usize,
@@ -1072,9 +1072,9 @@ pub(super) fn can_use_dense_qmv_fast(batch: usize, in_dim: usize, out_dim: usize
 pub(super) fn can_use_fast_gather_qmv(lhs_rows: usize, weight: &StackedAffineBuffers) -> bool {
     fast_gather_qmv_enabled(weight)
         && lhs_rows > 0
-        // u3 : 256 = un demi-bloc (8 valeurs × 32 lanes). Le kernel plein exige
-        // in_dim % 512 (dispatch), le tail absorbe un reliquat de 256 exactement
-        // → %256 garantit reliquat ∈ {0, 256}, aucune géométrie orpheline.
+        // u3: 256 = half a block (8 values × 32 lanes). The full kernel requires
+        // in_dim % 512 (dispatch), the tail absorbs a remainder of exactly 256
+        // -> %256 guarantees remainder ∈ {0, 256}, no orphan geometry.
         && ((weight.bits == FAST_QMV_U3_BITS
             && weight.group_size == FAST_QMV_GROUP_SIZE
             && weight.in_dim.is_multiple_of(256))
@@ -1176,14 +1176,14 @@ pub(crate) fn row_exact_scope() -> bool {
     ROW_EXACT.with(Cell::get)
 }
 
-/// Largeur minimale (lignes) pour router un matmul quantifié vers le GEMM NA
-/// tensor-core plutôt que le qmv répliqué. Override : `SARAGOSSA_RUST_QMM_NA_MIN_BATCH`.
+/// Minimum width (rows) to route a quantized matmul to the tensor-core NA GEMM
+/// rather than the replicated qmv. Override: `SARAGOSSA_RUST_QMM_NA_MIN_BATCH`.
 ///
-/// MESURE (`small_m_qmm_microbench`, M5 Max, formes du 27B u4 gs64, 2026-10-16) : le
-/// GEMM NA coûte un temps constant (gate/up 1,25 ms, down 2,0, qkv 0,77, o_proj 0,74)
-/// que le qmv répliqué ne dépasse qu'à partir de 32 lignes sur gate/up et qkv, 48 sur
-/// down et o_proj ; seul le lm_head (636 Mo) préfère le NA dès 16. À 16 lignes, l'ancien
-/// seuil coûtait 2,6 ms de plus par couche sur le MLP (vérification M=16 : 366 ms).
+/// MEASUREMENT (`small_m_qmm_microbench`, M5 Max, 27B u4 gs64 shapes, 2026-10-16): the
+/// NA GEMM costs a constant time (gate/up 1.25 ms, down 2.0, qkv 0.77, o_proj 0.74)
+/// that the replicated qmv only exceeds from 32 rows on gate/up and qkv, 48 on
+/// down and o_proj; only lm_head (636 MB) prefers the NA from 16. At 16 rows, the old
+/// threshold cost 2.6 ms more per layer on the MLP (M=16 verification: 366 ms).
 pub(super) fn qmm_na_min_batch() -> usize {
     // A row-exact scope wins over SARAGOSSA_RUST_QMM_NA_MIN_BATCH.
     if row_exact_scope() {
@@ -1198,7 +1198,7 @@ pub(super) fn qmm_na_min_batch() -> usize {
     })
 }
 
-/// Borne le scratch bf16 sans allouer le poids ni laisser déborder N*K*2.
+/// Bounds the bf16 scratch without allocating the weight or letting N*K*2 overflow.
 pub(super) fn qmm_na_dequant_fits(in_dim: usize, out_dim: usize, cap: usize) -> bool {
     in_dim > 0
         && out_dim > 0

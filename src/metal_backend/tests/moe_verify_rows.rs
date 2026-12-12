@@ -1,12 +1,12 @@
-// Oracles des kernels de la queue MoE de vérification en lignes : chaque
-// kernel en lignes doit reproduire, ligne par ligne, le kernel mono-ligne du
-// decode résident. La queue entière n'est pas bit à bit égale au mono (ordre
-// et matmuls en lignes du routeur et du partagé) : l'oracle sur modèle réel la
-// couvre à 5e-3.
-// Égalité de bits sur la machine de référence (M5), ±1 ULP ailleurs
+// Oracles for the kernels of the MoE row-wise verification tail: each
+// rows kernel must reproduce, row by row, the single-row kernel of the
+// resident decode. The whole tail is not bit-equal to the single-row path (order
+// and rows matmuls of the router and the shared expert): the real-model oracle
+// covers it to 5e-3.
+// Bit equality on the reference machine (M5), ±1 ULP elsewhere
 // (`assert_bits_equal`).
 
-/// Lance `encode` dans un command buffer et attend.
+/// Runs `encode` in a command buffer and waits.
 fn run_verify_rows_cb(
     executor: &MetalExecutor,
     encode: impl FnOnce(&ComputeCommandEncoderRef) -> Result<()>,
@@ -18,8 +18,8 @@ fn run_verify_rows_cb(
     commit_and_wait(command_buffer)
 }
 
-/// Top-k 8/256 en lignes (un threadgroup par ligne) = top-k mono de chaque
-/// ligne, indices et poids en bits, y compris avec des égalités forcées.
+/// Rows top-k 8/256 (one threadgroup per row) = single-row top-k of each
+/// row, indices and weights in bits, including with forced ties.
 #[test]
 fn topk8_rows_matches_mono_bitwise() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -32,11 +32,11 @@ fn topk8_rows_matches_mono_bitwise() -> Result<()> {
     for row in 0..ROWS {
         logits.extend(varied_row(COUNT, row * 13 + 1));
     }
-    // Ligne 3 : plateau d'égalités au sommet, départagées par l'indice.
+    // Row 3: plateau of ties at the top, broken by the index.
     for value in &mut logits[3 * COUNT..3 * COUNT + 40] {
         *value = 2.5;
     }
-    // Ligne 7 : le même maximum à des rangs éloignés.
+    // Row 7: the same maximum at distant ranks.
     logits[7 * COUNT + 5] = 9.0;
     logits[7 * COUNT + 250] = 9.0;
     let logits_buf = executor.upload_f32_buffer(&logits, "vr_topk_logits")?;
@@ -74,19 +74,19 @@ fn topk8_rows_matches_mono_bitwise() -> Result<()> {
         assert_eq!(
             &rows_indices[row * TOPK..(row + 1) * TOPK],
             read_u32_buffer(&mono_indices, TOPK)?.as_slice(),
-            "top-k ligne {row}: indices"
+            "top-k row {row}: indices"
         );
         assert_bits_equal(
             &rows_scores[row * TOPK..(row + 1) * TOPK],
             &read_f32_buffer(&mono_scores, TOPK)?,
-            &format!("top-k ligne {row}: poids"),
+            &format!("top-k row {row}: weights"),
         );
     }
     Ok(())
 }
 
-/// Gate+up+SwiGLU partagé en lignes (grille x = lignes) = kernel mono de
-/// chaque ligne, sur la forme partagée du 35B (512×2048, u4 gs64).
+/// Shared gate+up+SwiGLU over rows (x grid = rows) = single-row kernel of
+/// each row, on the shared 35B shape (512×2048, u4 gs64).
 #[test]
 fn shared_gate_up_rows_matches_mono_bitwise() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -133,7 +133,7 @@ fn shared_gate_up_rows_matches_mono_bitwise() -> Result<()> {
         )?;
         Ok(())
     })?;
-    assert!(engaged, "gate+up partagé en lignes non engagé (u4 gs64)");
+    assert!(engaged, "shared gate+up over rows not engaged (u4 gs64)");
     let rows_out = read_f32_buffer(&out, ROWS * out_dim)?;
     for row in 0..ROWS {
         let row_buf =
@@ -149,15 +149,15 @@ fn shared_gate_up_rows_matches_mono_bitwise() -> Result<()> {
         assert_bits_equal(
             &rows_out[row * out_dim..(row + 1) * out_dim],
             &read_f32_buffer(&mono_out, out_dim)?,
-            &format!("gate+up partagé ligne {row}"),
+            &format!("shared gate+up row {row}"),
         );
     }
     Ok(())
 }
 
-/// Combine en lignes avec partagé (un dispatch) = combine mono
-/// `weighted_sum_add_shared_topk` de chaque ligne, et = ancien chemin en
-/// lignes à deux dispatches (somme groupée puis `add_sigmoid_scaled_rows`).
+/// Rows combine with shared (one dispatch) = single-row combine
+/// `weighted_sum_add_shared_topk` of each row, and = old rows path with
+/// two dispatches (grouped sum then `add_sigmoid_scaled_rows`).
 #[test]
 fn grouped_combine_with_shared_matches_mono_and_two_dispatch() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -212,14 +212,19 @@ fn grouped_combine_with_shared_matches_mono_and_two_dispatch() -> Result<()> {
             out_dim,
         )?;
         executor.encode_add_sigmoid_scaled_rows(
-            encoder, &shared_buf, &gate_buf, &two_step, ROWS, out_dim,
+            encoder,
+            &shared_buf,
+            &gate_buf,
+            &two_step,
+            ROWS,
+            out_dim,
         )
     })?;
     let fused_out = read_f32_buffer(&fused, ROWS * out_dim)?;
     assert_bits_equal(
         &fused_out,
         &read_f32_buffer(&two_step, ROWS * out_dim)?,
-        "combine fusionné contre deux dispatches",
+        "fused combine against two dispatches",
     );
     for row in 0..ROWS {
         let slots = row * TOPK..(row + 1) * TOPK;
@@ -230,8 +235,7 @@ fn grouped_combine_with_shared_matches_mono_and_two_dispatch() -> Result<()> {
         )?;
         let row_scores = executor.upload_f32_buffer(&scores[slots], "vr_comb_row_scores")?;
         let row_res = executor.upload_f32_buffer(&residual[cols.clone()], "vr_comb_row_res")?;
-        let row_shared =
-            executor.upload_f32_buffer(&shared[cols.clone()], "vr_comb_row_shared")?;
+        let row_shared = executor.upload_f32_buffer(&shared[cols.clone()], "vr_comb_row_shared")?;
         let row_gate = executor.upload_f32_buffer(&shared_gate[row..=row], "vr_comb_row_gate")?;
         let mono = executor.uncached_f32_buffer(out_dim, "vr_comb_mono")?;
         run_verify_rows_cb(&executor, |encoder| {
@@ -250,20 +254,20 @@ fn grouped_combine_with_shared_matches_mono_and_two_dispatch() -> Result<()> {
         assert_bits_equal(
             &fused_out[cols],
             &read_f32_buffer(&mono, out_dim)?,
-            &format!("combine ligne {row} contre mono"),
+            &format!("combine row {row} against single-row"),
         );
     }
     Ok(())
 }
 
-/// Porte gratuite de la dédup d'experts (étape 3) : coût des gathers routés
-/// gate+up puis down sur 40 couches en un command buffer, forme du 35B
-/// (256 experts u4 gs64, 2048→512→2048, top-8), quand les R lignes demandent
-/// les MÊMES experts (recouvrement total) contre des experts DISTINCTS. Les
-/// couches tournent sur des experts décalés pour que le cache ne serve pas une
-/// couche depuis la précédente. L'écart borne le gain d'un kernel de dédup.
+/// Free gate of the expert dedup (step 3): cost of the routed gathers
+/// gate+up then down over 40 layers in one command buffer, 35B shape
+/// (256 u4 gs64 experts, 2048→512→2048, top-8), when the R rows ask for
+/// the SAME experts (full overlap) against DISTINCT experts. The
+/// layers rotate over shifted experts so that the cache does not serve a
+/// layer from the previous one. The gap bounds the gain of a dedup kernel.
 #[test]
-#[ignore = "bench GPU (≈ 0,9 Go de poids synthétiques), lancer avec --ignored --release"]
+#[ignore = "GPU bench (about 0.9 GB of synthetic weights), run with --ignored --release"]
 fn moe_gather_overlap_cost_bench() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -272,34 +276,35 @@ fn moe_gather_overlap_cost_bench() -> Result<()> {
     const TOPK: usize = 8;
     const LAYERS: usize = 40;
     let (hidden, inter) = (2048_usize, 512_usize);
-    let make = |out_dim: usize, in_dim: usize, label: &'static str| -> Result<StackedAffineBuffers> {
-        let words = EXPERTS * out_dim * in_dim / 8;
-        let packed: Vec<u32> = (0..words)
-            .map(|i| (i as u32).wrapping_mul(2_654_435_761))
-            .collect();
-        let groups = in_dim / FAST_QMV_GROUP_SIZE;
-        let scales: Vec<f32> = (0..EXPERTS * out_dim * groups)
-            .map(|i| bf16_round(0.002 + (i % 5) as f32 * 0.0002))
-            .collect();
-        let biases: Vec<f32> = (0..EXPERTS * out_dim * groups)
-            .map(|i| bf16_round(-0.01 + (i % 7) as f32 * 0.003))
-            .collect();
-        Ok(StackedAffineBuffers {
-            packed: executor.buffer_from_slice(&packed, label)?,
-            packed_offset: 0,
-            scales: executor.buffer_from_f32_as_bf16(&scales, label)?,
-            scales_offset: 0,
-            biases: executor.buffer_from_f32_as_bf16(&biases, label)?,
-            biases_offset: 0,
-            experts: EXPERTS,
-            out_dim,
-            in_dim,
-            packed_cols: in_dim / 8,
-            group_size: FAST_QMV_GROUP_SIZE,
-            bits: FAST_QMV_BITS,
-            groups,
-        })
-    };
+    let make =
+        |out_dim: usize, in_dim: usize, label: &'static str| -> Result<StackedAffineBuffers> {
+            let words = EXPERTS * out_dim * in_dim / 8;
+            let packed: Vec<u32> = (0..words)
+                .map(|i| (i as u32).wrapping_mul(2_654_435_761))
+                .collect();
+            let groups = in_dim / FAST_QMV_GROUP_SIZE;
+            let scales: Vec<f32> = (0..EXPERTS * out_dim * groups)
+                .map(|i| bf16_round(0.002 + (i % 5) as f32 * 0.0002))
+                .collect();
+            let biases: Vec<f32> = (0..EXPERTS * out_dim * groups)
+                .map(|i| bf16_round(-0.01 + (i % 7) as f32 * 0.003))
+                .collect();
+            Ok(StackedAffineBuffers {
+                packed: executor.buffer_from_slice(&packed, label)?,
+                packed_offset: 0,
+                scales: executor.buffer_from_f32_as_bf16(&scales, label)?,
+                scales_offset: 0,
+                biases: executor.buffer_from_f32_as_bf16(&biases, label)?,
+                biases_offset: 0,
+                experts: EXPERTS,
+                out_dim,
+                in_dim,
+                packed_cols: in_dim / 8,
+                group_size: FAST_QMV_GROUP_SIZE,
+                bits: FAST_QMV_BITS,
+                groups,
+            })
+        };
     let gate = make(inter, hidden, "vr_bench_gate")?;
     let up = make(inter, hidden, "vr_bench_up")?;
     let down = make(hidden, inter, "vr_bench_down")?;
@@ -322,8 +327,8 @@ fn moe_gather_overlap_cost_bench() -> Result<()> {
         let down_buf = executor.uncached_f32_buffer(slots * hidden, "vr_bench_down_out")?;
         let mut medians = Vec::new();
         for same in [true, false] {
-            // Experts par couche : décalage de 72 (≥ 9 × 8) par couche pour
-            // casser la réutilisation entre couches.
+            // Experts per layer: offset of 72 (≥ 9 × 8) per layer to
+            // break reuse between layers.
             let index_buffers = (0..LAYERS)
                 .map(|layer| {
                     let indices: Vec<u32> = (0..slots)
@@ -332,8 +337,8 @@ fn moe_gather_overlap_cost_bench() -> Result<()> {
                             ((layer * 72 + in_row * 3) % EXPERTS) as u32
                         })
                         .collect();
-                    // Buffer neuf par couche : `upload_u32_buffer` recyclerait le même
-                    // scratch (clé label + taille) pour les 40 couches.
+                    // Fresh buffer per layer: `upload_u32_buffer` would recycle the same
+                    // scratch (label + size key) for the 40 layers.
                     executor.buffer_from_slice(&indices, "vr_bench_indices")
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -355,7 +360,7 @@ fn moe_gather_overlap_cost_bench() -> Result<()> {
                         )?;
                         if !fused {
                             return Err(InferError::Config(
-                                "gather gate/up fusionné inéligible".to_string(),
+                                "fused gather gate/up ineligible".to_string(),
                             ));
                         }
                         executor.encode_gather_matmul(

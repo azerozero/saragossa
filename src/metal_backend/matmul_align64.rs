@@ -1,13 +1,13 @@
-//! Encodage des qmv affines gs64 à entrée alignée sur 64 valeurs.
+//! Encoding of affine gs64 qmv with an input aligned to 64 values.
 
 use super::*;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatch Metal: buffers et dimensions quantifiées restent explicites"
+    reason = "Metal dispatch: buffers and quantized dimensions stay explicit"
 )]
 impl MetalExecutor {
-    /// Encode un qmv u4/u8 gs64 dont l'entrée est alignée sur 64 valeurs.
+    /// Encodes a u4/u8 gs64 qmv whose input is aligned to 64 values.
     #[inline]
     pub(super) fn encode_affine_qmv_align64_buffers(
         &self,
@@ -40,7 +40,7 @@ impl MetalExecutor {
             ),
             _ => {
                 return Err(InferError::Config(format!(
-                    "qmv align64 attend des poids u4 ou u8, reçu u{bits}"
+                    "qmv align64 expects u4 or u8 weights, got u{bits}"
                 )));
             }
         };

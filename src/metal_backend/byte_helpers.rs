@@ -1,4 +1,4 @@
-//! Conversions de tailles et transferts de buffers Metal.
+//! Size conversions and transfers for Metal buffers.
 
 use super::profiling::DECODE_PROFILE_READ_NS;
 use super::shared_rows::{SharedElement, SharedRows};
@@ -6,7 +6,7 @@ use super::*;
 
 #[allow(
     unsafe_code,
-    reason = "lecture d'un MTLBuffer partagé après wait_until_completed"
+    reason = "read of a shared MTLBuffer after wait_until_completed"
 )]
 fn read_pod_buffer<T: SharedElement + Default>(
     buffer: &BufferRef,
@@ -14,8 +14,8 @@ fn read_pod_buffer<T: SharedElement + Default>(
     len: usize,
 ) -> Result<Vec<T>> {
     let read_started = decode_profile_enabled().then(std::time::Instant::now);
-    // SAFETY: les écritures GPU sont terminées et la plage reste figée pendant
-    // la copie ; SharedRows vérifie taille et alignement des éléments Pod.
+    // SAFETY: GPU writes are complete and the range stays frozen during
+    // the copy; SharedRows checks the size and alignment of the Pod elements.
     let source = unsafe { SharedRows::<T>::borrow(buffer, offset, len)? };
     let mut out = vec![T::default(); len];
     out.copy_from_slice(source);
@@ -34,7 +34,7 @@ pub(crate) fn read_f32_buffer(buffer: &BufferRef, len: usize) -> Result<Vec<f32>
     read_pod_buffer(buffer, 0, len)
 }
 
-/// Lit `len` f32 à partir de l'élément `offset`.
+/// Reads `len` f32 starting at element `offset`.
 pub(crate) fn read_f32_buffer_at(
     buffer: &BufferRef,
     offset: usize,
@@ -53,11 +53,11 @@ pub(crate) fn read_u16_buffer(buffer: &BufferRef, len: usize) -> Result<Vec<u16>
 
 #[allow(
     unsafe_code,
-    reason = "écriture d'un MTLBuffer partagé avant commit du command buffer"
+    reason = "write to a shared MTLBuffer before the command buffer commit"
 )]
 fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
-    // SAFETY: plage partagée initialisée, sans accès concurrent avant commit ;
-    // `data` est distinct. SharedRows vérifie taille et alignement des Pod.
+    // SAFETY: the shared range is initialized, with no concurrent access before commit;
+    // `data` is distinct. SharedRows checks the size and alignment of the Pod.
     unsafe {
         SharedRows::<T>::with_mut_slice(buffer, offset, data.len(), |out| {
             out.copy_from_slice(data);
@@ -72,22 +72,22 @@ pub(crate) fn write_f32_buffer(buffer: &BufferRef, data: &[f32]) -> Result<()> {
     write_pod_buffer(buffer, 0, data)
 }
 
-/// Écrit `data` à partir de l'élément `offset`.
+/// Writes `data` starting at element `offset`.
 pub(crate) fn write_f32_buffer_at(buffer: &BufferRef, offset: usize, data: &[f32]) -> Result<()> {
     write_pod_buffer(buffer, offset, data)
 }
 
-/// Écrit des octets bruts (lignes E4M3 du PLE Flash-Next).
+/// Writes raw bytes (E4M3 rows of the Flash-Next PLE).
 pub(crate) fn write_u8_buffer(buffer: &BufferRef, data: &[u8]) -> Result<()> {
     write_pod_buffer(buffer, 0, data)
 }
 
-/// Écrit des bits bf16 à partir de l'élément `offset`.
+/// Writes bf16 bits starting at element `offset`.
 pub(crate) fn write_u16_buffer_at(buffer: &BufferRef, offset: usize, data: &[u16]) -> Result<()> {
     write_pod_buffer(buffer, offset, data)
 }
 
-/// Relit `len` bits bf16 à partir de l'élément `offset`.
+/// Reads back `len` bf16 bits starting at element `offset`.
 pub(crate) fn read_u16_buffer_at(
     buffer: &BufferRef,
     offset: usize,
@@ -96,11 +96,11 @@ pub(crate) fn read_u16_buffer_at(
     read_pod_buffer(buffer, offset, len)
 }
 
-/// Buffer partagé vérifié, initialisé à `data` ; vide, il garde un f32.
+/// Checked shared buffer initialized to `data`; when empty, it keeps one f32.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si Metal refuse l'allocation ou si la taille déborde.
+/// Returns an error if Metal refuses the allocation or if the size overflows.
 #[cfg(any(feature = "tts", feature = "denoise"))]
 pub(crate) fn shared_f32_buffer(device: &metal::DeviceRef, data: &[f32]) -> Result<Buffer> {
     let bytes = byte_len::<f32>(data.len().max(1))?;
@@ -152,13 +152,13 @@ pub(super) fn ensure_completed(status: MTLCommandBufferStatus) -> Result<()> {
         Ok(())
     } else {
         Err(InferError::Metal(format!(
-            "command buffer terminé avec le statut {status:?}"
+            "command buffer finished with status {status:?}"
         )))
     }
 }
 pub(super) fn byte_len<T>(len: usize) -> Result<u64> {
     let bytes = byte_len_usize::<T>(len)?;
-    u64::try_from(bytes).map_err(|_| InferError::Metal(format!("buffer trop grand: len={len}")))
+    u64::try_from(bytes).map_err(|_| InferError::Metal(format!("buffer too large: len={len}")))
 }
 
 pub(super) fn byte_len_nsuint<T>(len: usize, label: &'static str) -> Result<NSUInteger> {
@@ -167,19 +167,19 @@ pub(super) fn byte_len_nsuint<T>(len: usize, label: &'static str) -> Result<NSUI
 
 pub(super) fn byte_len_usize<T>(len: usize) -> Result<usize> {
     len.checked_mul(std::mem::size_of::<T>())
-        .ok_or_else(|| InferError::Metal(format!("buffer trop grand: len={len}")))
+        .ok_or_else(|| InferError::Metal(format!("buffer too large: len={len}")))
 }
 
 pub(super) fn byte_offset_f32(elements: usize, label: &'static str) -> Result<u64> {
     let bytes = elements
         .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| InferError::Metal(format!("{label} déborde")))?;
+        .ok_or_else(|| InferError::Metal(format!("{label} overflows")))?;
     u64::try_from(bytes).map_err(|_| InferError::Metal(format!("{label} hors plage u64")))
 }
 
 pub(super) fn checked_len(left: usize, right: usize, label: &'static str) -> Result<usize> {
     left.checked_mul(right)
-        .ok_or_else(|| InferError::Metal(format!("{label} trop grande")))
+        .ok_or_else(|| InferError::Metal(format!("{label} too large")))
 }
 
 pub(super) fn checked_u32(value: usize, label: &'static str) -> Result<u32> {
@@ -197,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "nécessite un device Metal"]
+    #[ignore = "requires a Metal device"]
     fn shared_rows_transfers_preserve_bits_and_bounds() -> Result<()> {
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("device Metal absent".to_string()))?;

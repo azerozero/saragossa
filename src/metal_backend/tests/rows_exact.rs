@@ -1,40 +1,40 @@
-// Oracle O1 de l'identité greedy : une ligne calculée dans un lot de R lignes
-// (vérification spéculative) doit rendre les bits du même calcul mono-ligne
-// (decode AR), pour R = 1..9, kernel par kernel, aux formes du 27B dense et du
-// 35B MoE (poids synthétiques). Comparaison par `to_bits()` (zéros signés et
-// NaN compris). Les écarts connus sont listés dans `ROWS_EXACT_EXCEPTIONS` :
-// une exception qui redevient exacte fait échouer le test, pour que la liste
-// suive le code. Lancement explicite (`--ignored`) : échoue sans device Metal.
-// Voir docs/perf/greedy-identity.md.
+// O1 oracle of greedy identity: a row computed in a batch of R rows
+// (speculative verification) must return the bits of the same single-row
+// computation (AR decode), for R = 1..9, kernel by kernel, at the shapes of the dense 27B and the
+// 35B MoE (synthetic weights). Comparison by `to_bits()` (signed zeros and
+// NaN included). Known gaps are listed in `ROWS_EXACT_EXCEPTIONS`:
+// an exception that becomes exact again fails the test, so the list
+// follows the code. Explicit launch (`--ignored`): fails without a Metal device.
+// See docs/perf/greedy-identity.md.
 
-/// Écarts connus (préfixe « kernel cas », R minimal, écart relatif max) : le
-/// matmul u4 gs64 passe au kernel skinny (MMA bf16 hi+lo) à partir de 7 lignes (u3 et u2 à
-/// partir de 5 ; en u4, 5-6 lignes passent au qmv-T exact), et tout bloc qui en contient un hérite de l'écart. Bornes : 1e-5 pour un
-/// matmul (mesuré 2,4 à 4,6e-6, x2 et x3) et 5e-5 pour un bloc qui en enchaîne
-/// plusieurs (mesuré ≤ 1,7e-5). En mode strict (skinny coupé, mêmes lots),
-/// aucune exception ne s'applique. Il en va de même sans pipeline skinny de la
-/// variante choisie : `qmm_skinny_available(4)` est la garde matérielle utilisée
-/// par `select_resident_affine_matmul_kernel` (repli qmv sans NAX).
+/// Known gaps (prefix "kernel case", minimal R, max relative gap): the
+/// u4 gs64 matmul goes to the skinny kernel (bf16 hi+lo MMA) from 7 rows (u3 and u2 from
+/// 5; in u4, 5-6 rows go to the exact qmv-T), and any block containing one inherits the gap. Bounds: 1e-5 for a
+/// matmul (measured 2.4 to 4.6e-6, x2 and x3) and 5e-5 for a block chaining
+/// several (measured <= 1.7e-5). In strict mode (skinny off, same batches),
+/// no exception applies. The same holds without a skinny pipeline for the
+/// chosen variant: `qmm_skinny_available(4)` is the hardware guard used
+/// by `select_resident_affine_matmul_kernel` (qmv fallback without NAX).
 const ROWS_EXACT_EXCEPTIONS: &[(&str, usize, f32)] = &[
     ("matmul u4", 7, 1.0e-5),
     ("attn QKV u4", 7, 1.0e-5),
     ("attn QKV u3", 5, 1.0e-5),
-    ("linear bloc", 7, 5.0e-5),
+    ("linear block", 7, 5.0e-5),
     ("linear S1 projection", 7, 1.0e-5),
-    ("queue MoE", 7, 5.0e-5),
-    ("queue dense", 7, 5.0e-5),
+    ("MoE tail", 7, 5.0e-5),
+    ("dense tail", 7, 5.0e-5),
 ];
 
 thread_local! {
-    /// Vrai pendant la passe stricte d'un oracle (skinny coupé).
+    /// True during the strict pass of an oracle (skinny off).
     static ROWS_EXACT_STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Lance `body` trois fois : réglages par défaut (exceptions connues, bornées),
-/// skinny coupé (qmv répliqué sur les mêmes lots), puis vérification greedy
-/// stricte (qmv-T à partir de 3 lignes), ces deux dernières en égalité stricte.
+/// Runs `body` three times: default settings (known, bounded exceptions),
+/// skinny off (replicated qmv on the same batches), then strict greedy
+/// verification (qmv-T from 3 rows), the last two in strict equality.
 fn rows_exact_both_modes(body: fn() -> Result<()>) -> Result<()> {
-    /// Rétablit le mode, panique comprise.
+    /// Restores the mode, including on panic.
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -56,12 +56,11 @@ fn rows_exact_both_modes(body: fn() -> Result<()>) -> Result<()> {
 }
 
 fn rows_exact_executor() -> Result<MetalExecutor> {
-    test_executor()?.ok_or_else(|| {
-        InferError::Metal("oracle en lignes : aucun device Metal, test non exécuté".to_string())
-    })
+    test_executor()?
+        .ok_or_else(|| InferError::Metal("rows oracle: no Metal device, test not run".to_string()))
 }
 
-/// Nombre de sorties dont les bits diffèrent (longueurs vérifiées).
+/// Number of outputs whose bits differ (lengths checked).
 fn rows_exact_ndiff(mono: &[f32], rows: &[f32], label: &str) -> usize {
     assert_eq!(mono.len(), rows.len(), "{label}: longueurs");
     mono.iter()
@@ -70,8 +69,8 @@ fn rows_exact_ndiff(mono: &[f32], rows: &[f32], label: &str) -> usize {
         .count()
 }
 
-/// Vérifie le lot de `rows` lignes contre les lignes mono de largeur `width`,
-/// selon la liste d'exceptions.
+/// Checks the batch of `rows` rows against the single rows of width `width`,
+/// according to the exception list.
 fn rows_exact_check(
     executor: &MetalExecutor,
     kernel: &str,
@@ -84,12 +83,12 @@ fn rows_exact_check(
     rows_exact_check_lot(executor, kernel, case, rows, rows, width, mono, batch);
 }
 
-/// Comme [`rows_exact_check`], `lot` (taille du lot vérifié, pour la liste
-/// d'exceptions) distinct du nombre de tranches comparées (`slices`) : état
-/// final d'un lot comparé d'un seul tenant.
+/// Like [`rows_exact_check`], `lot` (size of the checked batch, for the exception
+/// list) distinct from the number of compared slices (`slices`): final
+/// state of a batch compared as a whole.
 #[expect(
     clippy::too_many_arguments,
-    reason = "oracle : capacité du device, cas, dimensions et sorties comparées explicites"
+    reason = "oracle: device capability, case, dimensions and compared outputs stay explicit"
 )]
 fn rows_exact_check_lot(
     executor: &MetalExecutor,
@@ -126,12 +125,12 @@ fn rows_exact_check_lot(
     if let Some(bound) = bound {
         assert!(
             !bad.is_empty(),
-            "{label}: exception obsolète, les bits sont égaux (mettre à jour ROWS_EXACT_EXCEPTIONS)"
+            "{label}: stale exception, the bits are equal (update ROWS_EXACT_EXCEPTIONS)"
         );
         let span = slices * width;
         assert!(
             batch[..span].iter().all(|x| x.is_finite()),
-            "{label}: sortie non finie"
+            "{label}: non-finite output"
         );
         let scale = mono[..span]
             .iter()
@@ -143,13 +142,13 @@ fn rows_exact_check_lot(
             .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(
             err <= bound * scale,
-            "{label}: écart {:.2e} relatif au-delà de la borne {bound:e}",
+            "{label}: relative gap {:.2e} beyond the bound {bound:e}",
             err / scale
         );
     } else {
         assert!(
             bad.is_empty(),
-            "{label}: lignes ≠ mono (ligne, sorties) {bad:?}"
+            "{label}: rows != solo (row, outputs) {bad:?}"
         );
     }
 }
@@ -165,7 +164,7 @@ fn rows_exact_cb(
     commit_and_wait(command_buffer)
 }
 
-/// `rows` lignes d'activations distinctes, amplitude `scale`.
+/// `rows` rows of distinct activations, amplitude `scale`.
 fn rows_exact_lhs(rows: usize, dim: usize, variant: usize, scale: f32) -> Vec<f32> {
     (0..rows)
         .flat_map(|r| {
@@ -183,10 +182,10 @@ fn rows_exact_u4(out_dim: usize, in_dim: usize, seed: u64) -> Result<Linear> {
     )
 }
 
-/// Matmuls résidents de chaque format, R = 1..9, deux graines et deux
-/// amplitudes d'activation.
+/// Resident matmuls of each format, R = 1..9, two seeds and two
+/// activation amplitudes.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_matmul_formats() -> Result<()> {
     rows_exact_both_modes(rows_exact_matmul_formats_body)
 }
@@ -209,7 +208,7 @@ fn rows_exact_matmul_formats_body() -> Result<()> {
         ),
         (
             "matmul u4",
-            "35B down partagé 2048x512",
+            "35B shared down 2048x512",
             LinearWeight::AffineQuantized(test_affine_random_u4(2048, 512, 9)?),
         ),
         (
@@ -229,7 +228,7 @@ fn rows_exact_matmul_formats_body() -> Result<()> {
         ),
         (
             "matmul u4",
-            "sortie large 65536x2048",
+            "wide output 65536x2048",
             LinearWeight::AffineQuantized(test_affine_random_u4(65536, 2048, 17)?),
         ),
         (
@@ -239,7 +238,7 @@ fn rows_exact_matmul_formats_body() -> Result<()> {
         ),
         (
             "matmul u8",
-            "35B gate partagé 1x2048",
+            "35B shared gate 1x2048",
             LinearWeight::AffineQuantized(test_affine_varied_u8_group(1, 2048, 64)?),
         ),
         ("matmul dense", "48x5120", dense(48, 5120)?),
@@ -289,11 +288,11 @@ fn rows_exact_matmul_formats_body() -> Result<()> {
     Ok(())
 }
 
-/// Normes d'entrée : `rms_norm_rows`, `add_rms_norm_rows` et la norme en
-/// miroir du prologue fusionné du mono (`encode_rms_norm_rows_matching_solo`)
-/// contre le prologue lui-même, projection comprise, à 2048 et 5120.
+/// Input norms: `rms_norm_rows`, `add_rms_norm_rows` and the mirror
+/// norm of the fused solo prologue (`encode_rms_norm_rows_matching_solo`)
+/// against the prologue itself, projection included, at 2048 and 5120.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_norms_and_prologue() -> Result<()> {
     let executor = rows_exact_executor()?;
     for hidden in [2048usize, 5120] {
@@ -331,7 +330,7 @@ fn rows_exact_norms_and_prologue() -> Result<()> {
                 )
             })
             .collect::<Result<_>>()?;
-        // Prologue fusionné du mono (ou norme + matmul s'il refuse).
+        // Fused solo prologue (or norm + matmul if it refuses).
         let mut prologue = Vec::new();
         for r in 0..9 {
             let x = executor.buffer_from_slice(&a[r * hidden..(r + 1) * hidden], "rexact_px")?;
@@ -353,14 +352,14 @@ fn rows_exact_norms_and_prologue() -> Result<()> {
         }
         for rows in 1..=9 {
             let out = run(rows, &a[..rows * hidden], &b[..rows * hidden])?;
-            for (k, name) in ["rms_norm_rows", "add_rms_norm somme", "add_rms_norm normée"]
+            for (k, name) in ["rms_norm_rows", "add_rms_norm sum", "add_rms_norm normed"]
                 .iter()
                 .enumerate()
             {
                 let mono_k: Vec<f32> = mono[..rows].iter().flat_map(|m| m[k].clone()).collect();
                 rows_exact_check(
                     &executor,
-                    "normes",
+                    "norms",
                     &format!("{name} h{hidden}"),
                     rows,
                     hidden,
@@ -368,7 +367,7 @@ fn rows_exact_norms_and_prologue() -> Result<()> {
                     &out[k],
                 );
             }
-            // Miroir du prologue : seuls les R ≤ 4 évitent le skinny de la projection.
+            // Prologue mirror: only R <= 4 avoid the skinny of the projection.
             if rows <= 4 {
                 let x = executor.buffer_from_slice(&a[..rows * hidden], "rexact_mx")?;
                 let n = executor.uncached_f32_buffer(rows * hidden, "rexact_mn")?;
@@ -383,8 +382,8 @@ fn rows_exact_norms_and_prologue() -> Result<()> {
                 })?;
                 rows_exact_check(
                     &executor,
-                    "normes",
-                    &format!("prologue en miroir h{hidden}"),
+                    "norms",
+                    &format!("mirror prologue h{hidden}"),
                     rows,
                     1024,
                     &prologue[..rows * 1024],
@@ -396,7 +395,7 @@ fn rows_exact_norms_and_prologue() -> Result<()> {
     Ok(())
 }
 
-/// Poids et état synthétiques d'une couche linear-attn (16 têtes de clé).
+/// Synthetic weights and state of a linear-attn layer (16 key heads).
 struct RowsExactLinear {
     spec: LinearAttentionStepSpec,
     dims: LinearAttnResidentDims,
@@ -478,15 +477,15 @@ impl RowsExactLinear {
             self.ssm_seed.len(),
             self.spec,
         )?;
-        state.ok_or_else(|| InferError::Metal("état linear-attn absent".into()))
+        state.ok_or_else(|| InferError::Metal("linear-attn state missing".into()))
     }
 }
 
-/// Bloc linear-attn de production : R pas mono contre un passage en lignes,
-/// sorties puis états conv et SSM finaux. `Qwen4` is the Flash-Next variant
+/// Production linear-attn block: R solo steps against a row-wise pass,
+/// outputs then final conv and SSM states. `Qwen4` is the Flash-Next variant
 /// (l2 q/k norms, σ output gate) at the Qwen4-35B dims.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_linear_block() -> Result<()> {
     rows_exact_both_modes(rows_exact_linear_block_body)
 }
@@ -541,8 +540,8 @@ fn rows_exact_linear_block_body() -> Result<()> {
             })?;
             rows_exact_check(
                 &executor,
-                "linear bloc",
-                &format!("{model} sorties"),
+                "linear block",
+                &format!("{model} outputs"),
                 rows,
                 hidden,
                 &mono,
@@ -551,8 +550,8 @@ fn rows_exact_linear_block_body() -> Result<()> {
             let (conv_len, ssm_len) = (layer.conv_seed.len(), layer.ssm_seed.len());
             rows_exact_check_lot(
                 &executor,
-                "linear bloc",
-                &format!("{model} état conv+SSM"),
+                "linear block",
+                &format!("{model} conv+SSM state"),
                 rows,
                 1,
                 conv_len + ssm_len,
@@ -572,11 +571,11 @@ fn rows_exact_linear_block_body() -> Result<()> {
     Ok(())
 }
 
-/// Étapes du bloc linear-attn, mêmes entrées dans le mono (séquence du decode
-/// résident à projection concaténée) et dans le chemin batché : projection,
-/// normes q/k et gates, scan gated-delta (y et état), rms-gate.
+/// Steps of the linear-attn block, same inputs in solo (resident decode
+/// sequence with concatenated projection) and in the batched path: projection,
+/// q/k norms and gates, gated-delta scan (y and state), rms-gate.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_linear_stages() -> Result<()> {
     rows_exact_both_modes(rows_exact_linear_stages_body)
 }
@@ -597,12 +596,12 @@ fn rows_exact_linear_stages_body() -> Result<()> {
             .weights
             .full
             .as_ref()
-            .ok_or_else(|| InferError::Config("projection concaténée absente".into()))?;
+            .ok_or_else(|| InferError::Config("concatenated projection missing".into()))?;
         let rms_w = executor.buffer_from_slice(&varied_row(hidden, 33), "rexact_st_w")?;
         let x = rows_exact_lhs(9, hidden, 400, 1.0);
         let f4 = |v: usize| (v * 4) as u64;
         for rows in 1..=9 {
-            // Projection : prologue fusionné du mono contre norme en miroir + matmul.
+            // Projection: fused solo prologue against mirror norm + matmul.
             let mut mono_proj = Vec::new();
             for r in 0..rows {
                 let xr =
@@ -673,8 +672,8 @@ fn rows_exact_linear_stages_body() -> Result<()> {
                 &mono_proj,
                 &read_f32_buffer(&proj, rows * stride)?,
             );
-            // Normes q/k, beta, decay (le conv_out des voies q/k n'est écrit que
-            // par le mono : seules les sorties consommées sont comparées).
+            // q/k norms, beta, decay (the conv_out of the q/k lanes is only written
+            // by solo: only the consumed outputs are compared).
             let sm = layer.state(&executor)?;
             let mut m = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             for r in 0..rows {
@@ -799,7 +798,7 @@ fn rows_exact_linear_stages_body() -> Result<()> {
                 &m[4],
                 &read_f32_buffer(&de, rows * vh)?,
             );
-            // Scan : entrées = sorties batchées de l'étape précédente.
+            // Scan: inputs = batched outputs of the previous step.
             let b_q = read_f32_buffer(&q, rows * key_dim)?;
             let b_k = read_f32_buffer(&k, rows * key_dim)?;
             let b_be = read_f32_buffer(&be, rows * vh)?;
@@ -865,14 +864,14 @@ fn rows_exact_linear_stages_body() -> Result<()> {
             rows_exact_check_lot(
                 &executor,
                 "linear S3",
-                &format!("{model} état SSM"),
+                &format!("{model} SSM state"),
                 rows,
                 1,
                 ssm_len,
                 &read_f32_buffer(&sm.ssm, ssm_len)?,
                 &read_f32_buffer(&sb.ssm, ssm_len)?,
             );
-            // Rms-gate : y batché et z de la projection en lignes.
+            // Rms-gate: batched y and z of the row-wise projection.
             let mut m_g = Vec::new();
             for r in 0..rows {
                 let g1 = executor.uncached_f32_buffer(value_dim, "rexact_st_g1")?;
@@ -919,7 +918,7 @@ fn rows_exact_linear_stages_body() -> Result<()> {
     Ok(())
 }
 
-/// Routeur u8 gs64 pseudo-aléatoire (top-8 non dégénéré).
+/// Pseudo-random u8 gs64 router (non-degenerate top-8).
 fn rows_exact_router_u8(out_dim: usize, in_dim: usize) -> Result<AffineQuantizedTensor> {
     let mut state = 0x9e37_79b9_u64;
     let mut next = move || {
@@ -949,10 +948,10 @@ fn rows_exact_router_u8(out_dim: usize, in_dim: usize) -> Result<AffineQuantized
     )
 }
 
-/// Queue MoE shared de vérification contre la queue mono du decode résident
-/// (35B : 256 experts u4 512, routeur u8, top-8, partagé avec gate u8).
+/// Verification shared MoE tail against the resident decode solo tail
+/// (35B: 256 u4 512 experts, u8 router, top-8, shared with u8 gate).
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_moe_tail() -> Result<()> {
     rows_exact_both_modes(rows_exact_moe_tail_body)
 }
@@ -1026,7 +1025,7 @@ fn rows_exact_moe_tail_body() -> Result<()> {
         })?;
         rows_exact_check(
             &executor,
-            "queue MoE",
+            "MoE tail",
             "35B",
             rows,
             hidden,
@@ -1037,11 +1036,11 @@ fn rows_exact_moe_tail_body() -> Result<()> {
     Ok(())
 }
 
-/// Queue dense du 27B (5120 → 17408 → 5120) : séquence mono du decode
-/// résident contre la séquence en lignes, recopiées de
+/// Dense 27B tail (5120 -> 17408 -> 5120): resident decode solo sequence
+/// against the row-wise sequence, copied from
 /// `decode_resident/dense_tail.rs` (`encode_dense_tail`, `_rows`).
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_dense_tail() -> Result<()> {
     rows_exact_both_modes(rows_exact_dense_tail_body)
 }
@@ -1103,7 +1102,7 @@ fn rows_exact_dense_tail_body() -> Result<()> {
         })?;
         rows_exact_check(
             &executor,
-            "queue dense",
+            "dense tail",
             "27B",
             rows,
             hidden,
@@ -1114,11 +1113,11 @@ fn rows_exact_dense_tail_body() -> Result<()> {
     Ok(())
 }
 
-/// Argmax du lm_head : avec des égalités exactes réparties dans des blocs
-/// différents, la tête en lignes et la tête mono fusionnée rendent toutes deux
-/// le plus petit indice, pour R = 1..9 (pas d'écart de départage).
+/// lm_head argmax: with exact ties spread over different blocks, the row-wise head
+/// and the fused solo head both return the smallest index, for R = 1..9
+/// (no tie-break gap).
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_argmax_ties() -> Result<()> {
     let executor = rows_exact_executor()?;
     let (vocab, hidden) = (4096usize, 2048usize);
@@ -1158,7 +1157,7 @@ fn rows_exact_argmax_ties() -> Result<()> {
     )?;
     let lm_head = executor
         .resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(weight), "rexact_lm")?;
-    // Activations positives : les lignes à q = 15 dominent.
+    // Positive activations: the rows at q = 15 dominate.
     let x: Vec<f32> = rows_exact_lhs(9, hidden, 5, 1.0)
         .into_iter()
         .map(|v| v.abs() + 0.01)
@@ -1188,21 +1187,21 @@ fn rows_exact_argmax_ties() -> Result<()> {
         let batch = read_u32_buffer(&rows_idx, rows)?;
         assert!(
             mono.iter().all(|&t| t == 300),
-            "R={rows}: argmax mono {mono:?}, attendu 300"
+            "R={rows}: argmax mono {mono:?}, expected 300"
         );
-        assert_eq!(batch, mono, "R={rows}: argmax en lignes ≠ mono");
+        assert_eq!(batch, mono, "R={rows}: row-wise argmax != solo");
     }
     Ok(())
 }
 
-/// QKV concaténé du full-attn : le mono fusionne la norme d'entrée au matmul
-/// (`encode_full_attn_qkv_split_rms_buffers`, sorties q, gate et k|v) ; les
-/// lignes normalisent par le miroir (`encode_rms_norm_rows_matching_solo`,
-/// prédicat `full_attn_qkv_split_rms_applies`) puis projettent. Formes : dense
-/// 27B (5120, 24/4 têtes de 256), MoE 35B (2048, 16/2), et u8 gs64 (miroir
-/// u8, actif en test).
+/// Concatenated full-attn QKV: solo fuses the input norm into the matmul
+/// (`encode_full_attn_qkv_split_rms_buffers`, outputs q, gate and k|v); the
+/// rows normalize through the mirror (`encode_rms_norm_rows_matching_solo`,
+/// predicate `full_attn_qkv_split_rms_applies`) then project. Shapes: dense
+/// 27B (5120, 24/4 heads of 256), MoE 35B (2048, 16/2), and u8 gs64 (u8
+/// mirror, active in tests).
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_full_attn_qkv_prologue() -> Result<()> {
     rows_exact_both_modes(rows_exact_full_attn_qkv_prologue_body)
 }
@@ -1210,9 +1209,9 @@ fn rows_exact_full_attn_qkv_prologue() -> Result<()> {
 fn rows_exact_full_attn_qkv_prologue_body() -> Result<()> {
     let executor = rows_exact_executor()?;
     let head_dim = 256usize;
-    // Le cas u3 couvre le miroir `rms_norm_simd_u3_rows_f32` ; le cas u8 ne
-    // fusionne que sous `SARAGOSSA_RUST_FULL_QKV_SPLIT_RMS_U8` (sinon miroir
-    // `rms_norm_rows`, prédicat vérifié ci-dessous).
+    // The u3 case covers the `rms_norm_simd_u3_rows_f32` mirror; the u8 case only
+    // fuses under `SARAGOSSA_RUST_FULL_QKV_SPLIT_RMS_U8` (otherwise `rms_norm_rows`
+    // mirror, predicate checked below).
     let cases: [(&str, usize, usize, usize, usize); 4] = [
         ("attn QKV u4", 5120, 24, 4, 4),
         ("attn QKV u4", 2048, 16, 2, 4),
@@ -1234,7 +1233,7 @@ fn rows_exact_full_attn_qkv_prologue_body() -> Result<()> {
         let norm = executor.buffer_from_slice(&varied_row(hidden, 61), "rexact_qkv_n")?;
         let applies = executor.full_attn_qkv_split_rms_applies(&proj, hidden);
         let x = rows_exact_lhs(9, hidden, 900, 1.0);
-        // Mono : ligne complète reconstituée (q et gate entrelacés par tête, puis k|v).
+        // Solo: full row rebuilt (q and gate interleaved per head, then k|v).
         let mut mono = Vec::new();
         for r in 0..9 {
             let xr =
@@ -1258,7 +1257,7 @@ fn rows_exact_full_attn_qkv_prologue_body() -> Result<()> {
                 }
                 Ok(())
             })?;
-            assert_eq!(fused, applies, "{kernel} h{hidden}: prédicat ≠ encodeur");
+            assert_eq!(fused, applies, "{kernel} h{hidden}: predicate != encoder");
             let mut row = read_f32_buffer(&full, out_dim)?;
             if fused {
                 let (qv, gv) = (
@@ -1293,7 +1292,7 @@ fn rows_exact_full_attn_qkv_prologue_body() -> Result<()> {
             rows_exact_check(
                 &executor,
                 kernel,
-                &format!("h{hidden} fusionné={applies}"),
+                &format!("h{hidden} fused={applies}"),
                 rows,
                 out_dim,
                 &mono[..rows * out_dim],
@@ -1304,30 +1303,30 @@ fn rows_exact_full_attn_qkv_prologue_body() -> Result<()> {
     Ok(())
 }
 
-/// Ancre du contrat qmv u4 gs64 sur ses trois variantes :
-/// - alignée (`out_dim` multiple de 8, `in_dim` multiple de 512) ;
-/// - non alignée, `out_dim` = 61 : le dernier simdgroup ne garde qu'une sortie
-///   sur quatre (`row_base + row < out_dim`) ;
-/// - `align64`, `in_dim` = 1088 (multiple de 64, pas de 512) : deux blocs pleins
-///   puis la queue de 64 valeurs servie par 4 voies, en `out_dim` 64 et 61.
+/// Anchor of the u4 gs64 qmv contract on its three variants:
+/// - aligned (`out_dim` multiple of 8, `in_dim` multiple of 512);
+/// - unaligned, `out_dim` = 61: the last simdgroup only keeps one output
+///   out of four (`row_base + row < out_dim`);
+/// - `align64`, `in_dim` = 1088 (multiple of 64, not of 512): two full blocks
+///   then the 64-value tail served by 4 lanes, at `out_dim` 64 and 61.
 ///
-/// Trois égalités en bits, par graine :
-/// 1. les partiels de chaque voie avant `simd_sum`, relevés sur une copie du
-///    kernel de `kernels.metal` dont seule la réduction finale est redirigée,
-///    égalent une réplique CPU f32 de la forme canonique (32 voies × 16
-///    activations par bloc de 512, `sum` en sous-sommes `((x0 + x1) + x2) + x3`,
-///    produits en `mul_add`, `r = scale·accum + (sum·bias + r)` fusionnés) ;
-/// 2. ces partiels réduits par le même `simd_sum` égalent la sortie du kernel
-///    intact compilé dans la même bibliothèque ;
-/// 3. cette sortie égale celle du pipeline de production (`MetalExecutor`),
-///    pour les formes que la production sert par ce kernel (`align64` exige
-///    `out_dim` multiple de 8 : le cas 61 s'arrête au kernel intact).
+/// Three bit equalities, per seed:
+/// 1. the partials of each lane before `simd_sum`, read from a copy of the
+///    `kernels.metal` kernel whose final reduction alone is redirected,
+///    equal an f32 CPU replica of the canonical form (32 lanes × 16
+///    activations per block of 512, `sum` in sub-sums `((x0 + x1) + x2) + x3`,
+///    products in `mul_add`, `r = scale·accum + (sum·bias + r)` fused);
+/// 2. these partials reduced by the same `simd_sum` equal the output of the intact
+///    kernel compiled in the same library;
+/// 3. that output equals the production pipeline (`MetalExecutor`),
+///    for the shapes that production serves with this kernel (`align64` requires
+///    `out_dim` a multiple of 8: the 61 case stops at the intact kernel).
 ///
-/// Portée : la preuve vaut pour les compilations exercées (fast-math, ce
-/// compilateur et ce GPU). `contract(off)` ne coupe pas la réassociation
-/// fast-math de la somme ; c'est ce test qui garde l'ordre, pas le pragma.
+/// Scope: the proof holds for the exercised compilations (fast-math, this
+/// compiler and this GPU). `contract(off)` does not disable the fast-math
+/// reassociation of the sum; this test guards the order, not the pragma.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
     let executor = rows_exact_executor()?;
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/kernels.metal"))
@@ -1336,11 +1335,11 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
         let head = format!("kernel void {name}(");
         let start = source
             .find(&head)
-            .ok_or_else(|| InferError::Config(format!("{name} absent")))?;
+            .ok_or_else(|| InferError::Config(format!("{name} missing")))?;
         let end = start
             + source[start..]
                 .find("\n}\n")
-                .ok_or_else(|| InferError::Config(format!("fin de {name}")))?
+                .ok_or_else(|| InferError::Config(format!("end of {name}")))?
             + 3;
         Ok(source[start..end].to_string())
     };
@@ -1355,9 +1354,14 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
         ("affine_qmv_fast_u4_gs64_f32", masked),
         ("affine_qmv_fast_u4_gs64_align64_f32", masked),
     ];
-    // (kernel, out_dim, in_dim, comparé à la production)
+    // (kernel, out_dim, in_dim, compared to production)
     let cases = [
-        ("affine_qmv_fast_aligned_u4_gs64_f32", 64usize, 2048usize, true),
+        (
+            "affine_qmv_fast_aligned_u4_gs64_f32",
+            64usize,
+            2048usize,
+            true,
+        ),
         ("affine_qmv_fast_u4_gs64_f32", 61, 2048, true),
         ("affine_qmv_fast_u4_gs64_align64_f32", 64, 1088, true),
         ("affine_qmv_fast_u4_gs64_align64_f32", 61, 1088, false),
@@ -1380,10 +1384,13 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
                 &reduce,
                 &format!("        if (row_base + row < out_dim) {{\n{partial_store}        }}\n"),
             )
-            .replace(&format!("kernel void {name}("), &format!("kernel void {name}_partials("));
+            .replace(
+                &format!("kernel void {name}("),
+                &format!("kernel void {name}_partials("),
+            );
         assert!(
             instrumented.contains(partial_store),
-            "{name} : réduction finale introuvable"
+            "{name}: final reduction not found"
         );
         library_source.push_str(&intact);
         library_source.push_str(&instrumented);
@@ -1396,7 +1403,9 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
             .map_err(InferError::Metal)?
     };
     let pipeline = |name: &str| -> Result<ComputePipelineState> {
-        let function = library.get_function(name, None).map_err(InferError::Metal)?;
+        let function = library
+            .get_function(name, None)
+            .map_err(InferError::Metal)?;
         executor
             .device
             .new_compute_pipeline_state_with_function(&function)
@@ -1411,8 +1420,10 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
         let packed = weight.packed_data().to_vec();
         let scales = weight.scales_f32().into_owned();
         let biases = weight.biases_f32().into_owned();
-        let buffers = executor
-            .resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(weight), "rexact_anchor_w")?;
+        let buffers = executor.resolve_linear_weight_buffers(
+            &LinearWeight::AffineQuantized(weight),
+            "rexact_anchor_w",
+        )?;
         let MetalLinearWeightBuffers::AffineQuantized {
             packed: packed_buf,
             scales: scales_buf,
@@ -1421,9 +1432,14 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
             ..
         } = &buffers
         else {
-            return Err(InferError::Config("poids affine attendu".into()));
+            return Err(InferError::Config("affine weight expected".into()));
         };
-        let dims = [out_dim as u32, in_dim as u32, *packed_cols as u32, groups as u32];
+        let dims = [
+            out_dim as u32,
+            in_dim as u32,
+            *packed_cols as u32,
+            groups as u32,
+        ];
         for (salt, scale_x) in [(9usize, 1.0f32), (40, 300.0)] {
             let x: Vec<f32> = varied_row(in_dim, salt)
                 .into_iter()
@@ -1456,11 +1472,19 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
                     MTLSize::new(32, 1, 1),
                 );
                 executor
-                    .encode_matmul_weight_buffers(enc, &x_buf, 1, in_dim, &buffers, &production, false)
+                    .encode_matmul_weight_buffers(
+                        enc,
+                        &x_buf,
+                        1,
+                        in_dim,
+                        &buffers,
+                        &production,
+                        false,
+                    )
                     .map(|_| ())
             })?;
             let gpu = read_f32_buffer(&partials, out_dim * 32)?;
-            // Réplique CPU : mots u4 lus comme le kernel (octets little-endian).
+            // CPU replica: u4 words read like the kernel (little-endian bytes).
             let row_words = in_dim / 8;
             let ushort_at = |o: usize, byte: usize| -> u32 {
                 let word = packed[o * row_words + byte / 4];
@@ -1472,8 +1496,8 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
                     let mut result = 0.0f32;
                     for block in 0..in_dim.div_ceil(512) {
                         let base = block * 512 + lane * 16;
-                        // Queue `align64` : seules les voies couvrant des valeurs
-                        // réelles accumulent.
+                        // `align64` tail: only the lanes covering real values
+                        // accumulate.
                         if base >= in_dim {
                             continue;
                         }
@@ -1493,7 +1517,8 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
                             xt[i + 3] = x3 / 4096.0;
                         }
                         let group = block * 8 + lane / 4;
-                        let (scale, bias) = (scales[o * groups + group], biases[o * groups + group]);
+                        let (scale, bias) =
+                            (scales[o * groups + group], biases[o * groups + group]);
                         let mut accum = 0.0f32;
                         for i in 0..4usize {
                             let word = ushort_at(o, block * 256 + lane * 8 + i * 2);
@@ -1511,7 +1536,7 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
             assert_eq!(
                 bad,
                 0,
-                "{name} {out_dim}x{in_dim} : {bad}/{} partiels ≠ réplique CPU (graine {salt})",
+                "{name} {out_dim}x{in_dim}: {bad}/{} partials != CPU replica (seed {salt})",
                 out_dim * 32
             );
             let reduced = read_f32_buffer(&reduced, out_dim)?;
@@ -1520,7 +1545,7 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
             assert_eq!(
                 rows_exact_ndiff(&intact, &reduced, name),
                 0,
-                "{name} {out_dim}x{in_dim} : simd_sum des partiels ≠ kernel intact (graine {salt})"
+                "{name} {out_dim}x{in_dim}: simd_sum of the partials != intact kernel (seed {salt})"
             );
             if !compare_production {
                 continue;
@@ -1528,18 +1553,18 @@ fn rows_exact_qmv_contract_cpu_oracle() -> Result<()> {
             assert_eq!(
                 rows_exact_ndiff(&intact, &production, name),
                 0,
-                "{name} {out_dim}x{in_dim} : kernel intact ≠ pipeline de production (graine {salt})"
+                "{name} {out_dim}x{in_dim}: intact kernel != production pipeline (seed {salt})"
             );
         }
     }
     Ok(())
 }
 
-/// Prologues rms fusionnés au qmv u8 (gs64 et gs128) : le mono fusionne la norme
-/// au qmv, les lignes passent par le miroir `rms_norm_simd_rows_f32` puis le qmv
-/// u8 en lignes ; égalité stricte en bits, R = 1..9.
+/// rms prologues fused into the u8 qmv (gs64 and gs128): solo fuses the norm
+/// into the qmv, the rows go through the `rms_norm_simd_rows_f32` mirror then the u8
+/// row-wise qmv; strict bit equality, R = 1..9.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_rms_prologue_u8() -> Result<()> {
     rows_exact_both_modes(rows_exact_rms_prologue_u8_body)
 }
@@ -1547,7 +1572,10 @@ fn rows_exact_rms_prologue_u8() -> Result<()> {
 fn rows_exact_rms_prologue_u8_body() -> Result<()> {
     let executor = rows_exact_executor()?;
     let hidden = 2048usize;
-    for (case, out_dim, group) in [("u8 gs64 512x2048", 512usize, 64usize), ("u8 gs128 512x2048", 512, 128)] {
+    for (case, out_dim, group) in [
+        ("u8 gs64 512x2048", 512usize, 64usize),
+        ("u8 gs128 512x2048", 512, 128),
+    ] {
         let proj = executor.resolve_linear_weight_buffers(
             &LinearWeight::AffineQuantized(test_affine_varied_u8_group(out_dim, hidden, group)?),
             "rexact_rmsu8_w",
@@ -1556,16 +1584,19 @@ fn rows_exact_rms_prologue_u8_body() -> Result<()> {
         let x = rows_exact_lhs(9, hidden, 950, 1.0);
         let mut mono = Vec::new();
         for r in 0..9 {
-            let xr = executor.buffer_from_slice(&x[r * hidden..(r + 1) * hidden], "rexact_rmsu8_x1")?;
+            let xr =
+                executor.buffer_from_slice(&x[r * hidden..(r + 1) * hidden], "rexact_rmsu8_x1")?;
             let out = executor.uncached_f32_buffer(out_dim, "rexact_rmsu8_o1")?;
             let mut fused = false;
             rows_exact_cb(&executor, |enc| {
                 fused = executor
-                    .encode_matmul_weight_buffers_rms_prologue(enc, &xr, &norm, 1e-6, hidden, &proj, &out)?
+                    .encode_matmul_weight_buffers_rms_prologue(
+                        enc, &xr, &norm, 1e-6, hidden, &proj, &out,
+                    )?
                     .is_some();
                 Ok(())
             })?;
-            assert!(fused, "{case} : prologue rms u8 non fusionné");
+            assert!(fused, "{case}: u8 rms prologue not fused");
             mono.extend(read_f32_buffer(&out, out_dim)?);
         }
         for rows in 1..=9 {
@@ -1594,15 +1625,15 @@ fn rows_exact_rms_prologue_u8_body() -> Result<()> {
     Ok(())
 }
 
-/// Mode strict, matmuls u4 gs64 isolés : chaque lot de 2 à 16 lignes, puis 17
-/// et 32, rend en bits les lignes du qmv mono, sur les trois variantes du
-/// qmv-T (device 1024×5120, threadgroup S = 8 en 5120×17408, S = 16 en
-/// 65536×2048 ; R = 15 au plafond threadgroup, R = 16 en device seule). Le
-/// qmv-T s'engage de 3 à 16 lignes quand le mono prend le qmv rapide
-/// (`SARAGOSSA_RUST_QMV_FAST`), jamais sur les paires (qmm2) ni au-delà de 16
-/// lignes (qmv répliqué : ni skinny ni GEMM NA en strict).
+/// Strict mode, isolated u4 gs64 matmuls: each batch of 2 to 16 rows, then 17
+/// and 32, returns in bits the rows of the solo qmv, on the three qmv-T
+/// variants (device 1024×5120, threadgroup S = 8 in 5120×17408, S = 16 in
+/// 65536×2048; R = 15 at the threadgroup ceiling, R = 16 device-only). The
+/// qmv-T engages from 3 to 16 rows when solo takes the fast qmv
+/// (`SARAGOSSA_RUST_QMV_FAST`), never on pairs (qmm2) nor beyond 16
+/// rows (replicated qmv: neither skinny nor NA GEMM in strict).
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_qmvt_engaged_in_strict_mode() -> Result<()> {
     let executor = rows_exact_executor()?;
     let max_rows = 32usize;
@@ -1616,7 +1647,8 @@ fn rows_exact_qmvt_engaged_in_strict_mode() -> Result<()> {
         let out = executor.uncached_f32_buffer(max_rows * out_dim, "rexact_qmvt_out")?;
         let mut mono = Vec::with_capacity(max_rows * out_dim);
         for r in 0..max_rows {
-            let xr = executor.buffer_from_slice(&x[r * in_dim..(r + 1) * in_dim], "rexact_qmvt_x1")?;
+            let xr =
+                executor.buffer_from_slice(&x[r * in_dim..(r + 1) * in_dim], "rexact_qmvt_x1")?;
             let o = executor.uncached_f32_buffer(out_dim, "rexact_qmvt_o1")?;
             rows_exact_cb(&executor, |enc| {
                 executor
@@ -1633,7 +1665,9 @@ fn rows_exact_qmvt_engaged_in_strict_mode() -> Result<()> {
             with_verify_strict_override(true, || {
                 rows_exact_cb(&executor, |enc| {
                     executor
-                        .encode_matmul_weight_buffers(enc, &lhs, rows, in_dim, &buffers, &out, false)
+                        .encode_matmul_weight_buffers(
+                            enc, &lhs, rows, in_dim, &buffers, &out, false,
+                        )
                         .map(|_| ())
                 })
             })?;
@@ -1641,7 +1675,7 @@ fn rows_exact_qmvt_engaged_in_strict_mode() -> Result<()> {
             assert_eq!(
                 engaged,
                 fast && (3..=16).contains(&rows),
-                "qmv-T {out_dim}x{in_dim} R={rows} : engagé = {engaged}"
+                "qmv-T {out_dim}x{in_dim} R={rows}: engaged = {engaged}"
             );
             assert_eq!(
                 rows_exact_ndiff(
@@ -1650,18 +1684,18 @@ fn rows_exact_qmvt_engaged_in_strict_mode() -> Result<()> {
                     "qmv-T"
                 ),
                 0,
-                "strict {out_dim}x{in_dim} R={rows} : lot ≠ mono"
+                "strict {out_dim}x{in_dim} R={rows} : batch != solo"
             );
         }
     }
     Ok(())
 }
 
-/// Hors mode strict, les lots de 3 et 4 lignes (sous le skinny) prennent le
-/// qmv-T au lieu du qmv répliqué et rendent en bits les lignes du qmv mono ;
-/// à 5 lignes le skinny reprend la main.
+/// Outside strict mode, batches of 3 and 4 rows (below the skinny) take the
+/// qmv-T instead of the replicated qmv and return in bits the rows of the solo qmv;
+/// at 5 rows the skinny takes over.
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_qmvt_engaged_below_skinny() -> Result<()> {
     let executor = rows_exact_executor()?;
     let (out_dim, in_dim) = (5120usize, 17408usize);
@@ -1674,7 +1708,8 @@ fn rows_exact_qmvt_engaged_below_skinny() -> Result<()> {
     let out = executor.uncached_f32_buffer(5 * out_dim, "rexact_qmvt_small_out")?;
     let mut mono = Vec::with_capacity(5 * out_dim);
     for r in 0..5 {
-        let xr = executor.buffer_from_slice(&x[r * in_dim..(r + 1) * in_dim], "rexact_qmvt_small_x1")?;
+        let xr =
+            executor.buffer_from_slice(&x[r * in_dim..(r + 1) * in_dim], "rexact_qmvt_small_x1")?;
         let o = executor.uncached_f32_buffer(out_dim, "rexact_qmvt_small_o1")?;
         rows_exact_cb(&executor, |enc| {
             executor
@@ -1683,8 +1718,8 @@ fn rows_exact_qmvt_engaged_below_skinny() -> Result<()> {
         })?;
         mono.extend(read_f32_buffer(&o, out_dim)?);
     }
-    let fast = super::flags::fast_affine_qmv_enabled(out_dim)
-        && super::eligibility::qmvt_small_enabled();
+    let fast =
+        super::flags::fast_affine_qmv_enabled(out_dim) && super::eligibility::qmvt_small_enabled();
     for rows in 3..=5 {
         let count = || super::matmul_encode::QMVT_DISPATCHES.with(std::cell::Cell::get);
         let before = count();
@@ -1697,7 +1732,7 @@ fn rows_exact_qmvt_engaged_below_skinny() -> Result<()> {
         assert_eq!(
             engaged,
             fast && rows < super::eligibility::qmm_skinny_min_batch(4),
-            "qmv-T R={rows} : engagé = {engaged}"
+            "qmv-T R={rows}: engaged = {engaged}"
         );
         if engaged {
             assert_eq!(
@@ -1707,21 +1742,21 @@ fn rows_exact_qmvt_engaged_below_skinny() -> Result<()> {
                     "qmv-T"
                 ),
                 0,
-                "R={rows} : lot ≠ mono"
+                "R={rows} : batch != solo"
             );
         }
     }
     Ok(())
 }
 
-/// Mode strict, matmuls enchaînés dans un même encodeur : deux projections
-/// 5120×5120 (même scratch device `xt`/`sum`, réécrit par le second prep après
-/// lecture par le premier qmv-T), puis up et down 5120×17408 en threadgroup ;
-/// chaque ligne du lot égale la même chaîne en mono, en bits. Le nombre de qmv-T
-/// suit `SARAGOSSA_RUST_QMV_FAST` (0, `q`, `o`, `kv` : le mono et le lot gardent
-/// alors leur kernel commun).
+/// Strict mode, chained matmuls in a single encoder: two 5120×5120
+/// projections (same device scratch `xt`/`sum`, rewritten by the second prep after
+/// being read by the first qmv-T), then up and down 5120×17408 in threadgroup;
+/// each row of the batch equals the same chain in solo, in bits. The number of qmv-T
+/// follows `SARAGOSSA_RUST_QMV_FAST` (0, `q`, `o`, `kv`: solo and the batch
+/// then keep their common kernel).
 #[test]
-#[ignore = "oracle GPU en bits : lancer avec --ignored"]
+#[ignore = "bit-exact GPU oracle: run with --ignored"]
 fn rows_exact_qmvt_chained_in_one_encoder() -> Result<()> {
     let executor = rows_exact_executor()?;
     let hidden = 5120usize;
@@ -1763,7 +1798,7 @@ fn rows_exact_qmvt_chained_in_one_encoder() -> Result<()> {
         let before = super::matmul_encode::QMVT_DISPATCHES.with(std::cell::Cell::get);
         let _greedy = install_verify_greedy_scope(true);
         let got = with_verify_strict_override(true, || chain(rows, &x[..rows * hidden]))?;
-        // Le qmv-T suit la garde du qmv rapide du mono (`SARAGOSSA_RUST_QMV_FAST`).
+        // The qmv-T follows the guard of the solo fast qmv (`SARAGOSSA_RUST_QMV_FAST`).
         let expected = [hidden, hidden, inter, hidden]
             .into_iter()
             .filter(|&out_dim| super::flags::fast_affine_qmv_enabled(out_dim))
@@ -1771,12 +1806,12 @@ fn rows_exact_qmvt_chained_in_one_encoder() -> Result<()> {
         assert_eq!(
             super::matmul_encode::QMVT_DISPATCHES.with(std::cell::Cell::get) - before,
             expected,
-            "chaîne R={rows} : {expected} qmv-T attendus"
+            "chain R={rows}: {expected} qmv-T expected"
         );
         assert_eq!(
-            rows_exact_ndiff(&mono[..rows * hidden], &got, "chaîne qmv-T"),
+            rows_exact_ndiff(&mono[..rows * hidden], &got, "qmv-T chain"),
             0,
-            "chaîne strict R={rows} : lot ≠ mono"
+            "strict chain R={rows}: batch != solo"
         );
     }
     Ok(())

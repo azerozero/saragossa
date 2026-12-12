@@ -1,4 +1,4 @@
-//! Construction des pipelines Metal.
+//! Construction of the Metal pipelines.
 
 use super::*;
 use metal::{
@@ -9,22 +9,22 @@ use std::borrow::Cow;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-/// Options communes aux compilations runtime et aux sondes de kernels Metal.
-/// `allow_fast_math = false` préserve les kernels qui exigent le mode précis ;
-/// sinon `SARAGOSSA_RUST_METAL_FAST_MATH` décide (défaut `1`). Les appels explicites
-/// `fast::` dans les sources restent inchangés, même avec le flag à `0`.
+/// Options shared by runtime compilations and Metal kernel probes.
+/// `allow_fast_math = false` preserves the kernels that need precise mode;
+/// otherwise `SARAGOSSA_RUST_METAL_FAST_MATH` decides (default `1`). Explicit
+/// `fast::` calls in the sources stay unchanged, even with the flag at `0`.
 pub fn compile_options(allow_fast_math: bool) -> CompileOptions {
     let options = CompileOptions::new();
     options.set_fast_math_enabled(allow_fast_math && flags::metal_fast_math_enabled());
     options
 }
 
-/// Compile une source MSL autonome (kernels micro, débruitage, codec TTS)
-/// avec les options communes de [`compile_options`].
+/// Compiles a standalone MSL source (micro kernels, denoising, TTS codec)
+/// with the shared options of [`compile_options`].
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le compilateur Metal rejette la source.
+/// Returns an error if the Metal compiler rejects the source.
 pub(crate) fn compile_library(
     device: &Device,
     source: &str,
@@ -36,11 +36,11 @@ pub(crate) fn compile_library(
         .map_err(|message| InferError::Metal(format!("compilation {label}: {message}")))
 }
 
-/// Pipeline compute de la fonction `name` de `library`.
+/// Compute pipeline of function `name` in `library`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la fonction manque ou si le pipeline est refusé.
+/// Returns an error if the function is missing or the pipeline is refused.
 pub(crate) fn pipeline(
     library: &metal::Library,
     device: &Device,
@@ -90,8 +90,8 @@ impl KernelSources {
     }
 }
 
-/// Source NAX sous `root`, optionnelle : un répertoire préparé avant le NAX
-/// reste valide (repli sur la source embarquée).
+/// NAX source under `root`, optional: a directory prepared before the NAX
+/// stays valid (falls back to the embedded source).
 fn steel_attention_nax_at(root: &Path) -> Cow<'static, str> {
     match read_runtime_kernel(root, &["steel_attention_nax", "steel_attention_nax.metal"]) {
         Ok(source) => Cow::Owned(source),
@@ -99,8 +99,8 @@ fn steel_attention_nax_at(root: &Path) -> Cow<'static, str> {
     }
 }
 
-/// Source NAX que compile le prefill : override `SARAGOSSA_RUST_KERNELS_PATH`
-/// s'il en fournit une, source embarquée sinon.
+/// NAX source compiled by the prefill: the `SARAGOSSA_RUST_KERNELS_PATH` override
+/// if it provides one, the embedded source otherwise.
 pub(super) fn steel_attention_nax_source() -> Cow<'static, str> {
     match crate::runtime_flags::env_var_os("SARAGOSSA_RUST_KERNELS_PATH") {
         Some(root) => steel_attention_nax_at(Path::new(&root)),
@@ -130,24 +130,24 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
         }
     }
     Err(InferError::Config(format!(
-        "SARAGOSSA_RUST_KERNELS_PATH={} ne contient aucun de: {}",
+        "SARAGOSSA_RUST_KERNELS_PATH={} contains none of: {}",
         root.display(),
         names.join(", ")
     )))
 }
 
-/// Compile la bibliothèque NA SÉPARÉE (MPP `#include`), une seule fois pour tous
-/// ses pipelines. `None` si la MetalPerformancePrimitives est absente (macOS < 26)
-/// ou si la source ne compile pas → fallback f32, signalé une fois sur stderr :
-/// un seul noyau fautif désactive sinon tous les GEMM NA sans bruit.
+/// Compiles the SEPARATE NA library (MPP `#include`), once for all
+/// its pipelines. `None` if MetalPerformancePrimitives is absent (macOS < 26)
+/// or if the source does not compile → f32 fallback, reported once on stderr:
+/// otherwise one faulty kernel would silently disable all NA GEMMs.
 fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
     device
         .new_library_with_source(source, &compile_options(true))
-        .map_err(|error| warn_na_once(&format!("bibliothèque NA non compilée : {error}")))
+        .map_err(|error| warn_na_once(&format!("NA library not compiled: {error}")))
         .ok()
 }
 
-/// Pipeline `name` de la bibliothèque NA, `None` (signalé une fois) s'il manque.
+/// Pipeline `name` of the NA library, `None` (reported once) if missing.
 fn na_pipeline(
     device: &Device,
     library: Option<&Library>,
@@ -157,14 +157,14 @@ fn na_pipeline(
     library
         .get_function(name, None)
         .and_then(|function| device.new_compute_pipeline_state_with_function(&function))
-        .map_err(|error| warn_na_once(&format!("pipeline NA {name} indisponible : {error}")))
+        .map_err(|error| warn_na_once(&format!("NA pipeline {name} unavailable: {error}")))
         .ok()
 }
 
 fn warn_na_once(message: &str) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!("saragossa: {message} ; GEMM NA concernés désactivés (repli f32)");
+        eprintln!("saragossa: {message}; affected NA GEMMs disabled (f32 fallback)");
     });
 }
 
@@ -192,9 +192,9 @@ fn compile_steel_attention(device: &Device, source: &str) -> Option<ComputePipel
         .ok()
 }
 
-/// Pipelines Steel causaux tirés d'une seule compilation de la bibliothèque :
-/// le d256 du prefill Qwen et le d128 avec sinks du prefill flint (K/V f32,
-/// puis K/V bf16). `None` pour un pipeline qui ne compile pas (trace sous
+/// Causal Steel pipelines taken from a single compilation of the library:
+/// the d256 of the Qwen prefill and the d128 with sinks of the flint prefill (f32 K/V,
+/// then bf16 K/V). `None` for a pipeline that does not compile (traced under
 /// `SARAGOSSA_RUST_TRACE_PREFILL`).
 #[cfg(gpu_metal)]
 fn compile_steel_causal_attentions(device: &Device, source: &str) -> SteelCausalAttentions {
@@ -218,7 +218,7 @@ fn compile_steel_causal_attentions(device: &Device, source: &str) -> SteelCausal
     (d256, sink_d128, sink_d128_kv_bf16)
 }
 
-/// d256 Qwen, d128 avec sinks sur K/V f32, puis sur K/V bf16.
+/// Qwen d256, d128 with sinks on f32 K/V, then on bf16 K/V.
 type SteelCausalAttentions = (
     Option<ComputePipelineState>,
     Option<ComputePipelineState>,
@@ -254,8 +254,8 @@ fn steel_causal_function(
     }
 }
 
-/// Compile l'attention causale NAX d128/d256 sans sinks (constante 302=false). `None`
-/// si MetalPerformancePrimitives manque (macOS < 26) ou sans accélérateur.
+/// Compiles the causal NAX d128/d256 attention without sinks (constant 302=false). `None`
+/// if MetalPerformancePrimitives is missing (macOS < 26) or without an accelerator.
 #[cfg(gpu_metal)]
 pub(super) fn compile_steel_causal_nax_attention(
     device: &Device,
@@ -265,15 +265,15 @@ pub(super) fn compile_steel_causal_nax_attention(
     compile_nax_causal_attention(device, source, shape, false, false)
 }
 
-/// Compile l'attention causale NAX d128 avec sinks f32 : couches pleines
-/// flint, ou glissantes si `window` (constante 305, longueur en `buffer(9)`).
-/// Le pipeline sans fenêtre élimine ce code à la compilation : il reste celui
-/// d'avant la fenêtre. `None` dans les mêmes cas que le d256.
+/// Compiles the causal NAX d128 attention with f32 sinks: full
+/// flint layers, or sliding ones if `window` (constant 305, length in `buffer(9)`).
+/// The pipeline without a window eliminates this code at compile time: it stays the one
+/// from before the window. `None` in the same cases as the d256.
 ///
-/// NOTE: `compile_nax_function` recompile toute la source NAX : avec le d256
-/// actif, la source est compilée deux fois au démarrage. Coût accepté plutôt
-/// qu'une `Library` partagée : `load_ms` de flint-int4 inchangé avec et sans
-/// ce pipeline (4,5 s, le cache du compilateur Metal absorbe la seconde).
+/// NOTE: `compile_nax_function` recompiles the whole NAX source: with the d256
+/// active, the source is compiled twice at startup. Cost accepted rather
+/// than a shared `Library`: flint-int4 `load_ms` is unchanged with and without
+/// this pipeline (4.5 s, the Metal compiler cache absorbs the second one).
 #[cfg(gpu_metal)]
 pub(super) fn compile_nax_sink_d128_attention(
     device: &Device,
@@ -310,7 +310,7 @@ fn compile_nax_causal_attention(
     Some(attention::NaxCausalAttention { pipeline, shape })
 }
 
-/// Compile le gated delta NAX figé, sans cache d'état (constante 200).
+/// Compiles the frozen NAX gated delta, without a state cache (constant 200).
 pub(super) fn compile_gated_delta_nax(
     device: &Device,
     source: &str,
@@ -385,26 +385,26 @@ fn set_metal_bool_constant(
 }
 
 impl MetalExecutor {
-    /// Crée le device Metal et compile les kernels embarqués.
-    /// Utilise le preset de compatibilité, avec priorité aux surcharges du démarrage.
+    /// Creates the Metal device and compiles the embedded kernels.
+    /// Uses the compatibility preset, with startup overrides taking priority.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un flag retiré est activé, si Metal est indisponible
-    /// ou si la compilation échoue.
+    /// Returns an error if a removed flag is enabled, if Metal is unavailable
+    /// or if compilation fails.
     pub fn new() -> Result<Self> {
         Self::new_with_kernel_profile(crate::KernelProfile::for_legacy_executor())
     }
 
-    /// Construit un executor dont les choix de kernels restent propres au modèle.
+    /// Builds an executor whose kernel choices stay specific to the model.
     ///
     /// # Errors
-    /// Renvoie une erreur si un flag retiré est activé ou si le device ou les
-    /// pipelines Metal sont indisponibles.
+    /// Returns an error if a removed flag is enabled or if the device or the
+    /// Metal pipelines are unavailable.
     pub fn new_with_kernel_profile(kernel_profile: crate::KernelProfile) -> Result<Self> {
         super::flags::validate_linear_chunked_flag()?;
         let device = Device::system_default()
-            .ok_or_else(|| InferError::Metal("aucun device Metal disponible".to_string()))?;
+            .ok_or_else(|| InferError::Metal("no Metal device available".to_string()))?;
         let queue = device.new_command_queue();
         let sources = KernelSources::load()?;
         let options = compile_options(true);
@@ -801,11 +801,11 @@ impl MetalExecutor {
             let pipeline = compile_steel_causal_nax_attention(
                 &device,
                 sources.steel_attention_nax.as_ref(),
-                // Le d128 lit (NQ, H) ; 304 ne permute que le dsplit d256.
+                // The d128 reads (NQ, H); 304 only permutes the d256 dsplit.
                 attention::NAX_CAUSAL_ATTN_D128,
             );
             if pipeline.is_none() {
-                eprintln!("attention prefill NAX d128 indisponible : repli naïf");
+                eprintln!("NAX d128 prefill attention unavailable: falling back to naive");
             }
             pipeline
         } else {
@@ -819,7 +819,7 @@ impl MetalExecutor {
                     attention::NaxCausalAttnShape::from_flags(),
                 );
                 if pipeline.is_none() {
-                    eprintln!("attention prefill NAX indisponible : repli Steel f32");
+                    eprintln!("NAX prefill attention unavailable: falling back to Steel f32");
                 }
                 pipeline
             } else {
@@ -834,7 +834,9 @@ impl MetalExecutor {
                     false,
                 );
                 if pipeline.is_none() {
-                    eprintln!("attention prefill NAX avec sinks indisponible : repli Steel d128");
+                    eprintln!(
+                        "NAX prefill attention with sinks unavailable: falling back to Steel d128"
+                    );
                 }
                 pipeline
             } else {
@@ -849,7 +851,9 @@ impl MetalExecutor {
                     true,
                 );
                 if pipeline.is_none() {
-                    eprintln!("attention prefill NAX fenêtrée indisponible : repli naïf bf16");
+                    eprintln!(
+                        "windowed NAX prefill attention unavailable: falling back to naive bf16"
+                    );
                 }
                 pipeline
             } else {
@@ -890,7 +894,7 @@ impl MetalExecutor {
             let options = compile_options(true);
             let forced = device
                 .new_library_with_source(super::moe_encode::TOPK_FORCED_SOURCE, &options)
-                .map_err(|message| InferError::Metal(format!("kernel top-k imposé : {message}")))?;
+                .map_err(|message| InferError::Metal(format!("forced top-k kernel: {message}")))?;
             pipeline(&forced, &device, "topk_softmax_forced_f32")?
         };
         let topk_sigmoid_f32 = pipeline(&library, &device, "topk_sigmoid_f32")?;
@@ -930,7 +934,7 @@ impl MetalExecutor {
                 GATED_DELTA_NAX_HK16_HV48,
             );
             if pipeline.is_none() {
-                eprintln!("gated delta NAX indisponible : repli chunk-delta");
+                eprintln!("NAX gated delta unavailable: falling back to chunk-delta");
             }
             pipeline
         } else {
@@ -943,7 +947,7 @@ impl MetalExecutor {
                 GATED_DELTA_NAX_HK16_HV32,
             );
             if pipeline.is_none() {
-                eprintln!("gated delta NAX hv32 indisponible : repli séquentiel");
+                eprintln!("NAX hv32 gated delta unavailable: falling back to sequential");
             }
             pipeline
         } else {
@@ -1261,13 +1265,13 @@ mod compile_options_tests {
             assert!(compile_options(true).is_fast_math_enabled());
             let failed = std::panic::catch_unwind(|| {
                 with_metal_fast_math_override(false, || {
-                    panic!("test de restauration après panique");
+                    panic!("restore-after-panic test");
                 });
             });
             assert!(failed.is_err());
             assert!(compile_options(true).is_fast_math_enabled());
-            // Le parent vérifie pendant que l'override de l'enfant est actif :
-            // un stockage global, et non local au thread, ferait échouer ce test.
+            // The parent checks while the child's override is active:
+            // global storage, not thread-local, would make this test fail.
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
             let child_barrier = std::sync::Arc::clone(&barrier);
             let child = std::thread::spawn(move || {
@@ -1281,7 +1285,7 @@ mod compile_options_tests {
             barrier.wait();
             let parent_fast = compile_options(true).is_fast_math_enabled();
             barrier.wait();
-            child.join().expect("invariant: thread de test terminé");
+            child.join().expect("invariant: test thread finished");
             assert!(parent_fast);
             assert!(compile_options(true).is_fast_math_enabled());
         });

@@ -1,4 +1,4 @@
-//! Façade des helpers communs du backend Metal.
+//! Facade for the shared Metal backend helpers.
 
 pub(super) use super::barriers::*;
 pub(super) use super::byte_helpers::*;

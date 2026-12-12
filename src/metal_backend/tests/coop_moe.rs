@@ -1,7 +1,7 @@
-// Port qmm_t_nax brique 3 : GEMM naïf + dé-quant B u8 gs64 EN kernel doit calculer juste.
+// Port of qmm_t_nax brick 3: naive GEMM + IN-kernel u8 gs64 B dequant must compute correctly.
 
 impl MetalExecutor {
-    /// Exécute le coop routé avec des poids et activations de modèle réels.
+    /// Runs the routed coop with real model weights and activations.
     #[cfg(feature = "devtools")]
     pub(crate) fn moe_routed_rows_coop_real_for_test(
         &self,
@@ -14,30 +14,25 @@ impl MetalExecutor {
         let stacked = self.stacked_moe_buffers(experts)?;
         if !MetalMoeRoutedWeights::stacked_coop_compatible(&stacked) {
             return Err(InferError::Config(
-                "poids MoE réels incompatibles avec le coop routé".to_string(),
+                "real MoE weights incompatible with the routed coop".to_string(),
             ));
         }
         let expert_count = stacked.gate.experts;
         let out_dim = stacked.down.out_dim;
         let weights = MetalMoeRoutedWeights {
-            router: self.resolve_linear_weight_buffers(
-                router.weight(),
-                "qwen35_oracle_router",
-            )?,
+            router: self.resolve_linear_weight_buffers(router.weight(), "qwen35_oracle_router")?,
             stacked,
         };
         let slots = rows
             .checked_mul(top_k)
-            .ok_or_else(|| InferError::Dimension("oracle coop slots débordent".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("coop oracle slots overflow".to_string()))?;
         let input_buffer = self.upload_f32_buffer(input.data(), "qwen35_oracle_input")?;
         let router_buffer =
             self.uncached_f32_buffer(rows * expert_count, "qwen35_oracle_router_out")?;
         let indices_buffer = self.uncached_u32_buffer(slots, "qwen35_oracle_indices")?;
         let scores_buffer = self.uncached_f32_buffer(slots, "qwen35_oracle_scores")?;
-        let down_buffer =
-            self.uncached_f32_buffer(slots * out_dim, "qwen35_oracle_down")?;
-        let output_buffer =
-            self.uncached_f32_buffer(rows * out_dim, "qwen35_oracle_output")?;
+        let down_buffer = self.uncached_f32_buffer(slots * out_dim, "qwen35_oracle_down")?;
+        let output_buffer = self.uncached_f32_buffer(rows * out_dim, "qwen35_oracle_output")?;
 
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
@@ -80,7 +75,7 @@ fn coop_qb_matches_cpu() -> Result<()> {
     run_coop_qb_matches_cpu(&executor, &pso, 64)
 }
 
-// Chantier B : la variante dense gs128 doit utiliser le scale/bias par 128 colonnes K.
+// Work item B: the dense gs128 variant must use the scale/bias per 128 K columns.
 #[test]
 fn coop_qb_gs128_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -130,8 +125,10 @@ fn run_coop_qb_tiled_matches_cpu(
     }
     let a_f32 = executor.upload_f32_buffer(&lhs, "qb_tiled_a")?;
     let packed = executor.buffer_from_slice(weight.packed_data(), "qb_tiled_packed")?;
-    let scales = executor.buffer_from_f32_as_bf16(weight.scales_f32().as_ref(), "qb_tiled_scales")?;
-    let biases = executor.buffer_from_f32_as_bf16(weight.biases_f32().as_ref(), "qb_tiled_biases")?;
+    let scales =
+        executor.buffer_from_f32_as_bf16(weight.scales_f32().as_ref(), "qb_tiled_scales")?;
+    let biases =
+        executor.buffer_from_f32_as_bf16(weight.biases_f32().as_ref(), "qb_tiled_biases")?;
     let a_bf16 = executor
         .device
         .new_buffer((m * k * 2) as u64, MTLResourceOptions::StorageModeShared);
@@ -248,7 +245,7 @@ fn run_coop_qb_matches_cpu(
     Ok(())
 }
 
-#[ignore = "perf manuel, pas correctness"]
+#[ignore = "manual perf run, not a correctness test"]
 #[test]
 fn coop_qb_perf() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -335,8 +332,8 @@ fn coop_qb_perf() -> Result<()> {
     Ok(())
 }
 
-// Port qmm_t_nax brique 4 : GEMM quantifié GROUPÉ MoE — chaque tuile M utilise l'expert
-// désigné par tile_expert, poids empilé [experts,N,K]. Valide le gather par index/expert.
+// Port of qmm_t_nax brick 4: GROUPED quantized MoE GEMM: each M tile uses the expert
+// designated by tile_expert, stacked weight [experts,N,K]. Validates the gather by index/expert.
 #[test]
 fn coop_qb_grouped_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -348,8 +345,8 @@ fn coop_qb_grouped_matches_cpu() -> Result<()> {
     };
     let (experts, n, k) = (2usize, 64usize, 128usize);
     let groups = k / 64;
-    let m_pad = experts * 16; // 1 tuile de 16 lignes par expert
-    let tile_expert: Vec<u32> = vec![0, 1]; // tuile 0 → expert 0, tuile 1 → expert 1
+    let m_pad = experts * 16; // 1 tile of 16 rows per expert
+    let tile_expert: Vec<u32> = vec![0, 1]; // tile 0 → expert 0, tile 1 → expert 1
     let lhs: Vec<f32> = (0..m_pad * k)
         .map(|i| ((i % 17) as f32 - 8.0) * 0.03)
         .collect();
@@ -601,10 +598,10 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// D-30B — diagnostic : fused u4 gate/up/swiglu + scatter aux dims RÉELLES du
-/// Qwen3-30B (inter=768, hidden=2048 → 32 groupes), vs oracle CPU f32. Le test
-/// `..._matches_cpu` ne couvre que hidden=64 (1 groupe) ; celui-ci expose un
-/// éventuel bug de group/stride u4 au vrai K.
+/// D-30B diagnostic: fused u4 gate/up/swiglu + scatter at the REAL dims of
+/// Qwen3-30B (inter=768, hidden=2048 -> 32 groups), vs f32 CPU oracle. The
+/// `..._matches_cpu` test only covers hidden=64 (1 group); this one exposes a
+/// possible u4 group/stride bug at the real K.
 #[test]
 fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -767,18 +764,18 @@ fn coop_qb_grouped_u4_gate_up_swiglu_scatter_matches_cpu_30b_scale() -> Result<(
         max_rel = max_rel.max(abs / denom);
     }
     eprintln!("coop_u4_30b_scale max_abs={max_abs:.6} max_rel={max_rel:.4}");
-    // Tolérance bf16 tensor-core sur K=2048 : ~1e-2 rel attendu si correct.
+    // bf16 tensor-core tolerance at K=2048: ~1e-2 rel expected if correct.
     assert!(
         max_rel < 5.0e-2,
-        "fused u4 grouped diverge de l'oracle f32 aux dims 30B: max_abs={max_abs} max_rel={max_rel}"
+        "fused u4 grouped diverges from the f32 oracle at 30B dims: max_abs={max_abs} max_rel={max_rel}"
     );
     Ok(())
 }
 
-/// D-30B — chemin routed-only coop COMPLET (`encode_moe_routed_rows_coop`) avec
-/// routage RÉEL (router → topk → grouping GPU → experts → weighted-sum) vs oracle
-/// CPU bâti sur les indices/scores lus DEPUIS le GPU. Isole grouping + weighted-sum
-/// (l'expert GEMM est déjà prouvé exact). Reproduit le bug 30B si présent.
+/// D-30B: FULL routed-only coop path (`encode_moe_routed_rows_coop`) with
+/// REAL routing (router -> topk -> GPU grouping -> experts -> weighted-sum) vs CPU
+/// oracle built on the indices/scores read FROM the GPU. Isolates grouping + weighted-sum
+/// (the expert GEMM is already proven exact). Reproduces the 30B bug if present.
 #[test]
 fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -788,13 +785,13 @@ fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
         eprintln!("skip: coop qb grouped u4 indisponible (macOS < 26 ?)");
         return Ok(());
     }
-    // gate/up SwiGLU fusé + u4 requis par coop_compatible.
+    // fused gate/up SwiGLU + u4 required by coop_compatible.
     let _fused = moe_coop_fused_swiglu_enabled();
 
-    // Échelle 30B : 128 experts, top_k=8, ≥256 lignes → nombreux experts en
-    // multi-tuiles inégales, le régime du run réel divergent. inter/hidden réduits
-    // pour un oracle CPU rapide (le bug ne reproduit PAS ici : il vit dans
-    // l'intégration résidente 48 couches, cf. RAPPORT_D30B).
+    // 30B scale: 128 experts, top_k=8, >=256 rows -> many experts in
+    // uneven multi-tiles, the regime of the diverging real run. inter/hidden reduced
+    // for a fast CPU oracle (the bug does NOT reproduce here: it lives in the
+    // 48-layer resident integration, see RAPPORT_D30B).
     let (experts, rows, top_k, inter, hidden) =
         (128_usize, 256_usize, 8_usize, 128_usize, 256_usize);
     let n_check = rows;
@@ -805,7 +802,7 @@ fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
     let input: Vec<f32> = (0..rows * hidden)
         .map(|i| ((i % 23) as f32 - 11.0) * 0.03)
         .collect();
-    // Router dense f32 [experts, hidden] : chaque token favorise des experts distincts.
+    // Dense f32 router [experts, hidden]: each token favors distinct experts.
     let router: Vec<f32> = (0..experts * hidden)
         .map(|i| {
             let e = i / hidden;
@@ -920,7 +917,7 @@ fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
     let indices = read_u32_buffer(&indices_buf, total)?;
     let scores = read_f32_buffer(&scores_buf, total)?;
 
-    // Oracle CPU : experts sélectionnés par le GPU, arithmétique bf16 comme les kernels.
+    // CPU oracle: experts selected by the GPU, bf16 arithmetic like the kernels.
     let deq = |q: &[u8],
                s: &[f32],
                b: &[f32],
@@ -941,7 +938,7 @@ fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
         for k in 0..top_k {
             let e = indices[t * top_k + k] as usize;
             let sc = scores[t * top_k + k];
-            // hidden2 = silu(gate·x)·(up·x), en bf16.
+            // hidden2 = silu(gate·x)·(up·x), in bf16.
             let mut h2 = vec![0.0_f32; inter];
             for (col, h2_value) in h2.iter_mut().enumerate().take(inter) {
                 let mut ga = 0.0_f32;
@@ -956,8 +953,8 @@ fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
             for o in 0..hidden {
                 let mut acc = 0.0_f32;
                 for (kk, &h2_value) in h2.iter().enumerate().take(inter) {
-                    acc += h2_value
-                        * deq(&q_down, &s_dn, &b_dn, e, o, kk, hidden, inter, groups_dn);
+                    acc +=
+                        h2_value * deq(&q_down, &s_dn, &b_dn, e, o, kk, hidden, inter, groups_dn);
                 }
                 cpu[t * hidden + o] += sc * acc;
             }
@@ -976,17 +973,17 @@ fn moe_routed_rows_coop_full_matches_cpu() -> Result<()> {
     );
     assert!(
         max_rel < 5.0e-2,
-        "routed coop complet diverge de l'oracle f32: max_abs={max_abs} max_rel={max_rel}"
+        "full routed coop diverges from the f32 oracle: max_abs={max_abs} max_rel={max_rel}"
     );
     Ok(())
 }
 
-/// D-COOP-2 — oracle GPU gather vs coop groupé aux dimensions 30B réelles
-/// (`hidden=2048`, `inter=768`, `experts=128`, `top_k=8`). Le routeur nul force
-/// les mêmes 8 experts pour chaque row : avec 24 rows, chaque expert sélectionné
-/// reçoit >16 lignes, donc le chemin coop exerce plusieurs tiles et du padding
-/// sentinelle. Le contrat est numérique, pas bit-identique : gather QMV par ligne
-/// et coop groupé tensor-core n'ont pas le même ordre de réduction.
+/// D-COOP-2: GPU gather oracle vs grouped coop at the real 30B dimensions
+/// (`hidden=2048`, `inter=768`, `experts=128`, `top_k=8`). The null router forces
+/// the same 8 experts for every row: with 24 rows, each selected expert
+/// receives >16 rows, so the coop path exercises several tiles and sentinel
+/// padding. The contract is numeric, not bit-identical: per-row gather QMV
+/// and grouped tensor-core coop do not share the same reduction order.
 #[test]
 fn moe_routed_rows_coop_matches_gather_30b_multitile() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1067,14 +1064,14 @@ fn moe_routed_rows_coop_matches_gather_30b_multitile() -> Result<()> {
     assert_eq!(
         selected.len(),
         top_k,
-        "routeur nul attendu sur exactement top_k experts"
+        "null router expected on exactly top_k experts"
     );
     for count in selected {
         assert_eq!(
             count, rows,
-            "chaque expert sélectionné reçoit une row par token"
+            "each selected expert receives one row per token"
         );
-        assert!(count > 16, "le test doit forcer le régime multi-tile");
+        assert!(count > 16, "the test must force the multi-tile regime");
     }
 
     let gather_hidden = executor.private_f32_buffer(total * inter, "dcoop2_gather_hidden")?;
@@ -1098,7 +1095,7 @@ fn moe_routed_rows_coop_matches_gather_30b_multitile() -> Result<()> {
     )?;
     assert!(
         used_fused,
-        "gather gate/up u4 rapide attendu aux dimensions 30B"
+        "fast u4 gate/up gather expected at the 30B dimensions"
     );
     executor.encode_gather_matmul(
         enc,
@@ -1136,19 +1133,19 @@ fn moe_routed_rows_coop_matches_gather_30b_multitile() -> Result<()> {
     eprintln!("dcoop2 gather_vs_coop max_abs={max_abs:.6} mean_abs={mean_abs:.6}");
     assert!(
         max_abs < 1.0 && mean_abs < 5.0e-3,
-        "routed coop 30B multi-tile hors classe numérique: max_abs={max_abs} mean_abs={mean_abs}"
+        "30B multi-tile routed coop outside the numeric class: max_abs={max_abs} mean_abs={mean_abs}"
     );
     Ok(())
 }
 
-/// Parité BIT-À-BIT u4 vs u8 des kernels MoE coop groupés, à poids logiques
-/// identiques (q ∈ [0,15], scales/biases identiques). Les deux chemins dé-quantifient
-/// `bfloat(q*s+b)` et alimentent la MÊME MMA tensor-core ; ils ne diffèrent que par
-/// l'extraction du nibble et le stride packed (K/8 vs K/4). Le chemin u8 est le
-/// référentiel byte-identique en prod (défaut ON depuis 94c5a89). Une égalité
-/// bit-à-bit prouve que le port u4 (packing, ordre des nibbles, offset de groupe) est
-/// correct — donc toute divergence de l'oracle greedy 4-bit vient de la précision
-/// bf16/tensor-core structurelle, PAS d'un bug du kernel u4.
+/// BIT-FOR-BIT u4 vs u8 parity of the grouped coop MoE kernels, at identical
+/// logical weights (q ∈ [0,15], identical scales/biases). Both paths dequantize
+/// `bfloat(q*s+b)` and feed the SAME tensor-core MMA; they only differ by
+/// the nibble extraction and the packed stride (K/8 vs K/4). The u8 path is the
+/// byte-identical reference in prod (default ON since 94c5a89). A bit-for-bit
+/// equality proves that the u4 port (packing, nibble order, group offset) is
+/// correct, so any divergence of the 4-bit greedy oracle comes from the structural
+/// bf16/tensor-core precision, NOT from a u4 kernel bug.
 #[test]
 fn coop_qb_grouped_u4_bit_identical_to_u8_same_weights() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1160,7 +1157,7 @@ fn coop_qb_grouped_u4_bit_identical_to_u8_same_weights() -> Result<()> {
         executor.na_gemm_coop_qb_grouped_gate_up_swiglu.clone(),
         executor.na_gemm_coop_qb_grouped_scatter.clone(),
     ) else {
-        eprintln!("skip: kernels coop groupés indisponibles (macOS < 26 ?)");
+        eprintln!("skip: grouped coop kernels unavailable (macOS < 26?)");
         return Ok(());
     };
 
@@ -1172,7 +1169,7 @@ fn coop_qb_grouped_u4_bit_identical_to_u8_same_weights() -> Result<()> {
     let input = (0..rows * hidden)
         .map(|idx| ((idx % 29) as f32 - 14.0) * 0.02)
         .collect::<Vec<_>>();
-    // q ∈ [0,15] : valide pour u4 ET u8 (sous-ensemble), donc dé-quant identique.
+    // q ∈ [0,15]: valid for u4 AND u8 (subset), so identical dequant.
     let q_gate = (0..experts * inter * hidden)
         .map(|idx| ((idx * 7 + 3) % 16) as u8)
         .collect::<Vec<_>>();
@@ -1235,7 +1232,7 @@ fn coop_qb_grouped_u4_bit_identical_to_u8_same_weights() -> Result<()> {
     let gate_dims = [max_m as u32, inter as u32, hidden as u32, top_k as u32];
     let down_dims = [max_m as u32, hidden as u32, inter as u32, 0];
 
-    // Un chemin (gate_up_swiglu -> scatter) paramétré par les PSOs et le packing.
+    // One path (gate_up_swiglu -> scatter) parameterized by the PSOs and the packing.
     let run_chain = |gate_packed: &[u32],
                      up_packed: &[u32],
                      down_packed: &[u32],
@@ -1306,18 +1303,18 @@ fn coop_qb_grouped_u4_bit_identical_to_u8_same_weights() -> Result<()> {
     for (idx, (a, b)) in out_u4.iter().zip(out_u8.iter()).enumerate() {
         assert!(
             a.to_bits() == b.to_bits(),
-            "divergence bit-à-bit u4/u8 index={idx} u4={a} u8={b}"
+            "bit-for-bit u4/u8 divergence index={idx} u4={a} u8={b}"
         );
     }
     Ok(())
 }
 
-/// Parité BIT-À-BIT u4 vs u8 du GEMM NA tuilé dense (`gemm_nax_coop_qb_tiled*`),
-/// à poids logiques identiques (q ∈ [0,15], scales/biases identiques). Le chemin u4
-/// dense est DÉFAUT ON (SARAGOSSA_RUST_QMM_NA_FUSED_TILED_U4) ; ce test prouve que le
-/// dé-paquetage nibble/stride u4 est correct (aucun bug), donc sa sensibilité aux
-/// near-ties de l'oracle greedy est PUREMENT la précision bf16 tensor-core, la même
-/// que le chemin u8 promu en prod (6156f29).
+/// BIT-FOR-BIT u4 vs u8 parity of the dense tiled NA GEMM (`gemm_nax_coop_qb_tiled*`),
+/// at identical logical weights (q ∈ [0,15], identical scales/biases). The dense u4
+/// path is DEFAULT ON (SARAGOSSA_RUST_QMM_NA_FUSED_TILED_U4); this test proves that the
+/// u4 nibble/stride unpacking is correct (no bug), so its sensitivity to the
+/// near-ties of the greedy oracle is PURELY the bf16 tensor-core precision, the same
+/// as the u8 path promoted in prod (6156f29).
 #[test]
 fn coop_qb_tiled_u4_gate_up_swiglu_bit_identical_to_separate_passes() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1327,10 +1324,10 @@ fn coop_qb_tiled_u4_gate_up_swiglu_bit_identical_to_separate_passes() -> Result<
         executor.na_gemm_coop_qb_tiled_u4_gate_up_swiglu.clone(),
         executor.na_gemm_coop_qb_tiled_u4.clone(),
     ) else {
-        eprintln!("skip: coop qb tiled u4 fusionné indisponible (macOS < 26 ?)");
+        eprintln!("skip: fused coop qb tiled u4 unavailable (macOS < 26?)");
         return Ok(());
     };
-    // M non multiple de 32 : exerce les fragments A masqués et le store masqué.
+    // M not a multiple of 32: exercises the masked A fragments and the masked store.
     let (m, n, k) = (77_usize, 128_usize, 512_usize);
     let groups = k / FAST_QMV_GROUP_SIZE;
     let lhs = (0..m * k)
@@ -1365,11 +1362,11 @@ fn coop_qb_tiled_u4_gate_up_swiglu_bit_identical_to_separate_passes() -> Result<
     let grid = MTLSize::new(m.div_ceil(64) as u64, (n / 64) as u64, 1);
     let tg = MTLSize::new(width * 4, 1, 1);
 
-    // Référence : deux GEMM tuilés f32, swiglu_f32, f32_to_bf16.
+    // Reference: two f32 tiled GEMMs, swiglu_f32, f32_to_bf16.
     let gate_out = executor.uncached_f32_buffer(m * n, "fused_bid_gate")?;
     let up_out = executor.uncached_f32_buffer(m * n, "fused_bid_up")?;
     let swiglu_out = executor.uncached_f32_buffer(m * n, "fused_bid_swiglu")?;
-    // Sorties bf16 partagées, comparées mot à mot (u32 = deux bf16).
+    // Shared bf16 outputs, compared word by word (u32 = two bf16).
     let reference_bf16 =
         executor.scratch_buffer(m * n, MetalBufferElement::Bf16, "fused_bid_ref_bf16")?;
     let fused_bf16 =
@@ -1392,7 +1389,7 @@ fn coop_qb_tiled_u4_gate_up_swiglu_bit_identical_to_separate_passes() -> Result<
     let mut owned = Vec::new();
     executor.encode_swiglu(enc, &mut owned, &gate_out, &up_out, &swiglu_out, m * n)?;
     executor.encode_f32_to_bf16(enc, &swiglu_out, &reference_bf16, m * n)?;
-    // Fusionné.
+    // Fused.
     enc.set_compute_pipeline_state(&pso_fused);
     enc.set_buffer(0, Some(&a_bf16), 0);
     enc.set_buffer(1, Some(&gp), 0);
@@ -1409,14 +1406,10 @@ fn coop_qb_tiled_u4_gate_up_swiglu_bit_identical_to_separate_passes() -> Result<
     commit_and_wait(cb)?;
     let reference = read_u32_buffer(&reference_bf16, m * n / 2)?;
     let fused = read_u32_buffer(&fused_bf16, m * n / 2)?;
-    let mismatches = reference
-        .iter()
-        .zip(&fused)
-        .filter(|(a, b)| a != b)
-        .count();
+    let mismatches = reference.iter().zip(&fused).filter(|(a, b)| a != b).count();
     assert_eq!(
         mismatches, 0,
-        "MLP fusionné : {mismatches} mots bf16 diffèrent des passes séparées"
+        "fused MLP: {mismatches} bf16 words differ from the separate passes"
     );
     assert!(reference.iter().any(|word| *word != 0));
     Ok(())
@@ -1439,7 +1432,7 @@ fn coop_qb_tiled_u4_bit_identical_to_u8_same_weights() -> Result<()> {
     let lhs = (0..m * k)
         .map(|idx| ((idx % 23) as f32 - 11.0) * 0.017)
         .collect::<Vec<_>>();
-    // q ∈ [0,15] : valide pour u4 ET u8, donc dé-quant bf16 identique des deux côtés.
+    // q ∈ [0,15]: valid for u4 AND u8, so identical bf16 dequant on both sides.
     let q = (0..n * k)
         .map(|idx| ((idx * 7 + 3) % 16) as u8)
         .collect::<Vec<_>>();
@@ -1494,15 +1487,15 @@ fn coop_qb_tiled_u4_bit_identical_to_u8_same_weights() -> Result<()> {
     for (idx, (a, b)) in out_u4.iter().zip(out_u8.iter()).enumerate() {
         assert!(
             a.to_bits() == b.to_bits(),
-            "divergence bit-à-bit tuilé u4/u8 index={idx} u4={a} u8={b}"
+            "bit-for-bit tiled u4/u8 divergence index={idx} u4={a} u8={b}"
         );
     }
     Ok(())
 }
 
-/// Prédicat du MLP fusionné : accepte seulement trois poids u4 gs64 sans offset
-/// aux bonnes dimensions ; un offset mal aligné (poids poolé, régression de
-/// 9f23853), un poids dense ou une forme inattendue renvoient au chemin séparé.
+/// Predicate of the fused MLP: accepts only three u4 gs64 weights with no offset
+/// at the right dimensions; a misaligned offset (pooled weight, regression of
+/// 9f23853), a dense weight or an unexpected shape go back to the separate path.
 #[test]
 fn fused_dense_mlp_supported_rejects_offsets_dense_and_shape() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1511,52 +1504,58 @@ fn fused_dense_mlp_supported_rejects_offsets_dense_and_shape() -> Result<()> {
     if executor.na_gemm_coop_qb_tiled_u4_gate_up_swiglu.is_none()
         || !executor.qmm_na_fused_tiled_u4_available(FAST_QMV_GROUP_SIZE)
     {
-        eprintln!("skip: coop qb tiled u4 fusionné indisponible (macOS < 26 ?)");
+        eprintln!("skip: fused coop qb tiled u4 unavailable (macOS < 26?)");
         return Ok(());
     }
-    // NOTE: l'assertion positive suppose les flags par défaut
-    // (SARAGOSSA_RUST_PREFILL_FUSED_MLP, QMM_NA_FUSED_TILED, QMM_NA_MIN_BATCH ≤ 64).
+    // NOTE: the positive assertion assumes the default flags
+    // (SARAGOSSA_RUST_PREFILL_FUSED_MLP, QMM_NA_FUSED_TILED, QMM_NA_MIN_BATCH <= 64).
     let (batch, in_dim, inter_dim) = (64_usize, 2048_usize, 2048_usize);
-    // Le prédicat ne lit que les métadonnées : des buffers d'un mot suffisent.
+    // The predicate only reads metadata: one-word buffers are enough.
     let word = executor.buffer_from_slice(&[0_u32], "fused_pred_word")?;
-    let u4 = |out_dim: usize, in_dim: usize, offset: u64| MetalLinearWeightBuffers::AffineQuantized {
-        packed: word.clone(),
-        packed_offset: offset,
-        scales: word.clone(),
-        scales_offset: 0,
-        biases: word.clone(),
-        biases_offset: 0,
-        out_dim,
-        in_dim,
-        packed_cols: in_dim / 8,
-        group_size: FAST_QMV_GROUP_SIZE,
-        bits: FAST_QMV_BITS,
-        groups: in_dim / FAST_QMV_GROUP_SIZE,
-    };
+    let u4 =
+        |out_dim: usize, in_dim: usize, offset: u64| MetalLinearWeightBuffers::AffineQuantized {
+            packed: word.clone(),
+            packed_offset: offset,
+            scales: word.clone(),
+            scales_offset: 0,
+            biases: word.clone(),
+            biases_offset: 0,
+            out_dim,
+            in_dim,
+            packed_cols: in_dim / 8,
+            group_size: FAST_QMV_GROUP_SIZE,
+            bits: FAST_QMV_BITS,
+            groups: in_dim / FAST_QMV_GROUP_SIZE,
+        };
     let gate = u4(inter_dim, in_dim, 0);
     let up = u4(inter_dim, in_dim, 0);
     let down = u4(in_dim, inter_dim, 0);
-    let supported = |g: &MetalLinearWeightBuffers, u: &MetalLinearWeightBuffers, d: &MetalLinearWeightBuffers| {
+    let supported = |g: &MetalLinearWeightBuffers,
+                     u: &MetalLinearWeightBuffers,
+                     d: &MetalLinearWeightBuffers| {
         executor.fused_dense_mlp_supported(batch, in_dim, g, u, d, inter_dim)
     };
-    assert!(supported(&gate, &up, &down), "trois poids u4 gs64 sans offset doivent être acceptés");
-    // Depuis f2331f6, les vues mmap décalées sont liées : un offset packed
-    // aligné sur 16 octets passe, un offset mal aligné renvoie au chemin séparé.
+    assert!(
+        supported(&gate, &up, &down),
+        "three u4 gs64 weights without offset must be accepted"
+    );
+    // Since f2331f6, shifted mmap views are bound: a packed offset
+    // aligned to 16 bytes passes, a misaligned offset goes back to the separate path.
     assert!(
         supported(&u4(inter_dim, in_dim, 64), &up, &down),
-        "un offset aligné sur gate doit être accepté"
+        "an aligned offset on gate must be accepted"
     );
     assert!(
         !supported(&u4(inter_dim, in_dim, 4), &up, &down),
-        "un offset mal aligné sur gate doit renvoyer au chemin séparé"
+        "a misaligned offset on gate must go back to the separate path"
     );
     assert!(
         !supported(&gate, &up, &u4(in_dim, inter_dim, 4)),
-        "un offset mal aligné sur down doit renvoyer au chemin séparé"
+        "a misaligned offset on down must go back to the separate path"
     );
     assert!(
         !supported(&gate, &up, &u4(in_dim + 64, inter_dim, 0)),
-        "un down de mauvaise sortie doit renvoyer au chemin séparé"
+        "a down with the wrong output must go back to the separate path"
     );
     let dense = MetalLinearWeightBuffers::Dense {
         rhs: word.clone(),
@@ -1564,20 +1563,23 @@ fn fused_dense_mlp_supported_rejects_offsets_dense_and_shape() -> Result<()> {
         out_dim: inter_dim,
         in_dim,
     };
-    assert!(!supported(&dense, &up, &down), "un poids dense doit renvoyer au chemin séparé");
+    assert!(
+        !supported(&dense, &up, &down),
+        "a dense weight must go back to the separate path"
+    );
     assert!(
         !executor.fused_dense_mlp_supported(1, in_dim, &gate, &up, &down, inter_dim),
-        "batch 1 reste sur le chemin séparé (kernel NA réservé aux batches ≥ 32)"
+        "batch 1 stays on the separate path (NA kernel reserved for batches >= 32)"
     );
     Ok(())
 }
 
-/// Exécute le MoE routé coop flint (sigmoïde) avec un routeur identité sur
-/// les `experts` premières colonnes : `select(t)` fixe exactement les experts
-/// du token `t`. Renvoie (sortie, indices, appels tuilés).
+/// Runs the flint (sigmoid) coop routed MoE with an identity router on
+/// the first `experts` columns: `select(t)` fixes exactly the experts
+/// of token `t`. Returns (output, indices, tiled calls).
 #[expect(
     clippy::too_many_arguments,
-    reason = "harnais de test : dimensions et sélection"
+    reason = "test harness: dimensions and selection"
 )]
 fn run_routed_coop_selected(
     executor: &MetalExecutor,
@@ -1595,7 +1597,7 @@ fn run_routed_coop_selected(
     for t in 0..rows {
         let mut row = varied_row(hidden, 300 + t);
         let chosen = select(t);
-        assert_eq!(chosen.len(), top_k, "sélection de {top_k} experts attendue");
+        assert_eq!(chosen.len(), top_k, "selection of {top_k} experts expected");
         for (e, logit) in row.iter_mut().take(experts).enumerate() {
             *logit = if chosen.contains(&e) { 4.0 } else { -4.0 };
         }
@@ -1639,12 +1641,12 @@ fn run_routed_coop_selected(
     ))
 }
 
-/// Kernels groupés tuilés (BM × 64) contre les kernels 16 × 32 sur le MoE
-/// routé coop flint complet (grouping GPU, gather, SwiGLU, scatter, somme).
-/// Même arithmétique et même ordre de K par fragment : sorties bit à bit
-/// identiques. Histogrammes : un expert sur toutes les lignes (tuiles pleines
-/// et queue), un expert à une ligne, 64 lignes tout juste, de 60 à 299
-/// lignes, experts vides ; puis un seul expert sur une tuile partielle.
+/// Tiled grouped kernels (BM × 64) against the 16 × 32 kernels on the full
+/// flint coop routed MoE (GPU grouping, gather, SwiGLU, scatter, sum).
+/// Same arithmetic and same K order per fragment: bit-for-bit identical
+/// outputs. Histograms: one expert on all rows (full tiles
+/// and tail), one expert with one row, exactly 64 rows, from 60 to 299
+/// rows, empty experts; then a single expert on a partial tile.
 #[test]
 fn moe_routed_coop_tiled_matches_16x32() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1656,9 +1658,9 @@ fn moe_routed_coop_tiled_matches_16x32() -> Result<()> {
     {
         assert!(
             !executor.na_library_available_for_test(),
-            "bibliothèque NA présente mais kernels tuilés absents"
+            "NA library present but tiled kernels missing"
         );
-        eprintln!("skip: coop tuilé indisponible (macOS < 26 ?)");
+        eprintln!("skip: tiled coop unavailable (macOS < 26?)");
         return Ok(());
     }
     let (experts, inter, hidden) = (16_usize, 128_usize, 256_usize);
@@ -1691,7 +1693,7 @@ fn moe_routed_coop_tiled_matches_16x32() -> Result<()> {
     let single = |_t: usize| vec![3];
     type Select<'a> = &'a dyn Fn(usize) -> Vec<usize>;
     let cases: [(&str, usize, usize, Select); 2] = [
-        ("déséquilibré", 300, 6, &unbalanced),
+        ("unbalanced", 300, 6, &unbalanced),
         ("un expert", 5, 1, &single),
     ];
     for score in [crate::RouterScore::Sigmoid, crate::RouterScore::Softmax] {
@@ -1703,7 +1705,7 @@ fn moe_routed_coop_tiled_matches_16x32() -> Result<()> {
             };
             let (base, base_idx, base_calls) = run(false)?;
             let (tiled, tiled_idx, tiled_calls) = run(true)?;
-            assert_eq!((base_calls, tiled_calls), (0, 1), "{label}: chemin tuilé");
+            assert_eq!((base_calls, tiled_calls), (0, 1), "{label}: tiled path");
             assert_eq!(base_idx, tiled_idx, "{label}: routage");
             let mut counts = vec![0_usize; experts];
             for &e in &tiled_idx {
@@ -1722,13 +1724,13 @@ fn moe_routed_coop_tiled_matches_16x32() -> Result<()> {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             let scale = base.iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
-            eprintln!("coop tuilé {label}: histogramme {counts:?} écart {gap} échelle {scale}");
-            assert!(scale > 0.0, "{label}: sortie nulle");
+            eprintln!("tiled coop {label}: histogram {counts:?} gap {gap} scale {scale}");
+            assert!(scale > 0.0, "{label}: null output");
             let same_bits = base
                 .iter()
                 .zip(&tiled)
                 .all(|(a, b)| a.to_bits() == b.to_bits());
-            assert!(same_bits, "{label}: tuilé != 16×32, écart {gap}");
+            assert!(same_bits, "{label}: tiled != 16×32, gap {gap}");
         }
     }
     Ok(())

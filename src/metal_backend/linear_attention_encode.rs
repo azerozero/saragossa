@@ -1,4 +1,4 @@
-//! Kernels élémentaires Metal de linear-attention.
+//! Elementary Metal kernels of linear-attention.
 
 use super::*;
 
@@ -27,10 +27,10 @@ pub(crate) fn linear_nax_hv32_calls() -> usize {
 
 const LINEAR_ATTN_TG_WIDTH: u64 = 32;
 
-/// Disposition des entrées du kernel conv/normes/gates batché : foulée (en
-/// éléments) des lignes qkv et des lignes beta/gate, offsets en octets des
-/// colonnes beta et gate. Contiguë en prefill ; en vérification MTP les lignes
-/// sont les sorties concaténées qkv+z et beta+gate.
+/// Layout of the inputs of the batched conv/norms/gates kernel: stride (in
+/// elements) of the qkv rows and of the beta/gate rows, byte offsets of the
+/// beta and gate columns. Contiguous in prefill; in MTP verification the rows
+/// are the concatenated qkv+z and beta+gate outputs.
 #[derive(Clone, Copy)]
 pub(crate) struct LinearAttnBatchLayout {
     pub qkv_stride: usize,
@@ -53,7 +53,7 @@ impl LinearAttnBatchLayout {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
     pub(super) fn encode_linear_attn_conv(
@@ -80,7 +80,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offset + dimensions"
+        reason = "Metal encoding signature: buffers + offset + dimensions"
     )]
     pub(super) fn encode_linear_attn_conv_with_offset(
         &self,
@@ -108,7 +108,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offsets + dimensions"
+        reason = "Metal encoding signature: buffers + offsets + dimensions"
     )]
     pub(super) fn encode_linear_attn_conv_with_offsets(
         &self,
@@ -174,7 +174,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offsets + dimensions"
+        reason = "Metal encoding signature: buffers + offsets + dimensions"
     )]
     pub(super) fn encode_linear_attn_norm_gates_with_offsets(
         &self,
@@ -216,7 +216,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offsets + dimensions"
+        reason = "Metal encoding signature: buffers + offsets + dimensions"
     )]
     pub(super) fn encode_linear_attn_norm_gates_with_all_offsets(
         &self,
@@ -252,7 +252,7 @@ impl MetalExecutor {
             // Flash-Next : q = l2(q)·d^-½, k = l2(k) (`key_scale(…, false)`).
             if spec.key_head_dim != 128 {
                 return Err(InferError::Metal(format!(
-                    "linear-attn l2 : key_head_dim {} non pris en charge (128 requis)",
+                    "linear-attn l2: key_head_dim {} not supported (128 required)",
                     spec.key_head_dim
                 )));
             }
@@ -283,12 +283,12 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Captures d'état SSM par pas que le kernel `seq_capture` peut écrire (8 slots).
+    /// Per-step SSM state captures that the `seq_capture` kernel can write (8 slots).
     pub(super) const LINEAR_ATTN_SEQ_MAX_CAPTURES: usize = 8;
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: scan sequence + buffers explicites"
+        reason = "Metal encoding signature: sequence scan + explicit buffers"
     )]
     pub(super) fn encode_linear_attn_gated_delta_seq_dk128(
         &self,
@@ -306,12 +306,12 @@ impl MetalExecutor {
     ) -> Result<()> {
         if steps == 0 {
             return Err(InferError::Dimension(
-                "linear-attn seq steps vide".to_string(),
+                "linear-attn seq steps empty".to_string(),
             ));
         }
         if spec.key_head_dim != 128 {
             return Err(InferError::Dimension(format!(
-                "linear-attn seq attend key_head_dim=128, reçu {}",
+                "linear-attn seq expects key_head_dim=128, got {}",
                 spec.key_head_dim
             )));
         }
@@ -363,12 +363,12 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Delta par séquence sur `steps` lignes (f32, dk128) avec capture de l'état SSM
-    /// après chaque ligne `t < captures.len()` (au plus 8), en un dispatch : remplace
-    /// `steps` dispatches `delta_row` et `captures.len()` copies d'état.
+    /// Per-sequence delta over `steps` rows (f32, dk128) with a capture of the SSM
+    /// state after each row `t < captures.len()` (at most 8), in one dispatch:
+    /// replaces `steps` `delta_row` dispatches and `captures.len()` state copies.
     #[expect(
         clippy::too_many_arguments,
-        reason = "buffers d'un pas linear-attn + captures : interface des encodeurs delta"
+        reason = "buffers of a linear-attn step + captures: interface of the delta encoders"
     )]
     pub(super) fn encode_linear_attn_gated_delta_seq_captures_dk128(
         &self,
@@ -385,7 +385,7 @@ impl MetalExecutor {
         journal: bool,
         spec: LinearAttentionStepSpec,
     ) -> Result<()> {
-        // Journal : `captures` = [état d'entrée, journal], aucune capture par pas.
+        // Journal: `captures` = [input state, journal], no per-step capture.
         if steps == 0
             || captures.len() > Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
             || captures.len() >= steps
@@ -394,14 +394,14 @@ impl MetalExecutor {
                     || steps > super::linear_attention::LINEAR_ATTN_JOURNAL_ROWS))
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn seq captures : {} captures pour {steps} pas (max {})",
+                "linear-attn seq captures: {} captures for {steps} steps (max {})",
                 captures.len(),
                 Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
             )));
         }
         if spec.key_head_dim != 128 {
             return Err(InferError::Dimension(format!(
-                "linear-attn seq attend key_head_dim=128, reçu {}",
+                "linear-attn seq expects key_head_dim=128, got {}",
                 spec.key_head_dim
             )));
         }
@@ -445,8 +445,8 @@ impl MetalExecutor {
             &[u32::from(journal)],
             "linear_attn_seq_delta_journal",
         )?;
-        // Les emplacements non utilisés pointent sur la première capture (jamais lus
-        // au-delà de `capture_count`) : tous les buffers du kernel restent liés.
+        // Unused slots point at the first capture (never read beyond
+        // `capture_count`): all the kernel buffers stay bound.
         for slot in 0..Self::LINEAR_ATTN_SEQ_MAX_CAPTURES {
             let buffer = captures.get(slot).or(captures.first()).copied();
             encoder.set_buffer(10 + slot as u64, buffer.or(Some(ssm_state_buffer)), 0);
@@ -469,13 +469,13 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Scan gated-delta d'un arbre de vérification (f32, dk128, mode journal) :
-    /// la ligne `t` part de l'état de `parents[t]` (état d'entrée pour la racine).
-    /// Écrit `y` et le journal delta/k/decay dans `journal_buffer` ; l'état
-    /// d'entrée `ssm_state_buffer` n'est que lu.
+    /// Gated-delta scan of a verification tree (f32, dk128, journal mode):
+    /// row `t` starts from the state of `parents[t]` (input state for the root).
+    /// Writes `y` and the delta/k/decay journal into `journal_buffer`; the input
+    /// state `ssm_state_buffer` is only read.
     #[expect(
         clippy::too_many_arguments,
-        reason = "buffers d'un pas linear-attn + journal et parents de l'arbre"
+        reason = "buffers of a linear-attn step + journal and tree parents"
     )]
     pub(super) fn encode_linear_attn_gated_delta_tree_journal_dk128(
         &self,
@@ -497,7 +497,7 @@ impl MetalExecutor {
             || spec.key_head_dim != 128
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn scan arbre : {steps} lignes (max {}), key_head_dim={}",
+                "linear-attn tree scan: {steps} rows (max {}), key_head_dim={}",
                 super::linear_attention::LINEAR_ATTN_JOURNAL_ROWS,
                 spec.key_head_dim
             )));
@@ -505,12 +505,12 @@ impl MetalExecutor {
         let repeat = spec
             .num_value_heads
             .checked_div(spec.num_key_heads)
-            .ok_or_else(|| InferError::Metal("linear-attn scan arbre repeat nul".to_string()))?;
+            .ok_or_else(|| InferError::Metal("linear-attn tree scan repeat is zero".to_string()))?;
         let dims = [
-            checked_u32(spec.num_value_heads, "linear-attn scan arbre value heads")?,
-            checked_u32(spec.value_head_dim, "linear-attn scan arbre value dim")?,
-            checked_u32(spec.key_head_dim, "linear-attn scan arbre key dim")?,
-            checked_u32(repeat, "linear-attn scan arbre repeat")?,
+            checked_u32(spec.num_value_heads, "linear-attn tree scan value heads")?,
+            checked_u32(spec.value_head_dim, "linear-attn tree scan value dim")?,
+            checked_u32(spec.key_head_dim, "linear-attn tree scan key dim")?,
+            checked_u32(repeat, "linear-attn tree scan repeat")?,
         ];
         encoder
             .set_compute_pipeline_state(&self.linear_attn_gated_delta_tree_journal_dk128_tg4_f32);
@@ -525,14 +525,14 @@ impl MetalExecutor {
         set_u32_bytes(
             encoder,
             8,
-            &[checked_u32(steps, "linear-attn scan arbre steps")?],
+            &[checked_u32(steps, "linear-attn tree scan steps")?],
             "linear_attn_tree_scan_steps",
         )?;
         encoder.set_buffer(9, Some(journal_buffer), 0);
         set_u32_bytes(encoder, 10, parents, "linear_attn_tree_scan_parents")?;
         profile_dispatch();
         let value_head_dim =
-            checked_nsuint(spec.value_head_dim, "linear-attn scan arbre value dim")?;
+            checked_nsuint(spec.value_head_dim, "linear-attn tree scan value dim")?;
         let tg_rows = self
             .kernel_profile
             .linear_delta_tg_rows(false)
@@ -541,7 +541,7 @@ impl MetalExecutor {
             MTLSize::new(
                 LINEAR_ATTN_TG_WIDTH,
                 value_head_dim,
-                checked_nsuint(spec.num_value_heads, "linear-attn scan arbre value heads")?,
+                checked_nsuint(spec.num_value_heads, "linear-attn tree scan value heads")?,
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, tg_rows, 1),
         );
@@ -549,9 +549,9 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Rollback du mode journal : rejoue les lignes `rows` du journal (dans cet
-    /// ordre : `0..n` en chaîne, le chemin accepté d'un arbre) depuis l'état
-    /// d'entrée et écrit l'état obtenu dans `ssm_state_buffer`.
+    /// Journal-mode rollback: replays the journal rows `rows` (in that order:
+    /// `0..n` as a chain, the accepted path of a tree) from the input state and
+    /// writes the resulting state into `ssm_state_buffer`.
     pub(super) fn encode_linear_attn_gated_delta_replay_dk128(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -565,7 +565,7 @@ impl MetalExecutor {
         let journal_rows = super::linear_attention::LINEAR_ATTN_JOURNAL_ROWS;
         if rows.is_empty() || rows.iter().any(|&row| row as usize >= journal_rows) {
             return Err(InferError::Dimension(format!(
-                "linear-attn replay: lignes {rows:?} hors du journal ({journal_rows} lignes)"
+                "linear-attn replay: rows {rows:?} outside the journal ({journal_rows} rows)"
             )));
         }
         let steps = rows.len();
@@ -606,11 +606,11 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "wrapper d'encodage : buffers explicites"
+        reason = "encoding wrapper: explicit buffers"
     )]
-    /// Récurrence gated delta d'une couche linéaire par le noyau NAX de MLX :
-    /// q/k `[T, key_dim]`, v lu dans `conv_out` à `2 * key_dim`, état SSM
-    /// `[Hv, Dv, Dk]` mis à jour en place. `false` hors périmètre du noyau.
+    /// Gated delta recurrence of a linear layer through MLX's NAX kernel:
+    /// q/k `[T, key_dim]`, v read from `conv_out` at `2 * key_dim`, SSM state
+    /// `[Hv, Dv, Dk]` updated in place. `false` outside the kernel's scope.
     pub(super) fn encode_gated_delta_nax(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -659,13 +659,13 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(y_buffer), 0);
         encoder.set_buffer(7, Some(ssm_state_buffer), 0);
         encoder.set_bytes(8, 4, (&steps as *const i32).cast());
-        // Sans cache d'état (constante 200 fausse) : 9-11 ne sont jamais lus.
+        // Without a state cache (constant 200 is wrong): 9-11 are never read.
         for index in 9..12 {
             encoder.set_buffer(index, Some(ssm_state_buffer), 0);
         }
         encoder.set_bytes(12, 4, (&v_ld as *const i32).cast());
         profile_dispatch();
-        // Une colonne de 16 valeurs par simdgroup, 4 simdgroups par groupe.
+        // One column of 16 values per simdgroup, 4 simdgroups per group.
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 1,
@@ -682,13 +682,13 @@ impl MetalExecutor {
         Ok(true)
     }
 
-    /// Entrée historique conservée pour refuser explicitement LINEAR_CHUNKED.
-    /// Les kernels scalaire et tensor-core ont été retirés : ratios de decays
-    /// instables, queues non masquées et synchronisation device insuffisante.
-    /// Aucun dispatch ni aucune écriture d'état n'est encodé.
+    /// Legacy entry kept to refuse LINEAR_CHUNKED explicitly. The scalar and
+    /// tensor-core kernels were removed: unstable decay ratios, unmasked tails
+    /// and insufficient device synchronization. No dispatch or state write is
+    /// encoded.
     #[expect(
         clippy::too_many_arguments,
-        reason = "entrée historique de l'encodeur chunké"
+        reason = "legacy entry of the chunked encoder"
     )]
     pub(super) fn encode_chunk_delta_seq_layout(
         &self,
@@ -704,13 +704,13 @@ impl MetalExecutor {
         _spec: LinearAttentionStepSpec,
     ) -> Result<()> {
         Err(InferError::Config(
-            "SARAGOSSA_RUST_LINEAR_CHUNKED: chemin retiré (course, bornes et ratios de decay); supprimer le flag pour conserver NAX ou le scan séquentiel".into(),
+            "SARAGOSSA_RUST_LINEAR_CHUNKED: path removed (race, bounds and decay ratios); remove the flag to keep NAX or the sequential scan".into(),
         ))
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "fusion conv+norm linear-attn: tous les buffers du couple restent explicites"
+        reason = "conv+norm linear-attn fusion: all the buffers of the pair stay explicit"
     )]
     pub(super) fn encode_linear_attn_conv_norm_gates_k4_dk128_with_offsets(
         &self,
@@ -760,7 +760,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "fusion conv+norm linear-attn: buffers et offsets batched explicites"
+        reason = "conv+norm linear-attn fusion: batched buffers and offsets stay explicit"
     )]
     pub(super) fn encode_linear_attn_conv_norm_gates_k4_dk128_with_all_offsets(
         &self,
@@ -798,7 +798,7 @@ impl MetalExecutor {
         let groups = spec.num_key_heads.max(spec.num_value_heads);
         if spec.l2_qk_sigmoid_gate {
             return Err(InferError::Metal(
-                "linear-attn : variante l2/σ (Flash-Next) non prise en charge par ce kernel"
+                "linear-attn: l2/sigma variant (Flash-Next) not supported by this kernel"
                     .to_string(),
             ));
         }
@@ -832,13 +832,14 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Brick #8 : conv+norm+gates BATCHÉ (1 dispatch grid `groups×batch` + finalize de
-    /// conv_state) au lieu de la boucle per-token. Buffers contigus `[batch, *]`. La conv
-    /// lit conv_state initial (taps p<0), puis `finalize` le met aux 3 derniers tokens.
-    /// Sortie byte-identique au per-token. value_head_dim=key_head_dim=128.
+    /// Brick #8: BATCHED conv+norm+gates (1 `groups x batch` grid dispatch + a
+    /// conv_state finalize) instead of the per-token loop. Contiguous `[batch, *]`
+    /// buffers. The conv reads the initial conv_state (taps p<0), then `finalize`
+    /// sets it to the last 3 tokens. Output byte-identical to per-token.
+    /// value_head_dim=key_head_dim=128.
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(super) fn encode_linear_attn_conv_norm_gates_k4_dk128_batch(
         &self,
@@ -861,11 +862,11 @@ impl MetalExecutor {
         finalize_state: bool,
         tree: Option<&[u32]>,
     ) -> Result<()> {
-        // Arbre de vérification : `[parents…, profondeurs…]` sur `batch` lignes ;
-        // l'état conv n'avance pas (chaque ligne a sa propre fenêtre).
+        // Verification tree: `[parents..., depths...]` over `batch` rows; the
+        // conv state does not advance (each row has its own window).
         if tree.is_some_and(|tree| tree.len() != 2 * batch || finalize_state) {
             return Err(InferError::Dimension(format!(
-                "linear-attn conv arbre : {} valeurs pour {batch} lignes (finalize={finalize_state})",
+                "linear-attn tree conv: {} values for {batch} rows (finalize={finalize_state})",
                 tree.map_or(0, <[u32]>::len)
             )));
         }
@@ -892,7 +893,7 @@ impl MetalExecutor {
         let conv_dim = 2 * key_dim + value_dim;
         if spec.l2_qk_sigmoid_gate && tree.is_some() {
             return Err(InferError::Metal(
-                "linear-attn : variante l2/σ (Flash-Next) sans kernel en arbre".to_string(),
+                "linear-attn: l2/sigma variant (Flash-Next) has no tree kernel".to_string(),
             ));
         }
         let batch_u32 = checked_u32(batch, "linear-attn batch")?;
@@ -940,8 +941,8 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
         );
-        // La conv a lu l'état initial ; le glissement le met aux 3 derniers tokens.
-        // La vérification MTP le diffère : ses captures lisent encore l'état initial.
+        // The conv read the initial state; the slide sets it to the last 3 tokens.
+        // MTP verification defers it: its captures still read the initial state.
         if finalize_state {
             memory_barrier_buffers(encoder);
             self.encode_linear_attn_conv_state_shift(
@@ -958,11 +959,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Fenêtre conv après `batch` lignes de `qkv` : dans `state_out` (en place si
-    /// c'est `state_in`, sinon une capture, l'état d'entrée restant intact).
+    /// Conv window after `batch` rows of `qkv`: into `state_out` (in place if it
+    /// is `state_in`, otherwise a capture, the input state staying intact).
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(super) fn encode_linear_attn_conv_state_shift(
         &self,
@@ -999,12 +1000,12 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Fenêtre conv après la ligne `row` d'un arbre de vérification (taps le long
-    /// des parents, `state_in` au-delà de la racine) dans `state_out`, distinct
-    /// de `state_in`. `tree` = `[parents…, profondeurs…]`.
+    /// Conv window after row `row` of a verification tree (taps along the
+    /// parents, `state_in` beyond the root) into `state_out`, distinct from
+    /// `state_in`. `tree` = `[parents..., depths...]`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions + arbre"
+        reason = "Metal encoding signature: buffers + dimensions + tree"
     )]
     pub(super) fn encode_linear_attn_conv_state_tree(
         &self,
@@ -1023,14 +1024,14 @@ impl MetalExecutor {
             || !tree.len().is_multiple_of(2)
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn fenêtre conv arbre : ligne {row} sur {rows}, état en place interdit"
+                "linear-attn tree conv window: row {row} of {rows}, in-place state forbidden"
             )));
         }
         let dims = [
-            checked_u32(conv_dim, "linear-attn conv arbre conv_dim")?,
-            checked_u32(row, "linear-attn conv arbre ligne")?,
-            checked_u32(qkv_stride, "linear-attn conv arbre qkv stride")?,
-            checked_u32(rows, "linear-attn conv arbre lignes")?,
+            checked_u32(conv_dim, "linear-attn tree conv conv_dim")?,
+            checked_u32(row, "linear-attn tree conv row")?,
+            checked_u32(qkv_stride, "linear-attn tree conv qkv stride")?,
+            checked_u32(rows, "linear-attn tree conv rows")?,
         ];
         encoder.set_compute_pipeline_state(&self.linear_attn_conv_state_tree_f32);
         encoder.set_buffer(0, Some(qkv_buffer), 0);
@@ -1041,7 +1042,7 @@ impl MetalExecutor {
         profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
-                checked_nsuint(conv_dim.div_ceil(64), "linear-attn conv arbre groups")?,
+                checked_nsuint(conv_dim.div_ceil(64), "linear-attn tree conv groups")?,
                 1,
                 1,
             ),
@@ -1053,7 +1054,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offsets + dimensions"
+        reason = "Metal encoding signature: buffers + offsets + dimensions"
     )]
     pub(super) fn encode_linear_attn_norm_gates_inv_dk128_with_offsets(
         &self,
@@ -1082,7 +1083,7 @@ impl MetalExecutor {
         let groups = spec.num_key_heads.max(spec.num_value_heads);
         if spec.l2_qk_sigmoid_gate {
             return Err(InferError::Metal(
-                "linear-attn : variante l2/σ (Flash-Next) non prise en charge par ce kernel"
+                "linear-attn: l2/sigma variant (Flash-Next) not supported by this kernel"
                     .to_string(),
             ));
         }
@@ -1135,11 +1136,11 @@ impl MetalExecutor {
         )
     }
 
-    /// Un pas de delta sur la ligne `row` de buffers à plusieurs lignes
-    /// (foulées conv_dim, key_dim, value_heads, value_dim).
+    /// One delta step on row `row` of multi-row buffers
+    /// (strides conv_dim, key_dim, value_heads, value_dim).
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(super) fn encode_linear_attn_gated_delta_row(
         &self,
@@ -1180,7 +1181,7 @@ impl MetalExecutor {
             && spec.value_head_dim.is_multiple_of(4);
         if ssm_bf16 && !use_dk128 {
             return Err(InferError::Metal(
-                "linear-attn SSM bf16 requiert le fast path dk128".to_string(),
+                "linear-attn SSM bf16 requires the dk128 fast path".to_string(),
             ));
         }
         let pipeline = if ssm_bf16 {
@@ -1230,7 +1231,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + dimensions"
+        reason = "Metal encoding signature: buffers + dimensions"
     )]
     pub(super) fn encode_linear_attn_gated_delta_inv_dk128(
         &self,
@@ -1304,7 +1305,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offset + dimensions"
+        reason = "Metal encoding signature: buffers + offset + dimensions"
     )]
     pub(super) fn encode_linear_attn_rms_gate_with_offset(
         &self,
@@ -1331,7 +1332,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offsets + dimensions"
+        reason = "Metal encoding signature: buffers + offsets + dimensions"
     )]
     pub(super) fn encode_linear_attn_rms_gate_with_offsets(
         &self,
@@ -1353,7 +1354,7 @@ impl MetalExecutor {
         let pipeline = if spec.l2_qk_sigmoid_gate {
             if spec.value_head_dim != 128 {
                 return Err(InferError::Metal(format!(
-                    "linear-attn gate σ : value_head_dim {} non pris en charge (128 requis)",
+                    "linear-attn gate sigma: value_head_dim {} not supported (128 required)",
                     spec.value_head_dim
                 )));
             }
@@ -1383,8 +1384,8 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Brick #8 : rms-gate BATCHÉ (un dispatch grid `value_heads×batch` au lieu d'une
-    /// boucle per-token). Buffers contigus `[batch, value_dim]`. value_head_dim=128.
+    /// Brick #8: BATCHED rms-gate (one `value_heads x batch` grid dispatch instead of
+    /// a per-token loop). Contiguous `[batch, value_dim]` buffers. value_head_dim=128.
     pub(super) fn encode_linear_attn_rms_gate_batch(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1434,5 +1435,5 @@ impl MetalExecutor {
 }
 
 fn checked_i32_bytes(value: usize, label: &'static str) -> Result<i32> {
-    i32::try_from(value).map_err(|_| InferError::Dimension(format!("{label}={value} dépasse i32")))
+    i32::try_from(value).map_err(|_| InferError::Dimension(format!("{label}={value} exceeds i32")))
 }
