@@ -8,6 +8,7 @@ fn moe_slot_order_run(
     rows: usize,
     topk: usize,
     experts: usize,
+    skewed: bool,
 ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
     let (hidden, inter) = (1024_usize, 512_usize);
     let slots = rows * topk;
@@ -16,8 +17,17 @@ fn moe_slot_order_run(
     let down = test_stacked_affine_varied_u4_group(executor, experts, hidden, inter, 23)?;
     let input: Vec<f32> = (0..rows).flat_map(|r| varied_row(hidden, r)).collect();
     // Distinct experts per row, scattered over the batch.
+    // Skewed: half of the slots on expert 0, the rest on the odd experts,
+    // so the even experts other than 0 get none.
     let indices: Vec<u32> = (0..slots)
-        .map(|s| ((s / topk) * 7 + (s % topk) * 5) as u32 % experts as u32)
+        .map(|s| {
+            let (row, k) = (s / topk, s % topk);
+            if skewed {
+                if k == 0 { 0 } else { (2 * ((row + k) % (experts / 2)) + 1) as u32 }
+            } else {
+                ((row * 7 + k * 5) % experts) as u32
+            }
+        })
         .collect();
     let input_buffer = executor.upload_f32_buffer(&input, "slot_order_input")?;
     let indices_buffer = executor.upload_u32_buffer(&indices, "slot_order_indices")?;
@@ -91,16 +101,20 @@ fn moe_slot_order_gather_keeps_the_plain_bits() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    let (rows, topk, experts) = (32, 4, 16);
-    let Some((hidden_ord, down_ord)) = moe_slot_order_run(&executor, true, rows, topk, experts)?
-    else {
-        eprintln!("grouping kernels unavailable (no NA library): test skipped");
-        return Ok(());
-    };
-    let (hidden, down) = moe_slot_order_run(&executor, false, rows, topk, experts)?
-        .ok_or_else(|| InferError::Config("plain gather returned nothing".into()))?;
-    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&hidden_ord), bits(&hidden), "gate/up+SwiGLU bits");
-    assert_eq!(bits(&down_ord), bits(&down), "down bits");
+    // Balanced routing, then a skewed one with empty experts and an odd
+    // slot count.
+    for (rows, topk, experts, skewed) in [(32, 4, 16, false), (33, 3, 16, true)] {
+        let Some((hidden_ord, down_ord)) =
+            moe_slot_order_run(&executor, true, rows, topk, experts, skewed)?
+        else {
+            eprintln!("grouping kernels unavailable (no NA library): test skipped");
+            return Ok(());
+        };
+        let (hidden, down) = moe_slot_order_run(&executor, false, rows, topk, experts, skewed)?
+            .ok_or_else(|| InferError::Config("plain gather returned nothing".into()))?;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&hidden_ord), bits(&hidden), "gate/up+SwiGLU bits, skewed={skewed}");
+        assert_eq!(bits(&down_ord), bits(&down), "down bits, skewed={skewed}");
+    }
     Ok(())
 }

@@ -37,6 +37,9 @@ impl MoeSharedBufferEncodeContext<'_> {
     }
 }
 
+/// Fewest rows for which the routed gather visits its slots by expert.
+const MOE_SLOT_ORDER_MIN_ROWS: usize = 256;
+
 impl MetalExecutor {
     /// Encode le MoE routé + shared-expert dans un encoder PARTAGÉ, résultat dans
     /// `output_buffer` (RÉSIDENT, pas de commit/readback). `residual = Some(buf)`
@@ -485,11 +488,14 @@ impl MetalExecutor {
         };
         // Slots visited by expert in the routed gather (same bits, fewer
         // distinct experts in flight); `None` keeps the plain slot order.
-        let order = if crate::runtime_flags::moe_slot_order_enabled() {
-            self.encode_moe_slot_order(encoder, &scratch.indices, total_topk, expert_count)?
-        } else {
-            None
-        };
+        // Prefill chunks only: measured at 256 and 1024 rows (Qwen4-35B-A3B);
+        // small verify batches would pay the sort dispatches for little reuse.
+        let order =
+            if rows >= MOE_SLOT_ORDER_MIN_ROWS && crate::runtime_flags::moe_slot_order_enabled() {
+                self.encode_moe_slot_order(encoder, &scratch.indices, total_topk, expert_count)?
+            } else {
+                None
+            };
         let ordered_gate_up = match &order {
             Some(order) => self.encode_gather_gate_up_swiglu_ordered(
                 encoder,

@@ -40,7 +40,9 @@ impl MetalExecutor {
         // One tile per slot (tile_m = 1): the offsets kernel writes all of them.
         let tile_expert = self.private_u32_buffer(slots, "moe_slot_order_tile_expert")?;
         let order = self.private_u32_buffer(slots, "moe_slot_order")?;
-        // Each dispatch ends with its own barrier (`dispatch_1d`).
+        // `dispatch_1d` ends each dispatch with `post_dispatch_barrier`, a real
+        // barrier only in a concurrent encoder; a serial encoder already orders
+        // the dispatches.
         self.encode_moe_g_fill(encoder, &counts, experts, 0)?;
         self.encode_moe_g_histogram(encoder, indices, &counts, slots)?;
         self.encode_moe_g_offsets(

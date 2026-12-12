@@ -144,3 +144,34 @@ rows, 3 ABBA blocks per size:
 
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
+
+## Routed gather in expert order
+
+The routed experts of the row prefill stay on the row-exact u4 gather, which
+was 0.514 ms/token at 4096 tokens (36 % of GPU time, rows 1024 with b). From
+256 rows per batch, the slots are sorted by expert on the GPU (histogram,
+offsets, permutation) and the fused gate/up and the down gather visit them in
+that order. Fewer distinct experts are in flight at once, and each output keeps
+its slot, lanes and operation order. `SARAGOSSA_RUST_MOE_SLOT_ORDER=0` keeps
+the plain slot order.
+
+Bits: the unit test `moe_slot_order_gather_keeps_the_plain_bits` compares
+against the plain order. On real weights, the K2 teacher-forced logits of the
+four prompts at 1024 rows are byte-equal to the plain order, and the replay
+identity test (NA off, 16 and 1024 rows) shows 0 differing words.
+
+Paired bench against the plain order (frozen ABBA protocol, 1024 rows, 6
+blocks at 4096, 4 at 32768, M5 Max, 12 Dec 2026):
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, plain → expert order | 6.067 → 5.885 | 48.81 → 46.67 |
+| speed (median of blocks) | 1.032 | 1.046 |
+| block range | 1.030-1.033 | 1.039-1.049 |
+| peak footprint (GB) | 24.28 → 24.18 | 25.52 → 25.50 |
+| generated ids | identical | identical |
+
+At 256 rows it gave 1.028 / 1.040 (11 Dec). Below 256 rows (MTP and DFlash
+verify batches) the plain order stays: the sort costs four dispatches (fill,
+histogram, offsets, permutation), and small batches gain little reuse from it.
+Without the grouping pipelines (no NA library), the plain order stays too.
