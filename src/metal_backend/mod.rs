@@ -161,6 +161,8 @@ pub(crate) use self::byte_helpers::shared_f32_buffer;
 pub(crate) use self::byte_helpers::{read_f32_buffer, read_f32_buffer_at, read_u32_buffer};
 pub(crate) use self::byte_helpers::{write_f32_buffer, write_u16_buffer_at, write_u8_buffer};
 use self::core::*;
+#[cfg(feature = "devtools")]
+pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
 pub(crate) use self::eligibility::{row_exact_scope, with_row_exact_matmuls};
