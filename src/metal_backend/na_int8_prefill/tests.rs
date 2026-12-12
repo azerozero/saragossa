@@ -477,6 +477,64 @@ fn stack(
     })
 }
 
+fn moe_weight(n: usize, k: usize, seed: u32, exact: bool) -> Result<AffineQuantizedTensor> {
+    if !exact {
+        return weight(n, k, 4, 64, seed);
+    }
+    let packed = (0..n * k / 8)
+        .map(|i| (i as u32 + seed).wrapping_mul(0x9e3779b9))
+        .collect();
+    let scales = (0..n * k / 64)
+        .map(|g| cpu::bf16([0, 0x8000, 0xb8a3, 0x3987, 0xb92d, 0x39c1][(g + seed as usize) % 6]))
+        .collect();
+    AffineQuantizedTensor::new(
+        &[n, k / 8],
+        packed,
+        Tensor::from_vec(vec![n, k / 64], scales)?,
+        Tensor::from_vec(vec![n, k / 64], vec![0.0625; n * k / 64])?,
+        64,
+        4,
+    )
+}
+
+fn moe_oracle(
+    source: &AffineQuantizedTensor,
+    x: &[f32],
+    m: usize,
+) -> TestResult<(Vec<i64>, Vec<f64>)> {
+    if !mode().moe_exact() {
+        return w4_oracle(source, x, m);
+    }
+    let scales: Vec<_> = source
+        .scales_f32()
+        .iter()
+        .map(|s| (s.to_bits() >> 16) as u16)
+        .collect();
+    let biases: Vec<_> = source
+        .biases_f32()
+        .iter()
+        .map(|s| (s.to_bits() >> 16) as u16)
+        .collect();
+    let w = cpu::exact::Weights {
+        packed: source.packed_data(),
+        scales: &scales,
+        biases: &biases,
+        n: source.shape()[0],
+        k: source.shape()[1],
+    };
+    let a = cpu::quantize_activations(x, m, w.k)?;
+    let reference = w.reference(&a, m)?;
+    let dequantized = w.dequantized_reference(&a, m)?;
+    assert_eq!(w.weight_error(), 0.0, "original MLX weight identity");
+    for (&formula, &direct) in reference.output.iter().zip(&dequantized) {
+        assert!(
+            (formula - direct).abs() <= 1e-12 * direct.abs().max(1e-30),
+            "C-a formula {formula} vs original weights with affine residual {direct}"
+        );
+    }
+    Ok((reference.core, reference.output))
+}
+
 fn w4_oracle(
     source: &AffineQuantizedTensor,
     x: &[f32],
@@ -519,15 +577,26 @@ fn w4_oracle(
 #[test]
 #[ignore = "S2 routed layer oracle; GPU/CPU lock required"]
 fn qwen4_int8_moe_layer_reference() -> TestResult {
-    with_mode(PrefillInt8::Moe, || {
+    moe_layer_reference(PrefillInt8::Moe)
+}
+
+#[test]
+#[ignore = "C-a production routed layer oracle; GPU/CPU lock required"]
+fn qwen4_int8_moe_exact_layer_reference() -> TestResult {
+    moe_layer_reference(PrefillInt8::MoeExact)
+}
+
+fn moe_layer_reference(selected: PrefillInt8) -> TestResult {
+    with_mode(selected, || {
         with_prefill(|| {
             let executor = MetalExecutor::new()?;
-            let (m, k, experts, top_k) = (67, 128, 3, 2);
+            let (m, k, experts, top_k) = (67, if selected.moe_exact() { 256 } else { 128 }, 3, 2);
+            let core_groups = if selected.moe_exact() { k / 64 } else { 1 };
             let mut sources = Vec::new();
             for seed in [3, 7, 11] {
                 sources.push(
                     (0..experts)
-                        .map(|e| weight(k, k, 4, 64, seed + e as u32))
+                        .map(|e| moe_weight(k, k, seed + e as u32, selected.moe_exact()))
                         .collect::<Result<Vec<_>>>()?,
                 );
             }
@@ -549,7 +618,22 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                 shared_up_proj: dummy.clone(),
                 shared_down_proj: dummy,
             };
+            let allocated = executor.device.current_allocated_size();
             executor.prepare_qwen4_int8_moe(&weights)?;
+            if selected.moe_exact() {
+                assert_eq!(
+                    executor.device.current_allocated_size(),
+                    allocated,
+                    "moe-exact load must allocate zero extra weight bytes"
+                );
+                assert_eq!(executor.qwen4_int8_extra_bytes()?, (0, 0));
+                assert!(executor
+                    .na_int8_weights
+                    .lock()
+                    .map_err(|_| "int8 test cache poisoned")?
+                    .moe
+                    .is_empty());
+            }
             let x: Vec<_> = (0..m * k).map(|i| 0.125 + (i % 17) as f32 / 64.0).collect();
             let input = executor.int8_upload(&x)?;
             // Experts 0 and 1 cross a 64-row tile boundary; expert 2 is empty.
@@ -597,8 +681,8 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
             {
                 let expert = indices[slot as usize] as usize;
                 let token = slot as usize / top_k;
-                let (_, g) = w4_oracle(&sources[0][expert], &x[token * k..(token + 1) * k], 1)?;
-                let (_, u) = w4_oracle(&sources[1][expert], &x[token * k..(token + 1) * k], 1)?;
+                let (_, g) = moe_oracle(&sources[0][expert], &x[token * k..(token + 1) * k], 1)?;
+                let (_, u) = moe_oracle(&sources[1][expert], &x[token * k..(token + 1) * k], 1)?;
                 compare(
                     "production-routed-gate",
                     &production_gate[row * k..(row + 1) * k],
@@ -635,8 +719,8 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
             let mut expected_layer = vec![0.0_f64; m * top_k * k];
             let mut original_layer = vec![0.0_f64; m * top_k * k];
             for expert in 0..2 {
-                let (_, gate) = w4_oracle(&sources[0][expert], &x, m)?;
-                let (_, up) = w4_oracle(&sources[1][expert], &x, m)?;
+                let (_, gate) = moe_oracle(&sources[0][expert], &x, m)?;
+                let (_, up) = moe_oracle(&sources[1][expert], &x, m)?;
                 let h: Vec<_> = gate
                     .iter()
                     .zip(&up)
@@ -667,7 +751,7 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                 .filter(|(_, slot)| **slot != u32::MAX)
             {
                 let expert = indices[slot as usize] as usize;
-                let (_, expected) = w4_oracle(
+                let (_, expected) = moe_oracle(
                     &sources[2][expert],
                     &production_hidden[row * k..(row + 1) * k],
                     1,
@@ -725,8 +809,11 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                 let down = stage == 2;
                 let hb = executor.int8_upload(&hidden)?;
                 let rows_out = if down { m * top_k } else { padded };
-                let result = executor.int8_upload(&vec![0.0_f32; rows_out * k])?;
-                let core = executor.int8_upload(&vec![0_i32; rows_out * k])?;
+                let canary = 0x5a31_79cd_i32;
+                let result = executor
+                    .int8_upload(&vec![f32::from_bits(canary as u32); (rows_out + 64) * k])?;
+                let core =
+                    executor.int8_upload(&vec![canary; (rows_out + 64) * k * core_groups])?;
                 run(&executor, |e| {
                     let a = executor.int8_activations(
                         e,
@@ -736,10 +823,11 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                         Some((&pb, top_k, down)),
                     )?;
                     executor.int8_grouped(e, &a, w, &result, &tb, &pb, padded, down)?;
-                    let name = if down {
-                        "gemm_nax_w4a8_grouped_scatter_core"
-                    } else {
-                        "gemm_nax_w4a8_grouped_core"
+                    let name = match (selected.moe_exact(), down) {
+                        (true, true) => "gemm_nax_w4a8_exact_grouped_scatter_core",
+                        (true, false) => "gemm_nax_w4a8_exact_grouped_core",
+                        (false, true) => "gemm_nax_w4a8_grouped_scatter_core",
+                        (false, false) => "gemm_nax_w4a8_grouped_core",
                     };
                     let pso = executor.na_int8_pipeline(name)?;
                     e.set_compute_pipeline_state(&pso);
@@ -751,8 +839,29 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                     post_dispatch_barrier(e);
                     Ok(())
                 })?;
-                let got = read_shared::<f32>(&result, 0, rows_out * k)?;
-                let integers = read_shared::<i32>(&core, 0, rows_out * k)?;
+                let got = read_shared::<f32>(&result, 0, (rows_out + 64) * k)?;
+                let integers = read_shared::<i32>(&core, 0, (rows_out + 64) * k * core_groups)?;
+                assert!(got[rows_out * k..]
+                    .iter()
+                    .all(|v| v.to_bits() == canary as u32));
+                assert!(integers[rows_out * k * core_groups..]
+                    .iter()
+                    .all(|&v| v == canary));
+                if !down {
+                    // Empty-expert tiles must not store; padding inside an
+                    // active tile is quantized to zero and must write zero.
+                    for row in 0..padded {
+                        if perm[row] == u32::MAX {
+                            let expected = if row >= 256 { canary } else { 0 };
+                            assert!(got[row * k..(row + 1) * k]
+                                .iter()
+                                .all(|v| v.to_bits() == expected as u32));
+                            assert!(integers[row * k * core_groups..(row + 1) * k * core_groups]
+                                .iter()
+                                .all(|&v| v == expected));
+                        }
+                    }
+                }
                 for (row, &slot) in perm
                     .iter()
                     .enumerate()
@@ -764,10 +873,10 @@ fn qwen4_int8_moe_layer_reference() -> TestResult {
                     } else {
                         &x[(slot as usize / top_k) * k..(slot as usize / top_k + 1) * k]
                     };
-                    let (ci, cf) = w4_oracle(&sources[stage][expert], inp, 1)?;
+                    let (ci, cf) = moe_oracle(&sources[stage][expert], inp, 1)?;
                     let out_row = if down { slot as usize } else { row };
                     assert!(
-                        integers[out_row * k..(out_row + 1) * k]
+                        integers[out_row * k * core_groups..(out_row + 1) * k * core_groups]
                             .iter()
                             .zip(ci)
                             .all(|(&a, b)| i64::from(a) == b),
@@ -800,6 +909,22 @@ fn qwen4_int8_scope_is_restored() {
         });
         assert!(!dense_enabled() && !moe_enabled());
     });
+    for selected in [PrefillInt8::MoeExact, PrefillInt8::AllExact] {
+        with_mode(selected, || {
+            assert!(!dense_enabled() && !moe_enabled());
+            with_prefill(|| {
+                assert!(moe_enabled());
+                assert_eq!(dense_enabled(), selected == PrefillInt8::AllExact);
+                assert!(PREFILL.with(|v| v.get().moe_exact()));
+                // The scope snapshots the flag; nested scopes restore it.
+                with_mode(PrefillInt8::Off, || {
+                    with_prefill(|| assert!(!moe_enabled() && !dense_enabled()));
+                });
+                assert!(PREFILL.with(|v| v.get().moe_exact()));
+            });
+            assert!(!dense_enabled() && !moe_enabled());
+        });
+    }
 }
 
 #[test]

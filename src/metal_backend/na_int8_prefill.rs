@@ -320,6 +320,11 @@ impl MetalExecutor {
             }
             let cells = checked_len(w.out_dim, w.in_dim, "int8 expert cells")?;
             checked_len(w.experts, cells, "int8 expert stack cells")?;
+            if mode().moe_exact() {
+                // Original packed codes and bf16 metadata are already resident.
+                // This path neither reads weights back nor creates a cache entry.
+                continue;
+            }
             let mut kg = Vec::new();
             let mut scales = Vec::new();
             // Convert one expert at a time; the packed S1 host copy is dropped
@@ -543,27 +548,40 @@ impl MetalExecutor {
         m: usize,
         scatter: bool,
     ) -> Result<()> {
-        let copy = self
-            .na_int8_weights
-            .lock()
-            .map_err(|_| InferError::Metal("int8 weights poisoned".into()))?
-            .moe
-            .get(&key(&w.packed, w.packed_offset))
-            .cloned()
-            .ok_or_else(|| {
-                InferError::Config("int8 routed weights were not prepared at load".into())
-            })?;
-        let name = if scatter {
-            "gemm_nax_w4a8_grouped_scatter"
+        let exact = PREFILL.with(|v| v.get().moe_exact());
+        let copy = if exact {
+            None
         } else {
-            "gemm_nax_w4a8_grouped"
+            Some(
+                self.na_int8_weights
+                    .lock()
+                    .map_err(|_| InferError::Metal("int8 weights poisoned".into()))?
+                    .moe
+                    .get(&key(&w.packed, w.packed_offset))
+                    .cloned()
+                    .ok_or_else(|| {
+                        InferError::Config("int8 routed weights were not prepared at load".into())
+                    })?,
+            )
+        };
+        let name = match (exact, scatter) {
+            (true, false) => "gemm_nax_w4a8_exact_grouped",
+            (true, true) => "gemm_nax_w4a8_exact_grouped_scatter",
+            (false, false) => "gemm_nax_w4a8_grouped",
+            (false, true) => "gemm_nax_w4a8_grouped_scatter",
         };
         let p = self.na_int8_pipeline(name)?;
         encoder.set_compute_pipeline_state(&p);
         encoder.set_buffer(0, Some(&a.q), 0);
         encoder.set_buffer(1, Some(&w.packed), w.packed_offset);
-        encoder.set_buffer(2, Some(&copy.kg), 0);
-        encoder.set_buffer(3, Some(&copy.scales), 0);
+        if let Some(copy) = &copy {
+            encoder.set_buffer(2, Some(&copy.kg), 0);
+            encoder.set_buffer(3, Some(&copy.scales), 0);
+        } else {
+            encoder.set_buffer(2, Some(&w.scales), w.scales_offset);
+            // Slot 3 is reserved in the exact ABI; no per-channel scale exists.
+            encoder.set_buffer(3, Some(&w.scales), w.scales_offset);
+        }
         encoder.set_buffer(4, Some(&w.biases), w.biases_offset);
         encoder.set_buffer(5, Some(&a.scales), 0);
         encoder.set_buffer(6, Some(&a.sums), 0);

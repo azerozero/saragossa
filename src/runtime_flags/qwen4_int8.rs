@@ -6,17 +6,28 @@ pub(crate) enum PrefillInt8 {
     #[default]
     Off,
     Moe,
+    MoeExact,
     Dense,
     DenseReplace,
     All,
+    AllExact,
 }
 
 impl PrefillInt8 {
     pub(crate) fn moe(self) -> bool {
-        matches!(self, Self::Moe | Self::All)
+        matches!(
+            self,
+            Self::Moe | Self::All | Self::MoeExact | Self::AllExact
+        )
+    }
+    pub(crate) fn moe_exact(self) -> bool {
+        matches!(self, Self::MoeExact | Self::AllExact)
     }
     pub(crate) fn dense(self) -> bool {
-        matches!(self, Self::Dense | Self::DenseReplace | Self::All)
+        matches!(
+            self,
+            Self::Dense | Self::DenseReplace | Self::All | Self::AllExact
+        )
     }
     pub(crate) fn replaces_dense(self) -> bool {
         self == Self::DenseReplace
@@ -26,9 +37,11 @@ impl PrefillInt8 {
 pub(crate) fn parse(value: Option<&str>) -> PrefillInt8 {
     match value {
         Some("moe") => PrefillInt8::Moe,
+        Some("moe-exact") => PrefillInt8::MoeExact,
         Some("dense") => PrefillInt8::Dense,
         Some("dense-replace") => PrefillInt8::DenseReplace,
         Some("all") => PrefillInt8::All,
+        Some("all-exact") => PrefillInt8::AllExact,
         _ => PrefillInt8::Off,
     }
 }
@@ -66,15 +79,24 @@ mod tests {
     fn qwen4_prefill_int8_flag_values() {
         for (text, expected) in [
             ("moe", PrefillInt8::Moe),
+            ("moe-exact", PrefillInt8::MoeExact),
             ("dense", PrefillInt8::Dense),
             ("dense-replace", PrefillInt8::DenseReplace),
             ("all", PrefillInt8::All),
+            ("all-exact", PrefillInt8::AllExact),
         ] {
             assert_eq!(parse(Some(text)), expected);
-            assert_eq!(expected.moe(), matches!(text, "moe" | "all"));
+            assert_eq!(
+                expected.moe(),
+                matches!(text, "moe" | "all" | "moe-exact" | "all-exact")
+            );
+            assert_eq!(
+                expected.moe_exact(),
+                matches!(text, "moe-exact" | "all-exact")
+            );
             assert_eq!(
                 expected.dense(),
-                matches!(text, "dense" | "dense-replace" | "all")
+                matches!(text, "dense" | "dense-replace" | "all" | "all-exact")
             );
             assert_eq!(expected.replaces_dense(), text == "dense-replace");
             with_mode(expected, || assert_eq!(mode(), expected));
@@ -89,6 +111,10 @@ mod tests {
             Some("dense "),
             Some("dense-replace "),
             Some("DENSE-REPLACE"),
+            Some("MOE-EXACT"),
+            Some("moe-exact "),
+            Some(" all-exact"),
+            Some("ALL-EXACT"),
             Some("invalid"),
         ] {
             assert_eq!(parse(text), PrefillInt8::Off);

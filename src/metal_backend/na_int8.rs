@@ -9,6 +9,9 @@
 
 use thiserror::Error;
 
+#[cfg(test)]
+pub(crate) mod exact;
+
 #[derive(Debug, Error, PartialEq)]
 pub(crate) enum Int8Error {
     #[error("unsupported int8 shape n={n}, k={k}, group_size={gs}")]

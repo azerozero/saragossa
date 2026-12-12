@@ -1253,6 +1253,7 @@ impl Qwen4ExpCheckpoint {
             match entry.shape.as_slice() {
                 [e, n, words]
                     if mode.moe()
+                        && !mode.moe_exact()
                         && bits == 4
                         && gs == 64
                         && projection.starts_with("mlp.switch_mlp.") =>

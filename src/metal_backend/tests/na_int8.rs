@@ -11,11 +11,16 @@
 //! Defaults: W4A8 + exact b u4, four gate shapes, M=1024,2048. Set
 //! SARAGOSSA_INT8_FULL=1 for u8 and information cells too. SHAPES (NxK comma
 //! list) and M (comma list), both prefixed SARAGOSSA_INT8_, narrow a pass.
+//! C-a sibling na_int8_exact_error_and_cost defaults to both routed shapes at
+//! M=32,64 and all four dense shapes at M=1024,2048, with exact-b, the S1 winner
+//! and the two exact-scale variants. These C-a rates are information only.
 
 use super::*;
 use crate::metal_backend::{barriers, flags, na_int8 as cpu, pipelines};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+mod exact;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ROTATION_BYTES: usize = 128 * 1024 * 1024;
@@ -324,6 +329,7 @@ struct Variant {
     tile: Tile,
     gemm: ComputePipelineState,
     split: Option<ComputePipelineState>,
+    exact_scales: bool,
     weights: Vec<WeightBuffers>,
     times: Vec<f64>,
     errors: [(f64, f64); 2],
@@ -370,6 +376,23 @@ impl Variant {
         }
         enc.set_compute_pipeline_state(&self.gemm);
         match &self.weights[copy] {
+            WeightBuffers::Exact {
+                packed,
+                scales,
+                biases,
+            } if self.exact_scales => {
+                for (slot, b) in [&s.q, packed, scales, scales, biases, &s.sa, &s.sums, &s.out]
+                    .into_iter()
+                    .enumerate()
+                {
+                    enc.set_buffer(slot as u64, Some(b), 0);
+                }
+                set_shape(enc, 8, m, n, k);
+                enc.set_buffer(9, Some(&s.out), 0);
+                enc.set_buffer(10, Some(&s.out), 0);
+                enc.set_buffer(11, Some(&s.out), 0);
+                self.dispatch(enc, m, n);
+            }
             WeightBuffers::Exact {
                 packed,
                 scales,
@@ -523,6 +546,7 @@ fn int8_variant(
         },
         gemm,
         split: None,
+        exact_scales: false,
         weights: (0..copies)
             .map(|_| WeightBuffers::new(&rt.device, f, false))
             .collect(),
@@ -719,7 +743,7 @@ fn weight_error(
 }
 
 fn print_memory(v: &Variant, f: &Fixture) {
-    let resident = if v.split.is_some() {
+    let resident = if v.split.is_some() || v.exact_scales {
         f.original_bytes()
     } else {
         match &f.converted {
@@ -819,17 +843,32 @@ impl BenchSelection {
         })
     }
 
-    fn from_env() -> TestResult<Self> {
+    fn from_env(exact_only: bool) -> TestResult<Self> {
         let read = |key| match crate::runtime_flags::qwen4_int8::test_env(key) {
             Ok(value) => Ok(Some(value)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(error) => Err(error),
         };
-        Self::parse(
-            read("SARAGOSSA_INT8_FULL")?.as_deref(),
-            read("SARAGOSSA_INT8_SHAPES")?.as_deref(),
-            read("SARAGOSSA_INT8_M")?.as_deref(),
-        )
+        let full = read("SARAGOSSA_INT8_FULL")?;
+        let shapes = read("SARAGOSSA_INT8_SHAPES")?;
+        let rows = read("SARAGOSSA_INT8_M")?;
+        let mut selected = Self::parse(
+            full.as_deref()
+                .or(if exact_only { Some("1") } else { None }),
+            shapes.as_deref(),
+            rows.as_deref(),
+        )?;
+        if exact_only {
+            selected.bits = vec![4];
+            if rows.is_none() {
+                for (n, k, rows) in &mut selected.cells {
+                    if GATE_SHAPES.contains(&(*n, *k)) {
+                        *rows = vec![1024, 2048];
+                    }
+                }
+            }
+        }
+        Ok(selected)
     }
 }
 
@@ -913,8 +952,18 @@ fn na_int8_synthetic_weight_error() -> TestResult {
 #[test]
 #[ignore = "S1 interleaved error/cost microbench, Metal; run under gpulock"]
 fn na_int8_error_and_cost() -> TestResult {
+    error_and_cost(false)
+}
+
+#[test]
+#[ignore = "C-a interleaved microbench, routed and dense information cells; run under gpulock"]
+fn na_int8_exact_error_and_cost() -> TestResult {
+    error_and_cost(true)
+}
+
+fn error_and_cost(exact_only: bool) -> TestResult {
     let start = std::time::Instant::now();
-    let selection = BenchSelection::from_env()?;
+    let selection = BenchSelection::from_env(exact_only)?;
     let rounds = match crate::runtime_flags::qwen4_int8::test_env("SARAGOSSA_INT8_ROUNDS") {
         Ok(v) => v.parse::<usize>()?,
         Err(std::env::VarError::NotPresent) => 20,
@@ -925,7 +974,10 @@ fn na_int8_error_and_cost() -> TestResult {
     }
     let rt = Runtime::new()?;
     // Validity is mandatory before timing, even if the caller omits test (a).
-    integer_validity(&rt)?;
+    if !exact_only {
+        integer_validity(&rt)?;
+    }
+    exact::integer_validity(&rt)?;
     let exact = pipelines::compile_library(
         &rt.device,
         &format!(
@@ -964,21 +1016,35 @@ fn na_int8_error_and_cost() -> TestResult {
                     device_a: false,
                 },
                 split: Some(split.clone()),
+                exact_scales: false,
                 weights: (0..copies)
                     .map(|_| WeightBuffers::new(&rt.device, &f, true))
                     .collect(),
                 times: Vec::new(),
                 errors: [(0.0, 0.0); 2],
             }];
-            for &tile in tiles(bits) {
+            let selected_tiles = if exact_only {
+                &W4_TILES[6..7]
+            } else {
+                tiles(bits)
+            };
+            for &tile in selected_tiles {
                 variants.push(int8_variant(&rt, &f, tile, false, copies)?);
+            }
+            if bits == 4 {
+                let w = exact::weights(&f);
+                assert_eq!(w.weight_error(), 0.0);
+                eprintln!("WERR,moe-exact_{n}x{k},0,0,0");
+                for tile in exact::TILES {
+                    variants.push(exact::variant(&rt, &f, tile, false, copies)?);
+                }
             }
             for v in &variants {
                 print_memory(v, &f);
                 eprintln!(
                     "ROT,{},{n},{k},{copies},{},5,7,{rounds}",
                     v.name,
-                    copies * WeightBuffers::read_bytes(&f, v.split.is_some())
+                    copies * WeightBuffers::read_bytes(&f, v.split.is_some() || v.exact_scales)
                 );
             }
             // M_err fixed at 128, both inputs, independent of the timed M.

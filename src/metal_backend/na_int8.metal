@@ -1,4 +1,4 @@
-// Full-K int8 prefill kernels. Compile with the NA prelude and precise math.
+// Int8 prefill kernels. Compile with the NA prelude and precise math.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -269,6 +269,150 @@ W4_GROUPED(gemm_nax_w4a8_grouped, false, false)
 W4_GROUPED(gemm_nax_w4a8_grouped_scatter, true, false)
 W4_GROUPED(gemm_nax_w4a8_grouped_core, false, true)
 W4_GROUPED(gemm_nax_w4a8_grouped_scatter_core, true, true)
+
+// C-a: original u4 gs64 affine weights, no conversion or resident metadata.
+// w = s*(q-8) + (b+8*s), including signed and zero bf16 s.
+// Device A and aligned uint4 unpack follow the S1 BK128/vec4 winner.
+// Each MMA covers exactly 64 K values, |P_g| <= 64*8*127 = 65024.
+// BK128 issues TWO independent integer destinations before reading either.
+// Both variants flush directly into per-thread float fragments, never a TG
+// integer round trip; sa is applied once, outside the group loop.
+// Explicit TG bytes = BN*BK + 4*BN*(BK/64) (codes and expanded exact scales).
+// Debug layout is [M][N][K/64], retaining EVERY P_g before reset. It uses
+// the same MMA path and masks ragged M/N, empty experts and scatter sentinels.
+template <int BK, bool DEBUG, bool GROUPED = false, bool SCATTER = false>
+kernel void na_int8_w4_exact_device_a(
+    device const int8_t* X [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]], device const ushort* reserved [[buffer(3)]],
+    device const ushort* biases [[buffer(4)]], device const float* sa [[buffer(5)]],
+    device const float* Xsum [[buffer(6)]], device float* C [[buffer(7)]],
+    constant uint3& mnk [[buffer(8)]], device int32_t* core [[buffer(9)]],
+    device const uint* tile_expert [[buffer(10)]], device const uint* perm [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+  constexpr uint BM = 64, BN = 128, SG = 8, GROUPS = BK / 64;
+  static_assert(BK == 64 || BK == 128);
+  const uint M = mnk.x, N = mnk.y, K = mnk.z, G = K / 64u;
+  const uint m0 = tgid.y * BM, n0 = tgid.x * BN;
+  if constexpr (GROUPED) {
+    const uint expert = tile_expert[tgid.y];
+    if (expert == 0xffffffffu) { return; }
+    packed += expert * N * (K / 8u);
+    scales += expert * N * G;
+    biases += expert * N * G;
+  }
+  threadgroup NaInt8Vec8 Bt8[BN * BK / 8];
+  threadgroup float St[BN * GROUPS];
+  threadgroup int8_t* Bt = (threadgroup int8_t*)Bt8;
+  auto A = tensor<device int8_t, dextents<int32_t,2>, tensor_inline>((device int8_t*)X, dextents<int32_t,2>(int32_t(K), int32_t(M)));
+  auto B = tensor<threadgroup int8_t, dextents<int32_t,2>, tensor_inline>(Bt, dextents<int32_t,2>(BK, BN));
+  auto first = A.slice(0, int32_t(m0));
+  auto b0 = B.slice(0, 0);
+  constexpr auto desc = tensor_ops::matmul2d_descriptor(BM, BN, 64, false, true, false,
+      tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  tensor_ops::matmul2d<desc, execution_simdgroups<SG>> op;
+  auto p0 = op.template get_destination_cooperative_tensor<decltype(first), decltype(b0), int32_t>();
+  auto p1 = op.template get_destination_cooperative_tensor<decltype(first), decltype(b0), int32_t>();
+  // Store float bits in the SAME cooperative layout as p0. A float MMA
+  // destination for int8 operands need not have that layout (or be supported).
+  // This tensor never enters op.run; as_type is a register bitcast, not a
+  // numeric conversion, and all accumulation below is f32.
+  auto acc_bits = op.template get_destination_cooperative_tensor<decltype(first), decltype(b0), int32_t>();
+  for (uint16_t i = 0; i < p0.get_capacity(); ++i) {
+    p0[i] = 0;
+    if constexpr (GROUPS == 2) { p1[i] = 0; }
+    acc_bits[i] = as_type<int32_t>(0.0f);
+  }
+  for (uint k0 = 0; k0 < K; k0 += BK) {
+    for (uint v = lid; v < BN * BK / 32u; v += SG * 32u) {
+      const uint first_word = v * 4u;
+      const uint n = n0 + first_word / (BK / 8u);
+      const uint j0 = (first_word % (BK / 8u)) * 8u;
+      uint4 words(0);
+      if (n < N) {
+        words = *((device const uint4*)(packed + n * (K / 8u) + (k0 + j0) / 8u));
+      }
+      _Pragma("clang loop unroll(full)")
+      for (uint word = 0; word < 4u; ++word) {
+        NaInt8Vec8 values(0);
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 8u; ++j) {
+          values[j] = n < N ? int8_t(int((words[word] >> (4u * j)) & 15u) - 8) : int8_t(0);
+        }
+        Bt8[first_word + word] = values;
+      }
+    }
+    for (uint v = lid; v < BN * GROUPS; v += SG * 32u) {
+      const uint n = n0 + v / GROUPS, g = k0 / 64u + v % GROUPS;
+      St[v] = n < N ? as_type<float>(uint(scales[n * G + g]) << 16u) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto a0 = A.slice(int32_t(k0), int32_t(m0));
+    op.run(a0, b0, p0);
+    if constexpr (GROUPS == 2) {
+      auto a1 = A.slice(int32_t(k0 + 64u), int32_t(m0));
+      auto b1 = B.slice(64, 0);
+      op.run(a1, b1, p1);
+    }
+    for (uint16_t i = 0; i < p0.get_capacity(); ++i) {
+      if (p0.is_valid_element(i)) {
+        auto ij = p0.get_multidimensional_index(i);
+        const uint col = uint(ij[0]), n = n0 + col, m = m0 + uint(ij[1]);
+        if constexpr (DEBUG) {
+          if (m < M && n < N) {
+            const uint out_row = SCATTER ? perm[m] : m;
+            if (out_row != 0xffffffffu) {
+              core[(out_row * N + n) * G + k0 / 64u] = p0[i];
+              if constexpr (GROUPS == 2) {
+                core[(out_row * N + n) * G + k0 / 64u + 1u] = p1[i];
+              }
+            }
+          }
+        } else {
+          float acc_f32 = fma(St[col * GROUPS], float(p0[i]), as_type<float>(acc_bits[i]));
+          if constexpr (GROUPS == 2) {
+            acc_f32 = fma(St[col * GROUPS + 1u], float(p1[i]), acc_f32);
+          }
+          acc_bits[i] = as_type<int32_t>(acc_f32);
+        }
+      }
+      p0[i] = 0;
+      if constexpr (GROUPS == 2) { p1[i] = 0; }
+    }
+    // All groups have consumed B and St before either stage is overwritten.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if constexpr (!DEBUG) {
+    for (uint16_t i = 0; i < p0.get_capacity(); ++i) {
+      if (!p0.is_valid_element(i)) { continue; }
+      auto ij = p0.get_multidimensional_index(i);
+      const uint n = n0 + uint(ij[0]), m = m0 + uint(ij[1]);
+      if (m >= M || n >= N) { continue; }
+      const uint out_row = SCATTER ? perm[m] : m;
+      if (out_row == 0xffffffffu) { continue; }
+      float bias = 0.0f;
+      for (uint g = 0; g < G; ++g) {
+        const float s = as_type<float>(uint(scales[n * G + g]) << 16u);
+        const float b = as_type<float>(uint(biases[n * G + g]) << 16u);
+        bias = fma(fma(8.0f, s, b), Xsum[m * G + g], bias);
+      }
+      C[out_row * N + n] = fma(sa[m], as_type<float>(acc_bits[i]), bias);
+    }
+  }
+}
+
+#define W4_EXACT(NAME, BK, DEBUG, GROUPED, SCATTER) \
+  template [[host_name(#NAME)]] kernel void na_int8_w4_exact_device_a<BK, DEBUG, GROUPED, SCATTER>( \
+    device const int8_t*, device const uint*, device const ushort*, device const ushort*, \
+    device const ushort*, device const float*, device const float*, device float*, \
+    constant uint3&, device int32_t*, device const uint*, device const uint*, uint2, uint);
+W4_EXACT(gemm_nax_w4a8_exact_gs64_device_a_bk64_vec4, 64, false, false, false)
+W4_EXACT(gemm_nax_w4a8_exact_gs64_device_a_bk64_vec4_core, 64, true, false, false)
+W4_EXACT(gemm_nax_w4a8_exact_gs64_device_a_bk128_vec4, 128, false, false, false)
+W4_EXACT(gemm_nax_w4a8_exact_gs64_device_a_bk128_vec4_core, 128, true, false, false)
+W4_EXACT(gemm_nax_w4a8_exact_grouped, 128, false, true, false)
+W4_EXACT(gemm_nax_w4a8_exact_grouped_scatter, 128, false, true, true)
+W4_EXACT(gemm_nax_w4a8_exact_grouped_core, 128, true, true, false)
+W4_EXACT(gemm_nax_w4a8_exact_grouped_scatter_core, 128, true, true, true)
 
 template <int BM, int BN, int SG, bool DEBUG>
 kernel void na_int8_w8(
