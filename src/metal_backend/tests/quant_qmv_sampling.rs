@@ -1680,7 +1680,7 @@ fn qmm_skinny_u4_gs64_matches_qmv_for_5_to_31_rows() -> Result<()> {
         AffineMatmulKernel::Skinny
     ));
     assert!(!matches!(
-        executor.select_owned_affine_matmul_kernel(4, in_dim, &weight, false),
+        executor.select_owned_affine_matmul_kernel(6, in_dim, &weight, false),
         AffineMatmulKernel::Skinny
     ));
     for batch in [5_usize, 8, 9, 16, 17, 31] {
@@ -1693,7 +1693,9 @@ fn qmm_skinny_u4_gs64_matches_qmv_for_5_to_31_rows() -> Result<()> {
             expected.extend_from_slice(reference.data());
             lhs.extend_from_slice(&values);
         }
-        let actual = matmul_via_selected_kernel(&executor, &weight, &lhs, batch, in_dim, out_dim)?;
+        let actual = with_qmm_skinny_min_batch_override(5, || {
+            matmul_via_selected_kernel(&executor, &weight, &lhs, batch, in_dim, out_dim)
+        })?;
         let scale = expected.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
         let worst = actual
             .iter()
@@ -1754,7 +1756,10 @@ fn skinny_matmul(
 ) -> Result<Vec<f32>> {
     let _guard = install_qmm_skinny_kernel_scope(kernel);
     let before = crate::metal_backend::matmul_encode::SKINNY_DISPATCHES.with(Cell::get);
-    let out = matmul_via_selected_kernel(executor, weight, lhs, batch, in_dim, out_dim)?;
+    // The u4 default sends 5-6 rows to the qmv-T; keep the skinny kernel covered there.
+    let out = with_qmm_skinny_min_batch_override(5, || {
+        matmul_via_selected_kernel(executor, weight, lhs, batch, in_dim, out_dim)
+    })?;
     assert_eq!(
         crate::metal_backend::matmul_encode::SKINNY_DISPATCHES.with(Cell::get),
         before + 1,
