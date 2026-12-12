@@ -145,6 +145,43 @@ rows, 3 ABBA blocks per size:
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
 
+## Opt-in fast mode: dense QSA rows on the Steel kernel (`SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1`)
+
+Off by default and **not exact**. In the batched QSA core, the rows that
+still see every complete block (the first ~2051 tokens of a prompt) run the
+causal attention through the existing Steel f32 d256 prefill kernel instead
+of the row attention of the MTP verify. Only Steel f32 is used, never the
+NAX bf16 variant. Out of the Steel scope, the flag falls back to the row
+attention. Sparse rows and decode are unchanged. Because only the start of a
+prompt is dense, the gain shrinks with prompt length.
+
+K2 at 1024 rows with the flag on (6e41901d, M5 Max, 12 Dec 2026). Bounds as
+in the K2 table above:
+
+| prompt | KL(f32b‖X) | bound | agree X | bound | KL(metal‖X) | floor | K2 |
+|---|---|---|---|---|---|---|---|
+| court | 0.003840 | 0.057821 | 127 | 120 | 1.2e-12 | 0.003840 | pass |
+| moyen | 0.0199322774 | 0.0199322375 | 118 | 118 | 1.9e-12 | 0.019932 | fail |
+| code | 0.005814 | 0.030370 | 126 | 121 | 3.3e-12 | 0.004877 | pass |
+| long | 0.003576 | 0.015294 | 125 | 125 | 9.95e-5 | 0.003653 | pass |
+
+It fails K2 on `moyen` by 4.0e-8 on `KL(f32b‖X)`; the exact default sets
+that bound itself and passes it with 4e-10 to spare.
+
+Speed: paired bench with the flag on (A) against off (B), same binary, 1024
+rows, 6 ABBA blocks at 4096 and 4 at 32768:
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, exact (off) | 5.864 | 46.911 |
+| prefill s, Steel dense (on) | 5.314 | 46.201 |
+| speed (median of blocks) | 1.10x | 1.015x |
+| block range | 1.103-1.107 | 1.013-1.025 |
+| peak footprint (GB) | 21.46 → 21.46 | 22.67 → 22.67 |
+
+The 128 greedy ids after the prompt were identical with the flag on and off,
+at both sizes.
+
 ## Routed gather in expert order
 
 The routed experts of the row prefill stay on the row-exact u4 gather, which

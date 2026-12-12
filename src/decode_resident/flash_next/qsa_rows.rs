@@ -7,7 +7,8 @@
 //! norm + RoPE, K/V append, pooling of the blocks completed inside the chunk,
 //! index queries, block scores and top-k. The dense rows (every complete
 //! block kept) go through the row attention of the MTP verify
-//! (`encode_attention_decode_rows_chunked`). The sparse rows run an indexed
+//! (`encode_attention_decode_rows_chunked`), or the Steel f32 prefill kernel
+//! under the opt-in `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1` (not bit-exact). The sparse rows run an indexed
 //! twin of the split-K pass 1 that reads the selected K/V rows in place,
 //! with no gathered copy: same keys in the same order, same block count,
 //! hence the bits of the gathered attention. The state after a prefill is
