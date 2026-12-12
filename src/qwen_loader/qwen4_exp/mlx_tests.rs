@@ -167,6 +167,41 @@ fn sharded_mlx_matches_rows_logits_and_autoregressive_tokens() -> TestResult<()>
 }
 
 #[test]
+fn prefetch_ranges_cover_exactly_the_ngram_table() -> TestResult<()> {
+    let (old, mlx) = fixture()?;
+    let baseline = Qwen4ExpCheckpoint::open(old.path())?;
+    let table = baseline.ngram_file_ranges()?;
+    assert_eq!(table.len(), 1);
+    assert_eq!((table[0].1, table[0].2), (0, table[0].0.metadata()?.len()));
+    let candidate = Qwen4ExpCheckpoint::open(mlx.path())?;
+    let ranges = candidate.ngram_file_ranges()?;
+    assert_eq!(ranges.len(), PARTS * 3);
+    let expected: u64 = candidate
+        .index
+        .iter()
+        .filter(|(name, _)| name.contains(".ngram_embedding.shards."))
+        .map(|(_, (_, e))| (e.data_offsets[1] - e.data_offsets[0]) as u64)
+        .sum();
+    assert_eq!(ranges.iter().map(|(_, a, b)| b - a).sum::<u64>(), expected);
+    // Each range holds exactly the bytes the loader reads for that tensor.
+    let names = candidate
+        .ngram_fragment_bases()
+        .flat_map(|base| ["weight", "scales", "biases"].map(|s| format!("{base}.{s}")));
+    for ((file, start, end), name) in ranges.iter().zip(names) {
+        let mut bytes = vec![0_u8; (end - start) as usize];
+        crate::safetensor::pread_exact(file, &mut bytes, *start)?;
+        assert_eq!(bytes, candidate.read(&name, 0, bytes.len())?, "{name}");
+    }
+    let prefetch = candidate.prefetch_ngrams().ok_or("prefetch not started")?;
+    assert_eq!(prefetch.join(), expected);
+    assert_eq!(
+        candidate.ngram_rows(&[0, 7])?,
+        baseline.ngram_rows(&[0, 7])?
+    );
+    Ok(())
+}
+
+#[test]
 fn missing_fragment_and_mismatched_quantization_are_rejected() -> TestResult<()> {
     let (_old, mlx) = fixture()?;
     let path = mlx.path().join("config.json");
