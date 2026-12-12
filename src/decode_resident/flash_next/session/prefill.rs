@@ -26,12 +26,15 @@ use crate::{InferError, Result};
 
 /// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
-// NOTE: The row encode runs in a row-exact matmul scope (no NA GEMM with bf16
-// operands from 32 rows, no skinny or qmm8), so the row path keeps the decode
-// kernels' bits at any chunk size: the full state after a 4096-token prefill
-// is bit-identical to the replay at 16, 32 and 256 rows (Qwen4-35B-A3B, M5
-// Max). The default stays 16 until a paired bench decides (256 measured ~10%
-// faster at 4096 tokens, informal).
+// NOTE: The row encode runs in a row-exact matmul scope (no bf16 NA GEMM, no
+// skinny or qmm8). From 32 rows that scope uses the exact-weight NA GEMM `b` by
+// default (#451), which passes the K2 criterion but is no longer bit-identical
+// to the replay (docs/perf/flashnext-row-prefill-na-exact.md). With
+// `SARAGOSSA_RUST_NA_EXACT=off` the row path keeps the decode kernels' bits at
+// any chunk size: the full state after a 4096-token prefill is bit-identical
+// to the replay at 16, 32 and 256 rows (Qwen4-35B-A3B, M5 Max). The default
+// stays 16 until a paired bench decides (256 measured ~10% faster at 4096
+// tokens, informal).
 const DEFAULT_PREFILL_ROWS: usize = 16;
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
