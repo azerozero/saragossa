@@ -226,8 +226,10 @@ blocks at 4096, 4 at 32768, M5 Max, 12 Dec 2026):
 | generated ids | identical | identical |
 
 At 256 rows it gave 1.028 / 1.040 (11 Dec). Below 256 rows (MTP and DFlash
-verify batches) the plain order stays: the sort costs four dispatches (fill,
-histogram, offsets, permutation), and small batches gain little reuse from it.
+verify batches) the plain order stays: the sort costs five dispatches by default
+with two slots per tile (count initialization, padding initialization, histogram,
+offsets, permutation), or four with `SARAGOSSA_RUST_MOE_GATHER_SLOTS=1`, and
+small batches gain little reuse from it.
 Without the grouping pipelines (no NA library), the plain order stays too.
 
 ## Two slots per routed gather threadgroup

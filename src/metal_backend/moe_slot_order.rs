@@ -120,10 +120,16 @@ impl MetalExecutor {
         {
             return Ok(false);
         }
-        let pipeline = if order.per_tile == 2 {
-            &self.affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32
+        let (pipeline, kernel_name) = if order.per_tile == 2 {
+            (
+                &self.affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32,
+                "affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32",
+            )
         } else {
-            &self.affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32
+            (
+                &self.affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32,
+                "affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32",
+            )
         };
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(lhs_buffer), 0);
@@ -139,7 +145,6 @@ impl MetalExecutor {
         set_u32_bytes(encoder, 10, &gather_quant(gate, lhs_rows)?, "gate_up_quant")?;
         set_u32_bytes(encoder, 11, &[0], "gate_up_activation")?;
         encoder.set_buffer(12, Some(&order.order), 0);
-        let kernel_name = "affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32";
         trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -178,10 +183,16 @@ impl MetalExecutor {
         {
             return Ok(false);
         }
-        let pipeline = if order.per_tile == 2 {
-            &self.affine_gather_qmv_fast_u4_gs64_multi2_f32
+        let (pipeline, kernel_name) = if order.per_tile == 2 {
+            (
+                &self.affine_gather_qmv_fast_u4_gs64_multi2_f32,
+                "affine_gather_qmv_fast_u4_gs64_multi2_f32",
+            )
         } else {
-            &self.affine_gather_qmv_fast_u4_gs64_ordered_f32
+            (
+                &self.affine_gather_qmv_fast_u4_gs64_ordered_f32,
+                "affine_gather_qmv_fast_u4_gs64_ordered_f32",
+            )
         };
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(lhs_buffer), 0);
@@ -193,7 +204,6 @@ impl MetalExecutor {
         set_u32_bytes(encoder, 6, &gather_dims(weight, topk)?, "gather_dims")?;
         set_u32_bytes(encoder, 7, &gather_quant(weight, lhs_rows)?, "gather_quant")?;
         encoder.set_buffer(8, Some(&order.order), 0);
-        let kernel_name = "affine_gather_qmv_fast_u4_gs64_ordered_f32";
         trace_dispatch_path(kernel_name, topk, weight.out_dim, weight.in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
