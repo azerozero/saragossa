@@ -1743,7 +1743,7 @@ impl MetalExecutor {
     /// # Errors
     ///
     /// Renvoie une erreur si la forme sort du périmètre Steel/NAX d128/d256.
-    pub(super) fn encode_causal_attention_prefill_chunk(
+    pub(crate) fn encode_causal_attention_prefill_chunk(
         &self,
         encoder: &ComputeCommandEncoderRef,
         q_buffer: &BufferRef,
@@ -1780,7 +1780,7 @@ impl MetalExecutor {
     }
 
     /// Indique si l'attention par morceaux est disponible pour cette forme.
-    pub(super) fn causal_attention_prefill_chunk_supported(
+    pub(crate) fn causal_attention_prefill_chunk_supported(
         &self,
         spec: PrefillAttentionSpec,
     ) -> bool {
