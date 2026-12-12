@@ -24,7 +24,7 @@ const REVISION: &str = "0000000000000000000000000000000000000000";
 
 #[test]
 fn atomic_write_creates_and_replaces_metadata() {
-    let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let path = dir.path().join("journal.json");
     for bytes in [b"long initial content".as_slice(), b"{}".as_slice()] {
         super::write_atomic(&path, bytes).expect("invariant: atomic write");
@@ -38,7 +38,7 @@ fn atomic_write_creates_and_replaces_metadata() {
 
 #[test]
 fn atomic_write_reports_rename_failure() {
-    let dir = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let path = dir.path().join("occupied");
     std::fs::create_dir(&path).expect("invariant: occupied destination");
     let sentinel = path.join("sentinel");
@@ -363,8 +363,8 @@ fn classify_rejects_unknown_and_non_canonical_indices() {
 
 #[test]
 fn converts_synthetic_checkpoint_end_to_end() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let report = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     assert!(report.finalized);
@@ -464,13 +464,13 @@ fn converts_synthetic_checkpoint_end_to_end() {
 
 #[test]
 fn resume_after_partial_run_is_byte_identical() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
-    let fresh = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let fresh = tempfile::tempdir().expect("invariant: temporary directory");
     let fresh_report =
         convert_qwen4exp(&options(src.path(), fresh.path())).expect("invariant: conversion");
 
-    let resumed = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let resumed = tempfile::tempdir().expect("invariant: temporary directory");
     let mut partial = options(src.path(), resumed.path());
     partial.only = Some(vec![
         "model-00001-of-00002".to_string(),
@@ -504,8 +504,8 @@ fn resume_after_partial_run_is_byte_identical() {
 
 #[test]
 fn resume_refuses_changed_identity() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let mut partial = options(src.path(), dst.path());
     partial.only = Some(vec!["ngram-000".to_string()]);
@@ -517,8 +517,8 @@ fn resume_refuses_changed_identity() {
 
 #[test]
 fn destination_lock_blocks_a_second_writer() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     std::fs::create_dir_all(dst.path().join(".convert/lock")).expect("invariant: verrou");
     assert!(convert_qwen4exp(&options(src.path(), dst.path())).is_err());
@@ -612,8 +612,8 @@ fn rejects_corrupt_or_incomplete_sources() {
         ),
     ];
     for (label, needle, mutate) in cases {
-        let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-        let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let src = tempfile::tempdir().expect("invariant: temporary directory");
+        let dst = tempfile::tempdir().expect("invariant: temporary directory");
         write_source(src.path(), |t| mutate(t));
         let error = convert_qwen4exp(&options(src.path(), dst.path()))
             .err()
@@ -653,8 +653,8 @@ fn digests(files: &[super::OutputFile]) -> BTreeMap<String, String> {
 /// `--verify`: the resume must redo the touched segments and recover the
 /// original digests.
 fn ngram_damage_is_repaired(damage: impl FnOnce(&Path)) {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let first = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     damage(&dst.path().join("ngram/ngram_e4m3.bin"));
@@ -678,7 +678,7 @@ fn resume_repairs_truncated_ngram_file_without_verify() {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .expect("invariant: ouverture");
+            .expect("invariant: open");
         let len = file.metadata().expect("invariant: size").len();
         file.set_len(len / 3).expect("invariant: troncature");
     });
@@ -687,7 +687,7 @@ fn resume_repairs_truncated_ngram_file_without_verify() {
 #[test]
 fn resume_repairs_same_size_ngram_corruption_without_verify() {
     ngram_damage_is_repaired(|path| {
-        let mut bytes = std::fs::read(path).expect("invariant: lecture");
+        let mut bytes = std::fs::read(path).expect("invariant: read");
         let at = bytes.len() / 2;
         bytes[at] ^= 0x01;
         std::fs::write(path, bytes).expect("invariant: write");
@@ -696,12 +696,12 @@ fn resume_repairs_same_size_ngram_corruption_without_verify() {
 
 #[test]
 fn finalize_invalidates_corrupt_shard_then_resume_repairs_it() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let first = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     let shard = dst.path().join("model-00001-of-00002.safetensors");
-    let mut bytes = std::fs::read(&shard).expect("invariant: lecture");
+    let mut bytes = std::fs::read(&shard).expect("invariant: read");
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
     std::fs::write(&shard, bytes).expect("invariant: write");
@@ -721,7 +721,7 @@ fn finalize_invalidates_corrupt_shard_then_resume_repairs_it() {
 
 #[test]
 fn refuses_in_place_conversion_even_through_a_symlink() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let config = std::fs::read(src.path().join("config.json")).expect("invariant: config");
     let error = convert_qwen4exp(&options(src.path(), src.path()))
@@ -731,7 +731,7 @@ fn refuses_in_place_conversion_even_through_a_symlink() {
     // Windows symbolic links need extra privileges.
     #[cfg(unix)]
     {
-        let alias = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let alias = tempfile::tempdir().expect("invariant: temporary directory");
         let link = alias.path().join("alias");
         std::os::unix::fs::symlink(src.path(), &link).expect("invariant: lien");
         let error = convert_qwen4exp(&options(src.path(), &link))
@@ -769,7 +769,7 @@ fn rewrite_header(path: &Path, edit: impl FnOnce(&mut serde_json::Map<String, se
 }
 
 fn plan_error(src: &Path) -> String {
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     let mut opts = options(src, dst.path());
     opts.plan_only = true;
     convert_qwen4exp(&opts)
@@ -794,7 +794,7 @@ fn rejects_inconsistent_source_layouts() {
             let name = first_tensor(h, "BF16");
             let shape = h[&name]["shape"]
                 .as_array()
-                .expect("invariant: forme")
+                .expect("invariant: shape")
                 .clone();
             let mut shape: Vec<u64> = shape.iter().filter_map(|d| d.as_u64()).collect();
             shape[0] -= 1;
@@ -828,7 +828,7 @@ fn rejects_inconsistent_source_layouts() {
             let len = o_end - o_start;
             h[&other]["data_offsets"] = vec![start, start + len].into();
         }),
-        ("hors fichier", |h| {
+        ("outside file", |h| {
             let max = h
                 .values()
                 .filter_map(|v| v["data_offsets"][1].as_u64())
@@ -841,11 +841,11 @@ fn rejects_inconsistent_source_layouts() {
         }),
     ];
     for (needle, edit) in cases {
-        let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let src = tempfile::tempdir().expect("invariant: temporary directory");
         write_source(src.path(), |_| {});
         let shard = src.path().join("model-00001-of-00002.safetensors");
         rewrite_header(&shard, edit);
-        if needle == "hors fichier" {
+        if needle == "outside file" {
             // The new header must appear in the index to reach validation.
             let index_path = src.path().join("model.safetensors.index.json");
             let mut index: serde_json::Value =
@@ -863,7 +863,7 @@ fn rejects_inconsistent_source_layouts() {
 #[test]
 fn rejects_non_finite_or_non_positive_ngram_scale() {
     for bits in [0x7fc0_u16, 0x7f80, 0xff80, 0x0000, 0xbf80] {
-        let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let src = tempfile::tempdir().expect("invariant: temporary directory");
         write_source(src.path(), |t| {
             if let Some(raw) = t.get_mut(
                 "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
@@ -889,7 +889,7 @@ fn degenerate_configs_are_errors_not_panics() {
         ("heads_per_ngram", 0),
         ("num_hidden_layers", 0),
     ] {
-        let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let src = tempfile::tempdir().expect("invariant: temporary directory");
         write_source(src.path(), |_| {});
         let path = src.path().join("config.json");
         let mut config: serde_json::Value =
@@ -912,7 +912,7 @@ fn degenerate_configs_are_errors_not_panics() {
         serde_json::json!([1.5]),
         serde_json::json!(2),
     ] {
-        let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let src = tempfile::tempdir().expect("invariant: temporary directory");
         write_source(src.path(), |_| {});
         let path = src.path().join("config.json");
         let mut config: serde_json::Value =
@@ -922,7 +922,7 @@ fn degenerate_configs_are_errors_not_panics() {
         std::fs::write(&path, config.to_string()).expect("invariant: config");
         assert!(plan_error(src.path()).contains("ple_layer_ids"), "{ids}");
     }
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |t| {
         t.insert("lm_head.weight".to_string(), bf16(&[VOCAB, 0], 0));
     });
@@ -931,8 +931,8 @@ fn degenerate_configs_are_errors_not_panics() {
 
 #[test]
 fn lm_head_u6_restores_source_values() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     let (_, source) = read_tensor(&find_shard(src.path(), "lm_head.weight"), "lm_head.weight");
@@ -964,7 +964,7 @@ fn lm_head_u6_restores_source_values() {
 
 #[test]
 fn rejects_duplicate_tensor_across_shards() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let first = src.path().join("model-00001-of-00002.safetensors");
     let second = src.path().join("model-00002-of-00002.safetensors");
@@ -1033,8 +1033,8 @@ fn rejects_out_of_range_expert_f32_dense_and_non_finite_block_scale() {
             }),
         ),
         (
-            "weight_scale_inv non finie",
-            "non finie",
+            "weight_scale_inv not finite",
+            "not finite",
             Box::new(|t| {
                 if let Some(raw) = t.get_mut(
                     "model.language_model.layers.0.mlp.experts.1.gate_proj.weight_scale_inv",
@@ -1045,8 +1045,8 @@ fn rejects_out_of_range_expert_f32_dense_and_non_finite_block_scale() {
         ),
     ];
     for (label, needle, mutate) in cases {
-        let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-        let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+        let src = tempfile::tempdir().expect("invariant: temporary directory");
+        let dst = tempfile::tempdir().expect("invariant: temporary directory");
         write_source(src.path(), |t| mutate(t));
         let error = convert_qwen4exp(&options(src.path(), dst.path()))
             .err()
@@ -1057,7 +1057,7 @@ fn rejects_out_of_range_expert_f32_dense_and_non_finite_block_scale() {
 
 #[test]
 fn refuses_parent_component_behind_missing_directory() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let config = std::fs::read(src.path().join("config.json")).expect("invariant: config");
     // `src/missing/..`: create_dir_all would bring the destination back onto the source.
@@ -1072,8 +1072,8 @@ fn refuses_parent_component_behind_missing_directory() {
         config
     );
     // A `..` in the existing part is resolved by the system and accepted.
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
-    std::fs::create_dir(dst.path().join("x")).expect("invariant: dossier");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
+    std::fs::create_dir(dst.path().join("x")).expect("invariant: directory");
     let mut opts = options(src.path(), &dst.path().join("x").join("..").join("y"));
     opts.plan_only = true;
     assert!(convert_qwen4exp(&opts).is_ok());
@@ -1081,12 +1081,12 @@ fn refuses_parent_component_behind_missing_directory() {
 
 #[test]
 fn corrupt_shard_header_is_invalidated_then_repaired() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let first = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     let shard = dst.path().join("model-00002-of-00002.safetensors");
-    let mut bytes = std::fs::read(&shard).expect("invariant: lecture");
+    let mut bytes = std::fs::read(&shard).expect("invariant: read");
     // Unreadable JSON header, same file size.
     bytes[8] = b'#';
     std::fs::write(&shard, bytes).expect("invariant: write");
@@ -1104,17 +1104,17 @@ fn corrupt_shard_header_is_invalidated_then_repaired() {
 
 #[test]
 fn verify_repairs_corrupt_shard_and_segment_in_one_run() {
-    let src = tempfile::tempdir().expect("invariant: dossier temporaire");
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let src = tempfile::tempdir().expect("invariant: temporary directory");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});
     let first = convert_qwen4exp(&options(src.path(), dst.path())).expect("invariant: conversion");
     let shard = dst.path().join("model-00001-of-00002.safetensors");
-    let mut bytes = std::fs::read(&shard).expect("invariant: lecture");
+    let mut bytes = std::fs::read(&shard).expect("invariant: read");
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
     std::fs::write(&shard, bytes).expect("invariant: write");
     let table = dst.path().join("ngram/ngram_e4m3.bin");
-    let mut bytes = std::fs::read(&table).expect("invariant: lecture");
+    let mut bytes = std::fs::read(&table).expect("invariant: read");
     bytes[0] ^= 0x01;
     std::fs::write(&table, bytes).expect("invariant: write");
     let mut verify = options(src.path(), dst.path());

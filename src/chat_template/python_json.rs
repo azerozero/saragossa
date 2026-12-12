@@ -245,7 +245,7 @@ mod tests {
 
     fn dumps(json: &str) -> String {
         serde_json::from_str::<JsonValue>(json)
-            .expect("invariant: JSON valide")
+            .expect("invariant: valid JSON")
             .to_python_json()
     }
 

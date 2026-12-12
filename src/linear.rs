@@ -1,4 +1,4 @@
-//! Couches linéaires denses ou quantifiées et exécution runtime.
+//! Dense or quantized linear layers and runtime execution.
 
 #[cfg(gpu_metal)]
 mod shared;
@@ -8,26 +8,26 @@ pub use shared::DenseSharedTensor;
 use crate::{AffineQuantizedTensor, ForwardRuntime, InferError, Result, Tensor};
 
 #[derive(Clone, Debug)]
-/// Représente une couche linéaire avec biais optionnel.
+/// A linear layer with an optional bias.
 pub struct Linear {
     weight: LinearWeight,
     bias: Option<Tensor>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-/// Décrit le stockage des poids d'une couche linéaire.
+/// Describes the weight storage of a linear layer.
 pub enum LinearWeight {
-    /// Stocke les poids denses en f32.
+    /// Dense f32 weights.
     Dense(Tensor),
-    /// Stocke les codes flottants et micro-échelles MLX.
+    /// MLX float codes and micro-scales.
     MicroScaled(crate::MicroQuantizedTensor),
-    /// Stocke les poids f32 en mémoire partagée, avec le dispatch dense historique.
+    /// f32 weights in shared memory, with the historical dense dispatch.
     #[cfg(gpu_metal)]
     DenseShared(DenseSharedTensor),
-    /// Stocke les poids bf16 natifs en mémoire unifiée.
+    /// Native bf16 weights in unified memory.
     #[cfg(gpu_metal)]
     DenseBf16(crate::DenseBf16Tensor),
-    /// Stocke les poids affine quantifiés.
+    /// Quantized affine weights.
     AffineQuantized(AffineQuantizedTensor),
 }
 
@@ -48,7 +48,7 @@ impl LinearWeight {
         match self.shape() {
             [rows, cols] => Ok((*rows, *cols)),
             shape => Err(InferError::Dimension(format!(
-                "poids Linear attendu rang 2, reçu {shape:?}"
+                "Linear weight expected rank 2, got {shape:?}"
             ))),
         }
     }
@@ -83,9 +83,9 @@ impl LinearWeight {
         }
     }
 
-    /// Comme [`Self::matmul_rhs_t_with_runtime`], mais route les poids **denses**
-    /// avec `batch > 1` (prefill encodeur Whisper) vers le GEMM tuilé. `batch == 1`
-    /// (decode token par token) reste sur le qmv → byte-identique au decode.
+    /// Like [`Self::matmul_rhs_t_with_runtime`], but routes **dense** weights
+    /// with `batch > 1` (Whisper encoder prefill) to the tiled GEMM. `batch == 1`
+    /// (token-by-token decode) stays on qmv → byte-identical to decode.
     fn matmul_rhs_t_batched_with_runtime(
         &self,
         input: &Tensor,
@@ -165,29 +165,29 @@ impl LinearWeight {
 }
 
 impl Linear {
-    /// Crée une couche linéaire dense.
+    /// Creates a dense linear layer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le poids ou le biais est invalide.
+    /// Returns an error if the weight or the bias is invalid.
     pub fn new(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
         Self::from_weight(LinearWeight::Dense(weight), bias)
     }
 
-    /// Crée une couche linéaire quantifiée.
+    /// Creates a quantized linear layer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le poids ou le biais est invalide.
+    /// Returns an error if the weight or the bias is invalid.
     pub fn new_quantized(weight: AffineQuantizedTensor, bias: Option<Tensor>) -> Result<Self> {
         Self::from_weight(LinearWeight::AffineQuantized(weight), bias)
     }
 
-    /// Crée une couche depuis un stockage de poids explicite.
+    /// Creates a layer from an explicit weight storage.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions sont invalides.
+    /// Returns an error if the dimensions are invalid.
     pub fn from_weight(weight: LinearWeight, bias: Option<Tensor>) -> Result<Self> {
         let (_, in_dim) = weight.as_matrix()?;
         if let Some(bias) = &bias {
@@ -205,7 +205,7 @@ impl Linear {
         }
         if in_dim == 0 {
             return Err(InferError::Dimension(
-                "Linear avec dimension entrée nulle".to_string(),
+                "Linear with zero input dimension".to_string(),
             ));
         }
         Ok(Self { weight, bias })
@@ -229,20 +229,20 @@ impl Linear {
         self.weight.affine_quantized_mut()
     }
 
-    /// Exécute la couche avec le runtime CPU.
+    /// Runs the layer on the CPU runtime.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions d'entrée sont incompatibles.
+    /// Returns an error if the input dimensions are incompatible.
     pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
         self.forward_with_runtime(input, ForwardRuntime::cpu())
     }
 
-    /// Exécute la couche avec le runtime demandé.
+    /// Runs the layer on the requested runtime.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions ou le runtime échouent.
+    /// Returns an error if the dimensions or the runtime fail.
     pub fn forward_with_runtime(
         &self,
         input: &Tensor,
@@ -255,13 +255,13 @@ impl Linear {
         Ok(out)
     }
 
-    /// Exécute la couche en routant les poids denses `batch > 1` vers le GEMM
-    /// tuilé (prefill encodeur Whisper). Identique à [`Self::forward_with_runtime`]
-    /// pour `batch == 1` et pour les poids quantifiés.
+    /// Runs the layer, routing dense weights with `batch > 1` to the tiled
+    /// GEMM (Whisper encoder prefill). Identical to [`Self::forward_with_runtime`]
+    /// for `batch == 1` and for quantized weights.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions ou le runtime échouent.
+    /// Returns an error if the dimensions or the runtime fail.
     pub fn forward_batched(&self, input: &Tensor, runtime: ForwardRuntime<'_>) -> Result<Tensor> {
         let mut out = self
             .weight
@@ -273,7 +273,7 @@ impl Linear {
     }
 
     #[must_use]
-    /// Renvoie le stockage des poids.
+    /// Returns the weight storage.
     pub fn weight(&self) -> &LinearWeight {
         &self.weight
     }
@@ -288,7 +288,7 @@ impl Linear {
         not(gpu_metal),
         expect(
             dead_code,
-            reason = "utilisé par les chemins Metal, absent du build CPU pur"
+            reason = "used by the Metal paths, absent from the pure CPU build"
         )
     )]
     pub(crate) fn bias(&self) -> Option<&Tensor> {
@@ -303,12 +303,12 @@ mod tests {
     #[test]
     fn applies_dense_layer_with_bias() {
         let weight = Tensor::from_vec(vec![2, 3], vec![1.0, 0.0, 1.0, -1.0, 2.0, 0.5])
-            .expect("invariant: poids valide");
-        let bias = Tensor::from_vec(vec![2], vec![0.5, -0.5]).expect("invariant: bias valide");
-        let layer = Linear::new(weight, Some(bias)).expect("invariant: layer valide");
+            .expect("invariant: valid weight");
+        let bias = Tensor::from_vec(vec![2], vec![0.5, -0.5]).expect("invariant: valid bias");
+        let layer = Linear::new(weight, Some(bias)).expect("invariant: valid layer");
         let input =
-            Tensor::from_vec(vec![1, 3], vec![2.0, 3.0, 4.0]).expect("invariant: entrée valide");
-        let out = layer.forward(&input).expect("invariant: forward valide");
+            Tensor::from_vec(vec![1, 3], vec![2.0, 3.0, 4.0]).expect("invariant: valid input");
+        let out = layer.forward(&input).expect("invariant: valid forward");
         assert_eq!(out.shape(), &[1, 2]);
         assert_eq!(out.data(), &[6.5, 5.5]);
     }
@@ -317,15 +317,15 @@ mod tests {
     fn applies_compact_affine_layer() {
         let packed = vec![0x0000_00ff, 0x0000_ff00];
         let scales =
-            Tensor::from_vec(vec![2, 2], vec![1.0 / 255.0; 4]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![2, 2], vec![0.0; 4]).expect("invariant: biases valides");
+            Tensor::from_vec(vec![2, 2], vec![1.0 / 255.0; 4]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![2, 2], vec![0.0; 4]).expect("invariant: valid biases");
         let weight = AffineQuantizedTensor::new(&[2, 1], packed, scales, biases, 2, 8)
-            .expect("invariant: poids compact valide");
-        let layer = Linear::new_quantized(weight, None).expect("invariant: layer valide");
+            .expect("invariant: valid compact weight");
+        let layer = Linear::new_quantized(weight, None).expect("invariant: valid layer");
         let input =
-            Tensor::from_vec(vec![1, 4], vec![2.0, 3.0, 5.0, 7.0]).expect("invariant: entrée");
+            Tensor::from_vec(vec![1, 4], vec![2.0, 3.0, 5.0, 7.0]).expect("invariant: input");
 
-        let out = layer.forward(&input).expect("invariant: forward valide");
+        let out = layer.forward(&input).expect("invariant: valid forward");
 
         assert_eq!(out.shape(), &[1, 2]);
         assert_eq!(out.data(), &[2.0, 3.0]);

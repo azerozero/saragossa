@@ -1,15 +1,15 @@
-//! Lecture typée des tenseurs stockés en safetensors.
+//! Typed reading of tensors stored in safetensors.
 
 use crate::{InferError, Result, Tensor};
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Charge un tenseur f32 nommé depuis un fichier safetensors.
+/// Loads a named f32 tensor from a safetensors file.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la lecture, le nom ou le dtype échoue.
+/// Returns an error if the read, the name or the dtype fails.
 pub fn load_f32_tensor(path: impl AsRef<Path>, name: &str) -> Result<Tensor> {
     with_view(path.as_ref(), name, |view| {
         if view.dtype() != Dtype::F32 {
@@ -22,11 +22,11 @@ pub fn load_f32_tensor(path: impl AsRef<Path>, name: &str) -> Result<Tensor> {
     })
 }
 
-/// Charge un tenseur flottant nommé depuis un fichier safetensors.
+/// Loads a named floating-point tensor from a safetensors file.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la lecture, le nom ou le dtype échoue.
+/// Returns an error if the read, the name or the dtype fails.
 pub fn load_float_tensor(path: impl AsRef<Path>, name: &str) -> Result<Tensor> {
     with_view(path.as_ref(), name, |view| {
         tensor_from_safetensor_parts(name, view.dtype(), view.shape(), view.data())
@@ -45,11 +45,11 @@ fn with_view<R>(path: &Path, name: &str, f: impl FnOnce(TensorView<'_>) -> Resul
     f(view)
 }
 
-/// Charge tous les tenseurs f32 d'un fichier safetensors.
+/// Loads all the f32 tensors of a safetensors file.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la lecture ou une conversion échoue.
+/// Returns an error if the read or a conversion fails.
 pub fn load_f32_tensors(path: impl AsRef<Path>) -> Result<HashMap<String, Tensor>> {
     let path = path.as_ref();
     let bytes = read_file(path)?;
@@ -69,11 +69,11 @@ pub fn load_f32_tensors(path: impl AsRef<Path>) -> Result<HashMap<String, Tensor
     Ok(out)
 }
 
-/// Métadonnées texte (`__metadata__`) d'un fichier safetensors, vides si absentes.
+/// Text metadata (`__metadata__`) of a safetensors file, empty if absent.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la lecture ou l'en-tête échoue.
+/// Returns an error if the read or the header fails.
 pub fn load_metadata(path: impl AsRef<Path>) -> Result<HashMap<String, String>> {
     let path = path.as_ref();
     let bytes = read_file(path)?;
@@ -85,11 +85,11 @@ pub fn load_metadata(path: impl AsRef<Path>) -> Result<HashMap<String, String>> 
     Ok(meta.metadata().clone().unwrap_or_default())
 }
 
-/// Charge tous les tenseurs flottants d'un fichier safetensors.
+/// Loads all the floating-point tensors of a safetensors file.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la lecture ou une conversion échoue.
+/// Returns an error if the read or a conversion fails.
 pub fn load_float_tensors(path: impl AsRef<Path>) -> Result<HashMap<String, Tensor>> {
     let path = path.as_ref();
     let bytes = read_file(path)?;
@@ -109,11 +109,11 @@ pub fn load_float_tensors(path: impl AsRef<Path>) -> Result<HashMap<String, Tens
     Ok(out)
 }
 
-/// Charge les tenseurs flottants et applique les échelles FP8 disponibles.
+/// Loads the floating-point tensors and applies the available FP8 scales.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la lecture, la conversion ou l'échelle échoue.
+/// Returns an error if the read, the conversion or the scale fails.
 pub fn load_float_tensors_with_fp8_scale_inv(
     path: impl AsRef<Path>,
 ) -> Result<HashMap<String, Tensor>> {
@@ -134,7 +134,7 @@ pub fn load_float_tensors_with_fp8_scale_inv(
             let scale_key = format!(
                 "{}.weight_scale_inv",
                 name.strip_suffix(".weight").ok_or_else(|| {
-                    InferError::Config(format!("poids FP8 sans suffixe .weight: {name}"))
+                    InferError::Config(format!("FP8 weight without .weight suffix: {name}"))
                 })?
             );
             if let Ok(scale_view) = tensors.tensor(&scale_key) {
@@ -164,8 +164,8 @@ pub(crate) fn tensor_from_safetensor_parts(
     Tensor::from_vec(shape.to_vec(), bytes_to_dense_f32(data, dtype, name)?)
 }
 
-/// Vérifie la plage sur le descripteur qui sera lu, avant toute allocation.
-/// La lecture exacte reste nécessaire en cas de troncature concurrente.
+/// Checks the range on the descriptor that will be read, before any allocation.
+/// The exact read stays necessary in case of concurrent truncation.
 pub(crate) fn check_file_range(
     file: &std::fs::File,
     offset: u64,
@@ -175,21 +175,21 @@ pub(crate) fn check_file_range(
     let end = u64::try_from(len_bytes)
         .ok()
         .and_then(|len| offset.checked_add(len))
-        .ok_or_else(|| InferError::Shape(format!("plage de fichier trop grande pour {name}")))?;
+        .ok_or_else(|| InferError::Shape(format!("file range too large for {name}")))?;
     let file_len = file
         .metadata()
-        .map_err(|source| InferError::Config(format!("taille du fichier {name}: {source}")))?
+        .map_err(|source| InferError::Config(format!("file size of {name}: {source}")))?
         .len();
     if end > file_len {
         return Err(InferError::Shape(format!(
-            "plage de fichier {name} [{offset}..{end}] hors fichier de {file_len} octets"
+            "file range {name} [{offset}..{end}] outside file of {file_len} bytes"
         )));
     }
     Ok(())
 }
 
-/// Conversion bornée vers le stockage CPU final, sans payload brut de la
-/// taille du tenseur. Les offsets et tailles proviennent d'un header validé.
+/// Bounded conversion to the final CPU storage, without a raw payload of the
+/// tensor size. Offsets and sizes come from a validated header.
 pub(crate) fn read_dense_f32_at(
     file: &std::fs::File,
     offset: u64,
@@ -206,7 +206,7 @@ pub(crate) fn read_dense_f32_at(
     let width = dtype.bitsize() / 8;
     if !len_bytes.is_multiple_of(width) {
         return Err(InferError::Shape(format!(
-            "taille de payload invalide pour {name}"
+            "invalid payload size for {name}"
         )));
     }
     check_file_range(file, offset, len_bytes, name)?;
@@ -217,16 +217,16 @@ pub(crate) fn read_dense_f32_at(
         let len = scratch.len().min(len_bytes - consumed);
         let at = offset
             .checked_add(consumed as u64)
-            .ok_or_else(|| InferError::Shape(format!("offset trop grand pour {name}")))?;
+            .ok_or_else(|| InferError::Shape(format!("offset too large for {name}")))?;
         pread_exact(file, &mut scratch[..len], at)
-            .map_err(|source| InferError::Config(format!("lecture {name}: {source}")))?;
+            .map_err(|source| InferError::Config(format!("read {name}: {source}")))?;
         values.extend(bytes_to_dense_f32(&scratch[..len], dtype, name)?);
         consumed += len;
     }
     Ok(values)
 }
 
-/// Lit les codes dans leur Vec final lorsque le stockage CPU est demandé.
+/// Reads the codes into their final Vec when CPU storage is requested.
 pub(crate) fn read_u32_at(
     file: &std::fs::File,
     offset: u64,
@@ -234,14 +234,12 @@ pub(crate) fn read_u32_at(
     name: &str,
 ) -> Result<Vec<u32>> {
     if !len_bytes.is_multiple_of(4) {
-        return Err(InferError::Shape(format!(
-            "taille u32 invalide pour {name}"
-        )));
+        return Err(InferError::Shape(format!("invalid u32 size for {name}")));
     }
     check_file_range(file, offset, len_bytes, name)?;
     let mut values = vec![0_u32; len_bytes / 4];
     pread_exact(file, bytemuck::cast_slice_mut(&mut values), offset)
-        .map_err(|source| InferError::Config(format!("lecture {name}: {source}")))?;
+        .map_err(|source| InferError::Config(format!("read {name}: {source}")))?;
     for value in &mut values {
         *value = u32::from_le(*value);
     }
@@ -286,17 +284,17 @@ fn apply_fp8_scales(
     Tensor::from_vec(shape, data)
 }
 
-/// Taille de bloc des échelles FP8 « fine-grained » (blocs `128×128`).
+/// Block size of the "fine-grained" FP8 scales (`128×128` blocks).
 pub(crate) const FP8_SCALE_BLOCK: usize = 128;
 
-/// Contrôle qu'une échelle FP8 par blocs vaut exactement
-/// `[ceil(rows/block), ceil(cols/block)]` pour un poids `[rows, cols]`, et
+/// Checks that a block-wise FP8 scale is exactly
+/// `[ceil(rows/block), ceil(cols/block)]` for a `[rows, cols]` weight, and
 /// renvoie `(rows, cols)`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le poids n'est pas une matrice, si `block` est nul ou
-/// si la forme de l'échelle diffère.
+/// Returns an error if the weight is not a matrix, if `block` is zero or
+/// if the scale shape differs.
 pub(crate) fn check_fp8_block_scale_shape(
     shape: &[usize],
     scale_shape: &[usize],
@@ -305,34 +303,34 @@ pub(crate) fn check_fp8_block_scale_shape(
 ) -> Result<(usize, usize)> {
     let [rows, cols] = shape else {
         return Err(InferError::Dimension(format!(
-            "poids FP8 à blocs attendu rang 2, reçu {shape:?} ({scale_key})"
+            "block-wise FP8 weight expected rank 2, got {shape:?} ({scale_key})"
         )));
     };
     if block == 0 {
         return Err(InferError::Config(format!(
-            "scale FP8 {scale_key}: bloc nul"
+            "FP8 scale {scale_key}: zero block"
         )));
     }
     let expected = [rows.div_ceil(block), cols.div_ceil(block)];
     if scale_shape != expected {
         return Err(InferError::Dimension(format!(
-            "scale FP8 {scale_key} attendu {expected:?}, reçu {scale_shape:?}"
+            "FP8 scale {scale_key} expected {expected:?}, got {scale_shape:?}"
         )));
     }
     Ok((*rows, *cols))
 }
 
-/// Applique en place les échelles FP8 d'un poids déjà décodé.
+/// Applies in place the FP8 scales of an already decoded weight.
 ///
-/// Une échelle unique (`[1]` ou `[]`) multiplie tout le tenseur ; sinon le poids
-/// est une matrice `[rows, cols]` et `scale_shape` vaut exactement
-/// `[ceil(rows/block), ceil(cols/block)]` (blocs partiels en bord inclus). Le
-/// fichier stocke `weight_scale_inv` déjà inversée : `w = e4m3 · scale`.
+/// A single scale (`[1]` or `[]`) multiplies the whole tensor; otherwise the weight
+/// is a `[rows, cols]` matrix and `scale_shape` is exactly
+/// `[ceil(rows/block), ceil(cols/block)]` (partial edge blocks included). The
+/// file stores `weight_scale_inv` already inverted: `w = e4m3 · scale`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si la forme de l'échelle ne correspond pas au poids ou si
-/// une échelle n'est pas finie.
+/// Returns an error if the scale shape does not match the weight or if
+/// a scale is not finite.
 pub(crate) fn apply_fp8_block_scales_in_place(
     values: &mut [f32],
     shape: &[usize],
@@ -343,7 +341,7 @@ pub(crate) fn apply_fp8_block_scales_in_place(
 ) -> Result<()> {
     if let Some(bad) = scales.iter().find(|scale| !scale.is_finite()) {
         return Err(InferError::Config(format!(
-            "scale FP8 {scale_key} non finie: {bad}"
+            "FP8 scale {scale_key} not finite: {bad}"
         )));
     }
     if scales.len() == 1 {
@@ -355,7 +353,7 @@ pub(crate) fn apply_fp8_block_scales_in_place(
     let scale_cols = cols.div_ceil(block);
     if scales.len() != rows.div_ceil(block) * scale_cols || values.len() != rows * cols {
         return Err(InferError::Shape(format!(
-            "scale FP8 {scale_key} shape={scale_shape:?}, éléments={}, poids {}",
+            "FP8 scale {scale_key} shape={scale_shape:?}, elements={}, weight {}",
             scales.len(),
             values.len()
         )));
@@ -369,8 +367,8 @@ pub(crate) fn apply_fp8_block_scales_in_place(
     Ok(())
 }
 
-/// Lit exactement une plage du fichier, sans dépendre du curseur partagé.
-/// Sous Windows, `seek_read` peut renvoyer une lecture partielle.
+/// Reads exactly one range of the file, without depending on the shared cursor.
+/// On Windows, `seek_read` may return a partial read.
 pub(crate) fn pread_exact(
     file: &std::fs::File,
     buf: &mut [u8],
@@ -402,7 +400,7 @@ fn read_exact_at_with(
                 buf = &mut buf[n..];
                 if !buf.is_empty() {
                     offset = offset.checked_add(n as u64).ok_or_else(|| {
-                        Error::new(ErrorKind::InvalidInput, "offset de lecture hors plage")
+                        Error::new(ErrorKind::InvalidInput, "read offset out of range")
                     })?;
                 }
             }
@@ -413,7 +411,7 @@ fn read_exact_at_with(
     Ok(())
 }
 
-/// Écrit intégralement une plage, y compris après une écriture partielle.
+/// Writes a range in full, including after a partial write.
 #[cfg(feature = "devtools")]
 pub(crate) fn pwrite_all(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -442,7 +440,7 @@ fn write_all_at_with(
                 buf = &buf[n..];
                 if !buf.is_empty() {
                     offset = offset.checked_add(n as u64).ok_or_else(|| {
-                        Error::new(ErrorKind::InvalidInput, "offset d'écriture hors plage")
+                        Error::new(ErrorKind::InvalidInput, "write offset out of range")
                     })?;
                 }
             }
@@ -464,14 +462,14 @@ fn bytes_to_f32(bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     let chunks = bytes.chunks_exact(4);
     if !chunks.remainder().is_empty() {
         return Err(InferError::Shape(format!(
-            "tensor {name} F32 avec {} octets non multiple de 4",
+            "tensor {name} F32 with {} bytes not a multiple of 4",
             bytes.len()
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
     for chunk in chunks {
         let arr = <[u8; 4]>::try_from(chunk)
-            .map_err(|_| InferError::Shape(format!("chunk F32 invalide pour {name}")))?;
+            .map_err(|_| InferError::Shape(format!("invalid F32 chunk for {name}")))?;
         out.push(f32::from_le_bytes(arr));
     }
     Ok(out)
@@ -481,14 +479,14 @@ fn bytes_to_bf16_f32(bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     let chunks = bytes.chunks_exact(2);
     if !chunks.remainder().is_empty() {
         return Err(InferError::Shape(format!(
-            "tensor {name} BF16 avec {} octets non multiple de 2",
+            "tensor {name} BF16 with {} bytes not a multiple of 2",
             bytes.len()
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for chunk in chunks {
         let arr = <[u8; 2]>::try_from(chunk)
-            .map_err(|_| InferError::Shape(format!("chunk BF16 invalide pour {name}")))?;
+            .map_err(|_| InferError::Shape(format!("invalid BF16 chunk for {name}")))?;
         let bits = u16::from_le_bytes(arr);
         out.push(f32::from_bits(u32::from(bits) << 16));
     }
@@ -499,14 +497,14 @@ fn bytes_to_f16_f32(bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     let chunks = bytes.chunks_exact(2);
     if !chunks.remainder().is_empty() {
         return Err(InferError::Shape(format!(
-            "tensor {name} F16 avec {} octets non multiple de 2",
+            "tensor {name} F16 with {} bytes not a multiple of 2",
             bytes.len()
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for chunk in chunks {
         let arr = <[u8; 2]>::try_from(chunk)
-            .map_err(|_| InferError::Shape(format!("chunk F16 invalide pour {name}")))?;
+            .map_err(|_| InferError::Shape(format!("invalid F16 chunk for {name}")))?;
         out.push(f16_bits_to_f32(u16::from_le_bytes(arr)));
     }
     Ok(out)
@@ -549,31 +547,29 @@ fn bytes_to_f8_e5m2_f32(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(bytes.iter().copied().map(f8_e5m2_to_f32).collect())
 }
 
-/// Décode des octets E4M3FN dans `out`.
+/// Decodes E4M3FN bytes into `out`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si les longueurs diffèrent ou si un octet code NaN
-/// (`0x7f`/`0xff` : E4M3FN n'a pas d'infini, ces deux codes sont ses seuls NaN).
+/// Returns an error if the lengths differ or if a byte encodes NaN
+/// (`0x7f`/`0xff`: E4M3FN has no infinity, these two codes are its only NaNs).
 pub(crate) fn decode_f8_e4m3_into(bytes: &[u8], out: &mut [f32], name: &str) -> Result<()> {
     if bytes.len() != out.len() {
         return Err(InferError::Shape(format!(
-            "décodage E4M3 {name}: {} octets pour {} valeurs",
+            "E4M3 decoding {name}: {} bytes for {} values",
             bytes.len(),
             out.len()
         )));
     }
     for (index, (slot, &byte)) in out.iter_mut().zip(bytes).enumerate() {
         *slot = f8_e4m3_to_f32(byte).ok_or_else(|| {
-            InferError::Config(format!(
-                "E4M3 {name}: NaN (0x{byte:02x}) à l'indice {index}"
-            ))
+            InferError::Config(format!("E4M3 {name}: NaN (0x{byte:02x}) at index {index}"))
         })?;
     }
     Ok(())
 }
 
-/// Valeur finie d'un octet E4M3FN, `None` pour ses deux codes NaN.
+/// Finite value of an E4M3FN byte, `None` for its two NaN codes.
 pub(crate) fn f8_e4m3_to_f32(byte: u8) -> Option<f32> {
     if byte & 0x7f == 0x7f {
         return None;
@@ -639,7 +635,7 @@ mod tests {
             pread_exact(&file, &mut bytes, 4).unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
         );
-        // Les lecteurs parallèles partagent le fichier mais pas leur offset.
+        // Parallel readers share the file but not their offset.
         std::thread::scope(|scope| {
             let file = &file;
             let readers: Vec<_> = (0..6)
@@ -696,7 +692,7 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         read_exact_at_with(&mut [], 0, |_, _| {
-            panic!("invariant: aucune lecture pour une plage vide")
+            panic!("invariant: no read for an empty range")
         })?;
         Ok(())
     }
@@ -739,7 +735,7 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         write_all_at_with(b"", 0, |_, _| {
-            panic!("invariant: aucune écriture pour une plage vide")
+            panic!("invariant: no write for an empty range")
         })?;
         Ok(())
     }
@@ -749,14 +745,14 @@ mod tests {
 
     #[test]
     fn bounded_file_reads_match_byte_conversions_across_chunks() -> Result<()> {
-        let file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
-        // Dépasse le scratch de 64 Kio et finit sur un fragment incomplet.
-        // Les formats FP8 refusent les NaN/inf : le motif reste fini dans
-        // tous les dtypes testés, tout en variant à travers la frontière.
+        let file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
+        // Exceeds the 64 KiB scratch and ends on an incomplete fragment.
+        // FP8 formats reject NaN/inf: the pattern stays finite in
+        // all the dtypes tested, while varying across the boundary.
         let bytes: Vec<u8> = (0..65_540).map(|i| (i * 37 % 120) as u8).collect();
         let mut payload = vec![0; 11];
         payload.extend_from_slice(&bytes);
-        std::fs::write(file.path(), payload).expect("invariant: fixture écrite");
+        std::fs::write(file.path(), payload).expect("invariant: fixture written");
         for dtype in [
             Dtype::F32,
             Dtype::BF16,
@@ -785,8 +781,8 @@ mod tests {
 
     #[test]
     fn file_ranges_reject_hostile_lengths_and_post_validation_truncation() -> Result<()> {
-        let file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
-        std::fs::write(file.path(), [0_u8; 16]).expect("invariant: fixture écrite");
+        let file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
+        std::fs::write(file.path(), [0_u8; 16]).expect("invariant: fixture written");
         check_file_range(file.as_file(), 8, 8, "fixture")?;
         for (offset, len) in [(0, usize::MAX - 3), (u64::MAX, 4), (17, 0)] {
             assert!(matches!(
@@ -833,7 +829,7 @@ mod tests {
 
     #[test]
     fn loads_f32_tensor_from_safetensors() {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         let data = [1.0_f32, -2.5, 3.25]
             .into_iter()
             .flat_map(f32::to_le_bytes)
@@ -848,8 +844,8 @@ mod tests {
             )],
             None,
         )
-        .expect("invariant: safetensors sérialisable");
-        std::fs::write(tmp.path(), buffer).expect("invariant: écriture temporaire");
+        .expect("invariant: serializable safetensors");
+        std::fs::write(tmp.path(), buffer).expect("invariant: temporary write");
 
         let tensor =
             load_f32_tensor(tmp.path(), "linear.weight").expect("invariant: tensor F32 chargeable");
@@ -859,7 +855,7 @@ mod tests {
 
     #[test]
     fn loads_bf16_and_f16_as_dense_f32() {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         let bf16_data = [1.0_f32, -2.0]
             .into_iter()
             .flat_map(|value| {
@@ -892,8 +888,8 @@ mod tests {
             ],
             None,
         )
-        .expect("invariant: safetensors sérialisable");
-        std::fs::write(tmp.path(), buffer).expect("invariant: écriture temporaire");
+        .expect("invariant: serializable safetensors");
+        std::fs::write(tmp.path(), buffer).expect("invariant: temporary write");
 
         let bf16 =
             load_float_tensor(tmp.path(), "bf16.weight").expect("invariant: BF16 chargeable");
@@ -904,7 +900,7 @@ mod tests {
 
     #[test]
     fn loads_fp8_as_dense_f32() {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         let buffer = serialize(
             [
                 (
@@ -926,8 +922,8 @@ mod tests {
             ],
             None,
         )
-        .expect("invariant: safetensors sérialisable");
-        std::fs::write(tmp.path(), buffer).expect("invariant: écriture temporaire");
+        .expect("invariant: serializable safetensors");
+        std::fs::write(tmp.path(), buffer).expect("invariant: temporary write");
 
         let e4m3 =
             load_float_tensor(tmp.path(), "e4m3.weight").expect("invariant: E4M3 chargeable");
@@ -1000,8 +996,8 @@ mod fp8_tests {
 
     #[test]
     fn synthetic_partial_blocks_scale_edges() {
-        // Synthétique : 3×3 avec blocs de 2 (toutes les dimensions réelles du
-        // checkpoint sont multiples de 128, les blocs partiels n'y existent pas).
+        // Synthetic: 3×3 with blocks of 2 (all the real dimensions of the
+        // checkpoint are multiples of 128, partial blocks do not exist there).
         let mut values = vec![1.0_f32; 9];
         apply_fp8_block_scales_in_place(
             &mut values,
@@ -1011,7 +1007,7 @@ mod fp8_tests {
             "t",
             2,
         )
-        .expect("invariant: forme cohérente");
+        .expect("invariant: consistent shape");
         assert_eq!(values, [1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 3.0, 3.0, 4.0]);
     }
 
@@ -1041,7 +1037,7 @@ mod fp8_tests {
         )
         .is_err());
         apply_fp8_block_scales_in_place(&mut values, &[2, 2], &[0.5], &[1], "t", 128)
-            .expect("invariant: échelle per-tensor");
+            .expect("invariant: per-tensor scale");
         assert_eq!(values, [0.5; 4]);
     }
 }

@@ -345,7 +345,7 @@ mod generation_tests {
             "subtalker_temperature":0.65,"subtalker_top_k":9,
             "subtalker_top_p":0.7,"max_new_tokens":123}"#;
         let mut config: TtsGenerationConfig =
-            serde_json::from_str(json).expect("invariant: fixture valide");
+            serde_json::from_str(json).expect("invariant: valid fixture");
         config.validate().expect("invariant: parameters are valid");
         let params = config.talker_params(42);
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Interface CLI du moteur d'inférence Rust.
+//! CLI of the Rust inference engine.
 
 #![deny(unsafe_code)]
 
@@ -65,7 +65,7 @@ struct CliArgs {
     metrics: bool,
     raw: bool,
     ignore_stop_tokens: bool,
-    /// Stop sequences texte (`--stop`, répétable), tokenisées seules.
+    /// Text stop sequences (`--stop`, repeatable), tokenized on their own.
     stop: Vec<String>,
     backend: RuntimeKind,
 }
@@ -97,7 +97,7 @@ fn main() -> ExitCode {
     }
 }
 
-// Le diagnostic `run` réutilise le parseur direct et n'invoque pas le résolveur HF.
+// The `run` diagnostic reuses the direct parser and does not call the HF resolver.
 fn kl_run_args(mut args: Vec<String>) -> Vec<String> {
     if args.first().is_some_and(|arg| arg == "run")
         && args
@@ -129,7 +129,7 @@ fn run() -> CliResult<()> {
             #[cfg(not(feature = "diar"))]
             "diarize" => {
                 return Err(cli_error(
-                    "diarisation absente : recompiler avec --features diar",
+                    "diarization missing: rebuild with --features diar",
                 ))
             }
             #[cfg(feature = "denoise")]
@@ -137,7 +137,7 @@ fn run() -> CliResult<()> {
             #[cfg(not(feature = "denoise"))]
             "enhance" => {
                 return Err(cli_error(
-                    "débruitage absent : recompiler avec --features denoise",
+                    "denoising missing: rebuild with --features denoise",
                 ));
             }
             "config" => return config_cmd::run(raw_args.into_iter().skip(1)),
@@ -161,7 +161,7 @@ fn run() -> CliResult<()> {
             _ if command.starts_with('-') => {}
             other => {
                 print_help();
-                return Err(cli_error(format!("commande inconnue: {other}")));
+                return Err(cli_error(format!("unknown command: {other}")));
             }
         }
     }
@@ -205,7 +205,7 @@ fn run() -> CliResult<()> {
             None => args
                 .prompt
                 .clone()
-                .ok_or_else(|| cli_error("--prompt requis pour --kl-record"))?,
+                .ok_or_else(|| cli_error("--prompt required for --kl-record"))?,
         };
         let ids = encode_prompt_ids(&assets, &prompt, args.raw)?;
         saragossa::devtools::kl_ref::record(&decoder, &ids, args.max_tokens, path)?;
@@ -216,7 +216,7 @@ fn run() -> CliResult<()> {
             &generation_options(&args, &assets, args.top_p)?,
             serve::mtp::sampled_for(&assets.config),
         );
-    // Charger avant la chauffe ; l'oracle explicite conserve son erreur sans tête.
+    // Load before warmup; the explicit oracle keeps its error without a head.
     #[cfg(feature = "devtools")]
     let load_mtp = saragossa::devtools::mtp_acceptance_enabled() || mtp_active;
     #[cfg(not(feature = "devtools"))]
@@ -226,15 +226,15 @@ fn run() -> CliResult<()> {
             .mtp
             .path
             .as_ref()
-            .ok_or_else(|| cli_error("decode/oracle MTP demandé mais aucun sidecar MTP détecté"))?;
+            .ok_or_else(|| cli_error("MTP decode/oracle requested but no MTP sidecar detected"))?;
         decoder = decoder.with_mtp_weights(&assets.mtp)?;
         if let Some(path) = saragossa::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_DRAFT_LM_HEAD")
         {
             decoder = decoder.with_mtp_draft_lm_head_sidecar(PathBuf::from(path))?;
         }
     }
-    // Les harnais d'acceptance et pairwise chargent le drafter eux-mêmes et
-    // comparent la tête MTP nue : ne pas la détourner vers DFlash.
+    // The acceptance and pairwise harnesses load the drafter themselves and
+    // compare the bare MTP head: do not divert it to DFlash.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if mtp_active
         && !saragossa::devtools::mtp_acceptance_enabled()
@@ -253,16 +253,16 @@ fn run() -> CliResult<()> {
         generated_prompt.as_str()
     } else {
         args.prompt.as_deref().ok_or_else(|| {
-            cli_error("--prompt ou --prompt-tokens requis hors --check/--load-only")
+            cli_error("--prompt or --prompt-tokens required outside --check/--load-only")
         })?
     };
     let prompt_ids = encode_prompt_ids(&assets, prompt, args.raw)?;
     let warmup_elapsed = warmup_decoder(&mut decoder, &prompt_ids, args.backend)?;
-    // Chauffe la voie MTP quand le decode MTP est actif : une passe spéculative
-    // peuple le cache de concaténation QKV (`SARAGOSSA_RUST_RESIDENT_CONCAT_CACHE`) sur
-    // le `MetalExecutor` persistant, si bien que le PREMIER vrai decode saute la
-    // concaténation des poids (mesuré ~1,3 s → ~3,5 ms). Amorti une fois au
-    // démarrage ; en prod résident (voice loop/serve) tous les tours en profitent.
+    // Warms up the MTP path when MTP decode is active: one speculative pass
+    // fills the QKV concatenation cache (`SARAGOSSA_RUST_RESIDENT_CONCAT_CACHE`) on
+    // the persistent `MetalExecutor`, so the FIRST real decode skips the weight
+    // concatenation (measured ~1.3 s → ~3.5 ms). Amortized once at
+    // startup; in resident prod (voice loop/serve) every turn benefits.
     #[cfg(gpu_metal)]
     let warmup_elapsed = if mtp_active && warmup_enabled() {
         let _warmup = saragossa::runtime_flags::StateSnapshotWarmup::enter();
@@ -275,9 +275,9 @@ fn run() -> CliResult<()> {
             &options,
             mtp_decode_max_draft(),
         )?;
-        // La chauffe MTP a mis un préfixe du prompt en cache : le vrai run ferait
-        // une extension de préfixe au lieu du prefill à froid de l'AR (35B, T1 :
-        // near-tie, sortie différente de l'AR).
+        // The MTP warmup cached a prefix of the prompt: the real run would do
+        // a prefix extension instead of the AR cold prefill (35B, T1:
+        // near-tie, output different from AR).
         decoder.clear_prefix_cache();
         warmup_elapsed + started.elapsed()
     } else {
@@ -286,7 +286,7 @@ fn run() -> CliResult<()> {
     #[cfg(feature = "devtools")]
     if saragossa::devtools::lightbatch_acceptance_enabled() {
         let prompt_b = args.prompt_b.as_ref().ok_or_else(|| {
-            cli_error("SARAGOSSA_RUST_LIGHTBATCH_ACCEPTANCE=1 requiert --prompt-b")
+            cli_error("SARAGOSSA_RUST_LIGHTBATCH_ACCEPTANCE=1 requires --prompt-b")
         })?;
         let prompt_b_ids = encode_prompt_ids(&assets, prompt_b, args.raw)?;
         let options = generation_options(&args, &assets, args.top_p)?;
@@ -302,9 +302,9 @@ fn run() -> CliResult<()> {
         )?);
     }
     if args.prefill_only {
-        // Bench serveur-chaud : N prefills réels, sans prefix-cache, dans le
-        // même process après un seul load/warmup. `SARAGOSSA_RUST_PREFILL_ITERS`
-        // reste accepté pour rejouer les anciens protocoles.
+        // Hot-server bench: N real prefills, without prefix cache, in the
+        // same process after a single load/warmup. `SARAGOSSA_RUST_PREFILL_ITERS`
+        // is still accepted to replay the old protocols.
         let prefill_repeat = args.prefill_repeat.or_else(env_prefill_repeat);
         if let Some(repeat) = prefill_repeat {
             println!(
@@ -401,7 +401,7 @@ fn run() -> CliResult<()> {
     #[cfg(feature = "devtools")]
     if saragossa::devtools::dflash_acceptance_enabled() {
         let draft_dir = saragossa::runtime_flags::dflash_draft_dir().ok_or_else(|| {
-            cli_error("SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 requiert SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
+            cli_error("SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 requires SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
         })?;
         let draft = saragossa::devtools::load_dflash_draft_weights_quantized(
             &assets.config,
@@ -440,16 +440,16 @@ fn run() -> CliResult<()> {
     });
     let options = generation_options(&args, &assets, args.top_p)?;
     let generate_started = Instant::now();
-    // Decode MTP automatique si la tête et les options sont compatibles.
-    // `SARAGOSSA_RUST_MTP_DECODE=0` force l'AR. Le résultat spéculatif ne
-    // sépare pas prefill et decode : on mappe `loop_duration` sur `decode` et on
-    // estime le prefill = mur total − boucle decode, pour garder la ligne
-    // `metrics` homogène avec le chemin AR.
+    // Automatic MTP decode if the head and the options are compatible.
+    // `SARAGOSSA_RUST_MTP_DECODE=0` forces AR. The speculative result does not
+    // split prefill and decode: we map `loop_duration` to `decode` and
+    // estimate prefill = total wall time − decode loop, to keep the `metrics`
+    // line consistent with the AR path.
     let output = if mtp_active {
         let max_draft = mtp_decode_max_draft();
-        // Diagnostic Phase 2 : rejoue le setup à chaud (caches `MetalExecutor`
-        // déjà peuplés) pour distinguer le coût cold-start du coût récurrent par
-        // génération dans une boucle voix. Hors chemin prod (env absent = 1 passe).
+        // Phase 2 diagnostic: replays the setup hot (`MetalExecutor` caches
+        // already filled) to tell the cold-start cost from the recurring cost per
+        // generation in a voice loop. Off the prod path (env unset = 1 pass).
         let warm_passes = saragossa::runtime_flags::env_var("SARAGOSSA_RUST_MTP_DECODE_REPEAT")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(1);
@@ -495,13 +495,13 @@ fn run() -> CliResult<()> {
     let generated = generated
         .into_iter()
         .map(|id| {
-            u32::try_from(id).map_err(|_| cli_error(format!("token généré hors plage: {id}")))
+            u32::try_from(id).map_err(|_| cli_error(format!("generated token out of range: {id}")))
         })
         .collect::<CliResult<Vec<_>>>()?;
     let text = assets.decode_tokens(&generated, true)?;
     println!("{}", text.trim());
-    // Diagnostic oracle : dump des IDs générés pour un diff token-à-token exact
-    // entre deux configurations (ex. chemin NA ON vs OFF). Env-gated, hors chemin prod.
+    // Oracle diagnostic: dump of the generated IDs for an exact token-by-token diff
+    // between two configurations (e.g. NA ON vs OFF path). Env-gated, off the prod path.
     if saragossa::runtime_flags::env_var_os("SARAGOSSA_RUST_ORACLE_DUMP_IDS").is_some() {
         let ids = generated
             .iter()
@@ -588,10 +588,10 @@ fn compact_source_path(path: &'static str) -> &'static str {
         .unwrap_or(path)
 }
 
-/// Nombre de tokens générés pour chauffer la voie decode MTP au démarrage.
+/// Number of tokens generated to warm up the MTP decode path at startup.
 ///
-/// Une courte génération spéculative peuple le cache de concaténation QKV du
-/// `MetalExecutor`, sortant le concat (~1,3 s) du prefill du premier prompt réel.
+/// A short speculative generation fills the QKV concatenation cache of the
+/// `MetalExecutor`, moving the concat (~1.3 s) out of the prefill of the first real prompt.
 #[cfg(gpu_metal)]
 const MTP_DECODE_WARMUP_TOKENS: usize = 6;
 
@@ -600,21 +600,21 @@ fn prefill_profile_enabled() -> bool {
     saragossa::runtime_flags::env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false)
 }
 
-/// Renvoie la profondeur de draft du decode MTP automatique (défaut 2, plafond
-/// de la profondeur adaptative).
+/// Returns the draft depth of automatic MTP decode (default 2, cap
+/// of the adaptive depth).
 ///
-/// Lue depuis `SARAGOSSA_RUST_MTP_MAX_DRAFT` ; une valeur absente, invalide ou nulle
-/// retombe sur le défaut, car le decode MTP exige au moins un draft.
+/// Read from `SARAGOSSA_RUST_MTP_MAX_DRAFT`; a missing, invalid or zero value
+/// falls back to the default, since MTP decode needs at least one draft.
 fn mtp_decode_max_draft() -> usize {
     serve::mtp::max_draft_tokens()
 }
 
-/// Encode un prompt en ids. `--raw` : complétion brute (pas de template de
-/// chat), utile pour tester un modèle hors familles connues (Llama/Mistral) —
-/// tokens spéciaux du tokenizer activés (BOS Llama). Gemma 3 : tours
-/// `<start_of_turn>` ; Gemma 4 : tours `<|turn>` avec `<bos>` littéral ;
-/// Llama 3 : en-têtes `<|start_header_id|>` ; Mistral : `[INST]` ;
-/// flint : tours `<|user|>…<|assistant|>`. Sinon : ChatML Qwen, byte-identique.
+/// Encodes a prompt into ids. `--raw`: raw completion (no chat
+/// template), useful to test a model outside the known families (Llama/Mistral);
+/// tokenizer special tokens enabled (Llama BOS). Gemma 3: turns
+/// `<start_of_turn>`; Gemma 4: turns `<|turn>` with a literal `<bos>`;
+/// Llama 3: `<|start_header_id|>` headers; Mistral: `[INST]`;
+/// flint: turns `<|user|>…<|assistant|>`. Otherwise: Qwen ChatML, byte-identical.
 fn encode_prompt_ids(assets: &ModelAssets, prompt: &str, raw: bool) -> CliResult<Vec<usize>> {
     if raw {
         assets.encode_prompt_with_special(prompt)?
@@ -635,7 +635,7 @@ fn encode_prompt_ids(assets: &ModelAssets, prompt: &str, raw: bool) -> CliResult
         &assets.config,
         &[ChatTemplateMessage::new("user", prompt)],
     ) {
-        // BOS littéral dans le rendu, comme `{{ bos_token }}` du template HF.
+        // Literal BOS in the rendering, like `{{ bos_token }}` of the HF template.
         assets.encode_prompt(&templated?)?
     } else {
         let templated =
@@ -643,7 +643,7 @@ fn encode_prompt_ids(assets: &ModelAssets, prompt: &str, raw: bool) -> CliResult
         assets.encode_prompt(&templated)?
     }
     .into_iter()
-    .map(|id| usize::try_from(id).map_err(|_| cli_error(format!("token id hors plage: {id}"))))
+    .map(|id| usize::try_from(id).map_err(|_| cli_error(format!("token id out of range: {id}"))))
     .collect::<CliResult<Vec<_>>>()
 }
 
@@ -667,7 +667,7 @@ fn generation_options(
             .encode_prompt(stop)?
             .into_iter()
             .map(|id| {
-                usize::try_from(id).map_err(|_| cli_error(format!("token id hors plage: {id}")))
+                usize::try_from(id).map_err(|_| cli_error(format!("token id out of range: {id}")))
             })
             .collect::<CliResult<Vec<_>>>()?;
         if !sequence.is_empty() {
@@ -683,7 +683,7 @@ fn generate_benchmark_prompt(
     raw: bool,
 ) -> CliResult<String> {
     if target_tokens == 0 {
-        return Err(cli_error("--prompt-tokens doit être > 0"));
+        return Err(cli_error("--prompt-tokens must be > 0"));
     }
     let unique_prefix = "BENCH-reti ";
     let filler = "The quick brown fox jumps over the lazy dog. \
@@ -698,7 +698,7 @@ have demonstrated remarkable capabilities across diverse tasks. ";
     tokens.truncate(target_tokens);
     let token_ids = tokens
         .into_iter()
-        .map(|id| u32::try_from(id).map_err(|_| cli_error(format!("token id hors plage: {id}"))))
+        .map(|id| u32::try_from(id).map_err(|_| cli_error(format!("token id out of range: {id}"))))
         .collect::<CliResult<Vec<_>>>()?;
     Ok(assets.decode_tokens(&token_ids, false)?)
 }
@@ -710,7 +710,9 @@ fn encode_benchmark_text(assets: &ModelAssets, text: &str, raw: bool) -> CliResu
         assets.encode_prompt(text)?
     };
     ids.into_iter()
-        .map(|id| usize::try_from(id).map_err(|_| cli_error(format!("token id hors plage: {id}"))))
+        .map(|id| {
+            usize::try_from(id).map_err(|_| cli_error(format!("token id out of range: {id}")))
+        })
         .collect::<CliResult<Vec<_>>>()
 }
 
@@ -724,14 +726,14 @@ fn warmup_decoder(
         return Ok(Duration::ZERO);
     }
     if prompt_ids.is_empty() {
-        return Err(cli_error("prompt token vide"));
+        return Err(cli_error("empty prompt token"));
     }
     let started = Instant::now();
     let passes = warmup_passes();
     let warmup_len = prompt_ids.len().min(warmup_prompt_tokens());
     let warmup_prompt = &prompt_ids[..warmup_len];
-    // Le drop doit précéder tout prefill : la première passe construirait sinon
-    // les buffers Metal du modèle entier pendant que les payloads CPU résident.
+    // The drop must precede any prefill: the first pass would otherwise build
+    // the whole model's Metal buffers while the CPU payloads are resident.
     #[cfg(gpu_metal)]
     let _ = decoder.warmup_and_release_cpu_weights(warmup_prompt)?;
     for _ in 0..passes {
@@ -805,7 +807,7 @@ impl CliArgs {
                 "--prompt-file" => {
                     let path = next_value(&mut iter, "--prompt-file")?;
                     prompt = Some(std::fs::read_to_string(&path).map_err(|error| {
-                        cli_error(format!("lecture --prompt-file {path}: {error}"))
+                        cli_error(format!("reading --prompt-file {path}: {error}"))
                     })?);
                 }
                 "--check" => check_only = true,
@@ -822,9 +824,9 @@ impl CliArgs {
                 "--prefill-repeat" => {
                     let repeat = next_value(&mut iter, "--prefill-repeat")?
                         .parse::<usize>()
-                        .map_err(|e| cli_error(format!("--prefill-repeat invalide: {e}")))?;
+                        .map_err(|e| cli_error(format!("invalid --prefill-repeat: {e}")))?;
                     if repeat == 0 {
-                        return Err(cli_error("--prefill-repeat doit être > 0"));
+                        return Err(cli_error("--prefill-repeat must be > 0"));
                     }
                     prefill_repeat = Some(repeat);
                 }
@@ -852,11 +854,11 @@ impl CliArgs {
                 "--seed" => {
                     seed = next_value(&mut iter, "--seed")?.parse()?;
                 }
-                other => return Err(cli_error(format!("argument inconnu: {other}"))),
+                other => return Err(cli_error(format!("unknown argument: {other}"))),
             }
         }
 
-        let model_dir = model_dir.ok_or_else(|| cli_error("--model-dir requis"))?;
+        let model_dir = model_dir.ok_or_else(|| cli_error("--model-dir required"))?;
         let mode_count = [
             check_only,
             load_only,
@@ -869,11 +871,11 @@ impl CliArgs {
         .count();
         if mode_count > 1 {
             return Err(cli_error(
-                "--check, --load-only, --prefill-only, --kl-record et --kl-compare sont exclusifs",
+                "--check, --load-only, --prefill-only, --kl-record and --kl-compare are mutually exclusive",
             ));
         }
         if prefill_repeat.is_some() && !prefill_only {
-            return Err(cli_error("--prefill-repeat requiert --prefill-only"));
+            return Err(cli_error("--prefill-repeat requires --prefill-only"));
         }
         if !check_only
             && !load_only
@@ -882,14 +884,14 @@ impl CliArgs {
             && prompt_tokens.is_none()
         {
             return Err(cli_error(
-                "--prompt ou --prompt-tokens requis hors --check/--load-only",
+                "--prompt or --prompt-tokens required outside --check/--load-only",
             ));
         }
         if max_tokens == 0 {
-            return Err(cli_error("--max-tokens doit être > 0"));
+            return Err(cli_error("--max-tokens must be > 0"));
         }
         if !temperature.is_finite() || temperature < 0.0 {
-            return Err(cli_error("--temperature doit être un flottant positif"));
+            return Err(cli_error("--temperature must be a positive float"));
         }
         Ok(Self {
             model_dir,
@@ -946,7 +948,7 @@ impl RuntimeKind {
             "cpu" | "rust" => Ok(Self::Cpu),
             "metal" | "gpu" | "rust-metal" => Ok(Self::Metal),
             other => Err(cli_error(format!(
-                "backend inconnu: {other} — attendu cpu ou metal"
+                "unknown backend: {other}; expected cpu or metal"
             ))),
         }
     }
@@ -954,7 +956,7 @@ impl RuntimeKind {
 
 fn next_value(iter: &mut impl Iterator<Item = String>, flag: &'static str) -> CliResult<String> {
     iter.next()
-        .ok_or_else(|| cli_error(format!("valeur manquante pour {flag}")))
+        .ok_or_else(|| cli_error(format!("missing value for {flag}")))
 }
 
 fn cli_error(message: impl Into<String>) -> Box<dyn Error> {
@@ -962,7 +964,7 @@ fn cli_error(message: impl Into<String>) -> Box<dyn Error> {
 }
 
 fn help_text() -> String {
-    let mut help = "Usage: saragossa run <chemin|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N]\n       saragossa list\n       saragossa --version | -V\n       saragossa config <check FILE|print [FILE]> [--set section.cle=valeur]\n       saragossa <doctor|bench|serve|bench-serve|decide> [options]\n       saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])\n       saragossa convert-qwen4exp --src <fp8> --dst <sortie> --source-revision <sha> [--source-repo <org/nom>] [--converter-commit <sha>] [--only <unité,…>] [--verify] [--plan]\n       saragossa convert <dossier bf16 HF> <sortie> [--bits 4|8] [--minmax] [--keep-8bit motif,…] [--keep-bf16 motif,…] [--verify]\n       saragossa paired <diff CAND.json REF.json | factorial A0F0.json A0F1.json A1F0.json A1F1.json> [--metric kl_mean]\n       saragossa kl-eval --reference <dir> --candidate <dir> [--prompts FILE] [--backend cpu|metal]\n       saragossa --model-dir <dir> (--check | --load-only | --prefill-only (--prompt <text>|--prompt-tokens N) | --prompt <text> | --prompt-tokens N) [--backend cpu|metal] [--raw] [--ignore-stop-tokens] [--stop TEXT]... [--top-k N] [--top-p P] [--max-tokens N] [--temperature T] [--seed N] [--metrics] [--prefill-repeat N] [--kl-record PATH | --kl-compare PATH]\nKL : run <chemin local> accepte aussi ces deux modes ; --max-tokens fixe n, --kl-compare relit le prompt enregistré.\nDefault backend: metal when available, cpu otherwise.\n`run` accepte un chemin local existant ou un id Hugging Face org/repo, télécharge les artefacts absents puis ouvre un REPL chat. `list` affiche les snapshots HF locaux contenant config.json.\nSet SARAGOSSA_RUST_DFLASH_DRAFT_DIR during --check to validate a DFlash draft checkpoint. Set SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 with SARAGOSSA_RUST_DFLASH_DRAFT_DIR to run AR vs DFlash acceptance.".to_string();
+    let mut help = "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N]\n       saragossa list\n       saragossa --version | -V\n       saragossa config <check FILE|print [FILE]> [--set section.key=value]\n       saragossa <doctor|bench|serve|bench-serve|decide> [options]\n       saragossa qwen4-greedy <dir> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])\n       saragossa convert-qwen4exp --src <fp8> --dst <out> --source-revision <sha> [--source-repo <org/name>] [--converter-commit <sha>] [--only <unit,…>] [--verify] [--plan]\n       saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--verify]\n       saragossa paired <diff CAND.json REF.json | factorial A0F0.json A0F1.json A1F0.json A1F1.json> [--metric kl_mean]\n       saragossa kl-eval --reference <dir> --candidate <dir> [--prompts FILE] [--backend cpu|metal]\n       saragossa --model-dir <dir> (--check | --load-only | --prefill-only (--prompt <text>|--prompt-tokens N) | --prompt <text> | --prompt-tokens N) [--backend cpu|metal] [--raw] [--ignore-stop-tokens] [--stop TEXT]... [--top-k N] [--top-p P] [--max-tokens N] [--temperature T] [--seed N] [--metrics] [--prefill-repeat N] [--kl-record PATH | --kl-compare PATH]\nKL: run <local path> also accepts these two modes; --max-tokens sets n, --kl-compare rereads the recorded prompt.\nDefault backend: metal when available, cpu otherwise.\n`run` accepts an existing local path or a Hugging Face org/repo id, downloads missing artifacts, then opens a chat REPL. `list` shows the local HF snapshots containing config.json.\nSet SARAGOSSA_RUST_DFLASH_DRAFT_DIR during --check to validate a DFlash draft checkpoint. Set SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 with SARAGOSSA_RUST_DFLASH_DRAFT_DIR to run AR vs DFlash acceptance.".to_string();
     let commands = [
         Some("doctor"),
         Some("bench"),
@@ -1028,7 +1030,7 @@ fn load_decoder_metal(assets: &ModelAssets) -> CliResult<CausalDecoder> {
 #[cfg(not(gpu_metal))]
 fn load_decoder_metal(_assets: &ModelAssets) -> CliResult<CausalDecoder> {
     Err(cli_error(
-        "backend metal indisponible dans ce build — recompile avec --features metal",
+        "metal backend unavailable in this build; rebuild with --features metal",
     ))
 }
 
@@ -1071,7 +1073,7 @@ mod tests {
     fn cli_kl_modes_are_exclusive_and_compare_needs_no_prompt() {
         let parse = |args: &[&str]| CliArgs::parse(args.iter().map(|s| (*s).to_string()));
         let compare = parse(&["--model-dir", "fixture", "--kl-compare", "reference"])
-            .expect("invariant: comparaison sans prompt");
+            .expect("invariant: comparison without prompt");
         assert_eq!(compare.kl_compare, Some(PathBuf::from("reference")));
         assert!(parse(&["--model-dir", "fixture", "--kl-record", "reference"]).is_err());
         for mode in ["--check", "--load-only", "--prefill-only"] {
@@ -1099,7 +1101,7 @@ mod tests {
             .to_vec(),
         );
         assert!(CliArgs::parse(args)
-            .expect("invariant: run KL local")
+            .expect("invariant: local KL run")
             .kl_record
             .is_some());
         let repl = vec!["run".to_string(), "fixture".to_string()];
@@ -1132,7 +1134,7 @@ mod tests {
             "--prompt".to_string(),
             "bonjour".to_string(),
         ])
-        .expect("invariant: args minimaux valides");
+        .expect("invariant: valid minimal args");
 
         assert_eq!(args.model_dir, PathBuf::from("models/tiny"));
         assert_eq!(args.prompt.as_deref(), Some("bonjour"));
@@ -1173,7 +1175,7 @@ mod tests {
             "--seed".to_string(),
             "42".to_string(),
         ])
-        .expect("invariant: args sampling valides");
+        .expect("invariant: valid sampling args");
 
         assert_eq!(args.max_tokens, 4);
         assert!((args.temperature - 0.7).abs() < f32::EPSILON);
@@ -1190,9 +1192,9 @@ mod tests {
             "--temperature".to_string(),
             "0.7".to_string(),
         ])
-        .expect("invariant: args sampling valides");
+        .expect("invariant: valid sampling args");
         let preset = saragossa::runtime_preset_for_model_dir(&args.model_dir)
-            .expect("invariant: preset qwen36 oQ8 detecte");
+            .expect("invariant: qwen36 oQ8 preset detected");
 
         args.apply_generation_preset(preset);
 
@@ -1212,9 +1214,9 @@ mod tests {
             "--top-k".to_string(),
             "0".to_string(),
         ])
-        .expect("invariant: args sampling valides");
+        .expect("invariant: valid sampling args");
         let preset = saragossa::runtime_preset_for_model_dir(&args.model_dir)
-            .expect("invariant: preset qwen36 oQ8 detecte");
+            .expect("invariant: qwen36 oQ8 preset detected");
 
         args.apply_generation_preset(preset);
 
@@ -1229,7 +1231,7 @@ mod tests {
             "models/tiny".to_string(),
             "--check".to_string(),
         ])
-        .expect("invariant: check sans prompt valide");
+        .expect("invariant: valid check without prompt");
 
         assert_eq!(args.model_dir, PathBuf::from("models/tiny"));
         assert!(args.prompt.is_none());
@@ -1244,7 +1246,7 @@ mod tests {
             "models/tiny".to_string(),
             "--load-only".to_string(),
         ])
-        .expect("invariant: load-only sans prompt valide");
+        .expect("invariant: valid load-only without prompt");
 
         assert_eq!(args.model_dir, PathBuf::from("models/tiny"));
         assert!(args.prompt.is_none());
@@ -1266,7 +1268,7 @@ mod tests {
             "--top-k".to_string(),
             "4".to_string(),
         ])
-        .expect("invariant: prefill-only valide");
+        .expect("invariant: valid prefill-only");
 
         assert!(args.prefill_only);
         assert_eq!(args.prefill_repeat, Some(3));
@@ -1287,7 +1289,7 @@ mod tests {
         .expect_err("invariant: repeat exige prefill-only");
 
         assert!(
-            error.to_string().contains("--prefill-repeat requiert"),
+            error.to_string().contains("--prefill-repeat requires"),
             "{error}"
         );
     }
@@ -1301,7 +1303,7 @@ mod tests {
             "32768".to_string(),
             "--raw".to_string(),
         ])
-        .expect("invariant: prompt-tokens valide");
+        .expect("invariant: valid prompt-tokens");
 
         assert!(args.prompt.is_none());
         assert_eq!(args.prompt_tokens, Some(32_768));
@@ -1317,7 +1319,7 @@ mod tests {
             "bonjour".to_string(),
             "--metrics".to_string(),
         ])
-        .expect("invariant: metrics valides");
+        .expect("invariant: valid metrics");
 
         assert!(args.metrics);
     }
@@ -1331,7 +1333,7 @@ mod tests {
             "bonjour".to_string(),
             "--ignore-stop-tokens".to_string(),
         ])
-        .expect("invariant: ignore-stop-tokens valide");
+        .expect("invariant: valid ignore-stop-tokens");
 
         assert!(args.ignore_stop_tokens);
     }
@@ -1348,7 +1350,7 @@ mod tests {
             "--stop".to_string(),
             "\n\n".to_string(),
         ])
-        .expect("invariant: stop répété valide");
+        .expect("invariant: valid repeated stop");
 
         assert_eq!(args.stop, ["}", "\n\n"]);
     }
@@ -1363,7 +1365,7 @@ mod tests {
             "--backend".to_string(),
             "metal".to_string(),
         ])
-        .expect("invariant: backend metal accepté");
+        .expect("invariant: metal backend accepted");
 
         assert_eq!(args.backend, RuntimeKind::Metal);
     }
@@ -1378,9 +1380,9 @@ mod tests {
             "--backend".to_string(),
             "mlx".to_string(),
         ])
-        .expect_err("invariant: backend inconnu rejeté");
+        .expect_err("invariant: unknown backend rejected");
 
-        assert!(err.to_string().contains("backend inconnu"));
+        assert!(err.to_string().contains("unknown backend"));
     }
 
     #[test]
@@ -1391,24 +1393,24 @@ mod tests {
             "--check".to_string(),
             "--load-only".to_string(),
         ])
-        .expect_err("invariant: modes exclusifs");
-        assert!(err.to_string().contains("exclusifs"));
+        .expect_err("invariant: exclusive modes");
+        assert!(err.to_string().contains("exclusive"));
     }
 
     #[test]
     fn cli_args_reject_missing_model_dir() {
         let err = CliArgs::parse(["--prompt".to_string(), "bonjour".to_string()])
-            .expect_err("invariant: model_dir requis");
-        assert!(err.to_string().contains("--model-dir requis"));
+            .expect_err("invariant: model_dir required");
+        assert!(err.to_string().contains("--model-dir required"));
     }
 
     #[test]
     fn cli_args_reject_missing_prompt_outside_check() {
         let err = CliArgs::parse(["--model-dir".to_string(), "models/tiny".to_string()])
-            .expect_err("invariant: prompt requis");
+            .expect_err("invariant: prompt required");
         assert!(err
             .to_string()
-            .contains("--prompt ou --prompt-tokens requis hors --check/--load-only"));
+            .contains("--prompt or --prompt-tokens required outside --check/--load-only"));
     }
 
     #[test]
@@ -1422,7 +1424,7 @@ mod tests {
             "--top-k".to_string(),
             "0".to_string(),
         ])
-        .expect("invariant: top-k nul accepté");
+        .expect("invariant: zero top-k accepted");
         assert_eq!(args.top_k, 0);
     }
 

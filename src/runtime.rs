@@ -1,9 +1,9 @@
-//! Sélection du runtime forward pour le décodeur expérimental.
+//! Forward runtime selection for the experimental decoder.
 
 #[cfg(not(gpu_metal))]
 use std::marker::PhantomData;
 
-/// Runtime utilisé par les opérations de couche.
+/// Runtime used by layer operations.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ForwardRuntime<'a> {
     rope_positions: Option<&'a [[usize; 3]]>,
@@ -14,7 +14,7 @@ pub struct ForwardRuntime<'a> {
 }
 
 impl<'a> ForwardRuntime<'a> {
-    /// Renvoie le runtime CPU pur.
+    /// Returns the pure CPU runtime.
     #[must_use]
     pub fn cpu() -> Self {
         Self {
@@ -26,7 +26,7 @@ impl<'a> ForwardRuntime<'a> {
         }
     }
 
-    /// Renvoie le runtime Metal.
+    /// Returns the Metal runtime.
     #[cfg(gpu_metal)]
     #[must_use]
     pub fn metal(executor: &'a crate::MetalExecutor) -> Self {

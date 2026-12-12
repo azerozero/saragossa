@@ -206,7 +206,7 @@ fn speech_stream_is_flushed_during_synthesis_and_matches_batch_wav() -> ServeRes
             loop {
                 let end = find_sub(body, b"\r\n").expect("invariant: chunk size terminated");
                 let size = usize::from_str_radix(
-                    std::str::from_utf8(&body[..end]).expect("invariant: taille ASCII"),
+                    std::str::from_utf8(&body[..end]).expect("invariant: size ASCII"),
                     16,
                 )
                 .expect("invariant: hexadecimal size");

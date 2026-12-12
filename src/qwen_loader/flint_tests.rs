@@ -356,7 +356,7 @@ fn flint_rejects_missing_sink_and_orphan_tensors() {
         let mut tensors = flint_tensors(true);
         tensors.push((orphan.to_string(), bf16(vec![1], [0.0])));
         let err = load(tensors).expect_err("orphan tensor rejected");
-        assert!(err.to_string().contains("non consommés"), "{err}");
+        assert!(err.to_string().contains("not consumed"), "{err}");
     }
 
     let mut dense_moe = flint_tensors(true);
@@ -371,7 +371,7 @@ fn flint_rejects_missing_sink_and_orphan_tensors() {
         bf16(vec![INTER], vec![0.0; INTER]),
     ));
     let err = load(stray_bias).expect_err("unassembled bias rejected");
-    assert!(err.to_string().contains("non assemblés"), "{err}");
+    assert!(err.to_string().contains("not assembled"), "{err}");
 
     // Affine scales/biases of a dense weight: orphans.
     let mut dense_scales = flint_tensors(true);
@@ -380,7 +380,7 @@ fn flint_rejects_missing_sink_and_orphan_tensors() {
         bf16(vec![EXPERTS, 1], vec![1.0; EXPERTS]),
     ));
     let err = load(dense_scales).expect_err("scales of a dense weight rejected");
-    assert!(err.to_string().contains("non consommés"), "{err}");
+    assert!(err.to_string().contains("not consumed"), "{err}");
 }
 
 /// Full resident decode (sinks, NoPE, window exceeded, sigmoid MoE and

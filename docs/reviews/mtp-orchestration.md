@@ -1,192 +1,191 @@
-# Refactorisation de l'orchestration MTP
+# MTP orchestration refactoring
 
-Revue du 1er décembre 2026, référence `a7ecf8b` (0.3.41).
-Périmètre : `generate_greedy_mtp_core` et ses contrats de sortie. Les kernels,
-le vérifieur numérique, les options publiques et leurs défauts sont conservés.
+Review of December 1, 2026, reference `a7ecf8b` (0.3.41).
+Scope: `generate_greedy_mtp_core` and its output contracts. The kernels,
+the numerical verifier, the public options and their defaults are unchanged.
 
-Après levée de pause : **sept oracles GPU réussissent, un échoue également sur
-la référence non refactorisée**. La validation du repli bf16 reste donc ouverte.
-Le bilan détaillé figure en fin de document.
+After the pause was lifted: **seven GPU oracles pass, one also fails on the
+unrefactored reference**. Validation of the bf16 fallback therefore stays open.
+The detailed summary is at the end of this document.
 
-## Reprise du test BF16 le 2 décembre
+## BF16 test rework on December 2
 
-La lecture de `prepare_mtp_decode` et `ensure_cold_prefill_kv_fits` révèle
-que le repli, après retrait des préfixes bf16, refait une vérification mémoire
-pour son prefill à froid. Le test exigeait un préfixe bf16 à chaque appel du
-probe et fixait un plafond de 1 octet : il interdisait aussi le repli qu’il
-devait vérifier. Cette incohérence existe dans le test de la base initiale.
+Reading `prepare_mtp_decode` and `ensure_cold_prefill_kv_fits` shows that the
+fallback, after the bf16 prefixes are dropped, repeats a memory check for its
+cold prefill. The test required a bf16 prefix on every probe call and set a
+1-byte ceiling: it also forbade the fallback it was meant to check. This
+inconsistency exists in the test on the initial base.
 
-La fixture utilise maintenant le budget de K/V calculé pour le prompt,
-simule une empreinte au plafond tant que les préfixes bf16 sont publiés,
-puis libérée après leur retrait, et enregistre les formats observés.
-Ce probe force le refus même si l’arène peut adopter ses K/V sans les copier.
-Les assertions exigent un contrôle après
-semis bf16, puis des contrôles après retrait des préfixes, sans réémission du
-premier token. Les comparaisons des caches, états, tokens et streaming sont
-conservées. Aucun chemin de production ni tolérance n’est modifié par cette
-correction du test.
+The fixture now uses the K/V budget computed for the prompt, simulates a
+footprint at the ceiling while the bf16 prefixes are published, then released
+after they are dropped, and records the observed formats. The probe forces the
+refusal even if the arena can adopt its K/V without copying them.
+The assertions require one check after the bf16 seed, then checks after the
+prefixes are dropped, without re-emitting the first token. The comparisons of
+caches, states, tokens and streaming are kept. No production path or tolerance
+is changed by this test fix.
 
-**Le test GPU corrigé n’a pas encore été exécuté : mesures GPU en pause.**
-La compilation ne suffira pas à le déclarer réussi. Le bilan GPU historique
-reste sept réussites et un échec ; son relevé n’est pas réécrit.
+**The fixed GPU test has not been run yet: GPU measurements are paused.**
+Compiling is not enough to call it passing. The historical GPU summary stays
+at seven passes and one failure; its record is not rewritten.
 
-Formatage, Clippy tous targets/features et compilation de la fixture
-corrigée passent. Les quatre tests CPU d’orchestration ont également été
-rejoués avec succès pendant cette reprise.
-[Preuves de préparation](data/mtp-bf16-fixture-preparation-2026-12-02.json).
+Formatting, Clippy on all targets and features, and compilation of the fixed
+fixture pass. The four CPU orchestration tests were also replayed successfully
+during this rework.
+[Preparation evidence](data/mtp-bf16-fixture-preparation-2026-12-02.json).
 
-## Découpage
+## Split
 
-La fonction centrale passe de 778 à 333 lignes, commentaires compris.
-Le volume total augmente avec les interfaces explicites et les tests ; ce
-changement vise la séparation des responsabilités, pas une réduction globale
-des lignes ni un gain de débit.
+The central function goes from 778 to 333 lines, comments included.
+The total size grows with the explicit interfaces and the tests; this change
+aims at separating responsibilities, not at reducing the line count overall or
+at raising throughput.
 
-| Module | Responsabilité |
+| Module | Responsibility |
 |---|---|
-| [mtp.rs](../../src/decoder/generation/mtp.rs) | Validation, durée de vie de la garde de requête, choix des cycles, streaming et statistiques finales |
-| [prefill.rs](../../src/decoder/generation/mtp/prefill.rs) | Préfill, premier token anticipé, préparation du cache résident ou repli f32 |
-| [resident.rs](../../src/decoder/generation/mtp/resident.rs) | Exécution et commit des cycles fusionnés D1/D2 et du bloc GPU |
-| [general.rs](../../src/decoder/generation/mtp/general.rs) | Draft, vérification, restauration de l'historique et token bonus |
+| [mtp.rs](../../src/decoder/generation/mtp.rs) | Validation, lifetime of the request guard, cycle choice, streaming and final statistics |
+| [prefill.rs](../../src/decoder/generation/mtp/prefill.rs) | Prefill, early first token, resident cache setup or f32 fallback |
+| [resident.rs](../../src/decoder/generation/mtp/resident.rs) | Execution and commit of the fused D1/D2 cycles and of the GPU block |
+| [general.rs](../../src/decoder/generation/mtp/general.rs) | Draft, verification, history restore and bonus token |
 
-`MtpDecodeState` porte la progression entre cycles. `MtpCycle` décrit le pas
-choisi. Le chemin général consomme l'état final avant sa matérialisation CPU :
-aucune ancienne copie CPU ne peut servir de repli. Les baux de l'état final
-sont détruits avant les caches.
+`MtpDecodeState` carries the progress between cycles. `MtpCycle` describes the
+chosen step. The general path consumes the final state before its CPU
+materialization: no old CPU copy can serve as a fallback. The leases of the
+final state are destroyed before the caches.
 
-## Audit code ciblé
+## Targeted code audit
 
-Méthode `cli-audit-code`. Les corps concernés ont été lus intégralement par
-tranches pour suivre tous les `break`, `continue` et callbacks. Le reste du
-décodeur n'a pas fait l'objet d'un nouvel audit exhaustif.
+Method `cli-audit-code`. The affected bodies were read in full, in slices, to
+follow every `break`, `continue` and callback. The rest of the decoder was not
+re-audited exhaustively.
 
-CQI indicatif du périmètre modifié : **7,87/10**, calcul pondéré ci-dessous.
-Cette appréciation structurelle ne vaut pas validation GPU ni autorisation de
-mise en production. La dette en heures n'est pas estimée.
+Indicative CQI of the modified scope: **7.87/10**, weighted calculation below.
+This structural assessment is neither a GPU validation nor an approval for
+production. Debt in hours is not estimated.
 
-| Dimension | Poids | Note /1 | Preuve ou limite |
+| Dimension | Weight | Score /1 | Evidence or limit |
 |---|---:|---:|---|
-| C1 Nommage | 8 | 0,85 | Étapes nommées ; `pending` et historique demandent encore une connaissance du protocole |
-| C2 Fonctions | 12 | 0,55 | Boucle centrale 333 lignes ; chemin général 233 lignes, encore longs |
-| C3 Modules | 10 | 0,80 | Quatre fichiers de 100 à 436 lignes, chacun lié à une étape MTP |
-| C4 Duplication | 8 | 0,80 | État partagé explicite ; émission pendant D1/D2 encore similaire |
-| C5 Erreurs | 10 | 0,90 | Propagation par `Result`, calculs d'offset vérifiés, erreurs d'entrée testées |
-| C6 Types | 8 | 0,85 | Résultat fusionné typé ; contexte de cycle immuable ; Clippy toutes features |
-| C7 Commentaires | 5 | 0,80 | Invariants D2 vers D1, repli CPU, callback réentrant et ordre de destruction |
-| C8 Tests | 12 | 0,80 | Cinq tests CPU ajoutés ; sept oracles GPU réussis, repli bf16 non validé |
-| C9 Validation | 10 | 0,85 | Sidecar, profondeur et prompt contrôlés avant génération ; aucune nouvelle entrée externe |
-| C10 État | 7 | 0,75 | État possédé par la requête ; les flags runtime restent une dépendance implicite |
-| C11 Contrôle | 5 | 0,65 | Dispatch explicite ; nombreuses conditions de sélection encore présentes |
-| C12 Dépendances | 5 | 0,90 | Aucune dépendance ajoutée ; helpers privés du décodeur |
+| C1 Naming | 8 | 0.85 | Named steps; `pending` and history still require knowing the protocol |
+| C2 Functions | 12 | 0.55 | Central loop 333 lines; general path 233 lines, both still long |
+| C3 Modules | 10 | 0.80 | Four files of 100 to 436 lines, each tied to one MTP step |
+| C4 Duplication | 8 | 0.80 | Explicit shared state; emission during D1/D2 still similar |
+| C5 Errors | 10 | 0.90 | Propagation through `Result`, offset calculations checked, input errors tested |
+| C6 Types | 8 | 0.85 | Typed fused result; immutable cycle context; Clippy all features |
+| C7 Comments | 5 | 0.80 | D2 to D1 invariants, CPU fallback, reentrant callback and destruction order |
+| C8 Tests | 12 | 0.80 | Five CPU tests added; seven GPU oracles pass, bf16 fallback not validated |
+| C9 Validation | 10 | 0.85 | Sidecar, depth and prompt checked before generation; no new external input |
+| C10 State | 7 | 0.75 | State owned by the request; runtime flags remain an implicit dependency |
+| C11 Control | 5 | 0.65 | Explicit dispatch; many selection conditions still present |
+| C12 Dependencies | 5 | 0.90 | No dependency added; private decoder helpers |
 
-Constats :
+Findings:
 
-- **Tier 2, confiance moyenne — Long Method** : le mélange initial de préfill,
-  calcul, commit et streaming est séparé. La boucle centrale et le chemin
-  général restent longs. Un découpage supplémentaire doit isoler une vraie
-  responsabilité sans multiplier les paramètres ou raccourcir les gardes.
-- **Tier 3, confiance élevée — preuve du repli bf16 incomplète** : le test
-  `mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once` échoue dans son
-  probe de garde mémoire, qui attend un préfixe avec historique MTP bf16
-  (`src/decoder/tests.rs:7253`). Le binaire de référence échoue sur la même
-  assertion (`:7251`). Les journaux et la lecture du test situent l'échec avant
-  l'entrée dans la boucle refactorisée. Ce contrôle exclut une attribution de
-  cet échec à l'extraction, mais ne valide pas la suite du test. Il faut isoler
-  la cause du probe puis rejouer ce contrat avant de déclarer ce chemin validé.
+- **Tier 2, medium confidence, Long Method**: the initial mix of prefill,
+  compute, commit and streaming is separated. The central loop and the general
+  path remain long. A further split must isolate a real responsibility without
+  multiplying parameters or shortening the guards.
+- **Tier 3, high confidence, bf16 fallback proof incomplete**: the test
+  `mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once` fails in its
+  memory-guard probe, which expects a prefix with bf16 MTP history
+  (`src/decoder/tests.rs:7253`). The reference binary fails on the same
+  assertion (`:7251`). The logs and a reading of the test place the failure
+  before entry into the refactored loop. This check rules out blaming the
+  extraction for the failure, but does not validate the rest of the test. The
+  probe's cause must be isolated and this contract replayed before the path is
+  declared validated.
 
-## Xray : invariants de l'extraction
+## Xray: invariants of the extraction
 
-Carte `XR-MTP-ORCHESTRATION`, refactorisation structurelle, sans gain mesuré.
-Le flux reste : préfill → premier token → choix du cycle → draft/vérification
-→ commit de l'historique → émission des tokens committés.
+Map `XR-MTP-ORCHESTRATION`, structural refactoring, no measured gain.
+The flow stays: prefill, first token, cycle choice, draft/verification,
+history commit, emission of committed tokens.
 
-| Invariant | Risque évité | Vérification |
+| Invariant | Risk avoided | Check |
 |---|---|---|
-| Garde d'historique active jusqu'à la sortie de la génération | Changement fresh/committed en cours de requête | Garde conservée dans la boucle centrale ; revue statique |
-| Même ordre des tirages et calculs | Dérive des tokens échantillonnés | Comparaison avant/après de 12 cas ; quatre snapshots CPU conservés dans les tests |
-| Annulation avant commit de la sortie du cycle | Tokens renvoyés après annulation ou doublés | Annulations CPU et oracle réel de streaming, configurations D1/D2, émission différée et lookup |
-| Flush du pending D2 avant D1 adaptatif | Historique résident plus court que l'offset suivi | Corps D1 conservé ; oracle de transition GPU encore requis |
-| État résident consommé pour le repli | Utilisation d'un état CPU périmé | `into_cpu()` conservé au début du chemin général |
-| Statistiques et troncature des stop sequences séparées | Confusion entre tokens vérifiés et tokens émis | Tests de séquences d'arrêt et compteurs ; ordre des opérations conservé |
+| History guard active until generation exits | Fresh/committed switch mid-request | Guard kept in the central loop; static review |
+| Same order of draws and computations | Drift in sampled tokens | Before/after comparison of 12 cases; four CPU snapshots kept in the tests |
+| Cancellation before the cycle output is committed | Tokens returned after cancellation, or duplicated | CPU cancellations and real streaming oracle, D1/D2 configurations, deferred emission and lookup |
+| D2 pending flushed before adaptive D1 | Resident history shorter than the tracked offset | D1 body kept; GPU transition oracle still required |
+| Resident state consumed for the fallback | Use of a stale CPU state | `into_cpu()` kept at the start of the general path |
+| Statistics and stop-sequence truncation kept separate | Confusing verified tokens with emitted tokens | Stop-sequence and counter tests; operation order kept |
 
-Une comparaison lexicale normalisée des corps D1/D2 et du chemin général
-retrouve les mêmes opérations, après adaptation des accès à l'état et des
-retours d'orchestration. C'est une vérification d'extraction, pas une preuve
-de comportement du GPU. Aucun ordre d'addition ni seuil numérique n'est changé.
+A normalized lexical comparison of the D1/D2 bodies and the general path finds
+the same operations, after adapting the state accesses and the orchestration
+returns. This checks the extraction. It is not proof of GPU behavior. No
+addition order or numerical threshold is changed.
 
-## Audit des tests ciblé
+## Targeted test audit
 
-Méthode `cli-audit-test`, portée limitée à l'orchestration. Cinq nouveaux tests
-de composant dans [mtp_generation_tests.rs](../../src/decoder/mtp_generation_tests.rs),
-sans poids externes : 60 combinaisons greedy (prompts, budgets, profondeurs),
-annulations, stop tokens, stop sequences, réentrance, refus des entrées invalides,
-cache chaud et 12 combinaisons sampled. Quatre snapshots figent des sorties et
-compteurs de la référence CPU. Les oracles résidents existants sont dans
+Method `cli-audit-test`, scope limited to the orchestration. Five new
+component tests in [mtp_generation_tests.rs](../../src/decoder/mtp_generation_tests.rs),
+with no external weights: 60 greedy combinations (prompts, budgets, depths),
+cancellations, stop tokens, stop sequences, reentrancy, rejection of invalid
+inputs, warm cache and 12 sampled combinations. Four snapshots pin outputs and
+counters of the CPU reference. The existing resident oracles are in
 [tests.rs](../../src/decoder/tests.rs).
 
-| Dimension | Poids | Note /4 | Preuve ou limite |
+| Dimension | Weight | Score /4 | Evidence or limit |
 |---|---:|---:|---|
-| D1 Périmètre | 7 | 4 | CPU, résident et modèle réel distingués |
-| D2 Techniques | 12 | 3 | Bornes 0/1/2, profondeur supérieure au budget, partitions et transitions |
-| D3 Niveaux | 7 | 3 | Composants CPU rapides et oracles GPU existants ; pyramide globale non évaluée |
-| D4 Traçabilité | 11 | 3 | Tableau d'invariants ; aucune couverture instrumentée annoncée |
-| D5 Cas négatifs | 8 | 3 | Entrées invalides et annulation ; pas d'injection de panne Metal |
-| D6 Non fonctionnel | 9 | 1 | Aucune nouvelle mesure de débit, mémoire ou latence |
-| D7 Risques | 7 | 3 | Tirages, streaming, historique et baux identifiés |
-| D8 Automatisation | 9 | 3 | Tests ordinaires, snapshots et oracles GPU ; mesure de non-régression du refactoring encore absente |
-| D9 CI | 7 | 3 | `rust.yml` exécute les tests CPU et toutes features ; aucune CI distante exécutée ici |
-| D10 Critères de sortie | 5 | 3 | Gates locaux explicites ; contrat bf16 encore non validé |
-| D11 Exploration | 5 | 1 | Revue ciblée, sans campagne exploratoire formalisée |
-| D12 Données | 5 | 3 | Fixture déterministe locale et oracles 27B ; un chemin bf16 reste non validé |
-| D13 Dérive | 8 | 2 | Snapshots et oracle AR ; pas de score de mutation mesuré sur ce diff |
+| D1 Scope | 7 | 4 | CPU, resident and real model distinguished |
+| D2 Techniques | 12 | 3 | Bounds 0/1/2, depth above the budget, partitions and transitions |
+| D3 Levels | 7 | 3 | Fast CPU components and existing GPU oracles; overall pyramid not assessed |
+| D4 Traceability | 11 | 3 | Invariant table; no instrumented coverage claimed |
+| D5 Negative cases | 8 | 3 | Invalid inputs and cancellation; no Metal fault injection |
+| D6 Non-functional | 9 | 1 | No new throughput, memory or latency measurement |
+| D7 Risks | 7 | 3 | Draws, streaming, history and leases identified |
+| D8 Automation | 9 | 3 | Ordinary tests, snapshots and GPU oracles; no regression measurement for the refactoring yet |
+| D9 CI | 7 | 3 | `rust.yml` runs the CPU tests and all features; no remote CI run here |
+| D10 Exit criteria | 5 | 3 | Explicit local gates; bf16 contract still not validated |
+| D11 Exploration | 5 | 1 | Targeted review, no formal exploratory campaign |
+| D12 Data | 5 | 3 | Local deterministic fixture and 27B oracles; one bf16 path remains unvalidated |
+| D13 Drift | 8 | 2 | Snapshots and AR oracle; no mutation score measured on this diff |
 
-Score pondéré : **67,75/100**, protection CPU utile mais validation opérationnelle
-incomplète. Aucun niveau TMMi organisationnel n'est attribué. L'ancien besoin
-de Metal ou de poids pour les tests complets de la boucle est réduit par cette
-fixture ; elle ne remplace pas les oracles GPU.
+Weighted score: **67.75/100**, useful CPU protection but incomplete
+operational validation. No organizational TMMi level is assigned. The old need
+for Metal or weights to run the full loop tests is reduced by this fixture; it
+does not replace the GPU oracles.
 
-## Validations locales
+## Local validation
 
 - `cargo fmt --all -- --check`.
 - `cargo clippy --all-targets --all-features -- -D warnings`.
-- `cargo build` ; trois avertissements préexistants dans `serve/relay.rs`.
-- Suite bibliothèque sans Metal, features `devtools,serve,stt,tts` :
-  **712 réussis, 50 ignorés**.
-- Les quatre premiers tests CPU passent également avec le corps d'origine
-  `a7ecf8b` ; les 12 sorties sampled et leurs compteurs sont identiques.
-- Historique `cycle` : les quatre tests d'orchestration passent. Le snapshot
-  du mode par défaut est exclu de ce contrôle, car il fixe un autre contrat.
-- Compilation toutes features : les quatre tests d'orchestration passent
-  avec leur modèle CPU, ce qui exerce aussi le repli compilé avec Metal,
-  sans exécuter les cycles fusionnés sur un appareil GPU.
+- `cargo build`; three pre-existing warnings in `serve/relay.rs`.
+- Library suite without Metal, features `devtools,serve,stt,tts`:
+  **712 passed, 50 ignored**.
+- The first four CPU tests also pass with the original body `a7ecf8b`; the
+  12 sampled outputs and their counters are identical.
+- `cycle` history: the four orchestration tests pass. The default-mode
+  snapshot is excluded from this check, because it pins a different contract.
+- All-features build: the four orchestration tests pass with their CPU model,
+  which also exercises the fallback compiled with Metal, without running the
+  fused cycles on a GPU device.
 
-## Validation GPU après levée de pause
+## GPU validation after the pause was lifted
 
-Exécution séquentielle sous verrou GPU, sur le code refactorisé, sans élargir
-de tolérance et avec préconditions Metal/modèle réel obligatoires :
+Sequential run under the GPU lock, on the refactored code, with no tolerance
+widened and with mandatory Metal/real-model preconditions:
 
-| Test | Résultat |
+| Test | Result |
 |---|---|
-| `mtp_d1_resident_state_lease_survives_pool_reuse` | Réussi |
-| `mtp_fixed_depths_match_ar_synthetic` | Réussi : profondeurs 1 à 4, acceptations et rejets |
-| `mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once` | Échec ; même assertion sur le binaire d'origine |
-| `mtp_d1_resident_hidden_oracle_matches_ar` | Réussi : 64 tokens identiques à l'AR, états résidents activés/désactivés |
-| `mtp_gpu_block_d2_and_capacity_fallback_without_mutation` | Réussi |
-| `mtp_early_first_token_streams_once_and_stops_real_model` | Réussi |
-| `mtp_sampled_matches_ar_at_low_temperature_real_model` | Réussi |
-| `mtp_stop_sequences_match_ar_real_model` | Réussi : 33 positions, défaut/D1/D2/émission différée/lookup/fresh, puis sampled |
+| `mtp_d1_resident_state_lease_survives_pool_reuse` | Pass |
+| `mtp_fixed_depths_match_ar_synthetic` | Pass: depths 1 to 4, acceptances and rejections |
+| `mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once` | Fail; same assertion on the original binary |
+| `mtp_d1_resident_hidden_oracle_matches_ar` | Pass: 64 tokens identical to AR, resident states on/off |
+| `mtp_gpu_block_d2_and_capacity_fallback_without_mutation` | Pass |
+| `mtp_early_first_token_streams_once_and_stops_real_model` | Pass |
+| `mtp_sampled_matches_ar_at_low_temperature_real_model` | Pass |
+| `mtp_stop_sequences_match_ar_real_model` | Pass: 33 positions, default/D1/D2/deferred emission/lookup/fresh, then sampled |
 
-L'oracle D1 vérifie 33 propositions, 30 acceptations et trois rejets, avec les
-transferts hidden attendus : `(66, 33)` désactivé et `(0, 1)` activé. Les
-oracles réels utilisent le 27B 4-bit local. Le chargeur émet un avertissement
-de regex de pré-tokenizer ; aucun asset n'a été changé.
+The D1 oracle checks 33 proposals, 30 acceptances and three rejections, with
+the expected hidden transfers: `(66, 33)` off and `(0, 1)` on. The real oracles
+use the local 4-bit 27B. The loader emits a pre-tokenizer regex warning; no
+asset was changed.
 
-Empreintes du binaire et des sources, réglages, résultats et contrôle de
-référence : [relevé GPU](data/mtp-gpu-validation-2026-12-01.json). Aucun test
-n'est passé par un retour de précondition manquante. Le bilan reste **sept
-réussites et un échec**, pas une validation complète du repli bf16.
+Fingerprints of the binary and sources, settings, results and reference check:
+[GPU record](data/mtp-gpu-validation-2026-12-01.json). No test passed through a
+missing-precondition return. The summary stays at **seven passes and one
+failure**, not a complete validation of the bf16 fallback.
 
-Ces exécutions vérifient la correction. Elles ne mesurent pas la non-régression
-de débit de ce refactoring. L'ABBA reg4 est une expérience distincte sur la
-branche du prototype de kernel ; aucune configuration de performance par
-défaut n'est modifiée ici.
+These runs check correctness. They do not measure throughput regression of
+this refactoring. The reg4 ABBA is a separate experiment on the kernel
+prototype branch; no default performance setting is changed here.

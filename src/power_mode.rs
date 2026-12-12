@@ -1,21 +1,21 @@
-//! Mode silencieux (`--power quiet|auto`, `serve.power`), partagé par `serve` et `run`.
+//! Quiet mode (`--power quiet|auto`, `serve.power`), shared by `serve` and `run`.
 //!
-//! Un thread lit chaque seconde la température GPU et la puissance système
-//! par le SMC (IOKit, sans sudo) et règle la part GPU du rapport cyclique
-//! (`set_power_share`, composée par minimum avec `--gpu-share` et le cédage
-//! automatique). Seul le temps change, jamais le calcul : les tokens et le
-//! décodage spéculatif restent ceux du mode par défaut.
+//! A thread reads the GPU temperature and the system power every second
+//! through the SMC (IOKit, no sudo) and sets the GPU share of the duty cycle
+//! (`set_power_share`, combined by minimum with `--gpu-share` and the automatic
+//! yielding). Only timing changes, never the computation: tokens and
+//! speculative decoding stay those of the default mode.
 //!
-//! Loi : au-dessus du seuil de température ou du plafond de puissance moyenne
-//! (fenêtre de [`WINDOW`] s), la part baisse de [`STEP_DOWN`] points ; sous
-//! `seuil - HYST_C` et sous `90 %` du plafond, elle remonte de [`STEP_UP`] ;
-//! entre les deux elle ne bouge pas. Bornes 10..=[`MAX_SHARE`]. Sans aucune
-//! mesure lisible, la part fixe [`FALLBACK_SHARE`] s'applique.
+//! Rule: above the temperature threshold or the mean power cap
+//! (window of [`WINDOW`] s), the share drops by [`STEP_DOWN`] points; below
+//! `threshold - HYST_C` and below `90 %` of the cap, it rises by [`STEP_UP`];
+//! between the two it does not move. Bounds 10..=[`MAX_SHARE`]. With no
+//! readable measurement, the fixed share [`FALLBACK_SHARE`] applies.
 //!
-//! Capteurs (lus à la mesure sur M5 Max, sans sudo) : moyenne des clés SMC
-//! `Tg*` (GPU, la même que `macmon`), `PSTR` (puissance système totale, donc
-//! aussi celle des autres processus) et `F?Ac` (ventilateurs, journal seul).
-//! `auto` n'agit que sur batterie (`IOPSGetTimeRemainingEstimate` ≠ -2).
+//! Sensors (read by measurement on M5 Max, no sudo): mean of the SMC keys
+//! `Tg*` (GPU, the same as `macmon`), `PSTR` (total system power, so it
+//! includes other processes) and `F?Ac` (fans, log only).
+//! `auto` acts on battery only (`IOPSGetTimeRemainingEstimate` != -2).
 
 #![cfg_attr(not(gpu_metal), allow(dead_code))]
 
@@ -23,20 +23,20 @@ use std::collections::VecDeque;
 
 mod guarded;
 
-/// Mode d'alimentation demandé.
+/// Requested power mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Power {
-    /// Comportement historique, aucune régulation.
+    /// Historical behavior, no regulation.
     Default,
-    /// Régulation permanente.
+    /// Permanent regulation.
     Quiet,
-    /// Régulation sur batterie seulement.
+    /// Regulation on battery only.
     Auto,
     /// Early throttling and pause of new submissions.
     Guarded,
 }
 
-/// Réglage du mode silencieux.
+/// Quiet mode setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PowerConfig {
     pub(crate) mode: Power,
@@ -61,9 +61,9 @@ impl PowerConfig {
     }
 }
 
-/// NOTE: calibrés sur M5 Max (27B-4bit, 6 à 13 min de génération, n = 3) :
-/// 55 °C / 30 W garde les ventilateurs à l'arrêt (5,1-5,5 tok/s, 21-25 W) ;
-/// 60 °C / 35 W (7,5 tok/s) et 65 °C / 40 W (9,5 tok/s) les font démarrer.
+/// NOTE: calibrated on M5 Max (27B-4bit, 6 to 13 min of generation, n = 3):
+/// 55 °C / 30 W keeps the fans off (5.1-5.5 tok/s, 21-25 W);
+/// 60 °C / 35 W (7.5 tok/s) and 65 °C / 40 W (9.5 tok/s) make them start.
 pub(crate) const DEFAULT_TEMP_C: f64 = 55.0;
 pub(crate) const DEFAULT_WATTS: f64 = 30.0;
 
@@ -85,12 +85,12 @@ pub(crate) fn parse_mode(value: &str) -> Result<Power, String> {
         "auto" => Ok(Power::Auto),
         "guarded" => Ok(Power::Guarded),
         other => Err(format!(
-            "--power attend default, quiet, auto ou guarded, reçu {other}"
+            "--power expects default, quiet, auto or guarded, got {other}"
         )),
     }
 }
 
-/// Applique `--power`, `--power-temp-c` ou `--power-watts` (CLI `serve` et `run`).
+/// Applies `--power`, `--power-temp-c` or `--power-watts` (CLI `serve` and `run`).
 pub(crate) fn apply_flag(config: &mut PowerConfig, flag: &str, value: &str) -> Result<(), String> {
     match flag {
         "--power" => config.mode = parse_mode(value)?,
@@ -101,38 +101,38 @@ pub(crate) fn apply_flag(config: &mut PowerConfig, flag: &str, value: &str) -> R
     Ok(())
 }
 
-/// Analyse un seuil flottant borné (`--power-temp-c`, `--power-watts`).
+/// Parses a bounded float threshold (`--power-temp-c`, `--power-watts`).
 pub(crate) fn parse_bounded(flag: &str, value: &str, min: f64, max: f64) -> Result<f64, String> {
     value
         .parse::<f64>()
         .ok()
         .filter(|v| (min..=max).contains(v))
-        .ok_or_else(|| format!("{flag} doit être un nombre de {min} à {max}, reçu {value}"))
+        .ok_or_else(|| format!("{flag} must be a number from {min} to {max}, got {value}"))
 }
 
 const MIN_SHARE: u8 = 10;
-/// Plafond en mode silencieux : sous 100, le decode garde le chemin bridé
-/// (le chemin pipeliné, choisi à part 100 en début de requête, ignorerait une
-/// baisse en cours de requête).
+/// Cap in quiet mode: below 100, decode keeps the throttled path
+/// (the pipelined path, chosen apart from 100 at request start, would ignore a
+/// drop during a request).
 const MAX_SHARE: u8 = 90;
 const START_SHARE: u8 = 50;
-/// Part fixe quand aucun capteur n'est lisible.
+/// Fixed share when no sensor is readable.
 const FALLBACK_SHARE: u8 = 25;
 const STEP_DOWN: u8 = 5;
 const STEP_UP: u8 = 1;
 const HYST_C: f64 = 3.0;
 const POWER_MARGIN: f64 = 0.9;
-/// Échantillons de puissance moyennés, un par seconde.
+/// Averaged power samples, one per second.
 const WINDOW: usize = 5;
 
-/// Un relevé des capteurs, `None` si illisible.
+/// One sensor reading, `None` if unreadable.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Reading {
     pub(crate) temp_c: Option<f64>,
     pub(crate) watts: Option<f64>,
 }
 
-/// Régulateur pur, horloge implicite (un appel par seconde).
+/// Pure regulator, implicit clock (one call per second).
 #[derive(Debug)]
 pub(crate) struct Regulator {
     share: u8,
@@ -147,7 +147,7 @@ impl Regulator {
         }
     }
 
-    /// Ajoute un relevé et renvoie la part à appliquer.
+    /// Adds a reading and returns the share to apply.
     pub(crate) fn push(&mut self, config: PowerConfig, reading: Reading) -> u8 {
         match reading.watts {
             Some(watts) => {
@@ -159,7 +159,7 @@ impl Regulator {
             None => self.watts.clear(),
         }
         if reading.temp_c.is_none() && reading.watts.is_none() {
-            // La reprise repart de la part de repli, jamais d'une part périmée.
+            // Resuming starts from the fallback share, never from a stale share.
             self.share = FALLBACK_SHARE;
             return self.share;
         }
@@ -183,13 +183,13 @@ impl Regulator {
     }
 }
 
-/// Lance le thread du mode silencieux ; sans effet en mode `default`.
+/// Starts the quiet mode thread; no effect in `default` mode.
 pub(crate) fn spawn(config: PowerConfig) {
     if config.mode == Power::Default {
         return;
     }
     if !saragossa::runtime_flags::power_quiet_enabled() {
-        eprintln!("saragossa power: SARAGOSSA_RUST_POWER_QUIET=0, mode silencieux ignoré");
+        eprintln!("saragossa power: SARAGOSSA_RUST_POWER_QUIET=0, quiet mode ignored");
         return;
     }
     #[cfg(gpu_metal)]
@@ -202,17 +202,17 @@ pub(crate) fn spawn(config: PowerConfig) {
             .name("power-quiet".into())
             .spawn(move || sensors::run(config));
         if let Err(error) = spawned {
-            eprintln!("saragossa power: thread non lancé: {error}");
+            eprintln!("saragossa power: thread not started: {error}");
         }
     }
     #[cfg(not(gpu_metal))]
-    eprintln!("saragossa power: ignoré hors Metal");
+    eprintln!("saragossa power: ignored outside Metal");
 }
 
 #[cfg(gpu_metal)]
 #[allow(
     unsafe_code,
-    reason = "FFI IOKit : lecture des clés SMC et de la source d'alimentation"
+    reason = "FFI IOKit: reads the SMC keys and the power source"
 )]
 mod sensors {
     use super::{Power, PowerConfig, Reading, Regulator};
@@ -237,7 +237,7 @@ mod sensors {
         fn IOPSGetTimeRemainingEstimate() -> f64;
     }
 
-    /// `SMCKeyData_t` du noyau, 80 octets.
+    /// Kernel `SMCKeyData_t`, 80 bytes.
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct KeyData {
@@ -246,7 +246,7 @@ mod sensors {
         p_limit: [u32; 4],
         data_size: u32,
         data_type: u32,
-        /// `dataAttributes` et le remplissage de la structure `keyInfo` en C.
+        /// `dataAttributes` and the padding of the `keyInfo` structure in C.
         data_attributes: [u8; 4],
         result: u8,
         status: u8,
@@ -271,15 +271,15 @@ mod sensors {
 
     impl Drop for Smc {
         fn drop(&mut self) {
-            // SAFETY: `connect` vient d'un IOServiceOpen réussi, fermé une fois.
+            // SAFETY: `connect` comes from a successful IOServiceOpen, closed once.
             unsafe { IOServiceClose(self.connect) };
         }
     }
 
     impl Smc {
         fn open() -> Option<Self> {
-            // SAFETY: nom C statique ; le dictionnaire est consommé par l'appel
-            // suivant, le service relâché après ouverture.
+            // SAFETY: static C name; the dictionary is consumed by the next
+            // call, the service released after opening.
             let connect = unsafe {
                 let matching = IOServiceMatching(c"AppleSMC".as_ptr());
                 if matching.is_null() {
@@ -314,7 +314,7 @@ mod sensors {
                     continue;
                 };
                 let name = key.to_be_bytes();
-                // Type seul : un ventilateur arrêté lit 0 et doit rester suivi.
+                // Type only: a stopped fan reads 0 and must stay tracked.
                 if name.starts_with(b"Tg") && smc.is_float(key) {
                     smc.gpu_keys.push(key);
                 } else if name[0] == b'F' && &name[2..] == b"Ac" && smc.is_float(key) {
@@ -354,7 +354,7 @@ mod sensors {
                 .is_some_and(|info| info.data_type == FLT && info.data_size == 4)
         }
 
-        /// Octets d'une clé de type `expected`, `None` sinon.
+        /// Bytes of a key of type `expected`, `None` otherwise.
         fn read_raw(&self, key: u32, expected: u32) -> Option<[u8; 32]> {
             let info = self.info(key)?;
             if info.data_type != expected || info.data_size > 32 {
@@ -369,7 +369,7 @@ mod sensors {
             Some(out.bytes)
         }
 
-        /// Flottant `flt ` (petit-boutiste sur Apple Silicon), fini et positif.
+        /// `flt ` float (little-endian on Apple Silicon), finite and positive.
         fn read_f32(&self, key: u32) -> Option<f64> {
             let bytes = self.read_raw(key, FLT)?;
             let value = f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
@@ -389,15 +389,15 @@ mod sensors {
         }
 
         fn fan_rpm(&self) -> Option<f64> {
-            // NOTE: `read_f32` écarte 0 (ventilateur arrêté) : il compte pour 0.
+            // NOTE: `read_f32` rejects 0 (stopped fan): it counts as 0.
             let rpm: f64 = self.fan_keys.iter().filter_map(|&k| self.read_f32(k)).sum();
             (!self.fan_keys.is_empty()).then_some(rpm)
         }
     }
 
     fn on_ac() -> bool {
-        // SAFETY: fonction C sans argument ni état partagé côté appelant.
-        // -2 = kIOPSTimeRemainingUnlimited (secteur, ou Mac sans batterie).
+        // SAFETY: C function with no argument and no shared state on the caller side.
+        // -2 = kIOPSTimeRemainingUnlimited (mains power, or a Mac without a battery).
         unsafe { IOPSGetTimeRemainingEstimate() == -2.0 }
     }
 
@@ -409,7 +409,7 @@ mod sensors {
         }
         match &smc {
             Some(smc) => eprintln!(
-                "saragossa power: mode {:?}, GPU ≤ {} °C, système ≤ {:?} W ({} capteurs GPU, {} ventilateurs)",
+                "saragossa power: mode {:?}, GPU <= {} °C, system <= {:?} W ({} GPU sensors, {} fans)",
                 config.mode,
                 config.temp_c,
                 config.cap_watts(),
@@ -435,7 +435,7 @@ mod sensors {
             if logged.is_none_or(|last| last.abs_diff(share) >= 10) {
                 let reading = smc.as_ref().map(Smc::reading).unwrap_or_default();
                 eprintln!(
-                    "saragossa power: part {share} % (GPU {:?} °C, système {:?} W, ventilateurs {:?} tr/min)",
+                    "saragossa power: share {share} % (GPU {:?} °C, system {:?} W, fans {:?} rpm)",
                     reading.temp_c.map(|t| t.round()),
                     reading.watts.map(|w| w.round()),
                     smc.as_ref().and_then(Smc::fan_rpm).map(|r| r.round())
@@ -516,12 +516,12 @@ mod sensors {
 
     /// Sonde manuelle : `cargo test --bin saragossa smc_reads -- --ignored --nocapture`.
     #[test]
-    #[ignore = "lit le SMC de la machine hôte"]
+    #[ignore = "reads the SMC of the host machine"]
     fn smc_reads_gpu_temperature_and_power() {
-        let smc = Smc::open().expect("SMC ouvrable sans sudo");
+        let smc = Smc::open().expect("SMC openable without sudo");
         let reading = smc.reading();
         eprintln!(
-            "{} clés Tg, {} ventilateurs : {reading:?}, {:?} tr/min, secteur {}",
+            "{} Tg keys, {} fans: {reading:?}, {:?} rpm, mains {}",
             smc.gpu_keys.len(),
             smc.fan_keys.len(),
             smc.fan_rpm(),
@@ -552,7 +552,7 @@ mod tests {
             r.push(QUIET, reading(Some(60.0), None)),
             START_SHARE - STEP_DOWN
         );
-        // Bande d'hystérésis : 52 < 54 < 55, la part ne bouge pas.
+        // Hysteresis band: 52 < 54 < 55, the share does not move.
         assert_eq!(
             r.push(QUIET, reading(Some(54.0), None)),
             START_SHARE - STEP_DOWN
@@ -574,14 +574,14 @@ mod tests {
             r.push(QUIET, reading(Some(40.0), Some(10.0)));
         }
         assert_eq!(r.push(QUIET, reading(Some(40.0), Some(10.0))), MAX_SHARE);
-        // Calibration mesurée : changer ces défauts exige une nouvelle mesure.
+        // Measured calibration: changing these defaults requires a new measurement.
         assert_eq!((DEFAULT_TEMP_C, DEFAULT_WATTS), (55.0, 30.0));
     }
 
     #[test]
     fn power_is_averaged_over_the_window() {
         let mut r = Regulator::new();
-        // Un pic isolé de 40 W dans une fenêtre à 20 W : moyenne 24 W < 27 W.
+        // An isolated 40 W spike in a 20 W window: mean 24 W < 27 W.
         for watts in [20.0, 20.0, 20.0, 20.0] {
             r.push(QUIET, reading(None, Some(watts)));
         }

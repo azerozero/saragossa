@@ -1,4 +1,4 @@
-//! REPL chat direct pour `saragossa run`.
+//! Direct chat REPL for `saragossa run`.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -13,7 +13,7 @@ use crate::serve::error::ServeError;
 use crate::serve::streaming::{CompletionStreamEvent, StreamingTextDetokenizer};
 use crate::{cli_error, load_decoder_with_runtime, next_value, CliResult, RuntimeKind};
 
-/// Lance le REPL interactif.
+/// Starts the interactive REPL.
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let Some(args) = RunArgs::parse(args)? else {
         print_run_help();
@@ -45,8 +45,8 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     run_repl_once(&mut reader, &mut writer, &mut generator)
 }
 
-/// REPL Olala : session résidente Metal, seul le canal `final` est affiché
-/// et gardé dans l'historique.
+/// Olala REPL: resident Metal session, only the `final` channel is displayed
+/// and kept in the history.
 #[cfg(gpu_metal)]
 mod olala {
     use std::io::Write;
@@ -130,7 +130,7 @@ mod olala {
 
 fn print_run_help() {
     println!(
-        "Usage: saragossa run <chemin|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W]\n\nCtrl-D quitte le REPL. HF_TOKEN ou HUGGING_FACE_HUB_TOKEN est requis pour les modèles gated."
+        "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W]\n\nCtrl-D quits the REPL. HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
     );
 }
 
@@ -211,11 +211,11 @@ impl RunArgs {
                         .map_err(cli_error)?;
                 }
                 other if other.starts_with('-') => {
-                    return Err(cli_error(format!("argument run inconnu: {other}")));
+                    return Err(cli_error(format!("unknown run argument: {other}")));
                 }
                 other => {
                     if model.replace(other.to_string()).is_some() {
-                        return Err(cli_error("saragossa run accepte un seul modèle"));
+                        return Err(cli_error("saragossa run accepts a single model"));
                     }
                 }
             }
@@ -225,14 +225,14 @@ impl RunArgs {
             return Ok(None);
         };
         if max_tokens == 0 {
-            return Err(cli_error("--max-tokens doit être > 0"));
+            return Err(cli_error("--max-tokens must be > 0"));
         }
         if !temperature.is_finite() || temperature < 0.0 {
-            return Err(cli_error("--temperature doit être un flottant positif"));
+            return Err(cli_error("--temperature must be a positive float"));
         }
         if let Some(top_p) = top_p {
             if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) || top_p <= 0.0 {
-                return Err(cli_error("--top-p doit être dans ]0, 1]"));
+                return Err(cli_error("--top-p must be in ]0, 1]"));
             }
         }
         Ok(Some(Self {
@@ -251,7 +251,7 @@ impl RunArgs {
 }
 
 pub(super) trait ChatTurnGenerator {
-    /// Génère un tour assistant en streamant les deltas dans `writer`.
+    /// Generates an assistant turn, streaming the deltas into `writer`.
     fn generate_turn(
         &mut self,
         history: &[ChatTemplateMessage],
@@ -259,7 +259,7 @@ pub(super) trait ChatTurnGenerator {
     ) -> CliResult<String>;
 }
 
-/// Exécute une session REPL sur des flux injectables.
+/// Runs a REPL session on injectable streams.
 pub(super) fn run_repl_once<R, W, G>(
     reader: &mut R,
     writer: &mut W,
@@ -288,9 +288,9 @@ where
         let assistant = match generator.generate_turn(&history, writer) {
             Ok(assistant) => assistant,
             Err(error) => {
-                // Une erreur récupérable sur un tour ne doit pas abattre la
-                // session : on l'affiche et on retire le message user resté
-                // sans réponse (sinon l'historique porterait un tour dépareillé).
+                // A recoverable error on a turn must not bring down the
+                // session: print it and remove the user message left
+                // unanswered (otherwise the history would carry an unpaired turn).
                 history.pop();
                 writeln!(writer, "\nerreur: {error}")?;
                 writer.flush()?;
@@ -332,7 +332,7 @@ impl ReplModel {
                 .into_iter()
                 .map(|id| {
                     usize::try_from(id)
-                        .map_err(|_| cli_error(format!("token warmup hors plage: {id}")))
+                        .map_err(|_| cli_error(format!("warmup token out of range: {id}")))
                 })
                 .collect::<CliResult<Vec<_>>>()?;
             if !prompt.is_empty() {
@@ -380,7 +380,7 @@ impl ChatTurnGenerator for ReplModel {
     ) -> CliResult<String> {
         let prompt_ids = encode_chat_prompt(&self.assets, history)?;
         if prompt_ids.is_empty() {
-            return Err(cli_error("prompt token vide"));
+            return Err(cli_error("empty prompt token"));
         }
         let stop_texts = Vec::new();
         let mut detokenizer =
@@ -394,7 +394,7 @@ impl ChatTurnGenerator for ReplModel {
                 if let CompletionStreamEvent::Delta(delta) = event {
                     writer
                         .write_all(delta.as_bytes())
-                        .map_err(|source| ServeError::io("écriture stdout", source))?;
+                        .map_err(|source| ServeError::io("writing stdout", source))?;
                     writer
                         .flush()
                         .map_err(|source| ServeError::io("flush stdout", source))?;
@@ -409,7 +409,7 @@ impl ChatTurnGenerator for ReplModel {
                 }
             }
         };
-        // Le REPL n'active le MTP qu'en greedy (cf. `load`) : pas d'échantillonné.
+        // The REPL enables MTP only in greedy (see `load`): no sampled mode.
         let tokens = if self.mtp_active && crate::serve::mtp::supports_options(&self.options, false)
         {
             self.decoder
@@ -431,9 +431,9 @@ impl ChatTurnGenerator for ReplModel {
                 )?
                 .tokens
         } else {
-            // Prefill via le cache de préfixe : chaque tour prolonge le prompt du
-            // tour précédent, qui n'est donc pas recalculé (et la réserve de
-            // génération est passée au prefill pour que l'arène l'adopte).
+            // Prefill through the prefix cache: each turn extends the previous
+            // turn's prompt, which is therefore not recomputed (and the
+            // generation reserve is passed to prefill so the arena adopts it).
             self.decoder
                 .generate_greedy_streaming_with_options(
                     &prompt_ids,
@@ -450,7 +450,8 @@ impl ChatTurnGenerator for ReplModel {
             .iter()
             .copied()
             .map(|id| {
-                u32::try_from(id).map_err(|_| cli_error(format!("token généré hors plage: {id}")))
+                u32::try_from(id)
+                    .map_err(|_| cli_error(format!("generated token out of range: {id}")))
             })
             .collect::<CliResult<Vec<_>>>()?;
         let decoded = strip_empty_think(self.assets.decode_tokens(&generated, true)?);
@@ -458,7 +459,7 @@ impl ChatTurnGenerator for ReplModel {
             if let CompletionStreamEvent::Delta(delta) = event {
                 writer
                     .write_all(delta.as_bytes())
-                    .map_err(|source| ServeError::io("écriture stdout", source))?;
+                    .map_err(|source| ServeError::io("writing stdout", source))?;
             }
             Ok(())
         })?;
@@ -501,7 +502,9 @@ fn encode_chat_prompt(
         assets.encode_prompt(&rendered)?
     };
     ids.into_iter()
-        .map(|id| usize::try_from(id).map_err(|_| cli_error(format!("token id hors plage: {id}"))))
+        .map(|id| {
+            usize::try_from(id).map_err(|_| cli_error(format!("token id out of range: {id}")))
+        })
         .collect()
 }
 
@@ -541,7 +544,7 @@ mod tests {
         let mut generator = FakeGenerator::default();
 
         run_repl_once(&mut reader, &mut writer, &mut generator)
-            .expect("invariant: REPL fake valide");
+            .expect("invariant: valid REPL fake");
 
         assert_eq!(generator.prompts.len(), 2);
         assert_eq!(generator.prompts[0][0].role, "user");
@@ -553,14 +556,14 @@ mod tests {
             Some("réponse 1")
         );
         assert_eq!(
-            String::from_utf8(writer).expect("invariant: sortie UTF-8"),
+            String::from_utf8(writer).expect("invariant: UTF-8 output"),
             "> réponse 1\n> réponse 2\n> "
         );
     }
 
     #[test]
     fn run_args_without_model_requests_help() {
-        let args = RunArgs::parse(Vec::<String>::new()).expect("invariant: parse sans args");
+        let args = RunArgs::parse(Vec::<String>::new()).expect("invariant: parse without args");
         assert!(args.is_none());
     }
 }

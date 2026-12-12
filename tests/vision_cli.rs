@@ -7,11 +7,11 @@ fn vision_cli_refuses_media_before_loading_a_model() {
         let output = Command::new(env!("CARGO_BIN_EXE_saragossa"))
             .args(["run", "unused", flag, "unused"])
             .output()
-            .expect("invariant: binaire construit");
+            .expect("invariant: binary built");
         assert_eq!(output.status.code(), Some(2));
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
-            error.contains(&format!("argument run inconnu: {flag}")),
+            error.contains(&format!("unknown run argument: {flag}")),
             "{error}"
         );
     }

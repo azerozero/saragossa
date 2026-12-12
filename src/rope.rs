@@ -1,7 +1,7 @@
-//! Fréquences RoPE communes aux références CPU et aux kernels Metal.
+//! RoPE frequencies shared by the CPU references and the Metal kernels.
 
-/// Sélection HF entrelacée [11, 11, 10] : la dernière paire (31) est H.
-/// L'entrelacement porte sur les axes, la rotation reste rotate-half.
+/// Interleaved HF selection [11, 11, 10]: the last pair (31) is H.
+/// Interleaving applies to the axes; the rotation stays rotate-half.
 pub(crate) fn mrope_axis(pair: usize) -> usize {
     match pair % 3 {
         1 if pair < 33 => 1,
@@ -19,7 +19,7 @@ pub(crate) fn apply_mrope(
     let (rows, width) = input.as_matrix()?;
     if head_dim != 256 || heads.checked_mul(head_dim) != Some(width) || rows != positions.len() {
         return Err(crate::InferError::Dimension(
-            "M-RoPE: géométrie Qwen incompatible".into(),
+            "M-RoPE: incompatible Qwen geometry".into(),
         ));
     }
     let frequencies = inv_freq(64, 10_000_000.0);
@@ -39,34 +39,34 @@ pub(crate) fn apply_mrope(
     crate::Tensor::from_vec(input.shape().to_vec(), output)
 }
 
-/// Calcule en f32 `1 / θ^(2p/frequency_dim)`, comme transformers.
+/// Computes `1 / θ^(2p/frequency_dim)` in f32, like transformers.
 ///
-/// Le dénominateur peut dépasser la largeur rotée (Gemma global) : les
-/// appelants ne consomment alors que le début du vecteur. Une dimension nulle
-/// produit un vecteur vide pour les couches NoPE.
+/// The denominator may exceed the rotated width (global Gemma): callers
+/// then consume only the start of the vector. A zero dimension
+/// produces an empty vector for NoPE layers.
 pub(crate) fn inv_freq(frequency_dim: usize, theta: f32) -> Vec<f32> {
     (0..frequency_dim / 2)
         .map(|pair| 1.0 / theta.powf((2 * pair) as f32 / frequency_dim as f32))
         .collect()
 }
 
-/// Paramètres du `rope_scaling` de type `llama3` (Llama 3.1, 3.2, 3.3).
+/// Parameters of the `llama3` `rope_scaling` type (Llama 3.1, 3.2, 3.3).
 ///
-/// Ils ne changent que la table des fréquences : les positions restent brutes.
+/// They change only the frequency table: positions stay raw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Llama3RopeScaling {
-    /// Facteur d'étirement des basses fréquences.
+    /// Stretch factor of the low frequencies.
     pub factor: f32,
-    /// Facteur fixant la longueur d'onde basse (`contexte / low`).
+    /// Factor setting the low wavelength (`context / low`).
     pub low_freq_factor: f32,
-    /// Facteur fixant la longueur d'onde haute (`contexte / high`).
+    /// Factor setting the high wavelength (`context / high`).
     pub high_freq_factor: f32,
-    /// Contexte d'entraînement d'origine.
+    /// Original training context.
     pub original_max_position_embeddings: f32,
 }
 
 impl Llama3RopeScaling {
-    /// Clé exacte des caches de fréquences et de rotations.
+    /// Exact key of the frequency and rotation caches.
     pub(crate) fn key(self) -> [u32; 4] {
         [
             self.factor.to_bits(),
@@ -77,12 +77,12 @@ impl Llama3RopeScaling {
     }
 }
 
-/// Table des fréquences d'une couche, avec le scaling `llama3` éventuel.
+/// Frequency table of a layer, with the optional `llama3` scaling.
 ///
-/// Sans scaling, renvoie exactement [`inv_freq`]. Avec scaling, suit en f32
-/// l'ordre des opérations de `_compute_llama3_parameters` de transformers :
-/// les longueurs d'onde courtes restent, les longues sont divisées par
-/// `factor`, l'entre-deux est interpolé.
+/// Without scaling, returns exactly [`inv_freq`]. With scaling, follows in f32
+/// the operation order of transformers' `_compute_llama3_parameters`:
+/// short wavelengths stay, long ones are divided by
+/// `factor`, the in-between is interpolated.
 pub(crate) fn inv_freq_scaled(
     frequency_dim: usize,
     theta: f32,
@@ -91,9 +91,9 @@ pub(crate) fn inv_freq_scaled(
     let Some(scaling) = scaling else {
         return inv_freq(frequency_dim, theta);
     };
-    // NOTE: `powf` f32 de la libm s'écarte de 1 à 2 ulp du `pow` de torch
-    // (paires 3 et 16 en d64) ; la puissance f64 arrondie en f32 retrouve ses
-    // bits. La table par défaut garde `powf` pour l'identité des autres modèles.
+    // NOTE: the libm f32 `powf` is off by 1 to 2 ulp from torch's `pow`
+    // (pairs 3 and 16 at d64); the f64 power rounded to f32 recovers its
+    // bits. The default table keeps `powf` for the identity of the other models.
     let base = (0..frequency_dim / 2).map(|pair| {
         let exponent = (2 * pair) as f32 / frequency_dim as f32;
         1.0 / f64::from(theta).powf(f64::from(exponent)) as f32
@@ -101,7 +101,7 @@ pub(crate) fn inv_freq_scaled(
     let old_context = scaling.original_max_position_embeddings;
     let low_freq_wavelen = old_context / scaling.low_freq_factor;
     let high_freq_wavelen = old_context / scaling.high_freq_factor;
-    // NOTE: transformers convertit le scalaire Python 2π en f32 avant la division.
+    // NOTE: transformers converts the Python scalar 2π to f32 before the division.
     let two_pi = (2.0 * std::f64::consts::PI) as f32;
     base.map(|frequency| {
         let wavelen = two_pi / frequency;
@@ -133,9 +133,9 @@ mod tests {
         }
     }
 
-    /// Bits f32 de `ROPE_INIT_FUNCTIONS["llama3"]` de transformers 5.22.2
-    /// (torch 2.15.0, CPU), θ = 500 000 : Llama 3.2 1B (d64, ×32) puis
-    /// Llama 3.2 3B / 3.1 8B (d128, ×8). Script : tools/goldens/rope_llama3.py.
+    /// f32 bits of `ROPE_INIT_FUNCTIONS["llama3"]` from transformers 5.22.2
+    /// (torch 2.15.0, CPU), θ = 500 000: Llama 3.2 1B (d64, x32) then
+    /// Llama 3.2 3B / 3.1 8B (d128, x8). Script: tools/goldens/rope_llama3.py.
     const TRANSFORMERS_D64_X32: [u32; 32] = [
         0x3f800000, 0x3f29e1c6, 0x3ee177bc, 0x3e959ee3, 0x3e4693b0, 0x3e03c6a0, 0x3daee4ad,
         0x3d681e67, 0x3d1a08c8, 0x3ccc6f49, 0x3c87a9c3, 0x3c340d6d, 0x3beef74f, 0x3b9e9402,
@@ -191,10 +191,10 @@ mod tests {
     }
 }
 
-/// Oracle de test indépendant de la table de production, d'après le contrat
-/// MLX ProportionalRoPE : rotation sur `rotation_dim`, fréquences infinies
-/// (angle nul) après les `rotated_dims / 2` premières paires. Pour Qwen,
-/// `rotation_dim = rotated_dims` et la queue est concaténée inchangée.
+/// Test oracle independent of the production table, following the
+/// MLX ProportionalRoPE contract: rotation over `rotation_dim`, infinite frequencies
+/// (zero angle) after the first `rotated_dims / 2` pairs. For Qwen,
+/// `rotation_dim = rotated_dims` and the tail is concatenated unchanged.
 #[cfg(test)]
 pub(crate) fn reference_rotate_half(
     input: &[f32],
@@ -231,7 +231,7 @@ fn proportional_oracle_matches_mlx_basis_and_inactive_coordinates() {
     let out = reference_rotate_half(&input, 128, 512, 1_000_000.0, 1);
     assert_eq!(&out[64..256], &input[64..256]);
     assert_eq!(&out[320..512], &input[320..512]);
-    // Calcul f64 direct : vérifie aussi le dénominateur, loin de la paire 0.
+    // Direct f64 computation: also checks the denominator, far from pair 0.
     for i in [1, 31, 63] {
         let angle = 10_f64.powf(6.0 * (-2.0 * i as f64 / 512.0));
         let expected = f64::from(input[i]) * angle.cos() - f64::from(input[i + 256]) * angle.sin();

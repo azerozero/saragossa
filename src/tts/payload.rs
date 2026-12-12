@@ -65,7 +65,7 @@ impl SafetensorPayload {
         if header_len == 0 || header_len > 128 * 1024 * 1024 {
             return Err(InferError::SafetensorsHeader {
                 path: path.to_path_buf(),
-                message: format!("taille header invalide: {header_len}"),
+                message: format!("invalid header size: {header_len}"),
             });
         }
         let header_len_usize =

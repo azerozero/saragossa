@@ -203,7 +203,7 @@ fn quantized_base_target_is_refused() {
         &DecoderLoadContext::cpu().with_lora(&adapter),
     )
     .expect_err("quantized base refused");
-    assert!(error.to_string().contains("quantifiée"), "{error}");
+    assert!(error.to_string().contains("quantized"), "{error}");
 }
 
 /// THX-02 thinker adapter (r = 32, alpha = 32) on its bf16 base: each

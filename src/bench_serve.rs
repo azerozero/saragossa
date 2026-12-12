@@ -689,7 +689,7 @@ fn synthetic_prompt(target_words: usize, index: usize) -> String {
     for offset in 0..target_words {
         let word = words
             .get((index + offset) % words.len())
-            .expect("invariant: vocabulaire non vide");
+            .expect("invariant: non-empty vocabulary");
         parts.push((*word).to_string());
     }
     parts.join(" ")
@@ -755,7 +755,7 @@ fn normalize_tcp_addr(value: &str) -> BenchResult<String> {
         .trim();
     if addr.is_empty() || !addr.contains(':') {
         return Err(BenchServeError::new(
-            "--url attend une adresse 127.0.0.1:PORT",
+            "--url expects an address like 127.0.0.1:PORT",
         ));
     }
     Ok(addr.to_string())

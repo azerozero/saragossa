@@ -1,5 +1,5 @@
-//! Sous-commandes `paired` et `kl-eval` de la chaîne de quantification
-//! (portages de `tools/quant/paired.py` et `tools/quant/kl_eval.py`).
+//! `paired` and `kl-eval` subcommands of the quantization chain
+//! (ports of `tools/quant/paired.py` and `tools/quant/kl_eval.py`).
 
 use std::path::PathBuf;
 
@@ -8,8 +8,8 @@ use saragossa::ModelAssets;
 
 use crate::{cli_error, load_decoder_with_runtime, CliResult, RuntimeKind};
 
-const PAIRED_USAGE: &str = "usage: saragossa paired diff <candidat.json> <référence.json> [--metric kl_mean]\n       saragossa paired factorial <A0F0.json> <A0F1.json> <A1F0.json> <A1F1.json> [--metric kl_mean]";
-const KL_USAGE: &str = "usage: saragossa kl-eval --reference <modèle bf16> --candidate <modèle quantifié> [--prompts <fichier>] [--backend cpu|metal]";
+const PAIRED_USAGE: &str = "usage: saragossa paired diff <candidate.json> <reference.json> [--metric kl_mean]\n       saragossa paired factorial <A0F0.json> <A0F1.json> <A1F0.json> <A1F1.json> [--metric kl_mean]";
+const KL_USAGE: &str = "usage: saragossa kl-eval --reference <bf16 model> --candidate <quantized model> [--prompts <file>] [--backend cpu|metal]";
 
 pub(crate) fn run_paired(args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut metric = "kl_mean".to_string();
@@ -18,9 +18,9 @@ pub(crate) fn run_paired(args: impl Iterator<Item = String>) -> CliResult<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--metric" => {
-                metric = args.next().ok_or_else(|| {
-                    cli_error(format!("--metric attend une valeur\n{PAIRED_USAGE}"))
-                })?
+                metric = args
+                    .next()
+                    .ok_or_else(|| cli_error(format!("--metric expects a value\n{PAIRED_USAGE}")))?
             }
             "--help" | "-h" => {
                 println!("{PAIRED_USAGE}");
@@ -49,7 +49,7 @@ pub(crate) fn run_kl_eval(args: impl Iterator<Item = String>) -> CliResult<()> {
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| {
             args.next()
-                .ok_or_else(|| cli_error(format!("{flag} attend une valeur\n{KL_USAGE}")))
+                .ok_or_else(|| cli_error(format!("{flag} expects a value\n{KL_USAGE}")))
         };
         match arg.as_str() {
             "--reference" => reference = Some(PathBuf::from(value("--reference")?)),
@@ -67,18 +67,18 @@ pub(crate) fn run_kl_eval(args: impl Iterator<Item = String>) -> CliResult<()> {
         reference.ok_or_else(|| cli_error(format!("--reference requis\n{KL_USAGE}")))?;
     let candidate =
         candidate.ok_or_else(|| cli_error(format!("--candidate requis\n{KL_USAGE}")))?;
-    for (label, path) in [("référence", &reference), ("candidat", &candidate)] {
+    for (label, path) in [("reference", &reference), ("candidate", &candidate)] {
         if !path.is_dir() {
             return Err(cli_error(format!(
-                "modèle {label} introuvable: {}",
+                "{label} model not found: {}",
                 path.display()
             )));
         }
     }
     let prompts = kl_eval::load_prompts(prompts.as_deref())?;
-    // Seuls les logits de la référence restent en mémoire (4·V·ΣT octets) ;
-    // ceux du candidat sont comparés puis libérés prompt par prompt.
-    println!("[1/2] forward référence {}...", reference.display());
+    // Only the reference logits stay in memory (4·V·ΣT bytes);
+    // the candidate logits are compared, then freed prompt by prompt.
+    println!("[1/2] forward reference {}...", reference.display());
     let mut reference_logits = Vec::with_capacity(prompts.len());
     for_each_logits(&reference, &prompts, backend, |_, logits| {
         reference_logits.push(logits);
@@ -99,13 +99,15 @@ pub(crate) fn run_kl_eval(args: impl Iterator<Item = String>) -> CliResult<()> {
         mean(&divergences),
         mean(&agreements)
     );
-    println!("repères: KL < 0,05 excellent, < 0,15 bon, > 0,3 dégradé ; accord_top1 > 0,95 quasi-sans-perte");
+    println!(
+        "guide: KL < 0.05 excellent, < 0.15 good, > 0.3 degraded; accord_top1 > 0.95 near-lossless"
+    );
     Ok(())
 }
 
-/// Logits `[T, V]` de chaque prompt, passés à `visit` dans l'ordre ; le
-/// modèle est libéré avant le suivant : un bf16 de 27B et son quantifié ne
-/// tiennent pas ensemble en mémoire.
+/// Logits `[T, V]` of each prompt, passed to `visit` in order; the
+/// model is freed before the next one: a 27B bf16 and its quantized
+/// version do not fit in memory together.
 fn for_each_logits(
     model_dir: &std::path::Path,
     prompts: &[String],
@@ -115,7 +117,7 @@ fn for_each_logits(
     let assets = ModelAssets::load_local(model_dir)?;
     let decoder = load_decoder_with_runtime(&assets, backend)?;
     for (index, prompt) in prompts.iter().enumerate() {
-        // Comme `tokenizer.encode` de mlx-lm : tokens spéciaux (BOS) inclus.
+        // Like mlx-lm `tokenizer.encode`: special tokens (BOS) included.
         let ids: Vec<usize> = assets
             .encode_prompt_with_special(prompt)?
             .into_iter()

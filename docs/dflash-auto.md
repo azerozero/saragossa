@@ -18,7 +18,7 @@ ignored and the log says so. The drafter is only reachable through the MTP
 path: an active MTP head is required (`mtp.safetensors`, or
 `SARAGOSSA_RUST_MTP_SIDECAR` for a MoE trunk).
 
-At startup, one line explains the chosen decoding: `MTP : tête embarquée`,
-`DFlash : drafter <chemin> (sous-dossier du modèle)`, or `aucun drafter DFlash :
-décodage MTP/AR, gain possible avec …`. `saragossa doctor` (`CONSEILS` section)
+At startup, one line explains the chosen decoding: an embedded MTP head, a DFlash
+drafter with its path, or no DFlash drafter (MTP/AR decoding, with the
+command that would add one). `saragossa doctor` (advice section)
 reports an unquantized model and a missing drafter, with the command to run.

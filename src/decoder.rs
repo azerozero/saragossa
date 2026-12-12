@@ -1,4 +1,4 @@
-//! Décodeur causal, cache KV et orchestration CPU/GPU du modèle.
+//! Causal decoder, KV cache and CPU/GPU orchestration of the model.
 
 #[cfg(gpu_metal)]
 use crate::decode_resident::{
@@ -72,7 +72,7 @@ pub(crate) use resident::tts_codebooks::TtsCodebookWeights;
 use self::flags::*;
 pub(in crate::decoder) use self::loading::*;
 
-/// Force le decode résident complet sur les couches linéaires du processus.
+/// Forces the full resident decode on the process's linear layers.
 pub fn force_resident_full_linear_decode() {
     flags::force_resident_full_linear_decode();
 }
@@ -80,7 +80,7 @@ pub fn force_resident_full_linear_decode() {
 #[cfg(test)]
 mod flint_oracle_tests;
 
-/// Compte les pas encodés par le decode résident complet (tests flint).
+/// Counts the steps encoded by the full resident decode (flint tests).
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn resident_decode_steps_for_test() -> usize {
     resident::RESIDENT_DECODE_STEPS.with(std::cell::Cell::get)
@@ -97,35 +97,35 @@ mod qwen35_oracles;
 mod tests;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-/// Sélectionne l'appariement des dimensions tournées par le RoPE.
+/// Selects how the rotated dimensions are paired by RoPE.
 ///
-/// NOTE: La convention du moteur est `Halves` (« rotate-half », le
-/// `traditional=false` de mlx) : c'est celle des checkpoints Qwen, Llama,
-/// Mistral et Gemma — le moteur appliquait historiquement `Interleaved`,
-/// divergeant de mlx_lm sur tous les modèles. `Interleaved` est conservé
-/// comme référence de test et levier de diagnostic ; les kernels Metal
-/// résidents n'implémentent QUE `Halves` (gates en amont).
+/// NOTE: The engine convention is `Halves` ("rotate-half", mlx's
+/// `traditional=false`): it is the one used by the Qwen, Llama,
+/// Mistral and Gemma checkpoints. The engine used to apply `Interleaved`,
+/// which diverged from mlx_lm on every model. `Interleaved` is kept
+/// as a test reference and a diagnostic lever; the resident Metal kernels
+/// implement ONLY `Halves` (gated upstream).
 pub enum RopeStyle {
-    /// Tourne les moitiés `(i, i+d/2)` (« rotate-half », convention moteur).
+    /// Rotates the halves `(i, i+d/2)` ("rotate-half", engine convention).
     #[default]
     Halves,
-    /// Tourne les paires adjacentes `(2i, 2i+1)` (legacy, tests/diagnostic).
+    /// Rotates adjacent pairs `(2i, 2i+1)` (legacy, tests/diagnostics).
     Interleaved,
 }
 
-/// Forme `(in_dim, out_dim)` des k/v full-attention d'un Qwen dense à hidden
-/// 5120 et 4 têtes K/V de 256 (Qwen3.8 27B), seule forme Qwen validée sous
-/// le plancher du GEMM NA u4 par ses oracles (référence f64, greedy réel).
+/// `(in_dim, out_dim)` shape of the full-attention k/v of a dense Qwen with hidden
+/// 5120 and 4 K/V heads of 256 (Qwen3.8 27B), the only Qwen shape validated below
+/// the NA u4 GEMM floor by its oracles (f64 reference, real greedy).
 #[cfg(gpu_metal)]
 const QWEN_27B_KV_SHAPE: (usize, usize) = (5120, 1024);
 
-/// Le modèle cible ouvre-t-il ses k/v full-attention au GEMM NA u4 bf16×3 ?
-/// Oui pour un Qwen dense (sans experts, sans sinks, hors Gemma 4) dont
-/// toutes les couches full ont des k (`kv_shapes`, poids `[out, in]`) de
-/// forme [`QWEN_27B_KV_SHAPE`]. Les MoE Qwen (30B, Qwen3-Next) ont des
-/// experts partagés sous le plancher, non validés, et restent exclus comme
-/// flint et Gemma. Seuls les poids k/v de ces couches sont ouverts, pas la
-/// forme : drafter DFlash et tête MTP gardent le qmv.
+/// Does the target model open its full-attention k/v to the NA u4 bf16x3 GEMM?
+/// Yes for a dense Qwen (no experts, no sinks, not Gemma 4) whose
+/// full layers all have k weights (`kv_shapes`, weights `[out, in]`) of
+/// shape [`QWEN_27B_KV_SHAPE`]. The Qwen MoEs (30B, Qwen3-Next) have
+/// shared experts below the floor, unvalidated, and stay excluded like
+/// flint and Gemma. Only the k/v weights of these layers are opened, not the
+/// shape: the DFlash drafter and the MTP head keep qmv.
 #[cfg(gpu_metal)]
 fn qwen_kv_nax_x3_shape(
     config: &CausalDecoderConfig,
@@ -140,17 +140,17 @@ fn qwen_kv_nax_x3_shape(
         .then_some(QWEN_27B_KV_SHAPE)
 }
 
-/// Provenance d'une tête MTP, qui fixe la convention de ses normes.
+/// Origin of an MTP head, which fixes the convention of its norms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MtpHeadSource {
-    /// Fichier sidecar séparé : normes telles que stockées (heuristique).
+    /// Separate sidecar file: norms as stored (heuristic).
     Sidecar,
-    /// Shard du modèle : même convention de normes que le tronc.
+    /// Model shard: same norm convention as the trunk.
     Embedded,
 }
 
 impl MtpHeadSource {
-    /// Provenance détectée par `ModelAssets` (shard du modèle ou sidecar).
+    /// Origin detected by `ModelAssets` (model shard or sidecar).
     fn of(weights: &crate::MtpWeightsInfo) -> Self {
         if weights.embedded {
             Self::Embedded
@@ -161,25 +161,25 @@ impl MtpHeadSource {
 }
 
 #[derive(Clone, Debug)]
-/// Décrit les dimensions et options d'un décodeur causal.
+/// Describes the dimensions and options of a causal decoder.
 pub struct CausalDecoderConfig {
-    /// Définit l'epsilon des normalisations RMS.
+    /// Sets the epsilon of the RMS norms.
     pub rms_eps: f32,
-    /// Définit la base RoPE optionnelle.
+    /// Sets the optional RoPE base.
     pub rope_theta: Option<f32>,
-    /// Borne la croissance opportuniste du K/V, sans réduire la réserve demandée.
+    /// Bounds the opportunistic growth of the K/V, without shrinking the requested reserve.
     pub max_position_embeddings: Option<usize>,
-    /// Définit le nombre de couches du décodeur.
+    /// Sets the number of decoder layers.
     pub num_hidden_layers: usize,
-    /// Définit le nombre de têtes d'attention requête.
+    /// Sets the number of query attention heads.
     pub num_attention_heads: usize,
-    /// Définit le nombre de têtes clé/valeur.
+    /// Sets the number of key/value heads.
     pub num_key_value_heads: usize,
-    /// Surcharge les têtes K/V des couches globales Gemma 4.
+    /// Overrides the K/V heads of the Gemma 4 global layers.
     pub num_global_key_value_heads: Option<usize>,
-    /// Surcharge la dimension de tête.
+    /// Overrides the head dimension.
     pub head_dim: Option<usize>,
-    /// Surcharge la dimension de tête des couches globales Gemma 4.
+    /// Overrides the head dimension of the Gemma 4 global layers.
     pub global_head_dim: Option<usize>,
     /// Surcharge la dimension RoPE.
     pub rope_dims: Option<usize>,
@@ -191,94 +191,94 @@ pub struct CausalDecoderConfig {
     pub attn_output_gate: bool,
     /// Liste le type d'attention de chaque couche Gemma 4.
     pub layer_types: Vec<String>,
-    /// Définit l'intervalle des couches full-attention.
+    /// Sets the interval of the full-attention layers.
     pub full_attention_interval: Option<usize>,
-    /// Définit le nombre de têtes valeur linéaires.
+    /// Sets the number of linear value heads.
     pub linear_num_value_heads: Option<usize>,
-    /// Définit le nombre de têtes clé linéaires.
+    /// Sets the number of linear key heads.
     pub linear_num_key_heads: Option<usize>,
-    /// Définit la dimension des têtes clé linéaires.
+    /// Sets the dimension of the linear key heads.
     pub linear_key_head_dim: Option<usize>,
-    /// Définit la dimension des têtes valeur linéaires.
+    /// Sets the dimension of the linear value heads.
     pub linear_value_head_dim: Option<usize>,
-    /// Définit la largeur de convolution linéaire.
+    /// Sets the linear convolution width.
     pub linear_conv_kernel_dim: Option<usize>,
-    /// Définit le nombre d'experts MoE.
+    /// Sets the number of MoE experts.
     pub num_experts: Option<usize>,
-    /// Définit le nombre d'experts sélectionnés par token.
+    /// Sets the number of experts selected per token.
     pub num_experts_per_tok: usize,
-    /// Définit la dimension intermédiaire des experts.
+    /// Sets the intermediate dimension of the experts.
     pub moe_intermediate_size: usize,
-    /// Définit la dimension intermédiaire de l'expert partagé.
+    /// Sets the intermediate dimension of the shared expert.
     pub shared_expert_intermediate_size: usize,
-    /// Met à l'échelle les embeddings d'entrée (`√hidden` Gemma ; `None` ailleurs).
+    /// Scales the input embeddings (Gemma `sqrt(hidden)`; `None` elsewhere).
     pub embed_scale: Option<f32>,
-    /// Définit la base RoPE des couches locales Gemma 3 (sliding-window).
+    /// Sets the RoPE base of the Gemma 3 local layers (sliding-window).
     pub rope_local_base_freq: Option<f32>,
-    /// Définit la base RoPE des couches globales Gemma 4.
+    /// Sets the RoPE base of the Gemma 4 global layers.
     pub rope_full_base_freq: Option<f32>,
-    /// Met à l'échelle les positions RoPE (`1/factor` du rope_scaling linear).
+    /// Scales the RoPE positions (`1/factor` of the linear rope_scaling).
     pub rope_position_scale: Option<f32>,
-    /// Paramètres de la table de fréquences `llama3` (Llama 3.1+) ; `None` ailleurs.
+    /// Parameters of the `llama3` frequency table (Llama 3.1+); `None` elsewhere.
     pub rope_llama3: Option<crate::rope::Llama3RopeScaling>,
-    /// Définit la taille de fenêtre des couches locales Gemma 3.
+    /// Sets the window size of the Gemma 3 local layers.
     pub sliding_window: Option<usize>,
-    /// Définit la période de la couche globale Gemma 3.
+    /// Sets the period of the Gemma 3 global layer.
     pub sliding_window_pattern: Option<usize>,
     /// Indique si les couches globales Gemma 4 partagent K et V.
     pub attention_k_eq_v: bool,
     /// Active la RMSNorm sans poids sur V (Gemma 4).
     pub attention_value_norm: bool,
-    /// Active le bloc MoE parallèle Gemma 4.
+    /// Enables the Gemma 4 parallel MoE block.
     pub parallel_moe: bool,
-    /// Déclare le softcapping final des logits Gemma.
+    /// Declares the final Gemma logit softcapping.
     pub final_logit_softcapping: Option<f32>,
-    /// Surcharge le facteur d'échelle des scores d'attention (Gemma).
+    /// Overrides the attention score scale factor (Gemma).
     pub query_pre_attn_scalar: Option<f32>,
-    /// Sélectionne l'activation MLP (GeGLU pour Gemma, SwiGLU sinon).
+    /// Selects the MLP activation (GeGLU for Gemma, SwiGLU otherwise).
     pub activation: crate::Activation,
-    /// Sélectionne l'appariement RoPE (rotate-half pour Gemma).
+    /// Selects the RoPE pairing (rotate-half for Gemma).
     pub rope_style: RopeStyle,
-    /// Indique si le modèle est réellement un Gemma 4. Les types de couches
-    /// `full_attention`/`sliding_attention` sont partagés avec d'autres
-    /// architectures hybrides (Qwen3.5/3.6 `qwen3_5_moe` les emploie aussi) :
-    /// sans ce drapeau, les helpers `is_gemma4_*_layer` se déclenchaient à tort
-    /// hors Gemma et baked des `rope_dims = head_dim` (RoPE pleine) au lieu du
-    /// RoPE partiel correct (`partial_rotary_factor`).
+    /// Tells whether the model really is a Gemma 4. The `full_attention`/
+    /// `sliding_attention` layer types are shared with other hybrid
+    /// architectures (Qwen3.5/3.6 `qwen3_5_moe` also uses them):
+    /// without this flag, the `is_gemma4_*_layer` helpers fired wrongly
+    /// outside Gemma and baked `rope_dims = head_dim` (full RoPE) instead of the
+    /// correct partial RoPE (`partial_rotary_factor`).
     pub is_gemma4: bool,
-    /// Indique que le décodeur appartient à la famille Qwen.
+    /// Marks that the decoder belongs to the Qwen family.
     pub is_qwen: bool,
-    /// Honore les étiquettes `sliding_attention` de `layer_types` hors Gemma 4
-    /// (flint). Faux pour Gemma 2/3, dont la fenêtre suit `sliding_window_pattern`.
+    /// Honors the `sliding_attention` labels of `layer_types` outside Gemma 4
+    /// (flint). False for Gemma 2/3, whose window follows `sliding_window_pattern`.
     pub sliding_from_layer_types: bool,
     /// Liste les couches sans RoPE : QK-RMSNorm seule (NoPE, flint).
     pub no_rope_layers: Vec<usize>,
-    /// Exige un sink appris par tête (`self_attn.softmax_offset`, flint).
+    /// Requires a learned sink per head (`self_attn.softmax_offset`, flint).
     pub attention_sinks: bool,
-    /// Sélectionne la fonction de score du routeur MoE.
+    /// Selects the MoE router scoring function.
     pub router_score: crate::RouterScore,
-    /// Somme l'expert partagé sans gate (flint) au lieu de le pondérer.
+    /// Sums the shared expert without a gate (flint) instead of weighting it.
     pub ungated_shared_expert: bool,
-    /// Liste les couches à MLP dense d'un modèle MoE.
+    /// Lists the dense-MLP layers of a MoE model.
     pub mlp_only_layers: Vec<usize>,
 }
 
 #[derive(Clone)]
-/// Paramètre une génération autoregressive.
+/// Configures an autoregressive generation.
 pub struct GenerationOptions {
-    /// Liste les tokens qui arrêtent la génération.
+    /// Lists the tokens that stop generation.
     pub stop_token_ids: Vec<usize>,
-    /// Liste les séquences de tokens qui arrêtent la génération après émission.
+    /// Lists the token sequences that stop generation after being emitted.
     pub stop_sequences: Vec<Vec<usize>>,
-    /// Définit la température de sampling.
+    /// Sets the sampling temperature.
     pub temperature: f32,
-    /// Définit le seuil nucleus sampling.
+    /// Sets the nucleus sampling threshold.
     pub top_p: f32,
-    /// Définit le top-k sampling (`0` = désactivé).
+    /// Sets the top-k sampling (`0` = disabled).
     pub top_k: usize,
-    /// Définit la graine du sampler déterministe.
+    /// Sets the seed of the deterministic sampler.
     pub seed: u64,
-    /// Applique une contrainte de tokens côté CPU avant le sampling.
+    /// Applies a CPU-side token constraint before sampling.
     pub token_constraint: Option<Arc<dyn crate::guided::TokenConstraint>>,
 }
 
@@ -311,34 +311,34 @@ impl std::fmt::Debug for GenerationOptions {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-/// Mesure les durées de préfill et decode.
+/// Measures the prefill and decode durations.
 pub struct GenerationTimings {
-    /// Mesure le temps passé en préfill.
+    /// Measures the time spent in prefill.
     pub prefill: Duration,
-    /// Mesure le temps passé en decode.
+    /// Measures the time spent in decode.
     pub decode: Duration,
     /// Compte les tokens produits en decode.
     pub decode_tokens: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Contient les tokens générés et leurs timings.
+/// Holds the generated tokens and their timings.
 pub struct GenerationOutput {
-    /// Liste les tokens générés.
+    /// Lists the generated tokens.
     pub tokens: Vec<usize>,
-    /// Mesure les timings de génération.
+    /// Measures the generation timings.
     pub timings: GenerationTimings,
 }
 
 #[derive(Clone, Debug)]
-/// Capture un préfill exact à une frontière de prompt.
+/// Captures an exact prefill at a prompt boundary.
 pub struct CausalDecoderPromptState {
     cache: CausalDecoderCache,
     final_state: Tensor,
 }
 
 impl CausalDecoderPromptState {
-    /// Construit un état de prompt depuis un cache et un état final.
+    /// Builds a prompt state from a cache and a final state.
     #[must_use]
     pub fn new(cache: CausalDecoderCache, final_state: Tensor) -> Self {
         Self { cache, final_state }
@@ -356,8 +356,8 @@ impl CausalDecoderPromptState {
         self.estimated_cpu_bytes_unseen(&mut std::collections::HashSet::new())
     }
 
-    /// Comme [`Self::estimated_cpu_bytes`], sans les segments KV déjà présents
-    /// dans `seen`, auquel les siens sont ajoutés.
+    /// Like [`Self::estimated_cpu_bytes`], without the KV segments already present
+    /// in `seen`, to which its own are added.
     pub fn estimated_cpu_bytes_unseen(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
         self.cache.estimated_cpu_bytes_unseen(seen).saturating_add(
             self.final_state
@@ -366,14 +366,14 @@ impl CausalDecoderPromptState {
         )
     }
 
-    /// État normé de la dernière position du prompt.
+    /// Normed state of the last prompt position.
     #[must_use]
     pub fn final_state(&self) -> &Tensor {
         &self.final_state
     }
 
-    /// `(base, lignes stockées)` du K/V de chaque couche full-attention :
-    /// prouve en test qu'une couche glissante ne garde que sa fenêtre.
+    /// `(base, stored rows)` of the K/V of each full-attention layer:
+    /// proves in a test that a sliding layer keeps only its window.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn kv_rows_for_test(&self) -> Vec<(usize, usize)> {
         self.cache
@@ -384,8 +384,8 @@ impl CausalDecoderPromptState {
             .collect()
     }
 
-    /// Vues K/V bf16 entières, adoptables par une arène, de chaque couche qui
-    /// en a : les tests y reprennent le claim pour savoir qui tient la réserve.
+    /// Whole bf16 K/V views, adoptable by an arena, of each layer that
+    /// has them: tests retake the claim there to see who holds the reserve.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn kv_bf16_prefixes_for_test(
         &self,
@@ -408,7 +408,7 @@ impl CausalDecoderPromptState {
 }
 
 #[derive(Clone, Debug, Default)]
-/// Capture les états Metal associés à un état de prompt.
+/// Captures the Metal states associated with a prompt state.
 pub struct CausalDecoderPromptMetalSnapshot {
     #[cfg(gpu_metal)]
     linear: Vec<Option<crate::metal_backend::LinearAttentionMetalState>>,
@@ -435,45 +435,45 @@ impl CausalDecoderPromptMetalSnapshot {
 
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq)]
-/// Décrit la divergence d'une couche du decode résident.
+/// Describes the divergence of one layer of the resident decode.
 pub struct ResidentLinearXrayLayerDiff {
-    /// Indice de la couche comparée.
+    /// Index of the compared layer.
     pub layer_index: usize,
     /// Type d'attention de la couche (`full` ou `linear`).
     pub attention_kind: String,
-    /// Ecart absolu maximum entre la référence et le résident.
+    /// Maximum absolute difference between the reference and the resident.
     pub max_abs: f32,
-    /// Ecart absolu moyen entre la référence et le résident.
+    /// Mean absolute difference between the reference and the resident.
     pub mean_abs: f32,
 }
 
 #[cfg(all(gpu_metal, feature = "devtools"))]
 #[derive(Clone, Debug, PartialEq)]
-/// Contient le diagnostic d'un pas résident-linear.
+/// Holds the diagnostic of a resident-linear step.
 pub struct ResidentLinearXrayReport {
-    /// Token injecté dans le pas de decode comparé.
+    /// Token injected into the compared decode step.
     pub input_token: usize,
-    /// Token greedy produit par la référence per-op.
+    /// Greedy token produced by the per-op reference.
     pub reference_token: usize,
-    /// Token greedy produit par le résident full.
+    /// Greedy token produced by the full resident.
     pub resident_token: usize,
     /// Ecart absolu maximum sur le final state post-norm.
     pub final_max_abs: f32,
     /// Ecart absolu moyen sur le final state post-norm.
     pub final_mean_abs: f32,
-    /// Indice de la couche linear-attn sondée finement.
+    /// Index of the finely probed linear-attn layer.
     pub probe_layer_index: Option<usize>,
-    /// Ecart maximum après input RMSNorm de la couche sondée.
+    /// Maximum difference after the input RMSNorm of the probed layer.
     pub probe_normed_max_abs: Option<f32>,
-    /// Ecart moyen après input RMSNorm de la couche sondée.
+    /// Mean difference after the input RMSNorm of the probed layer.
     pub probe_normed_mean_abs: Option<f32>,
-    /// Ecart maximum après linear-attn de la couche sondée.
+    /// Maximum difference after the probed layer's linear-attn.
     pub probe_attn_max_abs: Option<f32>,
-    /// Ecart moyen après linear-attn de la couche sondée.
+    /// Mean difference after the probed layer's linear-attn.
     pub probe_attn_mean_abs: Option<f32>,
-    /// Ecart maximum après linear-attn avec `normed` CPU injecté.
+    /// Maximum difference after linear-attn with the CPU `normed` injected.
     pub probe_attn_cpu_normed_max_abs: Option<f32>,
-    /// Ecart moyen après linear-attn avec `normed` CPU injecté.
+    /// Mean difference after linear-attn with the CPU `normed` injected.
     pub probe_attn_cpu_normed_mean_abs: Option<f32>,
     /// Ecart maximum du cache conv avant le step resident.
     pub probe_init_state_conv_max_abs: Option<f32>,
@@ -483,23 +483,23 @@ pub struct ResidentLinearXrayReport {
     pub probe_init_state_ssm_max_abs: Option<f32>,
     /// Ecart moyen du cache SSM avant le step resident.
     pub probe_init_state_ssm_mean_abs: Option<f32>,
-    /// Ecart maximum du cache conv après linear-attn.
+    /// Maximum difference of the conv cache after linear-attn.
     pub probe_state_conv_max_abs: Option<f32>,
-    /// Ecart moyen du cache conv après linear-attn.
+    /// Mean difference of the conv cache after linear-attn.
     pub probe_state_conv_mean_abs: Option<f32>,
-    /// Ecart maximum du cache SSM après linear-attn.
+    /// Maximum difference of the SSM cache after linear-attn.
     pub probe_state_ssm_max_abs: Option<f32>,
-    /// Ecart moyen du cache SSM après linear-attn.
+    /// Mean difference of the SSM cache after linear-attn.
     pub probe_state_ssm_mean_abs: Option<f32>,
-    /// Ecart maximum du cache conv avec `normed` CPU injecté.
+    /// Maximum difference of the conv cache with the CPU `normed` injected.
     pub probe_state_cpu_normed_conv_max_abs: Option<f32>,
-    /// Ecart moyen du cache conv avec `normed` CPU injecté.
+    /// Mean difference of the conv cache with the CPU `normed` injected.
     pub probe_state_cpu_normed_conv_mean_abs: Option<f32>,
-    /// Ecart maximum du cache SSM avec `normed` CPU injecté.
+    /// Maximum difference of the SSM cache with the CPU `normed` injected.
     pub probe_state_cpu_normed_ssm_max_abs: Option<f32>,
-    /// Ecart moyen du cache SSM avec `normed` CPU injecté.
+    /// Mean difference of the SSM cache with the CPU `normed` injected.
     pub probe_state_cpu_normed_ssm_mean_abs: Option<f32>,
-    /// Divergence mesurée après chaque couche.
+    /// Divergence measured after each layer.
     pub layer_diffs: Vec<ResidentLinearXrayLayerDiff>,
 }
 
@@ -516,44 +516,44 @@ fn new_resident_compute_encoder(
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-/// Compte les décisions d'une génération spéculative.
+/// Counts the decisions of a speculative generation.
 ///
-/// Avec des stop sequences, MTP compte le tour entier, y compris les drafts
-/// acceptés après la séquence puis retirés de la sortie ; DFlash cesse de
-/// compter au stop.
+/// With stop sequences, MTP counts the whole turn, including the drafts
+/// accepted after the sequence and then removed from the output; DFlash stops
+/// counting at the stop.
 pub struct SpeculativeStats {
-    /// Nombre de tokens proposés par le draft.
+    /// Number of tokens proposed by the draft.
     pub proposed: usize,
-    /// Nombre de tokens draft acceptés par l'argmax trunk.
+    /// Number of draft tokens accepted by the trunk argmax.
     pub accepted: usize,
-    /// Nombre de propositions rejetées.
+    /// Number of rejected proposals.
     pub rejected: usize,
-    /// Nombre de forwards trunk utilisés pour vérifier les propositions.
+    /// Number of trunk forwards used to verify the proposals.
     pub verifications: usize,
-    /// Nombre de restaurations du cache après rejet.
+    /// Number of cache restorations after a rejection.
     pub rollbacks: usize,
-    /// Nombre de propositions vérifiées par position draft.
+    /// Number of proposals verified per draft position.
     pub proposed_by_position: Vec<usize>,
-    /// Nombre de propositions acceptées par position draft.
+    /// Number of proposals accepted per draft position.
     pub accepted_by_position: Vec<usize>,
-    /// Boucle DFlash interrompue par la bascule sur acceptance observée, après
-    /// ce nombre de tokens générés (le reste revient à la boucle MTP).
+    /// DFlash loop interrupted by the switch on observed acceptance, after
+    /// this number of generated tokens (the rest goes back to the MTP loop).
     pub dflash_switched_at: Option<usize>,
-    /// Tokens du prompt repris du cache de préfixe au lieu d'être préremplis.
+    /// Prompt tokens taken from the prefix cache instead of being prefilled.
     pub reused_prefix_tokens: usize,
-    /// Tours de la boucle DFlash (un draft + une vérification) ; `None` quand
-    /// la tête MTP a servi seule.
+    /// Turns of the DFlash loop (one draft + one verification); `None` when
+    /// the MTP head served alone.
     pub dflash_tours: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Contient la sortie et les statistiques spéculatives.
+/// Holds the output and the speculative statistics.
 pub struct SpeculativeOutput {
-    /// Tokens générés par la boucle spéculative.
+    /// Tokens generated by the speculative loop.
     pub tokens: Vec<usize>,
-    /// Compteurs de vérification et d'acceptance.
+    /// Verification and acceptance counters.
     pub stats: SpeculativeStats,
-    /// Temps decode-only de la boucle spéculative.
+    /// Decode-only time of the speculative loop.
     pub loop_duration: Duration,
 }
 
@@ -571,27 +571,27 @@ struct MtpLayer {
     input_norm: Tensor,
     attention: FullAttention,
     post_attention_norm: Tensor,
-    // FeedForward (Dense GatedMlp OU MoE) : le 27B-OptiQ a une tête MTP à MLP
-    // DENSE quantifié 4-bit ; les variantes A3B ont une MLP MoE.
+    // FeedForward (Dense GatedMlp OR MoE): the 27B-OptiQ has an MTP head with a
+    // quantized 4-bit DENSE MLP; the A3B variants have a MoE MLP.
     mlp: FeedForward,
 }
 
-/// Cache K/V d'un décodeur causal.
+/// K/V cache of a causal decoder.
 #[derive(Debug)]
 pub struct CausalDecoderCache {
     layers: Vec<LayerKvCache>,
     position: usize,
     rope_delta: i64,
     vision_positions: Option<crate::vision::prompt::VisionPositions>,
-    // Arène du decode résident COMPLET (1c) : ping-pong hidden + buffer u32 du
-    // token + pool/queue/pipelines. Liée à la session → jamais clonée (cf. infra).
+    // Arena of the FULL resident decode (1c): hidden ping-pong + u32 buffer of the
+    // token + pool/queue/pipelines. Tied to the session, so never cloned (see below).
     #[cfg(gpu_metal)]
     resident: Option<ResidentArena>,
 }
 
-// Clone MANUEL (comme LayerKvCache / LinearAttentionCache) : l'arène résidente
-// détient des buffers GPU liés à la session ; le prefix-cache CLONE le cache, donc
-// l'arène est remise à `None` au clone (sinon double-ownership des MTLBuffer).
+// MANUAL Clone (like LayerKvCache / LinearAttentionCache): the resident arena
+// holds GPU buffers tied to the session; the prefix cache CLONES the cache, so
+// the arena is reset to `None` on clone (otherwise MTLBuffer double ownership).
 impl Clone for CausalDecoderCache {
     fn clone(&self) -> Self {
         Self {
@@ -605,10 +605,10 @@ impl Clone for CausalDecoderCache {
     }
 }
 
-/// Arène persistante du decode résident complet (1c), stockée dans le cache pour
-/// vivre sur toute la session de génération : l'état `DecodeResidentState` (pool
-/// scratch à bail, queue, pipelines gate/RoPE), les deux buffers hidden ping-pong
-/// et le buffer `u32` recevant l'argmax du token. Non clonable (réserve Codex D).
+/// Persistent arena of the full resident decode (1c), stored in the cache to
+/// live for the whole generation session: the `DecodeResidentState` (leased
+/// scratch pool, queue, gate/RoPE pipelines), the two ping-pong hidden buffers
+/// and the `u32` buffer receiving the token argmax. Not cloneable (Codex D reserve).
 #[cfg(gpu_metal)]
 #[derive(Debug)]
 struct ResidentArena {
@@ -624,8 +624,8 @@ struct ResidentArena {
     final_norm: metal::Buffer,
     lm_head: MetalLinearWeightBuffers,
     mtp: Option<ResidentMtpArena>,
-    /// QKV concaténé par couche quand le pas embedding encode la couche TTS
-    /// fusionnée ([`CausalDecoder::enable_tts_fused_layers`]) ; `None` sinon.
+    /// QKV concatenated per layer when the embedding step encodes the fused
+    /// TTS layer ([`CausalDecoder::enable_tts_fused_layers`]); `None` otherwise.
     #[cfg(feature = "tts")]
     tts_fused_qkv: Option<Vec<Vec<MetalLinearWeightBuffers>>>,
 }
@@ -658,13 +658,13 @@ struct ResidentMtpArena {
     fc_out: GpuTensor,
 }
 
-/// Couche unique de la tête MTP résidente : MLP dense (27B) ou MoE à expert
-/// partagé (35B-A3B), encodée par la queue mono-ligne du tronc correspondant.
+/// Single layer of the resident MTP head: dense MLP (27B) or MoE with a
+/// shared expert (35B-A3B), encoded by the single-row queue of the matching trunk.
 #[cfg(gpu_metal)]
 #[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "une seule instance par arène, jamais déplacée au decode"
+    reason = "a single instance per arena, never moved during decode"
 )]
 enum ResidentMtpLayer {
     Dense(ResidentFullDenseBuffers),
@@ -683,25 +683,22 @@ struct ResidentVerifyCaptures {
 #[derive(Debug)]
 struct ResidentVerifyCaptures;
 
-/// Tête appliquée aux états finaux du verify résident.
+/// Head applied to the final states of the resident verify.
 #[cfg(gpu_metal)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(
     not(feature = "devtools"),
-    allow(
-        dead_code,
-        reason = "La variante échantillonnée est utilisée par DFlash"
-    )
+    allow(dead_code, reason = "The sampled variant is used by DFlash")
 )]
 enum ResidentVerifyHead {
     Skip,
     Argmax,
-    /// Ligne de logits complète par état, relue sur le CPU (échantillonné).
+    /// Full logits row per state, read back on the CPU (sampled).
     Logits,
-    /// Un token échantillonné sur le GPU par ligne (DFlash échantillonné) : la
-    /// ligne de profondeur `d` tire avec `rng_state_for_draw(seed, first_draw + d)`,
-    /// l'indice du token qu'elle produirait dans la sortie. Profondeur = rang de
-    /// la ligne en chaîne, profondeur du nœud en arbre.
+    /// One token sampled on the GPU per row (sampled DFlash): the
+    /// row at depth `d` draws with `rng_state_for_draw(seed, first_draw + d)`,
+    /// the index of the token it would produce in the output. Depth = row index
+    /// in a chain, node depth in a tree.
     Sample {
         temperature: f32,
         top_p: f32,
@@ -720,7 +717,7 @@ struct ResidentVerifyOutput {
     captures: Option<ResidentVerifyCaptures>,
     #[cfg_attr(
         not(feature = "devtools"),
-        expect(dead_code, reason = "lu par le xray résident-linear (devtools)")
+        expect(dead_code, reason = "read by the resident-linear xray (devtools)")
     )]
     target_hidden: Option<Tensor>,
 }
@@ -731,8 +728,8 @@ thread_local! {
     static MTP_D1_HIDDEN_TRANSFERS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Le bail garde le scratch hors du pool jusqu'à la fin du prochain cycle.
-/// Le repli CPU consomme l'état : aucun tenseur CPU périmé n'est conservé.
+/// The lease keeps the scratch out of the pool until the end of the next cycle.
+/// The CPU fallback consumes the state: no stale CPU tensor is kept.
 #[derive(Debug)]
 enum MtpFinalState {
     Cpu(Tensor),
@@ -781,10 +778,10 @@ impl MtpFinalState {
     fn row_range(row: usize, hidden: usize) -> Result<std::ops::Range<usize>> {
         let start = row
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("offset hidden déborde".into()))?;
+            .ok_or_else(|| InferError::Dimension("hidden offset overflows".into()))?;
         let end = start
             .checked_add(hidden)
-            .ok_or_else(|| InferError::Dimension("fin hidden déborde".into()))?;
+            .ok_or_else(|| InferError::Dimension("hidden end overflows".into()))?;
         Ok(start..end)
     }
 
@@ -824,7 +821,7 @@ impl MtpFinalState {
             .start
             .checked_mul(4)
             .and_then(|n| u64::try_from(n).ok())
-            .ok_or_else(|| InferError::Dimension("offset hidden octets déborde".into()))?;
+            .ok_or_else(|| InferError::Dimension("hidden byte offset overflows".into()))?;
         metal.encode_copy_with_offsets(encoder, lease.tensor().buffer(), offset, dst, 0, hidden)?;
         #[cfg(feature = "devtools")]
         crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::Hidden);
@@ -860,7 +857,7 @@ struct ResidentMtpSpecTwoOutput {
 #[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "arène résidente allouée une fois: boxer les variantes ajouterait une allocation et une indirection au decode"
+    reason = "resident arena allocated once: boxing the variants would add an allocation and an indirection to decode"
 )]
 enum ResidentLayerBuffers {
     FullMoe(ResidentFullMoeBuffers),
@@ -940,8 +937,8 @@ struct ResidentFullDenseBuffers {
     up_proj: MetalLinearWeightBuffers,
     down_proj: MetalLinearWeightBuffers,
     parallel_moe: Option<ResidentGemmaParallelMoeBuffers>,
-    /// MoE routé sigmoïde flint `(poids, top_k)` ; `gate/up/down` sont alors
-    /// ceux de l'expert partagé sans gate.
+    /// Sigmoid routed MoE of flint `(weights, top_k)`; `gate/up/down` are then
+    /// those of the ungated shared expert.
     sigmoid_moe: Option<(MetalMoeRoutedWeights, usize)>,
 }
 
@@ -1004,22 +1001,22 @@ struct ResidentLinearDenseBuffers {
 
 #[derive(Debug, Default)]
 struct LayerKvCache {
-    // NOTE: segments partagés avec le cache de préfixe et les snapshots : un
-    // clone (1,1 Go à 8k tokens) est O(segments) et un ajout ne recopie jamais
-    // le préfixe (cf. `kv_rows`).
+    // NOTE: segments shared with the prefix cache and the snapshots: a
+    // clone (1.1 GB at 8k tokens) is O(segments) and an append never copies
+    // the prefix (see `kv_rows`).
     keys: kv_rows::KvRows,
     values: kv_rows::KvRows,
     kv_dim: Option<usize>,
     linear: LinearAttentionCache,
-    // KV full-attn résident GPU (decode résident, flag SARAGOSSA_RUST_DECODE_RESIDENT).
+    // GPU-resident full-attn KV (resident decode, flag SARAGOSSA_RUST_DECODE_RESIDENT).
     #[cfg(gpu_metal)]
     full: Option<FullAttentionMetalState>,
 }
 
-// Clone MANUEL (réserve Codex R2) : l'état Metal résident (`full`) est lié à une
-// session → remis à `None` au clone, comme `LinearAttentionCache::clone` met son
-// `metal` à `None`. Sinon le prefix-cache (qui CLONE le cache, decoder.rs:565/594)
-// dupliquerait la poignée du MTLBuffer → double-ownership / aliasing GPU.
+// MANUAL Clone (Codex R2 reserve): the resident Metal state (`full`) is tied to a
+// session, so it is reset to `None` on clone, like `LinearAttentionCache::clone` sets its
+// `metal` to `None`. Otherwise the prefix cache (which CLONES the cache, decoder.rs:565/594)
+// would duplicate the MTLBuffer handle, causing double ownership / GPU aliasing.
 impl Clone for LayerKvCache {
     fn clone(&self) -> Self {
         Self {
@@ -1034,9 +1031,9 @@ impl Clone for LayerKvCache {
 }
 
 impl CausalDecoderCache {
-    /// Couches full-attention dont tout le K/V est stocké en bf16, et couches
-    /// full-attention au K/V non vide : prouve en test que le stockage bf16 du
-    /// prefill a bien été pris.
+    /// Full-attention layers whose whole K/V is stored in bf16, and full-attention
+    /// layers with a non-empty K/V: proves in a test that the bf16 storage of the
+    /// prefill was actually taken.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn bf16_kv_layers_for_test(&self) -> (usize, usize) {
         use crate::decode_resident::KvSegment;
@@ -1070,7 +1067,7 @@ impl CausalDecoderCache {
         self.layers.len()
     }
 
-    /// Renvoie `true` si aucun token n'a été pré-rempli.
+    /// Returns `true` if no token has been prefilled.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.position == 0
@@ -1082,8 +1079,8 @@ impl CausalDecoderCache {
         self.estimated_cpu_bytes_unseen(&mut std::collections::HashSet::new())
     }
 
-    /// Comme [`Self::estimated_cpu_bytes`], sans les segments KV déjà présents
-    /// dans `seen` (partagés avec un autre snapshot) ; ajoute les siens.
+    /// Like [`Self::estimated_cpu_bytes`], without the KV segments already present
+    /// in `seen` (shared with another snapshot); adds its own.
     pub fn estimated_cpu_bytes_unseen(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
         self.layers
             .iter()
@@ -1115,15 +1112,15 @@ impl CausalDecoderCache {
 
 #[cfg(all(test, gpu_metal))]
 impl CausalDecoder {
-    /// Prefill de `prompt` par morceaux de `chunk` tokens (réserve de
-    /// `new_tokens` lignes, K/V bf16 dès la première ligne si le modèle le
-    /// stocke), puis decode de `new_tokens` tokens, deux fois : la réserve
-    /// tenue par le test (l'arène sème par copie), puis libre. Exige une vue
-    /// bf16 entière à chaque couche full-attn résidente. Rend les tokens des
-    /// deux decodes et, par couche full-attn dans l'ordre, si au second
-    /// l'arène a tenu sa réserve à chaque token : seul l'adoptant la prend,
-    /// l'arène écrit alors dans les deux buffers K/V du prefill, sans second
-    /// exemplaire.
+    /// Prefill of `prompt` in chunks of `chunk` tokens (reserve of
+    /// `new_tokens` rows, bf16 K/V from the first row if the model
+    /// stores it so), then decode of `new_tokens` tokens, twice: the reserve
+    /// held by the test (the arena seeds by copy), then free. Requires a whole
+    /// bf16 view at each resident full-attn layer. Returns the tokens of the
+    /// two decodes and, per full-attn layer in order, whether in the second one
+    /// the arena held its reserve at every token: only the adopter takes it,
+    /// the arena then writes into the two K/V buffers of the prefill, without a second
+    /// copy.
     pub(crate) fn decode_with_and_without_adoption_for_test(
         &self,
         prompt: &[usize],
@@ -1136,22 +1133,22 @@ impl CausalDecoder {
             .filter(|&index| self.plan.layers[index].resident_full)
             .count();
         let run = |hold_reserve: bool| {
-            // Morceaux forcés : le stockage bf16 exige un prefill par morceaux.
+            // Forced chunks: bf16 storage requires a chunked prefill.
             let state = crate::metal_backend::with_prefill_kv_layout_override(chunk, 0, || {
                 with_prefill_kv_reserve(new_tokens, || self.prefill_prompt_state_uncached(prompt))
             })
-            .expect("invariant: prefill résident");
+            .expect("invariant: resident prefill");
             let prefixes = state.kv_bf16_prefixes_for_test();
             assert_eq!(
                 prefixes.len(),
                 attention_layers,
-                "vue bf16 entière attendue à chaque couche full-attn"
+                "whole bf16 view expected at each full-attn layer"
             );
             let held: Vec<_> = if hold_reserve {
                 prefixes
                     .iter()
                     .map(|[key, value]| {
-                        InPlaceClaim::try_after([key, value]).expect("invariant: réserve libre")
+                        InPlaceClaim::try_after([key, value]).expect("invariant: free reserve")
                     })
                     .collect()
             } else {
@@ -1171,14 +1168,14 @@ impl CausalDecoder {
                         true
                     },
                 )
-                .expect("invariant: decode résident")
+                .expect("invariant: resident decode")
                 .tokens;
             drop(held);
             assert!(
                 prefixes
                     .iter()
                     .all(|[key, value]| InPlaceClaim::try_after([key, value]).is_some()),
-                "réserve rendue après le decode"
+                "reserve returned after the decode"
             );
             (tokens, adopted)
         };
@@ -1188,10 +1185,10 @@ impl CausalDecoder {
     }
 }
 
-/// Exécute `run` avec une réserve d'au moins `rows` lignes derrière le K/V
-/// stocké en bf16 de tout prefill à froid lancé sur ce thread : le decode qui
-/// suit (`max_tokens` + marge spéculative, queue de prompt servie) y écrit au
-/// lieu de recopier tout le K/V dans une arène neuve. Sans effet hors Metal.
+/// Runs `run` with a reserve of at least `rows` rows behind the bf16-stored
+/// K/V of any cold prefill launched on this thread: the decode that
+/// follows (`max_tokens` + speculative margin, prompt tail served) writes there
+/// instead of copying the whole K/V into a fresh arena. No effect outside Metal.
 pub fn with_prefill_kv_reserve<R>(rows: usize, run: impl FnOnce() -> R) -> R {
     #[cfg(gpu_metal)]
     {
@@ -1313,17 +1310,17 @@ impl From<&ModelConfig> for CausalDecoderConfig {
             } else {
                 crate::Activation::Silu
             },
-            // Rotate-half pour TOUTE la famille supportée (Qwen, Llama, Mistral,
-            // Gemma) : convention d'entraînement des checkpoints, alignée mlx_lm.
+            // Rotate-half for the WHOLE supported family (Qwen, Llama, Mistral,
+            // Gemma): checkpoint training convention, aligned with mlx_lm.
             rope_style: RopeStyle::Halves,
             is_gemma4: config.is_gemma4(),
             is_qwen: config.model_type.starts_with("qwen"),
             sliding_from_layer_types: config.is_gemma4() || !config.is_gemma(),
             no_rope_layers: config.no_rope_layer_indices.clone(),
             attention_sinks: config.has_attention_sinks(),
-            // NOTE: Une fonction inconnue est refusée par le chargeur avant
-            // cette conversion ; le repli softmax ne sert qu'aux appelants
-            // qui construisent la config sans passer par lui.
+            // NOTE: An unknown function is rejected by the loader before
+            // this conversion; the softmax fallback only serves callers
+            // that build the config without going through it.
             router_score: config.router_score().unwrap_or_default(),
             ungated_shared_expert: !config.shared_expert_gated(),
             mlp_only_layers: config.mlp_only_layers.clone(),
@@ -1332,24 +1329,24 @@ impl From<&ModelConfig> for CausalDecoderConfig {
 }
 
 impl CausalDecoderConfig {
-    /// Renvoie la raison pour laquelle les chemins Metal per-op et spéculatifs
-    /// ne connaissent pas ce modèle, ou `None` s'ils le couvrent.
+    /// Returns the reason why the per-op and speculative Metal paths
+    /// do not know this model, or `None` if they cover it.
     ///
-    /// Ces kernels (per-op, MTP, DFlash, pas duo du light-batch, extension en lignes)
-    /// ignorent les sinks, le NoPE, le routeur sigmoïde et l'expert partagé
-    /// sans gate : les laisser tourner produirait un résultat faux sans erreur.
-    /// Seuls le prefill résident (par morceaux et prolongement de préfixe
-    /// compris) et le decode résident complet couvrent flint ; pour un tel
-    /// modèle, le runtime Metal ne sert qu'à eux (repli CPU sinon).
+    /// These kernels (per-op, MTP, DFlash, light-batch duo step, row extension)
+    /// ignore the sinks, NoPE, the sigmoid router and the ungated shared
+    /// expert: letting them run would silently produce a wrong result.
+    /// Only the resident prefill (chunked and prefix extension
+    /// included) and the full resident decode cover flint; for such a
+    /// model, the Metal runtime serves only those (CPU fallback otherwise).
     pub fn metal_unsupported_reason(&self) -> Option<&'static str> {
         if self.attention_sinks {
-            Some("sinks d'attention appris (softmax_offset)")
+            Some("learned attention sinks (softmax_offset)")
         } else if !self.no_rope_layers.is_empty() {
-            Some("couches sans RoPE (no_rope_layer_indices)")
+            Some("layers without RoPE (no_rope_layer_indices)")
         } else if self.router_score != crate::RouterScore::Softmax {
-            Some("routeur MoE sigmoïde")
+            Some("sigmoid MoE router")
         } else if self.ungated_shared_expert {
-            Some("expert partagé sans gate")
+            Some("shared expert without gate")
         } else {
             None
         }
@@ -1378,7 +1375,7 @@ impl CausalDecoderConfig {
 }
 
 #[derive(Clone, Debug)]
-/// Exécute un modèle causal Qwen en CPU ou Metal.
+/// Runs a Qwen causal model on CPU or Metal.
 pub struct CausalDecoder {
     config: CausalDecoderConfig,
     plan: Arc<ModelPlan>,
@@ -1388,17 +1385,17 @@ pub struct CausalDecoder {
     lm_head: Linear,
     mtp: Option<MtpHead>,
     mtp_draft_lm_head: Option<Linear>,
-    /// Drafter DFlash 2 résident, opt-in : quand il est chargé, le greedy MTP
-    /// passe par la boucle DFlash (`generate_greedy_mtp_inner`).
+    /// Resident DFlash 2 drafter, opt-in: when loaded, the MTP greedy
+    /// goes through the DFlash loop (`generate_greedy_mtp_inner`).
     #[cfg(all(gpu_metal, feature = "devtools"))]
     dflash: Option<crate::DFlashDraft>,
     snapshot_sources: SnapshotSources,
-    /// Le loader du tronc a appliqué l'offset `1 + weight` des normes d'un
-    /// checkpoint transformers brut (`qwen_loader::bake_qwen35_norm_offset`).
+    /// The trunk loader applied the `1 + weight` offset of the norms of a raw
+    /// transformers checkpoint (`qwen_loader::bake_qwen35_norm_offset`).
     trunk_hf_raw_norms: bool,
     prefix_cache: Arc<Mutex<PrefixCache>>,
-    /// Alignement et queue des reprises du cache de préfixe, choisis au
-    /// chargement (`runtime_flags::prefix_align_for_model`).
+    /// Alignment and tail of prefix-cache resumes, chosen at
+    /// load time (`runtime_flags::prefix_align_for_model`).
     prefix_align: Option<(usize, usize)>,
     memory_guard: Option<MemoryGuard>,
     #[cfg(gpu_metal)]
@@ -1407,7 +1404,7 @@ pub struct CausalDecoder {
 
 #[cfg(feature = "devtools")]
 impl CausalDecoder {
-    /// Identité diagnostique bornée : config et échantillon de poids, sans chemin.
+    /// Bounded diagnostic identity: config and weight sample, without a path.
     pub(crate) fn kl_reference_identity(&self) -> Result<(usize, String, String)> {
         use sha2::{Digest, Sha256};
         let vocab = self
@@ -1419,7 +1416,7 @@ impl CausalDecoder {
             .ok_or_else(|| InferError::Config("vocabulaire KL vide".into()))?;
         let config = crate::hex(Sha256::digest(format!("{:?}", self.config).as_bytes()));
         let mut weights = Sha256::new();
-        // Le gather existant fonctionne aussi après libération des poids CPU.
+        // The existing gather also works after the CPU weights are freed.
         let sample = self.embed_scaled(&[0, vocab / 2, vocab - 1])?;
         for value in sample.data().iter().chain(self.final_norm.data()) {
             weights.update(value.to_le_bytes());
@@ -1438,24 +1435,24 @@ struct PrefixCacheEntry {
     tokens: Vec<usize>,
     cache: CausalDecoderCache,
     final_state: Tensor,
-    // Historique MTP committed semé sur `tokens` ; absent si l'entrée vient du
-    // chemin AR ou fresh. Le chemin committed l'exige pour un hit.
+    // Committed MTP history seeded on `tokens`; absent if the entry comes from the
+    // AR or fresh path. The committed path requires it for a hit.
     mtp_history: Option<LayerKvCache>,
-    /// Captures des couches cibles du drafter DFlash sur `tokens` ; absentes si
-    /// l'entrée vient du chemin AR ou MTP. Le chemin DFlash les exige pour un hit.
+    /// Captures of the DFlash drafter target layers on `tokens`; absent if
+    /// the entry comes from the AR or MTP path. The DFlash path requires them for a hit.
     captures: Option<PrefixCaptures>,
     #[cfg(gpu_metal)]
     linear_metal: Vec<Option<crate::metal_backend::LinearAttentionMetalState>>,
 }
 
-/// Hidden states des couches `layer_ids` pour les positions `from..` d'un prompt,
-/// bornés à la fenêtre du drafter (les positions antérieures ne sont jamais lues).
+/// Hidden states of the `layer_ids` layers for the positions `from..` of a prompt,
+/// bounded to the drafter window (earlier positions are never read).
 #[derive(Clone, Debug)]
 pub(crate) struct PrefixCaptures {
     pub(crate) layer_ids: Vec<usize>,
     pub(crate) from: usize,
-    /// `[positions, layer_ids.len() * hidden]`, immuable et partagé avec le
-    /// consommateur DFlash : insérer ou relire une entrée ne recopie pas les f32.
+    /// `[positions, layer_ids.len() * hidden]`, immutable and shared with the
+    /// DFlash consumer: inserting or rereading an entry does not copy the f32s.
     pub(crate) hidden: Arc<Tensor>,
 }
 
@@ -1468,8 +1465,8 @@ impl PrefixCaptures {
         }
     }
 
-    /// Partage les captures intactes ; une fenêtre plus courte copie uniquement
-    /// sa queue pour ne pas retenir l'allocation complète à travers cette vue.
+    /// Shares the captures untouched; a shorter window copies only
+    /// its tail so as not to retain the full allocation through this view.
     fn clone_tail(&self, keep_rows: usize) -> Result<Self> {
         Self::tail(
             &self.layer_ids,
@@ -1479,8 +1476,8 @@ impl PrefixCaptures {
         )
     }
 
-    /// Garde au plus les `keep_rows` dernières lignes de `hidden` (positions
-    /// `from..`), en avançant `from` d'autant.
+    /// Keeps at most the last `keep_rows` rows of `hidden` (positions
+    /// `from..`), advancing `from` by the same amount.
     pub(crate) fn tail(
         layer_ids: &[usize],
         from: usize,
@@ -1504,8 +1501,8 @@ impl PrefixCaptures {
 }
 
 impl PrefixCacheEntry {
-    /// Occupation de l'entrée, sans les allocations déjà dans `seen` ; ajoute
-    /// les siennes, même si un consommateur externe les détient aussi.
+    /// Footprint of the entry, without the allocations already in `seen`; adds
+    /// its own, even if an external consumer also holds them.
     fn estimated_bytes_unseen(&self, seen: &mut std::collections::HashSet<usize>) -> u64 {
         let mut bytes = self
             .tokens
@@ -1545,9 +1542,9 @@ impl PrefixCacheEntry {
 }
 
 impl PrefixCache {
-    /// Évince l'entrée la moins récente ; estime les octets libérables, sans
-    /// les segments KV partagés avec les entrées restantes ni les captures
-    /// encore détenues par une autre entrée ou un consommateur externe.
+    /// Evicts the least recent entry; estimates the freeable bytes, without
+    /// the KV segments shared with the remaining entries nor the captures
+    /// still held by another entry or an external consumer.
     fn evict_lru_entry(&mut self) -> Option<u64> {
         let entry = self.entries.pop()?;
         let mut seen = std::collections::HashSet::new();
@@ -1555,8 +1552,8 @@ impl PrefixCache {
             kept.estimated_bytes_unseen(&mut seen);
         }
         if let Some(captures) = &entry.captures {
-            // Le plafond compte l'allocation partagée, mais la purge ne peut
-            // la libérer tant qu'un autre propriétaire la détient.
+            // The cap counts the shared allocation, but the purge cannot
+            // free it while another owner holds it.
             if Arc::strong_count(&captures.hidden) > 1 {
                 seen.insert(Arc::as_ptr(&captures.hidden) as usize);
             }
@@ -1564,17 +1561,17 @@ impl PrefixCache {
         Some(entry.estimated_bytes_unseen(&mut seen))
     }
 
-    /// Retire, avant l'insertion de `live` sur `prompt`, les entrées qui tiennent
-    /// une allocation K/V de la plus longue entrée préfixe strict de `prompt`
-    /// sans en partager aucune avec `live` : le prolongement a recopié leur K/V
-    /// dans le nouvel état, les garder retiendrait une seconde copie complète de
-    /// la conversation. Même règle que `serve::cache::remove_superseded`. Une
-    /// entrée plus courte à buffer propre (retour en arrière du REPL) reste.
-    /// L'historique MTP et les captures DFlash des entrées retirées sont perdus :
-    /// `prefix_cache_hit` ne regarde que la plus longue entrée, qui devient la
-    /// nouvelle. L'entrée préfixe est retirée même si son hit a été décliné
-    /// (prefill à froid), et une branche divergente qui partage l'allocation
-    /// remplacée l'est aussi, comme dans serve.
+    /// Before inserting `live` on `prompt`, removes the entries that hold
+    /// a K/V allocation of the longest strict-prefix entry of `prompt`
+    /// without sharing any with `live`: the extension copied their K/V
+    /// into the new state, keeping them would retain a second full copy of
+    /// the conversation. Same rule as `serve::cache::remove_superseded`. A
+    /// shorter entry with its own buffer (REPL backtrack) stays.
+    /// The MTP history and DFlash captures of the removed entries are lost:
+    /// `prefix_cache_hit` only looks at the longest entry, which becomes the
+    /// new one. The prefix entry is removed even if its hit was declined
+    /// (cold prefill), and a diverging branch that shares the replaced
+    /// allocation is removed too, as in serve.
     fn remove_superseded(&mut self, prompt: &[usize], live: &CausalDecoderCache) {
         let Some(index) = generation::longest_prefix_entry_index(&self.entries, prompt) else {
             return;
@@ -1595,8 +1592,8 @@ impl PrefixCache {
         });
     }
 
-    /// Évince les entrées les moins récentes au-delà de `max_bytes`, segments
-    /// partagés comptés une fois ; l'entrée la plus récente reste toujours.
+    /// Evicts the least recent entries beyond `max_bytes`, shared
+    /// segments counted once; the most recent entry always stays.
     fn enforce_byte_cap(&mut self, max_bytes: u64) {
         let mut seen = std::collections::HashSet::new();
         let mut total = 0u64;
@@ -1612,10 +1609,10 @@ impl PrefixCache {
     }
 }
 
-/// Vrai si une projection du tronc est un poids dense bf16 éligible au GEMM
-/// NA (`can_use_dense_bf16_gemm` : dimensions multiples de 64, flag actif) :
-/// sous 64 lignes, elle passe par le qmv. La tête et l'embedding, appliqués
-/// ligne à ligne, n'entrent pas en compte.
+/// True if a trunk projection is a dense bf16 weight eligible for the NA
+/// GEMM (`can_use_dense_bf16_gemm`: dimensions multiples of 64, flag on):
+/// below 64 rows it goes through qmv. The head and the embedding, applied
+/// row by row, do not count.
 fn uses_dense_bf16_gemm(tensors: &HashMap<String, DecoderTensor>) -> bool {
     #[cfg(gpu_metal)]
     {
@@ -1642,7 +1639,7 @@ fn usize_to_u64_saturating(value: usize) -> u64 {
 }
 
 impl CausalDecoder {
-    /// Vrai si un sidecar MTP est chargé (repli de la bascule DFlash).
+    /// True if an MTP sidecar is loaded (fallback of the DFlash switch).
     pub fn has_mtp_head(&self) -> bool {
         self.mtp.is_some()
     }
@@ -1652,7 +1649,7 @@ fn purge_prefix_cache(cache: &Mutex<PrefixCache>) -> PurgeOutcome {
     let mut cache = match cache.lock() {
         Ok(cache) => cache,
         Err(poisoned) => {
-            eprintln!("warn: saragossa: cache préfixe empoisonné, récupération pour purge");
+            eprintln!("warn: saragossa: prefix cache poisoned, recovering for purge");
             poisoned.into_inner()
         }
     };
@@ -1682,10 +1679,10 @@ impl CausalDecoder {
 struct DecoderRuntime {
     metal: Option<Arc<crate::MetalExecutor>>,
     cpu_weights_released: bool,
-    /// Gather Metal de l'embedding vérifié octet près le CPU au warmup : le
-    /// prefill résident peut alors plonger ses morceaux sur le GPU.
+    /// Metal gather of the embedding verified byte for byte against the CPU at warmup: the
+    /// resident prefill can then embed its chunks on the GPU.
     embed_gather_byte_exact: bool,
-    /// Plafond de prompt flint dérivé de la mémoire au premier prefill, cf.
+    /// Flint prompt cap derived from memory at the first prefill, see
     /// [`crate::runtime_flags::flint_prefill_max_tokens_override`].
     flint_prefill_cap: OnceLock<usize>,
 }
@@ -1783,8 +1780,8 @@ struct DecoderLayer {
     post_attention_norm: Option<Tensor>,
     mlp: Option<FeedForward>,
     parallel_moe: Option<FeedForward>,
-    // NOTE: Présentes seulement sur Gemma (double norme feed-forward) ; leur
-    // présence bascule le forward sur le câblage Gemma (post-attn + pre/post FFN).
+    // NOTE: Present only on Gemma (double feed-forward norm); their
+    // presence switches the forward to the Gemma wiring (post-attn + pre/post FFN).
     pre_feedforward_norm: Option<Tensor>,
     post_feedforward_norm: Option<Tensor>,
     pre_feedforward_norm_2: Option<Tensor>,
@@ -1815,14 +1812,14 @@ struct FullAttention {
     // NOTE: Surcharge la base RoPE de la couche (Gemma 3 : locale vs globale) ;
     // `None` = base unique `config.rope_theta` (Qwen/Llama/Mistral, byte-identique).
     rope_theta: Option<f32>,
-    // NOTE: Échelle des positions RoPE de la couche (rope_scaling linear des
-    // couches globales Gemma 3 ≥4B) ; `None` = positions brutes (byte-identique).
+    // NOTE: RoPE position scale of the layer (linear rope_scaling of the Gemma 3
+    // global layers >=4B); `None` = raw positions (byte-identical).
     rope_position_scale: Option<f32>,
-    // NOTE: Fenêtre d'attention des couches locales (Gemma 3, flint) ; `None` =
-    // attention causale pleine.
+    // NOTE: Attention window of the local layers (Gemma 3, flint); `None` =
+    // full causal attention.
     sliding_window: Option<usize>,
-    // NOTE: Logit appris par tête ajouté une seule fois au dénominateur du
-    // softmax, sans valeur associée (flint) ; `None` = softmax standard.
+    // NOTE: Learned per-head logit added once to the softmax
+    // denominator, with no associated value (flint); `None` = standard softmax.
     sinks: Option<Tensor>,
     // NOTE: Couche NoPE (flint) : QK-RMSNorm sans rotation. Distinct de
     // `rope_theta = None`, qui retombe sur la base globale.
@@ -1967,7 +1964,7 @@ fn materialize_feed_forward_weight_buffers(
                 )?;
             } else {
                 return Err(InferError::Config(
-                    "MoE impossible à matérialiser avant libération CPU".to_string(),
+                    "MoE cannot be materialized before CPU release".to_string(),
                 ));
             }
         }
@@ -1983,17 +1980,17 @@ impl CausalDecoder {
             .any(|layer| matches!(&layer.attention, AttentionBlock::Linear(_)))
     }
 
-    /// Charge un décodeur depuis un fichier safetensors.
+    /// Loads a decoder from a safetensors file.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le chargement ou la construction échoue.
+    /// Returns an error if loading or construction fails.
     pub fn from_safetensors(path: impl AsRef<Path>, config: CausalDecoderConfig) -> Result<Self> {
         let sources = SnapshotSources::capture([path.as_ref()]);
         Ok(Self::from_tensors(load_f32_tensors(&path)?, config)?.with_snapshot_sources(sources))
     }
 
-    /// Construit un décodeur depuis des tenseurs denses.
+    /// Builds a decoder from dense tensors.
     ///
     /// # Errors
     ///
@@ -2018,7 +2015,7 @@ impl CausalDecoder {
         let embed_tokens = take_embedding_weight(&mut tensors, "embed_tokens.weight")?;
         if config.num_hidden_layers == 0 {
             return Err(InferError::Config(
-                "décodeur sans couche cachée".to_string(),
+                "decoder without hidden layers".to_string(),
             ));
         }
         let plan = Arc::new(ModelPlan::build(&config));
@@ -2032,8 +2029,8 @@ impl CausalDecoder {
         }
         let final_norm = take_dense(&mut tensors, "norm.weight")?;
         let lm_head = if crate::runtime_flags::decision_headless() {
-            // NOTE: tête d'une ligne nulle, jamais exécutée par une décision ;
-            // une tête stockée a pu être lue (spec facultative) puis est jetée.
+            // NOTE: head of a null row, never run by a decision;
+            // a stored head may have been read (optional spec) and is then dropped.
             tensors.remove("lm_head.weight");
             Linear::new(
                 Tensor::from_vec(vec![1, final_norm.len()], vec![0.0; final_norm.len()])?,
@@ -2042,14 +2039,14 @@ impl CausalDecoder {
         } else {
             linear_from(&mut tensors, "lm_head")?
         };
-        // Contrat strict des modèles à sinks (flint) : un tenseur chargé mais
-        // jamais assemblé (ex. `mlp.gate_proj.bias` sur une couche MoE) serait
-        // ignoré en silence. Les autres familles gardent leur tolérance.
+        // Strict contract of the sink models (flint): a loaded tensor that is
+        // never assembled (e.g. `mlp.gate_proj.bias` on a MoE layer) would be
+        // silently ignored. The other families keep their tolerance.
         if config.attention_sinks && !tensors.is_empty() {
             let mut leftovers = tensors.keys().cloned().collect::<Vec<_>>();
             leftovers.sort();
             return Err(InferError::Config(format!(
-                "tenseurs chargés mais non assemblés: {leftovers:?}"
+                "tensors loaded but not assembled: {leftovers:?}"
             )));
         }
         plan.log();
@@ -2074,10 +2071,10 @@ impl CausalDecoder {
         })
     }
 
-    /// Alignement et queue minimale effective (tokens) des reprises de prefill
-    /// de ce modèle, `None` si l'alignement est coupé. La queue couvre aussi le
-    /// seuil du prolongement résident (`SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT_MIN`),
-    /// sous lequel l'extension passerait en lignes.
+    /// Effective alignment and minimum tail (tokens) of the prefill resumes
+    /// of this model, `None` if alignment is off. The tail also covers the
+    /// threshold of the resident extension (`SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT_MIN`),
+    /// below which the extension would go through rows.
     #[must_use]
     pub fn prefix_resume_align(&self) -> Option<(usize, usize)> {
         let (align, tail) = self.prefix_align?;
@@ -2086,7 +2083,7 @@ impl CausalDecoder {
         Some((align, tail))
     }
 
-    /// Attache une garde mémoire aux allocations résidentes de ce décodeur.
+    /// Attaches a memory guard to the resident allocations of this decoder.
     #[must_use]
     pub fn with_memory_guard(mut self, guard: MemoryGuard) -> Self {
         self.register_prefix_cache_purgeable();
@@ -2094,17 +2091,17 @@ impl CausalDecoder {
         self
     }
 
-    /// Plonge des tokens et applique l'échelle d'embedding éventuelle (`√hidden` Gemma).
+    /// Embeds tokens and applies the optional embedding scale (Gemma `sqrt(hidden)`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la plongée échoue.
+    /// Returns an error if the embedding fails.
     pub(in crate::decoder) fn embed_scaled(&self, token_ids: &[usize]) -> Result<Tensor> {
         #[cfg(gpu_metal)]
         if !self.embed_tokens.cpu_data_available() {
             let metal = self.forward_runtime().metal_executor().ok_or_else(|| {
                 InferError::Config(
-                    "embedding CPU libéré sans executor Metal disponible".to_string(),
+                    "CPU embedding freed without an available Metal executor".to_string(),
                 )
             })?;
             return metal.embed_weight_tokens(
@@ -2130,7 +2127,7 @@ impl CausalDecoder {
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le forward échoue.
+    /// Returns an error if the forward fails.
     pub fn next_logits(&self, token_ids: &[usize]) -> Result<Tensor> {
         let runtime = self.forward_runtime();
         let mut hidden = self.embed_scaled(token_ids)?;
@@ -2142,27 +2139,27 @@ impl CausalDecoder {
         self.finalize_logits(&logits)
     }
 
-    /// Hidden normalisés des positions `rows` d'une décision texte jointe.
-    /// Les couches complètes voient toute la séquence, les gated-delta restent
-    /// causales. Aucun cache de préfixe ni tête de vocabulaire n'est utilisé.
+    /// Normed hidden states of the `rows` positions of a joint text decision.
+    /// Full layers see the whole sequence, the gated-delta layers stay
+    /// causal. No prefix cache or vocabulary head is used.
     ///
     /// # Errors
-    /// Refuse les séquences hors contrat et les architectures non Qwen3.5.
+    /// Rejects out-of-contract sequences and non-Qwen3.5 architectures.
     #[cfg(feature = "decision")]
     pub fn decision_hidden(&self, token_ids: &[usize], rows: &[usize]) -> Result<Tensor> {
         self.decision_hidden_packed(&[(token_ids, rows)])?
             .pop()
-            .ok_or_else(|| InferError::Config("décision sans séquence".into()))
+            .ok_or_else(|| InferError::Config("decision without a sequence".into()))
     }
 
-    /// [`Self::decision_hidden`] pour plusieurs séquences indépendantes, lues
-    /// dans un seul prefill Metal : les couches ligne à ligne (normes, MLP)
-    /// lisent leurs poids une fois, chaque séquence garde ses positions, son
-    /// état gated-delta et son attention. Résultat identique, au bruit de
-    /// tuilage GEMM près, à des appels séparés ; le repli CPU les enchaîne.
+    /// [`Self::decision_hidden`] for several independent sequences, read
+    /// in a single Metal prefill: the row-by-row layers (norms, MLP)
+    /// read their weights once, each sequence keeps its positions, its
+    /// gated-delta state and its attention. Same result, up to GEMM
+    /// tiling noise, as separate calls; the CPU fallback chains them.
     ///
     /// # Errors
-    /// Comme [`Self::decision_hidden`], pour chaque séquence.
+    /// Same as [`Self::decision_hidden`], for each sequence.
     #[cfg(feature = "decision")]
     pub fn decision_hidden_packed(
         &self,
@@ -2171,8 +2168,8 @@ impl CausalDecoder {
         self.decision_rows(sequences, true)
     }
 
-    /// Hidden normalisés de toutes les positions, masque causal habituel
-    /// (Clef : tête jointe sur les sorties du backbone), 16 384 tokens au plus.
+    /// Normed hidden states of all positions, usual causal mask
+    /// (Clef: joint head on the backbone outputs), 16,384 tokens at most.
     ///
     /// # Errors
     /// Comme [`Self::decision_hidden`].
@@ -2181,7 +2178,7 @@ impl CausalDecoder {
         let rows: Vec<usize> = (0..tokens.len()).collect();
         self.decision_rows(&[(tokens, &rows)], false)?
             .pop()
-            .ok_or_else(|| InferError::Config("décision sans séquence".into()))
+            .ok_or_else(|| InferError::Config("decision without a sequence".into()))
     }
 
     #[cfg(feature = "decision")]
@@ -2191,8 +2188,8 @@ impl CausalDecoder {
         noncausal: bool,
     ) -> Result<Vec<Tensor>> {
         let hidden_dim = self.final_norm.len();
-        // Le chemin non causal est validé jusqu'à 2048 tokens ; le causal
-        // jusqu'au `max_length` par défaut de Clef.
+        // The non-causal path is validated up to 2048 tokens; the causal one
+        // up to Clef's default `max_length`.
         let limit = if noncausal { 2048 } else { 16_384 };
         if sequences.is_empty()
             || !self.config.is_qwen
@@ -2204,7 +2201,7 @@ impl CausalDecoder {
             })
         {
             return Err(InferError::Config(format!(
-                "décision Qwen3.5 : 1 à {limit} tokens requis"
+                "Qwen3.5 decision: 1 to {limit} tokens required"
             )));
         }
         // Seules les lignes lues par le readout passent par la norme finale.
@@ -2214,7 +2211,9 @@ impl CausalDecoder {
                 let row = first + row;
                 let slice = data
                     .get(row * hidden_dim..(row + 1) * hidden_dim)
-                    .ok_or_else(|| InferError::Config("ligne de décision hors séquence".into()))?;
+                    .ok_or_else(|| {
+                        InferError::Config("decision row outside the sequence".into())
+                    })?;
                 picked.extend_from_slice(slice);
             }
             let picked = Tensor::from_vec(vec![rows.len(), hidden_dim], picked)?;
@@ -2229,7 +2228,7 @@ impl CausalDecoder {
                     .collect();
                 let lengths: Vec<usize> =
                     sequences.iter().map(|(tokens, _)| tokens.len()).collect();
-                // Une seule séquence : chemin habituel, sans découpage.
+                // A single sequence: usual path, without splitting.
                 let prefill = || {
                     self.prefill_resident_cache_hidden_and_captures(
                         &tokens,
@@ -2245,16 +2244,12 @@ impl CausalDecoder {
                     crate::metal_backend::with_decision_segments(&lengths, prefill)
                 }?
                 .ok_or_else(|| {
-                    InferError::Config("prefill décision résident indisponible".into())
+                    InferError::Config("resident decision prefill unavailable".into())
                 })?;
                 let data = match &hidden {
                     crate::metal_backend::PrefillKvRows::Owned(data) => data.as_slice(),
                     crate::metal_backend::PrefillKvRows::Shared(rows) => rows.as_slice(),
-                    _ => {
-                        return Err(InferError::Config(
-                            "hidden de décision bf16 inattendu".into(),
-                        ))
-                    }
+                    _ => return Err(InferError::Config("unexpected bf16 decision hidden".into())),
                 };
                 let mut first = 0;
                 return sequences
@@ -2285,33 +2280,31 @@ impl CausalDecoder {
         }
     }
 
-    /// Pré-remplit le cache depuis des embeddings déjà préparés.
+    /// Prefills the cache from already prepared embeddings.
     ///
-    /// Qwen3-TTS prépare ses entrées comme un overlay texte+codec ; elles ne
-    /// proviennent donc pas directement de `embed_tokens(token_id)`.
+    /// Qwen3-TTS prepares its inputs as a text+codec overlay; they do not
+    /// come directly from `embed_tokens(token_id)`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme des embeddings ou le forward échoue.
+    /// Returns an error if the embedding shape or the forward fails.
     pub fn prefill_cache_from_embeddings(
         &self,
         input_embeds: &Tensor,
     ) -> Result<(CausalDecoderCache, Tensor)> {
         let (seq, hidden_dim) = input_embeds.as_matrix()?;
         if seq == 0 {
-            return Err(InferError::Dimension(
-                "embeddings préfixe vides".to_string(),
-            ));
+            return Err(InferError::Dimension("empty prefix embeddings".to_string()));
         }
         let expected_hidden = self.final_norm.len();
         if hidden_dim != expected_hidden {
             return Err(InferError::Dimension(format!(
-                "embeddings préfixe attendus hidden={expected_hidden}, reçu {hidden_dim}"
+                "prefix embeddings expected hidden={expected_hidden}, got {hidden_dim}"
             )));
         }
-        // NOTE: cette entrée ne sert qu'aux décodeurs TTS. La politique TTS doit
-        // donc suivre le prefill quel que soit l'appelant : un `QmmNaDequant`
-        // bf16 ici casserait l'identité avec l'extension mono-ligne (qmv f32).
+        // NOTE: this entry point only serves TTS decoders. The TTS policy must
+        // therefore follow the prefill whoever the caller is: a bf16 `QmmNaDequant`
+        // here would break the identity with the single-row extension (qmv f32).
         let _qmm_scope = crate::runtime_flags::install_tts_qmm_na_dequant_scope(
             crate::runtime_flags::tts_qmm_na_dequant_enabled(),
         );
@@ -2333,11 +2326,11 @@ impl CausalDecoder {
         Ok((cache, final_state))
     }
 
-    /// Avance le décodeur d'une position depuis un embedding déjà préparé.
+    /// Advances the decoder by one position from an already prepared embedding.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme de l'embedding ou le forward échoue.
+    /// Returns an error if the embedding shape or the forward fails.
     pub fn next_state_from_embedding(
         &self,
         cache: &mut CausalDecoderCache,
@@ -2346,19 +2339,19 @@ impl CausalDecoder {
         let (rows, hidden_dim) = input_embed.as_matrix()?;
         if rows != 1 {
             return Err(InferError::Dimension(format!(
-                "embedding decode attendu [1, hidden], reçu {:?}",
+                "decode embedding expected [1, hidden], got {:?}",
                 input_embed.shape()
             )));
         }
         let expected_hidden = self.final_norm.len();
         if hidden_dim != expected_hidden {
             return Err(InferError::Dimension(format!(
-                "embedding decode attendu hidden={expected_hidden}, reçu {hidden_dim}"
+                "decode embedding expected hidden={expected_hidden}, got {hidden_dim}"
             )));
         }
         if cache.layers.len() != self.layers.len() {
             return Err(InferError::Dimension(format!(
-                "cache couches={} incompatible avec décodeur couches={}",
+                "cache layers={} incompatible with decoder layers={}",
                 cache.layers.len(),
                 self.layers.len()
             )));
@@ -2379,17 +2372,17 @@ impl CausalDecoder {
         rms_norm(&hidden, &self.final_norm, self.config.rms_eps)
     }
 
-    /// Prépare l'arène GPU résidente pour décoder depuis des embeddings (TTS).
+    /// Prepares the resident GPU arena to decode from embeddings (TTS).
     ///
-    /// Renvoie `true` si l'arène est prête (decode résident complet applicable et
-    /// KV seedé depuis le prefill) ; `false` sinon (l'appelant reste sur le
-    /// per-op via [`Self::next_state_from_embedding`]). Sans la feature Metal,
-    /// renvoie toujours `false`.
+    /// Returns `true` if the arena is ready (full resident decode applicable and
+    /// KV seeded from the prefill); `false` otherwise (the caller stays on
+    /// per-op via [`Self::next_state_from_embedding`]). Without the Metal feature,
+    /// always returns `false`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la compilation des kernels, une allocation ou un seed
-    /// résident échoue.
+    /// Returns an error if kernel compilation, an allocation or a resident
+    /// seed fails.
     pub fn setup_resident_decode_from_prefill(
         &self,
         cache: &mut CausalDecoderCache,
@@ -2397,15 +2390,15 @@ impl CausalDecoder {
     ) -> Result<bool> {
         #[cfg(gpu_metal)]
         {
-            // Le pas depuis embedding (`next_resident_embedding_step`) n'emploie
-            // que le runtime per-op : hors périmètre pour flint, pas d'arène.
+            // The embedding step (`next_resident_embedding_step`) only uses
+            // the per-op runtime: out of scope for flint, no arena.
             if self.config.metal_unsupported_reason().is_some()
                 || !self.supports_resident_full_decode()
             {
                 return Ok(false);
             }
-            // Chemins greedy (TTS talker argmax, boucle DFlash CPU de référence) →
-            // KV f32 exact. Le DFlash résident suit `resident_kv_bf16`.
+            // Greedy paths (TTS talker argmax, CPU reference DFlash loop) ->
+            // exact f32 KV. The resident DFlash follows `resident_kv_bf16`.
             self.setup_resident_full_decode(cache, max_steps, 0, false)
         }
         #[cfg(not(gpu_metal))]
@@ -2415,18 +2408,18 @@ impl CausalDecoder {
         }
     }
 
-    /// Avance le décodeur d'une position depuis un embedding via le decode GPU
-    /// résident (1 token = 1 command buffer) et renvoie le `final_state` post-norm.
+    /// Advances the decoder by one position from an embedding via the resident
+    /// GPU decode (1 token = 1 command buffer) and returns the post-norm `final_state`.
     ///
-    /// Renvoie `Ok(None)` si le résident n'est pas disponible (executor Metal ou
-    /// arène absente, ou build sans Metal) → l'appelant retombe sur
-    /// [`Self::next_state_from_embedding`]. Nécessite un appel préalable réussi à
+    /// Returns `Ok(None)` if the resident path is not available (Metal executor or
+    /// arena missing, or build without Metal) -> the caller falls back on
+    /// [`Self::next_state_from_embedding`]. Requires a prior successful call to
     /// [`Self::setup_resident_decode_from_prefill`].
     ///
     /// # Errors
     ///
     /// Renvoie une erreur si la forme de l'embedding est invalide ou si un encodage
-    /// Metal échoue.
+    /// Metal encoding fails.
     pub fn decode_step_resident_from_embedding(
         &self,
         cache: &mut CausalDecoderCache,
@@ -2439,7 +2432,7 @@ impl CausalDecoder {
                     Ok(Some(state))
                 }
                 Some(_) => Err(InferError::Metal(
-                    "pas résident embedding: token inattendu".to_string(),
+                    "resident embedding step: unexpected token".to_string(),
                 )),
                 None => Ok(None),
             }
@@ -2451,19 +2444,19 @@ impl CausalDecoder {
         }
     }
 
-    /// Avance le décodeur d'un pas depuis un embedding via le decode GPU résident
-    /// et renvoie directement le token = argmax greedy on-device de `head`
-    /// (lm_head/tête fournie). Matmul + argmax fusionnés dans le command buffer du
-    /// pas → aucun readback du `final_state`, aucun matmul de tête CPU. Réservé aux
-    /// têtes greedy SANS suppression (TTS code_predictor) ; la tête est résolue en
-    /// buffers Metal en interne (cache par pointeur).
+    /// Advances the decoder by one step from an embedding via the resident GPU decode
+    /// and directly returns the token = on-device greedy argmax of `head`
+    /// (lm_head/supplied head). Matmul + argmax are fused in the command buffer of the
+    /// step: no `final_state` readback, no CPU head matmul. Reserved for
+    /// greedy heads WITHOUT suppression (TTS code_predictor); the head is resolved into
+    /// Metal buffers internally (pointer cache).
     ///
-    /// Renvoie `Ok(None)` si le résident n'est pas disponible (fallback per-op).
+    /// Returns `Ok(None)` if the resident path is not available (per-op fallback).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme de l'embedding est invalide, si la tête a un
-    /// biais ou si un encodage Metal échoue.
+    /// Returns an error if the embedding shape is invalid, if the head has a
+    /// bias or if a Metal encoding fails.
     pub fn decode_token_resident_from_embedding_head(
         &self,
         cache: &mut CausalDecoderCache,
@@ -2485,7 +2478,7 @@ impl CausalDecoder {
                     Ok(Some(token))
                 }
                 Some(_) => Err(InferError::Metal(
-                    "pas résident tête: état inattendu".to_string(),
+                    "resident head step: unexpected state".to_string(),
                 )),
                 None => Ok(None),
             }
@@ -2497,12 +2490,12 @@ impl CausalDecoder {
         }
     }
 
-    /// Décode un embedding et projette la tête dans le même command buffer.
+    /// Decodes an embedding and projects the head in the same command buffer.
     /// Seuls les logits sont relus ; le sampler CPU conserve son ordre de tirage.
-    /// Renvoie `None` si le résident est indisponible, sans avancer le cache.
+    /// Returns `None` if the resident path is unavailable, without advancing the cache.
     ///
     /// # Errors
-    /// Renvoie une erreur pour une tête avec biais ou un encodage Metal invalide.
+    /// Returns an error for a head with a bias or an invalid Metal encoding.
     pub fn decode_logits_resident_from_embedding_head(
         &self,
         cache: &mut CausalDecoderCache,
@@ -2513,7 +2506,7 @@ impl CausalDecoder {
         {
             if head.bias().is_some() {
                 return Err(InferError::Config(
-                    "tête résidente avec biais non supportée".into(),
+                    "resident head with bias not supported".into(),
                 ));
             }
             let Some(metal) = self.forward_runtime().metal_executor() else {
@@ -2527,7 +2520,7 @@ impl CausalDecoder {
             )? {
                 Some(resident::ResidentEmbeddingOut::Logits(logits)) => Ok(Some(logits)),
                 Some(_) => Err(InferError::Metal(
-                    "pas résident tête: logits absents".into(),
+                    "resident head step: logits missing".into(),
                 )),
                 None => Ok(None),
             }
@@ -2539,11 +2532,11 @@ impl CausalDecoder {
         }
     }
 
-    /// Décode un embedding avec la tête du modèle, et relit état et logits.
-    /// Le talker TTS a besoin de l'état pour amorcer son code predictor.
+    /// Decodes an embedding with the model head, and reads back state and logits.
+    /// The TTS talker needs the state to bootstrap its code predictor.
     ///
     /// # Errors
-    /// Renvoie une erreur pour une tête avec biais ou un encodage Metal invalide.
+    /// Returns an error for a head with a bias or an invalid Metal encoding.
     pub fn decode_state_logits_resident_from_embedding(
         &self,
         cache: &mut CausalDecoderCache,
@@ -2553,7 +2546,7 @@ impl CausalDecoder {
         {
             if self.lm_head.bias().is_some() {
                 return Err(InferError::Config(
-                    "tête résidente avec biais non supportée".into(),
+                    "resident head with bias not supported".into(),
                 ));
             }
             let Some(metal) = self.forward_runtime().metal_executor() else {
@@ -2570,7 +2563,7 @@ impl CausalDecoder {
                     Ok(Some((state, self.finalize_logits(&logits)?)))
                 }
                 Some(_) => Err(InferError::Metal(
-                    "pas résident tête: état/logits absents".into(),
+                    "resident head step: state/logits missing".into(),
                 )),
                 None => Ok(None),
             }
@@ -2582,17 +2575,17 @@ impl CausalDecoder {
         }
     }
 
-    /// Crée un cache résident « from scratch » (sans préfixe) pour décoder une
-    /// courte séquence entièrement en GPU depuis des embeddings (TTS
-    /// code_predictor). L'arène est allouée une fois ; la remettre à zéro entre
-    /// séquences avec [`Self::reset_resident_decode_cache`].
+    /// Creates a "from scratch" resident cache (no prefix) to decode a
+    /// short sequence entirely on the GPU from embeddings (TTS
+    /// code_predictor). The arena is allocated once; reset it to zero between
+    /// sequences with [`Self::reset_resident_decode_cache`].
     ///
-    /// Renvoie `Ok(None)` si le decode résident n'est pas applicable (build sans
-    /// Metal, ou modèle inéligible).
+    /// Returns `Ok(None)` if the resident decode is not applicable (build without
+    /// Metal, or ineligible model).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la compilation des kernels ou une allocation échoue.
+    /// Returns an error if kernel compilation or an allocation fails.
     pub fn new_resident_decode_cache(
         &self,
         max_steps: usize,
@@ -2605,14 +2598,14 @@ impl CausalDecoder {
         }
     }
 
-    /// Remet un cache résident à zéro pour un nouveau décodage from-scratch : vide
-    /// le KV résident de chaque couche full-attn (`len = 0`) et remet la position
-    /// à 0. Réservé aux décodeurs full-attn (le code_predictor TTS) ; les états
-    /// linear-attn ne sont pas réinitialisés ici.
+    /// Resets a resident cache to zero for a new from-scratch decode: empties
+    /// the resident KV of each full-attn layer (`len = 0`) and resets the position
+    /// to 0. Reserved for full-attn decoders (the TTS code_predictor); the
+    /// linear-attn states are not reset here.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la troncature d'un état KV résident échoue.
+    /// Returns an error if truncating a resident KV state fails.
     pub fn reset_resident_decode_cache(&self, cache: &mut CausalDecoderCache) -> Result<()> {
         #[cfg(gpu_metal)]
         for layer_cache in cache.layers.iter_mut() {
@@ -2636,20 +2629,20 @@ impl CausalDecoder {
         self.with_metal_executor(crate::MetalExecutor::new()?)
     }
 
-    /// Active le runtime Metal avec un executor déjà initialisé.
+    /// Enables the Metal runtime with an already initialized executor.
     #[cfg(gpu_metal)]
     ///
     /// # Errors
     ///
     /// Renvoie une erreur si la conversion single-copy d'un poids est invalide.
     pub fn with_metal_executor(mut self, mut executor: crate::MetalExecutor) -> Result<Self> {
-        // L'executor appartient à ce seul décodeur : abaisser ici le plancher
-        // du GEMM NA u4 ne touche aucun autre modèle. Sinks appris et expert
-        // partagé sans gate signent flint ; Qwen et Gemma n'en ont aucun.
+        // The executor belongs to this decoder alone: lowering the NA u4 GEMM
+        // floor here touches no other model. Learned sinks and an ungated
+        // shared expert identify flint; Qwen and Gemma have neither.
         let flint = self.config.attention_sinks && self.config.ungated_shared_expert;
-        // NOTE: sur un Qwen MoE, le plancher abaissé vaut pour tout l'executor,
-        // semis de la tête MTP compris (batch ≥ 32) : sans effet sur la sortie,
-        // la vérification greedy reste exacte ; seule l'acceptation peut bouger.
+        // NOTE: on a MoE Qwen, the lowered floor applies to the whole executor,
+        // MTP head seeding included (batch >= 32): no effect on the output,
+        // the greedy verification stays exact; only acceptance may move.
         let family = if flint {
             crate::runtime_flags::SmallNaxFamily::Flint
         } else if self.config.is_qwen && self.config.num_experts.is_some() {
@@ -2675,7 +2668,7 @@ impl CausalDecoder {
         Ok(self)
     }
 
-    /// Couches full-attention du modèle cible (tête MTP exclue).
+    /// Full-attention layers of the target model (MTP head excluded).
     #[cfg(gpu_metal)]
     fn full_attentions(&self) -> impl Iterator<Item = &FullAttention> {
         self.layers
@@ -2686,7 +2679,7 @@ impl CausalDecoder {
             })
     }
 
-    /// Forme k/v à ouvrir au GEMM NA u4 bf16×3 ([`qwen_kv_nax_x3_shape`]).
+    /// k/v shape to open to the NA u4 bf16x3 GEMM ([`qwen_kv_nax_x3_shape`]).
     #[cfg(gpu_metal)]
     fn qwen_kv_nax_x3_shape(&self) -> Option<(usize, usize)> {
         let kv_shapes = self
@@ -2696,13 +2689,13 @@ impl CausalDecoder {
         qwen_kv_nax_x3_shape(&self.config, &kv_shapes)
     }
 
-    /// Refuse les chemins Metal per-op et spéculatifs pour un modèle qu'ils ne
-    /// connaissent pas (flint) : erreur explicite plutôt qu'un résultat faux.
+    /// Rejects the per-op and speculative Metal paths for a model they do not
+    /// know (flint): an explicit error rather than a wrong result.
     fn ensure_metal_supported(&self) -> Result<()> {
         match self.config.metal_unsupported_reason() {
             Some(reason) => Err(InferError::Config(format!(
-                "chemins Metal et spéculatifs non supportés pour ce modèle ({reason}) : \
-                 utiliser le backend CPU"
+                "Metal and speculative paths not supported for this model ({reason}): \
+                 use the CPU backend"
             ))),
             None => Ok(()),
         }
@@ -2727,15 +2720,15 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Libère les payloads CPU par couche puis chauffe le chemin résident Metal.
+    /// Frees the per-layer CPU payloads then warms up the resident Metal path.
     ///
-    /// La passe structurelle matérialise tous les buffers individuels et dérivés
-    /// d'une couche avant de libérer ses poids. Le warmup s'exécute ensuite depuis
-    /// les buffers résidents, sans faire coexister les deux copies du modèle.
+    /// The structural pass materializes all the individual and derived buffers
+    /// of a layer before freeing its weights. The warmup then runs from
+    /// the resident buffers, without making the two copies of the model coexist.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si Metal est absent ou si le warmup échoue.
+    /// Returns an error if Metal is absent or if the warmup fails.
     #[cfg(gpu_metal)]
     pub fn warmup_and_release_cpu_weights(&mut self, prompt: &[usize]) -> Result<usize> {
         let _warmup = crate::runtime_flags::StateSnapshotWarmup::enter();
@@ -2746,9 +2739,9 @@ impl CausalDecoder {
         if self.config.metal_unsupported_reason().is_some() {
             return Ok(0);
         }
-        // La libération CPU n'est prouvée byte-identique que sur les modèles
-        // denses. Le défaut reste donc dense-only ; le MoE ne s'ouvre que par
-        // un flag d'acceptance explicite, le temps de qualifier ses gates GPU.
+        // CPU release is only proven byte-identical on dense
+        // models. The default therefore stays dense-only; MoE only opens through
+        // an explicit acceptance flag, while its GPU gates are qualified.
         if self.config.num_experts.unwrap_or(0) > 0
             && !crate::runtime_flags::free_cpu_weights_moe_enabled()
         {
@@ -2756,11 +2749,11 @@ impl CausalDecoder {
         }
         if prompt.is_empty() {
             return Err(InferError::Dimension(
-                "prompt vide pour libération des poids CPU".to_string(),
+                "empty prompt for CPU weight release".to_string(),
             ));
         }
         let metal = self.runtime.metal.clone().ok_or_else(|| {
-            InferError::Config("libération des poids CPU sans runtime Metal".to_string())
+            InferError::Config("CPU weight release without a Metal runtime".to_string())
         })?;
         metal.prepare_cpu_weight_release();
         let cpu_embedding = self.embed_scaled(prompt)?;
@@ -2774,7 +2767,7 @@ impl CausalDecoder {
             self.embed_tokens.metal_release_byte_exact() && cpu_embedding == metal_embedding;
         if !release_embedding {
             eprintln!(
-                "cpu_weights_release embedding conservé: gather Metal non byte-identique au CPU"
+                "cpu_weights_release embedding kept: Metal gather not byte-identical to the CPU"
             );
         }
 
@@ -2786,12 +2779,12 @@ impl CausalDecoder {
         self.materialize_and_release_cpu_weight_buffers(&metal, &mut released)?;
         self.runtime.cpu_weights_released = true;
         let _ = self.generate_greedy(prompt, 2)?;
-        // Le generate_greedy de chauffe vient de mettre `prompt` dans le
-        // prefix-cache : un vrai run sur le MÊME prompt ferait un hit exact et
-        // restaurerait le snapshot linear-attn au lieu d'un prefill frais —
-        // near-tie non byte-identique sur prompt long (c'était le « md5
-        // divergent d62b5537 » attribué à tort au drop MoE pendant 6 rounds).
-        // On purge : le cache se repeuple proprement dès le premier vrai tour.
+        // The warmup generate_greedy just put `prompt` into the
+        // prefix cache: a real run on the SAME prompt would hit exactly and
+        // restore the linear-attn snapshot instead of a fresh prefill, a
+        // non-byte-identical near-tie on a long prompt (this was the "divergent
+        // md5 d62b5537" wrongly blamed on the MoE drop for 6 rounds).
+        // We purge: the cache repopulates cleanly from the first real turn.
         self.clear_prefix_cache();
 
         let bytes = released
@@ -2818,8 +2811,8 @@ impl CausalDecoder {
     ) -> Result<()> {
         for (layer_index, layer) in self.layers.iter_mut().enumerate() {
             layer.materialize_metal_weight_buffers(metal, Some(layer_index))?;
-            // Une couche dense n'est plus résolue depuis le CPU après cette passe :
-            // les buffers unitaires et les concats requis sont désormais retenus.
+            // A dense layer is no longer resolved from the CPU after this pass:
+            // the unit buffers and the required concats are now retained.
             layer.release_affine_cpu_data(released);
         }
         let _ =
@@ -2830,8 +2823,8 @@ impl CausalDecoder {
             mtp.layer
                 .attention
                 .materialize_metal_weight_buffers(metal)?;
-            // Concat K|V du semis MTP (`mtp_seed_kv_rows`), à bâtir tant que les
-            // payloads CPU existent.
+            // K|V concat for the MTP seeding (`mtp_seed_kv_rows`), to build while the
+            // CPU payloads exist.
             if let Some(v_proj) = &mtp.layer.attention.v_proj {
                 match metal.resolve_concat_linear_weight_buffers(
                     &[mtp.layer.attention.k_proj.weight(), v_proj.weight()],
@@ -2856,37 +2849,37 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Vide le cache de préfixe. Une chauffe qui l'a peuplé changerait le
-    /// chemin du vrai run (extension de préfixe au lieu d'un prefill à froid,
-    /// near-tie possible contre l'AR).
+    /// Empties the prefix cache. A warmup that populated it would change the
+    /// path of the real run (prefix extension instead of a cold prefill,
+    /// possible near-tie against AR).
     pub fn clear_prefix_cache(&self) {
         if let Ok(mut cache) = self.prefix_cache.lock() {
             cache.entries.clear();
         }
     }
 
-    /// Charge une tête MTP depuis un fichier sidecar séparé, normes telles que
-    /// stockées. Pour la tête détectée par `ModelAssets` (sidecar ou shard du
-    /// modèle), utiliser [`Self::with_mtp_weights`].
+    /// Loads an MTP head from a separate sidecar file, norms as
+    /// stored. For the head detected by `ModelAssets` (sidecar or model
+    /// shard), use [`Self::with_mtp_weights`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le sidecar est incomplet ou incompatible.
+    /// Returns an error if the sidecar is incomplete or incompatible.
     pub fn with_mtp_sidecar(self, path: impl AsRef<Path>) -> Result<Self> {
         self.with_mtp_head(path, MtpHeadSource::Sidecar)
     }
 
-    /// Charge la tête MTP détectée par `ModelAssets` : chemin et provenance
-    /// (sidecar ou shard du modèle) voyagent ensemble, la convention des
-    /// normes suit donc la vraie source.
+    /// Loads the MTP head detected by `ModelAssets`: path and origin
+    /// (sidecar or model shard) travel together, so the norm convention
+    /// follows the real source.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sans tête détectée, ou si elle est incomplète ou
+    /// Returns an error if no head is detected, or if it is incomplete or
     /// incompatible.
     pub fn with_mtp_weights(self, weights: &crate::MtpWeightsInfo) -> Result<Self> {
         let path = weights.path.as_ref().ok_or_else(|| {
-            InferError::MissingWeight("tête MTP (aucun sidecar ni shard mtp.*)".to_string())
+            InferError::MissingWeight("MTP head (no sidecar or mtp.* shard)".to_string())
         })?;
         self.with_mtp_head(path, MtpHeadSource::of(weights))
     }
@@ -2901,13 +2894,13 @@ impl CausalDecoder {
         self.trunk_hf_raw_norms
     }
 
-    /// Charge une tête MTP depuis `path`, fichier sidecar ou shard du modèle. Embarquée dans un tronc transformers brut,
-    /// la tête dense reçoit le même offset de normes `1 + weight` que lui
+    /// Loads an MTP head from `path`, a sidecar file or a model shard. When embedded in a raw transformers trunk,
+    /// the dense head gets the same `1 + weight` norm offset as the trunk
     /// (kill-switch `SARAGOSSA_RUST_MTP_HF_NORM_OFFSET=0`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la tête est incomplète ou incompatible.
+    /// Returns an error if the head is incomplete or incompatible.
     fn with_mtp_head(mut self, path: impl AsRef<Path>, source: MtpHeadSource) -> Result<Self> {
         let hf_norm_offset = source == MtpHeadSource::Embedded
             && self.trunk_hf_raw_norms
@@ -2933,11 +2926,11 @@ impl CausalDecoder {
             &context,
             hf_norm_offset,
         )?;
-        // La tête arrive après `enable_single_copy_weights` du tronc : sans ce
-        // passage, ses linéaires quantifiées à la charge (fc, attention, expert
-        // partagé, routeur) gardaient une copie CPU à scales f32 en plus de la
-        // copie GPU. Les scales passent en bf16, ce que lisaient déjà les
-        // kernels. Les experts sont, eux, quantifiés directement en Metal.
+        // The head arrives after the trunk's `enable_single_copy_weights`: without this
+        // pass, its linears quantized at load time (fc, attention, shared
+        // expert, router) kept a CPU copy with f32 scales on top of the
+        // GPU copy. The scales go to bf16, which the kernels already
+        // read. The experts are quantized directly in Metal.
         #[cfg(gpu_metal)]
         if let Some(metal) = self.runtime.metal.as_deref() {
             if crate::runtime_flags::single_copy_weights_enabled() {
@@ -2947,8 +2940,8 @@ impl CausalDecoder {
         self.snapshot_sources.append(sources);
         self.mtp = Some(head);
         #[cfg(gpu_metal)]
-        // NOTE: une tête de draft en sidecar remplace ensuite celle-ci ; ne pas
-        // quantifier pour rien (0,64 Go et temps CPU au chargement).
+        // NOTE: a sidecar draft head replaces this one afterwards; do not
+        // quantize for nothing (0.64 GB and CPU time at load).
         if self.mtp_draft_lm_head.is_none()
             && crate::runtime_flags::mtp_draft_lm_head_u4_enabled()
             && crate::runtime_flags::env_var_os("SARAGOSSA_RUST_MTP_DRAFT_LM_HEAD").is_none()
@@ -2965,15 +2958,15 @@ impl CausalDecoder {
         Ok(self)
     }
 
-    /// Charge le drafter DFlash 2 désigné par `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`
-    /// (quantification `SARAGOSSA_RUST_DFLASH_QUANT_BITS`, u4 gs64 si absente :
-    /// la configuration mesurée en phase 7). Sans la variable, ou à `0`, le
-    /// décodeur est rendu inchangé : c'est le kill-switch.
+    /// Loads the DFlash 2 drafter designated by `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`
+    /// (quantization `SARAGOSSA_RUST_DFLASH_QUANT_BITS`, u4 gs64 if absent:
+    /// the configuration measured in phase 7). Without the variable, or at `0`, the
+    /// decoder is returned unchanged: this is the kill-switch.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le runtime Metal est absent, si le checkpoint est
-    /// incompatible avec `target` ou si la quantification demandée est invalide.
+    /// Returns an error if the Metal runtime is absent, if the checkpoint is
+    /// incompatible with `target` or if the requested quantization is invalid.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub fn with_dflash_draft_from_env(self, target: &crate::ModelConfig) -> Result<Self> {
         match crate::runtime_flags::dflash_draft_dir() {
@@ -2982,13 +2975,13 @@ impl CausalDecoder {
         }
     }
 
-    /// Comme [`Self::with_dflash_draft_from_env`], mais le drafter est aussi
-    /// découvert : variable, sous-dossier `dflash/` du modèle, puis cache HF
-    /// (cf. [`crate::devtools::resolve_dflash_draft`]). Journalise le choix.
+    /// Like [`Self::with_dflash_draft_from_env`], but the drafter is also
+    /// discovered: variable, `dflash/` subfolder of the model, then HF cache
+    /// (see [`crate::devtools::resolve_dflash_draft`]). Logs the choice.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::with_dflash_draft_from_env`].
+    /// Same errors as [`Self::with_dflash_draft_from_env`].
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub fn with_dflash_draft_auto(mut self, assets: &crate::ModelAssets) -> Result<Self> {
         let env = crate::runtime_flags::env_var_os(crate::devtools::DFLASH_DRAFT_DIR_ENV);
@@ -3010,8 +3003,8 @@ impl CausalDecoder {
                 if found.forced {
                     return self.with_dflash_draft_dir(&assets.config, dir);
                 }
-                // Un drafter découvert ne doit jamais bloquer le modèle : essai du
-                // candidat suivant, puis repli MTP.
+                // A discovered drafter must never block the model: try the
+                // next candidate, then fall back to MTP.
                 let config = &assets.config;
                 let loaded = crate::devtools::first_loadable(found.candidates(), |dir| {
                     self.load_dflash_draft_dir(config, dir.to_path_buf())
@@ -3078,13 +3071,13 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Drafter DFlash chargé par `with_dflash_draft_from_env`, s'il y en a un.
+    /// DFlash drafter loaded by `with_dflash_draft_from_env`, if any.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub fn dflash_draft(&self) -> Option<&crate::DFlashDraft> {
         self.dflash.as_ref()
     }
 
-    /// Charge une projection logits dédiée aux drafts MTP.
+    /// Loads a logits projection dedicated to the MTP drafts.
     ///
     /// # Errors
     ///
@@ -3116,8 +3109,8 @@ impl CausalDecoder {
         }
     }
 
-    /// Runtime des chemins per-op et spéculatifs : CPU pour un modèle que leurs
-    /// kernels ne connaissent pas (flint), qui n'emploie Metal que via
+    /// Runtime of the per-op and speculative paths: CPU for a model that their
+    /// kernels do not know (flint), which uses Metal only through
     /// [`Self::resident_metal`].
     fn forward_runtime(&self) -> ForwardRuntime<'_> {
         #[cfg(gpu_metal)]
@@ -3130,9 +3123,9 @@ impl CausalDecoder {
         ForwardRuntime::cpu()
     }
 
-    /// Executor du prefill résident et du decode résident complet, seuls
-    /// chemins Metal couvrant flint. Identique à
-    /// `forward_runtime().metal_executor()` pour les autres modèles.
+    /// Executor of the resident prefill and the full resident decode, the only
+    /// Metal paths covering flint. Identical to
+    /// `forward_runtime().metal_executor()` for the other models.
     #[cfg(gpu_metal)]
     fn resident_metal(&self) -> Option<&crate::MetalExecutor> {
         self.runtime.metal.as_deref()
@@ -3159,21 +3152,21 @@ impl CausalDecoder {
         Some(trace)
     }
 
-    /// Scope de purge du scratch Metal. `resident_metal` et non
-    /// `forward_runtime` : le prefill résident de flint alloue son scratch sur
-    /// cet executor alors que son runtime per-op est le CPU ; sans scope, ce
-    /// scratch n'était jamais rendu volatil ni plafonné.
+    /// Purge scope of the Metal scratch. `resident_metal` and not
+    /// `forward_runtime`: the flint resident prefill allocates its scratch on
+    /// this executor while its per-op runtime is the CPU; without a scope, this
+    /// scratch was never made volatile nor capped.
     #[cfg(gpu_metal)]
     fn scratch_buffer_scope(&self) -> Option<impl Drop + '_> {
         self.resident_metal()
             .map(crate::MetalExecutor::scratch_buffer_scope)
     }
 
-    /// Scratch Metal de test : `(entrées, octets, passages du scope de purge)`.
+    /// Test Metal scratch: `(entries, bytes, passes of the purge scope)`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sans executor Metal ou si le cache est empoisonné.
+    /// Returns an error without a Metal executor or if the cache is poisoned.
     #[cfg(all(test, gpu_metal))]
     pub(crate) fn scratch_stats_for_test(&self) -> Result<(usize, u64, usize)> {
         let metal = self
@@ -3183,7 +3176,7 @@ impl CausalDecoder {
         Ok((entries, bytes, metal.scratch_releases_for_test()))
     }
 
-    /// Crée un cache K/V vide pour ce décodeur.
+    /// Creates an empty K/V cache for this decoder.
     #[must_use]
     pub fn empty_cache(&self) -> CausalDecoderCache {
         CausalDecoderCache {
@@ -3196,11 +3189,11 @@ impl CausalDecoder {
         }
     }
 
-    /// Avance le décodeur d'un token en alimentant le cache K/V.
+    /// Advances the decoder by one token, feeding the K/V cache.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le forward avec cache échoue.
+    /// Returns an error if the cached forward fails.
     pub fn next_logits_cached(
         &self,
         cache: &mut CausalDecoderCache,

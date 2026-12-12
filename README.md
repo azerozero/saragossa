@@ -143,7 +143,7 @@ tokens. Source: [`campagne-2026-11/21-final`](bench/competitors/data/campagne-20
 [campaign README](bench/competitors/data/campagne-2026-11/README.md).
 
 To rerun the harness on your own machine, see
-[`bench/competitors/README.md`](bench/competitors/README.md#campagne-autonome-une-commande-une-nuit).
+[`bench/competitors/README.md`](bench/competitors/README.md#autonomous-campaign-one-command-one-night).
 It needs the competing engines, converted checkpoints and drafters installed
 first; it does not install them. A new run measures the current sources and
 whatever configurations are present, so it is a new campaign, not a replay of

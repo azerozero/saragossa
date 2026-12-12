@@ -1,4 +1,4 @@
-//! Rendu des templates de chat (ChatML Qwen, Gemma, flint, Llama 3, Mistral) du backend Rust pur.
+//! Chat template rendering (Qwen ChatML, Gemma, flint, Llama 3, Mistral) for the pure Rust backend.
 
 pub mod canonical_json;
 mod gemma4;
@@ -34,35 +34,35 @@ pub const GEMMA4_START_OF_TURN: &str = "<|turn>";
 /// Marqueur de fermeture de tour Gemma 4.
 pub const GEMMA4_END_OF_TURN: &str = "<turn|>";
 
-/// Bloc de raisonnement vide injecté quand le thinking Qwen est désactivé.
+/// Empty reasoning block injected when Qwen thinking is disabled.
 pub const QWEN_EMPTY_THINK_BLOCK: &str = "<think>\n\n</think>\n\n";
 
-/// Séquence native des blocs assistant, quand le transport conserve leur ordre.
+/// Native sequence of assistant blocks, when the transport keeps their order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistantBlock {
-    /// Texte à sa position dans le tour.
+    /// Text at its position in the turn.
     Text(String),
-    /// Index dans `ChatTemplateMessage::tool_calls`.
+    /// Index into `ChatTemplateMessage::tool_calls`.
     ToolCall(usize),
 }
 
-/// Message minimal consommé par le rendu ChatML Qwen.
+/// Minimal message consumed by the Qwen ChatML rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatTemplateMessage {
-    /// Rôle ChatML (`system`, `user`, `assistant`, `tool`).
+    /// ChatML role (`system`, `user`, `assistant`, `tool`).
     pub role: String,
-    /// Contenu textuel du message.
+    /// Text content of the message.
     pub content: Option<String>,
-    /// Raisonnement d'un tour assistant passé (`reasoning_content` OpenAI).
+    /// Reasoning of a past assistant turn (OpenAI `reasoning_content`).
     pub reasoning_content: Option<String>,
-    /// Appels d'outils OpenAI d'un tour assistant passé (`tool_calls`), un
-    /// texte JSON brut par appel pour garder l'ordre des clés.
+    /// OpenAI tool calls of a past assistant turn (`tool_calls`), one
+    /// raw JSON text per call to keep the key order.
     pub tool_calls: Vec<String>,
-    /// Ordre des blocs assistant ; absent pour le format OpenAI texte puis appels.
+    /// Order of the assistant blocks; absent for the OpenAI text-then-calls format.
     pub assistant_blocks: Option<Vec<AssistantBlock>>,
-    /// Nom de l'outil associé à un résultat.
+    /// Name of the tool tied to a result.
     pub name: Option<String>,
-    /// Identifiant de l'appel auquel répond ce résultat.
+    /// Identifier of the call this result answers.
     pub tool_call_id: Option<String>,
 }
 
@@ -80,7 +80,7 @@ impl ChatTemplateMessage {
         }
     }
 
-    /// Rend la séquence native si elle existe, sans réagréger ses textes.
+    /// Renders the native sequence if it exists, without re-aggregating its texts.
     fn push_assistant_blocks(&self, out: &mut String, push_call: fn(&mut String, &str)) -> bool {
         let Some(blocks) = &self.assistant_blocks else {
             return false;
@@ -99,8 +99,8 @@ impl ChatTemplateMessage {
     }
 }
 
-/// Les formats sans ID de résultat s'appuient sur l'ordre des appels.
-/// Les résultats sans association connue gardent leur ordre relatif en fin de groupe.
+/// Formats without a result ID rely on the call order.
+/// Results with no known association keep their relative order at the end of the group.
 fn tool_results_in_call_order<'a>(
     calls: &[String],
     results: impl Iterator<Item = &'a ChatTemplateMessage>,
@@ -127,7 +127,7 @@ fn tool_results_in_call_order<'a>(
     results
 }
 
-/// Rend des messages en ChatML Qwen.
+/// Renders messages as Qwen ChatML.
 pub fn render_qwen_chatml(
     messages: &[ChatTemplateMessage],
     add_generation_prompt: bool,
@@ -136,26 +136,26 @@ pub fn render_qwen_chatml(
     render_qwen_chatml_with_tools(messages, &[], add_generation_prompt, enable_thinking)
 }
 
-/// Erreur de validation avant encodage d'un historique de chat.
+/// Validation error before encoding a chat history.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TemplateError {
-    /// Gemma 3 exige l'alternance user/assistant après le système optionnel.
+    /// Gemma 3 requires user/assistant alternation after the optional system message.
     #[error("Conversation roles must alternate user/assistant/user/assistant/...")]
     RoleAlternation,
-    /// Rôle (ou appel d'outil) que le template de la famille ne rend pas.
-    #[error("rôle {0} non supporté par ce template")]
+    /// Role (or tool call) that the family's template does not render.
+    #[error("role {0} not supported by this template")]
     UnsupportedRole(String),
 }
 
-/// Rend des messages au format chat Gemma (`<start_of_turn>…<end_of_turn>`).
+/// Renders messages in the Gemma chat format (`<start_of_turn>…<end_of_turn>`).
 ///
-/// Suit le chat_template officiel Gemma 3 : un message `system` en tête est
-/// absorbé comme préfixe (suivi d'une ligne vide) du premier tour rendu, le
-/// rôle `assistant` est rendu `model`, les contenus des tours sont trimmés
-/// (le préfixe system ne l'est pas, comme le template Jinja). Le BOS n'est
-/// PAS rendu ici : il vient du post-processor du tokenizer
-/// ([`crate::ModelAssets::encode_prompt_with_special`]), là où mlx_lm
-/// l'insère via `{{ bos_token }}` puis encode sans tokens spéciaux.
+/// Follows the official Gemma 3 chat_template: a leading `system` message is
+/// absorbed as a prefix (followed by a blank line) of the first rendered turn, the
+/// `assistant` role is rendered `model`, turn contents are trimmed
+/// (the system prefix is not, like the Jinja template). The BOS is
+/// NOT rendered here: it comes from the tokenizer post-processor
+/// ([`crate::ModelAssets::encode_prompt_with_special`]), where mlx_lm
+/// inserts it through `{{ bos_token }}` then encodes without special tokens.
 pub fn render_gemma_chat(
     messages: &[ChatTemplateMessage],
     add_generation_prompt: bool,
@@ -197,11 +197,11 @@ pub fn render_gemma_chat(
     Ok(out)
 }
 
-/// Rend des messages au format chat Gemma 4.
+/// Renders messages in the Gemma 4 chat format.
 ///
-/// Suit le `chat_template.jinja` des checkpoints Gemma 4 MLX : BOS littéral,
-/// tours `<|turn>role\n...<turn|>`, rôle assistant rendu `model`, et canal
-/// thought vide quand le thinking est désactivé.
+/// Follows the `chat_template.jinja` of the Gemma 4 MLX checkpoints: literal BOS,
+/// `<|turn>role\n...<turn|>` turns, assistant role rendered `model`, and an empty
+/// thought channel when thinking is disabled.
 pub fn render_gemma4_chat(
     messages: &[ChatTemplateMessage],
     add_generation_prompt: bool,
@@ -210,23 +210,23 @@ pub fn render_gemma4_chat(
     render_gemma4_chat_with_tools(messages, &[], add_generation_prompt, enable_thinking)
 }
 
-/// Rend des messages au format chat flint (`chat_template.jinja` du modèle).
+/// Renders messages in the flint chat format (the model's `chat_template.jinja`).
 ///
-/// Tours collés sans séparateur : `<|system|>`, `<|developer|>`, `<|user|>`,
-/// `<|assistant|>` puis le contenu ; un résultat d'outil devient
-/// `<|observation|><tool_response>…</tool_response>`. Comme le macro
-/// `flint_text` du template, les contenus non assistant perdent `\0`, `<think>`
-/// et `</think>`, et leurs marqueurs de rôle sont échappés en entités HTML ;
-/// le contenu assistant passe tel quel, précédé de son `reasoning_content` en
-/// `<think>…</think>` et suivi de ses appels d'outils XML. Pas de BOS
+/// Turns glued without a separator: `<|system|>`, `<|developer|>`, `<|user|>`,
+/// `<|assistant|>` then the content; a tool result becomes
+/// `<|observation|><tool_response>…</tool_response>`. Like the template's
+/// `flint_text` macro, non-assistant contents lose `\0`, `<think>`
+/// and `</think>`, and their role markers are escaped as HTML entities;
+/// assistant content passes through unchanged, preceded by its `reasoning_content` as
+/// `<think>…</think>` and followed by its XML tool calls. No BOS
 /// (`add_bos_token` faux).
 ///
-/// `tools` porte le texte JSON brut de chaque outil de la requête. Non vide,
-/// il fait rendre le préambule `# Tools`, qui précède le premier message
-/// non `system` (ou clôt une conversation qui n'en a pas). Le rendu suit le
-/// Jinja tel que transformers l'exécute (`trim_blocks` et `tojson` à
-/// séparateurs `", "` / `": "`) : les signatures se suivent sans saut de ligne
-/// entre `<tools>` et `</tools>`.
+/// `tools` carries the raw JSON text of each tool in the request. When non-empty,
+/// it makes the `# Tools` preamble render, which precedes the first
+/// non-`system` message (or closes a conversation that has none). The rendering follows
+/// the Jinja as transformers runs it (`trim_blocks` and `tojson` with
+/// `", "` / `": "` separators): signatures follow each other with no newline
+/// between `<tools>` and `</tools>`.
 pub fn render_flint_chat(
     messages: &[ChatTemplateMessage],
     tools: &[String],
@@ -269,7 +269,7 @@ pub fn render_flint_chat(
                 out.push_str(&flint_text(content));
                 out.push_str("</tool_response>");
             }
-            // Le template ignore tout autre rôle.
+            // The template ignores any other role.
             _ => {}
         }
     }
@@ -282,7 +282,7 @@ pub fn render_flint_chat(
     out
 }
 
-/// `tool_preamble` du template flint, vide sans outils.
+/// `tool_preamble` of the flint template, empty without tools.
 fn flint_tool_preamble(tools: &[String]) -> String {
     if tools.is_empty() {
         return String::new();
@@ -302,7 +302,7 @@ fn flint_tool_preamble(tools: &[String]) -> String {
                 out.push_str(&function);
             }
             Ok(other) => out.push_str(&other.to_python_json()),
-            // Texte déjà validé comme JSON par la requête ; recopié tel quel sinon.
+            // Text already validated as JSON by the request; copied as is otherwise.
             Err(_) => out.push_str(tool),
         }
     }
@@ -314,9 +314,9 @@ fn flint_tool_preamble(tools: &[String]) -> String {
     out
 }
 
-/// Appel d'outil OpenAI passé (texte JSON brut), au format XML de flint.
-/// `arguments` peut être l'objet ou sa chaîne JSON (forme OpenAI) ; des
-/// arguments illisibles sont rendus sans paires, là où le Jinja échouerait.
+/// Past OpenAI tool call (raw JSON text), in flint's XML format.
+/// `arguments` may be the object or its JSON string (OpenAI form); unreadable
+/// arguments are rendered without pairs, where the Jinja would fail.
 fn push_flint_tool_call(out: &mut String, call: &str) {
     out.push_str("<tool_call>");
     if let Some(call) = JsonObject::parse(call) {
@@ -350,7 +350,7 @@ fn push_flint_tool_call(out: &mut String, call: &str) {
     out.push_str("</tool_call>");
 }
 
-/// Macro `flint_text` du template : un message ne peut ni ouvrir un tour ni
+/// `flint_text` macro of the template: a message can neither open a turn nor
 /// injecter un bloc de raisonnement.
 fn flint_text(text: &str) -> String {
     let mut out = text
@@ -371,7 +371,7 @@ fn flint_text(text: &str) -> String {
     out
 }
 
-/// Prépare un tour assistant passé pour préserver le préfixe Qwen.
+/// Prepares a past assistant turn to preserve the Qwen prefix.
 pub fn qwen_assistant_history_content(text: &str, enable_thinking: bool) -> String {
     if enable_thinking || text.contains("</think>") {
         text.to_string()
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn flint_renders_tools_calls_and_responses_like_its_jinja_template() {
-        // Clés hors ordre alphabétique : le rendu doit garder celui du client.
+        // Keys out of alphabetical order: the rendering must keep the client's.
         let tools = vec![
             r#"{"type":"function","function":{"name":"meteo","description":"Météo d'une ville",
                  "parameters":{"type":"object","properties":{"ville":{"type":"string"},
@@ -561,9 +561,9 @@ mod tests {
 
         let prompt = render_flint_chat(&messages, &tools, true);
 
-        // Texte attendu dérivé à la main du chat_template.jinja, puis vérifié
-        // octet pour octet contre transformers `apply_chat_template` (rendu de
-        // référence du template réel).
+        // Expected text derived by hand from chat_template.jinja, then checked
+        // byte for byte against transformers `apply_chat_template` (reference
+        // rendering of the real template).
         let expected = concat!(
             "<|system|>Sois bref.",
             "<|system|>\n# Tools\n\n",

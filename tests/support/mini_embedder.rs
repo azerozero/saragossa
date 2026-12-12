@@ -88,9 +88,9 @@ pub fn write_model(path: &Path) {
         .collect();
     let bytes =
         safetensors::tensor::serialize(views, None).expect("invariant: synthetic safetensors");
-    std::fs::write(path.join("model.safetensors"), bytes).expect("invariant: dossier temporaire");
+    std::fs::write(path.join("model.safetensors"), bytes).expect("invariant: temporary directory");
     std::fs::write(path.join("config.json"), r#"{"hidden_size":384,"num_hidden_layers":1,"num_attention_heads":1,"layer_norm_eps":1e-12}"#)
-        .expect("invariant: dossier temporaire");
+        .expect("invariant: temporary directory");
     // WhitespaceSplit keeps the prefix with its colon as one token.
     let tokenizer = serde_json::json!({
         "version":"1.0", "truncation":null, "padding":null, "added_tokens":[],
@@ -99,7 +99,7 @@ pub fn write_model(path: &Path) {
         "model":{"type":"WordLevel", "vocab":{"[UNK]":0,"query:":1,"passage:":2,"rouge":3,"bleu":4},"unk_token":"[UNK]"}
     });
     std::fs::write(path.join("tokenizer.json"), tokenizer.to_string())
-        .expect("invariant: dossier temporaire");
+        .expect("invariant: temporary directory");
 }
 
 pub fn assert_golden(vector: &[f32], mixed: bool, passage: bool) {

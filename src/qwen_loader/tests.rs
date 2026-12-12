@@ -302,7 +302,7 @@ fn rejects_linear_rope_scaling_without_usable_factor() {
     let err = load_causal_decoder_from_shards(&config, &[tmp.path().to_path_buf()], &catalog)
         .expect_err("invariant: linear without factor rejected");
     assert!(matches!(err, InferError::Config(_)));
-    assert!(err.to_string().contains("facteur"));
+    assert!(err.to_string().contains("factor"));
 }
 
 fn load_with_rope_scaling(scaling: crate::RopeScalingConfig) -> Result<CausalDecoder> {
@@ -349,7 +349,7 @@ fn rejects_unimplemented_or_invalid_rope_scaling() {
             ..Default::default()
         })
         .expect_err("invariant: unimplemented type refused");
-        assert!(err.to_string().contains("non supporté"), "{kind}: {err}");
+        assert!(err.to_string().contains("not supported"), "{kind}: {err}");
     }
     let invalid = [
         crate::RopeScalingConfig {

@@ -1,4 +1,4 @@
-//! Catalogue des poids connus et de leurs clés safetensors.
+//! Catalog of known weights and their safetensors keys.
 
 use crate::{InferError, Result};
 use std::collections::BTreeSet;
@@ -13,11 +13,11 @@ pub struct WeightCatalog {
 }
 
 impl WeightCatalog {
-    /// Construit le catalogue depuis les shards safetensors.
+    /// Builds the catalog from the safetensors shards.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un shard est illisible ou invalide.
+    /// Returns an error if a shard is unreadable or invalid.
     pub fn from_shards(shards: &[PathBuf]) -> Result<Self> {
         let mut keys = BTreeSet::new();
         for shard in shards {
@@ -39,13 +39,13 @@ impl WeightCatalog {
         &self.keys
     }
 
-    /// Renvoie le préfixe des poids du modèle.
+    /// Returns the model weight prefix.
     #[must_use]
     pub fn weight_prefix(&self) -> &str {
         &self.weight_prefix
     }
 
-    /// Renvoie le préfixe de la tête LM.
+    /// Returns the LM head prefix.
     #[must_use]
     pub fn lm_head_prefix(&self) -> &str {
         &self.lm_head_prefix
@@ -64,11 +64,11 @@ impl WeightCatalog {
     }
 }
 
-/// Lit les clés d'un fichier safetensors sans charger les poids.
+/// Reads the keys of a safetensors file without loading the weights.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le fichier ou son header JSON est invalide.
+/// Returns an error if the file or its JSON header is invalid.
 pub fn read_safetensors_keys(path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     let mut file = std::fs::File::open(path).map_err(|source| InferError::Io {
@@ -85,12 +85,12 @@ pub fn read_safetensors_keys(path: impl AsRef<Path>) -> Result<Vec<String>> {
     if header_len == 0 || header_len > 128 * 1024 * 1024 {
         return Err(InferError::SafetensorsHeader {
             path: path.to_path_buf(),
-            message: format!("taille header invalide: {header_len}"),
+            message: format!("invalid header size: {header_len}"),
         });
     }
     let header_len = usize::try_from(header_len).map_err(|_| InferError::SafetensorsHeader {
         path: path.to_path_buf(),
-        message: format!("taille header non représentable: {header_len}"),
+        message: format!("header size not representable: {header_len}"),
     })?;
     let mut header = vec![0_u8; header_len];
     file.read_exact(&mut header)
@@ -107,7 +107,7 @@ pub fn read_safetensors_keys(path: impl AsRef<Path>) -> Result<Vec<String>> {
         .as_object()
         .ok_or_else(|| InferError::SafetensorsHeader {
             path: path.to_path_buf(),
-            message: "header JSON non objet".to_string(),
+            message: "header JSON is not an object".to_string(),
         })?;
     let mut keys = object
         .keys()
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn reads_header_keys_without_tensor_load() {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         write_safetensors(
             tmp.path(),
             &[
@@ -161,14 +161,14 @@ mod tests {
             ],
         );
 
-        let keys = read_safetensors_keys(tmp.path()).expect("invariant: header lisible");
+        let keys = read_safetensors_keys(tmp.path()).expect("invariant: readable header");
         assert_eq!(keys.len(), 3);
         assert!(keys.iter().any(|key| key == "model.embed_tokens.weight"));
     }
 
     #[test]
     fn detects_qwen_weight_prefix() {
-        let tmp = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+        let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
         write_safetensors(
             tmp.path(),
             &[
@@ -197,8 +197,8 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-        std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+        let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+        std::fs::write(path, buffer).expect("invariant: safetensors write");
     }
 
     struct F32View {

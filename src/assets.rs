@@ -1,4 +1,4 @@
-//! Résolution des chemins de modèles, ressources et artefacts locaux.
+//! Resolution of local model, resource and artifact paths.
 
 use crate::{
     catalog::read_safetensors_keys, InferError, ModelConfig, Result, RustTokenizer, WeightCatalog,
@@ -7,32 +7,32 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct ModelAssets {
-    /// Répertoire racine du modèle local.
+    /// Root directory of the local model.
     pub model_dir: PathBuf,
-    /// Configuration Qwen normalisée.
+    /// Normalized Qwen configuration.
     pub config: ModelConfig,
-    /// Tokenizer Rust associé au modèle.
+    /// Rust tokenizer associated with the model.
     pub tokenizer: RustTokenizer,
-    /// Shards safetensors du trunk, hors sidecars MTP.
+    /// Trunk safetensors shards, excluding MTP sidecars.
     pub shards: Vec<PathBuf>,
-    /// Catalogue des poids du trunk.
+    /// Trunk weight catalog.
     pub catalog: WeightCatalog,
-    /// Informations de présence du sidecar MTP.
+    /// MTP sidecar presence information.
     pub mtp: MtpWeightsInfo,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MtpWeightsInfo {
-    /// Chemin du sidecar MTP détecté.
+    /// Path of the detected MTP sidecar.
     pub path: Option<PathBuf>,
-    /// Nombre de tenseurs présents dans le sidecar.
+    /// Number of tensors present in the sidecar.
     pub tensor_count: usize,
-    /// Indique si `mtp.fc.weight` existe après normalisation des clés.
+    /// Whether `mtp.fc.weight` exists after key normalization.
     pub has_fc_weight: bool,
-    /// Indique si au moins un tenseur `mtp.*` existe.
+    /// Whether at least one `mtp.*` tensor exists.
     pub has_mtp_tensors: bool,
-    /// Tête lue dans un shard du trunk (pas de sidecar) : ses tenseurs sont
-    /// déjà comptés par le catalogue.
+    /// Head read from a trunk shard (no sidecar): its tensors are
+    /// already counted by the catalog.
     pub embedded: bool,
 }
 
@@ -51,8 +51,8 @@ impl ModelAssets {
         )
     }
 
-    /// [`Self::load_local`] avec l'override MTP explicite : les tests y passent
-    /// `None` pour ne pas dépendre de l'environnement des oracles.
+    /// [`Self::load_local`] with the explicit MTP override: tests pass
+    /// `None` here so they do not depend on the oracles' environment.
     fn load_local_with_mtp(model_dir: &Path, sidecar_override: Option<PathBuf>) -> Result<Self> {
         if !model_dir.is_dir() {
             return Err(InferError::MissingArtifact {
@@ -95,11 +95,11 @@ impl ModelAssets {
         Ok(ids)
     }
 
-    /// Encode un prompt brut en activant les tokens spéciaux (BOS) du modèle.
+    /// Encodes a raw prompt with the model's special tokens (BOS) enabled.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tokenizer rejette le prompt.
+    /// Returns an error if the tokenizer rejects the prompt.
     pub fn encode_prompt_with_special(&self, prompt: &str) -> Result<Vec<u32>> {
         let ids = self.tokenizer.encode_with_special_tokens(prompt)?;
         self.reject_media_tokens(&ids)?;
@@ -126,9 +126,9 @@ impl ModelAssets {
     #[must_use]
     pub fn stop_token_ids(&self) -> Vec<usize> {
         let mut ids = self.config.eos_token_ids.clone();
-        // Marqueurs de fin de tour par famille : Qwen (ChatML) et Gemma
-        // (`<end_of_turn>`, absent des eos_token_ids du 1B). Les tokenizers
-        // des autres familles ne connaissent pas ces tokens → liste inchangée.
+        // End-of-turn markers per family: Qwen (ChatML) and Gemma
+        // (`<end_of_turn>`, absent from the 1B eos_token_ids). Tokenizers
+        // of other families do not know these tokens, so the list is unchanged.
         for token in [
             "<|endoftext|>",
             "<|im_end|>",
@@ -221,17 +221,17 @@ fn detect_mtp_weights(
     sidecar_override: Option<PathBuf>,
     shards: &[PathBuf],
 ) -> Result<MtpWeightsInfo> {
-    // Tête posée hors du répertoire du modèle (dossier en lecture seule) :
-    // l'override explicite remplace la détection et ne se replie jamais
-    // silencieusement sur un sidecar local.
+    // Head placed outside the model directory (read-only folder):
+    // the explicit override replaces detection and never silently
+    // falls back to a local sidecar.
     if let Some(path) = sidecar_override {
         require_file(&path, "sidecar MTP (SARAGOSSA_RUST_MTP_SIDECAR)")?;
         let info = mtp_weights_info(path)?;
         if !info.is_available() {
-            // Sans `mtp.fc.weight` ni tenseur `mtp.*`, le MTP disparaîtrait en
-            // silence derrière un flag explicite.
+            // Without `mtp.fc.weight` or any `mtp.*` tensor, MTP would silently
+            // disappear behind an explicit flag.
             return Err(InferError::MissingWeight(format!(
-                "sidecar MTP explicite incomplet (mtp.fc.weight et mtp.* requis) : {}",
+                "explicit MTP sidecar incomplete (mtp.fc.weight and mtp.* required): {}",
                 info.path
                     .as_deref()
                     .map_or_else(String::new, |p| p.display().to_string())
@@ -247,10 +247,10 @@ fn detect_mtp_weights(
     embedded_mtp_weights(shards)
 }
 
-/// Tête MTP embarquée dans les shards (checkpoint HF bf16 sans sidecar) : le
-/// shard qui porte toutes les clés `mtp.*` sert de sidecar, seuls ses tenseurs
-/// MTP sont lus à leur offset. Les clés nues (`layers.*`) ne comptent pas ici,
-/// elles désignent le trunk.
+/// MTP head embedded in the shards (bf16 HF checkpoint without sidecar): the
+/// shard that carries all the `mtp.*` keys serves as the sidecar, and only its
+/// MTP tensors are read at their offset. Bare keys (`layers.*`) do not count here;
+/// they designate the trunk.
 fn embedded_mtp_weights(shards: &[PathBuf]) -> Result<MtpWeightsInfo> {
     let mut found: Option<(PathBuf, Vec<String>)> = None;
     for shard in shards {
@@ -263,8 +263,8 @@ fn embedded_mtp_weights(shards: &[PathBuf]) -> Result<MtpWeightsInfo> {
             continue;
         }
         if found.is_some() {
-            // ponytail: une tête répartie sur plusieurs shards reste non prise
-            // en charge (LazySidecar lit un seul fichier).
+            // ponytail: a head split across several shards stays unsupported
+            // (LazySidecar reads a single file).
             return Ok(MtpWeightsInfo::default());
         }
         found = Some((shard.clone(), keys));
@@ -280,8 +280,8 @@ fn embedded_mtp_weights(shards: &[PathBuf]) -> Result<MtpWeightsInfo> {
     )
 }
 
-/// Clé de tête MTP embarquée : `mtp.*` ou l'alias `language_model.mtp.*`.
-/// Les clés nues (`layers.*`) désignent le tronc et n'en font pas partie.
+/// Embedded MTP head key: `mtp.*` or the alias `language_model.mtp.*`.
+/// Bare keys (`layers.*`) designate the trunk and are not part of it.
 pub(crate) fn is_mtp_key(key: &str) -> bool {
     key.starts_with("mtp.") || key.starts_with("language_model.mtp.")
 }
@@ -364,17 +364,17 @@ mod tests {
         let tmp = tempfile::tempdir().expect("invariant: tempdir");
         let path = tmp.path().join("tokenizer.json");
         save_test_tokenizer(&path);
-        let mut tokenizer = tokenizers::Tokenizer::from_file(&path)
-            .expect("invariant: tokenizer synthétique valide");
+        let mut tokenizer =
+            tokenizers::Tokenizer::from_file(&path).expect("invariant: valid synthetic tokenizer");
         tokenizer
             .add_special_tokens([
                 tokenizers::AddedToken::from("<|image_pad|>", true),
                 tokenizers::AddedToken::from("<|video_pad|>", true),
             ])
-            .expect("invariant: marqueurs synthétiques valides");
+            .expect("invariant: valid synthetic markers");
         tokenizer
             .save(&path, false)
-            .expect("invariant: tokenizer sérialisable");
+            .expect("invariant: serializable tokenizer");
         let assets = ModelAssets {
             model_dir: tmp.path().into(),
             config: crate::qwen_loader::test_fixtures::test_config(),
@@ -434,8 +434,8 @@ mod tests {
     #[test]
     fn stop_token_ids_include_gemma_end_of_turn() {
         let tmp = tempfile::tempdir().expect("invariant: tempdir");
-        // Config Gemma 1B-like : eos déclaré = [1] seulement, le tokenizer
-        // porte <end_of_turn> → la liste des stops doit l'ajouter.
+        // Gemma 1B-like config: declared eos = [1] only, the tokenizer
+        // carries <end_of_turn>, so the stop list must add it.
         write_config(
             tmp.path(),
             r#"{
@@ -501,13 +501,13 @@ mod tests {
         use tokenizers::Tokenizer;
 
         let vocab_path = path.with_file_name("gemma-test-vocab.json");
-        std::fs::write(&vocab_path, vocab).expect("invariant: écriture vocab tokenizer");
+        std::fs::write(&vocab_path, vocab).expect("invariant: tokenizer vocab write");
         let vocab_path = vocab_path
             .to_str()
-            .expect("invariant: chemin vocab UTF-8")
+            .expect("invariant: UTF-8 vocab path")
             .to_string();
         let model = WordLevel::from_file(&vocab_path, "<unk>".to_string())
-            .expect("invariant: modèle WordLevel valide");
+            .expect("invariant: valid WordLevel model");
         let mut tokenizer = Tokenizer::new(model);
         tokenizer.with_pre_tokenizer(Some(Whitespace));
         tokenizer
@@ -561,7 +561,7 @@ mod tests {
         let config = serde_json::json!({});
 
         let info = super::detect_mtp_weights(model.path(), &config, Some(explicit.clone()), &[])
-            .expect("invariant: sidecar explicite lisible");
+            .expect("invariant: readable sidecar explicite");
         assert_eq!(info.path.as_deref(), Some(explicit.as_path()));
         assert!(info.is_available());
 
@@ -572,7 +572,7 @@ mod tests {
             Err(InferError::MissingWeight(_))
         ));
 
-        // Tenseur mtp.* présent mais sans `fc` : la tête serait inutilisable.
+        // `mtp.*` tensor present but no `fc`: the head would be unusable.
         let without_fc = outside.path().join("sans-fc.safetensors");
         write_safetensors(&without_fc, "mtp.norm.weight");
         assert!(matches!(
@@ -601,20 +601,20 @@ mod tests {
         let shards = vec![trunk.clone(), last.clone()];
 
         let info = super::detect_mtp_weights(tmp.path(), &config, None, &shards)
-            .expect("invariant: shards lisibles");
+            .expect("invariant: readable shards");
         assert_eq!(info.path.as_deref(), Some(last.as_path()));
         assert!(info.embedded && info.is_available());
         assert_eq!(info.tensor_count, 2);
 
-        // Ni sidecar ni clé `mtp.*` : tête absente, l'appelant avertit.
+        // Neither sidecar nor `mtp.*` key: head absent, the caller warns.
         let info = super::detect_mtp_weights(tmp.path(), &config, None, &shards[..1])
-            .expect("invariant: shard lisible");
+            .expect("invariant: readable shard");
         assert_eq!(info, MtpWeightsInfo::default());
 
-        // Un sidecar présent garde la priorité sur la tête embarquée.
+        // A present sidecar keeps priority over the embedded head.
         write_safetensors(&tmp.path().join("mtp.safetensors"), "mtp.fc.weight");
         let info = super::detect_mtp_weights(tmp.path(), &config, None, &shards)
-            .expect("invariant: sidecar lisible");
+            .expect("invariant: readable sidecar");
         assert!(!info.embedded && info.is_available());
     }
 
@@ -649,7 +649,7 @@ mod tests {
     }
 
     fn write_config(dir: &Path, json: &str) {
-        std::fs::write(dir.join("config.json"), json).expect("invariant: écriture config");
+        std::fs::write(dir.join("config.json"), json).expect("invariant: config write");
     }
 
     fn write_safetensors(path: &Path, name: &'static str) {
@@ -673,8 +673,8 @@ mod tests {
             }),
             None,
         )
-        .expect("invariant: safetensors sérialisable");
-        std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+        .expect("invariant: serializable safetensors");
+        std::fs::write(path, buffer).expect("invariant: safetensors write");
     }
 
     struct F32View {

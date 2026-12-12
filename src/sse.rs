@@ -105,7 +105,7 @@ data: [DONE]
 
 "#;
 
-        let events = parser.push(first).expect("invariant: premier fragment ok");
+        let events = parser.push(first).expect("invariant: first fragment ok");
         assert_eq!(events.len(), 1);
         assert!(events[0].content.is_none());
 

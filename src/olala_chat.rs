@@ -1,14 +1,14 @@
-//! Chat Olala (OVH Olala-v1.0) pour `saragossa run` et `saragossa serve`.
+//! Olala chat (OVH Olala-v1.0) for `saragossa run` and `saragossa serve`.
 //!
-//! [`OlalaChat`] tient la session résidente Metal (état amont arrondi), le
-//! tokenizer et les tokens d'arrêt (`<|im_end|>`, `<|endoftext|>`, EOS de la
-//! config). Le texte généré garde ses marqueurs de canal ; [`OlalaChannels`]
-//! le découpe en flux `analysis` (raisonnement), `final` (réponse) et `tools`
-//! (appels XML `<toolcalls>`), le prompt de génération ouvrant `analysis`.
+//! [`OlalaChat`] holds the resident Metal session (rounded upstream state), the
+//! tokenizer and the stop tokens (`<|im_end|>`, `<|endoftext|>`, the config's
+//! EOS). The generated text keeps its channel markers; [`OlalaChannels`]
+//! splits it into the `analysis` (reasoning), `final` (answer) and `tools`
+//! (XML `<toolcalls>` calls) streams, the generation prompt opening `analysis`.
 
 use std::path::Path;
 
-/// Vrai si `dir/config.json` déclare `model_type = "olala"`.
+/// True if `dir/config.json` declares `model_type = "olala"`.
 pub fn is_olala_model_dir(dir: &Path) -> bool {
     std::fs::read(dir.join("config.json"))
         .ok()
@@ -18,11 +18,11 @@ pub fn is_olala_model_dir(dir: &Path) -> bool {
 
 pub use crate::qwen_loader::olala::resident_bytes;
 
-/// [`resident_bytes`] du checkpoint de `dir`.
+/// [`resident_bytes`] of the checkpoint in `dir`.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si le checkpoint est illisible ou refusé.
+/// Returns an error if the checkpoint is unreadable or rejected.
 pub fn resident_bytes_of_dir(dir: &Path) -> crate::Result<u64> {
     let ckpt = crate::qwen_loader::olala::OlalaCheckpoint::open(dir)?;
     let ckpt = match crate::runtime_flags::olala_quant_bits() {
@@ -39,9 +39,9 @@ const CHANNEL_END: &str = "<|channel_end|>";
 /// Canal de sortie d'Olala.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OlalaChannel {
-    /// Raisonnement privé (`analysis`).
+    /// Private reasoning (`analysis`).
     Analysis,
-    /// Réponse visible (`final`, et tout texte hors canal).
+    /// Visible answer (`final`, and any text outside a channel).
     Final,
     /// Appels d'outils XML (`tools`).
     Tools,
@@ -59,13 +59,13 @@ impl OlalaChannel {
 
 enum Cursor {
     In(OlalaChannel),
-    /// Après `<|channel_end|>`, avant le canal suivant.
+    /// After `<|channel_end|>`, before the next channel.
     Between,
-    /// Nom de canal en cours, entre `<|channel_start|>` et `<|content|>`.
+    /// Current channel name, between `<|channel_start|>` and `<|content|>`.
     Header,
 }
 
-/// Découpe en flux le texte généré par canal.
+/// Splits the generated text into per-channel streams.
 pub struct OlalaChannels {
     cursor: Cursor,
     pending: String,
@@ -82,7 +82,7 @@ impl Default for OlalaChannels {
     }
 }
 
-/// Longueur du plus long suffixe de `text` qui commence `marker`.
+/// Length of the longest suffix of `text` that starts `marker`.
 fn partial_marker(text: &str, marker: &str) -> usize {
     (1..marker.len().min(text.len() + 1))
         .rev()
@@ -93,13 +93,13 @@ fn partial_marker(text: &str, marker: &str) -> usize {
 }
 
 impl OlalaChannels {
-    /// Ajoute `delta` et renvoie les morceaux de texte complets par canal.
+    /// Appends `delta` and returns the complete text pieces per channel.
     pub fn push(&mut self, delta: &str) -> Vec<(OlalaChannel, String)> {
         self.pending.push_str(delta);
         let mut out = Vec::new();
         loop {
-            // Dans un canal, `<|channel_start|>` vaut fin implicite : c'est le
-            // cas après une invite qui ferme déjà `analysis` (effort `none`).
+            // Inside a channel, `<|channel_start|>` is an implicit end: this is the
+            // case after a prompt that already closes `analysis` (effort `none`).
             let markers: &[&str] = match self.cursor {
                 Cursor::In(_) => &[CHANNEL_END, CHANNEL_START],
                 Cursor::Between => &[CHANNEL_START],
@@ -134,8 +134,8 @@ impl OlalaChannels {
         }
     }
 
-    /// Vide le reste (marqueur partiel compris) dans le canal courant ; un nom
-    /// de canal resté ouvert est rendu comme réponse.
+    /// Flushes the remainder (partial marker included) into the current channel; a
+    /// channel name left open is rendered as the answer.
     pub fn finish(&mut self) -> Vec<(OlalaChannel, String)> {
         let mut out = Vec::new();
         let text = std::mem::take(&mut self.pending);
@@ -152,14 +152,14 @@ impl OlalaChannels {
         }
         match self.cursor {
             Cursor::In(channel) => out.push((channel, text)),
-            // Texte hors canal : gardé comme réponse plutôt que perdu.
+            // Text outside a channel: kept as the answer rather than lost.
             Cursor::Between if !text.trim().is_empty() => out.push((OlalaChannel::Final, text)),
             Cursor::Between => {}
             Cursor::Header => self.name.push_str(&text),
         }
     }
 
-    /// Découpe un texte complet : `(raisonnement, réponse, outils)`.
+    /// Splits a complete text: `(reasoning, answer, tools)`.
     pub fn split(text: &str) -> (String, String, String) {
         let mut parser = Self::default();
         let mut parts = parser.push(text);
@@ -176,7 +176,7 @@ impl OlalaChannels {
     }
 }
 
-/// Appel d'outil lu dans le canal `tools`.
+/// Tool call read from the `tools` channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlalaToolCall {
     pub id: String,
@@ -191,8 +191,8 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a s
     Some((&text[start..end], &text[end + close.len()..]))
 }
 
-/// Lit les `<call id="…"><name>…</name><arguments>…</arguments></call>` du
-/// canal `tools` (forme de la consigne système) ; un appel incomplet est ignoré.
+/// Reads the `<call id="…"><name>…</name><arguments>…</arguments></call>` of the
+/// `tools` channel (shape of the system instruction); an incomplete call is ignored.
 pub fn parse_olala_tool_calls(text: &str) -> Vec<OlalaToolCall> {
     let mut calls = Vec::new();
     let mut rest = text;
@@ -229,18 +229,18 @@ mod engine {
         ChatTemplateMessage, GenerationOptions, InferError, MemoryGuard, Result, RustTokenizer,
     };
 
-    /// Résultat d'une génération : texte avec marqueurs de canal.
+    /// Result of a generation: text with channel markers.
     #[derive(Debug)]
     pub struct OlalaCompletion {
         pub text: String,
         pub tokens: Vec<usize>,
-        /// Arrêt sur un token de fin (`stop`) plutôt que sur `max_tokens`.
+        /// Stopped on an end token (`stop`) rather than on `max_tokens`.
         pub stopped: bool,
         pub prefill: Duration,
         pub decode: Duration,
     }
 
-    /// Modèle Olala chargé : session résidente et tokenizer.
+    /// Loaded Olala model: resident session and tokenizer.
     pub struct OlalaChat {
         session: OlalaSession,
         tokenizer: RustTokenizer,
@@ -258,12 +258,12 @@ mod engine {
     }
 
     impl OlalaChat {
-        /// Charge `dir` (config, `model.safetensors`, `tokenizer.json`) sur
-        /// Metal après admission mémoire par `guard`.
+        /// Loads `dir` (config, `model.safetensors`, `tokenizer.json`) on
+        /// Metal after memory admission by `guard`.
         ///
         /// # Errors
         ///
-        /// Renvoie une erreur de config, de garde mémoire, de lecture ou Metal.
+        /// Returns a config, memory guard, read or Metal error.
         pub fn load(dir: &Path, guard: &MemoryGuard) -> Result<Self> {
             let mut ckpt = OlalaCheckpoint::open(dir)?;
             if let Some(bits) = crate::runtime_flags::olala_quant_bits() {
@@ -271,7 +271,7 @@ mod engine {
             }
             let max_context = ckpt.config.max_positions;
             let eos = usize::try_from(ckpt.config.eos)
-                .map_err(|_| InferError::Config("olala : eos_token_id hors plage".into()))?;
+                .map_err(|_| InferError::Config("olala: eos_token_id out of range".into()))?;
             let reference = OlalaReference::new(ckpt);
             let session = OlalaSession::new(&reference, OlalaStateMode::Upstream, guard)?;
             let tokenizer = RustTokenizer::from_file(dir.join("tokenizer.json"))?;
@@ -289,26 +289,26 @@ mod engine {
             })
         }
 
-        /// Contexte maximal prompt + génération (`max_position_embeddings`
-        /// de la config, 100 000 pour Olala-v1.0-mini).
+        /// Maximum prompt + generation context (`max_position_embeddings`
+        /// of the config, 100,000 for Olala-v1.0-mini).
         pub fn max_context(&self) -> usize {
             self.max_context
         }
 
-        /// Vérifie les options de sampling sans rien exécuter.
+        /// Checks the sampling options without running anything.
         ///
         /// # Errors
         ///
-        /// Renvoie une erreur de config hors domaine du sampler GPU.
+        /// Returns a config error outside the GPU sampler domain.
         pub fn check_options(&self, options: &GenerationOptions) -> Result<()> {
             sampling(options).map_or(Ok(()), |s| s.check())
         }
 
-        /// Rend et tokenise `messages` avec l'invite de génération.
+        /// Renders and tokenizes `messages` with the generation prompt.
         ///
         /// # Errors
         ///
-        /// Renvoie une erreur si le tokenizer rejette le texte.
+        /// Returns an error if the tokenizer rejects the text.
         pub fn encode_chat(
             &self,
             messages: &[ChatTemplateMessage],
@@ -325,13 +325,13 @@ mod engine {
                 .collect())
         }
 
-        /// Génère au plus `max_tokens` après `prompt` (greedy si température
-        /// nulle) ; `on_text` reçoit chaque delta de texte (marqueurs gardés)
-        /// et renvoie faux pour arrêter.
+        /// Generates at most `max_tokens` after `prompt` (greedy if temperature
+        /// is zero); `on_text` receives each text delta (markers kept)
+        /// and returns false to stop.
         ///
         /// # Errors
         ///
-        /// Renvoie une erreur sur prompt vide, sampler invalide ou échec Metal.
+        /// Returns an error on an empty prompt, invalid sampler or Metal failure.
         pub fn generate(
             &mut self,
             prompt: &[usize],
@@ -352,8 +352,8 @@ mod engine {
                 .generate(prompt, max_tokens, &stop, sampling, |token| {
                     first.get_or_insert_with(Instant::now);
                     ids.push(token as u32);
-                    // ponytail: décodage complet à chaque token (O(n²)) ;
-                    // détokeniseur incrémental si les réponses s'allongent.
+                    // ponytail: full decode at every token (O(n²));
+                    // incremental detokenizer if answers get longer.
                     match tokenizer.decode(&ids, false) {
                         Ok(all) if !all.ends_with('\u{fffd}') => {
                             let delta = all.get(text.len()..).unwrap_or("").to_owned();
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn channel_start_closes_the_current_channel() {
-        // Invite à effort `none` : `analysis` déjà fermé, le modèle ouvre `final`.
+        // Prompt with effort `none`: `analysis` already closed, the model opens `final`.
         let text = "<|channel_start|>final<|content|>Rome.<|channel_end|>";
         for cut in 0..=text.len() {
             let mut parser = OlalaChannels::default();

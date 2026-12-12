@@ -64,7 +64,7 @@ fn real_state() -> Option<ServeState> {
         "--backend".to_string(),
         "metal".to_string(),
     ])
-    .expect("invariant: args valides");
+    .expect("invariant: valid args");
     Some(ServeState::new(&args))
 }
 

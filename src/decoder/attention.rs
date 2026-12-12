@@ -895,8 +895,8 @@ mod tests {
 
     fn quantized_projection(bits: usize, packed_cols: usize) -> Linear {
         let cols = packed_cols * 32 / bits;
-        let scales = Tensor::from_vec(vec![1, 1], vec![1.0]).expect("invariant: scales valides");
-        let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: biases valides");
+        let scales = Tensor::from_vec(vec![1, 1], vec![1.0]).expect("invariant: valid scales");
+        let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: valid biases");
         let weight = crate::AffineQuantizedTensor::new(
             &[1, packed_cols],
             vec![0; packed_cols],

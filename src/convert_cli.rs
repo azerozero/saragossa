@@ -1,5 +1,5 @@
-//! Sous-commandes `convert-qwen4exp` (FP8 officiel → MLX affine mixte q4e8)
-//! et `convert` (HF BF16 officiel → affine u4/u8 gs64, tête MTP conservée).
+//! Subcommands `convert-qwen4exp` (official FP8 → mixed q4e8 MLX affine)
+//! and `convert` (official HF BF16 → affine u4/u8 gs64, MTP head kept).
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use saragossa::devtools::convert::{
 
 use crate::{cli_error, CliResult};
 
-const USAGE: &str = "usage: saragossa convert-qwen4exp --src <fp8> --dst <sortie> --source-revision <sha> [--source-repo <org/nom>] [--converter-commit <sha>] [--only <unité,…>] [--verify] [--plan]";
+const USAGE: &str = "usage: saragossa convert-qwen4exp --src <fp8> --dst <out> --source-revision <sha> [--source-repo <org/name>] [--converter-commit <sha>] [--only <unit,…>] [--verify] [--plan]";
 
 pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut src = None;
@@ -24,7 +24,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| {
             args.next()
-                .ok_or_else(|| cli_error(format!("{flag} attend une valeur\n{USAGE}")))
+                .ok_or_else(|| cli_error(format!("{flag} expects a value\n{USAGE}")))
         };
         match arg.as_str() {
             "--src" => src = Some(PathBuf::from(value("--src")?)),
@@ -46,7 +46,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            other => return Err(cli_error(format!("argument inconnu: {other}\n{USAGE}"))),
+            other => return Err(cli_error(format!("unknown argument: {other}\n{USAGE}"))),
         }
     }
     let options = ConvertOptions {
@@ -65,10 +65,10 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
     Ok(())
 }
 
-const HF_USAGE: &str = "usage: saragossa convert <dossier bf16 HF> <sortie> [--bits 4|8] [--minmax] [--keep-8bit motif,…] [--keep-bf16 motif,…] [--bits-for motif=N,…] [--imatrix <fichier>] [--audit-report <json>] [--verify]\n\
-défaut : u4 gs64 aux moindres carrés ; un motif est une sous-chaîne du nom de tenseur HF ;\n\
---imatrix pondère les moindres carrés par E[x²] (format tools/quant/imatrix.py) ;\n\
---audit-report écrit les colonnes d'entrée qui concentrent l'erreur pondérée ou à |w| anormalement petit";
+const HF_USAGE: &str = "usage: saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--bits-for pattern=N,…] [--imatrix <file>] [--audit-report <json>] [--verify]\n\
+default: u4 gs64 least squares; a pattern is a substring of the HF tensor name;\n\
+--imatrix weights the least squares by E[x²] (format tools/quant/imatrix.py);\n\
+--audit-report writes the input columns that concentrate the weighted error or have an abnormally small |w|";
 
 fn patterns(value: &str) -> Vec<String> {
     value
@@ -96,13 +96,13 @@ pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| {
             args.next()
-                .ok_or_else(|| cli_error(format!("{flag} attend une valeur\n{HF_USAGE}")))
+                .ok_or_else(|| cli_error(format!("{flag} expects a value\n{HF_USAGE}")))
         };
         match arg.as_str() {
             "--bits" => {
                 options.bits = value("--bits")?
                     .parse()
-                    .map_err(|_| cli_error(format!("--bits : 4 ou 8\n{HF_USAGE}")))?
+                    .map_err(|_| cli_error(format!("--bits: 4 or 8\n{HF_USAGE}")))?
             }
             "--minmax" => options.minmax = true,
             "--keep-8bit" => options.keep_8bit = patterns(&value("--keep-8bit")?),
@@ -115,7 +115,7 @@ pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
                     });
                     options.bits_for.push(parsed.ok_or_else(|| {
                         cli_error(format!(
-                            "--bits-for : motif=bits attendu, {item}\n{HF_USAGE}"
+                            "--bits-for: expected pattern=bits, {item}\n{HF_USAGE}"
                         ))
                     })?);
                 }
@@ -129,13 +129,13 @@ pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
                 return Ok(());
             }
             other if other.starts_with('-') => {
-                return Err(cli_error(format!("argument inconnu: {other}\n{HF_USAGE}")))
+                return Err(cli_error(format!("unknown argument: {other}\n{HF_USAGE}")))
             }
             other => positional.push(PathBuf::from(other)),
         }
     }
     let [src, dst] = <[PathBuf; 2]>::try_from(positional)
-        .map_err(|_| cli_error(format!("source et sortie requises\n{HF_USAGE}")))?;
+        .map_err(|_| cli_error(format!("source and output required\n{HF_USAGE}")))?;
     options.src = src;
     options.dst = dst;
     let report = convert_hf(&options)?;

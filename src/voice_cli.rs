@@ -1,4 +1,4 @@
-//! Sous-commandes `saragossa enhance` (DeepFilterNet3) et `saragossa separate` (MossFormer2).
+//! Subcommands `saragossa enhance` (DeepFilterNet3) and `saragossa separate` (MossFormer2).
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -20,7 +20,7 @@ fn parse(args: impl Iterator<Item = String>, usage: &str) -> CliResult<Option<Io
         let mut value = || {
             args.next()
                 .map(PathBuf::from)
-                .ok_or_else(|| cli_error(format!("{arg} exige un chemin")))
+                .ok_or_else(|| cli_error(format!("{arg} requires a path")))
         };
         match arg.as_str() {
             "--help" | "-h" => {
@@ -52,20 +52,20 @@ fn write_wav(path: &PathBuf, samples: &[f32], rate: u32) -> CliResult<()> {
         sample_format: hound::SampleFormat::Float,
     };
     let mut writer = hound::WavWriter::create(path, spec)
-        .map_err(|e| cli_error(format!("écriture {}: {e}", path.display())))?;
+        .map_err(|e| cli_error(format!("write {}: {e}", path.display())))?;
     for &s in samples {
         writer
             .write_sample(s)
-            .map_err(|e| cli_error(format!("écriture {}: {e}", path.display())))?;
+            .map_err(|e| cli_error(format!("write {}: {e}", path.display())))?;
     }
     writer
         .finalize()
-        .map_err(|e| cli_error(format!("écriture {}: {e}", path.display())))?;
+        .map_err(|e| cli_error(format!("write {}: {e}", path.display())))?;
     Ok(())
 }
 
 pub(crate) fn run_enhance(args: impl Iterator<Item = String>) -> CliResult<()> {
-    const USAGE: &str = "saragossa enhance --model dfn3.safetensors --input bruit.wav --output propre.wav\nDébruite avec DeepFilterNet3 sur CPU (48 kHz ; l'entrée est rééchantillonnée, la sortie reste à 48 kHz).";
+    const USAGE: &str = "saragossa enhance --model dfn3.safetensors --input noisy.wav --output clean.wav\nDenoises with DeepFilterNet3 on CPU (48 kHz; the input is resampled, the output stays at 48 kHz).";
     let Some(io) = parse(args, USAGE)? else {
         return Ok(());
     };
@@ -73,7 +73,7 @@ pub(crate) fn run_enhance(args: impl Iterator<Item = String>) -> CliResult<()> {
         && io.output.exists()
         && std::fs::canonicalize(&io.input)? == std::fs::canonicalize(&io.output)?
     {
-        return Err(cli_error("entrée et sortie doivent être distinctes"));
+        return Err(cli_error("input and output must be distinct"));
     }
     let input: Box<dyn Read> = if io.input == std::path::Path::new("-") {
         Box::new(std::io::stdin())
@@ -101,7 +101,7 @@ pub(crate) fn run_enhance(args: impl Iterator<Item = String>) -> CliResult<()> {
     let elapsed = started.elapsed().as_secs_f64();
     let secs = samples as f64 / f64::from(SAMPLE_RATE);
     eprintln!(
-        "enhance: {secs:.2} s d'audio ({sr} Hz) en {elapsed:.3} s, RTF {:.4}",
+        "enhance: {secs:.2} s of audio ({sr} Hz) in {elapsed:.3} s, RTF {:.4}",
         elapsed / secs.max(1e-9)
     );
     Ok(())
@@ -136,7 +136,7 @@ fn enhance_to_writer<R: Read>(
     let gpu = saragossa::runtime_flags::denoise_gpu();
     #[cfg(not(gpu_metal))]
     let gpu = false;
-    // NOTE: le GPU exige le signal entier en mémoire ; le multi-cœur reste en flux.
+    // NOTE: the GPU needs the whole signal in memory; the multi-core path stays streaming.
     let mut stream = (!gpu).then(|| DenoiseStream::with_threads(model, threads));
     let mut whole = Vec::new();
     let mut count = 0_u64;
@@ -146,7 +146,7 @@ fn enhance_to_writer<R: Read>(
         }
         count = count
             .checked_add(samples.len() as u64)
-            .ok_or_else(|| cli_error("compteur WAV débordé"))?;
+            .ok_or_else(|| cli_error("WAV counter overflow"))?;
         Ok(())
     };
     loop {
@@ -207,7 +207,7 @@ mod tests {
             error.downcast_ref::<saragossa::InferError>(),
             Some(saragossa::InferError::Audio(_))
         ));
-        assert!(error.to_string().contains("taux WAV"));
+        assert!(error.to_string().contains("WAV sample rate"));
         assert!(!output.exists());
     }
 }

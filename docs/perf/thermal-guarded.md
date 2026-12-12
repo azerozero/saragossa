@@ -193,7 +193,7 @@ prefill stays within the 1.10 limit. KV bf16 vs q8 output ids are identical in
 Caveats, from the raw `time -l` and stderr of every pass:
 
 - **D does not take the same host path.** Every D pass logs
-  `cpu_weights_release embedding conservé: gather Metal non byte-identique au
+  `cpu_weights_release embedding kept: Metal gather not byte-identical to the
   CPU`: D keeps its CPU embedding weights and gathers on the host, because
   the Metal gather is not byte-identical for its format. u4ls never logs
   this. D costs +4 to +16 s of user CPU per pass (median

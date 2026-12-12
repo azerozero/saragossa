@@ -1159,7 +1159,7 @@ mod tests {
         let error = parse_multipart(b"no delimiter here", "BND")
             .expect_err("invariant: delimiter required");
 
-        assert!(error.to_string().contains("délimiteur multipart absent"));
+        assert!(error.to_string().contains("multipart delimiter missing"));
     }
 
     #[test]
@@ -1253,9 +1253,9 @@ mod tests {
     #[test]
     fn wav_rejects_invalid_rates() {
         for rate in [0, 1, 7_999, 192_001] {
-            assert_wav_rejected(&pcm_wav(rate, 1, 16, 8), "taux WAV");
+            assert_wav_rejected(&pcm_wav(rate, 1, 16, 8), "WAV sample rate");
         }
-        assert_wav_rejected(&pcm_wav(1, 1, 16, 512_000), "taux WAV");
+        assert_wav_rejected(&pcm_wav(1, 1, 16, 512_000), "WAV sample rate");
     }
 
     #[test]
@@ -1268,17 +1268,17 @@ mod tests {
         let wav = pcm_wav(16_000, 1, 16, 8);
         let mut lying = wav.clone();
         lying[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_wav_rejected(&lying, "taille RIFF");
+        assert_wav_rejected(&lying, "RIFF size");
         lying = wav.clone();
         lying[40..44].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
-        assert_wav_rejected(&lying, "bloc data");
-        assert_wav_rejected(&wav[..wav.len() - 1], "tronqué");
+        assert_wav_rejected(&lying, "data chunk");
+        assert_wav_rejected(&wav[..wav.len() - 1], "truncated");
         // The total size is enough here; only the check from the start of
         // data detects the missing sample, even if RIFF was readjusted.
         lying = wav[..wav.len() - 1].to_vec();
         let riff_len = (lying.len() - 8) as u32;
         lying[4..8].copy_from_slice(&riff_len.to_le_bytes());
-        assert_wav_rejected(&lying, "bloc data");
+        assert_wav_rejected(&lying, "data chunk");
     }
 
     #[test]
@@ -1369,16 +1369,13 @@ mod tests {
 
     #[test]
     fn unknown_audio_format_is_a_clear_400() {
-        assert_wav_rejected(
-            b"not audio at all, just text",
-            "format audio non pris en charge",
-        );
-        assert_wav_rejected(b"", "format audio non pris en charge");
+        assert_wav_rejected(b"not audio at all, just text", "unsupported audio format");
+        assert_wav_rejected(b"", "unsupported audio format");
     }
 
     #[test]
     fn wav_rejects_unsupported_8_bit_pcm() {
-        assert_wav_rejected(&pcm_wav(16_000, 1, 8, 8), "non supportée: 8 bits");
+        assert_wav_rejected(&pcm_wav(16_000, 1, 8, 8), "unsupported WAV depth: 8 bits");
     }
 
     #[test]
@@ -1388,7 +1385,7 @@ mod tests {
             .expect("invariant: exact cap accepted");
         assert_eq!(decoded.len(), limit as usize / 4);
         assert!(decoded.iter().all(|&sample| sample == 0.0));
-        assert_wav_rejected(&pcm_wav(32_000, 1, 16, limit + 1), "échantillons");
+        assert_wav_rejected(&pcm_wav(32_000, 1, 16, limit + 1), "samples");
     }
 
     #[test]

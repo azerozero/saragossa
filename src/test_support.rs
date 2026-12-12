@@ -1,5 +1,5 @@
 /// Les tests ordinaires sautent uniquement l'absence de device. La suite GPU
-/// explicite exige son exécution et conserve toutes les autres erreurs.
+/// explicit one requires it to run and keeps all other errors.
 #[cfg(gpu_metal)]
 pub(crate) fn metal_executor() -> crate::Result<Option<crate::MetalExecutor>> {
     match crate::MetalExecutor::new() {
@@ -20,17 +20,17 @@ use std::sync::{Mutex, MutexGuard};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-/// Verrou d'environnement unique des tests : sérialise les écritures et
-/// restaure chaque variable touchée à la sortie, même sur panique.
+/// Single environment lock for tests: serializes writes and
+/// restores each touched variable on exit, even on panic.
 ///
-/// NOTE: les tests qui seulement lisent des flags ne le prennent pas ; il
-/// protège les écrivains les uns des autres et supprime les fuites.
+/// NOTE: tests that only read flags do not take it; it
+/// protects writers from each other and removes leaks.
 pub(crate) struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
     saved: Vec<(OsString, Option<OsString>)>,
 }
 
-/// Prend le verrou d'environnement ; un verrou empoisonné reste utilisable.
+/// Takes the environment lock; a poisoned lock stays usable.
 pub(crate) fn env_guard() -> EnvGuard {
     EnvGuard {
         _lock: ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner()),
@@ -69,15 +69,15 @@ impl Drop for EnvGuard {
 
 use std::path::PathBuf;
 
-/// Résout une fixture voix de référence (`reti-fr.wav`, `reti-fr.txt`).
+/// Resolves a reference voice fixture (`reti-fr.wav`, `reti-fr.txt`).
 ///
-/// La copie embarquée dans `assets/voices/` est cherchée d'abord : c'est la
-/// seule que le miroir public reçoit, `scripts/publish-saragossa.sh` ne
-/// synchronisant que `crates/saragossa`. Le repli sur `../../voices/` garde
-/// l'arbre reti comme source unique historique tant que les deux coexistent.
+/// The copy embedded in `assets/voices/` is searched first: it is the
+/// only one the public mirror receives, since `scripts/publish-saragossa.sh`
+/// syncs only `crates/saragossa`. The fallback on `../../voices/` keeps
+/// the reti tree as the historical single source while both coexist.
 ///
-/// Renvoie `None` si aucune des deux n'existe, pour que les tests concernés
-/// se sautent au lieu d'échouer.
+/// Returns `None` if neither exists, so the tests concerned
+/// skip instead of failing.
 pub(crate) fn voice_fixture(name: &str) -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let embedded = manifest.join("assets/voices").join(name);
@@ -88,20 +88,20 @@ pub(crate) fn voice_fixture(name: &str) -> Option<PathBuf> {
     workspace.is_file().then_some(workspace)
 }
 
-/// Répertoire local désigné par `var` ; `None` (test sauté, ou échec en mode
-/// strict) si la variable est absente, vide ou ne désigne pas un répertoire.
+/// Local directory named by `var`; `None` (test skipped, or failure in
+/// strict mode) if the variable is missing, empty or not a directory.
 pub(crate) fn local_dir(var: &str) -> Option<PathBuf> {
     let dir = std::env::var_os(var)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_dir());
     if dir.is_none() {
-        eprintln!("skip: {var} absent ou introuvable (test sur poids locaux)");
+        eprintln!("skip: {var} missing or not found (test on local weights)");
     }
     require_real_model(dir, var)
 }
 
-/// Exige une précondition de modèle réel quand le mode strict est actif.
+/// Requires a real-model precondition when strict mode is active.
 pub(crate) fn require_real_model<T>(candidate: Option<T>, missing: &str) -> Option<T> {
     require_real_model_when(
         candidate,
@@ -113,7 +113,7 @@ pub(crate) fn require_real_model<T>(candidate: Option<T>, missing: &str) -> Opti
 fn require_real_model_when<T>(candidate: Option<T>, required: bool, missing: &str) -> Option<T> {
     assert!(
         !required || candidate.is_some(),
-        "SARAGOSSA_REQUIRE_REAL_MODELS=1: précondition absente: {missing}"
+        "SARAGOSSA_REQUIRE_REAL_MODELS=1: missing precondition: {missing}"
     );
     candidate
 }
@@ -128,19 +128,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "SARAGOSSA_REQUIRE_REAL_MODELS=1: précondition absente: fixture")]
+    #[should_panic(expected = "SARAGOSSA_REQUIRE_REAL_MODELS=1: missing precondition: fixture")]
     fn missing_real_model_fails_in_strict_mode() {
         let _ = require_real_model_when(None::<()>, true, "fixture");
     }
 
     #[test]
     fn voice_fixture_resolves_embedded_copy() {
-        // La copie embarquée est la seule que reçoit le miroir public : si elle
-        // manque, les tests de parité TTS s'y sautent tous en silence.
-        let wav = voice_fixture("reti-fr.wav").expect("invariant: fixture wav embarquée");
+        // The embedded copy is the only one the public mirror receives: if it
+        // is missing, all the TTS parity tests skip silently.
+        let wav = voice_fixture("reti-fr.wav").expect("invariant: embedded wav fixture");
         assert!(
             wav.ends_with("assets/voices/reti-fr.wav"),
-            "résolu: {wav:?}"
+            "resolved: {wav:?}"
         );
         assert!(voice_fixture("reti-fr.txt").is_some());
         assert_eq!(voice_fixture("absente-du-disque.wav"), None);
@@ -148,19 +148,19 @@ mod tests {
 
     #[test]
     fn embedded_voice_fixture_matches_workspace_copy() {
-        // Deux copies d'un même fichier divergent tôt ou tard : sans cette
-        // garde, reti et le miroir public testeraient des voix différentes.
+        // Two copies of the same file diverge sooner or later: without this
+        // guard, reti and the public mirror would test different voices.
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         for name in ["reti-fr.wav", "reti-fr.txt"] {
             let workspace = manifest.join("../../voices").join(name);
             if !workspace.is_file() {
-                continue; // arbre standalone : une seule copie, rien à comparer
+                continue; // standalone tree: a single copy, nothing to compare
             }
             let embedded = manifest.join("assets/voices").join(name);
             assert_eq!(
                 std::fs::read(&embedded).ok(),
                 std::fs::read(&workspace).ok(),
-                "{name} diverge entre assets/voices et voices/"
+                "{name} differs between assets/voices and voices/"
             );
         }
     }
@@ -169,7 +169,7 @@ mod tests {
     fn env_guard_restores_previous_values() {
         const SET: &str = "SARAGOSSA_TEST_GUARD_SET";
         const NEW: &str = "SARAGOSSA_TEST_GUARD_NEW";
-        // Noms propres à ce test : aucun autre test ne les lit.
+        // Names specific to this test: no other test reads them.
         std::env::set_var(SET, "a");
         {
             let mut env = env_guard();

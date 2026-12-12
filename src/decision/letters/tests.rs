@@ -168,7 +168,7 @@ fn decision_letters_h2o_real_weight_oracle() -> Result<()> {
     }
     for case in read_json(&root.join("reference-long.json"))?
         .as_array()
-        .expect("invariant: cas longs")
+        .expect("invariant: case longs")
     {
         let read = LetterRead {
             text: String::new(),

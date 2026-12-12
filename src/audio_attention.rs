@@ -1,4 +1,4 @@
-//! Attention partagée par Whisper et la diarisation, avec oracle CPU.
+//! Attention shared by Whisper and diarization, with a CPU oracle.
 
 use crate::{ForwardRuntime, InferError, Result, Tensor};
 
