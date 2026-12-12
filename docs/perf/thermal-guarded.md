@@ -134,6 +134,33 @@ this respect.
 Before this run: v1 and v2 each stopped at 0/3 valid blocks (our own shader
 compiler counted as foreign; monitoring noise).
 
+## C3b: rerun with the controller fix (Dec. 12, no valid block)
+
+PR #453 keeps the regulator's share after a thermal pause and drops the
+default system power cap in guarded mode. C3b re-measures with that binary
+(commit `644620e2`), pre-registered as v5 (`v5/validation.preregistered.md`):
+the v4 protocol with 1024 output tokens, `--power-watts 300` in both arms (a
+cap that never triggers), the per-sample share logged, no trials.
+
+Result: **no valid block, no figure.** v5 stopped at 0/3 blocks after three
+consecutive exclusions for foreign CPU during measurement: `awk`, then the
+macOS background daemons `corespotlightd` and `spotlightknowledged.updater`
+(50-97 % CPU). v6, the same protocol rerun as a new pre-registration with the
+same source and binary, stopped the same way (`corespotlightd`,
+`mediaanalysisd`, `com.apple.geod`). Both runs ended within 40 minutes of their
+start, at night, when macOS schedules these maintenance tasks. The v4
+decode figure above therefore still stands only for the old controller.
+
+Descriptive, from excluded attempts, not a result: three passes completed
+before their block was excluded. Two quiet passes at 1024 tokens decoded at
+9.6 tok/s, with the share falling from 81 % to 10 % and staying there: at 1024
+tokens quiet regulates down to the floor on temperature alone, so the 24 tok/s
+of v4 was indeed a start-up transient. One guarded pass with the fix decoded
+at 6.8 tok/s (v4: 6.2 at 256 tokens), with three pauses (2.2-10.6 s, then two
+of about 4 s during decode) and a decode share of 10-41 % (median 15 %). Its
+share is now held by the temperature, not by a power cap. One pair is not a
+measurement; the C3b question stays open until a run gets three valid blocks.
+
 ## Refusal and resume trials
 
 Descriptive, outside the statistics, fresh guarded server per trial:
