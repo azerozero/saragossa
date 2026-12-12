@@ -81,7 +81,7 @@ fn vision_cpu_chunking_decode_and_text_identity() -> Result<()> {
         model.next_logits_cached(&mut text, token)?;
         assert_eq!(text.current_pos()?, text.position());
     }
-    // Texte seul : la sélection des axes ne change aucun bit de la rotation.
+    // Text only: the axis selection changes no bit of the rotation.
     let input = Tensor::from_vec(
         vec![3, 256],
         (0..768).map(|i| i as f32 / 200.0 - 1.0).collect(),
@@ -174,7 +174,7 @@ fn vision_resident_prefill_and_decode_match_cpu() -> Result<()> {
             assert_eq!(gpu_cache.current_pos()?, reference.current_pos()?);
         }
     }
-    // La copie garde le delta indépendamment de la session GPU.
+    // The copy keeps the delta independently of the GPU session.
     cpu_cache.rope_delta = i64::MIN;
     assert!(cpu_cache.current_pos().is_err());
     Ok(())
@@ -190,8 +190,8 @@ fn vision_mtp_resident_cycles_fall_back_before_mutating_cache() -> Result<()> {
         return Ok(());
     };
     let mut model = model()?.with_metal_runtime()?;
-    // Le chemin texte atteint cette validation ; le repli vision doit la
-    // précéder, même à une frontière textuelle dont le delta est encore nul.
+    // The text path reaches this validation; the vision fallback must
+    // precede it, even at a text boundary whose delta is still zero.
     model.config.head_dim = None;
     let state = MtpFinalState::Cpu(Tensor::row(vec![0.0; 256])?);
     for depth in [1, 2] {

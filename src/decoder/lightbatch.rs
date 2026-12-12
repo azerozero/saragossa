@@ -1,23 +1,23 @@
-//! Génération light-batch : M flux LLM concurrents d'UNE conversation (E2.1).
+//! Light-batch generation: M concurrent LLM streams of ONE conversation (E2.1).
 //!
-//! Baseline **time-slicing** : les flux sont décodés en alternance token-à-token
-//! avec les kernels mono-flux existants — chaque flux possède son propre
-//! [`CausalDecoderCache`] (KV par couche + état conv/ssm + arène résidente) et
-//! son propre [`DeterministicSampler`]. Aucun état n'est partagé entre flux en
-//! dehors des poids (lecture seule) → chaque flux est **byte-identique** au même
-//! flux décodé seul (mêmes kernels, même état, même ordre par flux).
+//! **Time-slicing** baseline: the streams are decoded alternately token by token
+//! with the existing single-stream kernels. Each stream owns its own
+//! [`CausalDecoderCache`] (per-layer KV + conv/ssm state + resident arena) and
+//! its own [`DeterministicSampler`]. No state is shared between streams apart
+//! from the weights (read-only), so each stream is **byte-identical** to the same
+//! stream decoded alone (same kernels, same state, same per-stream order).
 //!
-//! Le slot de flux namespace le scratch label-keyed de l'exécuteur partagé
-//! (E2.0) : deux arènes résidentes encodées sur le même thread ne s'aliasent
-//! jamais, même quand leurs command buffers seront un jour in-flight ensemble.
+//! The stream slot namespaces the label-keyed scratch of the shared executor
+//! (E2.0): two resident arenas encoded on the same thread never alias,
+//! even when their command buffers are one day in flight together.
 
 use super::*;
 
-/// Accumulateur de la disjonction d'experts à M=2
-/// (`SARAGOSSA_RUST_LIGHTBATCH_EXPERT_STATS=1`) : pour chaque (couche MoE, pas duo),
-/// n(2) = nombre d'experts DISTINCTS dans l'union des top-k des 2 flux
-/// (top_k ≤ n(2) ≤ 2·top_k). C'est LA donnée du plafond du gain MoE batché :
-/// trafic routé dédupliqué idéal = n(2)/(2·top_k) du trafic par-flux actuel.
+/// Accumulator of the expert disjunction at M=2
+/// (`SARAGOSSA_RUST_LIGHTBATCH_EXPERT_STATS=1`): for each (MoE layer, duo step),
+/// n(2) = number of DISTINCT experts in the union of the top-k of the 2 streams
+/// (top_k ≤ n(2) ≤ 2·top_k). This is THE figure for the ceiling of the batched MoE gain:
+/// ideal deduplicated routed traffic = n(2)/(2·top_k) of the current per-stream traffic.
 #[cfg(gpu_metal)]
 #[derive(Default)]
 struct ExpertStats {
@@ -27,7 +27,7 @@ struct ExpertStats {
     top_k: usize,
     /// `histogram[n]` = occurrences de n experts distincts (0 ≤ n ≤ 2·top_k).
     histogram: Vec<u64>,
-    /// `(somme, compte)` par index de couche MoE (ordre d'encodage du pas duo).
+    /// `(sum, count)` per MoE layer index (encoding order of the duo step).
     per_layer: Vec<(u64, u64)>,
 }
 
@@ -44,9 +44,9 @@ fn reset_expert_stats() {
     }
 }
 
-/// Enregistre les paires d'indices d'un pas duo (une entrée par couche MoE).
-/// Diagnostic pur : toute erreur de lecture est ignorée (jamais d'impact sur la
-/// génération).
+/// Records the index pairs of a duo step (one entry per MoE layer).
+/// Pure diagnostic: any read error is ignored (never affects
+/// generation).
 #[cfg(gpu_metal)]
 pub(super) fn record_expert_stats(pairs: &[([metal::Buffer; 2], usize)]) {
     let Ok(mut stats) = expert_stats().lock() else {
@@ -84,7 +84,7 @@ pub(super) fn record_expert_stats(pairs: &[([metal::Buffer; 2], usize)]) {
     }
 }
 
-/// Imprime la synthèse de la disjonction d'experts du run (puis remet à zéro).
+/// Prints the summary of the run's expert disjunction (then resets it).
 #[cfg(gpu_metal)]
 fn report_expert_stats() {
     let Ok(stats) = expert_stats().lock() else {
@@ -92,17 +92,17 @@ fn report_expert_stats() {
     };
     if stats.samples == 0 {
         eprintln!(
-            "lightbatch expert_stats: aucun échantillon (pas duo MoE non exercé — \
-             vérifier SARAGOSSA_RUST_LIGHTBATCH_MOE2 et le mode duo)"
+            "lightbatch expert_stats: no samples (MoE duo step not exercised — \
+             check SARAGOSSA_RUST_LIGHTBATCH_MOE2 and duo mode)"
         );
         return;
     }
     let mean = stats.sum_distinct as f64 / stats.samples as f64;
     let top_k = stats.top_k as f64;
     eprintln!(
-        "lightbatch expert_stats: steps={} couches_moe={} top_k={} n2_moyen={:.2} \
-         (distincts/couche, bornes [{}..{}]) overlap_moyen={:.2} \
-         trafic_route_deduplique_ideal={:.3}x (vs 2x par-flux actuel)",
+        "lightbatch expert_stats: steps={} moe_layers={} top_k={} n2_mean={:.2} \
+         (distinct/layer, bounds [{}..{}]) overlap_mean={:.2} \
+         ideal_dedup_routed_traffic={:.3}x (vs 2x current per-stream)",
         stats.steps,
         stats.per_layer.len(),
         stats.top_k,
@@ -120,7 +120,7 @@ fn report_expert_stats() {
         .map(|(n, count)| format!("{n}:{count}"))
         .collect::<Vec<_>>()
         .join(" ");
-    eprintln!("lightbatch expert_stats histogramme n2: {histogram}");
+    eprintln!("lightbatch expert_stats n2 histogram: {histogram}");
     let per_layer = stats
         .per_layer
         .iter()
@@ -135,33 +135,33 @@ fn report_expert_stats() {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    eprintln!("lightbatch expert_stats par couche: {per_layer}");
+    eprintln!("lightbatch expert_stats per layer: {per_layer}");
 }
 
-/// Profil d'un run light-batch : un échantillon par pas de decode encodé.
+/// Profile of a light-batch run: one sample per encoded decode step.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LightBatchProfile {
-    /// `(largeur active, durée)` de chaque pas : un pas partagé par N flux est
-    /// chronométré une seule fois avec sa largeur N.
+    /// `(active width, duration)` of each step: a step shared by N streams is
+    /// timed once with its width N.
     pub(crate) steps: Vec<(usize, Duration)>,
-    /// Pas encodés par le chemin multi-flux dense (N ≥ 2 en un command buffer).
+    /// Steps encoded by the dense multi-stream path (N ≥ 2 in one command buffer).
     pub(crate) multi_steps: usize,
 }
 
-/// Progression d'UN flux du light-batch (bookkeeping du time-slicing).
+/// Progress of ONE light-batch stream (time-slicing bookkeeping).
 ///
-/// Reproduit EXACTEMENT la sémantique de la boucle solo
-/// (`generate_greedy_timed_with_options`) : push du token courant si non-stop,
-/// puis decode du suivant tant que `step + 1 < max_new_tokens`.
+/// Reproduces EXACTLY the semantics of the solo loop
+/// (`generate_greedy_timed_with_options`): push of the current token if not a stop,
+/// then decode of the next one while `step + 1 < max_new_tokens`.
 struct LightBatchStream {
-    /// Index du flux (0 = flux principal, convention E2.5).
+    /// Stream index (0 = main stream, E2.5 convention).
     index: usize,
-    /// Budget de génération PROPRE au flux (les flux d'un batch peuvent
-    /// demander des longueurs différentes).
+    /// Generation budget OWN to the stream (the streams of a batch can
+    /// ask for different lengths).
     max_new: usize,
     cache: CausalDecoderCache,
     sampler: DeterministicSampler,
-    /// Prochain token d'entrée (déjà échantillonné, pas encore poussé).
+    /// Next input token (already sampled, not yet pushed).
     token: usize,
     generated: Vec<usize>,
     step: usize,
@@ -173,18 +173,18 @@ struct LightBatchStream {
 }
 
 impl CausalDecoder {
-    /// Génère M flux en alternance token-à-token (light-batch, baseline E2.1).
+    /// Generates M streams alternately token by token (light-batch, E2.1 baseline).
     ///
-    /// Chaque prompt est pré-rempli séquentiellement puis les flux vivants sont
-    /// décodés un token chacun par tour (time-slicing). Le decode passe par le
-    /// chemin résident complet (1c) quand le modèle le supporte (slot scratch
-    /// par flux), sinon par le per-op — comme la boucle solo. Les sorties sont
-    /// rendues dans l'ordre des prompts, avec timings par flux.
+    /// Each prompt is prefilled sequentially, then the live streams are
+    /// decoded one token each per round (time-slicing). Decode goes through the
+    /// full resident path (1c) when the model supports it (scratch slot
+    /// per stream), otherwise through per-op, like the solo loop. Outputs are
+    /// returned in prompt order, with per-stream timings.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `prompts` est vide, si un prompt est vide ou si un
-    /// forward échoue.
+    /// Returns an error if `prompts` is empty, if a prompt is empty or if a
+    /// forward fails.
     pub fn generate_greedy_lightbatch_with_options(
         &self,
         prompts: &[Vec<usize>],
@@ -204,19 +204,19 @@ impl CausalDecoder {
         self.generate_greedy_lightbatch_streaming_with_options(prompts, &maxes, options, |_, _| {})
     }
 
-    /// Variante streaming du light-batch (E2.5) : `on_token(flux, token)` est
-    /// appelé pour CHAQUE token émis, dans l'ordre d'émission de chaque flux —
-    /// le flux 0 (principal, prioritaire) peut être consommé incrémentalement
-    /// pendant que le flux de fond avance. `max_new_tokens` est PAR FLUX
-    /// (chaque flux suit la sémantique solo avec SON budget). La priorité du
-    /// principal se règle via `SARAGOSSA_RUST_LIGHTBATCH_BG_STRIDE` (flux de fond
-    /// décodé 1 pas sur N, défaut 1).
+    /// Streaming variant of light-batch (E2.5): `on_token(stream, token)` is
+    /// called for EVERY emitted token, in the emission order of each stream;
+    /// stream 0 (main, priority) can be consumed incrementally
+    /// while the background stream advances. `max_new_tokens` is PER STREAM
+    /// (each stream follows the solo semantics with ITS budget). The priority of the
+    /// main stream is set via `SARAGOSSA_RUST_LIGHTBATCH_BG_STRIDE` (background stream
+    /// decoded 1 step in N, default 1).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `prompts` est vide, si les longueurs `prompts` /
-    /// `max_new_tokens` divergent, si un budget est nul, ou si un forward
-    /// échoue.
+    /// Returns an error if `prompts` is empty, if the lengths of `prompts` /
+    /// `max_new_tokens` differ, if a budget is zero, or if a forward
+    /// fails.
     pub fn generate_greedy_lightbatch_streaming_with_options(
         &self,
         prompts: &[Vec<usize>],
@@ -224,7 +224,7 @@ impl CausalDecoder {
         options: &GenerationOptions,
         mut on_token: impl FnMut(usize, usize),
     ) -> Result<Vec<GenerationOutput>> {
-        // Signature publique historique conservée : l'arrêt par flux passe par
+        // Historical public signature kept: per-stream stopping goes through
         // `generate_greedy_lightbatch_streaming_counted`.
         self.generate_greedy_lightbatch_streaming_counted(
             prompts,
@@ -238,14 +238,14 @@ impl CausalDecoder {
         .map(|(outputs, _)| outputs)
     }
 
-    /// [`Self::generate_greedy_lightbatch_streaming_with_options`] dont le
-    /// callback peut arrêter un flux seul (`false`, après ce token) et qui rend
-    /// aussi le nombre de pas multi-flux dense encodés (N ≥ 2 flux en un
-    /// command buffer) : 0 signifie que le lot est resté en time-slicing.
+    /// [`Self::generate_greedy_lightbatch_streaming_with_options`] whose
+    /// callback can stop a single stream (`false`, after this token) and which also returns
+    /// the number of dense multi-stream steps encoded (N ≥ 2 streams in one
+    /// command buffer): 0 means the batch stayed in time-slicing.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::generate_greedy_lightbatch_streaming_with_options`].
+    /// Same errors as [`Self::generate_greedy_lightbatch_streaming_with_options`].
     pub fn generate_greedy_lightbatch_streaming_counted(
         &self,
         prompts: &[Vec<usize>],
@@ -273,11 +273,11 @@ impl CausalDecoder {
         Ok((outputs, profile.multi_steps))
     }
 
-    /// Le modèle peut-il servir un lot par le pas multi-flux dense ? Flag
-    /// `SARAGOSSA_RUST_LIGHTBATCH_MULTI` actif, decode résident complet et
-    /// structure de couches éligible. La partie qui dépend de l'arène reste
-    /// vérifiée par lot : si elle échoue, le lot retombe sur le time-slicing,
-    /// correct mais sans gain.
+    /// Can the model serve a batch through the dense multi-stream step? Flag
+    /// `SARAGOSSA_RUST_LIGHTBATCH_MULTI` active, full resident decode and
+    /// eligible layer structure. The arena-dependent part stays
+    /// checked per batch: if it fails, the batch falls back to time-slicing,
+    /// correct but without gain.
     pub fn lightbatch_multi_dense_ready(&self) -> bool {
         #[cfg(gpu_metal)]
         {
@@ -292,13 +292,13 @@ impl CausalDecoder {
         }
     }
 
-    /// Light-batch greedy profilé (harnais de mesure) : tente toujours le pas
-    /// multi-flux dense et rend, avec les sorties, la durée et la largeur de
-    /// chaque pas encodé. Le stride du flux de fond est celui de la prod.
+    /// Profiled greedy light-batch (measurement harness): always tries the dense
+    /// multi-stream step and returns, with the outputs, the duration and width of
+    /// each encoded step. The background stream stride is the production one.
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::generate_greedy_lightbatch_streaming_with_options`].
+    /// Same errors as [`Self::generate_greedy_lightbatch_streaming_with_options`].
     #[cfg(any(feature = "devtools", test))]
     pub(crate) fn generate_greedy_lightbatch_profiled(
         &self,
@@ -325,7 +325,7 @@ impl CausalDecoder {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "boucle light-batch : prompts, budgets, options, politique et profil"
+        reason = "light-batch loop: prompts, budgets, options, policy and profile"
     )]
     fn lightbatch_generate(
         &self,
@@ -338,36 +338,38 @@ impl CausalDecoder {
         mut on_token: impl FnMut(usize, usize) -> bool,
     ) -> Result<Vec<GenerationOutput>> {
         if prompts.is_empty() {
-            return Err(InferError::Dimension("light-batch sans prompt".to_string()));
+            return Err(InferError::Dimension(
+                "light-batch without a prompt".to_string(),
+            ));
         }
-        // Une contrainte porte un seul état d'automate, que les flux se
-        // partageraient, et le decode résident ne masque pas les logits : le
-        // solo la sert sans résident, le light-batch la refuse.
+        // A constraint carries a single automaton state, which the streams would
+        // share, and the resident decode does not mask the logits: the
+        // solo serves it without resident, light-batch refuses it.
         if options.token_constraint.is_some() {
             return Err(InferError::Config(
-                "light-batch: génération guidée (token_constraint) non supportée".to_string(),
+                "light-batch: guided generation (token_constraint) not supported".to_string(),
             ));
         }
         if prompts.len() != max_new_tokens.len() {
             return Err(InferError::Dimension(format!(
-                "light-batch: {} prompts pour {} budgets",
+                "light-batch: {} prompts for {} budgets",
                 prompts.len(),
                 max_new_tokens.len()
             )));
         }
         if max_new_tokens.contains(&0) {
             return Err(InferError::Dimension(
-                "light-batch: budget de génération nul".to_string(),
+                "light-batch: zero generation budget".to_string(),
             ));
         }
         let mut streams = Vec::with_capacity(prompts.len());
         for (slot, (prompt, max_new)) in prompts.iter().zip(max_new_tokens).enumerate() {
             streams.push(self.prefill_lightbatch_stream(prompt, *max_new, options, slot)?);
         }
-        // Pas duo qmm2 (E2.2) : M=2 et modèle supporté → 2 flux dans UN command
-        // buffer, projections denses batchées ; greedy (argmax) ou sampled
-        // (E2.4, sampler GPU avec rng PAR FLUX — `use_resident_full` garantit
-        // déjà greedy OU resident_sampling). Sinon time-slicing E2.1.
+        // qmm2 duo step (E2.2): M=2 and supported model → 2 streams in ONE command
+        // buffer, batched dense projections; greedy (argmax) or sampled
+        // (E2.4, GPU sampler with rng PER STREAM; `use_resident_full` already
+        // guarantees greedy OR resident_sampling). Otherwise time-slicing E2.1.
         #[cfg(gpu_metal)]
         let duo_ok = streams.len() == 2
             && lightbatch_qmm2_enabled()
@@ -376,8 +378,8 @@ impl CausalDecoder {
             && streams.iter().all(|stream| {
                 stream.use_resident_full && self.supports_resident_duo(&stream.cache)
             });
-        // Pas multi-flux dense : N ≥ 2 flux denses hybrides en greedy, chacun
-        // sur son arène résidente complète. Sinon time-slicing E2.1.
+        // Dense multi-stream step: N ≥ 2 hybrid dense streams in greedy, each
+        // on its full resident arena. Otherwise time-slicing E2.1.
         #[cfg(gpu_metal)]
         let multi_ok = multi
             && !duo_ok
@@ -410,13 +412,13 @@ impl CausalDecoder {
         loop {
             let mut advanced = false;
             round = round.wrapping_add(1);
-            // Priorité du principal (E2.5) : les flux de fond (index > 0) ne
-            // décodent qu'un tour sur `stride` — sauf si le principal est fini.
+            // Main stream priority (E2.5): background streams (index > 0) only
+            // decode one round out of `stride`, unless the main stream is finished.
             let background_turn = stride <= 1 || round.is_multiple_of(stride) || streams[0].done;
             #[cfg(gpu_metal)]
             if multi_ok {
-                // Ligne compacte = rang parmi les flux vivants de ce pas ;
-                // l'identité du flux reste `stream.index` (callback, sorties).
+                // Compact row = rank among the live streams of this step;
+                // the stream identity stays `stream.index` (callback, outputs).
                 let mut live = Vec::with_capacity(streams.len());
                 for (row, stream) in streams.iter_mut().enumerate() {
                     if stream.index > 0 && !background_turn {
@@ -455,8 +457,8 @@ impl CausalDecoder {
                     let (left, right) = streams.split_at_mut(1);
                     let first = &mut left[0];
                     let second = &mut right[0];
-                    // Sampled (E2.4) : un spec par flux depuis SON sampler,
-                    // avancé d'un cran par token comme le solo.
+                    // Sampled (E2.4): one spec per stream from ITS sampler,
+                    // advanced by one notch per token like the solo.
                     let samples = if options.temperature > f32::EPSILON {
                         let specs = [
                             super::resident::resident_sample_spec(options, &first.sampler)?,
@@ -484,7 +486,7 @@ impl CausalDecoder {
                     }
                     continue;
                 }
-                // Queue de batch : au plus un flux décode encore → pas solo.
+                // Batch tail: at most one stream still decodes → solo step.
                 for (stream, decode) in streams.iter_mut().zip(will_decode) {
                     if decode {
                         advanced |= self.decode_lightbatch_step(stream, options, profile)?;
@@ -523,7 +525,7 @@ impl CausalDecoder {
             .collect())
     }
 
-    /// Pré-remplit UN flux et prépare son arène résidente (slot scratch dédié).
+    /// Prefills ONE stream and prepares its resident arena (dedicated scratch slot).
     fn prefill_lightbatch_stream(
         &self,
         prompt: &[usize],
@@ -534,8 +536,8 @@ impl CausalDecoder {
         let prefill_started = Instant::now();
         let (mut cache, final_state) =
             with_prefill_kv_reserve(max_new_tokens, || self.prefill_cache_state(prompt))?;
-        // Mêmes prédicats que la boucle solo : résident complet (1c) si supporté
-        // (greedy ou sampler GPU), sinon résident 1b puis per-op.
+        // Same predicates as the solo loop: full resident (1c) if supported
+        // (greedy or GPU sampler), otherwise resident 1b then per-op.
         #[cfg(gpu_metal)]
         let use_resident_full = {
             let resident_sampling = super::resident::resident_sampling_supported(options);
@@ -581,9 +583,9 @@ impl CausalDecoder {
         })
     }
 
-    /// Avance UN flux d'un pas (push du token courant + decode du suivant).
+    /// Advances ONE stream by one step (push of the current token + decode of the next).
     ///
-    /// Renvoie `true` si un decode a été encodé (le flux reste vivant).
+    /// Returns `true` if a decode was encoded (the stream stays alive).
     fn advance_lightbatch_stream(
         &self,
         stream: &mut LightBatchStream,
@@ -597,10 +599,10 @@ impl CausalDecoder {
         self.decode_lightbatch_step(stream, options, profile)
     }
 
-    /// Résout le bookkeeping du tour pour UN flux (stop-check + push +
-    /// émission streaming), sans décoder. Renvoie `true` si le flux doit
-    /// décoder un token ce tour (sémantique strictement identique à la boucle
-    /// solo, avec le budget PROPRE du flux).
+    /// Resolves the round bookkeeping for ONE stream (stop check + push +
+    /// streaming emission), without decoding. Returns `true` if the stream must
+    /// decode a token this round (semantics strictly identical to the solo
+    /// loop, with the stream's OWN budget).
     fn resolve_lightbatch_push(
         &self,
         stream: &mut LightBatchStream,
@@ -615,8 +617,8 @@ impl CausalDecoder {
             return false;
         }
         stream.generated.push(stream.token);
-        // Le consommateur arrête CE flux (client parti, stop texte) : les
-        // autres continuent, le pas multi suivant ne compte que les vivants.
+        // The consumer stops THIS stream (client gone, text stop): the
+        // others continue, the next multi step only counts the live ones.
         if !on_token(stream.index, stream.token) {
             self.finish_lightbatch_stream(stream);
             return false;
@@ -628,18 +630,18 @@ impl CausalDecoder {
         true
     }
 
-    /// Marque le flux fini et libère tout de suite son KV et son arène
-    /// résidente : un flux fini n'est plus jamais décodé (pas solo, duo et
-    /// multi ne prennent que des flux vivants, le multi l'arène du premier
-    /// vivant) et la sortie ne lit que `generated` et les compteurs. Sans
-    /// cela, la mémoire d'un flux court reste tenue jusqu'à la fin du lot.
+    /// Marks the stream finished and immediately frees its KV and resident
+    /// arena: a finished stream is never decoded again (solo, duo and
+    /// multi steps only take live streams, multi the arena of the first
+    /// live one) and the output only reads `generated` and the counters. Without
+    /// this, the memory of a short stream stays held until the end of the batch.
     fn finish_lightbatch_stream(&self, stream: &mut LightBatchStream) {
         stream.done = true;
         stream.cache = self.empty_cache();
     }
 
-    /// Décode le prochain token d'UN flux (chemin solo) et met à jour ses
-    /// compteurs. Renvoie `true` (le flux reste vivant).
+    /// Decodes the next token of ONE stream (solo path) and updates its
+    /// counters. Returns `true` (the stream stays alive).
     fn decode_lightbatch_step(
         &self,
         stream: &mut LightBatchStream,
@@ -656,8 +658,8 @@ impl CausalDecoder {
         Ok(true)
     }
 
-    /// Décode un token pour chacun des flux `live` (indices dans `streams`, au
-    /// moins 2) en UN pas multi-flux dense, chronométré une fois pour tous.
+    /// Decodes one token for each of the `live` streams (indices into `streams`, at
+    /// least 2) in ONE dense multi-stream step, timed once for all.
     #[cfg(gpu_metal)]
     fn decode_lightbatch_multi_step(
         &self,
@@ -688,8 +690,8 @@ impl CausalDecoder {
         Ok(())
     }
 
-    /// Décode UN token du flux par le chemin solo correspondant (résident 1c ou
-    /// per-op), sur l'état du flux uniquement.
+    /// Decodes ONE token of the stream through the matching solo path (resident 1c or
+    /// per-op), on the stream's state only.
     fn decode_lightbatch_token(
         &self,
         stream: &mut LightBatchStream,
@@ -726,7 +728,7 @@ mod tests {
             rope_theta: Some(10_000.0),
             ..CausalDecoderConfig::default()
         };
-        CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: modèle GQA valide")
+        CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: valid GQA model")
     }
 
     #[test]
@@ -734,7 +736,7 @@ mod tests {
         let model = tiny_model();
         let err = model
             .generate_greedy_lightbatch_with_options(&[], 8, &GenerationOptions::default())
-            .expect_err("invariant: light-batch vide rejeté");
+            .expect_err("invariant: empty light-batch rejected");
         assert!(matches!(err, InferError::Dimension(_)));
     }
 
@@ -747,13 +749,13 @@ mod tests {
                 0,
                 &GenerationOptions::default(),
             )
-            .expect("invariant: budget nul valide");
+            .expect("invariant: zero budget valid");
         assert_eq!(outputs.len(), 2);
         assert!(outputs.iter().all(|output| output.tokens.is_empty()));
     }
 
-    /// Oracle byte-identité (bookkeeping) : chaque flux du batch == le même flux
-    /// décodé SEUL par l'API prod, en greedy T=0 (mêmes prompts, même seed).
+    /// Byte-identity oracle (bookkeeping): each stream of the batch == the same stream
+    /// decoded ALONE by the prod API, greedy T=0 (same prompts, same seed).
     #[test]
     fn lightbatch_streams_match_solo_greedy() {
         let model = tiny_model();
@@ -764,29 +766,29 @@ mod tests {
 
         let solo_a = model
             .generate_greedy_cached_with_options(&prompt_a, max_new, &options)
-            .expect("invariant: solo A valide");
+            .expect("invariant: solo A valid");
         let solo_b = model
             .generate_greedy_cached_with_options(&prompt_b, max_new, &options)
-            .expect("invariant: solo B valide");
+            .expect("invariant: solo B valid");
         let batch = model
             .generate_greedy_lightbatch_with_options(&[prompt_a, prompt_b], max_new, &options)
-            .expect("invariant: light-batch valide");
+            .expect("invariant: light-batch valid");
 
-        assert_eq!(batch[0].tokens, solo_a, "flux A divergent du solo");
-        assert_eq!(batch[1].tokens, solo_b, "flux B divergent du solo");
+        assert_eq!(batch[0].tokens, solo_a, "stream A differs from solo");
+        assert_eq!(batch[1].tokens, solo_b, "stream B differs from solo");
     }
 
-    /// Un flux fini rend son KV tout de suite, les autres gardent le leur.
+    /// A finished stream returns its KV right away, the others keep theirs.
     #[test]
     fn lightbatch_finished_stream_releases_its_cache() {
         let model = tiny_model();
         let options = GenerationOptions::default();
         let mut stream = model
             .prefill_lightbatch_stream(&[0, 1], 4, &options, 0)
-            .expect("invariant: prefill valide");
+            .expect("invariant: prefill valid");
         assert!(stream.cache.position > 0);
         assert!(model.resolve_lightbatch_push(&mut stream, &options, &mut |_, _| true));
-        assert!(stream.cache.position > 0, "flux vivant: KV conservé");
+        assert!(stream.cache.position > 0, "live stream: KV kept");
         assert!(!model.resolve_lightbatch_push(&mut stream, &options, &mut |_, _| false));
         assert!(stream.done);
         assert_eq!(stream.cache.position, 0);
@@ -797,7 +799,7 @@ mod tests {
             .all(|layer| layer.keys.len() == 0));
     }
 
-    /// Le stop-token interrompt chaque flux indépendamment, comme en solo.
+    /// The stop token interrupts each stream independently, as in solo.
     #[test]
     fn lightbatch_streams_stop_independently() {
         let model = tiny_model();
@@ -810,9 +812,9 @@ mod tests {
                 max_new,
                 &GenerationOptions::default(),
             )
-            .expect("invariant: baseline valide");
-        // Stoppe sur le 3e token du flux A : A doit être tronqué AVANT ce token,
-        // B doit suivre la même règle sur sa propre séquence.
+            .expect("invariant: baseline valid");
+        // Stops on the 3rd token of stream A: A must be truncated BEFORE this token,
+        // B must follow the same rule on its own sequence.
         let stop = baseline[0].tokens[2];
         let options = GenerationOptions {
             stop_token_ids: vec![stop],
@@ -820,19 +822,19 @@ mod tests {
         };
         let solo_a = model
             .generate_greedy_cached_with_options(&prompt_a, max_new, &options)
-            .expect("invariant: solo A stop valide");
+            .expect("invariant: solo A stop valid");
         let solo_b = model
             .generate_greedy_cached_with_options(&prompt_b, max_new, &options)
-            .expect("invariant: solo B stop valide");
+            .expect("invariant: solo B stop valid");
         let stopped = model
             .generate_greedy_lightbatch_with_options(&[prompt_a, prompt_b], max_new, &options)
-            .expect("invariant: light-batch stop valide");
+            .expect("invariant: light-batch stop valid");
         assert_eq!(stopped[0].tokens, solo_a);
         assert_eq!(stopped[1].tokens, solo_b);
     }
 
-    /// Streaming (E2.5) : le callback reçoit exactement les tokens émis, par
-    /// flux et dans l'ordre, avec le budget PROPRE de chaque flux.
+    /// Streaming (E2.5): the callback receives exactly the emitted tokens, per
+    /// stream and in order, with each stream's OWN budget.
     #[test]
     fn lightbatch_streaming_callback_matches_outputs_with_per_stream_budgets() {
         let model = tiny_model();
@@ -847,25 +849,31 @@ mod tests {
                 &options,
                 |stream, token| streamed[stream].push(token),
             )
-            .expect("invariant: light-batch streaming valide");
+            .expect("invariant: light-batch streaming valid");
 
-        assert_eq!(outputs[0].tokens, streamed[0], "flux 0 streaming ≠ sortie");
-        assert_eq!(outputs[1].tokens, streamed[1], "flux 1 streaming ≠ sortie");
-        assert!(outputs[0].tokens.len() <= 3, "budget flux 0 dépassé");
-        assert!(outputs[1].tokens.len() <= 5, "budget flux 1 dépassé");
-        // Chaque flux == le solo avec SON budget.
+        assert_eq!(
+            outputs[0].tokens, streamed[0],
+            "stream 0 streaming ≠ output"
+        );
+        assert_eq!(
+            outputs[1].tokens, streamed[1],
+            "stream 1 streaming ≠ output"
+        );
+        assert!(outputs[0].tokens.len() <= 3, "stream 0 budget exceeded");
+        assert!(outputs[1].tokens.len() <= 5, "stream 1 budget exceeded");
+        // Each stream == the solo with ITS budget.
         let solo_a = model
             .generate_greedy_cached_with_options(&prompts[0], 3, &options)
-            .expect("invariant: solo A valide");
+            .expect("invariant: solo A valid");
         let solo_b = model
             .generate_greedy_cached_with_options(&prompts[1], 5, &options)
-            .expect("invariant: solo B valide");
+            .expect("invariant: solo B valid");
         assert_eq!(outputs[0].tokens, solo_a);
         assert_eq!(outputs[1].tokens, solo_b);
     }
 
-    /// Priorité du principal (E2.5) : le stride du flux de fond ne change PAS
-    /// les séquences par flux (seulement QUAND les pas du fond s'exécutent).
+    /// Main stream priority (E2.5): the background stream stride does NOT change
+    /// the per-stream sequences (only WHEN the background steps run).
     #[test]
     fn lightbatch_background_stride_preserves_per_stream_outputs() {
         let model = tiny_model();
@@ -882,7 +890,7 @@ mod tests {
                 &mut LightBatchProfile::default(),
                 |_, _| true,
             )
-            .expect("invariant: stride 1 valide");
+            .expect("invariant: stride 1 valid");
         for stride in [2_u64, 3] {
             let strided = model
                 .lightbatch_generate(
@@ -894,14 +902,14 @@ mod tests {
                     &mut LightBatchProfile::default(),
                     |_, _| true,
                 )
-                .expect("invariant: stride > 1 valide");
+                .expect("invariant: stride > 1 valid");
             assert_eq!(strided[0].tokens, baseline[0].tokens, "stride={stride}");
             assert_eq!(strided[1].tokens, baseline[1].tokens, "stride={stride}");
         }
     }
 
-    /// La génération guidée est refusée : sa contrainte n'aurait qu'un état
-    /// pour tous les flux et le decode résident l'ignorerait.
+    /// Guided generation is refused: its constraint would have a single state
+    /// for all streams and the resident decode would ignore it.
     #[test]
     fn lightbatch_rejects_token_constraint() {
         struct Constraint;
@@ -922,11 +930,11 @@ mod tests {
         };
         let err = tiny_model()
             .generate_greedy_lightbatch_with_options(&[vec![0, 1], vec![1, 0]], 4, &options)
-            .expect_err("invariant: contrainte refusée en light-batch");
+            .expect_err("invariant: constraint refused in light-batch");
         assert!(matches!(err, InferError::Config(_)));
     }
 
-    /// Les budgets invalides sont rejetés (longueurs divergentes, budget nul).
+    /// Invalid budgets are rejected (differing lengths, zero budget).
     #[test]
     fn lightbatch_streaming_rejects_invalid_budgets() {
         let model = tiny_model();
@@ -934,7 +942,7 @@ mod tests {
         let prompts = [vec![0_usize, 1], vec![1_usize]];
         let err = model
             .generate_greedy_lightbatch_streaming_with_options(&prompts, &[4], &options, |_, _| {})
-            .expect_err("invariant: longueurs divergentes rejetées");
+            .expect_err("invariant: differing lengths rejected");
         assert!(matches!(err, InferError::Dimension(_)));
         let err = model
             .generate_greedy_lightbatch_streaming_with_options(
@@ -943,7 +951,7 @@ mod tests {
                 &options,
                 |_, _| {},
             )
-            .expect_err("invariant: budget nul rejeté");
+            .expect_err("invariant: zero budget rejected");
         assert!(matches!(err, InferError::Dimension(_)));
     }
 }

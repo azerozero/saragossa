@@ -1,8 +1,8 @@
-//! Normalisation f32 fusionnée du processeur Qwen, puis duplication temporelle.
+//! Fused f32 normalization of the Qwen processor, then temporal duplication.
 
 use super::{allocate, temporal_len, ImageProfile, Result, RgbImage};
 
-/// Deux frames identiques normalisées, contiguës dans l'ordre `[T, C, H, W]`.
+/// Two identical normalized frames, contiguous in `[T, C, H, W]` order.
 #[derive(Debug)]
 pub struct TemporalImage {
     pub(super) height: u32,
@@ -11,12 +11,12 @@ pub struct TemporalImage {
 }
 
 impl TemporalImage {
-    /// Dimensions `[2, 3, H, W]` ; les frames sont répétées après normalisation.
+    /// Dimensions `[2, 3, H, W]`; the frames are repeated after normalization.
     pub fn shape(&self) -> [usize; 4] {
         [2, 3, self.height as usize, self.width as usize]
     }
 
-    /// Pixels f32 dans l'ordre TCHW.
+    /// f32 pixels in TCHW order.
     pub fn pixels(&self) -> &[f32] {
         &self.pixels
     }
@@ -33,8 +33,8 @@ pub(super) fn normalize_and_repeat(
     let (first, second) = pixels.split_at_mut(frame_len);
     for (position, rgb) in image.pixels.chunks_exact(3).enumerate() {
         for c in 0..3 {
-            // Forme fusionnée employée par Transformers 5.8.1, équivalente
-            // à (pixel / 255 - 0,5) / 0,5 à l'arrondi f32 près.
+            // Fused form used by Transformers 5.8.1, equivalent
+            // to (pixel / 255 - 0.5) / 0.5 up to f32 rounding.
             first[c * plane_len + position] = (f32::from(rgb[c]) - 127.5) / 127.5;
         }
     }

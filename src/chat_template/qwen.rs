@@ -1,18 +1,18 @@
-//! Rendu des outils Qwen au format du tokenizer.
+//! Qwen tool rendering in the tokenizer format.
 use super::{ChatTemplateMessage, JsonObject, JsonValue, QWEN_EMPTY_THINK_BLOCK};
 
-/// Profil du template : indépendant de l'architecture dense ou MoE.
+/// Template profile: independent of the dense or MoE architecture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QwenProfile {
-    /// Qwen 3.6 : raisonnement des anciens tours retiré.
+    /// Qwen 3.6: reasoning of older turns removed.
     #[default]
     Qwen36,
-    /// Qwen 3.8 : bloc de raisonnement présent dans chaque tour assistant.
+    /// Qwen 3.8: reasoning block present in every assistant turn.
     Qwen38,
 }
 
 impl QwenProfile {
-    /// Identifie le profil à partir du template fourni avec le tokenizer.
+    /// Identifies the profile from the template shipped with the tokenizer.
     pub fn from_template(template: &str) -> Option<Self> {
         if template.contains("<|im_start|>") && template.contains("Reasoning effort is set to") {
             Some(Self::Qwen38)
@@ -27,7 +27,7 @@ impl QwenProfile {
     }
 }
 
-/// Rend ChatML avec les déclarations et l'historique structuré des outils.
+/// Renders ChatML with the tool declarations and structured tool history.
 pub fn render_qwen_chatml_with_tools(
     messages: &[ChatTemplateMessage],
     tools: &[String],
@@ -43,7 +43,7 @@ pub fn render_qwen_chatml_with_tools(
     )
 }
 
-/// Rend un historique selon le profil exact du tokenizer Qwen.
+/// Renders a history according to the exact Qwen tokenizer profile.
 pub fn render_qwen_chatml_profile(
     messages: &[ChatTemplateMessage],
     tools: &[String],
@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn check_reference(bytes: &[u8], profile: QwenProfile) {
-        // RawValue conserve l'ordre des clés de la référence.
+        // RawValue keeps the key order of the reference.
         #[derive(serde::Deserialize)]
         struct Case {
             messages: Vec<Box<serde_json::value::RawValue>>,

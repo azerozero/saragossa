@@ -1,13 +1,13 @@
-//! JSON compact historique des prompts, indépendant de `preserve_order`.
+//! Legacy compact JSON for prompts, independent of `preserve_order`.
 //!
-//! Les objets sont triés récursivement comme l'ancien `BTreeMap` de
-//! `serde_json`. Les tableaux, nombres et échappements restent inchangés.
+//! Objects are sorted recursively like the old `serde_json` `BTreeMap`.
+//! Arrays, numbers and escapes are unchanged.
 //! Ce format ne remplace pas le JSON Python qui conserve l'ordre source.
 
 use serde_json::{Map, Value};
 
-/// Sérialise une valeur avec les mêmes octets que `serde_json` sans
-/// `preserve_order`, pour les prompts et les clés de cache qui en dépendent.
+/// Serializes a value to the same bytes as `serde_json` without
+/// `preserve_order`, for the prompts and cache keys that depend on it.
 pub fn to_string(value: &Value) -> String {
     let mut out = String::new();
     write(value, &mut out);
@@ -56,7 +56,7 @@ mod tests {
     use serde::Serialize;
     use std::collections::BTreeMap;
 
-    // Oracle indépendant : la représentation de Value sur main avant llguidance.
+    // Independent oracle: the `Value` representation on main before llguidance.
     #[derive(Serialize)]
     #[serde(untagged)]
     enum MainValue {

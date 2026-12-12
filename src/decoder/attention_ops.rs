@@ -1,25 +1,25 @@
-//! Primitives de calcul attention et RoPE.
+//! Attention and RoPE compute primitives.
 
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RopeParams {
-    /// Base angulaire de la couche (locale ou globale Gemma 3, unique ailleurs).
+    /// Angular base of the layer (local or global Gemma 3, single elsewhere).
     pub(super) theta: f32,
-    /// Dimension utilisée au dénominateur et à l’écart des demi-têtes RoPE.
-    /// Gemma 4 proportional : tête entière ; Qwen partiel : tranche rotative.
+    /// Dimension used in the denominator and for the RoPE half-head offset.
+    /// Gemma 4 proportional: whole head; Qwen partial: rotary slice.
     pub(super) frequency_dim: usize,
-    /// Échelle multiplicative des positions (`1/factor` du rope_scaling linear
-    /// des couches globales Gemma 3 ≥4B) ; `1.0` = positions brutes. `pos × 1.0`
-    /// est bit-identique à `pos` → byte-identité des modèles non scalés.
+    /// Multiplicative scale of the positions (`1/factor` of the linear rope_scaling
+    /// of the Gemma 3 global layers >=4B); `1.0` = raw positions. `pos × 1.0`
+    /// is bit-identical to `pos`, so unscaled models stay byte-identical.
     pub(super) position_scale: f32,
-    /// Table de fréquences `llama3` ; `None` garde la table par défaut au bit près.
+    /// `llama3` frequency table; `None` keeps the default table bit for bit.
     pub(super) llama3: Option<crate::rope::Llama3RopeScaling>,
 }
 
-/// Résout la base et l'échelle RoPE effectives d'une couche full-attention.
+/// Resolves the effective RoPE base and scale of a full-attention layer.
 ///
-/// `None` si aucune base n'est définie (modèle sans RoPE sur ce chemin).
+/// `None` if no base is defined (model without RoPE on this path).
 pub(super) fn rope_params(
     config: &CausalDecoderConfig,
     attention: &FullAttention,
@@ -47,10 +47,10 @@ pub(super) struct AttentionLayout {
     pub(super) num_key_value_heads: usize,
     pub(super) head_dim: usize,
     pub(super) rope_dims: usize,
-    // NOTE: Base de l'échelle des scores (`scores · 1/√attn_scalar`) ; vaut
-    // `head_dim` partout sauf Gemma (`query_pre_attn_scalar`, ex. 168 sur le 27B).
+    // NOTE: Base of the score scale (`scores · 1/√attn_scalar`); equals
+    // `head_dim` everywhere except Gemma (`query_pre_attn_scalar`, e.g. 168 on the 27B).
     pub(super) attn_scalar: f32,
-    // NOTE: Fenêtre des couches locales Gemma 3 ; `None` = attention pleine.
+    // NOTE: Window of the Gemma 3 local layers; `None` = full attention.
     pub(super) sliding_window: Option<usize>,
 }
 
@@ -72,14 +72,14 @@ pub(super) fn full_attention_from_tensors(
     let k_norm = take_optional_dense(tensors, &format!("{prefix}.self_attn.k_norm.weight"))?;
     if q_norm.is_some() != k_norm.is_some() {
         return Err(InferError::Config(format!(
-            "q_norm/k_norm partiels pour {prefix}.self_attn"
+            "partial q_norm/k_norm for {prefix}.self_attn"
         )));
     }
     let sinks = if config.attention_sinks {
         let sinks = take_dense(tensors, &format!("{prefix}.self_attn.softmax_offset"))?;
         if sinks.len() != config.num_attention_heads {
             return Err(InferError::Dimension(format!(
-                "{prefix}.self_attn.softmax_offset attendu [{}], reçu {:?}",
+                "{prefix}.self_attn.softmax_offset expected [{}], got {:?}",
                 config.num_attention_heads,
                 sinks.shape()
             )));
@@ -113,19 +113,19 @@ pub(super) fn full_attention_from_tensors(
 fn infer_attention_head_dim(config: &CausalDecoderConfig, q_proj: &Linear) -> Result<usize> {
     if config.num_attention_heads == 0 {
         return Err(InferError::Dimension(
-            "num_attention_heads nul pour inférer head_dim".to_string(),
+            "num_attention_heads is zero, cannot infer head_dim".to_string(),
         ));
     }
     let [out_dim, _] = q_proj.weight().shape() else {
         return Err(InferError::Dimension(format!(
-            "q_proj attendu rang 2, reçu {:?}",
+            "q_proj expected rank 2, got {:?}",
             q_proj.weight().shape()
         )));
     };
     let divisor = config.num_attention_heads * if config.attn_output_gate { 2 } else { 1 };
     if divisor == 0 || out_dim % divisor != 0 {
         return Err(InferError::Dimension(format!(
-            "q_proj out_dim {out_dim} incompatible avec q_heads={} gated={}",
+            "q_proj out_dim {out_dim} incompatible with q_heads={} gated={}",
             config.num_attention_heads, config.attn_output_gate
         )));
     }
@@ -326,10 +326,10 @@ pub(super) fn full_attention_context_cached(
             config.rope_style,
         )?;
     }
-    // Chemin résident GPU (flag, KV résident présent) OU chemin CPU (oracle).
+    // GPU resident path (flag, resident KV present) OR CPU path (oracle).
     let sinks = attention.sinks.as_ref().map(Tensor::data);
-    // NOTE: Le KV résident ignore les sinks ; `metal_unsupported_reason` empêche
-    // de l'activer pour un modèle qui en porte.
+    // NOTE: The resident KV ignores sinks; `metal_unsupported_reason` prevents
+    // enabling it for a model that has some.
     let resident = if sinks.is_none() {
         full_attention_resident_context(cache, &q, &k, &v)?
     } else {
@@ -342,19 +342,19 @@ pub(super) fn full_attention_context_cached(
             cached_attention_one(&q, cache, &layout, sinks)?
         }
     };
-    // Gate de sortie full-attn : appliqué APRÈS le contexte (hors kernel), à
-    // l'identique pour les deux chemins (réserve : le kernel produit le brut).
+    // Full-attn output gate: applied AFTER the context (outside the kernel),
+    // identically for both paths (reserve: the kernel produces the raw output).
     if let Some(gate) = gate {
         context = context.mul_elementwise(&gate.map(sigmoid_scalar))?;
     }
     Ok(context)
 }
 
-/// Chemin résident GPU de l'attention decode full-attn (flag
-/// `SARAGOSSA_RUST_DECODE_RESIDENT`). Renvoie `Some(contexte brut [1, q_dim])` si la
-/// couche a un KV résident (`LayerKvCache::full`), sinon `None` → chemin CPU
-/// `cached_attention_one`. Append du K/V (rope'd) du token courant par écriture
-/// résidente (réserve R3), puis attention single-query sur le KV résident.
+/// GPU resident path of the full-attn decode attention (flag
+/// `SARAGOSSA_RUST_DECODE_RESIDENT`). Returns `Some(raw context [1, q_dim])` if the
+/// layer has a resident KV (`LayerKvCache::full`), otherwise `None` and the CPU path
+/// `cached_attention_one` runs. Appends the current token's K/V (roped) by resident
+/// write (reserve R3), then single-query attention on the resident KV.
 #[cfg(gpu_metal)]
 pub(super) fn full_attention_resident_context(
     cache: &mut LayerKvCache,
@@ -403,11 +403,11 @@ pub(super) fn full_attention_context_prefill(
     Ok(context)
 }
 
-/// Ajoute au cache les lignes K/V de `normed` sans calculer l'attention : même
-/// projection, normes et RoPE que [`full_attention_context_prefill`], donc
-/// mêmes octets dans le cache. Sert au semis de l'historique MTP, dont seul
-/// le cache K/V importe ; la sortie d'attention y était jetée et son coût
-/// CPU croissait avec l'historique (22 s sur un prompt de 8k tokens).
+/// Appends the K/V rows of `normed` to the cache without computing attention: same
+/// projection, norms and RoPE as [`full_attention_context_prefill`], hence the
+/// same bytes in the cache. Used to seed the MTP history, where only the K/V
+/// cache matters; the attention output was discarded and its CPU cost
+/// grew with the history (22 s on an 8k-token prompt).
 pub(super) fn full_attention_append_kv_rows(
     config: &CausalDecoderConfig,
     normed: &Tensor,
@@ -423,9 +423,9 @@ pub(super) fn full_attention_append_kv_rows(
 
 type PreparedAttentionRows = (Tensor, Option<Tensor>, Tensor, Tensor, AttentionLayout);
 
-/// Projette q/k/v, applique les normes de tête et le RoPE à partir de
-/// `position_offset`, et renvoie `(q, gate, k, v, layout)`. Sans `with_q`, Q
-/// n'est pas projeté et reste vide (`[0, q]`) : seuls K et V sont calculés.
+/// Projects q/k/v, applies the head norms and RoPE starting from
+/// `position_offset`, and returns `(q, gate, k, v, layout)`. Without `with_q`, Q
+/// is not projected and stays empty (`[0, q]`): only K and V are computed.
 pub(super) fn full_attention_prepare_rows(
     config: &CausalDecoderConfig,
     normed: &Tensor,
@@ -456,7 +456,7 @@ pub(super) fn full_attention_prepare_rows(
             || config.rope_style != RopeStyle::Halves
         {
             return Err(InferError::Config(
-                "M-RoPE hors contrat Qwen [11,11,10]".into(),
+                "M-RoPE outside the Qwen contract [11,11,10]".into(),
             ));
         }
         if let (Some(q_norm), Some(k_norm)) = (&attention.q_norm, &attention.k_norm) {
@@ -571,7 +571,7 @@ pub(super) fn project_qkv(
             let v_proj = attention
                 .v_proj
                 .as_ref()
-                .expect("invariant: v_proj présent dans le chemin Metal triple");
+                .expect("invariant: v_proj present in the Metal triple path");
             let [q, k, v] =
                 metal.project_biasless(normed, [&attention.q_proj, &attention.k_proj, v_proj])?;
             return Ok((q, k, v));
@@ -586,7 +586,7 @@ pub(super) fn project_qkv(
     Ok((q, k, v))
 }
 
-/// Q vide `[0, q_out]` des semis qui ne projettent que K et V.
+/// Empty Q `[0, q_out]` for seeds that project only K and V.
 pub(super) fn empty_q(attention: &FullAttention) -> Result<Tensor> {
     let q_out = attention
         .q_proj
@@ -594,13 +594,13 @@ pub(super) fn empty_q(attention: &FullAttention) -> Result<Tensor> {
         .shape()
         .first()
         .copied()
-        .ok_or_else(|| InferError::Dimension("q_proj sans dimension de sortie".to_string()))?;
+        .ok_or_else(|| InferError::Dimension("q_proj has no output dimension".to_string()))?;
     Tensor::from_vec(vec![0, q_out], Vec::new())
 }
 
-/// K et V comme [`project_qkv`] (chaque projection est indépendante, mêmes
-/// octets), Q rendu vide `[0, q]` : le semis de l'historique MTP ne garde que
-/// le cache K/V, et Q pesait 12× K ou V en projection, relecture et RoPE CPU.
+/// K and V as in [`project_qkv`] (each projection is independent, same
+/// bytes), Q returned empty `[0, q]`: the MTP history seed keeps only the
+/// K/V cache, and Q weighed 12x K or V in projection, readback and CPU RoPE.
 fn project_kv(
     normed: &Tensor,
     attention: &FullAttention,
@@ -637,10 +637,10 @@ pub(super) fn split_attention_gate(
     let q_dim = config.num_attention_heads
         * config
             .head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("head_dim missing".to_string()))?;
     if cols != 2 * q_dim {
         return Err(InferError::Dimension(format!(
-            "q_proj gated attendu [seq,{}], reçu {:?}",
+            "q_proj gated expected [seq,{}], got {:?}",
             2 * q_dim,
             q_projection.shape()
         )));
@@ -682,39 +682,43 @@ pub(super) fn attention_layout(
         .unwrap_or(config.num_key_value_heads);
     if num_attention_heads == 0 || num_key_value_heads == 0 {
         return Err(InferError::Dimension(format!(
-            "attention heads invalides: q_heads={num_attention_heads}, kv_heads={num_key_value_heads}"
+            "invalid attention heads: q_heads={num_attention_heads}, kv_heads={num_key_value_heads}"
         )));
     }
     if !num_attention_heads.is_multiple_of(num_key_value_heads) {
         return Err(InferError::Dimension(format!(
-            "q_heads {num_attention_heads} non divisible par kv_heads {num_key_value_heads}"
+            "q_heads {num_attention_heads} not divisible by kv_heads {num_key_value_heads}"
         )));
     }
     let head_dim = match attention.head_dim.or(config.head_dim) {
         Some(dim) if dim > 0 => dim,
-        Some(_) => return Err(InferError::Dimension("head_dim explicite nul".to_string())),
+        Some(_) => {
+            return Err(InferError::Dimension(
+                "explicit head_dim is zero".to_string(),
+            ))
+        }
         None => q_dim.checked_div(num_attention_heads).ok_or_else(|| {
             InferError::Dimension(format!(
-                "q_dim {q_dim} incompatible avec q_heads {num_attention_heads}"
+                "q_dim {q_dim} incompatible with q_heads {num_attention_heads}"
             ))
         })?,
     };
     if q_dim != num_attention_heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "q_dim {q_dim} attendu {} pour q_heads={num_attention_heads}, head_dim={head_dim}",
+            "q_dim {q_dim} expected {} for q_heads={num_attention_heads}, head_dim={head_dim}",
             num_attention_heads * head_dim
         )));
     }
     let expected_kv_dim = num_key_value_heads * head_dim;
     if k_dim != expected_kv_dim || v_dim != expected_kv_dim {
         return Err(InferError::Dimension(format!(
-            "kv dims attendues {expected_kv_dim}, reçu k={k_dim}, v={v_dim}"
+            "kv dims expected {expected_kv_dim}, got k={k_dim}, v={v_dim}"
         )));
     }
     let rope_dims = attention.rope_dims.or(config.rope_dims).unwrap_or(head_dim);
     if rope_dims == 0 || rope_dims > head_dim || !rope_dims.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
-            "rope_dims {rope_dims} invalide pour head_dim {head_dim}"
+            "rope_dims {rope_dims} invalid for head_dim {head_dim}"
         )));
     }
     Ok(AttentionLayout {
@@ -748,7 +752,7 @@ pub(super) fn rms_norm_heads(
     let (seq, dim) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "RMSNorm heads invalide: x={:?}, heads={heads}, head_dim={head_dim}",
+            "invalid RMSNorm heads: x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
@@ -757,7 +761,7 @@ pub(super) fn rms_norm_heads(
         [1, n] if *n == head_dim => weight.data(),
         _ => {
             return Err(InferError::Dimension(format!(
-                "RMSNorm head weight attendu [{head_dim}] ou [1,{head_dim}], reçu {:?}",
+                "RMSNorm head weight expected [{head_dim}] or [1,{head_dim}], got {:?}",
                 weight.shape()
             )))
         }
@@ -787,7 +791,7 @@ pub(super) fn rms_norm_heads_no_scale(
     let (seq, dim) = x.as_matrix()?;
     if heads == 0 || head_dim == 0 || dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "RMSNorm heads sans poids invalide: x={:?}, heads={heads}, head_dim={head_dim}",
+            "RMSNorm heads without weight invalid: x={:?}, heads={heads}, head_dim={head_dim}",
             x.shape()
         )));
     }
@@ -820,7 +824,7 @@ struct RmsHeadSpec<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "helper CPU miroir des paramètres RoPE/RMS utilisés par les kernels"
+    reason = "CPU helper mirroring the RoPE/RMS parameters used by the kernels"
 )]
 pub(super) fn rms_norm_rope_heads_at(
     x: &Tensor,
@@ -852,7 +856,7 @@ fn rms_norm_rope_heads_with(x: &Tensor, spec: RmsHeadSpec<'_>) -> Result<Tensor>
     let (seq, dim) = x.as_matrix()?;
     if spec.heads == 0 || spec.head_dim == 0 || dim != spec.heads * spec.head_dim {
         return Err(InferError::Dimension(format!(
-            "RMSNorm/RoPE heads invalide: x={:?}, heads={}, head_dim={}",
+            "invalid RMSNorm/RoPE heads: x={:?}, heads={}, head_dim={}",
             x.shape(),
             spec.heads,
             spec.head_dim
@@ -860,7 +864,7 @@ fn rms_norm_rope_heads_with(x: &Tensor, spec: RmsHeadSpec<'_>) -> Result<Tensor>
     }
     if spec.rope_dims == 0 || spec.rope_dims > spec.head_dim || !spec.rope_dims.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
-            "RMSNorm/RoPE rope_dims {} invalide pour head_dim {}",
+            "RMSNorm/RoPE rope_dims {} invalid for head_dim {}",
             spec.rope_dims, spec.head_dim
         )));
     }
@@ -869,7 +873,7 @@ fn rms_norm_rope_heads_with(x: &Tensor, spec: RmsHeadSpec<'_>) -> Result<Tensor>
         [1, n] if *n == spec.head_dim => spec.weight.data(),
         _ => {
             return Err(InferError::Dimension(format!(
-                "RMSNorm/RoPE weight attendu [{}] ou [1,{}], reçu {:?}",
+                "RMSNorm/RoPE weight expected [{}] or [1,{}], got {:?}",
                 spec.head_dim,
                 spec.head_dim,
                 spec.weight.shape()
@@ -931,12 +935,12 @@ pub(super) fn apply_rope_heads_at(
     let (seq, dim) = x.as_matrix()?;
     if dim != heads * head_dim {
         return Err(InferError::Dimension(format!(
-            "RoPE heads={heads}, head_dim={head_dim}, dim reçu {dim}"
+            "RoPE heads={heads}, head_dim={head_dim}, got dim {dim}"
         )));
     }
     if rope.theta <= 0.0 {
         return Err(InferError::Dimension(format!(
-            "RoPE base_theta invalide: {}",
+            "invalid RoPE base_theta: {}",
             rope.theta
         )));
     }
@@ -996,7 +1000,7 @@ pub(super) fn rope_rotations(
 ) -> Result<RopeRotations> {
     if rope.frequency_dim < rope_dims || !rope.frequency_dim.is_multiple_of(2) {
         return Err(InferError::Dimension(format!(
-            "RoPE frequency_dim {} invalide pour rope_dims {rope_dims}",
+            "RoPE frequency_dim {} invalid for rope_dims {rope_dims}",
             rope.frequency_dim
         )));
     }
@@ -1013,20 +1017,20 @@ pub(super) fn rope_rotations(
     {
         let rotations = cache
             .lock()
-            .map_err(|_| InferError::Config("cache RoPE empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("RoPE cache poisoned".to_string()))?;
         if let Some(rotations) = rotations.get(&key) {
             return Ok(rotations.clone());
         }
     }
-    // Les fréquences ne dépendent pas de la position : chaque base/dimension
-    // est calculée une fois, même lorsque le cache de rotations s'enrichit.
+    // The frequencies do not depend on the position: each base/dimension
+    // is computed once, even when the rotation cache grows.
     type Frequencies = Mutex<HashMap<(u32, usize, Option<[u32; 4]>), Arc<Vec<f32>>>>;
     static FREQUENCIES: OnceLock<Frequencies> = OnceLock::new();
     let inv = {
         let mut cache = FREQUENCIES
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .map_err(|_| InferError::Config("cache fréquences RoPE empoisonné".to_string()))?;
+            .map_err(|_| InferError::Config("RoPE frequency cache poisoned".to_string()))?;
         cache
             .entry((
                 rope.theta.to_bits(),
@@ -1044,9 +1048,9 @@ pub(super) fn rope_rotations(
     };
     let pairs = rope_dims / 2;
     let mut rotations = Vec::with_capacity(pairs);
-    // Échelle linéaire des positions (rope_scaling Gemma 3) appliquée AVANT la
-    // fréquence, comme `mx.fast.rope(scale=1/factor)` ; `pos × 1.0` reste
-    // bit-identique à `pos` (byte-identité des modèles non scalés).
+    // Linear position scale (Gemma 3 rope_scaling) applied BEFORE the
+    // frequency, like `mx.fast.rope(scale=1/factor)`; `pos × 1.0` stays
+    // bit-identical to `pos` (byte-identity of unscaled models).
     let scaled_position = position as f32 * rope.position_scale;
     for &frequency in inv.iter().take(pairs) {
         let angle = scaled_position * frequency;
@@ -1055,16 +1059,16 @@ pub(super) fn rope_rotations(
     let rotations = Arc::new(rotations);
     let mut cache = cache
         .lock()
-        .map_err(|_| InferError::Config("cache RoPE empoisonné".to_string()))?;
+        .map_err(|_| InferError::Config("RoPE cache poisoned".to_string()))?;
     cache.insert(key, rotations.clone());
     Ok(rotations)
 }
 
-/// Normalise des scores d'attention en tenant compte d'un sink appris.
+/// Normalizes attention scores accounting for a learned sink.
 ///
-/// Sans sink, softmax standard (octets inchangés). Avec un sink `s`, le max
-/// inclut `s` et `e^(s-m)` entre UNE fois au dénominateur, sans valeur
-/// associée : `p_i = e^(a_i-m) / (e^(s-m) + Σ_j e^(a_j-m))`.
+/// Without a sink, standard softmax (bytes unchanged). With a sink `s`, the max
+/// includes `s` and `e^(s-m)` enters the denominator ONCE, with no
+/// associated value: `p_i = e^(a_i-m) / (e^(s-m) + Σ_j e^(a_j-m))`.
 pub(crate) fn attention_probs_in_place(scores: &mut [f32], sink: Option<f32>) {
     let Some(sink) = sink else {
         softmax_in_place(scores, 1.0);
@@ -1076,19 +1080,19 @@ pub(crate) fn attention_probs_in_place(scores: &mut [f32], sink: Option<f32>) {
         *value = (*value - max).exp();
         sum += *value;
     }
-    // NOTE: `sum ≥ 1` (le terme du max vaut `e^0`), la division est sûre.
+    // NOTE: `sum >= 1` (the max term is `e^0`), so the division is safe.
     for value in scores.iter_mut() {
         *value /= sum;
     }
 }
 
-/// Vérifie qu'il y a un sink par tête requête ; ensuite, l'accès par tête
-/// (`sinks.get(q_head)`) est toujours dans les bornes.
+/// Checks that there is one sink per query head; afterwards, per-head access
+/// (`sinks.get(q_head)`) is always in bounds.
 fn validate_sinks(sinks: Option<&[f32]>, layout: &AttentionLayout) -> Result<()> {
     match sinks {
         Some(sinks) if sinks.len() != layout.num_attention_heads => {
             Err(InferError::Dimension(format!(
-                "sinks attendus {}, reçu {}",
+                "sinks expected {}, got {}",
                 layout.num_attention_heads,
                 sinks.len()
             )))
@@ -1113,7 +1117,7 @@ pub(super) fn cached_attention_one(
     let expected_kv_dim = layout.num_key_value_heads * layout.head_dim;
     if seq != 1 || dim != expected_q_dim || cache.kv_dim != Some(expected_kv_dim) {
         return Err(InferError::Dimension(format!(
-            "attention cache shapes q={:?}, cache_dim={:?}, attendu q=[1,{expected_q_dim}] kv_dim={expected_kv_dim}",
+            "attention cache shapes q={:?}, cache_dim={:?}, expected q=[1,{expected_q_dim}] kv_dim={expected_kv_dim}",
             q.shape(),
             cache.kv_dim
         )));
@@ -1121,7 +1125,7 @@ pub(super) fn cached_attention_one(
     let cache_len = cache.len();
     if cache_len == 0 || cache.keys.len() != cache.values.len() {
         return Err(InferError::Dimension(format!(
-            "cache KV incohérent: len={}, keys={}, values={}",
+            "inconsistent KV cache: len={}, keys={}, values={}",
             cache_len,
             cache.keys.len(),
             cache.values.len()
@@ -1129,8 +1133,8 @@ pub(super) fn cached_attention_one(
     }
 
     let inv_scale = 1.0 / layout.attn_scalar.sqrt();
-    // Fenêtre sliding Gemma 3 : seules les `window` dernières positions du cache
-    // participent ; `None` (tous les autres modèles) → tout le cache, byte-identique.
+    // Gemma 3 sliding window: only the last `window` cache positions
+    // take part; `None` (all other models) means the whole cache, byte-identical.
     let window_start = layout
         .sliding_window
         .map_or(0, |window| cache_len.saturating_sub(window));
@@ -1138,13 +1142,13 @@ pub(super) fn cached_attention_one(
     let kv_group = layout.num_attention_heads / layout.num_key_value_heads;
     let q_row = q.row_slice(0)?;
     let mut out = vec![0.0_f32; expected_q_dim];
-    // Lignes du cache segmenté, sans copie des segments f32 ; un segment bf16
-    // est élargi à chaque appel (repli CPU d'un KV stocké en bf16).
-    // K/V borné à la fenêtre : les segments commencent à la ligne `base`.
+    // Rows of the segmented cache, without copying the f32 segments; a bf16 segment
+    // is widened at each call (CPU fallback for a KV stored as bf16).
+    // K/V bounded to the window: the segments start at row `base`.
     let base = cache.base_rows();
     let first = window_start.checked_sub(base).ok_or_else(|| {
         InferError::Dimension(format!(
-            "attention CPU: ligne {window_start} sortie du K/V borné (base {base})"
+            "CPU attention: row {window_start} left the bounded K/V (base {base})"
         ))
     })?;
     let key_segments = cache.keys.f32_segments();
@@ -1220,7 +1224,7 @@ fn cached_attention_prefill_rows(
         || v_dim != expected_kv_dim
     {
         return Err(InferError::Dimension(format!(
-            "attention batch cached shapes q={:?}, k={:?}, v={:?}, attendu q=[seq,{expected_q_dim}] kv=[seq,{expected_kv_dim}]",
+            "attention batch cached shapes q={:?}, k={:?}, v={:?}, expected q=[seq,{expected_q_dim}] kv=[seq,{expected_kv_dim}]",
             q.shape(),
             k.shape(),
             v.shape()
@@ -1291,8 +1295,8 @@ pub(super) fn causal_attention(
     causal_attention_suffix(q, k, v, layout, sinks, 0)
 }
 
-/// Même ordre des opérations que le prefill complet, y compris la division
-/// des scores : le decode utilise un inverse et n'est pas un oracle bit-à-bit.
+/// Same order of operations as the full prefill, including the division
+/// of the scores: decode uses an inverse and is not a bit-for-bit oracle.
 pub(super) fn causal_attention_suffix(
     q: &Tensor,
     k: &Tensor,
@@ -1331,8 +1335,8 @@ pub(super) fn causal_attention_suffix(
         } else {
             position_offset + pos
         };
-        // Fenêtre sliding Gemma 3 : la position `pos` ne voit que les `window`
-        // dernières positions causales ; `None` → masque causal plein.
+        // Gemma 3 sliding window: position `pos` only sees the last `window`
+        // causal positions; `None` means the full causal mask.
         let window_start = layout
             .sliding_window
             .map_or(0, |window| (absolute_pos + 1).saturating_sub(window));

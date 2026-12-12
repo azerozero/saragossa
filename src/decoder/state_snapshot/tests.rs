@@ -27,10 +27,10 @@ fn fixture(root: &Path) -> (CausalDecoder, Option<Request>) {
     (model, Some(request))
 }
 
-/// Tête MTP minimale sur le modèle 2D de test, chemin CPU.
+/// Minimal MTP head on the 2D test model, CPU path.
 pub(super) fn with_tiny_mtp(model: &mut CausalDecoder) -> Result<()> {
     let AttentionBlock::Full(attention) = &model.layers[0].attention else {
-        panic!("fixture full-attention attendue");
+        panic!("full-attention fixture expected");
     };
     let identity = Linear::new(
         Tensor::from_vec(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0])?,
@@ -61,8 +61,8 @@ fn roundtrip_and_reject_corruption_without_weights() -> Result<()> {
     let (mut model, request) = fixture(dir.path());
     with_tiny_mtp(&mut model)?;
     let (mut cache, final_state) = model.prefill_cache_state(&[0, 1])?;
-    // Le transport doit conserver les bits bf16, le f32 et les états CPU,
-    // indépendamment du chemin qui a produit ce cache synthétique.
+    // The transport must preserve the bf16 bits, the f32 and the CPU states,
+    // regardless of the path that produced this synthetic cache.
     cache.layers[0].keys = kv_rows::KvRows::default();
     let len = cache.layers[0].values.len();
     cache.layers[0].keys.push_owned_bf16(vec![0x8000; len]);
@@ -88,7 +88,7 @@ fn roundtrip_and_reject_corruption_without_weights() -> Result<()> {
         cache.layers[0].keys.snapshot_segments()[0].1
     );
     assert_eq!(loaded.final_state.data(), final_state.data());
-    let restored_history = loaded.history.expect("historique restauré");
+    let restored_history = loaded.history.expect("history restored");
     assert_eq!(
         restored_history.keys.snapshot_segments(),
         history.keys.snapshot_segments()
@@ -115,7 +115,7 @@ fn roundtrip_and_reject_corruption_without_weights() -> Result<()> {
         .err()
         .unwrap()
         .to_string()
-        .contains("binaire différent"));
+        .contains("binary differs"));
     other.key = request.key.clone();
     other.key.tokens += 1;
     assert!(model.snapshot_read(&other).is_err());
@@ -135,7 +135,7 @@ fn roundtrip_and_reject_corruption_without_weights() -> Result<()> {
         .err()
         .unwrap()
         .to_string()
-        .contains("manifeste trop grand"));
+        .contains("manifest too large"));
     assert!(storage::f32_values(&[0; 3]).is_err());
     assert!(storage::bf16_values(&[0]).is_err());
     Ok(())
@@ -162,8 +162,8 @@ fn publication_incomplete_keeps_previous_manifest() -> Result<()> {
 
 #[cfg(gpu_metal)]
 fn identity_with_weights(mtp: bool) -> Result<()> {
-    // Le flag est immuable : baseline, écriture et hit vivent dans trois
-    // processus distincts, chacun recharge ses poids et ses OnceLock.
+    // The flag is immutable: baseline, write and hit live in three
+    // distinct processes, each reloads its weights and its OnceLocks.
     let phase = std::env::var("SNAPSHOT_ORACLE_PHASE").ok();
     let Some(phase) = phase else {
         let root = tempfile::tempdir().unwrap();
@@ -196,12 +196,12 @@ fn identity_with_weights(mtp: bool) -> Result<()> {
             assert!(command.status().unwrap().success());
             outputs.push(std::fs::read(output_path).unwrap());
         }
-        assert_eq!(outputs[0], outputs[1], "écriture : ids greedy différents");
-        assert_eq!(outputs[0], outputs[2], "relecture : ids greedy différents");
+        assert_eq!(outputs[0], outputs[1], "write: greedy ids differ");
+        assert_eq!(outputs[0], outputs[2], "read-back: greedy ids differ");
         return Ok(());
     };
     let dir = crate::runtime_flags::env_var_os("SARAGOSSA_TEST_MODEL")
-        .ok_or_else(|| invalid("SARAGOSSA_TEST_MODEL requis, aucun téléchargement"))?;
+        .ok_or_else(|| invalid("SARAGOSSA_TEST_MODEL required, no download"))?;
     let assets = crate::ModelAssets::load_local(dir)?;
     let prompt: Vec<usize> = assets
         .encode_prompt("Explique pourquoi le ciel est bleu en quelques phrases.")?
@@ -215,7 +215,7 @@ fn identity_with_weights(mtp: bool) -> Result<()> {
             .mtp
             .path
             .as_ref()
-            .ok_or_else(|| invalid("tête MTP absente"))?;
+            .ok_or_else(|| invalid("MTP head missing"))?;
         model = model.with_mtp_weights(&assets.mtp)?;
         model
             .generate_greedy_mtp_core(&prompt, 24, &GenerationOptions::default(), 2, |_| true)?
@@ -232,14 +232,14 @@ fn identity_with_weights(mtp: bool) -> Result<()> {
 }
 
 #[test]
-#[ignore = "poids locaux et verrou GPU requis, AR"]
+#[ignore = "local weights and GPU lock required, AR"]
 #[cfg(gpu_metal)]
 fn identity_weights_ar() -> Result<()> {
     identity_with_weights(false)
 }
 
 #[test]
-#[ignore = "poids locaux et verrou GPU requis, MTP"]
+#[ignore = "local weights and GPU lock required, MTP"]
 #[cfg(gpu_metal)]
 fn identity_weights_mtp() -> Result<()> {
     identity_with_weights(true)
@@ -273,16 +273,16 @@ fn synthetic_greedy_ids_match_after_disk_reload() {
                 super::super::tests::tensor_views(super::super::tests::test_weights()),
                 None,
             )
-            .expect("invariant: poids synthétiques sérialisables");
-            std::fs::write(&path, bytes).expect("invariant: fixture écrite");
+            .expect("invariant: synthetic weights serializable");
+            std::fs::write(&path, bytes).expect("invariant: fixture written");
             let load = || {
                 CausalDecoder::from_safetensors(&path, CausalDecoderConfig::default())
-                    .expect("invariant: fixture valide")
+                    .expect("invariant: valid fixture")
             };
             let generate = |model: &CausalDecoder| {
                 model
                     .generate_greedy_timed_with_options(&[0, 1], 8, &GenerationOptions::default())
-                    .expect("invariant: génération synthétique valide")
+                    .expect("invariant: valid synthetic generation")
                     .tokens
             };
             let model = load();
@@ -294,15 +294,15 @@ fn synthetic_greedy_ids_match_after_disk_reload() {
             assert_eq!(baseline.len(), 8);
             assert_eq!(HITS.get(), 0);
             assert_eq!(generate(&model), baseline);
-            assert_eq!(HITS.get(), 0, "le premier prefill écrit l'instantané");
+            assert_eq!(HITS.get(), 0, "the first prefill writes the snapshot");
             let request = model
                 .snapshot_request(&[0, 1], Ar)
-                .expect("invariant: requête valide")
-                .expect("invariant: instantané activé");
+                .expect("invariant: valid request")
+                .expect("invariant: snapshot enabled");
             assert!(request.root.join("manifest.json").is_file());
             drop(model);
             assert_eq!(generate(&load()), baseline);
-            assert_eq!(HITS.get(), 1, "le modèle rechargé lit l'instantané disque");
+            assert_eq!(HITS.get(), 1, "the reloaded model reads the disk snapshot");
         },
     );
 }
@@ -335,8 +335,8 @@ fn write_manifest(root: &Path, manifest: &Manifest) {
     .unwrap();
 }
 
-// Chaque test d'environnement tourne dans son propre processus : aucun OnceLock
-// ni réglage numérique d'un autre test du harness ne peut le contaminer.
+// Each environment test runs in its own process: no OnceLock
+// or numeric setting from another harness test can contaminate it.
 fn isolated(name: &str, enabled: bool, run: impl FnOnce(&Path)) -> String {
     if let Some(root) = std::env::var_os("SARAGOSSA_SNAPSHOT_TEST_CHILD") {
         run(Path::new(&root));
@@ -389,8 +389,8 @@ fn dflash_disk_hit_preserves_shared_captures_and_greedy_ids() {
             let model = model.with_snapshot_sources(SnapshotSources::capture([path.as_path()]));
             draft.snapshot_sources = SnapshotSources::capture([path.as_path()]);
 
-            // Les deux passages couvrent l'écriture puis la relecture de la
-            // référence DFlash, dont l'API rend encore un Tensor possédé.
+            // Both passes cover the write then the read-back of the
+            // DFlash reference, whose API still returns an owned Tensor.
             for expected_hits in [0, 1] {
                 HITS.set(0);
                 let output = model
@@ -400,8 +400,8 @@ fn dflash_disk_hit_preserves_shared_captures_and_greedy_ids() {
                 assert_eq!(output.tokens, baseline);
             }
 
-            // L'entrée utilisée par DFlash résident conserve au contraire
-            // l'Arc du cache de préfixe, même après restauration depuis disque.
+            // The entry used by resident DFlash instead keeps
+            // the prefix cache Arc, even after a restore from disk.
             for keep_rows in [1, prompt.len()] {
                 let mut cold_bits = None;
                 for expected_hits in [0, 1] {
@@ -462,7 +462,7 @@ fn sources_frozen_at_load_reject_replacement_and_skip_writes() {
             let request = model.snapshot_request(&[0, 1], Ar).unwrap();
             let (cache, final_state) = model.prefill_cache_state(&[0, 1]).unwrap();
             assert!(model.snapshot_load(&request).is_some());
-            // Même taille et mtime : seul le remplacement inode/dev révèle B.
+            // Same size and mtime: only the inode/dev replacement reveals B.
             let replacement = root.join("replacement");
             std::fs::write(&replacement, &bytes).unwrap();
             std::fs::File::options()
@@ -490,7 +490,7 @@ fn sources_frozen_at_load_reject_replacement_and_skip_writes() {
                     final_state.data()
                 );
             }
-            // Une modification de taille est détectée sur toutes les plateformes.
+            // A size change is detected on all platforms.
             std::fs::write(&path, b"changed").unwrap();
             assert!(model.snapshot_request(&[0, 1], Ar).unwrap().is_none());
         },
@@ -506,7 +506,7 @@ fn disabled_flag_skips_sources_and_stays_frozen() {
             assert!(crate::runtime_flags::state_snapshot_dir().is_none());
             std::env::set_var("SARAGOSSA_RUST_STATE_SNAPSHOT", root);
             let sources = SnapshotSources::capture(std::iter::from_fn(|| -> Option<&Path> {
-                panic!("les chemins ne doivent même pas être parcourus sans flag")
+                panic!("paths must not even be walked without the flag")
             }));
             assert!(sources.0.is_none());
             let (model, _) = fixture(root);
@@ -528,7 +528,7 @@ fn snapshot_key_uses_effective_chunk_after_environment_change() {
         "snapshot_key_uses_effective_chunk_after_environment_change",
         true,
         |root| {
-            // Le premier flag capture aussi les variables inconnues et les alias.
+            // The first flag also captures unknown variables and aliases.
             std::env::set_var("SARAGOSSA_FUTURE_SETTING", "initial");
             std::env::set_var("RETI_FUTURE_SETTING", "legacy");
             let mut initial: Vec<_> = std::env::vars_os()
@@ -548,8 +548,8 @@ fn snapshot_key_uses_effective_chunk_after_environment_change() {
             }
             let environment = crate::hex(hash.finalize());
             assert_eq!(crate::runtime_flags::prefill_resident_chunk_tokens(), 4096);
-            // Aucune demande de clé avant la mutation : c'est le premier flag
-            // qui doit avoir capturé l'environnement initial entier.
+            // No key request before the mutation: the first flag
+            // must have captured the whole initial environment.
             std::env::set_var("SARAGOSSA_FUTURE_SETTING", "changed");
             std::env::remove_var("RETI_FUTURE_SETTING");
             std::env::set_var("SARAGOSSA_RUST_PREFILL_RESIDENT_CHUNK", "512");
@@ -601,8 +601,8 @@ fn snapshot_key_tracks_pairwise_overrides_without_environment_changes() {
                 assert_ne!(baseline.as_ref().unwrap().key, active.as_ref().unwrap().key);
                 model.snapshot_save(&active, &cache, &state, None, None);
                 assert!(model.snapshot_load(&active).is_some());
-                // Même mode, même prompt, même environnement : chaque surcharge
-                // doit refuser l'état du cas précédent, notamment les fusions p1.
+                // Same mode, same prompt, same environment: each override
+                // must reject the state of the previous case, notably the p1 merges.
                 for variant in [
                     Case {
                         p1: !case.p1,
@@ -670,8 +670,8 @@ fn snapshot_key_tracks_forced_resident_linear() {
     });
 }
 
-// NOTE: NTFS ne crée pas de fichier creux par défaut : le blob géant y occupe
-// réellement le disque. Le contrôle de taille testé ici est indépendant de l'OS.
+// NOTE: NTFS does not create sparse files by default: the giant blob really
+// occupies the disk there. The size check tested here is OS-independent.
 #[test]
 #[cfg(unix)]
 fn oversized_sparse_blob_rejected_before_any_blob_read() -> Result<()> {
@@ -680,8 +680,8 @@ fn oversized_sparse_blob_rejected_before_any_blob_read() -> Result<()> {
     let (cache, final_state) = model.prefill_cache_state(&[0, 1])?;
     model.snapshot_save(&request, &cache, &final_state, None, None);
     let mut manifest = read_manifest(dir.path());
-    // La première donnée manque : le diagnostic doit viser la géométrie de la
-    // dernière, prouvant que toutes les tailles sont contrôlées avant les I/O.
+    // The first data is missing: the diagnostic must target the geometry of the
+    // last one, proving that all sizes are checked before any I/O.
     std::fs::remove_file(dir.path().join(&manifest.layers[0].keys.segments[0].file)).unwrap();
     let blob = &mut manifest.final_state.data;
     blob.bytes = 1usize << 40;
@@ -697,7 +697,7 @@ fn oversized_sparse_blob_rejected_before_any_blob_read() -> Result<()> {
         .err()
         .unwrap()
         .to_string();
-    assert!(error.contains("dimensions attendues"), "{error}");
+    assert!(error.contains("expected dimensions"), "{error}");
     assert!(model.snapshot_load(&request).is_none());
     Ok(())
 }
@@ -737,15 +737,15 @@ fn split_kv_rows_with_valid_checksums_fall_back_to_prefill() {
                         .err()
                         .unwrap()
                         .to_string();
-                    assert!(error.contains("lignes entières"), "{error}");
+                    assert!(error.contains("whole rows"), "{error}");
                     HITS.set(0);
                     let (mut fresh, restored) = model.prefill_cache_state(&[0, 1]).unwrap();
-                    assert_eq!(HITS.get(), 0, "le snapshot invalide doit être refusé");
+                    assert_eq!(HITS.get(), 0, "the invalid snapshot must be rejected");
                     assert_eq!(restored.data(), final_state.data());
                     model.next_final_state_cached(&mut fresh, 2).unwrap();
                     assert!(
                         model.snapshot_load(&request).is_some(),
-                        "le prefill normal remplace le snapshot invalide"
+                        "the normal prefill replaces the invalid snapshot"
                     );
                 }
             }
@@ -833,7 +833,7 @@ fn content_identity_covers_shards_auxiliaries_and_sidecars() {
                     use std::os::unix::fs::MetadataExt;
                     assert_eq!(metadata.ino(), after.ino());
                     assert_eq!(metadata.dev(), after.dev());
-                    // Le contrôle post-chargement refuse aussi une course à mtime restauré.
+                    // The post-load check also rejects a race with a restored mtime.
                     assert!(original.clone().finish_loading().verified().is_err());
                     assert!(model.snapshot_request(&[0, 1], Ar).unwrap().is_none());
                     assert!(model.snapshot_load(&request).is_none());
@@ -843,8 +843,8 @@ fn content_identity_covers_shards_auxiliaries_and_sidecars() {
                 let changed = capture();
                 let old_sources = original.0.as_ref().unwrap().as_ref().unwrap();
                 let new_sources = changed.verified().unwrap();
-                // Vérifier le hash lui-même : le ctime ne doit pas masquer une
-                // régression vers une identité purement fondée sur les métadonnées.
+                // Verify the hash itself: the ctime must not mask a
+                // regression toward an identity based purely on metadata.
                 let hashes = |sources: &[Source]| {
                     sources
                         .iter()
@@ -897,14 +897,14 @@ fn diagnostic_ablations_disable_reads_writes_and_hashing() {
                 "{flag}: {}\n{stderr}",
                 String::from_utf8_lossy(&output.stdout)
             );
-            assert!(stderr.contains("instantané désactivé"), "{stderr}");
+            assert!(stderr.contains("snapshot disabled"), "{stderr}");
             assert!(!stderr.contains("state_snapshot hash_ms="), "{stderr}");
         }
         return;
     };
     let root = Path::new(&root);
-    // Le calcul lit le flag avant toute demande d'instantané. Son retrait ne
-    // doit pas blanchir un état qui survivrait dans le cache de préfixe mémoire.
+    // The computation reads the flag before any snapshot request. Removing it must not
+    // launder a state that would survive in the in-memory prefix cache.
     let (active, _) = flags
         .iter()
         .find(|(flag, _)| std::env::var_os(flag).is_some())
@@ -917,7 +917,7 @@ fn diagnostic_ablations_disable_reads_writes_and_hashing() {
         Some(canonical.as_str())
     );
     let sources = SnapshotSources::capture(std::iter::from_fn(|| -> Option<&Path> {
-        panic!("aucune lecture source sous ablation");
+        panic!("no source read under ablation");
     }));
     assert!(sources.0.unwrap().is_err());
     let (model, request) = fixture(&root.join("snapshots"));
@@ -955,8 +955,8 @@ fn late_moe_ablation_refuses_an_existing_snapshot() {
             assert!(model.snapshot_request(&[0, 1], Ar).unwrap().is_none());
             model.snapshot_save(&request, &cache, &state, None, None);
             assert_eq!(std::fs::read(&manifest).unwrap(), previous);
-            // Le préfixe peuplé avant l'ablation est réutilisable en mémoire,
-            // mais ne doit plus pouvoir être publié après retrait du flag.
+            // The prefix populated before the ablation is reusable in memory,
+            // but must no longer be publishable after the flag is removed.
             assert!(!model.prefix_cache.lock().unwrap().entries.is_empty());
             std::fs::remove_dir_all(request.as_ref().unwrap().root.clone()).unwrap();
             model.prefill_cache_state(&[0, 1]).unwrap();
@@ -983,12 +983,12 @@ fn missing_entry_is_absent_but_missing_blob_is_refused() {
     );
     if std::env::var_os("SARAGOSSA_SNAPSHOT_TEST_CHILD").is_none() {
         assert_eq!(
-            log.matches("state_snapshot absent mode=ar tokens=2")
+            log.matches("state_snapshot missing mode=ar tokens=2")
                 .count(),
             1,
             "{log}"
         );
-        assert!(log.contains("state_snapshot refusé : I/O"), "{log}");
+        assert!(log.contains("state_snapshot refused: I/O"), "{log}");
     }
 }
 
@@ -1016,8 +1016,8 @@ fn warmup_skips_snapshots_and_restores_scope_after_error() {
                 let (cache, state) = model.prefill_cache_state(&prompt)?;
                 model.snapshot_save(&request, &cache, &state, None, None);
                 assert!(!entry.exists());
-                // L'erreur doit aussi restaurer la portée du vrai prompt.
-                Err(invalid("fin de chauffe synthétique"))
+                // The error must also restore the scope of the real prompt.
+                Err(invalid("synthetic warm-up end"))
             };
             assert!(warmup().is_err());
             assert!(!state_snapshot_warmup());
@@ -1067,14 +1067,14 @@ fn unwritable_snapshot_keeps_generation_without_manifest() {
             assert_eq!(generated.unwrap().tokens, baseline);
             assert!(!request.root.join("manifest.json").exists());
             assert_eq!(std::fs::read_dir(&request.root).unwrap().count(), 0);
-            // Échec tardif du renommage, après écriture des blobs : même garantie.
+            // Late rename failure, after the blobs are written: same guarantee.
             std::fs::create_dir(request.root.join("manifest.json")).unwrap();
             assert_eq!(generate().unwrap().tokens, baseline);
             assert_eq!(std::fs::read_dir(&request.root).unwrap().count(), 1);
         },
     );
     if std::env::var_os("SARAGOSSA_SNAPSHOT_TEST_CHILD").is_none() {
-        assert_eq!(log.matches("; sans écriture").count(), 2, "{log}");
+        assert_eq!(log.matches("; no write").count(), 2, "{log}");
     }
 }
 
@@ -1154,8 +1154,8 @@ fn vision_snapshot_rejects_position_context_forged_into_text_key() -> Result<()>
     let path = dir.path().join("manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    // Sans média terminé, la clé reste celle du texte. Un contexte ajouté
-    // ne doit pas permettre d'y faire passer un delta pourtant cohérent.
+    // Without a finished media, the key stays that of the text. An added context
+    // must not let a consistent delta pass for it.
     manifest["vision_positions"] = serde_json::json!({
         "rows": [[5, 5, 5], [6, 6, 6]], "media": []
     });
@@ -1203,7 +1203,7 @@ fn vision_snapshot_resume_before_and_after_image_keeps_decode_logits() -> Result
         for token in [2, 3, 4, 5, 6, 1, 2, 0, 4, 3, 1, 5, 6, 1, 0, 2] {
             let left = model.next_logits_cached(&mut expected, token)?;
             let right = model.next_logits_cached(&mut restored, token)?;
-            assert_eq!(left.data(), right.data(), "frontière {boundary}");
+            assert_eq!(left.data(), right.data(), "boundary {boundary}");
             assert_eq!(expected.current_pos()?, restored.current_pos()?);
         }
     }
@@ -1214,12 +1214,12 @@ fn vision_snapshot_resume_before_and_after_image_keeps_decode_logits() -> Result
 fn vision_snapshot_before_first_image_resets_delta_and_resumes_text() -> Result<()> {
     use crate::vision::prompt::{MediaSpan, VisionPositions};
 
-    let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+    let dir = tempfile::tempdir().expect("invariant: temporary directory");
     let (model, request) = fixture(dir.path());
     let (mut cache, state) = model.prefill_cache_state(&[0, 1])?;
     let mut expected = cache.clone();
-    // Le KV ne contient que le préfixe texte ; le contexte et son delta
-    // décrivent encore le prompt complet, dont l'image commence après lui.
+    // The KV only holds the text prefix; the context and its delta
+    // still describe the full prompt, whose image starts after it.
     cache.vision_positions = Some(VisionPositions {
         rows: vec![[0; 3], [1; 3], [2; 3], [2, 2, 3], [2, 3, 2], [2, 3, 3]],
         media: vec![MediaSpan {
@@ -1231,7 +1231,7 @@ fn vision_snapshot_before_first_image_resets_delta_and_resumes_text() -> Result<
     cache.rope_delta = -2;
     model.snapshot_save(&request, &cache, &state, None, None);
     let mut restored = model
-        .snapshot_read(request.as_ref().expect("invariant: requête"))?
+        .snapshot_read(request.as_ref().expect("invariant: request"))?
         .cache;
     assert_eq!(restored.position(), 2);
     assert_eq!(restored.rope_delta, 0);

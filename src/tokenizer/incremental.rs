@@ -1,4 +1,4 @@
-//! Qualification conservatrice du DecodeStream de tokenizers.
+//! Conservative qualification of the tokenizers DecodeStream.
 
 use super::RustTokenizer;
 use crate::{InferError, Result};
@@ -7,13 +7,13 @@ use tokenizers::{
     pre_tokenizers::PreTokenizerWrapper, processors::PostProcessorWrapper, DecodeStream,
 };
 
-/// Flux ByteLevel exact. Les caractères encodés représentent des octets ; leur
-/// concaténation puis `from_utf8_lossy` est le décodage complet. Un delta ne
-/// finissant pas par U+FFFD ferme une frontière stable. Aucun cleanup ni règle
-/// d'espace de tête ne s'applique à cette famille de décodeurs.
-/// Les added tokens ordinaires passent aussi par ByteLevel : si un caractère
-/// sort de son alphabet, le token entier contribue ses octets UTF-8 bruts.
-/// Cette règle reste locale au token et conserve les mêmes frontières stables.
+/// Exact ByteLevel stream. Encoded characters represent bytes; their
+/// concatenation then `from_utf8_lossy` is the full decoding. A delta not
+/// ending in U+FFFD closes a stable boundary. No cleanup or leading-space
+/// rule applies to this decoder family.
+/// Ordinary added tokens also go through ByteLevel: if a character
+/// falls outside its alphabet, the whole token contributes its raw UTF-8 bytes.
+/// This rule stays local to the token and keeps the same stable boundaries.
 pub struct ByteLevelDecodeStream<'a> {
     tokenizer: &'a RustTokenizer,
     stream: DecodeStream<
@@ -45,13 +45,13 @@ pub(super) fn new(
 }
 
 impl ByteLevelDecodeStream<'_> {
-    /// Renvoie le nouveau texte stable, sans les octets UTF-8 encore incomplets.
+    /// Returns the new stable text, without the still-incomplete UTF-8 bytes.
     ///
     /// # Errors
-    /// Propage une erreur ou une divergence du préfixe de DecodeStream.
+    /// Propagates a DecodeStream prefix error or divergence.
     pub fn step(&mut self, id: u32) -> Result<Option<String>> {
-        // Les ids absents et les spéciaux ignorés ne contribuent aucun octet.
-        // Les retirer évite de faire croître la fenêtre sur une suite d'EOS.
+        // Missing ids and ignored special tokens contribute no bytes.
+        // Removing them avoids growing the window on a run of EOS.
         let Some(token) = self.tokenizer.inner.id_to_token(id) else {
             return Ok(None);
         };
@@ -78,17 +78,17 @@ impl ByteLevelDecodeStream<'_> {
         Ok(delta)
     }
 
-    /// Snapshot de la seule queue retenue : permet de trouver un stop même
-    /// lorsque le dernier token se termine par un fragment UTF-8 ou U+FFFD.
+    /// Snapshot of the retained tail only: finds a stop even
+    /// when the last token ends with a UTF-8 fragment or U+FFFD.
     ///
     /// # Errors
-    /// Propage les erreurs de décodage de la fenêtre.
+    /// Propagates window decoding errors.
     pub fn pending_text(&self) -> Result<String> {
         self.tokenizer
             .decode(&self.pending, self.skip_special_tokens)
     }
 
-    /// Taille de la queue, pour borner le travail avant un repli complet compté.
+    /// Tail size, to bound the work before a counted full fallback.
     #[must_use]
     pub fn pending_tokens(&self) -> usize {
         self.pending.len()

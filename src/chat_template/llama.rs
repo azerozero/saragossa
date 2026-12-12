@@ -1,12 +1,12 @@
-//! Templates de chat Llama 3.1+ et Mistral Instruct v0.3, sans outils.
+//! Llama 3.1+ and Mistral Instruct v0.3 chat templates, without tools.
 
 use super::{ChatTemplateMessage, TemplateError};
 
-/// BOS littéral Llama 3, rendu comme `{{ bos_token }}` du template HF.
+/// Literal Llama 3 BOS, rendered like `{{ bos_token }}` in the HF template.
 pub const LLAMA3_BOS: &str = "<|begin_of_text|>";
 /// Fin de tour Llama 3.
 pub const LLAMA3_EOT: &str = "<|eot_id|>";
-/// Fin de message avec appel d'outil Llama 3.1+.
+/// End of message with a Llama 3.1+ tool call.
 pub const LLAMA3_EOM: &str = "<|eom_id|>";
 
 fn header(out: &mut String, role: &str) {
@@ -15,15 +15,15 @@ fn header(out: &mut String, role: &str) {
     out.push_str("<|end_header_id|>\n\n");
 }
 
-/// Rend des messages au format chat Llama 3.1 / 3.2 / 3.3 sans outils.
+/// Renders messages in the Llama 3.1 / 3.2 / 3.3 chat format without tools.
 ///
-/// Suit le template HF : BOS littéral, bloc système toujours présent avec les
-/// dates (`date` remplace `strftime_now("%d %b %Y")`), contenus trimmés.
+/// Follows the HF template: literal BOS, system block always present with the
+/// dates (`date` replaces `strftime_now("%d %b %Y")`), trimmed contents.
 ///
 /// # Errors
 ///
-/// Refuse un rôle autre que `system` en tête, `user` ou `assistant` : les
-/// tours d'outils (`tool`, `ipython`) ne sont pas rendus ici.
+/// Rejects any role other than a leading `system`, `user` or `assistant`: tool
+/// turns (`tool`, `ipython`) are not rendered here.
 pub fn render_llama3_chat(
     messages: &[ChatTemplateMessage],
     add_generation_prompt: bool,
@@ -57,20 +57,20 @@ pub fn render_llama3_chat(
     Ok(out)
 }
 
-/// Date figée par défaut des templates Llama 3.1 et 3.3.
+/// Default fixed date of the Llama 3.1 and 3.3 templates.
 pub const LLAMA3_FIXED_DATE: &str = "26 Jul 2024";
 
-/// Date du jour au format `%d %b %Y` (UTC), celle de `strftime_now` du template.
+/// Today's date in `%d %b %Y` format (UTC), what the template's `strftime_now` returns.
 ///
-/// NOTE: transformers lit l'heure locale ; l'écart ne porte que sur l'heure
-/// autour de minuit.
+/// NOTE: transformers reads local time; the difference only matters for the
+/// hours around midnight.
 #[must_use]
 pub fn llama3_today() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    // Algorithme civil_from_days de Howard Hinnant (calendrier grégorien proleptique).
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -87,15 +87,16 @@ pub fn llama3_today() -> String {
     format!("{day:02} {month} {year}")
 }
 
-/// Rend des messages au format Mistral Instruct v0.3 sans outils.
+/// Renders messages in the Mistral Instruct v0.3 format without tools.
 ///
-/// Suit le template HF : `<s>` littéral, `[INST] …[/INST]`, message système
-/// optionnel préfixé au dernier message, s'il est user (`loop.last` : sinon il disparaît), réponses ` …</s>` trimmées. Le
-/// template n'a pas de prompt de génération : le dernier `[/INST]` en tient lieu.
+/// Follows the HF template: literal `<s>`, `[INST] …[/INST]`, optional system
+/// message prefixed to the last message if it is a user message (`loop.last`:
+/// otherwise it disappears), trimmed ` …</s>` replies. The template has no
+/// generation prompt: the last `[/INST]` serves as one.
 ///
 /// # Errors
 ///
-/// Refuse une alternance user/assistant rompue et tout rôle d'outil.
+/// Rejects a broken user/assistant alternation and any tool role.
 pub fn render_mistral_chat(messages: &[ChatTemplateMessage]) -> Result<String, TemplateError> {
     let (system, turns) = match messages.split_first() {
         Some((first, rest)) if first.role == "system" => (first.content.as_deref(), rest),
@@ -131,20 +132,20 @@ pub fn render_mistral_chat(messages: &[ChatTemplateMessage]) -> Result<String, T
     Ok(out)
 }
 
-/// Rend le prompt de génération d'un Llama 3.x ou d'un Mistral, `None` pour
-/// une autre famille. Point d'entrée commun du CLI, du REPL et de `serve`.
+/// Renders the generation prompt of a Llama 3.x or a Mistral, `None` for
+/// another family. Shared entry point of the CLI, the REPL and `serve`.
 ///
 /// # Errors
 ///
-/// Propage les refus de rôle et d'alternance des deux templates.
+/// Propagates the role and alternation rejections of both templates.
 pub fn render_llama_or_mistral_chat(
     config: &crate::ModelConfig,
     messages: &[ChatTemplateMessage],
 ) -> Option<Result<String, TemplateError>> {
     if config.is_llama() {
-        // NOTE: Llama 3.1/3.3 figent `date_string` à « 26 Jul 2024 » ; seul 3.2 appelle
-        // `strftime_now`. La config ne porte pas la version : le facteur de scaling
-        // llama3 (32 pour 3.2 1B/3B, 8 pour 3.1/3.3) la distingue.
+        // NOTE: Llama 3.1/3.3 fix `date_string` to "26 Jul 2024"; only 3.2 calls
+        // `strftime_now`. The config does not carry the version: the llama3
+        // scaling factor (32 for 3.2 1B/3B, 8 for 3.1/3.3) tells them apart.
         let date = if config
             .rope_llama3_scaling()
             .is_some_and(|scaling| scaling.factor == 32.0)
@@ -176,7 +177,7 @@ mod tests {
             true,
             "26 Jul 2024",
         )
-        .expect("invariant: rôles valides");
+        .expect("invariant: valid roles");
         assert_eq!(
             rendered,
             "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n\
@@ -200,7 +201,7 @@ mod tests {
         ])
         .expect("invariant: alternance valide");
         assert_eq!(rendered, "<s>[INST] A[/INST] B</s>[INST] Sys\n\nC[/INST]");
-        // `loop.last` : sans dernier tour user, le système disparaît du rendu.
+        // `loop.last`: without a final user turn, the system message disappears from the output.
         assert_eq!(
             render_mistral_chat(&[
                 msg("system", "Sys"),
@@ -243,7 +244,7 @@ mod tests {
         let render = |factor| {
             render_llama_or_mistral_chat(&config(factor), &[msg("user", "A")])
                 .expect("invariant: famille Llama")
-                .expect("invariant: rôles valides")
+                .expect("invariant: valid roles")
         };
         assert!(render(8.0).contains("Today Date: 26 Jul 2024"));
         assert!(!render(32.0).contains("Today Date: 26 Jul 2024"));

@@ -1,4 +1,4 @@
-//! Choix de kernels résolus sans device et conservés par chaque executor.
+//! Kernel choices resolved without a device and kept by each executor.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -20,7 +20,7 @@ impl KernelOptProfile {
     }
 }
 
-/// Profil immuable, incluant les surcharges et kill-switches du démarrage.
+/// Immutable profile, including the startup overrides and kill-switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelProfile {
     pub(crate) qmv_u8_tg128: bool,
@@ -41,7 +41,7 @@ pub struct KernelProfile {
 }
 
 impl KernelProfile {
-    /// Résout le preset du modèle avec priorité aux surcharges du démarrage.
+    /// Resolves the model preset, with startup overrides taking priority.
     #[must_use]
     pub fn for_model_dir(model_dir: &Path) -> Self {
         environment().for_model_dir(model_dir)
@@ -141,7 +141,7 @@ impl KernelEnvironment {
                 KernelOptProfile::ExploreFused,
             ]
             .map(|profile| KernelProfile::resolve(profile, &read)),
-            // Une valeur vide, inconnue ou non UTF-8 bloque aussi le preset modèle.
+            // An empty, unknown or non-UTF-8 value also blocks the model preset.
             explicit: profile_present.then(|| {
                 KernelOptProfile::parse(&read("SARAGOSSA_RUST_OPT_PROFILE").unwrap_or_default())
             }),
@@ -165,7 +165,7 @@ impl KernelEnvironment {
 }
 
 fn environment() -> &'static KernelEnvironment {
-    // Seules les surcharges sont globales : aucun modèle ne peut changer les suivantes.
+    // Only the overrides are global: no model can change the following ones.
     static ENVIRONMENT: OnceLock<KernelEnvironment> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| {
         KernelEnvironment::capture(
@@ -175,9 +175,9 @@ fn environment() -> &'static KernelEnvironment {
     })
 }
 
-/// Fige les surcharges de kernels avant de lancer les threads du moteur.
-/// Les consommateurs de la bibliothèque peuvent appeler cette fonction au démarrage ;
-/// à défaut, le premier profil résolu capture l'environnement, sans le modifier.
+/// Freezes the kernel overrides before the engine threads start.
+/// Library consumers can call this function at startup;
+/// otherwise the first resolved profile captures the environment without changing it.
 pub fn initialize_kernel_environment() {
     let _ = environment();
 }
@@ -203,9 +203,9 @@ fn profile_bool_default(profile: KernelOptProfile, name: &str, default: bool) ->
     }
 }
 
-// Ces flags u8 sont des choix de preset, pas des défauts indépendants : le
-// preset Default reste OFF en prod, et l'env explicite garde la priorité pour
-// les mesures/explorations.
+// These u8 flags are preset choices, not independent defaults: the
+// Default preset stays OFF in prod, and an explicit env keeps priority for
+// measurements and exploration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct U8KernelPresetDefaults {
     fused_gate_up: bool,
@@ -323,7 +323,7 @@ mod tests {
                 );
             }
         }
-        // La présence non UTF-8 empêchait déjà l'application du preset automatique.
+        // A non-UTF-8 presence already prevented the automatic preset from applying.
         let env = KernelEnvironment::capture(|_| None, true);
         assert_eq!(
             env.for_model_dir(Path::new(MODEL_A)),

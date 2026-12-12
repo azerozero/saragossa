@@ -1,4 +1,4 @@
-//! Prétraitement et encodeur ViT CPU Qwen, entrée interne pour les embeddings exportés.
+//! Qwen preprocessing and CPU ViT encoder, internal input for the exported embeddings.
 
 #[cfg(feature = "vision")]
 pub mod encoder;

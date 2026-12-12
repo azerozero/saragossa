@@ -1,8 +1,8 @@
-//! Décisions par couche figées au chargement, sans valider les poids.
+//! Per-layer decisions frozen at load time, without validating the weights.
 //!
-//! Les dimensions absentes restent optionnelles : l'assemblage garde son
-//! inférence depuis Q et les chemins résidents produisent leurs erreurs au
-//! même endroit qu'avant. Les classifications assemblée/résidente sont distinctes.
+//! Missing dimensions stay optional: assembly keeps its
+//! inference from Q and the resident paths produce their errors at the
+//! same place as before. The assembled and resident classifications are distinct.
 
 use super::*;
 use std::fmt;
@@ -15,8 +15,8 @@ pub(crate) struct ModelPlan {
     pub(crate) attention_sinks: bool,
 }
 
-// Le fingerprint ne participe pas à son propre Debug : le hash est celui
-// du plan complet affiché, sans dépendance circulaire ni état provisoire.
+// The fingerprint does not take part in its own Debug: the hash is that
+// of the full plan shown, with no circular dependency or provisional state.
 impl fmt::Debug for ModelPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelPlan")
@@ -70,8 +70,8 @@ pub(crate) struct LayerPlan {
     pub(crate) mixer: MixerPlan,
     pub(crate) resident_full: bool,
     pub(crate) dense_mlp_expected: Option<bool>,
-    // Le résident utilise les dimensions configurées même si l'intervalle
-    // choisit Linear à l'assemblage (configuration Gemma 4 contradictoire).
+    // The resident path uses the configured dimensions even if the interval
+    // picks Linear at assembly (contradictory Gemma 4 configuration).
     pub(crate) resident: FullPlan,
 }
 
@@ -87,7 +87,7 @@ pub(crate) struct FullPlan {
     pub(crate) kv_heads: usize,
     pub(crate) kv_dim: Option<usize>,
     pub(crate) rope_dims: Option<usize>,
-    // None conserve le repli sur le head_dim inféré lors de l'assemblage.
+    // None keeps the fallback on the head_dim inferred during assembly.
     pub(crate) rope_frequency_dim: Option<usize>,
     pub(crate) rope_theta_override: Option<f32>,
     pub(crate) rope_position_scale: Option<f32>,
@@ -102,7 +102,7 @@ pub(crate) struct FullPlan {
     pub(crate) attn_output_gate: bool,
 }
 
-// Ces champs descriptifs participent au Debug même sans lecture par un exécuteur.
+// These descriptive fields take part in Debug even without being read by an executor.
 impl fmt::Debug for FullPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FullPlan")
@@ -133,8 +133,8 @@ impl LayerPlan {
         let kv_heads = resolver.layer_num_key_value_heads(index);
         let gemma_full = resolver.is_gemma4_full_layer(index);
         let gemma_sliding = resolver.is_gemma4_sliding_layer(index);
-        // Résout uniquement le choix d'option ; unwrap_or(head_dim) reste
-        // différé jusqu'à ce que la dimension (configurée ou inférée) existe.
+        // Only resolves the option choice; unwrap_or(head_dim) stays
+        // deferred until the dimension (configured or inferred) exists.
         let rope_dims = if gemma_full {
             config.rope_full_dims
         } else if gemma_sliding {
@@ -182,7 +182,7 @@ impl LayerPlan {
 impl FullPlan {
     pub(crate) fn head_dim(&self) -> Result<usize> {
         self.head_dim
-            .ok_or_else(|| InferError::Dimension("head_dim manquant".to_string()))
+            .ok_or_else(|| InferError::Dimension("head_dim missing".to_string()))
     }
 
     pub(crate) fn rope_dims(&self, head_dim: usize) -> usize {
@@ -197,7 +197,7 @@ impl FullPlan {
     pub(crate) fn kv_dim(&self) -> Result<usize> {
         self.head_dim()?;
         self.kv_dim
-            .ok_or_else(|| InferError::Dimension("kv_dim résident déborde".to_string()))
+            .ok_or_else(|| InferError::Dimension("resident kv_dim overflows".to_string()))
     }
 
     #[cfg(gpu_metal)]
@@ -215,7 +215,7 @@ impl FullPlan {
             kv_heads: self.kv_heads,
             head_dim,
             attn_scalar: self.query_pre_attn_scalar.unwrap_or(head_dim as f32),
-            // NoPE garde la QK-RMSNorm du kernel fusionné et saute la rotation.
+            // NoPE keeps the fused kernel's QK-RMSNorm and skips the rotation.
             rope_dims: if self.no_rope {
                 0
             } else {
@@ -231,8 +231,8 @@ impl FullPlan {
     }
 }
 
-// Résolveur transitoire au chargement : les corps historiques restent ici
-// pour conserver exactement leurs gardes, priorités et replis.
+// Transitional resolver at load time: the historical bodies stay here
+// to keep their guards, priorities and fallbacks exactly.
 struct LayerResolver<'a>(&'a CausalDecoderConfig);
 impl Deref for LayerResolver<'_> {
     type Target = CausalDecoderConfig;
@@ -246,10 +246,10 @@ impl LayerResolver<'_> {
     }
 
     fn is_gemma4_full_layer(&self, layer_index: usize) -> bool {
-        // GARDE: `full_attention` est aussi un type de couche de qwen3_5_moe
-        // (Qwen3.5/3.6 hybride). Sans le drapeau `is_gemma4`, on traitait ces
-        // couches comme Gemma → RoPE pleine (`rope_dims = head_dim`) au lieu du
-        // RoPE partiel correct, corrompant Q/K et donc l'attention.
+        // GUARD: `full_attention` is also a layer type of qwen3_5_moe
+        // (hybrid Qwen3.5/3.6). Without the `is_gemma4` flag, these
+        // layers were treated as Gemma, giving full RoPE (`rope_dims = head_dim`) instead of the
+        // correct partial RoPE, corrupting Q/K and therefore the attention.
         self.is_gemma4 && self.layer_kind(layer_index) == Some("full_attention")
     }
 
@@ -272,15 +272,15 @@ impl LayerResolver<'_> {
         }
     }
 
-    /// Indique si une couche est locale (sliding-window) dans le motif Gemma 3.
+    /// Tells whether a layer is local (sliding-window) in the Gemma 3 pattern.
     ///
-    /// Gemma 3 alterne couches locales et globales : une couche globale toutes
-    /// les `sliding_window_pattern` couches (la `pattern`-ième), locales sinon.
-    /// Sans motif déclaré, aucune couche n'est locale.
+    /// Gemma 3 alternates local and global layers: one global layer every
+    /// `sliding_window_pattern` layers (the `pattern`-th), local otherwise.
+    /// Without a declared pattern, no layer is local.
     fn is_local_sliding_layer(&self, layer_index: usize) -> bool {
         if !self.layer_types.is_empty() {
-            // NOTE: Hors Gemma 2/3, l'étiquette suffit (flint) ; Gemma 4 passe
-            // par la même étiquette. Seul Gemma 3 garde son motif historique.
+            // NOTE: Outside Gemma 2/3, the label is enough (flint); Gemma 4 goes
+            // through the same label. Only Gemma 3 keeps its historical pattern.
             return (self.is_gemma4 || self.sliding_from_layer_types)
                 && self.layer_kind(layer_index) == Some("sliding_attention");
         }
@@ -296,7 +296,7 @@ impl LayerResolver<'_> {
         } else {
             self.head_dim
         };
-        head_dim.ok_or_else(|| InferError::Dimension("head_dim manquant".to_string()))
+        head_dim.ok_or_else(|| InferError::Dimension("head_dim missing".to_string()))
     }
 
     fn layer_num_key_value_heads(&self, layer_index: usize) -> usize {
@@ -308,16 +308,16 @@ impl LayerResolver<'_> {
         }
     }
 
-    /// Indique si la couche saute le RoPE (NoPE) en gardant la QK-RMSNorm.
+    /// Tells whether the layer skips RoPE (NoPE) while keeping the QK-RMSNorm.
     fn is_no_rope_layer(&self, layer_index: usize) -> bool {
         self.no_rope_layers.contains(&layer_index)
     }
 
-    /// Renvoie la base RoPE locale d'une couche Gemma 3, ou `None` (base globale).
+    /// Returns the local RoPE base of a Gemma 3 layer, or `None` (global base).
     ///
-    /// Les couches locales utilisent `rope_local_base_freq`, les globales
-    /// `rope_theta`. Hors Gemma 3 renvoie `None` → la base unique `rope_theta`
-    /// s'applique (byte-identique).
+    /// Local layers use `rope_local_base_freq`, global ones
+    /// `rope_theta`. Outside Gemma 3 it returns `None` and the single `rope_theta` base
+    /// applies (byte-identical).
     fn layer_rope_theta_override(&self, layer_index: usize) -> Option<f32> {
         if self.is_gemma4_full_layer(layer_index) {
             return self.rope_full_base_freq.or(self.rope_theta);
@@ -326,22 +326,22 @@ impl LayerResolver<'_> {
             .filter(|_| self.is_local_sliding_layer(layer_index))
     }
 
-    /// Renvoie la fenêtre d'attention d'une couche locale Gemma 3, ou `None`.
+    /// Returns the attention window of a local Gemma 3 layer, or `None`.
     ///
-    /// Seules les couches locales du motif `sliding_window_pattern` masquent
-    /// leur attention aux `sliding_window` derniers tokens ; les couches
-    /// globales (et tous les modèles non-Gemma) attendent sur tout le contexte.
+    /// Only the local layers of the `sliding_window_pattern` pattern restrict
+    /// their attention to the last `sliding_window` tokens; global layers
+    /// (and all non-Gemma models) attend over the whole context.
     fn layer_sliding_window(&self, layer_index: usize) -> Option<usize> {
         self.sliding_window
             .filter(|window| *window > 0 && self.is_local_sliding_layer(layer_index))
     }
 
-    /// Renvoie l'échelle des positions RoPE d'une couche, ou `None` (positions brutes).
+    /// Returns the RoPE position scale of a layer, or `None` (raw positions).
     ///
-    /// Gemma 3 ≥4B n'étire que les couches globales (linear ×8) : les couches
-    /// locales du motif sliding gardent leurs positions brutes sur
-    /// `rope_local_base_freq`, comme `initialize_rope` de mlx_lm. Sans motif
-    /// sliding (linear historique type Llama 2), l'échelle s'applique partout.
+    /// Gemma 3 >=4B only stretches the global layers (linear x8): the local
+    /// layers of the sliding pattern keep their raw positions on
+    /// `rope_local_base_freq`, like `initialize_rope` of mlx_lm. Without a sliding
+    /// pattern (historical linear, Llama 2 style), the scale applies everywhere.
     fn layer_rope_position_scale(&self, layer_index: usize) -> Option<f32> {
         if !self.layer_types.is_empty() {
             return None;
@@ -351,18 +351,18 @@ impl LayerResolver<'_> {
     }
 }
 
-/// Vue du chargeur : les anciennes étiquettes Gemma n'avaient pas de garde
-/// familiale. Elle reste distincte de la vue du décodeur, y compris pour les
-/// replis de dimensions et de facteur RoPE.
+/// Loader view: the old Gemma labels had no family guard.
+/// It stays distinct from the decoder view, including for the
+/// dimension and RoPE factor fallbacks.
 #[derive(Clone, Copy)]
 pub(crate) struct LoaderLayerPlan {
     pub(crate) full: bool,
     fields: LoaderLayerFields,
 }
 
-/// Champs communs aux façades publiques et au plan du chargeur.
-/// Leur construction ne calcule ni l'intervalle d'attention ni la division
-/// de repli, pour conserver les accès historiques même hors plage.
+/// Fields shared by the public facades and the loader plan.
+/// Their construction computes neither the attention interval nor the fallback
+/// division, to keep the historical accesses even out of range.
 #[derive(Clone, Copy)]
 pub(crate) struct LoaderLayerFields {
     pub(crate) gemma_full: bool,
@@ -375,7 +375,7 @@ pub(crate) struct LoaderLayerFields {
     rope_factor: Option<f32>,
 }
 
-// Ces champs descriptifs participent au Debug même sans lecture par un exécuteur.
+// These descriptive fields take part in Debug even without being read by an executor.
 impl fmt::Debug for LoaderLayerPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoaderLayerPlan")
@@ -452,7 +452,7 @@ impl LoaderLayerFields {
     }
 
     pub(crate) fn head_dim(&self) -> usize {
-        // Conserve le repli au point d'usage : decoder_specs ne le demandait pas.
+        // Keeps the fallback at the point of use: decoder_specs did not ask for it.
         self.head_dim
             .unwrap_or_else(|| self.hidden_size / self.num_attention_heads)
     }

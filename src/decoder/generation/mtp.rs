@@ -1,7 +1,7 @@
-//! Orchestration MTP : préfill, cycles fusionnés et vérification générale.
+//! MTP orchestration: prefill, fused cycles and general verification.
 //!
-//! Les gardes de requête et le streaming final vivent dans la boucle centrale.
-//! Les helpers conservent l'ordre des calculs et des tirages du sampler.
+//! Request guards and the final streaming live in the central loop.
+//! The helpers keep the order of the computations and of the sampler draws.
 
 use super::*;
 
@@ -20,14 +20,14 @@ struct MtpPrefill {
     early_stop: bool,
 }
 
-/// État committé transmis d'un cycle au suivant, y compris les baux GPU.
+/// Committed state passed from one cycle to the next, GPU leases included.
 struct MtpDecodeState {
     #[cfg(gpu_metal)]
     profile_mtp_steps: bool,
     #[cfg(gpu_metal)]
     mtp_step_profile: MtpStepProfile,
     depth_ctl: AdaptiveDepthController,
-    // Garder les baux de l'état final avant les caches dans l'ordre de Drop.
+    // Keep the final state's leases before the caches in Drop order.
     final_state: MtpFinalState,
     stats: SpeculativeStats,
     generated: Vec<usize>,
@@ -38,7 +38,7 @@ struct MtpDecodeState {
     sampler: DeterministicSampler,
 }
 
-/// Plan immuable d'un cycle ; aucun tirage ni calcul de tenseur ici.
+/// Immutable plan of a cycle; no draw or tensor computation here.
 struct MtpCycle<'a> {
     primary: usize,
     history_offset: usize,
@@ -73,14 +73,14 @@ impl MtpDecodeState {
         options: &GenerationOptions,
         on_token: &mut impl FnMut(usize) -> bool,
     ) {
-        // Sorties de boucle sans repasser par le balayage de tête (limite de
-        // sortie, primaire) : même troncature avant le flush.
+        // Loop exits that skip the head sweep (output limit,
+        // primary): same truncation before the flush.
         if let Some(end) = first_stop_end(&self.generated, stop_scanned, &options.stop_sequences) {
             self.generated.truncate(end + 1);
         }
-        // Flush final : émet les derniers tokens committés non encore streamés.
-        // Un arrêt par stop sequence le garde ; seule l'annulation par le
-        // callback le saute.
+        // Final flush: emits the last committed tokens not yet streamed.
+        // A stop-sequence stop keeps it; only cancellation by the
+        // callback skips it.
         if !stop_streaming {
             while emitted < self.generated.len() {
                 let committed = self.generated[emitted];
@@ -91,8 +91,8 @@ impl MtpDecodeState {
                 }
             }
         }
-        // Annulation par le callback : la sortie s'arrête au dernier token
-        // émis (sortie et usage identiques au flux, comme l'AR et DFlash).
+        // Cancellation by the callback: the output stops at the last token
+        // emitted (output and usage identical to the stream, like AR and DFlash).
         if stop_streaming {
             self.generated.truncate(emitted);
         }
@@ -110,17 +110,17 @@ impl CausalDecoder {
     ) -> Result<SpeculativeOutput> {
         if self.mtp.is_none() {
             return Err(InferError::Config(
-                "decode MTP demandé sans sidecar MTP chargé".to_string(),
+                "MTP decode requested without a loaded MTP sidecar".to_string(),
             ));
         }
         if max_draft_tokens == 0 {
             return Err(InferError::Config(
-                "mesure MTP B.5 sans draft token".to_string(),
+                "MTP B.5 measurement without draft token".to_string(),
             ));
         }
         self.ensure_speculative_cache_snapshot_supported()?;
         if prompt.is_empty() {
-            return Err(InferError::Dimension("prompt token vide".to_string()));
+            return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         if max_new_tokens == 0 {
             return Ok(SpeculativeOutput {
@@ -129,18 +129,18 @@ impl CausalDecoder {
                 loop_duration: Duration::default(),
             });
         }
-        // Historique MTP selon la longueur du prompt (fresh court, committed long),
-        // lu par `mtp_fresh_cache_enabled` jusqu'à la fin de cette génération.
+        // MTP history by prompt length (short fresh, long committed),
+        // read by `mtp_fresh_cache_enabled` until the end of this generation.
         #[cfg(gpu_metal)]
         let _mtp_history = crate::runtime_flags::MtpHistoryForPrompt::enter(prompt.len());
-        // Un draft plus long que la génération restante est inutile et dépasserait
-        // la capacité résidente (`draft_indices`, dimensionnée sur `max_new_tokens`).
+        // A draft longer than the remaining generation is useless and would exceed
+        // the resident capacity (`draft_indices`, sized on `max_new_tokens`).
         let max_draft_tokens = max_draft_tokens.min(max_new_tokens);
-        // Lookup n-grammes : drafts sans tête MTP quand le suffixe courant s'est
-        // déjà vu. Défaut selon l'historique choisi ci-dessus (committed : 8,
-        // fresh : 0), cf. `mtp_lookup_draft_tokens`.
-        // Greedy seulement : une proposition du lookup n'a pas de distribution de
-        // draft, et la vérification avec température l'exige.
+        // N-gram lookup: drafts without an MTP head when the current suffix has
+        // been seen before. Default depends on the history chosen above (committed: 8,
+        // fresh: 0), see `mtp_lookup_draft_tokens`.
+        // Greedy only: a lookup proposal has no draft distribution,
+        // and verification with temperature requires one.
         let lookup_draft = if options.temperature > f32::EPSILON {
             0
         } else {
@@ -169,7 +169,7 @@ impl CausalDecoder {
         )?;
         let resident_mtp_history_len = mtp_history_cache.as_ref().map_or(0, LayerKvCache::len);
         if early_stop {
-            // L'appelant a refusé la suite dès le premier token, déjà émis.
+            // The caller refused to continue from the first token, already emitted.
             return Ok(SpeculativeOutput {
                 tokens: first_token.into_iter().collect(),
                 stats: SpeculativeStats {
@@ -184,8 +184,8 @@ impl CausalDecoder {
             None => self.sample_token_from_state(&final_state, options, &mut sampler)?,
         };
         let generated = Vec::with_capacity(max_new_tokens);
-        // Streaming : `emitted` = nb de tokens déjà passés à `on_token` ; émis en
-        // tête d'itération pour capturer tous les chemins de commit (dont `continue`).
+        // Streaming: `emitted` = number of tokens already passed to `on_token`; emitted at
+        // the top of the iteration to catch every commit path (including `continue`).
         let mut emitted = 0usize;
         let mut stop_streaming = false;
         let mut stats = SpeculativeStats {
@@ -194,19 +194,19 @@ impl CausalDecoder {
         };
         stats.proposed_by_position.resize(draft_headroom, 0);
         stats.accepted_by_position.resize(draft_headroom, 0);
-        // Profondeur de draft adaptative. Quand OFF, `step_depth` vaut toujours
-        // `max_draft_tokens`. Le contrôleur ne décide QUE de la profondeur ; le
-        // vérifieur trunk exact garantit l'identité au bit. Défaut : fixe en
-        // greedy dense avec historique committed (cycle D2 fusionné, mesuré
-        // plus rapide), adaptatif ailleurs (cf. `mtp_adaptive_depth_override`).
+        // Adaptive draft depth. When OFF, `step_depth` is always
+        // `max_draft_tokens`. The controller decides ONLY the depth; the
+        // exact trunk verifier guarantees bit identity. Default: fixed in
+        // dense greedy with committed history (fused D2 cycle, measured
+        // faster), adaptive elsewhere (see `mtp_adaptive_depth_override`).
         let adaptive_depth = mtp_adaptive_depth_override().unwrap_or(
             options.temperature > f32::EPSILON
                 || !use_committed_mtp_history
                 || self.config.num_experts.is_some(),
         );
         #[cfg(gpu_metal)]
-        // Les baux D1 et les lignes D2 restent vivants jusqu'au cycle suivant.
-        // Seul un repli CPU consomme et matérialise l'état.
+        // The D1 leases and D2 rows stay alive until the next cycle.
+        // Only a CPU fallback consumes and materializes the state.
         let retain_hidden = crate::runtime_flags::mtp_resident_hidden_enabled();
         let final_state = MtpFinalState::Cpu(final_state);
         let depth_ctl = AdaptiveDepthController::new(
@@ -247,11 +247,11 @@ impl CausalDecoder {
         let overlap_stream = crate::runtime_flags::mtp_overlap_stream_enabled();
         let decode_started = Instant::now();
 
-        // Stop sequences : un seul balayage des tokens committés par le tour
-        // précédent, quel que soit le chemin (D1, D2, vérifieur général),
-        // avant toute émission ; les tokens au-delà de la séquence sont retirés.
-        // NOTE: les statistiques comptent le tour entier, y compris les drafts
-        // acceptés après la séquence.
+        // Stop sequences: a single sweep of the tokens committed by the
+        // previous turn, whatever the path (D1, D2, general verifier),
+        // before any emission; tokens beyond the sequence are removed.
+        // NOTE: the statistics count the whole turn, including the drafts
+        // accepted after the sequence.
         let mut stop_scanned = 0usize;
         while state.generated.len() < max_new_tokens {
             if let Some(end) =
@@ -294,7 +294,7 @@ impl CausalDecoder {
             if early_emitted && state.generated.len() == 1 {
                 emitted = 1;
             }
-            // Stop sequence terminée par le primaire : pas de draft inutile.
+            // Stop sequence completed by the primary: no useless draft.
             if state.generated.len() >= max_new_tokens
                 || generated_matches_stop_sequence(&state.generated, &options.stop_sequences)
             {
@@ -306,8 +306,8 @@ impl CausalDecoder {
             } else {
                 0
             };
-            // Profondeur de ce pas : `max_draft_tokens` (fixe) ou choisie par le
-            // contrôleur adaptatif, bornée par les tokens restants.
+            // Depth of this step: `max_draft_tokens` (fixed) or chosen by the
+            // adaptive controller, bounded by the remaining tokens.
             let step_depth = if adaptive_depth {
                 state
                     .depth_ctl
@@ -383,9 +383,9 @@ impl CausalDecoder {
             }
             let accepted_history_len;
             (state, accepted_history_len) = self.run_mtp_general_step(state, &cycle)?;
-            // Retour d'expérience du chemin général (fallback per-op) : nb de
-            // drafts acceptés à ce pas. Les chemins fused D1/D2 ont déjà `observe`
-            // puis `continue` — ce point n'est atteint que hors fused.
+            // Feedback from the general path (per-op fallback): number of
+            // drafts accepted at this step. The fused D1/D2 paths already `observe`
+            // then `continue`; this point is only reached outside the fused paths.
             match (lookup.as_mut(), cycle.lookup_drafts.as_ref()) {
                 (Some(lookup), Some(found)) => lookup.observe(found.len(), accepted_history_len),
                 _ if adaptive_depth => state.depth_ctl.observe(step_depth, accepted_history_len),
@@ -411,8 +411,8 @@ impl CausalDecoder {
                 .mtp_step_profile
                 .report(state.generated.len(), state.stats.verifications);
         }
-        // Profondeur moyenne effective + état final de l'EMA (diagnostic adaptatif,
-        // hors chemin prod quand le flag est OFF).
+        // Effective mean depth + final EMA state (adaptive diagnostic,
+        // outside the prod path when the flag is OFF).
         if adaptive_depth {
             let summary = state.depth_ctl.summary();
             eprintln!(

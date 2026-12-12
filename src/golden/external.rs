@@ -1,4 +1,4 @@
-//! Lecture stricte des références externes, partagée avec les tests de serve.
+//! Strict reading of external references, shared with the serve tests.
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -14,8 +14,8 @@ pub struct Header {
     pub payload_sha256: String,
 }
 
-/// `SARAGOSSA_GOLDEN_ROOT` juge un checkpoint candidat contre sa propre
-/// référence capturée hors du dépôt, avec les mêmes oracles et tolérances.
+/// `SARAGOSSA_GOLDEN_ROOT` judges a candidate checkpoint against its own
+/// reference captured outside the repository, with the same oracles and tolerances.
 pub fn root() -> PathBuf {
     std::env::var_os("SARAGOSSA_GOLDEN_ROOT")
         .filter(|value| !value.is_empty())
@@ -30,13 +30,13 @@ pub fn read(name: &str) -> TestResult<(Header, Vec<u8>)> {
     let width = match header.dtype.as_str() {
         "f32" => 4,
         "utf8" => 1,
-        other => return Err(format!("dtype externe inconnu: {other}").into()),
+        other => return Err(format!("unknown external dtype: {other}").into()),
     };
     let count = header
         .shape
         .iter()
         .try_fold(width, |n: usize, d| n.checked_mul(*d));
-    assert_eq!(count, Some(bytes.len()), "{name}: taille/shape");
+    assert_eq!(count, Some(bytes.len()), "{name}: size/shape");
     assert_eq!(
         hex(Sha256::digest(&bytes)),
         header.payload_sha256,
@@ -46,7 +46,7 @@ pub fn read(name: &str) -> TestResult<(Header, Vec<u8>)> {
     assert!(header.source["path"]
         .as_str()
         .is_some_and(|p| p.starts_with("${")));
-    // Le snapshot TTS utilise vocab/merges et tokenizer_config, sans tokenizer.json.
+    // The TTS snapshot uses vocab/merges and tokenizer_config, without tokenizer.json.
     let tokenizer = if header.source["sha256"]["tokenizer.json"].is_string() {
         "tokenizer.json"
     } else {
@@ -60,7 +60,7 @@ pub fn read(name: &str) -> TestResult<(Header, Vec<u8>)> {
     }
     assert!(!header.source["versions"]
         .as_object()
-        .ok_or("versions absentes")?
+        .ok_or("versions missing")?
         .is_empty());
     Ok((header, bytes))
 }
@@ -73,19 +73,19 @@ pub fn json<T: DeserializeOwned>(name: &str) -> TestResult<T> {
 
 pub fn check_model(name: &str, path: &Path) -> TestResult {
     let (header, _) = read(name)?;
-    for (file, expected) in header.source["sha256"].as_object().ok_or("SHA absents")? {
+    for (file, expected) in header.source["sha256"].as_object().ok_or("SHA missing")? {
         let digest = hex(Sha256::digest(std::fs::read(path.join(file))?));
         assert_eq!(
             Some(digest.as_str()),
             expected.as_str(),
-            "{name}/{file}: provenance différente"
+            "{name}/{file}: different provenance"
         );
     }
-    // Les captures longues authentifient aussi les poids quantifiés. Lire en
-    // flux évite une allocation de la taille de chaque shard safetensors.
+    // Long captures also authenticate the quantized weights. Streaming the read
+    // avoids an allocation the size of each safetensors shard.
     if let Some(weights) = header.source["weight_sha256"].as_object() {
         use std::io::Read;
-        assert!(!weights.is_empty(), "{name}: empreintes des poids absentes");
+        assert!(!weights.is_empty(), "{name}: weight digests missing");
         let mut buffer = vec![0_u8; 1024 * 1024];
         for (file, expected) in weights {
             let mut input = std::fs::File::open(path.join(file))?;
@@ -100,14 +100,14 @@ pub fn check_model(name: &str, path: &Path) -> TestResult {
             assert_eq!(
                 Some(hex(hash.finalize()).as_str()),
                 expected.as_str(),
-                "{name}/{file}: poids différents"
+                "{name}/{file}: different weights"
             );
         }
     }
     Ok(())
 }
 
-/// Sans assets locaux, saute la comparaison sauf en mode réel obligatoire.
+/// Without local assets, skips the comparison unless real mode is required.
 pub fn local(env: &str) -> TestResult<Option<PathBuf>> {
     local_path(
         env,
@@ -126,8 +126,7 @@ fn local_path(
         .map(PathBuf::from)
         .filter(|path| path.is_dir());
     if path.is_none() {
-        let reason =
-            format!("{env}: répertoire local absent, vide ou introuvable (aucun téléchargement)");
+        let reason = format!("{env}: local directory missing, empty or not found (no download)");
         if required {
             return Err(format!("SARAGOSSA_REQUIRE_REAL_MODELS=1: {reason}").into());
         }
@@ -149,7 +148,7 @@ fn local_assets_skip_or_fail_explicitly() -> TestResult {
         Some(file.into_os_string()),
     ] {
         assert!(local_path("TEST_MODEL", value.clone(), false)?.is_none());
-        let error = local_path("TEST_MODEL", value, true).expect_err("assets absents");
+        let error = local_path("TEST_MODEL", value, true).expect_err("assets missing");
         assert!(error
             .to_string()
             .contains("SARAGOSSA_REQUIRE_REAL_MODELS=1"));
@@ -167,7 +166,7 @@ fn local_assets_skip_or_fail_explicitly() -> TestResult {
     Ok(())
 }
 
-/// Contrôle les identifiants exacts, y compris la disparition d'un écart.
+/// Checks the exact identifiers, including the disappearance of a difference.
 pub fn assert_known_differences(actual: &[String], expected: &[&str]) {
     let mut actual = actual.to_vec();
     actual.sort();
@@ -175,7 +174,7 @@ pub fn assert_known_differences(actual: &[String], expected: &[&str]) {
     expected.sort();
     assert_eq!(
         actual, expected,
-        "écarts modifiés : examiner puis mettre à jour le suivi, jamais les références"
+        "differences changed: investigate, then update the tracking, never the references"
     );
 }
 
@@ -218,12 +217,12 @@ pub fn difference(label: &str, actual: &str, expected: &str) -> Option<String> {
         .position(|(a, b)| a != b)
         .unwrap_or(actual.len().min(expected.len()));
     Some(format!(
-        "{label}: premier octet divergent={offset}, Rust={actual:?}, référence={expected:?}"
+        "{label}: first diverging byte={offset}, Rust={actual:?}, reference={expected:?}"
     ))
 }
 
-/// Hexadécimal minuscule local : ce fichier est aussi inclus par le binaire
-/// `serve`, où `crate::hex` de la bibliothèque n'existe pas.
+/// Local lowercase hexadecimal: this file is also included by the `serve`
+/// binary, where the library's `crate::hex` does not exist.
 fn hex(digest: impl AsRef<[u8]>) -> String {
     digest
         .as_ref()

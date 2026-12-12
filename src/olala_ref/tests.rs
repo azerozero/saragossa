@@ -1,14 +1,14 @@
-//! Tests de la référence CPU `olala`.
+//! Tests of the `olala` CPU reference.
 //!
-//! N1 : modèle synthétique (`tests/fixtures/olala_mini`, 5 couches `MMVMV`,
-//! fenêtre 8 < 20 tokens) et sorties de `modeling_olala.py` en f32.
-//! Régénération : `tools/olala/make_mini_fixture.py` (voir `RECIPE.json`).
+//! N1: synthetic model (`tests/fixtures/olala_mini`, 5 layers `MMVMV`,
+//! window 8 < 20 tokens) and `modeling_olala.py` outputs in f32.
+//! Regeneration: `tools/olala/make_mini_fixture.py` (see `RECIPE.json`).
 //!
-//! N2 (ignoré) : vrais poids BF16 contre les goldens f32 exportés hors dépôt
-//! (`SARAGOSSA_OLALA_GOLDEN`, `manifest.json` + un safetensors par cas).
+//! N2 (ignored): real BF16 weights against f32 goldens exported outside the
+//! repository (`SARAGOSSA_OLALA_GOLDEN`, `manifest.json` + one safetensors per case).
 //!
-//! Les erreurs par couche sont mesurées sur l'entrée oracle de la couche
-//! (teacher forcing) ; la passe chaînée n'est qu'un garde-fou.
+//! Per-layer errors are measured on the oracle input of the layer
+//! (teacher forcing); the chained pass is only a safeguard.
 
 mod decode;
 
@@ -22,7 +22,7 @@ use crate::qwen4_exp::math::relative_error;
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
 use crate::Tensor;
 
-/// Empreintes figées de la fixture N1.
+/// Frozen digests of the N1 fixture.
 const FIXTURE_SHA256: &[(&str, &str)] = &[
     (
         "config.json",
@@ -38,41 +38,41 @@ const FIXTURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// N1 : erreur relative par couche (entrée oracle). Mesuré 1,19e-7 (couche 0).
+/// N1: relative error per layer (oracle input). Measured 1.19e-7 (layer 0).
 const MINI_LAYER_TOL: f64 = 1.0e-6;
-/// N1 : erreur relative des logits après passe chaînée. Mesuré 2,61e-7.
+/// N1: relative error of the logits after the chained pass. Measured 2.61e-7.
 const MINI_LOGITS_TOL: f64 = 2.0e-6;
 
-// RÉVISION des seuils N2 (28 nov. 2026). Seuils initiaux pré-enregistrés :
-// 1e-4 par couche (toutes), garde chaînée 1e-2, KL 1e-4. Première mesure
-// (6 cas, 1 à 24 tokens) : couches M au plus 1,7e-6 ; couches V en échec à
-// 1,5e-4…5,0e-4 (fr 24 4,13e-4, code 24 1,49e-4, code_len1 34 5,03e-4,
-// code_len15 29 1,87e-4, code_len16 19 1,87e-4) ; passe chaînée en échec à
-// 1,16e-2…2,28e-2 (code, fr, code_len17) ; KL au plus 1,15e-5, argmax et
-// greedy 32 identiques. Révision : seuils séparés M / V ci-dessous.
-// Explication vérifiée le 29 nov. (tests `real_attention_*`) : l'amont arrondit
-// q/k/v en bf16 avant l'attention et sa sortie après ; des écarts f32 de
-// quelques ulp (sommes TPA, normes, produits réassociés) basculent ces arrondis.
-// À q/k/v bf16 imposés depuis l'oracle, l'écart des couches V tombe de 5,0e-4 à
-// 1,6e-5 au pire (code_len1 34 : seul v compte à 1 token, 7 bascules) ; chaque
-// étape hors attention, sur entrée oracle, reste ≤ 2,6e-6 ; l'attention seule
-// reste ≤ 5,4e-7 à 1 token et ≤ 3,7e-5 à plusieurs tokens (arrondi bf16 de sa
-// sortie après un softmax f32 réassocié). Le résidu par couche (≤ 3,5e-5) est
-// l'enchaînement de ces écarts f32, pas un défaut localisé.
-/// N2 : couches `M` (Mamba + MoE), entrée oracle. Mesuré au plus 1,7e-6.
+// REVISION of the N2 thresholds (28 Nov 2026). Initial pre-registered thresholds:
+// 1e-4 per layer (all), chained guard 1e-2, KL 1e-4. First measurement
+// (6 cases, 1 to 24 tokens): M layers at most 1.7e-6; V layers failing at
+// 1.5e-4…5.0e-4 (fr 24 4.13e-4, code 24 1.49e-4, code_len1 34 5.03e-4,
+// code_len15 29 1.87e-4, code_len16 19 1.87e-4); chained pass failing at
+// 1.16e-2…2.28e-2 (code, fr, code_len17); KL at most 1.15e-5, argmax and
+// greedy 32 identical. Revision: separate M / V thresholds below.
+// Explanation verified on 29 Nov (`real_attention_*` tests): upstream rounds
+// q/k/v to bf16 before attention and its output after; f32 gaps of a few
+// ulp (TPA sums, norms, reassociated products) flip these roundings.
+// With bf16 q/k/v forced from the oracle, the V-layer gap drops from 5.0e-4 to
+// 1.6e-5 at worst (code_len1 34: only v matters at 1 token, 7 flips); each
+// non-attention stage, on oracle input, stays ≤ 2.6e-6; attention alone
+// stays ≤ 5.4e-7 at 1 token and ≤ 3.7e-5 at several tokens (bf16 rounding of
+// its output after a reassociated f32 softmax). The per-layer residual
+// (≤ 3.5e-5) is the chaining of these f32 gaps, not a localized defect.
+/// N2: `M` layers (Mamba + MoE), oracle input. Measured at most 1.7e-6.
 const REAL_MAMBA_LAYER_TOL: f64 = 5.0e-6;
-/// N2 : couches `V`, entrée oracle. Mesuré au plus 5,0e-4 (bascules bf16).
+/// N2: `V` layers, oracle input. Measured at most 5.0e-4 (bf16 flips).
 const REAL_ATTN_LAYER_TOL: f64 = 2.0e-3;
-/// N2 : garde-fou de la passe chaînée. Mesuré au plus 2,28e-2 (bascules bf16
-/// cumulées sur 36 couches, sans effet sur l'argmax ni le greedy).
+/// N2: safeguard of the chained pass. Measured at most 2.28e-2 (bf16 flips
+/// accumulated over 36 layers, no effect on argmax or greedy).
 const REAL_CHAINED_GUARD: f64 = 5.0e-2;
-/// N2 : KL(oracle‖rust) des logits du dernier token. Mesuré au plus 1,15e-5.
+/// N2: KL(oracle‖rust) of the last token's logits. Measured at most 1.15e-5.
 const REAL_KL_TOL: f64 = 1.0e-4;
-/// Révision HF des goldens N2.
+/// HF revision of the N2 goldens.
 const REVISION: &str = "94836be2ae9bfd5c7c7e7f68f481c9f14f2ee6ea";
 
 fn sha256_file(path: &Path) -> String {
-    let bytes = std::fs::read(path).expect("invariant: fichier de fixture lisible");
+    let bytes = std::fs::read(path).expect("invariant: readable fixture file");
     Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -86,13 +86,13 @@ pub(crate) struct Golden {
 impl Golden {
     pub(crate) fn open(path: &Path) -> Self {
         Self {
-            bytes: std::fs::read(path).expect("invariant: golden lisible"),
+            bytes: std::fs::read(path).expect("invariant: readable golden"),
         }
     }
 
     fn raw(&self, name: &str) -> (Vec<usize>, Vec<u8>) {
         let st = SafeTensors::deserialize(&self.bytes).expect("invariant: golden safetensors");
-        let view = st.tensor(name).expect("invariant: tenseur du golden");
+        let view = st.tensor(name).expect("invariant: golden tensor");
         (view.shape().to_vec(), view.data().to_vec())
     }
 
@@ -113,7 +113,7 @@ impl Golden {
             .collect()
     }
 
-    /// États cachés `[L+1]` de forme `[T, hidden]`.
+    /// Hidden states `[L+1]` of shape `[T, hidden]`.
     fn hidden(&self) -> Vec<Tensor> {
         let (shape, data) = self.f32("hidden");
         let (count, tokens, width) = (shape[0], shape[1], shape[2]);
@@ -132,7 +132,7 @@ fn log_softmax(x: &[f32]) -> Vec<f64> {
     x.iter().map(|v| f64::from(v - max) - lse).collect()
 }
 
-/// `KL(p‖q)` sur des logits.
+/// `KL(p‖q)` on logits.
 pub(crate) fn kl(p: &[f32], q: &[f32]) -> f64 {
     let (lp, lq) = (log_softmax(p), log_softmax(q));
     lp.iter().zip(&lq).map(|(a, b)| a.exp() * (a - b)).sum()
@@ -143,20 +143,20 @@ pub(crate) fn argmax(x: &[f32]) -> usize {
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
         .map(|(i, _)| i)
-        .expect("invariant: logits non vides")
+        .expect("invariant: non-empty logits")
 }
 
-/// Erreur relative de chaque couche sur l'entrée oracle (imprimée avec la
-/// marge de routage minimale, une marge nulle signalant une égalité exacte).
+/// Relative error of each layer on the oracle input (printed with the
+/// minimal routing margin, a zero margin signalling an exact tie).
 fn teacher_forced(reference: &OlalaReference, hidden: &[Tensor]) -> Vec<f64> {
     (0..hidden.len() - 1)
         .map(|layer| {
             let out = reference
                 .layer(layer, &hidden[layer])
-                .expect("invariant: couche de référence");
+                .expect("invariant: reference layer");
             let (rel, _) = relative_error(out.hidden.data(), hidden[layer + 1].data());
             eprintln!(
-                "couche {layer:2} rel={rel:.3e} marge_routage={:.3e}",
+                "layer {layer:2} rel={rel:.3e} routing_margin={:.3e}",
                 out.route_margin
             );
             rel
@@ -167,9 +167,9 @@ fn teacher_forced(reference: &OlalaReference, hidden: &[Tensor]) -> Vec<f64> {
 pub(crate) fn mini() -> (OlalaReference, Golden) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
     for (file, sha) in FIXTURE_SHA256 {
-        assert_eq!(sha256_file(&dir.join(file)), *sha, "{file} modifié");
+        assert_eq!(sha256_file(&dir.join(file)), *sha, "{file} changed");
     }
-    let ckpt = OlalaCheckpoint::open(&dir).expect("invariant: fixture olala_mini");
+    let ckpt = OlalaCheckpoint::open(&dir).expect("invariant: olala_mini fixture");
     (
         OlalaReference::new(ckpt),
         Golden::open(&dir.join("golden.safetensors")),
@@ -183,18 +183,18 @@ fn mini_layers_logits_and_greedy_match_modeling() {
     let hidden = golden.hidden();
     let embed = reference.embed(&ids).expect("invariant: embed");
     let (rel, _) = relative_error(embed.data(), hidden[0].data());
-    assert!(rel < 1e-6, "embeddings normalisés : {rel:.3e}");
+    assert!(rel < 1e-6, "normalized embeddings: {rel:.3e}");
     for (layer, rel) in teacher_forced(&reference, &hidden).iter().enumerate() {
-        assert!(*rel < MINI_LAYER_TOL, "couche {layer} : {rel:.3e}");
+        assert!(*rel < MINI_LAYER_TOL, "layer {layer}: {rel:.3e}");
     }
     let states = reference.hidden_states(&ids).expect("invariant: forward");
     let logits = reference
-        .logits(states.last().expect("invariant: états"))
+        .logits(states.last().expect("invariant: states"))
         .expect("invariant: logits");
     let (_, expected) = golden.f32("logits");
     let (rel, _) = relative_error(logits.data(), &expected);
     eprintln!("logits rel={rel:.3e}");
-    assert!(rel < MINI_LOGITS_TOL, "logits : {rel:.3e}");
+    assert!(rel < MINI_LOGITS_TOL, "logits: {rel:.3e}");
     let greedy = reference.greedy(&ids, 8).expect("invariant: greedy");
     assert_eq!(greedy, golden.ids("greedy_ids"));
 }
@@ -229,7 +229,7 @@ fn config_refuses_dead_or_missing_branches() {
         config[*key] = value.clone();
         assert!(
             OlalaConfig::from_json(&config).is_err(),
-            "{key}={value} devrait être refusé"
+            "{key}={value} should be rejected"
         );
     }
 }
@@ -238,16 +238,16 @@ fn config_refuses_dead_or_missing_branches() {
 fn checkpoint_refuses_inventory_mismatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
     let tmp = std::env::temp_dir().join(format!("olala_inventory_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).expect("invariant: dossier temporaire");
+    std::fs::create_dir_all(&tmp).expect("invariant: temporary directory");
     std::fs::copy(dir.join("model.safetensors"), tmp.join("model.safetensors"))
-        .expect("invariant: copie");
+        .expect("invariant: copy");
     let mut config = mini_config();
     config["moe_num_routed_experts"] = 16.into();
-    std::fs::write(tmp.join("config.json"), config.to_string()).expect("invariant: écriture");
+    std::fs::write(tmp.join("config.json"), config.to_string()).expect("invariant: write");
     let err = OlalaCheckpoint::open(&tmp).err().map(|e| e.to_string());
     let _ = std::fs::remove_dir_all(&tmp);
     assert!(
-        err.as_deref().is_some_and(|e| e.contains("forme")),
+        err.as_deref().is_some_and(|e| e.contains("shape")),
         "{err:?}"
     );
 }
@@ -257,20 +257,20 @@ pub(crate) fn env_dir(key: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
 fn real_weights_match_hf_goldens_layer_by_layer() {
     let dir = env_dir("SARAGOSSA_OLALA_DIR");
     let golden_dir = env_dir("SARAGOSSA_OLALA_GOLDEN");
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(golden_dir.join("manifest.json")).expect("invariant: manifest"),
     )
-    .expect("invariant: manifest json");
+    .expect("invariant: JSON manifest");
     assert_eq!(manifest["revision"], REVISION);
     assert_eq!(manifest["dtype"], "f32");
     let reference = OlalaReference::new(OlalaCheckpoint::open(&dir).expect("invariant: poids"));
     let cases = manifest["cases"].as_object().expect("invariant: cas");
     let only = std::env::var("SARAGOSSA_OLALA_CASES").ok();
-    // Toutes les mesures sont imprimées avant l'échec éventuel.
+    // All measurements are printed before any failure.
     let mut failures = Vec::new();
     for (name, entry) in cases {
         if only
@@ -283,7 +283,7 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
         assert_eq!(
             Some(sha256_file(&path).as_str()),
             entry["file_sha256"].as_str(),
-            "{name}: golden modifié"
+            "{name}: golden changed"
         );
         let golden = Golden::open(&path);
         let ids = golden.ids("ids");
@@ -296,7 +296,7 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
                 OlalaLayerKind::Attention => REAL_ATTN_LAYER_TOL,
             };
             if *rel >= tol {
-                failures.push(format!("{name}: couche {layer} {rel:.3e} ≥ {tol:.0e}"));
+                failures.push(format!("{name}: layer {layer} {rel:.3e} ≥ {tol:.0e}"));
             }
         }
         let states = reference.hidden_states(&ids).expect("invariant: forward");
@@ -305,7 +305,7 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
             .zip(&hidden)
             .map(|(a, b)| relative_error(a.data(), b.data()).0)
             .fold(0.0_f64, f64::max);
-        let last = states.last().expect("invariant: états");
+        let last = states.last().expect("invariant: states");
         let row = last.last_row().expect("invariant: ligne").to_vec();
         let logits = reference
             .logits(&Tensor::from_vec(vec![1, row.len()], row).expect("invariant: forme"))
@@ -313,12 +313,12 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
         let (_, expected) = golden.f32("logits_last");
         let divergence = kl(&expected, logits.data());
         eprintln!(
-            "{name}: chaîné max={chained:.3e} KL={divergence:.3e} argmax {} / {}",
+            "{name}: chained max={chained:.3e} KL={divergence:.3e} argmax {} / {}",
             argmax(logits.data()),
             argmax(&expected)
         );
         if chained >= REAL_CHAINED_GUARD {
-            failures.push(format!("{name}: chaîné {chained:.3e}"));
+            failures.push(format!("{name}: chained {chained:.3e}"));
         }
         if divergence >= REAL_KL_TOL {
             failures.push(format!("{name}: KL {divergence:.3e}"));
@@ -340,12 +340,12 @@ fn real_weights_match_hf_goldens_layer_by_layer() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Diagnostic des bascules bf16 des couches `V` (non gaté). Hypothèse
-/// pré-enregistrée le 29 nov. : à q/k/v imposés, écart par couche < 5e-6.
-/// Réfutée au niveau de la couche (pire 3,5e-5, code 24) ; l'écart est
-/// localisé par `real_attention_stages_match_modeling`, qui est gaté.
+/// Diagnostic of the bf16 flips of the `V` layers (not gated). Hypothesis
+/// pre-registered on 29 Nov: with forced q/k/v, per-layer gap < 5e-6.
+/// Refuted at layer level (worst 3.5e-5, code 24); the gap is
+/// localized by `real_attention_stages_match_modeling`, which is gated.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (attn_qkv_*)"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (attn_qkv_*)"]
 fn real_attention_error_is_explained_by_bf16_flips() {
     use super::attention::ForcedQkv;
     let dir = env_dir("SARAGOSSA_OLALA_DIR");
@@ -377,26 +377,26 @@ fn real_attention_error_is_explained_by_bf16_flips() {
                 .expect("invariant: couche");
             let (out, flips) = reference
                 .layer_forced(layer, &hidden[layer], &forced)
-                .expect("invariant: couche imposée");
+                .expect("invariant: forced layer");
             let own_rel = relative_error(own.hidden.data(), hidden[layer + 1].data()).0;
             let rel = relative_error(out.hidden.data(), hidden[layer + 1].data()).0;
             eprintln!(
-                "{name} couche {layer}: propre {own_rel:.3e} imposé {rel:.3e} bascules q/k/v {:?} \
-                 éloignées {:?} distance max au milieu {:.3} pas",
+                "{name} layer {layer}: own {own_rel:.3e} forced {rel:.3e} q/k/v flips {:?} \
+                 distant {:?} max distance to midpoint {:.3} steps",
                 flips.adjacent, flips.distant, flips.max_mid_distance
             );
             worst = worst.max(rel);
         }
     }
-    eprintln!("pire couche V à q/k/v imposés : {worst:.3e}");
+    eprintln!("worst V layer with forced q/k/v : {worst:.3e}");
 }
 
-/// Couches `V` étape par étape (entrée oracle à chaque étape, q/k/v bf16
-/// imposés). Gate : seuil des couches `M` pour chaque étape hors attention et
-/// pour l'attention à 1 token (sortie = v exactement) ; l'attention à
-/// plusieurs tokens garde l'arrondi bf16 de sa sortie et n'est que mesurée.
+/// `V` layers stage by stage (oracle input at each stage, forced bf16
+/// q/k/v). Gate: the `M` layer threshold for each non-attention stage and
+/// for attention at 1 token (output = v exactly); attention at
+/// several tokens keeps the bf16 rounding of its output and is only measured.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (stages_*)"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN (stages_*)"]
 fn real_attention_stages_match_modeling() {
     use super::attention::{attention_with, AttnState, ForcedQkv};
     use super::forward::geodesic;
@@ -431,7 +431,7 @@ fn real_attention_stages_match_modeling() {
             };
             let w = reference
                 .attn_weights(&format!("{l}mixer."))
-                .expect("invariant: poids attention");
+                .expect("invariant: attention weights");
             let mixer = attention_with(c, &w, x, &mut AttnState::default(), Some(&forced))
                 .expect("invariant: attention")
                 .0;
@@ -463,7 +463,7 @@ fn real_attention_stages_match_modeling() {
                 s("geodesic_mixer.bias"),
                 layer,
             )
-            .expect("invariant: géodésique");
+            .expect("invariant: geodesic");
             let hf_geo = get("geo_mixer");
             let mlp = reference.mlp(layer, &hf_geo).expect("invariant: MoE");
             let hf_mlp = get("mlp");
@@ -474,7 +474,7 @@ fn real_attention_stages_match_modeling() {
                 s("geodesic_mlp.bias"),
                 layer,
             )
-            .expect("invariant: géodésique");
+            .expect("invariant: geodesic");
             let rels = [
                 ("mixer", relative_error(mixer.data(), hf_mixer.data()).0),
                 ("gate_proj", relative_error(gate.data(), hf_gate.data()).0),
@@ -488,14 +488,14 @@ fn real_attention_stages_match_modeling() {
             ];
             let text: Vec<String> = rels.iter().map(|(k, r)| format!("{k}={r:.2e}")).collect();
             eprintln!(
-                "{name} couche {layer}: {} marge {:.2e}",
+                "{name} layer {layer}: {} margin {:.2e}",
                 text.join(" "),
                 mlp.min_margin
             );
             for (stage, rel) in rels {
                 let gated = stage != "mixer" || hidden[layer].as_matrix().is_ok_and(|m| m.0 == 1);
                 if gated && rel >= REAL_MAMBA_LAYER_TOL {
-                    failures.push(format!("{name} couche {layer} {stage}: {rel:.3e}"));
+                    failures.push(format!("{name} layer {layer} {stage}: {rel:.3e}"));
                 }
                 if stage == "mixer" {
                     worst = worst.max(rel);
@@ -503,6 +503,6 @@ fn real_attention_stages_match_modeling() {
             }
         }
     }
-    eprintln!("pire attention seule : {worst:.3e}");
+    eprintln!("worst attention alone : {worst:.3e}");
     assert!(failures.is_empty(), "{failures:#?}");
 }

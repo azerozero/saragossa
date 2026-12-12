@@ -1,5 +1,5 @@
-//! Contrat de stockage du semis committed, limité au prefill d'une requête.
-//! Le défaut f32 protège les appels CPU, DFlash et les diagnostics directs.
+//! Storage contract of the committed seed, limited to the prefill of one request.
+//! The f32 default protects CPU calls, DFlash and direct diagnostics.
 
 use std::cell::Cell;
 
@@ -11,8 +11,8 @@ pub(super) fn bf16_capacity() -> Option<usize> {
     BF16_CAPACITY.with(Cell::get)
 }
 
-/// Portée imbriquable : les callbacks et les erreurs restaurent le contrat
-/// précédent. La capacité comprend le prompt et la réserve spéculative.
+/// Nestable scope: callbacks and errors restore the previous
+/// contract. The capacity covers the prompt and the speculative reserve.
 pub(super) fn with_storage<R>(capacity: Option<usize>, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<usize>);
     impl Drop for Restore {

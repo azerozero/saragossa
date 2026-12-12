@@ -1,5 +1,5 @@
-//! A/B synthétique des vrais draft/verifiers, y compris acceptation et rollback.
-//! Ce contrôle unitaire ne qualifie pas les sidecars des checkpoints réels.
+//! Synthetic A/B of the real draft/verifiers, including acceptance and rollback.
+//! This unit check does not qualify the sidecars of real checkpoints.
 use super::*;
 use crate::vision::prompt::{insert_embeddings, SuppliedImage};
 
@@ -238,7 +238,7 @@ fn assert_ab(
 
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "A/B réel : poids Qwen3.6, sidecars MTP/DFlash, fixtures et verrou GPU"]
+#[ignore = "real A/B: Qwen3.6 weights, MTP/DFlash sidecars, fixtures and GPU lock"]
 fn vision_decode_ab_real_sidecars() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use std::path::Path;
     let Some(model_dir) = crate::test_support::local_dir("SARAGOSSA_QWEN36_MOE_DIR") else {
@@ -255,7 +255,7 @@ fn vision_decode_ab_real_sidecars() -> std::result::Result<(), Box<dyn std::erro
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vision/Qwen3.6-35B-A3B-4bit");
     let inputs: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("mrope-inputs.json"))?)?;
-    // Un prompt image simple et un multi-image, mêmes fixtures que l’oracle.
+    // One single-image prompt and one multi-image prompt, same fixtures as the oracle.
     for index in [0, 3] {
         let case = &inputs["cases"][index];
         let tokens: Vec<usize> = serde_json::from_value(case["input_ids"].clone())?;
@@ -297,7 +297,7 @@ fn vision_decode_ab_real_sidecars() -> std::result::Result<(), Box<dyn std::erro
         )?;
         let delta = positions.delta_at(tokens.len())?;
         eprintln!(
-            "vision A/B réel case={index} tokens={} delta={delta}",
+            "real vision A/B case={index} tokens={} delta={delta}",
             tokens.len()
         );
         assert_ab(&model, draft, || {
@@ -312,7 +312,7 @@ fn vision_decode_ab_real_sidecars() -> std::result::Result<(), Box<dyn std::erro
                     Some((&input, &positions.rows)),
                 )?
                 .ok_or_else(|| {
-                    InferError::Config("prefill résident requis pour A/B vision".into())
+                    InferError::Config("resident prefill required for vision A/B".into())
                 })?;
             cache.rope_delta = delta;
             cache.vision_positions = Some(positions.clone());

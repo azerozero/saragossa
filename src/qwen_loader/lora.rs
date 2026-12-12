@@ -1,15 +1,15 @@
-//! Adaptateurs LoRA PEFT fusionnés au chargement.
+//! PEFT LoRA adapters merged at load time.
 //!
-//! Format lu : `adapter_config.json` et `adapter_model.safetensors`, tels que
-//! les écrit PEFT. Chaque module ciblé reçoit `W' = W + s·B·A`, avec
-//! `s = lora_alpha / r`, ou `lora_alpha / √r` sous `use_rslora`. La fusion se
-//! fait en f32 sur une base non quantifiée (BF16, F16 ou F32). Un poids
-//! quantifié ciblé est refusé : requantifier après fusion changerait l'erreur
-//! de quantification, et cette dérive n'a pas de KL publiée.
+//! Format read: `adapter_config.json` and `adapter_model.safetensors`, as
+//! PEFT writes them. Each targeted module receives `W' = W + s·B·A`, with
+//! `s = lora_alpha / r`, or `lora_alpha / √r` under `use_rslora`. The merge
+//! runs in f32 on an unquantized base (BF16, F16 or F32). A quantized
+//! target weight is refused: requantizing after the merge would change the quantization
+//! error, and this drift has no published KL.
 //!
-//! Toute variante que ce chargeur ne sait pas reproduire exactement est
-//! refusée : DoRA, `fan_in_fan_out`, biais LoRA, `modules_to_save`, motifs de
-//! rang ou d'alpha par module, tenseurs autres que `lora_A`/`lora_B`.
+//! Any variant this loader cannot reproduce exactly is
+//! refused: DoRA, `fan_in_fan_out`, LoRA bias, `modules_to_save`, per-module
+//! rank or alpha patterns, tensors other than `lora_A`/`lora_B`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -30,17 +30,17 @@ fn invalid(message: impl Into<String>) -> InferError {
     InferError::Config(format!("LoRA : {}", message.into()))
 }
 
-/// Adaptateur LoRA PEFT prêt à fusionner dans un modèle de base.
+/// PEFT LoRA adapter ready to merge into a base model.
 #[derive(Debug, Clone)]
 pub struct LoraAdapter {
-    /// Modules par nom de poids de base (`<module>.weight`, nommage du checkpoint).
+    /// Modules keyed by base weight name (`<module>.weight`, checkpoint naming).
     modules: HashMap<String, LoraModule>,
-    /// Identité des octets lus, pour les instantanés d'état.
+    /// Identity of the bytes read, for state snapshots.
     sources: [ReadSource; 2],
     sha256: String,
 }
 
-/// Facteurs low-rank d'un module : `A` `[r, in]`, `B` `[out, r]`.
+/// Low-rank factors of a module: `A` `[r, in]`, `B` `[out, r]`.
 #[derive(Debug, Clone)]
 pub(crate) struct LoraModule {
     a: Tensor,
@@ -49,12 +49,12 @@ pub(crate) struct LoraModule {
 }
 
 impl LoraAdapter {
-    /// Lit un adaptateur PEFT depuis son répertoire. Aucun code n'est exécuté.
+    /// Reads a PEFT adapter from its directory. No code is executed.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les fichiers manquent ou si l'adaptateur sort du
-    /// périmètre fusionnable exactement (voir la documentation du module).
+    /// Returns an error if files are missing or if the adapter falls outside the
+    /// exactly mergeable scope (see the module documentation).
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let config_path = dir.join(CONFIG_FILE);
@@ -75,17 +75,17 @@ impl LoraAdapter {
         })
     }
 
-    /// Empreinte SHA-256 de la configuration et des poids de l'adaptateur.
+    /// SHA-256 fingerprint of the adapter configuration and weights.
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
 
-    /// Nombre de modules ciblés.
+    /// Number of targeted modules.
     pub fn module_count(&self) -> usize {
         self.modules.len()
     }
 
-    /// Identité des fichiers tels qu'ils ont été lus, pour les instantanés.
+    /// Identity of the files as they were read, for snapshots.
     pub(crate) fn sources(&self) -> &[ReadSource] {
         &self.sources
     }
@@ -120,13 +120,13 @@ impl LoraModule {
         self.scale
     }
 
-    /// Ajoute `s·B·A` à `weight` (`[out, in]`, ligne-majeur), en f32.
+    /// Adds `s·B·A` to `weight` (`[out, in]`, row-major), in f32.
     pub(crate) fn merge_into(&self, name: &str, shape: &[usize], weight: &mut [f32]) -> Result<()> {
         let [rank, inputs] = *self.a.shape() else {
-            return Err(invalid(format!("{name} : lora_A n'est pas 2D")));
+            return Err(invalid(format!("{name}: lora_A is not 2D")));
         };
         let [outputs, rank_b] = *self.b.shape() else {
-            return Err(invalid(format!("{name} : lora_B n'est pas 2D")));
+            return Err(invalid(format!("{name}: lora_B is not 2D")));
         };
         if shape != [outputs, inputs]
             || rank != rank_b
@@ -136,7 +136,7 @@ impl LoraModule {
             || weight.len() != outputs * inputs
         {
             return Err(invalid(format!(
-                "{name} : base {shape:?} incompatible avec A [{rank}, {inputs}] et B [{outputs}, {rank_b}]"
+                "{name}: base {shape:?} incompatible with A [{rank}, {inputs}] and B [{outputs}, {rank_b}]"
             )));
         }
         let (a, b, scale) = (self.a.data(), self.b.data(), self.scale);
@@ -156,7 +156,7 @@ impl LoraModule {
     }
 }
 
-/// Lit `path` en entier et rend son identité, calculée sur ces mêmes octets.
+/// Reads `path` in full and returns its identity, computed over those same bytes.
 fn read(path: &Path) -> Result<(Vec<u8>, ReadSource)> {
     let io = |source| InferError::Io {
         path: path.to_path_buf(),
@@ -168,11 +168,11 @@ fn read(path: &Path) -> Result<(Vec<u8>, ReadSource)> {
     Ok((bytes, source))
 }
 
-/// Valide la configuration PEFT et rend `(r, échelle)`.
+/// Validates the PEFT configuration and returns `(r, scale)`.
 fn validate_config(config: &Value) -> Result<(usize, f32)> {
     if config["peft_type"] != "LORA" {
         return Err(invalid(format!(
-            "peft_type {} non pris en charge",
+            "peft_type {} not supported",
             config["peft_type"]
         )));
     }
@@ -180,11 +180,11 @@ fn validate_config(config: &Value) -> Result<(usize, f32)> {
         .as_u64()
         .and_then(|r| usize::try_from(r).ok())
         .filter(|&r| r > 0)
-        .ok_or_else(|| invalid("r entier positif requis"))?;
+        .ok_or_else(|| invalid("positive integer r required"))?;
     let alpha = config["lora_alpha"]
         .as_f64()
         .filter(|alpha| alpha.is_finite())
-        .ok_or_else(|| invalid("lora_alpha fini requis"))?;
+        .ok_or_else(|| invalid("finite lora_alpha required"))?;
     let truthy = |key: &str| config.get(key).is_some_and(|v| v.as_bool() == Some(true));
     let present = |key: &str| {
         config.get(key).is_some_and(|v| match v {
@@ -202,7 +202,7 @@ fn validate_config(config: &Value) -> Result<(usize, f32)> {
         "use_bdlora",
     ] {
         if truthy(key) {
-            return Err(invalid(format!("{key} non pris en charge")));
+            return Err(invalid(format!("{key} not supported")));
         }
     }
     for key in [
@@ -215,34 +215,31 @@ fn validate_config(config: &Value) -> Result<(usize, f32)> {
         "alora_invocation_tokens",
     ] {
         if present(key) {
-            return Err(invalid(format!("{key} non pris en charge")));
+            return Err(invalid(format!("{key} not supported")));
         }
     }
     if !matches!(config.get("bias"), None | Some(Value::Null)) && config["bias"] != "none" {
-        return Err(invalid(format!(
-            "bias {} non pris en charge",
-            config["bias"]
-        )));
+        return Err(invalid(format!("bias {} not supported", config["bias"])));
     }
-    // NOTE: PEFT calcule l'échelle en flottant Python (f64), puis la
-    // multiplie aux poids f32 ; l'arrondi en f32 ici suit le même ordre.
+    // NOTE: PEFT computes the scale as a Python float (f64), then
+    // multiplies it into the f32 weights. Rounding to f32 here follows the same order.
     let denominator = if truthy("use_rslora") {
         (rank as f64).sqrt()
     } else {
         rank as f64
     };
-    // NOTE: un alpha fini peut déborder en f32 (1e300) : l'échelle multiplie
-    // chaque poids fusionné, elle doit rester finie.
+    // NOTE: a finite alpha can overflow f32 (1e300). The scale multiplies
+    // every merged weight, so it must stay finite.
     let scale = (alpha / denominator) as f32;
     if !scale.is_finite() {
         return Err(invalid(format!(
-            "échelle lora_alpha / r non finie en f32 ({alpha})"
+            "lora_alpha / r scale not finite in f32 ({alpha})"
         )));
     }
     Ok((rank, scale))
 }
 
-/// Associe chaque paire `lora_A`/`lora_B` au poids de base qu'elle corrige.
+/// Maps each `lora_A`/`lora_B` pair to the base weight it corrects.
 fn parse_modules(bytes: &[u8], rank: usize, scale: f32) -> Result<HashMap<String, LoraModule>> {
     let tensors = safetensors::SafeTensors::deserialize(bytes)
         .map_err(|e| invalid(format!("{WEIGHTS_FILE} illisible : {e}")))?;
@@ -250,13 +247,13 @@ fn parse_modules(bytes: &[u8], rank: usize, scale: f32) -> Result<HashMap<String
     for (key, view) in tensors.tensors() {
         let stripped = key
             .strip_prefix(KEY_PREFIX)
-            .ok_or_else(|| invalid(format!("clé {key} hors de {KEY_PREFIX}")))?;
+            .ok_or_else(|| invalid(format!("key {key} outside {KEY_PREFIX}")))?;
         let (module, slot) = if let Some(module) = stripped.strip_suffix(".lora_A.weight") {
             (module, 0)
         } else if let Some(module) = stripped.strip_suffix(".lora_B.weight") {
             (module, 1)
         } else {
-            return Err(invalid(format!("tenseur {key} non pris en charge")));
+            return Err(invalid(format!("tensor {key} not supported")));
         };
         let tensor = crate::safetensor::tensor_from_safetensor_parts(
             &key,
@@ -265,21 +262,21 @@ fn parse_modules(bytes: &[u8], rank: usize, scale: f32) -> Result<HashMap<String
             view.data(),
         )?;
         if tensor.data().iter().any(|x| !x.is_finite()) {
-            return Err(invalid(format!("{key} contient une valeur non finie")));
+            return Err(invalid(format!("{key} contains a non-finite value")));
         }
         pairs.entry(format!("{module}.weight")).or_default()[slot] = Some(tensor);
     }
     if pairs.is_empty() {
-        return Err(invalid("aucun module"));
+        return Err(invalid("no module"));
     }
     pairs
         .into_iter()
         .map(|(name, [a, b])| {
             let (Some(a), Some(b)) = (a, b) else {
-                return Err(invalid(format!("{name} : paire lora_A/lora_B incomplète")));
+                return Err(invalid(format!("{name}: incomplete lora_A/lora_B pair")));
             };
-            // NOTE: une dimension nulle ferait paniquer le découpage en lignes
-            // de la fusion ; elle n'a pas de sens pour une matrice ciblée.
+            // NOTE: a zero dimension would make the row split of the merge
+            // panic, and it makes no sense for a targeted matrix.
             let shapes_ok = matches!(
                 (a.shape(), b.shape()),
                 ([ra, inputs], [outputs, rb])
@@ -287,7 +284,7 @@ fn parse_modules(bytes: &[u8], rank: usize, scale: f32) -> Result<HashMap<String
             );
             if !shapes_ok {
                 return Err(invalid(format!(
-                    "{name} : rang {rank} et dimensions non nulles attendus, A {:?}, B {:?}",
+                    "{name}: rank {rank} and nonzero dimensions expected, A {:?}, B {:?}",
                     a.shape(),
                     b.shape()
                 )));
@@ -324,11 +321,11 @@ pub(crate) mod tests {
         F32View(shape, values.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
-    /// Module de test : nom du poids de base sans `.weight`, A, forme A, B, forme B.
+    /// Test module: base weight name without `.weight`, A, A shape, B, B shape.
     pub(crate) type TestModule<'a> = (&'a str, Vec<f32>, Vec<usize>, Vec<f32>, Vec<usize>);
 
-    /// Écrit un adaptateur PEFT : `modules` = (nom du poids de base sans
-    /// `.weight`, A, forme A, B, forme B).
+    /// Writes a PEFT adapter: `modules` = (base weight name without
+    /// `.weight`, A, A shape, B, B shape).
     pub(crate) fn write_adapter(dir: &Path, config: &Value, modules: &[TestModule<'_>]) {
         let mut views = Vec::new();
         for (module, a, a_shape, b, b_shape) in modules {
@@ -341,10 +338,9 @@ pub(crate) mod tests {
                 f32_view(b_shape.clone(), b),
             ));
         }
-        let bytes = serialize(views, None).expect("invariant: safetensors sérialisable");
-        std::fs::write(dir.join(WEIGHTS_FILE), bytes).expect("invariant: écriture adaptateur");
-        std::fs::write(dir.join(CONFIG_FILE), config.to_string())
-            .expect("invariant: écriture config");
+        let bytes = serialize(views, None).expect("invariant: safetensors serializable");
+        std::fs::write(dir.join(WEIGHTS_FILE), bytes).expect("invariant: adapter write");
+        std::fs::write(dir.join(CONFIG_FILE), config.to_string()).expect("invariant: config write");
     }
 
     pub(crate) fn lora_config(rank: usize, alpha: f64) -> Value {
@@ -357,7 +353,7 @@ pub(crate) mod tests {
     }
 
     fn one_module_adapter(config: &Value) -> Result<LoraAdapter> {
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         write_adapter(
             dir.path(),
             config,
@@ -374,7 +370,7 @@ pub(crate) mod tests {
 
     #[test]
     fn merge_matches_low_rank_product_computed_apart() {
-        // W [3, 4], r = 2, s = 0,75 : W'·x doit égaler W·x + s·B·(A·x).
+        // W [3, 4], r = 2, s = 0.75: W'·x must equal W·x + s·B·(A·x).
         let w: Vec<f32> = (0..12).map(|i| (i as f32 * 0.37).sin()).collect();
         let a: Vec<f32> = (0..8).map(|i| (i as f32 * 0.91).cos()).collect();
         let b: Vec<f32> = (0..6).map(|i| 0.1 * i as f32 - 0.2).collect();
@@ -386,7 +382,7 @@ pub(crate) mod tests {
         let mut merged = w.clone();
         module
             .merge_into("w", &[3, 4], &mut merged)
-            .expect("invariant: formes compatibles");
+            .expect("invariant: compatible shapes");
         let x = [0.3_f64, -1.2, 0.8, 2.0];
         for o in 0..3 {
             let fused: f64 = (0..4).map(|i| f64::from(merged[o * 4 + i]) * x[i]).sum();
@@ -398,25 +394,24 @@ pub(crate) mod tests {
             let expected = base + 0.75 * low_rank;
             assert!(
                 (fused - expected).abs() <= 1e-5,
-                "ligne {o} : {fused} contre {expected}"
+                "row {o}: {fused} vs {expected}"
             );
         }
     }
 
     #[test]
     fn scale_follows_alpha_over_rank_or_rslora() {
-        let adapter =
-            one_module_adapter(&lora_config(1, 4.0)).expect("invariant: adaptateur valide");
+        let adapter = one_module_adapter(&lora_config(1, 4.0)).expect("invariant: valid adapter");
         let module = adapter
             .module("model.layers.0.self_attn.q_proj.weight")
-            .expect("invariant: module présent");
+            .expect("invariant: module present");
         assert_eq!(module.scale, 4.0);
         assert_eq!(adapter.module_count(), 1);
         assert_eq!(adapter.sha256().len(), 64);
         let mut rs = lora_config(4, 4.0);
         rs["use_rslora"] = Value::Bool(true);
         assert_eq!(
-            validate_config(&rs).expect("invariant: rslora valide"),
+            validate_config(&rs).expect("invariant: valid rslora"),
             (4, 2.0)
         );
     }
@@ -437,7 +432,7 @@ pub(crate) mod tests {
             config[key] = value;
             assert!(
                 validate_config(&config).is_err(),
-                "{key} aurait dû être refusé"
+                "{key} should have been refused"
             );
         }
     }
@@ -445,7 +440,7 @@ pub(crate) mod tests {
     #[test]
     fn zero_dimensions_are_refused_without_panic() {
         for (a_shape, b_shape) in [(vec![1, 0], vec![2, 1]), (vec![1, 2], vec![0, 1])] {
-            let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+            let dir = tempfile::tempdir().expect("invariant: temporary directory");
             let a = vec![1.0; a_shape.iter().product()];
             let b = vec![1.0; b_shape.iter().product()];
             write_adapter(
@@ -453,12 +448,12 @@ pub(crate) mod tests {
                 &lora_config(1, 1.0),
                 &[("model.layers.0.self_attn.q_proj", a, a_shape, b, b_shape)],
             );
-            let error = LoraAdapter::load(dir.path()).expect_err("dimension nulle refusée");
+            let error = LoraAdapter::load(dir.path()).expect_err("zero dimension refused");
             assert!(matches!(error, InferError::Config(_)), "{error}");
         }
         let module = LoraModule {
-            a: Tensor::from_vec(vec![1, 0], Vec::new()).expect("invariant: A vide"),
-            b: Tensor::from_vec(vec![0, 1], Vec::new()).expect("invariant: B vide"),
+            a: Tensor::from_vec(vec![1, 0], Vec::new()).expect("invariant: empty A"),
+            b: Tensor::from_vec(vec![0, 1], Vec::new()).expect("invariant: empty B"),
             scale: 1.0,
         };
         assert!(module.merge_into("w", &[0, 0], &mut []).is_err());
@@ -466,23 +461,23 @@ pub(crate) mod tests {
 
     #[test]
     fn rank_mismatch_and_foreign_tensors_are_refused() {
-        // r = 2 annoncé, tenseurs de rang 1.
+        // r = 2 declared, rank-1 tensors.
         assert!(one_module_adapter(&lora_config(2, 1.0)).is_err());
-        let dir = tempfile::tempdir().expect("invariant: répertoire temporaire");
+        let dir = tempfile::tempdir().expect("invariant: temporary directory");
         let views = vec![(
             format!("{KEY_PREFIX}model.layers.0.self_attn.q_proj.lora_magnitude_vector"),
             f32_view(vec![2], &[1.0, 1.0]),
         )];
         std::fs::write(
             dir.path().join(WEIGHTS_FILE),
-            serialize(views, None).expect("invariant: sérialisable"),
+            serialize(views, None).expect("invariant: serializable"),
         )
-        .expect("invariant: écriture");
+        .expect("invariant: write");
         std::fs::write(
             dir.path().join(CONFIG_FILE),
             lora_config(1, 1.0).to_string(),
         )
-        .expect("invariant: écriture");
+        .expect("invariant: write");
         assert!(LoraAdapter::load(dir.path()).is_err());
     }
 }

@@ -123,14 +123,14 @@ pub(in crate::decoder) struct ResidentPipelineOutput {
     pub(in crate::decoder) tokens: Vec<usize>,
     pub(in crate::decoder) decode: Duration,
     pub(in crate::decoder) decode_tokens: usize,
-    /// Arrêt demandé par le prédicat de
-    /// `decode_tokens_resident_pipelined_until`, ni token d'arrêt ni budget
-    /// atteint : le dernier token n'est pas encore injecté.
+    /// Stop requested by the predicate of
+    /// `decode_tokens_resident_pipelined_until`, with neither a stop token nor the
+    /// budget reached: the last token is not injected yet.
     pub(in crate::decoder) drained: bool,
 }
 
-/// Sortie d'un pas résident piloté par embedding : état, token glouton ou
-/// logits échantillonnables. Le talker a aussi besoin de l'état pour le cp.
+/// Output of an embedding-driven resident step: state, greedy token or
+/// sampleable logits. The talker also needs the state for the cp.
 #[cfg(gpu_metal)]
 pub(in crate::decoder) enum ResidentEmbeddingOut {
     State(Tensor),
@@ -139,7 +139,7 @@ pub(in crate::decoder) enum ResidentEmbeddingOut {
     StateLogits(Tensor, Tensor),
 }
 
-/// Projection terminale encodée avec le pas, avant toute synchronisation CPU.
+/// Final projection encoded with the step, before any CPU synchronization.
 #[cfg(gpu_metal)]
 pub(in crate::decoder) enum ResidentEmbeddingHead<'a> {
     Greedy(&'a crate::metal_backend::MetalLinearWeightBuffers),
@@ -150,39 +150,39 @@ pub(in crate::decoder) enum ResidentEmbeddingHead<'a> {
 #[cfg(gpu_metal)]
 pub(super) fn resident_full_layer_unsupported_reason(layer: &DecoderLayer) -> Option<String> {
     if layer.pre_feedforward_norm.is_some() != layer.post_feedforward_norm.is_some() {
-        return Some("normes feed-forward Gemma partielles".to_string());
+        return Some("partial Gemma feed-forward norms".to_string());
     }
     let Some(mlp) = layer.mlp.as_ref() else {
-        return Some("MLP absent".to_string());
+        return Some("MLP missing".to_string());
     };
     if layer.post_attention_norm.is_none() {
-        return Some("post_attention_norm absent".to_string());
+        return Some("post_attention_norm missing".to_string());
     }
     if let Some(bits) = layer.resident_quantization_unsupported_bits() {
         return Some(format!(
-            "quant u{bits} non supportée en résident (fallback per-op)"
+            "quant u{bits} unsupported in resident mode (per-op fallback)"
         ));
     }
     match mlp {
         FeedForward::Moe(mlp) => {
             if layer.pre_feedforward_norm.is_some() && mlp.shared_metal_parts().is_some() {
-                return Some("MoE Gemma shared non supporté".to_string());
+                return Some("Gemma shared MoE unsupported".to_string());
             }
             if mlp.shared_metal_parts().is_none()
                 && mlp.metal_parts().is_none()
                 && mlp.sigmoid_metal_parts().is_none()
             {
-                return Some("MoE non encodable Metal".to_string());
+                return Some("MoE not encodable on Metal".to_string());
             }
         }
         FeedForward::Dense(mlp) => {
             let (gate_proj, up_proj, down_proj) = mlp.projections();
             if gate_proj.bias().is_some() || up_proj.bias().is_some() || down_proj.bias().is_some()
             {
-                return Some("MLP dense biaisé".to_string());
+                return Some("biased dense MLP".to_string());
             }
             if !layer.resident_dense_activation_ok(mlp) {
-                return Some("activation MLP incompatible avec le tail résident".to_string());
+                return Some("MLP activation incompatible with the resident tail".to_string());
             }
         }
     }
@@ -193,14 +193,14 @@ pub(super) fn resident_full_layer_unsupported_reason(layer: &DecoderLayer) -> Op
                 || attention.resident_v_proj().bias().is_some()
                 || attention.o_proj.bias().is_some()
             {
-                return Some("full-attn projection biaisée".to_string());
+                return Some("biased full-attn projection".to_string());
             }
-            // Sans QK-norm (Llama, Mistral), la RoPE seule n'est câblée qu'au tail dense.
+            // Without QK-norm (Llama, Mistral), RoPE alone is only wired in the dense tail.
             if attention.q_norm.is_some() != attention.k_norm.is_some() {
-                return Some("full-attn q_norm/k_norm dépareillés".to_string());
+                return Some("full-attn q_norm/k_norm mismatched".to_string());
             }
             if attention.q_norm.is_none() && !matches!(mlp, FeedForward::Dense(_)) {
-                return Some("full-attn sans QK-norm hors MLP dense".to_string());
+                return Some("full-attn without QK-norm outside dense MLP".to_string());
             }
         }
         AttentionBlock::Linear(_) => {}

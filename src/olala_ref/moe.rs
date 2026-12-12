@@ -1,14 +1,14 @@
-//! MoE `olala` (modeling l. 1512-1552) : routeur σ f32, biais d'experts pour la
-//! seule sélection, top-k, renormalisation des σ non biaisés puis
-//! `× moe_routed_scaling_factor` ; experts relu² sans gate dans un latent
-//! (`down_proj` → experts → `up_proj`), expert partagé relu², somme simple.
+//! `olala` MoE (modeling l. 1512-1552): f32 σ router, expert bias used for
+//! selection only, top-k, renormalization of the unbiased σ, then
+//! `× moe_routed_scaling_factor`; relu² experts without gate in a latent
+//! space (`down_proj` → experts → `up_proj`), relu² shared expert, plain sum.
 
 use std::collections::BTreeMap;
 
 use crate::qwen4_exp::math::{linear, sigmoid};
 use crate::{Result, Tensor};
 
-/// Poids du MoE hors experts routés.
+/// MoE weights excluding the routed experts.
 pub(super) struct MoeWeights {
     pub(super) gate: Tensor,
     pub(super) expert_bias: Vec<f32>,
@@ -20,11 +20,11 @@ pub(super) struct MoeWeights {
     pub(super) scale: f32,
 }
 
-/// Sortie et écart minimal au seuil du top-k (score biaisé), sur les tokens.
+/// Output and minimal gap to the top-k threshold (biased score), over the tokens.
 pub(super) struct MoeOutput {
     pub(super) output: Tensor,
     pub(super) min_margin: f32,
-    /// Experts choisis par token, indices croissants.
+    /// Experts chosen per token, ascending indices.
     pub(super) routes: Vec<Vec<usize>>,
 }
 
@@ -39,7 +39,7 @@ fn relu2(t: Tensor) -> Result<Tensor> {
     )
 }
 
-/// MoE sur `x` `[T, hidden]` ; `expert(e)` renvoie `(W_in [I, L], W_out [L, I])`.
+/// MoE on `x` `[T, hidden]`; `expert(e)` returns `(W_in [I, L], W_out [L, I])`.
 pub(super) fn moe(
     x: &Tensor,
     w: &MoeWeights,

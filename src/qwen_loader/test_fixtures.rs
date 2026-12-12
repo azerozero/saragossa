@@ -1,4 +1,4 @@
-//! Fixtures safetensors synthétiques du loader Qwen.
+//! Synthetic safetensors fixtures for the Qwen loader.
 
 use super::*;
 use safetensors::{serialize, Dtype, View};
@@ -73,11 +73,11 @@ pub(super) fn write_safetensors(
         tensors.retain(|(existing, _)| existing != name);
         tensors.push((name.to_string(), fixture));
     }
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
-/// Renvoie une config à embeddings liés (`tie_word_embeddings`, sans `lm_head`).
+/// Returns a config with tied embeddings (`tie_word_embeddings`, no `lm_head`).
 pub(super) fn tied_test_config() -> ModelConfig {
     ModelConfig {
         tie_word_embeddings: true,
@@ -87,20 +87,20 @@ pub(super) fn tied_test_config() -> ModelConfig {
     }
 }
 
-/// Écrit un modèle à embeddings liés : `embed_tokens` présent, `lm_head` absent.
+/// Writes a model with tied embeddings: `embed_tokens` present, `lm_head` absent.
 pub(super) fn write_tied_safetensors(path: &Path) {
     let tensors = base_tensors("model.", "lm_head.")
         .into_iter()
         .filter(|(name, _)| name != "lm_head.weight")
         .collect::<Vec<_>>();
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
-/// Écrit l'équivalent non lié : `lm_head.weight` matériellement égal à `embed_tokens`.
+/// Writes the untied equivalent: `lm_head.weight` materially equal to `embed_tokens`.
 ///
-/// Oracle de correction du tying : un décodeur tied doit produire les mêmes
-/// logits qu'un décodeur où la tête LM stocke explicitement les embeddings.
+/// Correctness oracle for tying: a tied decoder must produce the same
+/// logits as a decoder whose LM head stores the embeddings explicitly.
 pub(super) fn write_explicit_tied_equivalent(path: &Path) {
     let embed = TensorFixture::f32(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
     write_safetensors(path, "model.", "lm_head.", Some(("lm_head.weight", embed)));
@@ -126,11 +126,11 @@ pub(super) fn write_safetensors_with_mlp(path: &Path) {
             TensorFixture::f32(vec![2, 4], vec![0.5, 0.0, 0.25, 0.0, 0.0, 0.5, 0.0, 0.25]),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
-/// Renvoie une config Gemma 3 minimale (GeGLU, double norme FFN, embed scale).
+/// Returns a minimal Gemma 3 config (GeGLU, double FFN norm, embed scale).
 pub(crate) fn gemma_test_config() -> ModelConfig {
     ModelConfig {
         model_type: "gemma3_text".to_string(),
@@ -139,7 +139,7 @@ pub(crate) fn gemma_test_config() -> ModelConfig {
     }
 }
 
-/// Écrit un modèle Gemma minimal : base + MLP + double norme feed-forward.
+/// Writes a minimal Gemma model: base + MLP + double feed-forward norm.
 pub(super) fn write_gemma_safetensors(path: &Path) {
     let mut tensors = base_tensors("model.", "lm_head.");
     tensors.extend([
@@ -168,8 +168,8 @@ pub(super) fn write_gemma_safetensors(path: &Path) {
             TensorFixture::f32(vec![2, 4], vec![0.5, 0.0, 0.25, 0.0, 0.0, 0.5, 0.0, 0.25]),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_layered_safetensors(path: &Path, layer_count: usize) {
@@ -177,8 +177,8 @@ pub(super) fn write_layered_safetensors(path: &Path, layer_count: usize) {
     for layer in 1..layer_count {
         tensors.extend(attention_layer_tensors("model.", layer, 2));
     }
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_gqa_safetensors(path: &Path) {
@@ -222,8 +222,8 @@ pub(super) fn write_gqa_safetensors(path: &Path) {
             ),
         ),
     ];
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_head4_safetensors(path: &Path) {
@@ -267,8 +267,8 @@ pub(super) fn write_head4_safetensors(path: &Path) {
             ),
         ),
     ];
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_qk_norm_safetensors(path: &Path) {
@@ -283,8 +283,8 @@ pub(super) fn write_qk_norm_safetensors(path: &Path) {
             TensorFixture::f32(vec![2], vec![0.25, 2.0]),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_quantized_q_proj_safetensors(path: &Path) {
@@ -362,8 +362,8 @@ pub(super) fn write_quantized_q_proj_safetensors(path: &Path) {
             TensorFixture::identity4(),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_quantized_q_proj_split_safetensors(weights: &Path, companions: &Path) {
@@ -433,8 +433,8 @@ pub(super) fn write_quantized_q_proj_split_safetensors(weights: &Path, companion
             TensorFixture::identity4(),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(weights, buffer).expect("invariant: écriture weights");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(weights, buffer).expect("invariant: weights write");
     let buffer = serialize(
         [
             (
@@ -448,8 +448,8 @@ pub(super) fn write_quantized_q_proj_split_safetensors(weights: &Path, companion
         ],
         None,
     )
-    .expect("invariant: safetensors companions sérialisable");
-    std::fs::write(companions, buffer).expect("invariant: écriture companions");
+    .expect("invariant: companions safetensors serializable");
+    std::fs::write(companions, buffer).expect("invariant: companions write");
 }
 
 pub(super) fn write_quantized_embedding_safetensors(path: &Path) {
@@ -523,8 +523,8 @@ pub(super) fn write_quantized_embedding_safetensors(path: &Path) {
             TensorFixture::identity4(),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_fp8_q_proj_safetensors(path: &Path) {
@@ -540,8 +540,8 @@ pub(super) fn write_fp8_q_proj_safetensors(path: &Path) {
             TensorFixture::f32(vec![1], vec![2.0]),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_moe_safetensors(path: &Path) {
@@ -584,8 +584,8 @@ pub(super) fn write_moe_safetensors(path: &Path) {
             TensorFixture::identity2(),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_moe_safetensors_without_shared(path: &Path) {
@@ -612,8 +612,8 @@ pub(super) fn write_moe_safetensors_without_shared(path: &Path) {
             TensorFixture::f32(vec![2, 2, 2], vec![1.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5]),
         ),
     ]);
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn write_hybrid_safetensors(path: &Path) {
@@ -680,8 +680,8 @@ pub(super) fn write_hybrid_safetensors(path: &Path) {
         ),
     ];
     tensors.extend(gated_attention_layer_tensors("model.", 1));
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn gated_attention_layer_tensors(
@@ -793,8 +793,8 @@ pub(super) fn write_quantized_moe_safetensors(path: &Path) {
             vec![4, 1],
         ));
     }
-    let buffer = serialize(tensors, None).expect("invariant: safetensors sérialisable");
-    std::fs::write(path, buffer).expect("invariant: écriture safetensors");
+    let buffer = serialize(tensors, None).expect("invariant: safetensors serializable");
+    std::fs::write(path, buffer).expect("invariant: safetensors write");
 }
 
 pub(super) fn quantized_expert_identity4(prefix: &str) -> Vec<(String, TensorFixture)> {

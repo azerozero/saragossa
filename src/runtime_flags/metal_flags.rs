@@ -8,13 +8,13 @@ use metal::MTLResourceOptions;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-/// Compilation Metal rapide, active par défaut (`SARAGOSSA_RUST_METAL_FAST_MATH=1`).
-/// `=0` désactive fast-math pour diagnostiquer les écarts numériques. Lu une fois
-/// au premier usage : régler avant de créer le runtime, puis relancer le processus.
-/// Les kernels déjà précis (quantification KV et FlashNext) le restent.
+/// Fast Metal compilation, on by default (`SARAGOSSA_RUST_METAL_FAST_MATH=1`).
+/// `=0` turns fast-math off to diagnose numerical gaps. Read once
+/// at first use: set it before creating the runtime, then restart the process.
+/// Kernels that are already precise (KV quantization and FlashNext) stay so.
 ///
-/// Limite : les appels explicites `fast::` restent rapides, même avec `=0`.
-/// Dans `src/kernels.metal`, les 22 appels sont tous des `fast::exp` :
+/// Limit: explicit `fast::` calls stay fast, even with `=0`.
+/// In `src/kernels.metal`, all 22 calls are `fast::exp`:
 /// - `weighted_sum_add_grouped_topk_f32` (1) ;
 /// - `weighted_sum_add_shared_topk_f32` (1) ;
 /// - `affine_gather_down_weighted_shared_fast_u8_gs64_f32` (1) ;
@@ -26,8 +26,8 @@ use std::sync::OnceLock;
 /// - `causal_attention_prefill_batch_long_d256_f32` (2) ;
 /// - `causal_attention_prefill_batch_gqa8x4_d256_f32` (8).
 ///
-/// Les sources embarquées du decode résident et des assets peuvent aussi utiliser
-/// `fast::` : ce flag ne garantit donc pas une arithmétique précise partout.
+/// The embedded sources of the resident decode and of assets may also use
+/// `fast::`: this flag therefore does not guarantee precise arithmetic everywhere.
 pub(crate) fn metal_fast_math_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = METAL_FAST_MATH_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -43,7 +43,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Force les options des compilations sur ce thread le temps de `run`.
+/// Forces the compilation options on this thread for the duration of `run`.
 #[cfg(test)]
 pub(crate) fn with_metal_fast_math_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
@@ -61,24 +61,24 @@ pub(crate) fn resident_concurrent_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_RESIDENT_CONCURRENT", false))
 }
 
-/// MLP dense fusionné gate+up+SwiGLU au prefill (kernel
-/// `gemm_nax_coop_qb_tiled_u4_gate_up_swiglu`, sortie bf16 vers le down_proj).
-/// Actif par défaut depuis le 2026-10-21, kill-switch
+/// Fused dense MLP gate+up+SwiGLU at prefill (kernel
+/// `gemm_nax_coop_qb_tiled_u4_gate_up_swiglu`, bf16 output to the down_proj).
+/// On by default since 2026-10-21, kill-switch
 /// `SARAGOSSA_RUST_PREFILL_FUSED_MLP=0`.
 pub(crate) fn prefill_fused_mlp_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_FUSED_MLP", true))
 }
 
-/// Déroulement complet des pas K des GEMM tuilés NAX (`NAX_KK_UNROLL` de
-/// `na_gemm.metal`), égal au bit. Kill-switch `SARAGOSSA_RUST_NAX_KK_UNROLL=0`.
+/// Full unrolling of the K steps of the tiled NAX GEMMs (`NAX_KK_UNROLL` of
+/// `na_gemm.metal`), bit-identical. Kill-switch `SARAGOSSA_RUST_NAX_KK_UNROLL=0`.
 pub(crate) fn nax_kk_unroll_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_NAX_KK_UNROLL", true))
 }
 
-/// Préambule des sources NAX : vide par défaut, macro de déroulement vide
-/// sous le kill-switch.
+/// Preamble of the NAX sources: empty by default, unroll macro empty
+/// under the kill-switch.
 pub(crate) fn nax_source_prelude() -> &'static str {
     if nax_kk_unroll_enabled() {
         ""
@@ -87,10 +87,10 @@ pub(crate) fn nax_source_prelude() -> &'static str {
     }
 }
 
-/// QMV micro à quatre lignes par simdgroup (`micro_qmv4_*`), égal au bit au
-/// QMV à une ligne. Opt-in `SARAGOSSA_RUST_MICRO_QMV_ROWS4=1` : la sonde M=1
-/// gagne 7 à 13 % de bande passante, mais le decode mxfp4 du 27B perd 13 %
-/// (31,2 → 27,2 tok/s, 16 nov. 2026), quatre fois moins de simdgroups en vol.
+/// Micro QMV with four rows per simdgroup (`micro_qmv4_*`), bit-identical to the
+/// one-row QMV. Opt-in `SARAGOSSA_RUST_MICRO_QMV_ROWS4=1`: the M=1 probe
+/// gains 7 to 13% of bandwidth, but the mxfp4 decode of the 27B loses 13%
+/// (31.2 → 27.2 tok/s, 16 Nov 2026), four times fewer simdgroups in flight.
 pub(crate) fn micro_qmv_rows4_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = MICRO_QMV_ROWS4_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -106,7 +106,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Force le QMV micro à quatre lignes sur ce thread le temps de `run`.
+/// Forces the four-row micro QMV on this thread for the duration of `run`.
 #[cfg(test)]
 pub(crate) fn with_micro_qmv_rows4_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
@@ -119,35 +119,35 @@ pub(crate) fn with_micro_qmv_rows4_override<R>(enabled: bool, run: impl FnOnce()
     run()
 }
 
-/// Même fusion pour les poids à micro-échelles (`micro_gemm_gate_up_swiglu_*`),
-/// égale au bit aux passes séparées. Kill-switch
+/// Same fusion for weights with micro-scales (`micro_gemm_gate_up_swiglu_*`),
+/// bit-identical to the separate passes. Kill-switch
 /// `SARAGOSSA_RUST_PREFILL_FUSED_MLP_MICRO=0`.
 pub(crate) fn prefill_fused_mlp_micro_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_PREFILL_FUSED_MLP_MICRO", true))
 }
 
-/// Flag historique retiré. Une demande `SARAGOSSA_RUST_LINEAR_CHUNKED=1`
-/// est refusée dès la construction du backend : garder le NAX ou le scan par défaut.
+/// Retired legacy flag. A request for `SARAGOSSA_RUST_LINEAR_CHUNKED=1`
+/// is rejected at backend construction: keep NAX or the default scan.
 pub(crate) fn linear_chunked_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LINEAR_CHUNKED", false))
 }
 
-/// Refuse le chemin retiré avant tout accès Metal, indépendamment du mode
-/// résident ou per-op et de leurs replis sur erreur d'exécution.
+/// Rejects the retired path before any Metal access, regardless of the resident
+/// or per-op mode and of their fallbacks on runtime error.
 pub(crate) fn validate_linear_chunked_flag() -> Result<()> {
     if linear_chunked_enabled() {
         return Err(InferError::Config(
-            "SARAGOSSA_RUST_LINEAR_CHUNKED: chemin retiré (course, bornes et ratios de decay); supprimer le flag pour conserver NAX ou le scan séquentiel".into(),
+            "SARAGOSSA_RUST_LINEAR_CHUNKED: retired path (race, bounds and decay ratios); remove the flag to keep NAX or the sequential scan".into(),
         ));
     }
     Ok(())
 }
 
-/// Active le MoE routé prefill via le kernel `gather_qmm` porté (cooperative_tensor
-/// quantifié groupé, ~7,6× le qmv). Tri+pad par expert (16-aligné, CPU, readback des
-/// indices), UN dispatch par projection lisant le poids empilé packed. Opt-in.
+/// Enables the prefill routed MoE through the ported `gather_qmm` kernel (grouped
+/// quantized cooperative_tensor, ~7.6× the qmv). Sort+pad per expert (16-aligned, CPU, readback of the
+/// indices), ONE dispatch per projection reading the stacked packed weight. Opt-in.
 pub(crate) fn moe_coop_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = MOE_COOP_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -157,63 +157,63 @@ pub(crate) fn moe_coop_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_COOP", true))
 }
 
-/// Active F2 : fusion gate+up+SwiGLU du MoE coop résident. Byte-identique :
-/// accumulation f32 inchangée puis cast bf16 direct dans l'épilogue.
+/// Enables F2: gate+up+SwiGLU fusion of the resident coop MoE. Byte-identical:
+/// f32 accumulation unchanged then direct bf16 cast in the epilogue.
 pub(crate) fn moe_coop_fused_swiglu_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_COOP_FUSED_SWIGLU", true))
 }
 
-/// Active le MoE routé coop u4 gs64 au prefill (kernels
+/// Enables the u4 gs64 routed coop MoE at prefill (kernels
 /// `gemm_nax_coop_qb_grouped_*_u4`).
 ///
-/// Défaut ON (décision produit 2026-07-02) : kernel prouvé bit-identique au
-/// chemin u8 coop à poids logiques égaux (tests `*_bit_identical_to_u8_*`) ;
-/// la déviation greedy possible sur certains prompts = near-ties bf16
-/// tensor-core, la MÊME classe que le dense u4/u8 NA déjà défaut ON (byte-
-/// identité prompt-dépendante, sortie cohérente). Gain mesuré : prefill voix
-/// 4bit @524 tokens 457 → 248 ms (×1,84). Kill-switch : `SARAGOSSA_RUST_MOE_COOP_U4=0`.
+/// Default ON (product decision 2026-07-02): kernel proven bit-identical to the
+/// u8 coop path at equal logical weights (tests `*_bit_identical_to_u8_*`);
+/// the possible greedy deviation on some prompts = bf16 tensor-core near-ties,
+/// the SAME class as the dense u4/u8 NA already default ON (prompt-dependent
+/// byte identity, coherent output). Measured gain: voice prefill
+/// 4bit @524 tokens 457 → 248 ms (×1.84). Kill-switch: `SARAGOSSA_RUST_MOE_COOP_U4=0`.
 pub(crate) fn moe_coop_u4_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_COOP_U4", true))
 }
 
-/// Active la bascule routed coop du prefill (MoE routé du tail résident : Qwen3-30B-A3B
-/// sans expert partagé, et flint avec son expert partagé sans gate, cf.
-/// [`flint_moe_coop_enabled`]) vers les kernels groupés `gemm_nax_coop_qb_grouped_*`.
+/// Enables the routed coop switch of the prefill (routed MoE of the resident tail: Qwen3-30B-A3B
+/// without shared expert, and flint with its shared expert without gate, see
+/// [`flint_moe_coop_enabled`]) to the grouped kernels `gemm_nax_coop_qb_grouped_*`.
 ///
-/// Défaut ON (décision produit 2026-07-04, politique near-tie). Historique :
-/// la « divergence » initiale de D-30B était contaminée par le bug du plafond
-/// 256 de l'attention prefill (sortie non écrite → déchet déterministe) ;
-/// après ce fix, le dossier C1b texte réel (D-COOP-2) qualifie une classe
-/// near-tie PROPRE : ids byte-identiques à ~1k ET ~9k tokens, un seul flip à
-/// ~4k (marge 0,0084), zéro dégénérescence, zéro dérive d'accumulation ;
-/// oracle multi-tuiles gather↔coop aux dimensions 30B : max_abs 1,8e-4
-/// (l'ordre de réduction tensor-core groupé ≠ qmv par-ligne, byte-id
-/// structurellement hors d'atteinte). Gain mesuré (tronc avec attention
-/// batchée) : prefill 30B ×1,25-1,50 sur toute la courbe (@8k 345→517 tok/s,
-/// @32k 138→179). Gate INDÉPENDANT de `SARAGOSSA_RUST_MOE_COOP` (shared 35B).
-/// Kill-switch : `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`.
+/// Default ON (product decision 2026-07-04, near-tie policy). History:
+/// the initial D-30B "divergence" was contaminated by the bug of the 256
+/// prefill attention cap (output not written → deterministic garbage);
+/// after this fix, the real-text C1b file (D-COOP-2) qualifies a CLEAN
+/// near-tie class: byte-identical ids at ~1k AND ~9k tokens, a single flip at
+/// ~4k (margin 0.0084), zero degeneration, zero accumulation drift;
+/// multi-tile gather↔coop oracle at 30B dimensions: max_abs 1.8e-4
+/// (the grouped tensor-core reduction order ≠ per-row qmv, byte identity
+/// structurally out of reach). Measured gain (trunk with batched
+/// attention): 30B prefill ×1.25-1.50 over the whole curve (@8k 345→517 tok/s,
+/// @32k 138→179). Gate INDEPENDENT of `SARAGOSSA_RUST_MOE_COOP` (shared 35B).
+/// Kill-switch: `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`.
 pub(crate) fn moe_routed_coop_prefill_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL", true))
 }
 
-/// Étend la bascule routed coop du prefill au MoE flint (routeur sigmoïde et
-/// expert partagé sans gate). Exige aussi `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL`.
+/// Extends the routed coop switch of the prefill to the flint MoE (sigmoid router and
+/// shared expert without gate). Also requires `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL`.
 ///
-/// Profilage : ce chemin publie une seule section `moe_routed_coop`, qui couvre
-/// `router_topk` + `moe_gate_up` + `moe_down` + `moe_weighted_sum` du chemin qmv.
+/// Profiling: this path publishes a single `moe_routed_coop` section, which covers
+/// `router_topk` + `moe_gate_up` + `moe_down` + `moe_weighted_sum` of the qmv path.
 ///
-/// Défaut ON (mesuré le 30 oct. 2026 sur flint-int4) : à 32k, MoE routé
-/// 18,5 → 5,2 s et prefill 37,2 → 24,6 s ; à 16k, logits coop contre qmv
-/// max 3,3 / moyenne 0,50, argmax 15/15 et 16 tokens greedy identiques ; 16
-/// tokens greedy mlx identiques. Seule la position 3 de l'oracle mlx dépasse
-/// les seuils f32 (14,4 / 2,1), comme mlx bf16 contre mlx f32 (16,9 / 2,6) :
-/// quasi-égalité de routage sensible à l'arrondi bf16. Les 21 écarts de
-/// top-k coop contre qmv tracés sur ce prompt sont tous des quasi-égalités
+/// Default ON (measured on 30 Oct 2026 on flint-int4): at 32k, routed MoE
+/// 18.5 → 5.2 s and prefill 37.2 → 24.6 s; at 16k, coop logits against qmv
+/// max 3.3 / mean 0.50, argmax 15/15 and 16 identical greedy tokens; 16
+/// identical mlx greedy tokens. Only position 3 of the mlx oracle exceeds
+/// the f32 thresholds (14.4 / 2.1), like mlx bf16 against mlx f32 (16.9 / 2.6):
+/// routing near-tie sensitive to bf16 rounding. The 21 gaps in
+/// coop vs qmv top-k traced on this prompt are all near-ties
 /// (`flint_int4_metal_matches_mlx_oracle`).
-/// Kill-switch : `SARAGOSSA_RUST_FLINT_MOE_COOP=0`.
+/// Kill-switch: `SARAGOSSA_RUST_FLINT_MOE_COOP=0`.
 pub(crate) fn flint_moe_coop_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = FLINT_MOE_COOP_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -229,17 +229,17 @@ pub(crate) fn flint_moe_coop_enabled() -> bool {
     })
 }
 
-/// Kernels groupés TUILÉS pour le MoE coop routé et partagé
-/// (`gemm_nax_coop_qb_grouped_*_u4_bm*`) : tuiles d'un expert de
-/// `MOE_COOP_TILED_BM` lignes × 64 colonnes au lieu de 16 × 32, poids
-/// déquantifié une fois par tuile en mémoire threadgroup. Même arithmétique
-/// que les kernels 16 × 32 (oracle bit à bit dans les tests). Le choix du
-/// routeur (softmax ou sigmoïde) ne change pas cette arithmétique.
+/// TILED grouped kernels for the routed and shared coop MoE
+/// (`gemm_nax_coop_qb_grouped_*_u4_bm*`): tiles of an expert of
+/// `MOE_COOP_TILED_BM` rows × 64 columns instead of 16 × 32, weight
+/// dequantized once per tile in threadgroup memory. Same arithmetic
+/// as the 16 × 32 kernels (bit-for-bit oracle in the tests). The choice of the
+/// router (softmax or sigmoid) does not change this arithmetic.
 ///
-/// NOTE: Mesuré le 31 oct. 2026 sur flint-int4 (prefill seul, morceaux de
-/// 4096) : MoE routé 4,49 → 3,17 s à 32k et 9,89 → 6,99 s à 64k, prefill
-/// 10,6 → 9,4 s et 27,2 → 23,5 s. Hidden du prefill 16k bit à bit identiques
-/// aux kernels 16 × 32 et greedy identique
+/// NOTE: Measured on 31 Oct 2026 on flint-int4 (prefill only, chunks of
+/// 4096): routed MoE 4.49 → 3.17 s at 32k and 9.89 → 6.99 s at 64k, prefill
+/// 10.6 → 9.4 s and 27.2 → 23.5 s. 16k prefill hidden bit-identical
+/// to the 16 × 32 kernels and identical greedy
 /// (`flint_int4_moe_coop_tiled_matches_16x32`).
 /// Kill switch `SARAGOSSA_RUST_MOE_COOP_TILED=0`. It covers both routers, so
 /// the old Flint-only name `SARAGOSSA_RUST_FLINT_MOE_COOP_TILED` is a plain
@@ -270,10 +270,10 @@ pub(crate) fn flint_moe_coop_tiled_override() -> Option<bool> {
     FLINT_MOE_COOP_TILED_TEST_OVERRIDE.with(Cell::get)
 }
 
-/// Force les kernels coop tuilés de flint sur ce thread le temps de `run`.
+/// Forces the flint tiled coop kernels on this thread for the duration of `run`.
 #[cfg(test)]
 pub(crate) fn with_flint_moe_coop_tiled_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
-    /// Rétablit le réglage précédent, panique comprise.
+    /// Restores the previous setting, including on panic.
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -291,8 +291,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Force le MoE coop du prefill sur ce thread le temps de `run` (`false` :
-/// qmv par ligne, seul chemin exact face à une référence float32).
+/// Forces the prefill coop MoE on this thread for the duration of `run` (`false`:
+/// per-row qmv, the only exact path against a float32 reference).
 #[cfg(test)]
 pub(crate) fn with_moe_coop_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
@@ -307,16 +307,16 @@ pub(crate) fn with_moe_coop_override<R>(enabled: bool, run: impl FnOnce() -> R) 
 
 #[cfg(test)]
 thread_local! {
-    // Par thread : les tests parallèles comparent coop et qmv sans se gêner.
+    // Per thread: parallel tests compare coop and qmv without interfering.
     static FLINT_MOE_COOP_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Force la bascule flint coop sur ce thread le temps de `run`, pour un
-/// oracle coop contre qmv (`OnceLock` non réglable dans le processus de test).
+/// Forces the flint coop switch on this thread for the duration of `run`, for a
+/// coop vs qmv oracle (`OnceLock` cannot be set in the test process).
 #[cfg(test)]
 pub(crate) fn with_flint_moe_coop_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
-    /// Rétablit le réglage précédent, panique comprise.
+    /// Restores the previous setting, including on panic.
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -328,22 +328,22 @@ pub(crate) fn with_flint_moe_coop_override<R>(enabled: bool, run: impl FnOnce() 
 }
 #[cfg(test)]
 thread_local! {
-    // Par thread, comme la bascule coop : greedy NA contre qmv sur un même
-    // modèle chargé, sans recharger 22 Go de poids.
+    // Per thread, like the coop switch: NA vs qmv greedy on the same
+    // loaded model, without reloading 22 GB of weights.
     static QMM_NA_U4_MIN_DIM_TEST_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Plancher du GEMM NA u4 forcé sur ce thread, prioritaire sur l'executor.
+/// Floor of the NA u4 GEMM forced on this thread, taking priority over the executor.
 #[cfg(test)]
 pub(crate) fn qmm_na_u4_min_dim_test_override() -> Option<usize> {
     QMM_NA_U4_MIN_DIM_TEST_OVERRIDE.with(std::cell::Cell::get)
 }
 
-/// Force le plancher du GEMM NA u4 sur ce thread le temps de `run`.
+/// Forces the NA u4 GEMM floor on this thread for the duration of `run`.
 #[cfg(test)]
 pub(crate) fn with_qmm_na_u4_min_dim_override<R>(min_dim: usize, run: impl FnOnce() -> R) -> R {
-    /// Rétablit le réglage précédent, panique comprise.
+    /// Restores the previous setting, including on panic.
     struct Restore(Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -357,24 +357,24 @@ pub(crate) fn with_qmm_na_u4_min_dim_override<R>(min_dim: usize, run: impl FnOnc
 
 #[cfg(test)]
 thread_local! {
-    // Par thread comme le plancher forcé : prouve qu'un greedy réel a bien
-    // emprunté le bf16×3, sans compter les dispatches des autres tests.
+    // Per thread like the forced floor: proves that a real greedy did
+    // take the bf16×3 path, without counting the dispatches of other tests.
     static QMM_NA_U4_X3_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Compte un dispatch du GEMM NA u4 bf16×3 sur ce thread.
+/// Counts one dispatch of the NA u4 bf16×3 GEMM on this thread.
 #[cfg(test)]
 pub(crate) fn count_qmm_na_u4_x3_dispatch() {
     QMM_NA_U4_X3_DISPATCHES.with(|cell| cell.set(cell.get() + 1));
 }
 
-/// Nombre de dispatches du GEMM NA u4 bf16×3 encodés sur ce thread.
+/// Number of NA u4 bf16×3 GEMM dispatches encoded on this thread.
 #[cfg(test)]
 pub(crate) fn qmm_na_u4_x3_dispatches_for_test() -> usize {
     QMM_NA_U4_X3_DISPATCHES.with(std::cell::Cell::get)
 }
 
-/// Vues de poids mmap sans copie créées par le processus (tests).
+/// Zero-copy mmap weight views created by the process (tests).
 #[cfg(test)]
 pub(crate) static MMAP_WEIGHT_VIEWS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -390,7 +390,7 @@ pub(crate) fn qmm_na_enabled() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    // Isole le flag du OnceLock et des autres tests exécutés en parallèle.
+    // Isolates the flag from the OnceLock and from other tests running in parallel.
     static QMM_NA_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
@@ -412,18 +412,18 @@ pub(crate) fn qmm_na_gs128_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_QMM_NA_GS128", true))
 }
 
-/// Active le GEMM NA fused-tiled comme tête de précédence prefill.
+/// Enables the fused-tiled NA GEMM as head of the prefill precedence.
 ///
-/// Défaut ON (décision produit 2026-07-02, C3) : le chemin dense/u8 NA qualifié
-/// devient le routeur principal ; kill-switch `SARAGOSSA_RUST_QMM_NA_FUSED_TILED=0`.
+/// Default ON (product decision 2026-07-02, C3): the qualified dense/u8 NA path
+/// becomes the main router; kill-switch `SARAGOSSA_RUST_QMM_NA_FUSED_TILED=0`.
 pub(crate) fn qmm_na_fused_tiled_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_QMM_NA_FUSED_TILED", true))
 }
 
-/// Active le sous-chemin u4 du GEMM NA fused-tiled.
+/// Enables the u4 sub-path of the fused-tiled NA GEMM.
 ///
-/// Défaut ON (décision produit 2026-07-02, C3) sous
+/// Default ON (product decision 2026-07-02, C3) under
 /// `SARAGOSSA_RUST_QMM_NA_FUSED_TILED`; kill-switch
 /// `SARAGOSSA_RUST_QMM_NA_FUSED_TILED_U4=0`.
 pub(crate) fn qmm_na_fused_tiled_u4_enabled() -> bool {
@@ -494,8 +494,8 @@ pub(crate) fn with_na_exact_variant<R>(variant: Option<char>, run: impl FnOnce()
     run()
 }
 
-/// Opt-in tant que l'égalité bit à bit portée de reti n'est pas validée ici.
-/// `SARAGOSSA_RUST_QMM_U6=0` conserve le qmv répliqué pour le prefill.
+/// Opt-in until the bit-for-bit equality carried over from reti is validated here.
+/// `SARAGOSSA_RUST_QMM_U6=0` keeps the replicated qmv for the prefill.
 pub(crate) fn qmm_u6_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = QMM_U6_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -507,7 +507,7 @@ pub(crate) fn qmm_u6_enabled() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    // Isole le flag du OnceLock et des autres tests exécutés en parallèle.
+    // Isolates the flag from the OnceLock and from other tests running in parallel.
     static QMM_U6_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
@@ -534,10 +534,10 @@ pub(crate) fn linear_z_beta_gate_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LINEAR_Z_BETA_GATE", true))
 }
 
-/// Projection d'entrée linear-attn concaténée (`weights.full`),
-/// `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`, défaut ON. NOTE: un seul interrupteur
-/// pour le mono-ligne ET la vérification en lignes (27B dense compris) : `=0`
-/// coupe les deux, il n'y a pas de repli propre aux lignes.
+/// Concatenated linear-attn input projection (`weights.full`),
+/// `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`, default ON. NOTE: a single switch
+/// for the single-row path AND the row verification (dense 27B included): `=0`
+/// turns off both, there is no clean row-specific fallback.
 pub(crate) fn linear_full_concat_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LINEAR_FULL_CONCAT", true))
@@ -577,8 +577,8 @@ pub(crate) fn fused_rms_prologue_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FUSED_RMS_PROLOGUE", true))
 }
 
-/// Fusion `down_proj` u4 + résiduel du tail dense résident (pairwise p2).
-/// OFF hors harnais pairwise : aucun env, défaut de production inchangé.
+/// Fused u4 `down_proj` + residual of the resident dense tail (pairwise p2).
+/// OFF outside the pairwise harness: no env, production default unchanged.
 pub(crate) fn qmv_u4_residual_enabled() -> bool {
     #[cfg(feature = "devtools")]
     if let Some(case) = crate::runtime_flags::pairwise::current() {
@@ -602,9 +602,9 @@ pub(crate) fn linear_delta_dk128_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_LINEAR_DELTA_DK128", true))
 }
 
-/// Captures SSM de la vérification en lignes en mode journal : état d'entrée et
-/// journal delta/k/decay au lieu d'un état complet par ligne, état accepté rejoué au
-/// rollback (bit-identique). `SARAGOSSA_RUST_LINEAR_CAPTURE_JOURNAL=1` (défaut OFF).
+/// SSM captures of the row verification in journal mode: input state and
+/// delta/k/decay journal instead of a full state per row, accepted state replayed at
+/// rollback (bit-identical). `SARAGOSSA_RUST_LINEAR_CAPTURE_JOURNAL=1` (default OFF).
 pub(crate) fn linear_capture_journal_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -612,11 +612,11 @@ pub(crate) fn linear_capture_journal_enabled() -> bool {
     })
 }
 
-/// Vérification MTP : conv/normes/gates et rms-gate batchés sur les lignes du
-/// draft (kernels du prefill) au lieu d'une boucle de dispatches par ligne.
-/// `SARAGOSSA_RUST_LINEAR_ROWS_BATCHED=0` rétablit la boucle (repli A/B).
-/// Delta par séquence avec captures SSM dans le chemin en lignes (un dispatch au
-/// lieu de `rows` delta + copies). `SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0` : boucle.
+/// MTP verification: conv/norms/gates and rms-gate batched over the rows of the
+/// draft (prefill kernels) instead of a per-row dispatch loop.
+/// `SARAGOSSA_RUST_LINEAR_ROWS_BATCHED=0` restores the loop (A/B fallback).
+/// Per-sequence delta with SSM captures in the row path (one dispatch
+/// instead of `rows` deltas + copies). `SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0`: loop.
 pub(crate) fn linear_rows_seq_delta_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -649,7 +649,7 @@ pub(crate) fn fused_gate_up_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FUSED_GATE_UP", true))
 }
 
-/// Active la fusion gate+up+swiglu du **shared-expert** (tranche 3).
+/// Enables the gate+up+swiglu fusion of the **shared-expert** (slice 3).
 pub(crate) fn fused_shared_gate_up_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FUSED_SHARED_GATE_UP", true))
@@ -660,9 +660,9 @@ pub(crate) fn moe_shared_route_overlap_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_SHARED_ROUTE_OVERLAP", true))
 }
 
-/// Top-k large (un thread par logit) au-delà de 256 experts ; repli sur le
-/// kernel parallèle avec `SARAGOSSA_RUST_TOPK_WIDE=0`. Il prime sur
-/// `SARAGOSSA_RUST_TOPK_PARALLEL=0` : même résultat, bit à bit, que le kernel parallèle.
+/// Wide top-k (one thread per logit) beyond 256 experts; falls back to the
+/// parallel kernel with `SARAGOSSA_RUST_TOPK_WIDE=0`. It takes precedence over
+/// `SARAGOSSA_RUST_TOPK_PARALLEL=0`: same result, bit for bit, as the parallel kernel.
 pub(crate) fn topk_wide_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TOPK_WIDE", true))
@@ -695,7 +695,7 @@ thread_local! {
     static PRIVATE_SCRATCH_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Isole le mode de stockage du test sans modifier l'environnement ni son OnceLock.
+/// Isolates the storage mode of the test without changing the environment or its OnceLock.
 #[cfg(test)]
 pub(crate) fn with_private_scratch_override<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
@@ -708,9 +708,9 @@ pub(crate) fn with_private_scratch_override<R>(enabled: bool, run: impl FnOnce()
     run()
 }
 
-/// Nombre de préparations `xt`/`sum` du qmv-T device (défaut 1). Mesure seulement :
-/// la préparation est idempotente, la rejouer chiffre son coût avec sa barrière.
-/// `SARAGOSSA_RUST_QMVT_PREP_REPEAT`, borné à 1..=8.
+/// Number of `xt`/`sum` preparations of the device qmv-T (default 1). Measurement only:
+/// the preparation is idempotent, replaying it quantifies its cost with its barrier.
+/// `SARAGOSSA_RUST_QMVT_PREP_REPEAT`, bounded to 1..=8.
 pub(crate) fn qmvt_prep_repeat() -> usize {
     static REPEAT: OnceLock<usize> = OnceLock::new();
     *REPEAT.get_or_init(|| {

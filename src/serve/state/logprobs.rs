@@ -55,14 +55,12 @@ impl LoadedModel {
     pub(super) fn score(&self, prompt: &str, top_n: usize) -> ServeResult<ScoredPrompt> {
         let cap = self.llm.decoder.score_max_tokens();
         let too_long = |tokens: String| {
-            ServeError::Http(format!(
-                "prompt: {tokens} tokens, plafond du score {cap} tokens"
-            ))
+            ServeError::Http(format!("prompt: {tokens} tokens, score cap {cap} tokens"))
         };
         // Rejection before tokenization: no token exceeds MAX_BYTES_PER_TOKEN bytes
         // on average, so a 16 MiB body costs nothing.
         if prompt.len() > cap.saturating_mul(MAX_BYTES_PER_TOKEN) {
-            return Err(too_long(format!("plus de {cap}")));
+            return Err(too_long(format!("more than {cap}")));
         }
         let ids: Vec<usize> = self
             .llm
@@ -216,7 +214,7 @@ mod tests {
         ] {
             let error = loaded.score(&prompt, 0).err().expect("refus");
             assert!(matches!(error, ServeError::Http(_)), "{error}");
-            assert!(error.to_string().contains("plafond du score"), "{error}");
+            assert!(error.to_string().contains("score cap"), "{error}");
         }
     }
 

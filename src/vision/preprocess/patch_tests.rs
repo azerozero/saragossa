@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn vision_patch_rows_follow_spatial_groups_then_channels_and_time() -> Result<()> {
-    // Chaque coordonnée et chaque canal porte sa propre information : une
-    // transposition H/W, C/T ou un parcours raster des patchs devient visible.
+    // Each coordinate and each channel carries its own information: an
+    // H/W transposition, C/T or a raster walk of the patches becomes visible.
     let mut pixels = Vec::new();
     for y in 0..64 {
         for x in 0..96 {

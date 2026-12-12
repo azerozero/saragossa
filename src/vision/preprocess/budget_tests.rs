@@ -11,7 +11,7 @@ const PROFILES: [ImageProfile; 4] = [
 fn vision_normalization_and_patches_accept_the_budget_boundary() -> Result<()> {
     let profile = ImageProfile::Thx02;
     let maximum = profile.pixel_bounds().1;
-    // Le plus petit plafond suffit à exercer les vraies allocations autorisées.
+    // The smallest cap is enough to exercise the real permitted allocations.
     let below = RgbImage::from_rgb8(1, maximum - 1, vec![0; (maximum as usize - 1) * 3])?;
     assert_eq!(
         below.normalize_and_repeat(profile)?.pixels().len(),
@@ -28,7 +28,7 @@ fn vision_normalization_and_patches_accept_the_budget_boundary() -> Result<()> {
 fn vision_temporal_budget_checks_exact_pixel_and_byte_boundaries() -> Result<()> {
     for profile in PROFILES {
         let maximum = profile.pixel_bounds().1;
-        // Vérifier les grandes bornes sans réserver de tampon de cette taille.
+        // Check the large bounds without reserving a buffer of that size.
         for pixels in [maximum - 1, maximum] {
             let len = temporal_len(1, pixels, profile)?;
             assert_eq!(len, pixels as usize * 6);
@@ -52,8 +52,8 @@ fn vision_public_stages_reject_oversized_dimensions_before_touching_buffers() {
         let maximum = profile.pixel_bounds().1;
         let side = if maximum == 16_777_216 { 4096 } else { 1280 };
         for (height, width) in [(1, maximum + 1), (side, side + 32), (8192, 8192)] {
-            // Sentinelles internes sans stockage : le refus doit précéder
-            // toute allocation de sortie et tout accès aux pixels d'entrée.
+            // Internal sentinels without storage: the refusal must precede
+            // any output allocation and any access to the input pixels.
             let rgb = RgbImage {
                 height,
                 width,

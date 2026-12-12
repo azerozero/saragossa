@@ -32,7 +32,7 @@ fn live_loads_voicedesign_payloads_and_forwards_talker() -> Result<()> {
     // The snapshot holds real weights (HF, live-only): its 64-bit FNV-1a
     // checksum is not a known vector to pin here. Exact equality on a
     // reference vector lives in the isolated tests
-    // `fnv1a64_update_matches_official_reference_vectors` et
+    // `fnv1a64_update_matches_official_reference_vectors` and
     // `payload_summary_checksum_hashes_raw_tensor_bytes_fnv1a64`
     // (deterministic synthetic payload); this test stays a smoke
     // check for non-zero values on live data.

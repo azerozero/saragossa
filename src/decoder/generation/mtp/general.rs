@@ -1,4 +1,4 @@
-//! Proposition MTP, vérification et restauration de l’historique.
+//! MTP proposal, verification and history restoration.
 
 use super::*;
 
@@ -8,7 +8,7 @@ impl CausalDecoder {
         mut state: MtpDecodeState,
         cycle: &MtpCycle<'_>,
     ) -> Result<(MtpDecodeState, usize)> {
-        // Un repli ne peut jamais consommer une ancienne copie CPU de l'état.
+        // A fallback can never consume an old CPU copy of the state.
         let mut cpu_state = state.final_state.into_cpu()?;
         let mut local_mtp_cache = LayerKvCache::default();
         let mut draft_hidden = cpu_state.clone();
@@ -33,16 +33,16 @@ impl CausalDecoder {
         };
         #[cfg(not(gpu_metal))]
         let mtp_resident = false;
-        // Avec une proposition du lookup, la tête MTP ne sert qu'à écrire la
-        // ligne KV du token primaire dans l'historique committed : la mise à
-        // jour après vérification tronque à `cycle_mtp_offset + 1` et suppose
-        // cette ligne présente. En fresh il n'y a rien à écrire.
+        // With a lookup proposal, the MTP head only serves to write the
+        // KV row of the primary token into the committed history: the update
+        // after verification truncates to `cycle_mtp_offset + 1` and assumes
+        // this row is present. In fresh mode there is nothing to write.
         let head_depth = match cycle.lookup_drafts.as_ref() {
             Some(_) => usize::from(state.mtp_history_cache.is_some()),
             None => cycle.step_depth,
         };
-        // Les drafts chaînés sur le GPU imposent l'argmax : à T>0 chaque pas
-        // relit ses logits pour échantillonner sur le CPU.
+        // Drafts chained on the GPU force argmax: at T>0 each step
+        // reads back its logits to sample on the CPU.
         #[cfg(gpu_metal)]
         if mtp_resident && cycle.options.temperature <= f32::EPSILON {
             let profile_start = mtp_profile_start(state.profile_mtp_steps);
@@ -62,7 +62,7 @@ impl CausalDecoder {
                 let absolute_position = cycle
                     .history_offset
                     .checked_add(position)
-                    .ok_or_else(|| InferError::Dimension("position MTP déborde".to_string()))?;
+                    .ok_or_else(|| InferError::Dimension("MTP position overflows".to_string()))?;
                 let draft = if mtp_resident {
                     #[cfg(gpu_metal)]
                     {
@@ -106,7 +106,7 @@ impl CausalDecoder {
                         }
                     }
                     #[cfg(not(gpu_metal))]
-                    unreachable!("invariant: mtp_resident=false hors Metal")
+                    unreachable!("invariant: mtp_resident=false outside Metal")
                 } else {
                     let mtp_cache = if let Some(history_cache) = state.mtp_history_cache.as_mut() {
                         history_cache
@@ -178,9 +178,10 @@ impl CausalDecoder {
         if let Some(history_cache) = state.mtp_history_cache.as_mut() {
             #[cfg(gpu_metal)]
             let profile_start = mtp_profile_start(state.profile_mtp_steps);
-            let committed_len = cycle.history_offset.checked_add(1).ok_or_else(|| {
-                InferError::Dimension("taille historique MTP déborde".to_string())
-            })?;
+            let committed_len = cycle
+                .history_offset
+                .checked_add(1)
+                .ok_or_else(|| InferError::Dimension("MTP history size overflows".to_string()))?;
             if mtp_resident {
                 #[cfg(gpu_metal)]
                 {
@@ -193,7 +194,7 @@ impl CausalDecoder {
                     state.resident_mtp_history_len = committed_len
                         .checked_add(accepted_history.len())
                         .ok_or_else(|| {
-                            InferError::Dimension("taille historique MTP déborde".to_string())
+                            InferError::Dimension("MTP history size overflows".to_string())
                         })?;
                 }
                 #[cfg(not(gpu_metal))]

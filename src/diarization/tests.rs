@@ -1,7 +1,7 @@
 use super::*;
 use std::path::PathBuf;
 
-/// Conv1d k = 3, padding 1, écrite naïvement sur `[out, in, k]`.
+/// Conv1d k = 3, padding 1, written naively over `[out, in, k]`.
 fn naive_conv3(x: &[f32], rows: usize, cin: usize, w: &[f32], b: &[f32], cout: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; rows * cout];
     for t in 0..rows {
@@ -50,7 +50,7 @@ fn subpixel_conv_im2col_matches_naive_conv1d() -> Result<()> {
 
 #[test]
 fn feature_stacking_pads_last_group_with_zeros() {
-    // 3 trames de 2 bandes, facteur 2 : [[f0 f1], [f2 0]].
+    // 3 frames of 2 bins, factor 2 : [[f0 f1], [f2 0]].
     let mel = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     assert_eq!(
         frontend::stack_frames(&mel, 3, 2, 2),
@@ -97,7 +97,7 @@ fn rope_matches_reference_rotate_half() -> Result<()> {
 
 #[test]
 fn segments_follow_threshold_and_sort_by_start() -> Result<()> {
-    // 2 locuteurs, 5 trames.
+    // 2 speakers, 5 frames.
     let p = Tensor::from_vec(
         vec![5, 2],
         vec![0.9, 0.1, 0.9, 0.6, 0.2, 0.6, 0.6, 0.4, 0.6, 0.5],
@@ -190,14 +190,14 @@ fn from_tensors_revalidates_mutated_config() -> Result<()> {
     for (field, value) in [
         ("heads", 0),
         ("heads", 3), // hidden_size non divisible par heads.
-        ("heads", 8), // Dimension par tête impaire, incompatible avec RoPE.
+        ("heads", 8), // Odd per-head dimension, incompatible with RoPE.
         ("chunk_length", 0),
         ("subsampling", 0),
         ("hidden_size", 0),
         ("num_mel_bins", 0),
         ("head_hidden", 0),
         ("num_speakers", 0),
-        ("num_speakers", 3), // Le cache doit rester cohérent avec la tête.
+        ("num_speakers", 3), // The cache must stay consistent with the head.
     ] {
         let mut invalid = config.clone();
         match field {
@@ -227,15 +227,15 @@ fn from_tensors_revalidates_mutated_config() -> Result<()> {
 
 #[test]
 fn cache_compression_keeps_length_and_speaker_order() {
-    // 12 trames de dimension 1 (valeur = indice) ; locuteur 0 sur 0..6, 1 sur 6..12.
+    // 12 frames of dimension 1 (value = index); speaker 0 on 0..6, 1 on 6..12.
     let input: Vec<f32> = (0..12).map(|i| i as f32).collect();
     let probs: Vec<f32> = (0..12)
         .flat_map(|t| if t < 6 { [0.9, 0.05] } else { [0.05, 0.9] })
         .collect();
     let mut cache = SpeakerCache::new(policy(), 1);
     cache.update(&input, &probs, &[-1.0], 12, 0);
-    // FIFO : 2 dernières trames ; cache compressé à 8 trames, 4 créneaux par
-    // locuteur dont un de silence (-1) en fin de groupe.
+    // FIFO: last 2 frames; cache compressed to 8 frames, 4 slots per
+    // speaker, one of them silence (-1) at the end of the group.
     let prefix = cache.prefix();
     assert_eq!(prefix.len(), 10);
     assert_eq!(&prefix[8..], &[10.0, 11.0]);
@@ -246,7 +246,7 @@ fn cache_compression_keeps_length_and_speaker_order() {
     assert!(speech.windows(2).all(|w| w[0] < w[1]), "{cached:?}");
 }
 
-/// Deux couches aléatoires pour l'encodeur Metal (d = 128, 2 têtes de 64 : Steel d64).
+/// Two random layers for the Metal encoder (d = 128, 2 heads of 64: Steel d64).
 #[cfg(gpu_metal)]
 fn metal_test_model(qkv_bias: bool) -> Result<DiarizationModel> {
     let (d, heads, ffn) = (128, 2, 256);
@@ -366,14 +366,14 @@ fn metal_rope_encoder_matches_cpu_oracle() -> Result<()> {
         .zip(gpu.data())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
-    assert!(max < 1e-3, "écart Metal/CPU {max}");
+    assert!(max < 1e-3, "Metal/CPU gap {max}");
     Ok(())
 }
 
-/// Résident fusionné contre résident séparé, biais q/v non nuls. La séparation
-/// est une copie ; seul l'ordre d'accumulation du GEMM `[3d, d]` peut différer
-/// (autre tuile sur N = 3d). 1e-4 est une borne a priori, non mesurée : l'écart
-/// observé est journalisé pour la resserrer après le run de nuit.
+/// Fused resident against separate resident, non-zero q/v biases. The split
+/// is a copy; only the accumulation order of the `[3d, d]` GEMM can differ
+/// (another tile on N = 3d). 1e-4 is an a priori bound, not measured: the
+/// observed gap is logged so it can be tightened after the overnight run.
 #[cfg(gpu_metal)]
 #[test]
 #[ignore = "GPU Metal"]
@@ -382,7 +382,7 @@ fn metal_fused_qkv_matches_separate_projections() -> Result<()> {
         return Ok(());
     };
     let (d, rows) = (128, 37);
-    // Explicite : la variable d'environnement ne doit pas choisir la branche.
+    // Explicit: the environment variable must not pick the branch.
     let model = metal_test_model(true)?.with_fused_qkv(false)?;
     let mut seed = 3;
     let data: Vec<f32> = (0..rows * d).map(|_| lcg(&mut seed)).collect();
@@ -402,16 +402,16 @@ fn metal_fused_qkv_matches_separate_projections() -> Result<()> {
         .zip(want.data())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
-    eprintln!("écart max fusionné/séparé : {max:e}");
-    assert!(max < 1e-4, "écart fusionné/séparé {max}");
+    eprintln!("max fused/separate gap: {max:e}");
+    assert!(max < 1e-4, "fused/separate gap {max}");
     Ok(())
 }
 
-/// Poids réels : `SARAGOSSA_DIAR_MODEL_DIR` (dossier 🤗) et
-/// `SARAGOSSA_DIAR_GOLDEN_DIR` (`<nom>.wav`, `<nom>.probs.f32`, `<nom>.rttm`
-/// produits par la référence torch f32, et `tolerance.json` figé avant).
+/// Real weights: `SARAGOSSA_DIAR_MODEL_DIR` (🤗 folder) and
+/// `SARAGOSSA_DIAR_GOLDEN_DIR` (`<name>.wav`, `<name>.probs.f32`, `<name>.rttm`
+/// produced by the f32 torch reference, and a `tolerance.json` frozen beforehand).
 #[test]
-#[ignore = "poids réels et goldens locaux"]
+#[ignore = "real weights and local goldens"]
 fn real_weights_match_torch_reference() -> Result<()> {
     let (Some(model_dir), Some(golden)) = (
         crate::runtime_flags::env_var_os("SARAGOSSA_DIAR_MODEL_DIR"),
@@ -441,7 +441,7 @@ fn real_weights_match_torch_reference() -> Result<()> {
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        assert_eq!(out.probabilities.len(), want.len(), "{name}: trames");
+        assert_eq!(out.probabilities.len(), want.len(), "{name}: frames");
         let diffs: Vec<f32> = out
             .probabilities
             .data()
@@ -451,15 +451,15 @@ fn real_weights_match_torch_reference() -> Result<()> {
             .collect();
         let max = diffs.iter().copied().fold(0.0, f32::max);
         let mean = diffs.iter().sum::<f32>() / diffs.len() as f32;
-        // Écart max par morceau de 27,2 s : localise une dérive du cache.
+        // Max gap per 27.2 s chunk: locates a cache drift.
         let per_chunk: Vec<String> = diffs
             .chunks(2720 * model.config.num_speakers)
             .map(|c| format!("{:.1e}", c.iter().copied().fold(0.0, f32::max)))
             .collect();
-        eprintln!("{name}: max {max:e} mean {mean:e} par morceau {per_chunk:?}");
+        eprintln!("{name}: max {max:e} mean {mean:e} per chunk {per_chunk:?}");
         assert!(
             max <= tol("max_abs") && mean <= tol("mean_abs"),
-            "{name}: hors tolérance"
+            "{name}: out of tolerance"
         );
         let rttm =
             String::from_utf8_lossy(&read(golden.join(format!("{name}.rttm")))?).into_owned();
@@ -467,28 +467,28 @@ fn real_weights_match_torch_reference() -> Result<()> {
             assert_eq!(to_rttm(&out.segments, name), rttm, "{name}: segments");
             continue;
         }
-        // NOTE: sur voices8, la 2e compression du cache départage deux scores
-        // distants de 1e-7 (trames 574 et 587) ; la référence torch bascule de
-        // même sous un bruit de 2e-6. Qualification ajoutée après la mesure :
-        // seules les trames à moins de 0,01 du seuil peuvent changer d'état.
+        // NOTE: on voices8, the 2nd cache compression ranks two scores that are
+        // 1e-7 apart (frames 574 and 587); the torch reference flips the same
+        // way under 2e-6 of noise. Qualification added after the measurement:
+        // only frames within 0.01 of the threshold may change state.
         let flips: Vec<usize> = (0..want.len())
             .filter(|&i| (out.probabilities.data()[i] > 0.5) != (want[i] > 0.5))
             .collect();
-        eprintln!("{name}: {} bascule(s) au seuil", flips.len());
+        eprintln!("{name}: {} flip(s) at the threshold", flips.len());
         assert!(
             flips.len() <= 2 && flips.iter().all(|&i| (want[i] - 0.5).abs() < 0.01),
-            "{name}: bascules hors quasi-égalité {flips:?}"
+            "{name}: flips outside near-ties {flips:?}"
         );
     }
     Ok(())
 }
 
-/// Poids réels, streaming : `DiarizationStream` sur l'audio golden avec plusieurs
-/// tailles de push, comparé au batch (segments identiques, même calcul) et à la
-/// référence torch (mêmes tolérances que le test batch, RTTM hors `voices8`).
-/// Mêmes variables que `real_weights_match_torch_reference`.
+/// Real weights, streaming: `DiarizationStream` on the golden audio with several
+/// push sizes, compared to batch (identical segments, same computation) and to
+/// the torch reference (same tolerances as the batch test, RTTM except `voices8`).
+/// Same variables as `real_weights_match_torch_reference`.
 #[test]
-#[ignore = "poids réels et goldens locaux"]
+#[ignore = "real weights and local goldens"]
 fn real_weights_streaming_matches_batch_and_torch() -> Result<()> {
     let (Some(model_dir), Some(golden)) = (
         crate::runtime_flags::env_var_os("SARAGOSSA_DIAR_MODEL_DIR"),
@@ -520,7 +520,7 @@ fn real_weights_streaming_matches_batch_and_torch() -> Result<()> {
             .collect();
         let rttm =
             String::from_utf8_lossy(&read(golden.join(format!("{name}.rttm")))?).into_owned();
-        // 10 ms, 100 ms, valeurs non alignées sur les trames, puis tout d'un bloc.
+        // 10 ms, 100 ms, values not aligned on frames, then everything in one block.
         for push in [160, 1_600, 4_097, 16_000 + 7, 48_000, samples.len()] {
             let mut stream = DiarizationStream::new(&model, runtime)?;
             let (mut probs, mut segs) = (Vec::new(), Vec::new());
@@ -533,7 +533,7 @@ fn real_weights_streaming_matches_batch_and_torch() -> Result<()> {
             probs.extend(u.probabilities);
             segs.extend(u.segments);
             segs.sort_by_key(|s| (s.start_frame, s.speaker));
-            assert_eq!(probs.len(), want.len(), "{name} push {push}: trames");
+            assert_eq!(probs.len(), want.len(), "{name} push {push}: frames");
             let diffs = |a: &[f32], b: &[f32]| -> (f32, f32) {
                 let d: Vec<f32> = a.iter().zip(b).map(|(x, y)| (x - y).abs()).collect();
                 (
@@ -544,11 +544,11 @@ fn real_weights_streaming_matches_batch_and_torch() -> Result<()> {
             let (bmax, _) = diffs(&probs, batch.probabilities.data());
             let (tmax, tmean) = diffs(&probs, &want);
             eprintln!("{name} push {push}: batch max {bmax:e}, torch max {tmax:e} mean {tmean:e}");
-            assert!(bmax < 1e-4, "{name} push {push}: écart au batch {bmax}");
-            assert_eq!(segs, batch.segments, "{name} push {push}: segments batch");
+            assert!(bmax < 1e-4, "{name} push {push}: gap to batch {bmax}");
+            assert_eq!(segs, batch.segments, "{name} push {push}: batch segments");
             assert!(
                 tmax <= tol("max_abs") && tmean <= tol("mean_abs"),
-                "{name} push {push}: hors tolérance torch"
+                "{name} push {push}: out of torch tolerance"
             );
             if name != "voices8" {
                 assert_eq!(to_rttm(&segs, name), rttm, "{name} push {push}: RTTM");
@@ -558,10 +558,10 @@ fn real_weights_streaming_matches_batch_and_torch() -> Result<()> {
     Ok(())
 }
 
-/// Débit sur une heure : `voices8.wav` du dossier golden répété jusqu'à 3600 s.
+/// Throughput over one hour: `voices8.wav` from the golden folder repeated up to 3600 s.
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "poids réels, mesure de débit"]
+#[ignore = "real weights, throughput measurement"]
 fn real_weights_hour_throughput() -> Result<()> {
     let (Some(model_dir), Some(golden)) = (
         crate::runtime_flags::env_var_os("SARAGOSSA_DIAR_MODEL_DIR"),
@@ -585,14 +585,14 @@ fn real_weights_hour_throughput() -> Result<()> {
     let t = std::time::Instant::now();
     let out = model.diarize(&samples, runtime)?;
     eprintln!(
-        "1 h d'audio : {:.2} s au total (mel CPU {mel_s:.2} s), {} segments",
+        "1 h of audio: {:.2} s total (CPU mel {mel_s:.2} s), {} segments",
         t.elapsed().as_secs_f64(),
         out.segments.len()
     );
     Ok(())
 }
 
-/// Petit modèle f32 aléatoire (2 couches, chunk de 4 trames, contexte gauche 1).
+/// Small random f32 model (2 layers, 4-frame chunk, left context 1).
 fn random_model() -> Result<DiarizationModel> {
     let (d, ffn, h, sub, mels) = (16, 32, 4, 2, 4);
     let mut seed = 5;
@@ -692,7 +692,7 @@ fn streaming_matches_batch_for_any_push_size() -> Result<()> {
                 .zip(batch.probabilities.data())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f32::max);
-            assert!(max < 1e-5, "len {len} push {push}: écart {max}");
+            assert!(max < 1e-5, "len {len} push {push}: gap {max}");
             segs.sort_by_key(|s| (s.start_frame, s.speaker));
             assert_eq!(segs, want, "len {len} push {push}");
         }
@@ -725,7 +725,7 @@ fn fused_qkv_matches_separate_projections() -> Result<()> {
         .zip(want.probabilities.data())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
-    assert!(max < 1e-5, "écart {max}");
+    assert!(max < 1e-5, "gap {max}");
     assert_eq!(got.segments, want.segments);
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Forward attention, couches decodeur et cache K/V.
+//! Attention forward, decoder layers and K/V cache.
 
 use super::attention_ops::*;
 use super::*;
@@ -11,8 +11,8 @@ fn resident_projection_unsupported_bits(projection: &Linear) -> Option<usize> {
     let LinearWeight::AffineQuantized(weight) = projection.weight() else {
         return None;
     };
-    // Chaque largeur listée a un kernel résident (`AffineMatmulKernel::FastQmvU{2,3,4,5,6,8}`) ;
-    // les autres retombent sur le per-op avant d'encoder, jamais au milieu.
+    // Each listed width has a resident kernel (`AffineMatmulKernel::FastQmvU{2,3,4,5,6,8}`);
+    // the others fall back to per-op before encoding, never midway.
     (!RESIDENT_SUPPORTED_BITS.contains(&weight.bits())).then_some(weight.bits())
 }
 
@@ -30,8 +30,8 @@ impl DecoderLayer {
         } else {
             linear_attention_from_tensors(tensors, &prefix)?
         };
-        // Gemma 3 : base RoPE locale + fenêtre des couches locales + échelle
-        // linéaire des positions des couches globales (rope_scaling ≥4B).
+        // Gemma 3: local RoPE base + window of the local layers + linear
+        // scale of the global layers' positions (rope_scaling >=4B).
         if let AttentionBlock::Full(full) = &mut attention {
             full.rope_theta = plan.resident.rope_theta_override;
             full.rope_position_scale = plan.resident.rope_position_scale;
@@ -39,8 +39,8 @@ impl DecoderLayer {
             full.no_rope = plan.resident.no_rope;
         }
         let (post_attention_norm, mlp) = optional_mlp_from(config, tensors, &prefix)?;
-        // `mlp_only_layers` décide la nature du MLP couche par couche : un
-        // checkpoint qui le contredit est refusé plutôt qu'assemblé de travers.
+        // `mlp_only_layers` decides the MLP kind layer by layer: a
+        // checkpoint that contradicts it is rejected rather than assembled wrongly.
         if let Some(dense_expected) = plan.dense_mlp_expected {
             let mismatch = match &mlp {
                 Some(FeedForward::Dense(_)) => !dense_expected,
@@ -49,7 +49,7 @@ impl DecoderLayer {
             };
             if mismatch {
                 return Err(InferError::Config(format!(
-                    "couche {layer_index}: MLP {} attendu par mlp_only_layers",
+                    "layer {layer_index}: MLP {} expected by mlp_only_layers",
                     if dense_expected { "dense" } else { "MoE" }
                 )));
             }
@@ -59,7 +59,7 @@ impl DecoderLayer {
         } else {
             None
         };
-        // Gemma : double norme feed-forward (présence -> câblage Gemma au forward).
+        // Gemma: double feed-forward norm (presence -> Gemma wiring at forward).
         let pre_feedforward_norm = take_optional_dense(
             tensors,
             &format!("{prefix}.pre_feedforward_layernorm.weight"),
@@ -96,8 +96,8 @@ impl DecoderLayer {
         })
     }
 
-    /// Indique si la couche porte un contrat inconnu des kernels Metal
-    /// (sinks, NoPE, routeur sigmoïde, expert partagé sans gate).
+    /// Tells whether the layer carries a contract unknown to the Metal kernels
+    /// (sinks, NoPE, sigmoid router, shared expert without gate).
     pub(super) fn metal_unsupported(&self) -> bool {
         let attention = match &self.attention {
             AttentionBlock::Full(attention) => attention.sinks.is_some() || attention.no_rope,
@@ -110,15 +110,15 @@ impl DecoderLayer {
         attention || moe
     }
 
-    /// Refuse un runtime Metal sur une couche inconnue des kernels Metal.
+    /// Rejects a Metal runtime on a layer unknown to the Metal kernels.
     ///
-    /// `CausalDecoder` refuse déjà d'attacher Metal à un tel modèle ; cette
-    /// garde rend l'erreur explicite si un autre appelant passait outre.
+    /// `CausalDecoder` already refuses to attach Metal to such a model; this
+    /// guard makes the error explicit if another caller bypassed it.
     fn ensure_runtime_supported(&self, runtime: ForwardRuntime<'_>) -> Result<()> {
         #[cfg(gpu_metal)]
         if runtime.metal_executor().is_some() && self.metal_unsupported() {
             return Err(InferError::Config(
-                "couche flint (sinks, NoPE ou MoE sigmoïde) refusée par le runtime Metal"
+                "flint layer (sinks, NoPE or sigmoid MoE) rejected by the Metal runtime"
                     .to_string(),
             ));
         }
@@ -148,13 +148,13 @@ impl DecoderLayer {
         self.combine_attention_and_mlp(config, x, &attn_out, runtime)
     }
 
-    /// Recompose résiduel + norme(s) + MLP autour de la sortie d'attention.
+    /// Recomposes residual + norm(s) + MLP around the attention output.
     ///
-    /// Deux câblages selon l'architecture : Qwen/Llama/Mistral (post-attention
-    /// norm en entrée du MLP, deux résiduels) ou Gemma (norme *après* l'attention
-    /// avant résiduel, puis double norme pre/post feed-forward) — sélectionné par
-    /// la présence de `pre_feedforward_norm`. Le câblage standard reste identique
-    /// (byte-identique pour les modèles non-Gemma).
+    /// Two wirings depending on the architecture: Qwen/Llama/Mistral (post-attention
+    /// norm feeding the MLP, two residuals) or Gemma (norm *after* the attention
+    /// before the residual, then double pre/post feed-forward norm), selected by
+    /// the presence of `pre_feedforward_norm`. The standard wiring stays identical
+    /// (byte-identical for non-Gemma models).
     pub(super) fn combine_attention_and_mlp(
         &self,
         config: &CausalDecoderConfig,
@@ -166,15 +166,15 @@ impl DecoderLayer {
         crate::devtools::layer_dump::record("attention_raw", attn_out)?;
         if let Some(pre_ffn) = &self.pre_feedforward_norm {
             let post_attn = self.post_attention_norm.as_ref().ok_or_else(|| {
-                InferError::Config("Gemma sans post_attention_layernorm".to_string())
+                InferError::Config("Gemma without post_attention_layernorm".to_string())
             })?;
             let post_ffn = self.post_feedforward_norm.as_ref().ok_or_else(|| {
-                InferError::Config("Gemma sans post_feedforward_layernorm".to_string())
+                InferError::Config("Gemma without post_feedforward_layernorm".to_string())
             })?;
             let mlp = self
                 .mlp
                 .as_ref()
-                .ok_or_else(|| InferError::Config("Gemma sans MLP".to_string()))?;
+                .ok_or_else(|| InferError::Config("Gemma without MLP".to_string()))?;
             let normed_attn = rms_norm(attn_out, post_attn, config.rms_eps)?;
             #[cfg(feature = "devtools")]
             crate::devtools::layer_dump::record("attention_out", &normed_attn)?;
@@ -183,13 +183,13 @@ impl DecoderLayer {
             crate::devtools::layer_dump::record("post_attention_residual", &hidden)?;
             let ffn_out = if let Some(parallel_moe) = &self.parallel_moe {
                 let post_ffn_1 = self.post_feedforward_norm_1.as_ref().ok_or_else(|| {
-                    InferError::Config("Gemma4 sans post_feedforward_layernorm_1".to_string())
+                    InferError::Config("Gemma4 without post_feedforward_layernorm_1".to_string())
                 })?;
                 let post_ffn_2 = self.post_feedforward_norm_2.as_ref().ok_or_else(|| {
-                    InferError::Config("Gemma4 sans post_feedforward_layernorm_2".to_string())
+                    InferError::Config("Gemma4 without post_feedforward_layernorm_2".to_string())
                 })?;
                 let pre_ffn_2 = self.pre_feedforward_norm_2.as_ref().ok_or_else(|| {
-                    InferError::Config("Gemma4 sans pre_feedforward_layernorm_2".to_string())
+                    InferError::Config("Gemma4 without pre_feedforward_layernorm_2".to_string())
                 })?;
                 let dense_input = rms_norm(&hidden, pre_ffn, config.rms_eps)?;
                 #[cfg(feature = "devtools")]
@@ -224,10 +224,9 @@ impl DecoderLayer {
             #[cfg(feature = "devtools")]
             crate::devtools::layer_dump::record("pre_scalar", &output)?;
             if let Some(layer_scalar) = &self.layer_scalar {
-                let scalar =
-                    layer_scalar.data().first().copied().ok_or_else(|| {
-                        InferError::Dimension("layer_scalar Gemma4 vide".to_string())
-                    })?;
+                let scalar = layer_scalar.data().first().copied().ok_or_else(|| {
+                    InferError::Dimension("Gemma4 layer_scalar is empty".to_string())
+                })?;
                 output = output.map(|value| value * scalar);
             }
             return Ok(output);
@@ -240,7 +239,7 @@ impl DecoderLayer {
             }
             (None, None) => Ok(attention_state),
             _ => Err(InferError::Config(
-                "bloc MLP partiellement initialisé".to_string(),
+                "MLP block partially initialized".to_string(),
             )),
         }
     }
@@ -252,22 +251,22 @@ impl DecoderLayer {
         }
     }
 
-    /// Renvoie `true` si la couche peut être encodée ENTIÈREMENT en kernels
-    /// résidents (chaînés, sans readback ni fallback CPU au milieu — réserve Codex
-    /// MAJEUR 6). Validé EN AMONT par [`CausalDecoder::supports_resident_full_decode`]
-    /// pour garantir le tout-ou-rien du command buffer unique de 1c.
+    /// Returns `true` if the layer can be encoded ENTIRELY as resident kernels
+    /// (chained, with no readback or CPU fallback midway; Codex reserve
+    /// MAJOR 6). Validated UPSTREAM by [`CausalDecoder::supports_resident_full_decode`]
+    /// to guarantee the all-or-nothing of the single 1c command buffer.
     ///
-    /// Exige : post-norm + tail MLP encodable (MoE shared-expert ou Dense
-    /// gate/up/down biasless) ; pour full-attn, projections Q/K/V/O biasless et
-    /// q_norm/k_norm présents ensemble, ou absents ensemble devant un MLP dense
-    /// (Llama, Mistral : RoPE seule, norme `None`). Le
-    /// shared-expert/router biasless est re-vérifié à l'encodage (`ensure_biasless`).
+    /// Requires: post-norm + encodable MLP tail (MoE shared-expert or Dense
+    /// gate/up/down biasless); for full-attn, biasless Q/K/V/O projections and
+    /// q_norm/k_norm present together, or absent together in front of a dense MLP
+    /// (Llama, Mistral: RoPE only, `None` norm). The
+    /// shared-expert/router biasless is re-checked at encoding (`ensure_biasless`).
     #[cfg(gpu_metal)]
     pub(super) fn supports_resident_full(&self) -> bool {
-        // NOTE: Sinks, NoPE et MoE flint (sigmoïde + expert partagé sans gate)
-        // ont leurs kernels résidents ; `metal_unsupported` ne garde ici que
-        // les chemins per-op, qui eux les ignorent.
-        // Le tail Gemma résident exige la paire de normes FFN complète.
+        // NOTE: Sinks, NoPE and flint MoE (sigmoid + shared expert without gate)
+        // have their resident kernels; `metal_unsupported` here only guards
+        // the per-op paths, which ignore them.
+        // The resident Gemma tail requires the complete FFN norm pair.
         if self.pre_feedforward_norm.is_some() != self.post_feedforward_norm.is_some() {
             return false;
         }
@@ -309,13 +308,13 @@ impl DecoderLayer {
                     && attention.q_norm.is_some() == attention.k_norm.is_some()
                     && (attention.q_norm.is_some() || matches!(mlp, FeedForward::Dense(_)))
             }
-            // Linear-attn : chemin résident conv/ssm déjà éprouvé (phases 1a/1b).
+            // Linear-attn: resident conv/ssm path already proven (phases 1a/1b).
             AttentionBlock::Linear(_) => true,
         }
     }
 
-    /// Le tail dense résident fige l'activation : GeGLU avec les normes FFN
-    /// Gemma, SwiGLU sinon. Toute autre paire reste au per-op.
+    /// The resident dense tail fixes the activation: GeGLU with the Gemma FFN
+    /// norms, SwiGLU otherwise. Any other pair stays on per-op.
     #[cfg(gpu_metal)]
     pub(super) fn resident_dense_activation_ok(&self, mlp: &crate::GatedMlp) -> bool {
         let expected = if self.pre_feedforward_norm.is_some() {
@@ -357,10 +356,10 @@ impl DecoderLayer {
         config: &CausalDecoderConfig,
         base_spec: crate::metal_backend::PrefillAttentionSpec,
     ) -> Option<crate::metal_backend::PrefillMoeLayer<'_>> {
-        // NOTE: Sinks, NoPE et MoE flint (sigmoïde + expert partagé sans gate)
-        // ont leurs kernels de prefill résident ; tout autre MoE hors contrat
-        // softmax (sigmoïde sans expert partagé, Gemma 4 sigmoïde) est refusé
-        // plus bas, faute de parts Metal.
+        // NOTE: Sinks, NoPE and flint MoE (sigmoid + shared expert without gate)
+        // have their resident prefill kernels; any other MoE outside the softmax
+        // contract (sigmoid without shared expert, Gemma 4 sigmoid) is rejected
+        // further down, for lack of Metal parts.
         let post_norm = self.post_attention_norm.as_ref()?;
         let tail = if config.is_gemma4 {
             let dense = match self.mlp.as_ref()? {
@@ -456,8 +455,8 @@ impl DecoderLayer {
                 let kv_heads = attention
                     .num_key_value_heads
                     .unwrap_or(config.num_key_value_heads);
-                // NoPE (flint) : `rope_dims = 0`, le kernel fusionné ne garde
-                // que la QK-RMSNorm.
+                // NoPE (flint): `rope_dims = 0`, the fused kernel keeps
+                // only the QK-RMSNorm.
                 let rope_dims = if attention.no_rope {
                     0
                 } else {
@@ -482,8 +481,8 @@ impl DecoderLayer {
                         rope_dims,
                         rope_frequency_dim,
                         rope_theta,
-                        // Le prefill Qwen historique scale toujours par head_dim ;
-                        // seul Gemma 4 active query_pre_attn_scalar dans ce spine.
+                        // The historical Qwen prefill always scales by head_dim;
+                        // only Gemma 4 enables query_pre_attn_scalar in this spine.
                         attn_scalar: if config.is_gemma4 {
                             config.query_pre_attn_scalar.unwrap_or(head_dim as f32)
                         } else {
@@ -570,11 +569,11 @@ impl DecoderLayer {
                     AttentionBlock::Full(attention) => attention.k_norm.as_ref(),
                     AttentionBlock::Linear(_) => None,
                 },
-                // Le kernel prefill Metal applique une base RoPE unique
-                // (rotate-half uniquement), des positions brutes et aucun masque
-                // fenêtré : suivre l'override par couche et s'exclure si la fenêtre
-                // masque des clés, si la couche est scalée (Gemma) ou si
-                // l'appariement n'est pas Halves — fallback CPU ci-dessous.
+                // The Metal prefill kernel applies a single RoPE base
+                // (rotate-half only), raw positions and no windowed mask:
+                // follow the per-layer override and opt out if the window
+                // masks keys, if the layer is scaled (Gemma) or if
+                // the pairing is not Halves; CPU fallback below.
                 match &self.attention {
                     AttentionBlock::Full(attention) => {
                         attention.rope_theta.or(config.rope_theta).filter(|_| {
@@ -590,7 +589,7 @@ impl DecoderLayer {
                 if let Some((router, experts, top_k)) = mlp.metal_parts() {
                     let (seq, hidden_dim) = x.as_matrix()?;
                     let head_dim = config.head_dim.ok_or_else(|| {
-                        InferError::Dimension("head_dim manquant pour prefill Metal".to_string())
+                        InferError::Dimension("head_dim missing for Metal prefill".to_string())
                     })?;
                     let spec = crate::metal_backend::PrefillAttentionSpec {
                         seq,
@@ -613,7 +612,7 @@ impl DecoderLayer {
                         &attention.q_proj,
                         &attention.k_proj,
                         attention.v_proj.as_ref().ok_or_else(|| {
-                            InferError::Config("prefill Metal sans v_proj".to_string())
+                            InferError::Config("Metal prefill without v_proj".to_string())
                         })?,
                         &attention.o_proj,
                         q_norm,
@@ -653,9 +652,9 @@ impl DecoderLayer {
                 }
             }
         }
-        // Variante GATED + SHARED-EXPERT (Qwen3.5/3.6 : `attn_output_gate`, MoE shared) :
-        // GPU-ifie le prefill full-attn (attention causale batchée + MoE shared rows),
-        // sinon l'attention retombe sur le CPU O(seq²) (goulot prefill à l'échelle).
+        // GATED + SHARED-EXPERT variant (Qwen3.5/3.6: `attn_output_gate`, MoE shared):
+        // GPU-ifies the full-attn prefill (batched causal attention + MoE shared rows),
+        // otherwise attention falls back to the O(seq²) CPU (prefill bottleneck at scale).
         #[cfg(gpu_metal)]
         if runtime.rope_positions().is_none() && position_offset == 0 && config.attn_output_gate {
             if let (
@@ -686,9 +685,7 @@ impl DecoderLayer {
                     {
                         let (seq, hidden_dim) = x.as_matrix()?;
                         let head_dim = config.head_dim.ok_or_else(|| {
-                            InferError::Dimension(
-                                "head_dim manquant pour prefill Metal".to_string(),
-                            )
+                            InferError::Dimension("head_dim missing for Metal prefill".to_string())
                         })?;
                         let spec = crate::metal_backend::PrefillAttentionSpec {
                             seq,
@@ -882,11 +879,11 @@ impl DecoderLayer {
 
 #[cfg(gpu_metal)]
 impl FullAttention {
-    /// Renvoie la projection V effective du layout résident.
+    /// Returns the effective V projection of the resident layout.
     ///
-    /// Gemma 4 omet `v_proj` sur ses couches globales car K et V partagent les
-    /// mêmes poids. Le forward générique clone déjà K dans ce cas ; le setup
-    /// résident doit concaténer Q/K/K pour conserver exactement ce contrat.
+    /// Gemma 4 omits `v_proj` on its global layers because K and V share the
+    /// same weights. The generic forward already clones K in this case; the resident
+    /// setup must concatenate Q/K/K to keep exactly this contract.
     pub(super) fn resident_v_proj(&self) -> &Linear {
         self.v_proj.as_ref().unwrap_or(&self.k_proj)
     }
@@ -908,17 +905,17 @@ mod tests {
             cols,
             bits,
         )
-        .expect("invariant: poids quantifié valide");
-        Linear::new_quantized(weight, None).expect("invariant: projection quantifiée valide")
+        .expect("invariant: valid quantized weight");
+        Linear::new_quantized(weight, None).expect("invariant: valid quantized projection")
     }
 
     #[test]
     fn resident_projection_accepts_dense_and_kernel_backed_bits_only() {
         let dense = Linear::new(
-            Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: poids dense valide"),
+            Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: valid dense weight"),
             None,
         )
-        .expect("invariant: projection dense valide");
+        .expect("invariant: valid dense projection");
         assert_eq!(resident_projection_unsupported_bits(&dense), None);
 
         for (bits, packed_cols) in [(2, 1), (3, 3), (4, 1), (5, 5), (6, 3), (8, 1)] {
@@ -926,7 +923,7 @@ mod tests {
             assert_eq!(resident_projection_unsupported_bits(&projection), None);
         }
 
-        // Formats affines valides, mais sans kernel résident spécialisé.
+        // Valid affine formats, but without a specialized resident kernel.
         for bits in [1, 16] {
             let projection = quantized_projection(bits, 1);
             assert_eq!(

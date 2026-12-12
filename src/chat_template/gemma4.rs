@@ -1,9 +1,9 @@
-//! Déclarations, appels et résultats dans les tours Gemma 4.
+//! Declarations, calls and results in Gemma 4 turns.
 use super::{canonical_json::sorted_entries, ChatTemplateMessage};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Rend le template Gemma 4 avec les outils structurés du client.
+/// Renders the Gemma 4 template with the client's structured tools.
 pub fn render_gemma4_chat_with_tools(
     messages: &[ChatTemplateMessage],
     tools: &[String],
@@ -334,7 +334,7 @@ mod tests {
                 r#"{"z":[{"z":2,"a":"é"}],"a":"A"}"#,
                 r#"{"a":"A","z":[{"a":"é","z":2}]}"#,
             ] {
-                // Les API acceptent les arguments objet ou encodés dans une chaîne.
+                // APIs accept arguments as an object or encoded in a string.
                 for arguments in [input.to_owned(), Value::String(input.into()).to_string()] {
                     let mut call = ChatTemplateMessage::new("assistant", "");
                     call.tool_calls.push(format!(
