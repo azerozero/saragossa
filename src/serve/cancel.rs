@@ -46,6 +46,8 @@ impl Turns {
     /// Makes the tokens of the current turn stale.
     pub(super) fn cancel(&self) {
         self.current.fetch_add(1, Ordering::AcqRel);
+        // NOTE: a decode callback may be seconds away during prefill duty sleep.
+        saragossa::runtime_flags::duty_wake();
     }
 
     /// Makes all tokens stale, present and future.
@@ -99,6 +101,31 @@ fn interrupted() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_wakes_duty_sleep() {
+        let turns = Turns::default();
+        super::super::duty::assert_wakes(|| turns.cancel());
+    }
+
+    #[test]
+    fn session_disconnect_wakes_duty_sleep() {
+        let turns = Turns::default();
+        super::super::duty::assert_wakes(|| turns.close());
+    }
+
+    #[test]
+    fn cancellation_during_command_buffer_interrupts_the_following_sleep() {
+        let turns = Turns::default();
+        let token = turns.token();
+        let _duty = super::super::duty::watch(move || token.is_stale());
+        turns.cancel();
+        assert!(saragossa::runtime_flags::duty_sleep_with(
+            12_000_000_000,
+            |_| unreachable!("cancelled before sleep"),
+            saragossa::runtime_flags::duty_request_interrupted,
+        ));
+    }
 
     #[test]
     fn cancel_stales_turn_tokens_but_not_session_tokens() {

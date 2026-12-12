@@ -78,6 +78,11 @@ pub(super) trait ServeStream: Read + Write + Send + 'static {
 
     /// Closes the socket in both directions, which wakes a blocked reader.
     fn shutdown_stream(&self);
+
+    /// Nonblocking disconnect hint for duty sleep; never cancels an HTTP job.
+    fn duty_disconnected(&self) -> bool {
+        false
+    }
 }
 
 impl ServeStream for TcpStream {
@@ -91,6 +96,11 @@ impl ServeStream for TcpStream {
 
     fn shutdown_stream(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+
+    #[cfg(unix)]
+    fn duty_disconnected(&self) -> bool {
+        super::duty::disconnected(std::os::fd::AsRawFd::as_raw_fd(self))
     }
 }
 
@@ -106,6 +116,10 @@ impl ServeStream for UnixStream {
 
     fn shutdown_stream(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn duty_disconnected(&self) -> bool {
+        super::duty::disconnected(std::os::fd::AsRawFd::as_raw_fd(self))
     }
 }
 
@@ -762,6 +776,7 @@ fn run_batch<S: ServeStream>(batch: Vec<HttpJob<S>>, state: &mut ServeState) {
     let _class = jobs
         .first()
         .and_then(|(_, request, _)| super::priority::hold(request));
+    let _duty = super::duty::watch_http(jobs.iter().map(|(stream, _, _)| stream));
     let mut tracked: Vec<(Sent<'_, S>, &HttpRequest)> = jobs
         .iter_mut()
         .map(|(stream, request, _)| (Sent::new(stream), &*request))
@@ -844,13 +859,15 @@ fn guarded(state: &mut ServeState, work: impl FnOnce(&mut ServeState)) -> bool {
 /// execution: a read probe confuses a full close and a
 /// half-close (`shutdown(Write)` after the request, client still
 /// listening), both seen as EOF. When streaming, the first
-/// SSE writes fail fast (EPIPE) and cut the generation.
+/// SSE writes fail fast (EPIPE) and cut the generation. During duty sleep,
+/// an EOF probe only wakes the pause once; it never cancels a half-closed job.
 fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     let job = match job {
         Job::Http(job) => job,
         Job::Internal(job) => return run_internal(job, state),
     };
     let (request, mut stream, _bytes, turn) = job.into_parts();
+    let _duty = super::duty::watch_http(std::iter::once(&stream));
     let _busy = state.lane_busy();
     state.set_stt_turn(turn);
     // Class held until the end of the job, contained panic included.
@@ -881,6 +898,7 @@ fn run_internal(job: InternalJob, state: &mut ServeState) {
     if token.is_stale() {
         return;
     }
+    let _duty = super::duty::watch(move || token.is_stale());
     // Realtime session: background work is throttled during the job, panic included.
     let _class = super::priority::hold_realtime();
     let _ = guarded(state, work);
