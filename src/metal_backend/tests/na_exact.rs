@@ -223,7 +223,7 @@ fn na_exact_error_and_cost() -> Result<()> {
                 enc.set_buffer(7, Some(&rscale), 0);
                 enc.dispatch_thread_groups(
                     MTLSize::new(m.div_ceil(64) as u64, (n / 64) as u64, 1),
-                    MTLSize::new(128, 1, 1),
+                    MTLSize::new(256, 1, 1),
                 );
                 Ok(())
             })?;
