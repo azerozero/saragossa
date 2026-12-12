@@ -94,12 +94,32 @@ SUSPECT means at least one of these conditions was observed:
 
 | Reason | Default | Option |
 | --- | --- | --- |
-| `gpu_mean` | Foreign GPU mean > 2% | `--gpu-mean` |
-| `gpu_spike` | Any sample > 10% | `--gpu-max` |
+| `gpu_mean` | Foreign GPU mean after ignores > 2% | `--gpu-mean` |
+| `gpu_spike` | Any foreign GPU sample after ignores > 10% | `--gpu-max` |
+| `ambient_gpu` | Ignored GPU mean > 15% | `--ignored-gpu-mean` |
 | `load` | Maximum 1-minute load >= 2 | `--load-max` |
 | `thermal` | Any level above nominal (0) | `--thermal-max` |
 | `mem_pressure` | Maximum pressure >= 2 | `--mem-pressure` |
 | `no_coverage` | Minimum sensor coverage < 0.8 | `--min-coverage` |
+
+On an M5 Max, WindowServer was measured at 2.5–7.5% mean GPU usage on an idle
+desktop. This compositor baseline alone exceeds the default 2% foreign GPU
+mean threshold. The auditor therefore ignores `WindowServer` by default:
+for each usable GPU sample, it subtracts the percentages of processes whose
+names match the ignore list exactly from `gpu_foreign_pct`, with a floor of
+zero. Ignored processes are also excluded from `top_foreign` (`TOP mean %`).
+The watcher log stays raw; filtering happens only in the auditor.
+
+`--ignore NAME` adds a process name and can be repeated. `--ignore ''` or
+`--no-ignore` clears the list, including the default. Options apply in order,
+so `--no-ignore --ignore OtherProcess` ignores only `OtherProcess`.
+JSON fields `ignored_gpu_mean_pct` and `ignored_gpu_max_pct`, shown as
+`IGN mean/max %`, report the combined ignored share. The mean is weighted by
+usable overlap seconds; the maximum is the largest overlapping sample.
+`--ignored-gpu-mean 15` sets a separate mean limit: exceeding it yields
+`SUSPECT` with reason `ambient_gpu`. Video playback or heavy scrolling can
+therefore still flag a busy compositor as a perturbation. With all other
+checks passing, WindowServer alone at 6% is CLEAN; at 20% it is SUSPECT.
 
 JSON `coverage_gpu`, `coverage_load`, `coverage_thermal` and `coverage_mem`
 give each sensor's usable overlap seconds divided by the pass duration.

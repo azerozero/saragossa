@@ -103,6 +103,7 @@ def maximum(values):
 def audit(run, selected, args):
     duration, n = run["t_end"] - run["t_start"], 0
     gpu, load, thermal, watts, temps, mem = [], [], [], [], [], []
+    ignored_gpu = []
     gpu_weights, watts_weights = [], []
     seconds = dict.fromkeys(("gpu", "load", "thermal", "mem"), 0.0)
     processes, changes, previous_thermal = {}, 0, None
@@ -112,13 +113,18 @@ def audit(run, selected, args):
             continue
         n += 1
         if row.get("gpu_ok") and number(row.get("gpu_foreign_pct")):
-            gpu.append(row["gpu_foreign_pct"])
             gpu_weights.append(weight)
             seconds["gpu"] += weight
+            ignored_pct = 0
             for pid, item in (row.get("gpu") or {}).items():
                 if isinstance(item, dict) and number(item.get("pct")):
+                    if item.get("name") in args.ignore:
+                        ignored_pct += item["pct"]
+                        continue
                     process = processes.setdefault(pid, dict(name=item.get("name"), pid=pid, total=0))
                     process["total"] += item["pct"] * weight
+            ignored_gpu.append(ignored_pct)
+            gpu.append(max(0, row["gpu_foreign_pct"] - ignored_pct))
         loads = row.get("load")
         if isinstance(loads, list) and loads and number(loads[0]):
             load.append(loads[0])
@@ -145,6 +151,8 @@ def audit(run, selected, args):
     coverage = {"coverage_" + key: value / duration for key, value in seconds.items()}
     result = dict(run, n=n, duration_s=duration, **coverage, coverage=min(coverage.values()),
                   gpu_foreign_mean_pct=mean(gpu, gpu_weights), gpu_foreign_max_pct=maximum(gpu),
+                  ignored_gpu_mean_pct=mean(ignored_gpu, gpu_weights),
+                  ignored_gpu_max_pct=maximum(ignored_gpu),
                   top_foreign=top, load_max=maximum(load), thermal_levels=sorted(set(thermal)),
                   thermal_changes=changes, watts_mean=mean(watts, watts_weights), watts_max=maximum(watts),
                   gpu_temp_max=maximum(temps), mem_pressure_max=maximum(mem),
@@ -154,6 +162,7 @@ def audit(run, selected, args):
         (result["coverage"] < args.min_coverage, "no_coverage"),
         (bool(gpu) and result["gpu_foreign_mean_pct"] > args.gpu_mean, "gpu_mean"),
         (bool(gpu) and max(gpu) > args.gpu_max, "gpu_spike"),
+        (bool(ignored_gpu) and result["ignored_gpu_mean_pct"] > args.ignored_gpu_mean, "ambient_gpu"),
         (bool(load) and max(load) >= args.load_max, "load"),
         (any(level > args.thermal_max for level in thermal), "thermal"),
         (bool(mem) and max(mem) >= args.mem_pressure, "mem_pressure"),
@@ -223,18 +232,25 @@ def display(results, args, out):
         data.append([row.get("label", index), row.get(args.arm_key, "-"),
                      row.get(args.block_key, "-"), row["n"], fmt(row["coverage"]),
                      fmt(row["gpu_foreign_mean_pct"]) + "/" + fmt(row["gpu_foreign_max_pct"]),
+                     fmt(row["ignored_gpu_mean_pct"]) + "/" + fmt(row["ignored_gpu_max_pct"]),
                      f'{top["name"]}({top["pid"]}) {top["mean_pct"]:.2f}' if top else "-",
                      fmt(row["load_max"]), ",".join(map(str, row["thermal_levels"])) or "-",
                      row["thermal_changes"], fmt(row["watts_mean"]) + "/" + fmt(row["watts_max"]),
                      fmt(row["gpu_temp_max"]), fmt(row["mem_pressure_max"]), row["verdict"],
                      ",".join(row["reasons"]) or "-"])
-    table(["PASS", "ARM", "BLOCK", "N", "COV", "GPU mean/max %", "TOP mean %", "LOAD", "THERM", "CHG",
-           "W mean/max", "GPU C", "MEM", "VERDICT", "REASONS"], data, out)
+    table(["PASS", "ARM", "BLOCK", "N", "COV", "GPU mean/max %", "IGN mean/max %", "TOP mean %",
+           "LOAD", "THERM", "CHG", "W mean/max", "GPU C", "MEM", "VERDICT", "REASONS"], data, out)
     if args.abba:
         print(file=out)
         table(["BLOCK", "VERDICT", "GPU gap", "REASONS"],
               [[row["block"], row["verdict"], fmt(row["gpu_gap"]), row["reasons"] or "-"]
                for row in abba(results, args)], out)
+
+
+class IgnoreName(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        names = [*getattr(namespace, self.dest), values] if values else []
+        setattr(namespace, self.dest, names)
 
 
 def parser():
@@ -249,7 +265,11 @@ def parser():
     cli.add_argument("--abba", action="store_true")
     cli.add_argument("--block-key", default="block")
     cli.add_argument("--arm-key", default="arm")
-    for name, default in (("gpu-mean", 2), ("gpu-max", 10), ("load-max", 2),
+    cli.add_argument("--ignore", action=IgnoreName, default=["WindowServer"], metavar="NAME",
+                     help="add an exact process name to ignore (repeatable; default: WindowServer); '' clears")
+    cli.add_argument("--no-ignore", dest="ignore", action="store_const", const=[],
+                     help="clear the ignored process names")
+    for name, default in (("gpu-mean", 2), ("gpu-max", 10), ("ignored-gpu-mean", 15), ("load-max", 2),
                           ("thermal-max", 0), ("mem-pressure", 2),
                           ("min-coverage", .8), ("abba-gpu-gap", 2)):
         cli.add_argument("--" + name, type=float, default=default)
@@ -262,13 +282,18 @@ def selftest():
         directory = pathlib.Path(temp)
         base = datetime.datetime(2025, 1, 2, 12).timestamp()
         runs, data = [], []
-        for i, label in enumerate(("clean", "spike", "load", "thermal", "memory", "empty")):
+        for i, label in enumerate(("clean", "spike", "load", "thermal", "memory", "empty",
+                                   "idle_compositor", "busy_compositor")):
             runs.append(dict(t_start=base + i * 10, t_end=base + (i + 1) * 10,
                              label=label, arm="A" if i == 0 else "B", block=1))
             for second in range(1, 11) if label != "empty" else ():
                 pct = 11 if label == "spike" and second == 5 else 0
+                name = "game"
+                if label in ("idle_compositor", "busy_compositor"):
+                    pct = 6 if label == "idle_compositor" else 20
+                    name = "WindowServer"
                 data.append(dict(kind="s", t=base + i * 10 + second, gpu_ok=True,
-                                 gpu_foreign_pct=pct, gpu={"7": dict(name="game", pct=pct)},
+                                 gpu_foreign_pct=pct, gpu={"7": dict(name=name, pct=pct)},
                                  load=[2 if label == "load" else 0, 0, 0],
                                  thermal=1 if label == "thermal" and second > 5 else 0,
                                  mem=dict(pressure=2 if label == "memory" else 1),
@@ -281,10 +306,17 @@ def selftest():
         args = parser().parse_args(["--runs", str(run_path), "--watch-dir", temp, "--abba"])
         result = run_audit(args)
         assert [row["reasons"] for row in result] == [[], ["gpu_spike"], ["load"],
-                                                      ["thermal"], ["mem_pressure"], ["no_coverage"]]
+                                                      ["thermal"], ["mem_pressure"], ["no_coverage"],
+                                                      [], ["ambient_gpu"]]
         assert result[0]["verdict"] == "CLEAN" and result[0]["coverage"] == 1
         assert result[1]["top_foreign"]["mean_pct"] == 1.1
         assert result[3]["thermal_changes"] == 1
+        for row, pct, verdict in ((result[6], 6, "CLEAN"), (result[7], 20, "SUSPECT")):
+            assert row["verdict"] == verdict and row["top_foreign"] is None
+            assert row["gpu_foreign_mean_pct"] == row["gpu_foreign_max_pct"] == 0
+            assert row["ignored_gpu_mean_pct"] == row["ignored_gpu_max_pct"] == pct
+        assert result[0]["ignored_gpu_mean_pct"] == result[0]["ignored_gpu_max_pct"] == 0
+        assert result[5]["ignored_gpu_mean_pct"] is result[5]["ignored_gpu_max_pct"] is None
         assert abba(result[:2] * 2, args)[0]["verdict"] == "MIXED"
         assert abba([result[1], dict(result[1], arm="A")] * 2, args)[0]["verdict"] == "CONTAMINATED"
         clean_block = [result[0], dict(result[0], arm="B")] * 2
@@ -310,6 +342,40 @@ def selftest():
         assert weighted["gpu_foreign_max_pct"] == 8 and weighted["reasons"] == ["gpu_mean"]
         assert weighted["top_foreign"] == dict(name="7", pid="7", mean_pct=1.25)
         assert weighted["sensor_n"] == dict.fromkeys(("gpu", "load", "thermal", "mem"), 3)
+
+        # Ignored GPU uses the same clipped overlaps and stays out of the top process.
+        ambient = [dict(row, gpu_foreign_pct=row["gpu_foreign_pct"] + pct,
+                        gpu={**row["gpu"], "9": dict(name="WindowServer", pct=pct)})
+                   for row, pct in zip(partial, (99, 99, 4, 8, 20, 99))]
+        adjusted = audit(window, ambient, args)
+        assert adjusted["ignored_gpu_mean_pct"] == 8.5 and adjusted["ignored_gpu_max_pct"] == 20
+        assert adjusted["gpu_foreign_mean_pct"] == weighted["gpu_foreign_mean_pct"]
+        assert adjusted["gpu_foreign_max_pct"] == weighted["gpu_foreign_max_pct"]
+        assert adjusted["top_foreign"] == weighted["top_foreign"]
+        assert adjusted["reasons"] == weighted["reasons"]
+
+        # Ignore options add exact names or clear the list in command-line order.
+        cli = parser()
+        custom = cli.parse_args(["--ignore", "game", "--ignore", "helper"])
+        assert custom.ignore == ["WindowServer", "game", "helper"]
+        assert cli.parse_args([]).ignore == ["WindowServer"]
+        whole = dict(template, t=base + 4, dt=4, gpu_foreign_pct=8,
+                     gpu={"9": dict(name="WindowServer", pct=6), "7": dict(name="game", pct=2)})
+        assert audit(window, [whole], custom)["ignored_gpu_mean_pct"] == 8
+        for clear in (["--ignore", ""], ["--no-ignore"]):
+            cleared = cli.parse_args(["--ignore", "game", *clear])
+            assert cleared.ignore == []
+            unfiltered = audit(window, [whole], cleared)
+            assert unfiltered["gpu_foreign_mean_pct"] == 8
+            assert unfiltered["ignored_gpu_mean_pct"] == unfiltered["ignored_gpu_max_pct"] == 0
+            assert unfiltered["top_foreign"]["name"] == "WindowServer"
+            assert unfiltered["reasons"] == ["gpu_mean"]
+            assert cli.parse_args([*clear, "--ignore", "game"]).ignore == ["game"]
+        floored = audit(window, [dict(whole, gpu_foreign_pct=1)], args)
+        assert floored["gpu_foreign_mean_pct"] == floored["gpu_foreign_max_pct"] == 0
+        assert floored["ignored_gpu_mean_pct"] == 6
+        assert audit(window, [whole], cli.parse_args(["--ignored-gpu-mean", "6"]))["verdict"] == "CLEAN"
+        assert audit(window, [whole], cli.parse_args(["--ignored-gpu-mean", "5"]))["reasons"] == ["ambient_gpu"]
         for dt in (None, 0, -1, "2", True, math.nan, math.inf):
             assert overlap(dict(t=base + 1, dt=dt), window) == 1
         assert overlap(dict(t=base + 1), window) == 1
@@ -358,7 +424,7 @@ def selftest():
                                        owner="clean", pid=7)) + "\n")
         args.runs, args.gpulock, args.owner, args.since = None, str(log), "clean", base
         assert run_audit(args)[0]["verdict"] == "CLEAN"
-    print("measure_audit selftest: OK (thresholds, overlap, coverage, weighted means, ABBA, daily files, gpulock)")
+    print("measure_audit selftest: OK (thresholds, ignored GPU, overlap, coverage, weighted means, ABBA, daily files, gpulock)")
     return 0
 
 
@@ -369,7 +435,7 @@ def main():
         return selftest()
     if not args.runs and not args.gpulock:
         cli.error("choose --runs or --gpulock")
-    for key in ("gpu_mean", "gpu_max", "load_max", "thermal_max", "mem_pressure",
+    for key in ("gpu_mean", "gpu_max", "ignored_gpu_mean", "load_max", "thermal_max", "mem_pressure",
                 "min_coverage", "abba_gpu_gap"):
         if not math.isfinite(getattr(args, key)) or getattr(args, key) < 0:
             cli.error("thresholds must be finite and nonnegative")
