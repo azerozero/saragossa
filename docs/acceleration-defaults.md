@@ -12,7 +12,7 @@ are read once and frozen for the process (see
 Where flags live: raw environment reads happen only under
 [`src/runtime_flags/`](../src/runtime_flags.rs) (`tests/env_reads.rs` enforces
 it). The Metal kernel switches are in
-[`src/runtime_flags/metal.rs`](../src/runtime_flags/metal.rs) and the u8 kernel
+[`src/runtime_flags/metal_flags.rs`](../src/runtime_flags/metal_flags.rs) and the u8 kernel
 presets in [`src/runtime_flags/kernel_profile.rs`](../src/runtime_flags/kernel_profile.rs).
 Some modules still name their own flag next to the code it controls (the
 skinny GEMM in `src/metal_backend/eligibility.rs`, a few Flash-Next flags in
@@ -35,8 +35,8 @@ skinny GEMM in `src/metal_backend/eligibility.rs`, a few Flash-Next flags in
 | Quantized KV cache | Off (bf16) | Opt-in `SARAGOSSA_RUST_KV_QUANT=8\|k8v4\|4` | Full-attention layers on a bf16 KV | [kv8-long-context](perf/kv8-long-context.md) |
 | Prefix cache (in-process) | On | `SARAGOSSA_RUST_PREFIX_CACHE=0` | All LLMs | [prefix-cache-agent](perf/prefix-cache-agent.md) |
 | Prefix cache (`serve`, block cache) | On | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | All LLMs under `serve` | [serve-prefix-ssd](serve-prefix-ssd.md) |
-| MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal.rs` |
-| Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal.rs` |
+| MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
+| Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
 | Qwen4 row prefill | On, 16 rows per chunk | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Batched QSA rows | On | `SARAGOSSA_QWEN4_QSA_ROWS=0` | Qwen4 Flash-Next | [flashnext-qsa-sparse](perf/flashnext-qsa-sparse.md) |

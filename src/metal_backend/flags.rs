@@ -1,7 +1,7 @@
-//! Metal backend flags. The env reads live in `runtime_flags::metal`; this
+//! Metal backend flags. The env reads live in `runtime_flags::metal_flags`; this
 //! module re-exports them and keeps the two helpers that need backend internals.
 
-pub(crate) use crate::runtime_flags::metal::*;
+pub(crate) use crate::runtime_flags::metal_flags::*;
 
 use super::{MetalExecutor, StackedAffineBuffers};
 

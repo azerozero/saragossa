@@ -130,7 +130,7 @@ the **single-user latency × Apple Silicon** quadrant:
   kill-switch or opt-in flag. [Acceleration defaults](docs/acceleration-defaults.md)
   lists them with their defaults. Environment reads happen only under
   [`src/runtime_flags.rs`](src/runtime_flags.rs) and `src/runtime_flags/`
-  (Metal kernel switches in `metal.rs`); a few modules still name a flag next
+  (Metal kernel switches in `metal_flags.rs`); a few modules still name a flag next
   to the code it controls but read it through those helpers.
 
 ## Performance

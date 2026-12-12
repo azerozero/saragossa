@@ -2,7 +2,7 @@
 
 pub(crate) mod kernel_profile;
 #[cfg(gpu_metal)]
-pub(crate) mod metal;
+pub(crate) mod metal_flags;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod pairwise;
 
@@ -3874,7 +3874,7 @@ mod tests {
     #[cfg(gpu_metal)]
     #[test]
     fn merged_flags_keep_defaults_and_old_names() {
-        use super::metal::{flint_moe_coop_enabled, flint_moe_coop_tiled_enabled};
+        use super::metal_flags::{flint_moe_coop_enabled, flint_moe_coop_tiled_enabled};
         use SmallNaxFamily::{Flint, Other, QwenMoe};
         use SmallNaxGemm::{X3, X4};
         const CHILD: &str = "MERGED_FLAGS_CHILD";
