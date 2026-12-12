@@ -226,7 +226,7 @@ fn dflash_decoder_entry_point_preserves_shared_storage(
                 "--nocapture",
             ])
             .env(CHILD, single_copy)
-            .env("RETI_RUST_SINGLE_COPY_WEIGHTS", single_copy)
+            .env("SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS", single_copy)
             .env("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", dir.path())
             .env_remove("SARAGOSSA_RUST_DFLASH_QUANT_BITS")
             .env_remove("RETI_RUST_DFLASH_QUANT_BITS")

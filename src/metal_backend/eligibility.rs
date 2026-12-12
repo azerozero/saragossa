@@ -204,8 +204,9 @@ pub(super) fn can_use_fast_affine_qmm8(
 /// `qmm_na_min_batch() - 1` (vérification spéculative large) : les poids d'une
 /// tuile sont dé-quantifiés une fois pour seize lignes au lieu d'un qmv par ligne.
 /// Mesuré le 2026-10-16 (M5 Max, `small_m_qmm_microbench`) : gate/up M=8 0,19 ms
-/// contre 0,30 en qmv répliqué, lm_head 2,4 contre 4,4 ; rentable dès 5 lignes,
-/// d'où le défaut de `SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH`. Le défaut D2 fusionné
+/// contre 0,30 en qmv répliqué, lm_head 2,4 contre 4,4 ; rentable dès 5 lignes
+/// contre le qmv répliqué. In u4 the exact qmv-T beats it at 5-6 rows, so the u4
+/// floor is 7 (see [`qmm_skinny_min_batch`]). Le défaut D2 fusionné
 /// (3 lignes) n'est pas concerné. Variantes (`SARAGOSSA_RUST_QMM_SKINNY_KERNEL`,
 /// voir [`SkinnyKernel`]) : `x2` par défaut (q brut exact × A hi+lo, deux MMA,
 /// échelle et biais par groupe en f32), `x3` (A et B scindés en bf16 hi+lo, trois
@@ -228,7 +229,7 @@ pub(super) fn can_use_qmm_skinny_buffers(
         && !super::verify_strict_active()
         && !row_exact_scope()
         && fast_affine_qmv_enabled(out_dim)
-        && batch >= qmm_skinny_min_batch()
+        && batch >= qmm_skinny_min_batch(bits)
         && batch < qmm_na_min_batch()
         && matches!(bits, 2..=FAST_QMV_BITS)
         && group_size == FAST_QMV_GROUP_SIZE
@@ -267,7 +268,7 @@ pub(super) fn can_use_qmvt_buffers(
         && in_dim.is_multiple_of(512)
         && out_dim.is_multiple_of(32)
         && (super::verify_strict_active()
-            || (qmvt_small_enabled() && batch < qmm_skinny_min_batch()))
+            || (qmvt_small_enabled() && batch < qmm_skinny_min_batch(bits)))
 }
 
 /// qmv-T hors mode strict pour les largeurs sous le skinny (3-4 lignes : la
@@ -422,17 +423,31 @@ pub(crate) fn with_qmm_skinny_min_batch_override<R>(min: usize, run: impl FnOnce
     run()
 }
 
-pub(super) fn qmm_skinny_min_batch() -> usize {
+/// First row count served by the skinny GEMM for `bits`-bit weights.
+///
+/// `SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH` overrides it for every width. The
+/// default is 7 in u4 while the exact qmv-T serves the narrower batches
+/// ([`qmvt_small_enabled`]), and 5 otherwise (u2/u3 have no qmv-T, and without
+/// it 5-6 rows would fall back to the replicated qmv). Measured on 11 December
+/// 2026 (M5 Max, worker, 256 greedy tokens, 3 ABBA blocks): moving u4 5-6 rows
+/// to the qmv-T gives MTP depth 4 (5-row verify) +17.3 % decode on the 27B at
+/// code/512 and +9.7 to +10.7 % on the other cells, +0.9 to +1.6 % on the
+/// 35B-A3B, ids equal to AR. See `docs/perf/five-row-verify.md`.
+pub(super) fn qmm_skinny_min_batch(bits: usize) -> usize {
     #[cfg(test)]
     if let Some(min) = QMM_SKINNY_MIN_BATCH_TEST_OVERRIDE.with(Cell::get) {
         return min;
     }
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
+    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env_min = *MIN.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|min| *min >= 2)
-            .unwrap_or(5)
+    });
+    env_min.unwrap_or(if bits == FAST_QMV_BITS && qmvt_small_enabled() {
+        7
+    } else {
+        5
     })
 }
 

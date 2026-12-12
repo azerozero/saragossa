@@ -21,6 +21,11 @@ pub(super) struct Guarded {
     previous: Option<(Duration, f64)>,
     cool_since: Option<Duration>,
     paused: bool,
+    /// The thermal history is unknown (start, sensor gap, stale publication or
+    /// invalid reading): the next resume restarts at the minimum share. After
+    /// an ordinary thermal pause the regulator, which kept running through the
+    /// pause, keeps its share instead.
+    restart_low: bool,
 }
 
 impl Guarded {
@@ -30,6 +35,7 @@ impl Guarded {
             previous: None,
             cool_since: None,
             paused: true,
+            restart_low: true,
         }
     }
 
@@ -39,6 +45,7 @@ impl Guarded {
     pub fn reset_after_stale_publication(&mut self) {
         self.paused = true;
         self.cool_since = None;
+        self.restart_low = true;
     }
 
     pub fn push(
@@ -53,6 +60,7 @@ impl Guarded {
             self.previous = None;
             self.cool_since = None;
             self.paused = true;
+            self.restart_low = true;
             return Decision {
                 share: MIN_SHARE,
                 paused: true,
@@ -68,6 +76,7 @@ impl Guarded {
         if gap {
             self.paused = true;
             self.cool_since = None;
+            self.restart_low = true;
         }
         let slope = self
             .previous
@@ -90,8 +99,12 @@ impl Guarded {
                 if now.saturating_sub(*since) >= Duration::from_secs(2) {
                     self.paused = false;
                     self.cool_since = None;
-                    // Resume at a low share; the regulator ramps up gradually.
-                    self.duty.share = MIN_SHARE;
+                    // NOTE: a thermal pause keeps the regulator's share, which
+                    // already stepped down while the reading was hot. Forcing 10 %
+                    // here held decode at 10-20 % for whole requests (C3 v4).
+                    if std::mem::take(&mut self.restart_low) {
+                        self.duty.share = MIN_SHARE;
+                    }
                 }
             } else {
                 self.cool_since = None;
@@ -101,6 +114,7 @@ impl Guarded {
             temp_c: config.temp_c - 3.0,
             ..config
         };
+        let held = self.duty.share;
         let mut share = self.duty.push(
             anticipatory,
             Reading {
@@ -108,6 +122,13 @@ impl Guarded {
                 watts: watts.filter(|w| w.is_finite() && *w >= 0.0),
             },
         );
+        if self.paused {
+            // While admission is closed the regulator may step down but never
+            // up: a long pause (e.g. `Critical` at a cool reading) must not
+            // bank share for the resume.
+            share = share.min(held);
+            self.duty.share = share;
+        }
         if state == ThermalState::Serious {
             share = share.min(25);
             self.duty.share = share;
@@ -126,7 +147,7 @@ mod tests {
         PowerConfig {
             mode: super::super::Power::Guarded,
             temp_c: 60.0,
-            watts: 30.0,
+            watts: None,
         }
     }
     fn step(g: &mut Guarded, sec: u64, temp: f64, state: ThermalState) -> Decision {
@@ -207,6 +228,80 @@ mod tests {
         let resumed = step(&mut g, 102, 40.0, ThermalState::Nominal);
         assert!(!resumed.paused);
         assert!(resumed.share <= MIN_SHARE + 1);
+    }
+
+    #[test]
+    fn thermal_pause_resumes_at_regulated_share_not_minimum() {
+        let mut g = Guarded::new();
+        for sec in 0..60 {
+            step(&mut g, sec, 40.0, ThermalState::Nominal);
+        }
+        let before = step(&mut g, 60, 40.0, ThermalState::Nominal).share;
+        assert!(before > 40);
+        // Prefill-like spike: three hot seconds, then cooling.
+        assert!(step(&mut g, 61, 61.0, ThermalState::Nominal).paused);
+        step(&mut g, 62, 61.0, ThermalState::Nominal);
+        step(&mut g, 63, 58.0, ThermalState::Nominal);
+        assert!(step(&mut g, 64, 54.0, ThermalState::Nominal).paused);
+        let resumed = step(&mut g, 66, 54.0, ThermalState::Nominal);
+        assert!(!resumed.paused);
+        // Stepped down while hot, but not reset to the 10 % floor.
+        assert!(resumed.share > MIN_SHARE + 5 && resumed.share < before);
+    }
+
+    #[test]
+    fn paused_regulator_never_climbs() {
+        let mut g = Guarded::new();
+        for sec in 0..60 {
+            step(&mut g, sec, 40.0, ThermalState::Nominal);
+        }
+        let before = step(&mut g, 60, 40.0, ThermalState::Nominal).share;
+        for sec in 61..68 {
+            assert!(step(&mut g, sec, 40.0, ThermalState::Critical).paused);
+        }
+        step(&mut g, 68, 40.0, ThermalState::Nominal);
+        step(&mut g, 69, 40.0, ThermalState::Nominal);
+        let resumed = step(&mut g, 70, 40.0, ThermalState::Nominal);
+        assert!(!resumed.paused);
+        // Only the resume step itself may add one point.
+        assert!(resumed.share <= before + 1);
+    }
+
+    #[test]
+    fn startup_resumes_at_minimum_share() {
+        let mut g = Guarded::new();
+        step(&mut g, 0, 40.0, ThermalState::Nominal);
+        assert!(step(&mut g, 2, 40.0, ThermalState::Nominal).share <= MIN_SHARE + 1);
+    }
+
+    fn ramp(cap: Option<f64>, watts: f64) -> u8 {
+        let mut g = Guarded::new();
+        let config = PowerConfig {
+            watts: cap,
+            ..config()
+        };
+        let mut share = 0;
+        for sec in 0..60 {
+            share = g
+                .push(
+                    config,
+                    Duration::from_secs(sec),
+                    Some(45.0),
+                    Some(watts),
+                    ThermalState::Nominal,
+                )
+                .share;
+        }
+        share
+    }
+
+    #[test]
+    fn system_power_is_ignored_without_an_explicit_cap() {
+        // 120 W is a normal inference draw on an M5 Max: no default cap applies.
+        assert!(ramp(None, 120.0) > 50);
+        // An explicit cap is honoured, and an unreachable one pins the floor.
+        assert_eq!(ramp(Some(30.0), 120.0), MIN_SHARE);
+        assert!(ramp(Some(150.0), 120.0) > 50);
     }
 
     #[test]

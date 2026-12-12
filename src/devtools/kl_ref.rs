@@ -296,7 +296,7 @@ impl Metrics {
 /// dtype where `SARAGOSSA_RUST_KV_QUANT` applies; without it the arena stays f32.
 #[cfg(gpu_metal)]
 fn kv_bf16() -> bool {
-    std::env::var_os("SARAGOSSA_KL_KV_BF16").is_some_and(|value| value == "1")
+    crate::runtime_flags::env_flag("SARAGOSSA_KL_KV_BF16", false)
 }
 
 #[cfg(gpu_metal)]

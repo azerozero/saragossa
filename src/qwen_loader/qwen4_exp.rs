@@ -351,6 +351,36 @@ pub struct Qwen4ExpNgramParams {
     pub offsets: Vec<i64>,
 }
 
+/// Background n-gram prefetch started by
+/// [`Qwen4ExpCheckpoint::prefetch_ngrams`]; dropping it stops the reads.
+pub struct NgramPrefetch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests join the prefetch thread")
+    )]
+    thread: Option<std::thread::JoinHandle<u64>>,
+}
+
+impl NgramPrefetch {
+    /// Waits for the prefetch and returns the bytes it read.
+    #[cfg(test)]
+    fn join(mut self) -> u64 {
+        self.thread
+            .take()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for NgramPrefetch {
+    fn drop(&mut self) {
+        // Not joined: the caller holds the handle while the table is useful
+        // (a failed load drops it early); pending reads then stop.
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Checkpoint `qwen4_exp` q4e8 ouvert et validé.
 pub struct Qwen4ExpCheckpoint {
     pub config: Qwen4ExpConfig,
@@ -1254,6 +1284,99 @@ impl Qwen4ExpCheckpoint {
                 }
                 Ok(())
             })
+    }
+
+    /// Starts a background thread that reads the n-gram table once, so its
+    /// pages are in the page cache when the first prefill needs them.
+    ///
+    /// NOTE: with a cold page cache the prefill reads every n-gram row from
+    /// disk, +41 % end to end at 4k and +27 % at 32k on an M5 Max. Plain
+    /// sequential reads, not `madvise`/`F_RDADVISE`: the table is read with
+    /// `pread`, never mapped, and a read is the only way to be sure the pages
+    /// land. The thread never blocks the caller; a failed read only ends the
+    /// prefetch, and dropping the returned handle stops it (failed load).
+    /// `SARAGOSSA_QWEN4_NGRAM_PREFETCH=0` turns it off (`None`).
+    pub fn prefetch_ngrams(&self) -> Option<NgramPrefetch> {
+        if !crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_NGRAM_PREFETCH", true) {
+            return None;
+        }
+        let ranges = match self.ngram_file_ranges() {
+            Ok(ranges) => ranges,
+            Err(error) => {
+                eprintln!("qwen4 n-gram prefetch skipped: {error}");
+                return None;
+            }
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let spawned = std::thread::Builder::new()
+            .name("qwen4-ngram-prefetch".into())
+            .spawn(move || {
+                // NOTE: 8 MiB of scratch outside the memory guard, negligible
+                // next to the trunk it overlaps.
+                let mut buf = vec![0_u8; 8 << 20];
+                let mut read = 0_u64;
+                for (file, mut at, end) in ranges {
+                    while at < end {
+                        if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                            return read;
+                        }
+                        let len = usize::try_from(end - at).map_or(buf.len(), |n| n.min(buf.len()));
+                        if pread_exact(&file, &mut buf[..len], at).is_err() {
+                            return read;
+                        }
+                        at += len as u64;
+                        read += len as u64;
+                    }
+                }
+                read
+            });
+        match spawned {
+            Ok(thread) => Some(NgramPrefetch {
+                stop,
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                eprintln!("qwen4 n-gram prefetch not started: {error}");
+                None
+            }
+        }
+    }
+
+    /// Base names of the MLX n-gram fragments (empty for an E4M3 table).
+    #[cfg(test)]
+    fn ngram_fragment_bases(&self) -> impl Iterator<Item = &str> {
+        match &self.ngram.storage {
+            NgramStorage::Affine(table) => Some(table.bases()),
+            NgramStorage::E4m3 { .. } => None,
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    /// `(file, start, end)` byte ranges holding the n-gram table.
+    fn ngram_file_ranges(&self) -> Result<Vec<(File, u64, u64)>> {
+        match &self.ngram.storage {
+            NgramStorage::E4m3 { file, path } => {
+                let len = file.metadata().map_err(|e| io(path, e))?.len();
+                Ok(vec![(file.try_clone().map_err(|e| io(path, e))?, 0, len)])
+            }
+            NgramStorage::Affine(table) => {
+                let mut ranges = Vec::new();
+                for base in table.bases() {
+                    for suffix in ["weight", "scales", "biases"] {
+                        let (shard, entry) = self.entry(&format!("{base}.{suffix}"))?;
+                        let start = self.shards[shard].data_start + entry.data_offsets[0] as u64;
+                        let end = self.shards[shard].data_start + entry.data_offsets[1] as u64;
+                        let file = self.files[shard]
+                            .try_clone()
+                            .map_err(|e| io(&self.shards[shard].path, e))?;
+                        ranges.push((file, start, end));
+                    }
+                }
+                Ok(ranges)
+            }
+        }
     }
 
     /// Préfixe d'une couche du tronc en sortie.

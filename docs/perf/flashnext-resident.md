@@ -230,3 +230,12 @@ Full N2 over 2051 tokens after these optimizations:
 - forced pass: max gap 9.4e-4, KL 7.6e-9, identical argmax, identical routing
   outside forced points;
 - early and late mutations detected.
+
+### N-gram table prefetch (Dec. 12, 2026)
+
+The 12.8 GB n-gram table stays on disk and the prefill reads its rows with
+`pread`. With a cold page cache that read made the first request slower (+7 %
+after load at 4096 tokens on current main). At load, a background thread now
+reads the table once; cold runs then match warm ones (after-load ratio 1.00 at
+4096 and 32768, identical ids, no load-time change). Kill switch:
+`SARAGOSSA_QWEN4_NGRAM_PREFETCH=0`.

@@ -127,8 +127,11 @@ the **single-user latency × Apple Silicon** quadrant:
   [speculative decode](#speculative-decode-mtp-dflash); the
   strict mode is `SARAGOSSA_RUST_VERIFY_STRICT=1`.
 - **Everything is switchable**: each optimized path has an environment
-  kill-switch; the flags are centralized in
-  [`src/runtime_flags.rs`](src/runtime_flags.rs).
+  kill-switch or opt-in flag. [Acceleration defaults](docs/acceleration-defaults.md)
+  lists them with their defaults. Most flags live in
+  [`src/runtime_flags.rs`](src/runtime_flags.rs), but the Metal kernel switches
+  are in [`src/metal_backend/flags.rs`](src/metal_backend/flags.rs) and a few
+  others sit next to the code they control.
 
 ## Performance
 

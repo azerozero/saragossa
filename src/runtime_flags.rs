@@ -321,25 +321,40 @@ pub(crate) fn env_flag_value(value: &str) -> Option<bool> {
     }
 }
 
+/// Variable that selects, or disables, the DFlash drafter.
+pub const DFLASH_DRAFT_DIR_ENV: &str = "SARAGOSSA_RUST_DFLASH_DRAFT_DIR";
+
+/// True when a [`DFLASH_DRAFT_DIR_ENV`] value turns DFlash off (empty or `0`).
+pub fn dflash_draft_dir_is_off(value: &std::ffi::OsStr) -> bool {
+    value.is_empty() || value == "0"
+}
+
+/// Drafter directory forced by [`DFLASH_DRAFT_DIR_ENV`]; `None` when unset or off.
+pub fn dflash_draft_dir() -> Option<std::path::PathBuf> {
+    env_var_os(DFLASH_DRAFT_DIR_ENV)
+        .filter(|value| !dflash_draft_dir_is_off(value))
+        .map(std::path::PathBuf::from)
+}
+
 /// Active expérimentalement la libération CPU des poids MoE.
 ///
 /// Défaut OFF : le chemin dense qualifié reste inchangé. L'activation demande
-/// `RETI_RUST_FREE_CPU_WEIGHTS_MOE=1` et reste soumise aux gates byte-id GPU.
+/// `SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE=1` et reste soumise aux gates byte-id GPU.
 #[cfg(gpu_metal)]
 pub(crate) fn free_cpu_weights_moe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("RETI_RUST_FREE_CPU_WEIGHTS_MOE", false))
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE", false))
 }
 
 /// Active le stockage single-copy des poids quantifiés et denses bf16 en mémoire unifiée.
 ///
 /// **Défaut ON** : les MTLBuffer partagés stockent les codes `u32` et les
-/// paramètres affines et matrices denses bf16 natifs. `RETI_RUST_SINGLE_COPY_WEIGHTS=0` restaure
+/// paramètres affines et matrices denses bf16 natifs. `SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=0` restaure
 /// strictement le chemin historique f32 CPU puis copies Metal (kill-switch).
 #[cfg(gpu_metal)]
 pub(crate) fn single_copy_weights_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("RETI_RUST_SINGLE_COPY_WEIGHTS", true))
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS", true))
 }
 
 /// Partage les pages de poids quantifiés entre processus (opt-in).
@@ -361,7 +376,7 @@ pub(crate) fn mmap_weights_enabled() -> bool {
 #[cfg(gpu_metal)]
 pub(crate) fn moe_drop_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("RETI_RUST_MOE_DROP_TRACE", false))
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_DROP_TRACE", false))
 }
 
 /// Active les traces d'allocation GPU autour des prefills et générations.
@@ -3247,8 +3262,7 @@ pub(crate) fn state_snapshot_dir() -> Option<&'static std::path::Path> {
     environment_sha256();
     static ROOT: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
-        std::env::var_os("SARAGOSSA_RUST_STATE_SNAPSHOT")
-            .or_else(|| std::env::var_os("RETI_RUST_STATE_SNAPSHOT"))
+        env_var_os("SARAGOSSA_RUST_STATE_SNAPSHOT")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from)
     })
@@ -3734,6 +3748,47 @@ mod tests {
                     String::from_utf8_lossy(&output.stdout)
                 );
             }
+        }
+    }
+
+    /// These flags were once read only under `RETI_`, so the canonical
+    /// `SARAGOSSA_` name was ignored. Both spellings must flip every default.
+    #[cfg(gpu_metal)]
+    #[test]
+    fn weight_flags_honor_canonical_and_legacy_names() {
+        const CHILD: &str = "WEIGHT_FLAGS_NAME_CHILD";
+        const FLAGS: [(&str, &str); 3] = [
+            ("SARAGOSSA_RUST_FREE_CPU_WEIGHTS_MOE", "1"),
+            ("SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS", "0"),
+            ("SARAGOSSA_RUST_MOE_DROP_TRACE", "1"),
+        ];
+        if std::env::var_os(CHILD).is_some() {
+            assert!(free_cpu_weights_moe_enabled());
+            assert!(!single_copy_weights_enabled());
+            assert!(moe_drop_trace_enabled());
+            return;
+        }
+        for legacy in [false, true] {
+            let mut command = std::process::Command::new(
+                std::env::current_exe().expect("invariant: test binary"),
+            );
+            command
+                .args([
+                    "--exact",
+                    "runtime_flags::tests::weight_flags_honor_canonical_and_legacy_names",
+                ])
+                .env(CHILD, "1");
+            for (flag, value) in FLAGS {
+                let alias = flag.replacen("SARAGOSSA_", "RETI_", 1);
+                command.env_remove(flag).env_remove(&alias);
+                command.env(if legacy { alias.as_str() } else { flag }, value);
+            }
+            let output = command.output().expect("invariant: test subprocess");
+            assert!(
+                output.status.success(),
+                "legacy={legacy}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
     }
 

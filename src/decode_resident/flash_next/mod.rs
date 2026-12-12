@@ -87,6 +87,9 @@ pub fn greedy_qwen4_ids(
         .checked_add(count)
         .ok_or_else(|| crate::InferError::Config("Qwen4 capacity too large".into()))?;
     let started = std::time::Instant::now();
+    // Warms the n-gram pages in the background while the trunk loads; held
+    // for the whole run, dropped early (reads stop) if the load fails.
+    let _prefetch = checkpoint.prefetch_ngrams();
     // The checkpoint inventory is already validated. This path only allocates the trunk.
     checkpoint.config.mtp_layers = 0;
     let mut session = session::FlashNextSession::open(

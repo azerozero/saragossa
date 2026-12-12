@@ -49,11 +49,14 @@ fn prefill_coop_enabled() -> bool {
     *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_PREFILL_COOP", false))
 }
 
-/// Rows per prefill chunk.
+/// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
 fn prefill_rows() -> usize {
-    crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PREFILL_ROWS)
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_PREFILL_ROWS)
+    })
 }
 
 /// Row buffers of a prefill, allocated once per [`FlashNextSession::prefill`].

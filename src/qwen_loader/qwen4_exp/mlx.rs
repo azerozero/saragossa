@@ -95,6 +95,11 @@ impl AffineNgrams {
         );
     }
 
+    /// Base names of the fragments, in table order.
+    pub(super) fn bases(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().map(|p| p.base.as_str())
+    }
+
     fn locate(&self, id: u64) -> Result<(&str, usize)> {
         let part = self
             .parts

@@ -10,8 +10,7 @@ use crate::ModelConfig;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Variable that selects, or disables, the drafter.
-pub const DFLASH_DRAFT_DIR_ENV: &str = "SARAGOSSA_RUST_DFLASH_DRAFT_DIR";
+pub use crate::runtime_flags::DFLASH_DRAFT_DIR_ENV;
 /// Conventional model subfolder that holds the drafter.
 pub const DFLASH_SIBLING_DIR: &str = "dflash";
 
@@ -50,7 +49,7 @@ pub fn resolve_dflash_draft(
     hf_cache: Option<&Path>,
 ) -> DraftResolution {
     if let Some(value) = env {
-        if value.is_empty() || value == "0" {
+        if crate::runtime_flags::dflash_draft_dir_is_off(value) {
             return DraftResolution {
                 dir: None,
                 note: format!("DFlash: disabled by {DFLASH_DRAFT_DIR_ENV}"),

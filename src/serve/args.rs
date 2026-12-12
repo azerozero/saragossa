@@ -1,6 +1,5 @@
 //! Parsing des options de `saragossa serve`.
 
-use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -132,7 +131,8 @@ impl ServeArgs {
         let mut host = DEFAULT_HOST.to_string();
         let mut port = None;
         let mut socket = PathBuf::from(DEFAULT_SOCKET);
-        let mut api_key = env::var(API_KEY_ENV).ok().filter(|value| !value.is_empty());
+        let mut api_key =
+            saragossa::runtime_flags::env_var_exact(API_KEY_ENV).filter(|value| !value.is_empty());
         let mut models = Vec::new();
         let mut stt_model = None;
         let mut tts_model = None;
@@ -184,10 +184,7 @@ impl ServeArgs {
                 .serve
                 .power_temp_c
                 .unwrap_or(crate::power_mode::DEFAULT_TEMP_C),
-            watts: profile
-                .serve
-                .power_watts
-                .unwrap_or(crate::power_mode::DEFAULT_WATTS),
+            watts: profile.serve.power_watts,
         };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
         // invariant: `Profile::validate` bounds `serve.engines` to 1..=16.
@@ -538,6 +535,7 @@ pub(super) fn help_text() -> String {
          --gpu-share and --auto-yield by minimum; SARAGOSSA_RUST_POWER_QUIET=0 disables it.\n\
          Guarded mode: --power guarded anticipates heating using the maximum readable GPU sensor,\n\
          pauses new Metal submissions near --power-temp-c and resumes after cooling.\n\
+         It applies no system power cap unless --power-watts is given.\n\
          Missing/stale sensors close admission; a wait over 10 s fails the request. This is not a hardware temperature guarantee.\n\
          Priorities: --background-model ID (repeatable, serve.background_models) marks a \
          chat model as background; while any other request runs (realtime: audio routes, \
