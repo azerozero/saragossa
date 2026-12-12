@@ -163,7 +163,7 @@ pub(crate) use self::byte_helpers::{write_f32_buffer, write_u16_buffer_at, write
 use self::core::*;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
-pub(crate) use self::eligibility::with_row_exact_matmuls;
+pub(crate) use self::eligibility::{row_exact_scope, with_row_exact_matmuls};
 pub(crate) use self::flags::resident_concurrent_enabled;
 #[cfg(test)]
 pub(crate) use self::flags::with_na_exact_variant;

@@ -9,13 +9,15 @@ works for every `SARAGOSSA_` flag, with a one-time warning. Most kernel flags
 are read once and frozen for the process (see
 [configuration](design/configuration.md#frozen-settings)).
 
-Where flags live: most are in [`src/runtime_flags.rs`](../src/runtime_flags.rs),
-but the Metal kernel switches are in
-[`src/metal_backend/flags.rs`](../src/metal_backend/flags.rs) and
-[`src/metal_backend/eligibility.rs`](../src/metal_backend/eligibility.rs), the
-u8 kernel presets in
-[`src/runtime_preset/kernel_profile.rs`](../src/runtime_preset/kernel_profile.rs),
-and a few Flash-Next flags next to their code in `src/decode_resident/flash_next/`.
+Where flags live: raw environment reads happen only under
+[`src/runtime_flags/`](../src/runtime_flags.rs) (`tests/env_reads.rs` enforces
+it). The Metal kernel switches are in
+[`src/runtime_flags/metal_flags.rs`](../src/runtime_flags/metal_flags.rs) and the u8 kernel
+presets in [`src/runtime_flags/kernel_profile.rs`](../src/runtime_flags/kernel_profile.rs).
+Some modules still name their own flag next to the code it controls (the
+skinny GEMM in `src/metal_backend/eligibility.rs`, a few Flash-Next flags in
+`src/decode_resident/flash_next/`), but they read it through the
+`runtime_flags` helpers.
 
 | Acceleration | Default | Kill switch / opt-in flag | Model families | Validation |
 |---|---|---|---|---|
@@ -26,24 +28,42 @@ and a few Flash-Next flags next to their code in `src/decode_resident/flash_next
 | NAX attention in prefill | On (Apple GPUs with neural accelerators) | `SARAGOSSA_RUST_PREFILL_ATTN_NAX=0` (also `_SINKS=0`, `_WINDOW=0`) | All full-attention models | [attention-prefill-nax](perf/attention-prefill-nax.md) |
 | NAX gated-delta (linear attention) prefill | On for 16/48 heads (27B); the 16/32 shape (35B-A3B) stays off | `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0`; opt-in `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` for 16/32 | Qwen 3.5+/3.6 linear-attention layers | [moe-bm32-hv32](perf/moe-bm32-hv32.md) |
 | NAX verify rows | On from 16k tokens of context | `SARAGOSSA_RUST_VERIFY_ROWS_NAX=0`; threshold `SARAGOSSA_RUST_VERIFY_ROWS_NAX_MIN_LEN` | MTP / DFlash verify | `verify_rows_nax_enabled` in `runtime_flags.rs` |
-| Small-projection NAX GEMM | On for Qwen MoE (bf16x4) and Flint; off elsewhere | `SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM=0\|1\|x3\|x4`, `SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM=0` | Qwen MoE, Flint | [qwen-small-nax-gemm](perf/qwen-small-nax-gemm.md) |
-| Skinny u4 GEMM (verify batches) | On, precise `x2` variant | `SARAGOSSA_RUST_QMM_SKINNY=0`; `SARAGOSSA_RUST_QMM_SKINNY_KERNEL=bf16\|x3\|x2` | Quantized Qwen (MTP / DFlash verify) | `qmm_skinny_enabled` in `metal_backend/eligibility.rs` |
+| Small-projection NAX GEMM | On for Qwen MoE (bf16x4) and Flint (bf16x3); off elsewhere | `SARAGOSSA_RUST_SMALL_NAX_GEMM=0\|1\|x3\|x4` | Qwen MoE, Flint | [qwen-small-nax-gemm](perf/qwen-small-nax-gemm.md) |
+| Skinny u4 GEMM (verify batches) | On, precise `x2` variant, from 7 rows in u4 (5-6 rows go to the exact qmv-T) and 5 rows in u2/u3 | `SARAGOSSA_RUST_QMM_SKINNY=0`; `SARAGOSSA_RUST_QMM_SKINNY_KERNEL=bf16\|x3\|x2`, `SARAGOSSA_RUST_QMM_SKINNY_MIN_BATCH=N` | Quantized Qwen (MTP / DFlash verify) | `qmm_skinny_enabled` in `metal_backend/eligibility.rs` |
 | DFlash drafter skinny bf16 | On | `SARAGOSSA_RUST_DFLASH_SKINNY_BF16=0` | DFlash drafter only (verify keeps precise) | `dflash_skinny_bf16` in `decoder/resident/dflash.rs` |
 | KV cache in bf16 | On for sampled generation and for greedy prompts of 16k tokens or more; f32 otherwise | `SARAGOSSA_RUST_KV_BF16=0\|1` forces; threshold `SARAGOSSA_RUST_KV_BF16_MIN_TOKENS` | All resident decoders | `kv_bf16_for` in `decode_resident/utils.rs` |
 | Quantized KV cache | Off (bf16) | Opt-in `SARAGOSSA_RUST_KV_QUANT=8\|k8v4\|4` | Full-attention layers on a bf16 KV | [kv8-long-context](perf/kv8-long-context.md) |
 | Prefix cache (in-process) | On | `SARAGOSSA_RUST_PREFIX_CACHE=0` | All LLMs | [prefix-cache-agent](perf/prefix-cache-agent.md) |
 | Prefix cache (`serve`, block cache) | On | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | All LLMs under `serve` | [serve-prefix-ssd](serve-prefix-ssd.md) |
-| MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE | `moe_routed_coop_prefill_enabled` in `metal_backend/flags.rs` |
-| Flint MoE cooperative prefill (tiled) | On | `SARAGOSSA_RUST_FLINT_MOE_COOP=0`, `SARAGOSSA_RUST_FLINT_MOE_COOP_TILED=0` | Flint | `flint_moe_coop_enabled` in `metal_backend/flags.rs` |
+| MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
+| Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
-| Qwen4 row prefill | On, 1024 rows per chunk (since #459) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
+| Qwen4 row prefill | On, 1024 rows per chunk (halved down to 16 under memory pressure) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token, `16` restores the replay bits | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Grouped bf16 MoE in the Qwen4 row prefill (not exact, fails K2 closeness) | Off | Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1` (1.41x prefill at 4k, 1.50x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Batched QSA rows | On | `SARAGOSSA_QWEN4_QSA_ROWS=0` | Qwen4 Flash-Next | [flashnext-qsa-sparse](perf/flashnext-qsa-sparse.md) |
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
 
-## Twin flags
+## Merged and renamed flags
 
-Some accelerations have one flag per model family (for example
-`SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM` and `SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM`).
-They are listed as they exist today.
+Each old name below still works, with a one-time deprecation warning. An old
+per-family name acts only on the families it covered before (Flint names on
+Flint, the Gemma 4 name on Gemma 4, and `SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM` on
+every family except Flint, Gemma included); the new name acts on every family. When both are set, the stricter value wins for the
+`PREFILL_KV_BF16_STORE`, `MOE_ROUTED_COOP_PREFILL` and `PREFILL_RESIDENT`
+pairs (both had to be on before), and the new name wins for the others.
+
+| Old name | New name |
+|---|---|
+| `SARAGOSSA_RUST_FLINT_SMALL_NAX_GEMM`, `SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM` | `SARAGOSSA_RUST_SMALL_NAX_GEMM` |
+| `SARAGOSSA_RUST_FLINT_PREFILL_KV_BF16_STORE` | `SARAGOSSA_RUST_PREFILL_KV_BF16_STORE` |
+| `SARAGOSSA_RUST_FLINT_MOE_COOP` | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL` |
+| `SARAGOSSA_RUST_FLINT_MOE_COOP_TILED` (it always covered both routers) | `SARAGOSSA_RUST_MOE_COOP_TILED` |
+| `SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4` | `SARAGOSSA_RUST_PREFILL_RESIDENT` |
+| `SARAGOSSA_SAMPLER_TOPK_SCAN` (GPU sampler) | `SARAGOSSA_GPU_SAMPLER_TOPK_SCAN` |
+| `SARAGOSSA_SAMPLING_TOPK_SCAN` (CPU sampler) | `SARAGOSSA_CPU_SAMPLER_TOPK_SCAN` |
+
+`SARAGOSSA_QWEN4_PREFILL_ROWS` and `SARAGOSSA_RUST_PREFILL_MOE_ROWS` are not
+twins and stay separate. The first is a chunk size (rows per Flash-Next
+prefill chunk, `1` = token by token); the second is a boolean that batches the
+MoE rows of the Qwen 3.5+ linear-attention prefill.
