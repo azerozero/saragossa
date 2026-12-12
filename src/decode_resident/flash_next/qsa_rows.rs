@@ -6,13 +6,15 @@
 //! kernels (same arithmetic, pointers offset by the row): q/gate split,
 //! norm + RoPE, K/V append, pooling of the blocks completed inside the chunk,
 //! index queries, block scores and top-k. The dense rows (every complete
-//! block kept) go through the row attention of the MTP verify
-//! (`encode_attention_decode_rows_chunked`), or the Steel f32 prefill kernel
-//! under the opt-in `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1` (not bit-exact). The sparse rows run an indexed
-//! twin of the split-K pass 1 that reads the selected K/V rows in place,
+//! block kept) use the Steel f32 prefill kernel by default (not bit-exact).
+//! `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it and restores the row
+//! attention of the MTP verify (`encode_attention_decode_rows_chunked`).
+//! The sparse rows run an indexed twin of the split-K pass 1 that reads
+//! the selected K/V rows in place,
 //! with no gathered copy: same keys in the same order, same block count,
-//! hence the bits of the gathered attention. The state after a prefill is
-//! bit-identical to the token-by-token replay (`qwen4_prefill_rows_match_replay`).
+//! hence the bits of the gathered attention. With exact NA and dense Steel
+//! off, the state after a prefill is bit-identical to the token-by-token
+//! replay (`qwen4_prefill_rows_match_replay`).
 
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLSize};
 
@@ -219,13 +221,39 @@ pub(super) fn qsa_rows_enabled() -> bool {
     *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_QSA_ROWS", true))
 }
 
-/// Opt-in `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1`: the dense rows go through the
-/// Steel f32 causal prefill kernel instead of the row attention. Not
-/// bit-identical to the replay (another summation order), hence opt-in.
+/// Dense rows use the Steel f32 causal prefill kernel by default;
+/// `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` restores the row attention.
+/// It is not bit-identical to the replay because of another f32 summation
+/// order, but it passed the K2 v2 tier-1 criterion against the shipped default.
 pub(super) fn qsa_dense_steel_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = QSA_DENSE_STEEL_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_QSA_DENSE_STEEL", false))
+    *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_QSA_DENSE_STEEL", true))
+}
+
+#[cfg(test)]
+thread_local! {
+    // Isolates identity tests from the process-wide flag and parallel tests.
+    static QSA_DENSE_STEEL_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `run` with dense Steel forced to `enabled` on this thread, restoring
+/// the previous value even on unwind so identity tests stay isolated.
+#[cfg(test)]
+pub(super) fn with_qsa_dense_steel<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QSA_DENSE_STEEL_TEST_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(QSA_DENSE_STEEL_TEST_OVERRIDE.with(|cell| cell.replace(Some(enabled))));
+    run()
 }
 
 impl QsaRowsLayer<'_> {
@@ -341,9 +369,9 @@ impl QsaRowsLayer<'_> {
             .encode_attn_gate(encoder, &scratch.ctx, &scratch.gate, gated, rows * q_dim)
     }
 
-    /// Causal attention of the `dense` first rows (whose K/V are already
-    /// appended): Steel f32 prefill kernel when opted in and in scope, else
-    /// the row attention of the MTP verify.
+    /// Computes causal attention for the first `dense` rows (whose K/V are
+    /// already appended) with the Steel f32 prefill kernel by default when in
+    /// scope, or the MTP verify row attention when disabled or out of scope.
     fn encode_dense_attention(
         &self,
         encoder: &ComputeCommandEncoderRef,

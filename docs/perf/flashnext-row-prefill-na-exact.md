@@ -18,20 +18,22 @@ size" below.
 | `SARAGOSSA_RUST_NA_EXACT` | row prefill | other paths |
 |---|---|---|
 | unset | `b` | off |
-| `off` or `0` | off: bit identity with the replay | off |
+| `off` or `0` | off: bit identity with the replay when dense Steel is also off | off |
 | `b` or `1`, `a`, `c` | that variant | that variant |
 
 `SARAGOSSA_RUST_NA_EXACT=off` is the kill switch for the exact NA, and
 `SARAGOSSA_QWEN4_PREFILL_ROWS=16` restores the previous default chunk (no exact
-NA, replay bits). The replay identity test
-(`qwen4_prefill_rows_match_replay`) turns the exact NA off itself.
+NA). Dense Steel is default on; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it.
+Replay bit identity requires dense Steel off as well as exact NA off (or fewer
+than 32 rows per chunk). The replay identity test
+(`qwen4_prefill_rows_match_replay`) turns both off itself.
 
 ## Numerical gate: K2
 
-The default is no longer bit-identical to the replay, so it is judged by the
-frozen K2 criterion of the campaign (closeness to the accepted baselines, four
-prompts, 128 teacher-forced rows each, f32 logits over the 248,320-token
-vocabulary). A configuration passes only if, on every prompt:
+The exact NA default was originally judged by the frozen K2 criterion of the
+campaign (closeness to the accepted baselines, four prompts, 128 teacher-forced
+rows each, f32 logits over the 248,320-token vocabulary). A configuration
+passed only if, on every prompt:
 
 - `KL(mlxf32-b || X) <= max(KL(mlxf32-b || mlx-b), KL(mlxf32-b || metal))`;
 - `agree(X, mlxf32-b) >= min(agree(mlx-b, mlxf32-b), agree(metal, mlxf32-b))`;
@@ -74,8 +76,8 @@ DeltaNet drops from 0.648 to 0.292 ms/token and the hyper-connections from
 Pre-registered comparison of 512, 1024 and 2048 rows against 256, on main
 f79d0637 with b by default (11-12 Dec 2026, M5 Max).
 
-- Identity with the NA off (`qwen4_prefill_rows_match_replay`, 256 to 2048
-  rows, `long` and `code` prompts): 0 differing state words, logits diff 0.
+- Identity with the NA and dense Steel off (`qwen4_prefill_rows_match_replay`,
+  256 to 2048 rows, `long` and `code` prompts): 0 differing state words, logits diff 0.
 - K2 with b: the teacher-forced logits of the four prompts are byte-equal at
   256, 512, 1024 and 2048 rows, so the K2 table above holds at each size.
   On `moyen`, `code` and `long` every chunk has at least 32 rows; `court`
@@ -145,18 +147,26 @@ rows, 3 ABBA blocks per size:
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
 
-## Opt-in fast mode: dense QSA rows on the Steel kernel (`SARAGOSSA_QWEN4_QSA_DENSE_STEEL=1`)
+## Default: dense QSA rows on the Steel kernel
 
-Off by default and **not exact**. In the batched QSA core, the rows that
-still see every complete block (the first ~2051 tokens of a prompt) run the
+On by default; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. It is **not
+bit-identical** to the token replay because of another f32 summation order,
+but it passed the K2 v2 tier-1 criterion against the shipped default.
+For changes declared numerically equivalent to the shipped default, K2 v2
+tier 1 requires, on each of the four prompts, zero argmax differences from the
+default, mean per-row `KL(default || candidate)` below a bound derived from
+the default's KL to the f32 target with `eta = 1e-3`, and candidate KL to the
+target at most 0.1 % above the default's.
+In the batched QSA core, the rows that still see every complete block
+(the first ~2051 tokens of a prompt) run the
 causal attention through the existing Steel f32 d256 prefill kernel instead
 of the row attention of the MTP verify. Only Steel f32 is used, never the
 NAX bf16 variant. Out of the Steel scope, the flag falls back to the row
 attention. Sparse rows and decode are unchanged. Because only the start of a
 prompt is dense, the gain shrinks with prompt length.
 
-K2 at 1024 rows with the flag on (6e41901d, M5 Max, 12 Dec 2026). Bounds as
-in the K2 table above:
+Historical K2 results at 1024 rows with the flag on (6e41901d, M5 Max,
+12 Dec 2026), before the K2 v2 tier-1 gate. Bounds as in the K2 table above:
 
 | prompt | KL(f32b‖X) | bound | agree X | bound | KL(metal‖X) | floor | K2 |
 |---|---|---|---|---|---|---|---|
@@ -165,19 +175,26 @@ in the K2 table above:
 | code | 0.005814 | 0.030370 | 126 | 121 | 3.3e-12 | 0.004877 | pass |
 | long | 0.003576 | 0.015294 | 125 | 125 | 9.95e-5 | 0.003653 | pass |
 
-It fails K2 on `moyen` by 4.0e-8 on `KL(f32b‖X)`; the exact default sets
-that bound itself and passes it with 4e-10 to spare.
+It failed the original K2 criterion on `moyen` by 4.0e-8 on `KL(f32b‖X)`;
+the then-default exact path set that bound itself and passed it with 4e-10
+to spare. The default-on decision uses the K2 v2 tier-1 criterion above.
 
-Speed: paired bench with the flag on (A) against off (B), same binary, 1024
-rows, 6 ABBA blocks at 4096 and 4 at 32768:
+K2 v2 (first preregistered run, e05cf22b with the flag on, 1024 rows): tier 1
+on the four prompts, 0 argmax flips against the default, mean KL(D‖X)
+1.2e-12 / 1.8e-12 / 2.7e-12 / 5.5e-10 (court / moyen / code / long) against
+the bounds 9.6e-10 / 5.0e-9 / 1.5e-9 / 8.9e-10.
+
+Speed: paired bench with the flag on (A) against off (B), same binary
+(e05cf22b, after the whole-run flash rows of #467), 1024 rows, 6 ABBA blocks
+at 4096 and 4 at 32768:
 
 | | 4096 | 32768 |
 |---|---|---|
-| prefill s, exact (off) | 5.864 | 46.911 |
-| prefill s, Steel dense (on) | 5.314 | 46.201 |
-| speed (median of blocks) | 1.10x | 1.015x |
-| block range | 1.103-1.107 | 1.013-1.025 |
-| peak footprint (GB) | 24.25 → 24.26 | 25.50 → 25.49 |
+| prefill s, row attention (off) | 5.535 | 46.231 |
+| prefill s, Steel dense (on) | 5.299 | 46.001 |
+| speed (median of blocks) | 1.044x | 1.005x |
+| block range | 1.044-1.047 | 0.997-1.006 |
+| peak footprint (GB) | 24.26 → 24.26 | 25.45 → 25.38 |
 
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
@@ -195,7 +212,7 @@ the plain slot order.
 Bits: the unit test `moe_slot_order_gather_keeps_the_plain_bits` compares
 against the plain order. On real weights, the K2 teacher-forced logits of the
 four prompts at 1024 rows are byte-equal to the plain order, and the replay
-identity test (NA off, 16 and 1024 rows) shows 0 differing words.
+identity test (NA and dense Steel off, 16 and 1024 rows) shows 0 differing words.
 
 Paired bench against the plain order (frozen ABBA protocol, 1024 rows, 6
 blocks at 4096, 4 at 32768, M5 Max, 12 Dec 2026):
